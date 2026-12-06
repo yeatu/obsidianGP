@@ -790,12 +790,19 @@ class SFRAIndex:
                 is never sufficient for a multi-token request.
                 """
                 raw_terms = _non_numeric_query_tokens(query)
-                # Keep each distinct original query token as one logical term.
-                # Exact and morphology matches contribute to that same token's
-                # prevalence; they must never be counted as separate query terms.
-                terms = list(dict.fromkeys(
-                    term for term in raw_terms if term and len(term) >= 3
-                ))
+                # Exact matching keeps original surface-token identity. In the
+                # morphology channel, inflection variants collapse to one lemma
+                # before group evidence is counted, preserving distinct-term rules.
+                term_sources: dict[str, list[str]] = {}
+                for raw_term in raw_terms:
+                    term = (
+                        self.morphology.normalize_word(raw_term)
+                        if channel == "morphology"
+                        else raw_term
+                    )
+                    if term and len(term) >= 3:
+                        term_sources.setdefault(term, []).append(raw_term)
+                terms = list(term_sources)
                 if len(terms) < 2 or not fallback_rows:
                     return set()
 
@@ -813,14 +820,17 @@ class SFRAIndex:
 
                     # Rarity is a property of the original query token, not of
                     # the channel used to discover the fallback candidate. Always
-                    # query both channels, including morphology for a token that
-                    # already has an exact surface-form hit.
-                    exact_rows = fetch_term_rows(build_fts_query(term))
-                    morphology_rows = fetch_term_rows(
-                        build_morph_fts_query(term, self.morphology)
-                    )
-                    exact_documents = {row["source_path"] for row in exact_rows}
-                    morphology_documents = {row["source_path"] for row in morphology_rows}
+                    # query both channels for every original form, including
+                    # morphology when that form already has an exact surface hit.
+                    exact_documents: set[str] = set()
+                    morphology_documents: set[str] = set()
+                    for raw_term in term_sources[term]:
+                        exact_rows = fetch_term_rows(build_fts_query(raw_term))
+                        morphology_rows = fetch_term_rows(
+                            build_morph_fts_query(raw_term, self.morphology)
+                        )
+                        exact_documents.update(row["source_path"] for row in exact_rows)
+                        morphology_documents.update(row["source_path"] for row in morphology_rows)
                     term_document_frequency[term] = len(exact_documents | morphology_documents)
 
                 if len(term_hits) < 2:
