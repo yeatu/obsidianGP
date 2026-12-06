@@ -518,6 +518,164 @@ def _refresh_attestation(root, db_path, attestation):
     return inventory
 
 
+def _retired_heading_parent_fixture(tmp_path, *, reintroduce=False):
+    root, db_path, _inventory_bytes, attestation = _fixture(tmp_path)
+    note = root / "nested" / "note.md"
+    note.write_text("Текст 🧪.\\n", encoding="utf-8")
+    index_vault(root, tmp_path / "sidecar")
+    if reintroduce:
+        note.write_text("# Заголовок\\n\\nТекст 🧪.\\n", encoding="utf-8")
+        index_vault(root, tmp_path / "sidecar")
+    inventory = _refresh_attestation(root, db_path, attestation)
+
+    connection = sqlite3.connect(db_path)
+    connection.row_factory = sqlite3.Row
+    try:
+        parent = connection.execute(
+            """SELECT node_pk, node_id, stale_generation, document_pk
+               FROM structural_nodes
+               WHERE node_type='heading' AND status='stale'
+               ORDER BY node_pk LIMIT 1"""
+        ).fetchone()
+        assert parent is not None
+        child = connection.execute(
+            """SELECT node_pk, node_id, parent_node_pk
+               FROM structural_nodes
+               WHERE document_pk=? AND node_type='paragraph'
+                 AND status IN ('active', 'ambiguous')
+                 AND stale_generation IS NULL AND raw_text LIKE '%Текст%'
+               ORDER BY node_pk LIMIT 1""",
+            (parent["document_pk"],),
+        ).fetchone()
+        assert child is not None
+        retired_generation = parent["stale_generation"]
+        retired_child_version = connection.execute(
+            """SELECT node_version_pk, generation, parent_node_id
+               FROM node_versions
+               WHERE node_pk=? AND generation=?
+               ORDER BY node_version_pk LIMIT 1""",
+            (child["node_pk"], retired_generation),
+        ).fetchone()
+        assert retired_child_version is not None
+        new_parent = None
+        if reintroduce:
+            new_parent = connection.execute(
+                """SELECT node_pk, node_id FROM structural_nodes
+                   WHERE document_pk=? AND node_type='heading'
+                     AND status IN ('active', 'ambiguous')
+                     AND stale_generation IS NULL
+                   ORDER BY node_pk DESC LIMIT 1""",
+                (parent["document_pk"],),
+            ).fetchone()
+            assert new_parent is not None
+            assert new_parent["node_id"] != parent["node_id"]
+    finally:
+        connection.close()
+
+    return (
+        root, db_path, inventory, attestation,
+        dict(parent), dict(child), dict(retired_child_version),
+        dict(new_parent) if new_parent is not None else None,
+    )
+
+
+def test_accepts_historical_parent_link_before_parent_retirement(tmp_path):
+    root, db_path, inventory, attestation, parent, child, _retired, _new = (
+        _retired_heading_parent_fixture(tmp_path)
+    )
+    connection = sqlite3.connect(db_path)
+    try:
+        before_retirement = connection.execute(
+            """SELECT generation, parent_node_id FROM node_versions
+               WHERE node_pk=? AND generation < ?
+               ORDER BY generation LIMIT 1""",
+            (child["node_pk"], parent["stale_generation"]),
+        ).fetchone()
+        assert before_retirement is not None
+        assert before_retirement[1] == parent["node_id"]
+        assert before_retirement[0] < parent["stale_generation"]
+    finally:
+        connection.close()
+
+    assert _verify(root, db_path, inventory, attestation).node_count > 0
+
+
+def test_rejects_historical_parent_link_after_parent_retirement_with_recomputed_digest(
+    tmp_path,
+):
+    root, db_path, _inventory, attestation, parent, _child, retired_version, _new = (
+        _retired_heading_parent_fixture(tmp_path)
+    )
+    connection = sqlite3.connect(db_path)
+    try:
+        connection.execute(
+            "UPDATE node_versions SET parent_node_id=? WHERE node_version_pk=?",
+            (parent["node_id"], retired_version["node_version_pk"]),
+        )
+        connection.commit()
+    finally:
+        connection.close()
+
+    inventory = _refresh_attestation(root, db_path, attestation)
+    with pytest.raises(CloudIndexVerificationError) as error:
+        _verify(root, db_path, inventory, attestation)
+    assert error.value.code == "node_generation_mismatch"
+
+
+def test_rejects_current_child_reference_to_stale_parent_with_recomputed_digest(
+    tmp_path,
+):
+    root, db_path, _inventory, attestation, parent, child, _retired, _new = (
+        _retired_heading_parent_fixture(tmp_path)
+    )
+    connection = sqlite3.connect(db_path)
+    try:
+        connection.execute(
+            "UPDATE structural_nodes SET parent_node_pk=? WHERE node_pk=?",
+            (parent["node_pk"], child["node_pk"]),
+        )
+        connection.execute(
+            """UPDATE node_versions SET parent_node_id=?
+               WHERE node_pk=? AND version_no=(
+                   SELECT MAX(version_no) FROM node_versions WHERE node_pk=?
+               )""",
+            (parent["node_id"], child["node_pk"], child["node_pk"]),
+        )
+        connection.commit()
+    finally:
+        connection.close()
+
+    inventory = _refresh_attestation(root, db_path, attestation)
+    with pytest.raises(CloudIndexVerificationError) as error:
+        _verify(root, db_path, inventory, attestation)
+    assert error.value.code == "node_reference_mismatch"
+
+
+def test_reintroduced_parent_does_not_revive_retired_parent_identity(
+    tmp_path,
+):
+    root, db_path, _inventory, attestation, parent, _child, retired_version, new_parent = (
+        _retired_heading_parent_fixture(tmp_path, reintroduce=True)
+    )
+    assert new_parent is not None
+    assert new_parent["node_id"] != parent["node_id"]
+
+    connection = sqlite3.connect(db_path)
+    try:
+        connection.execute(
+            "UPDATE node_versions SET parent_node_id=? WHERE node_version_pk=?",
+            (parent["node_id"], retired_version["node_version_pk"]),
+        )
+        connection.commit()
+    finally:
+        connection.close()
+
+    inventory = _refresh_attestation(root, db_path, attestation)
+    with pytest.raises(CloudIndexVerificationError) as error:
+        _verify(root, db_path, inventory, attestation)
+    assert error.value.code == "node_generation_mismatch"
+
+
 def test_verifies_deleted_document_and_retained_node_history(tmp_path):
     root, db_path, _inventory_bytes, attestation = _fixture(tmp_path)
     note = root / "nested" / "note.md"
