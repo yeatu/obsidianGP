@@ -521,13 +521,13 @@ def _refresh_attestation(root, db_path, attestation):
 def _retired_heading_parent_fixture(tmp_path, *, reintroduce=False):
     root, db_path, _inventory_bytes, attestation = _fixture(tmp_path)
     note = root / "nested" / "note.md"
-    note.write_text("Текст 🧪.\\n", encoding="utf-8")
+    note.write_text("Текст 🧪.\n", encoding="utf-8")
     index_vault(root, tmp_path / "sidecar")
-    note.write_text("Текст 🧪. Обновлено.\\n", encoding="utf-8")
+    note.write_text("Текст 🧪. Обновлено.\n", encoding="utf-8")
     index_vault(root, tmp_path / "sidecar")
     if reintroduce:
         note.write_text(
-            "Текст 🧪. Ещё обновлено.\\n\\n# Восстановленный раздел\\n\\nНовый раздел.\\n",
+            "Текст 🧪. Ещё обновлено.\n\n# Восстановленный раздел\n\nНовый раздел.\n",
             encoding="utf-8",
         )
         index_vault(root, tmp_path / "sidecar")
