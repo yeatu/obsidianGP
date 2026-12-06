@@ -510,3 +510,218 @@ def test_search_hit_has_executor3_provenance_and_rank_fields(index):
     assert source["raw_text"] == item["raw_text"]
     assert source["index_generation"] >= 1
     assert source["document_hash"] is None
+
+def test_gq010_related_split_nodes_survive_but_unrelated_decoy_is_rejected(index):
+    batch_cycles = node(
+        "batch_cycles", "north/batches.md",
+        "Партия Север завершила 18 518 циклов.",
+    )
+    batch_conditions = node(
+        "batch_conditions", "north/batches.md",
+        "Температура партии Север была зафиксирована отдельно.",
+        line=2,
+    )
+    batch_conditions["parent_node_id"] = "batch_cycles"
+    decoy_cycles = node(
+        "decoy_cycles", "south/decoy-run.md",
+        "Южная партия завершила 18 519 циклов.",
+    )
+    index.import_nodes([batch_cycles, batch_conditions, decoy_cycles])
+
+    found = results(index, "партия Север число циклов и температура")
+    found_ids = {item["node_id"] for item in found}
+    assert {"batch_cycles", "batch_conditions"}.issubset(found_ids)
+    assert "decoy_cycles" not in found_ids
+
+    # The same decoy remains retrievable when the user explicitly asks for South.
+    south = results(index, "Южная партия циклов")
+    assert "decoy_cycles" in {item["node_id"] for item in south}
+
+
+def test_gq036_single_morphology_hit_does_not_satisfy_multitoken_query(index):
+    index.import_nodes([
+        node("launch_z9", "dependencies/chain.md", "Инструкция для узла Z-9."),
+    ])
+
+    found = results(index, "узел с двумя несовместимыми версиями")
+    assert found == []
+
+    # A genuine one-token query still uses the ordinary exact/morphology channels.
+    single_token = results(index, "узел")
+    assert "launch_z9" in {item["node_id"] for item in single_token}
+
+
+def test_partial_fallback_keeps_local_two_term_anchor_match(index):
+    index.import_nodes([
+        node("alpha", "docs/alpha.md", "Проект Альфа содержит краткое описание."),
+        node("beta", "docs/beta.md", "Проект Бета содержит краткое описание."),
+    ])
+
+    found = results(index, "Проект Альфа дополнительное описание")
+    found_ids = {item["node_id"] for item in found}
+    assert "alpha" in found_ids
+    assert "beta" not in found_ids
+    alpha = next(item for item in found if item["node_id"] == "alpha")
+    assert alpha["relevance"]["tier"] == 6
+    assert "fts_exact_tokens_or_fallback" in alpha["match_reasons"] or "fts_morphology_or_fallback" in alpha["match_reasons"]
+
+
+def test_partial_fallback_does_not_combine_terms_from_unrelated_documents(index):
+    index.import_nodes([
+        node("north", "docs/north.md", "Север отмечен на схеме."),
+        node("temperature", "docs/temperature.md", "Температура отмечена на схеме."),
+    ])
+
+    assert results(index, "Север температура") == []
+
+
+def test_exact_number_control_remains_independent_of_partial_fallback(index):
+    index.import_nodes([
+        node("target_18518", "numbers/target.md", "Измерено 18 518 циклов."),
+        node("decoy_18519", "numbers/decoy.md", "Измерено 18 519 циклов."),
+    ])
+
+    assert {item["node_id"] for item in results(index, "18518")} == {"target_18518"}
+
+def test_partial_fallback_preserves_single_rare_exact_hit_when_other_terms_are_absent(index):
+    items = [
+        node("bench_partial_target", "synthetic/partial/target.md",
+             "Маяк был виден издалека, даже во время сильного снегопада.")
+    ]
+    items.extend(
+        node(f"noise_{i}", f"synthetic/noise/{i}.md", f"Нейтральная запись номер {i}.")
+        for i in range(5)
+    )
+    index.import_nodes(items)
+
+    found = results(index, "заснеженный маяк")
+    assert {item["node_id"] for item in found} == {"bench_partial_target"}
+    assert found[0]["relevance"]["tier"] == 6
+    assert "fts_exact_tokens_or_fallback" in found[0]["match_reasons"]
+
+
+def test_partial_fallback_does_not_allow_single_morphology_anchor(index):
+    index.import_nodes([
+        node("launch_z9", "dependencies/chain.md", "Инструкция для узла Z-9.")
+    ])
+
+    assert results(index, "узел с двумя несовместимыми версиями") == []
+
+def test_partial_fallback_does_not_combine_distinct_sections_in_one_document(index):
+    north = node(
+        "north_section", "docs/shared.md", "Пост Север расположен у моря.",
+    )
+    north["parent_node_id"] = "section_north"
+    temperature = node(
+        "temperature_section", "docs/shared.md", "Температура воздуха остаётся низкой.",
+        line=5,
+    )
+    temperature["parent_node_id"] = "section_conditions"
+    noise = [
+        node(f"noise_{i}", f"docs/noise_{i}.md", f"Нейтральная запись номер {i}.")
+        for i in range(5)
+    ]
+    index.import_nodes([north, temperature, *noise])
+
+    # "поста" is a morphology-channel hit in a different parent section;
+    # "температура" is an exact hit, rare enough to trip the exact-only path
+    # unless hits from both channels are considered together.
+    assert results(index, "поста температура") == []
+
+
+
+def test_partial_exact_compatibility_rejects_common_same_token_morphology(index):
+    items = [
+        node("surface_form", "synthetic/surface.md", "Проверка положения датчика."),
+        node("lemma_one", "synthetic/lemma-one.md", "Датчик установлен на панели."),
+        node("lemma_two", "synthetic/lemma-two.md", "Датчик заменён после осмотра."),
+        node("noise_one", "synthetic/noise-one.md", "Нейтральная заметка номер один."),
+        node("noise_two", "synthetic/noise-two.md", "Нейтральная заметка номер два."),
+        node("noise_three", "synthetic/noise-three.md", "Нейтральная заметка номер три."),
+    ]
+    index.import_nodes(items)
+
+    # "датчика" is an exact surface hit in one document, but its lemma is
+    # present in half of the active documents. That is not a rare partial hit.
+    assert results(index, "датчика калибровка") == []
+
+
+def test_partial_exact_compatibility_keeps_combined_rare_same_token_hit(index):
+    items = [
+        node("rare_surface", "synthetic/rare-surface.md", "Положение датчика проверено."),
+        node("noise_one", "synthetic/rare-noise-one.md", "Нейтральная заметка номер один."),
+        node("noise_two", "synthetic/rare-noise-two.md", "Нейтральная заметка номер два."),
+        node("noise_three", "synthetic/rare-noise-three.md", "Нейтральная заметка номер три."),
+        node("noise_four", "synthetic/rare-noise-four.md", "Нейтральная заметка номер четыре."),
+        node("noise_five", "synthetic/rare-noise-five.md", "Нейтральная заметка номер пять."),
+    ]
+    index.import_nodes(items)
+
+    found = results(index, "датчика калибровка")
+    assert {item["node_id"] for item in found} == {"rare_surface"}
+    assert found[0]["relevance"]["tier"] == 6
+    assert "fts_exact_tokens_or_fallback" in found[0]["match_reasons"]
+
+
+def test_partial_anchor_rejects_exact_rare_but_morphology_common_token(index):
+    surface = node(
+        "surface", "synthetic/shared.md", "Показания датчика записаны.",
+    )
+    sibling = node(
+        "calibration", "synthetic/shared.md", "Калибровка завершена.",
+        line=2,
+    )
+    sibling["parent_node_id"] = "surface"
+    items = [
+        surface,
+        sibling,
+        node("lemma_one", "synthetic/lemma-one.md", "Датчик установлен."),
+        node("lemma_two", "synthetic/lemma-two.md", "Датчик заменён."),
+        node("calibration_one", "synthetic/calibration-one.md", "Калибровка прибора выполнена."),
+        node("calibration_two", "synthetic/calibration-two.md", "Калибровка системы завершена."),
+    ]
+    index.import_nodes(items)
+
+    # Exact "датчика" is rare, but its morphology lemma is common. The other
+    # query term is also common, so neither can be the <=2% anchor.
+    assert results(index, "датчика калибровка") == []
+
+
+def test_partial_anchor_keeps_rare_same_document_parent_child_match(index):
+    parent = node(
+        "lighthouse", "synthetic/local.md", "Маяк установлен у северного берега.",
+    )
+    child = node(
+        "temperature", "synthetic/local.md", "Температура воды измерена отдельно.",
+        line=2,
+    )
+    child["parent_node_id"] = "lighthouse"
+    noise = [
+        node(f"local_noise_{i}", f"synthetic/local-noise-{i}.md", f"Нейтральная запись номер {i}.")
+        for i in range(5)
+    ]
+    index.import_nodes([parent, child, *noise])
+
+    found = results(index, "маяк температура")
+    found_ids = {item["node_id"] for item in found}
+    assert {"lighthouse", "temperature"}.issubset(found_ids)
+    assert all(
+        item["relevance"]["tier"] == 6
+        for item in found
+        if item["node_id"] in {"lighthouse", "temperature"}
+    )
+
+
+def test_partial_morphology_does_not_count_inflection_variants_as_distinct_terms(index):
+    items = [
+        node("single_lemma", "synthetic/one-lemma.md", "Датчик установлен на панели.")
+    ]
+    items.extend(
+        node(f"lemma_noise_{i}", f"synthetic/lemma-noise-{i}.md", f"Нейтральная заметка номер {i}.")
+        for i in range(50)
+    )
+    index.import_nodes(items)
+
+    # Both original forms normalize to the same lemma. They must not become
+    # two independent morphology terms that admit a one-lemma OR fallback.
+    assert results(index, "датчика датчиком неизвестная") == []
