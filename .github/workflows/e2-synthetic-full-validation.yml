@@ -36,6 +36,7 @@ jobs:
           python-version: "3.11"
 
       - name: Install local SFRA packages and test dependencies
+        id: install
         shell: bash
         run: |
           set -euo pipefail
@@ -49,25 +50,39 @@ jobs:
           python -m pip install "pytest==8.4.2"
 
       - name: Run the complete E2 source package test suite on synthetic fixtures
+        id: e2_tests
+        if: steps.install.outcome == 'success'
+        continue-on-error: true
+        env:
+          PYTHONDONTWRITEBYTECODE: "1"
         shell: bash
         run: |
           set -euo pipefail
           source_dir="GPT/Нейросеть/Проекты/Исполнитель 2/Сессия 1/Реализация/source"
-          python -m pytest -q "$source_dir/tests" \
+          python -m pytest -p no:cacheprovider -q "$source_dir/tests" \
             --junitxml "$RUNNER_TEMP/e2-source-tests.xml"
 
       - name: Run the gold benchmark schema and fixture preflight tests
+        id: gold_preflight
+        if: steps.install.outcome == 'success'
+        continue-on-error: true
+        env:
+          PYTHONDONTWRITEBYTECODE: "1"
         shell: bash
         run: |
           set -euo pipefail
           benchmark_dir="GPT/Нейросеть/Проекты/Исполнитель 1/Сессия 2/Benchmark"
-          python -m pytest -q "$benchmark_dir/test_runner.py" \
+          python -m pytest -p no:cacheprovider -q "$benchmark_dir/test_runner.py" \
             --junitxml "$RUNNER_TEMP/gold-preflight-tests.xml"
 
       - name: Run two complete 42-case synthetic gold attempts and compare report bytes
+        id: gold_runs
+        if: steps.install.outcome == 'success'
+        continue-on-error: true
         shell: bash
         env:
           PYTHONHASHSEED: "0"
+          PYTHONDONTWRITEBYTECODE: "1"
           BENCHMARK_PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           BENCHMARK_PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
           BENCHMARK_CHECKOUT_SHA: ${{ github.sha }}
@@ -103,12 +118,35 @@ jobs:
           fi
 
       - name: Verify the validation run made no repository writes
+        id: workspace_clean
         if: always()
         shell: bash
         run: |
           set -euo pipefail
           git diff --exit-code
-          test -z "$(git status --porcelain)"
+          find . -type d \\( -name .pytest_cache -o -name __pycache__ \\) -prune -exec rm -rf {} +
+          status="$(git status --porcelain)"
+          printf '%s\\n' "$status"
+          test -z "$status"
+
+      - name: Enforce aggregate validation gate
+        if: always()
+        shell: bash
+        env:
+          INSTALL_OUTCOME: ${{ steps.install.outcome }}
+          E2_TESTS_OUTCOME: ${{ steps.e2_tests.outcome }}
+          GOLD_PREFLIGHT_OUTCOME: ${{ steps.gold_preflight.outcome }}
+          GOLD_RUNS_OUTCOME: ${{ steps.gold_runs.outcome }}
+          WORKSPACE_CLEAN_OUTCOME: ${{ steps.workspace_clean.outcome }}
+        run: |
+          set -euo pipefail
+          printf 'install=%s\\nE2-tests=%s\\ngold-preflight=%s\\ngold-runs=%s\\nworkspace-clean=%s\\n' \\
+            "$INSTALL_OUTCOME" "$E2_TESTS_OUTCOME" "$GOLD_PREFLIGHT_OUTCOME" "$GOLD_RUNS_OUTCOME" "$WORKSPACE_CLEAN_OUTCOME"
+          test "$INSTALL_OUTCOME" = success
+          test "$E2_TESTS_OUTCOME" = success
+          test "$GOLD_PREFLIGHT_OUTCOME" = success
+          test "$GOLD_RUNS_OUTCOME" = success
+          test "$WORKSPACE_CLEAN_OUTCOME" = success
 
       - name: Upload synthetic-only test and benchmark evidence
         if: always()
