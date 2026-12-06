@@ -1,0 +1,54 @@
+name: C1 temporary E3 writer fixture (synthetic only)
+
+on:
+  pull_request:
+    branches:
+      - crisis/c1-writer-fixture-base-2026-12-06
+    paths:
+      - ".github/workflows/sfra-e3-snapshot-writer-tests.yml"
+      - "GPT/Нейросеть/Проекты/Исполнитель 3/Сессия 1/Реализация/Этап В1/CLOUD_SNAPSHOT_WRITER.md"
+      - "GPT/Нейросеть/Проекты/Исполнитель 3/Сессия 1/Реализация/Этап В1/src/sfra_context_integrations/cloud_snapshot_writer.py"
+      - "GPT/Нейросеть/Проекты/Исполнитель 3/Сессия 1/Реализация/Этап В1/tests/test_cloud_snapshot_writer.py"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: c1-writer-fixture-${{ github.event.pull_request.number }}
+  cancel-in-progress: false
+
+jobs:
+  synthetic-writer-fixture:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Check out the exact PR source without persisted credentials
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: Install E1 indexer and E3 test package into runner temp
+        shell: bash
+        run: |
+          set -euo pipefail
+          E1_DIR="GPT/Нейросеть/Проекты/Исполнитель 1/Сессия 1/Реализация"
+          E3_DIR="GPT/Нейросеть/Проекты/Исполнитель 3/Сессия 1/Реализация/Этап В1"
+          python -m pip install --target "$RUNNER_TEMP/sfra-site" "$E1_DIR" "$E3_DIR[test]"
+      - name: Run only the dedicated synthetic cloud snapshot writer fixture
+        env:
+          PYTHONPATH: ${{ runner.temp }}/sfra-site
+        shell: bash
+        run: |
+          set -euo pipefail
+          E3_DIR="GPT/Нейросеть/Проекты/Исполнитель 3/Сессия 1/Реализация/Этап В1"
+          python -m pytest -q "$E3_DIR/tests/test_cloud_snapshot_writer.py" --junitxml "$RUNNER_TEMP/c1-writer-fixture.xml"
+      - name: Assert checkout remains unchanged
+        shell: bash
+        run: |
+          set -euo pipefail
+          git diff --exit-code
+          test -z "$(git status --porcelain)"
