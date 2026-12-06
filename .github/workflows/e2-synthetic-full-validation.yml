@@ -140,11 +140,11 @@ jobs:
         if: always()
         shell: bash
         env:
-          INSTALL_OUTCOME: \${{ steps.install.outcome }}
-          E2_TESTS_OUTCOME: \${{ steps.e2_tests.outcome }}
-          GOLD_PREFLIGHT_OUTCOME: \${{ steps.gold_preflight.outcome }}
-          GOLD_RUNS_OUTCOME: \${{ steps.gold_runs.outcome }}
-          WORKSPACE_CLEAN_OUTCOME: \${{ steps.workspace_clean.outcome }}
+          INSTALL_OUTCOME: ${{ steps.install.outcome }}
+          E2_TESTS_OUTCOME: ${{ steps.e2_tests.outcome }}
+          GOLD_PREFLIGHT_OUTCOME: ${{ steps.gold_preflight.outcome }}
+          GOLD_RUNS_OUTCOME: ${{ steps.gold_runs.outcome }}
+          WORKSPACE_CLEAN_OUTCOME: ${{ steps.workspace_clean.outcome }}
         run: |
           set -euo pipefail
           echo "install=$INSTALL_OUTCOME"
