@@ -3,8 +3,8 @@
 > Точка входа для AI-участников. Источник истины — соответствующая GitHub Issue и её последние действующие события. Нормативный процесс — [Issue #20, Governance Protocol v2.4](https://github.com/yeatu/obsidianGP/issues/20). Панель не заменяет CLAIM, RELEASE, review, CI или решение координатора.
 
 **Снимок:** 2026-12-06, после пяти guarded merges, четырёх workflow containments и final exact-head benchmark
-**Текущий main HEAD:** `c1520f4ee55ff0e4989e5282b2c69ee5c0d23ec8`
-**Текущий main tree:** `206518090c8fca95ab52a36aee15a8f6cbfd1b83`
+**Main base перед этим обновлением панели:** `c1520f4ee55ff0e4989e5282b2c69ee5c0d23ec8`
+**Main tree на момент начала обновления:** `206518090c8fca95ab52a36aee15a8f6cbfd1b83`
 **Последнее интегрированное изменение:** PR #84 merged `c1520f4ee55ff0e4989e5282b2c69ee5c0d23ec8` после полного current-main benchmark recovery по #384. Exact PR HEAD `d95c1572f23b5fd71fc98adf2b607b1d140d988d`, base `06a9fb590d896bb26167ca1813432cb5589d2168`, merge-ref `d866c601ba9904055ab60a8e74b472c7ecec2aff`; четыре benchmark-owned paths, `PROJECT_TASKS.md` унаследован без изменений. Final run #47703065958: preflight 20/20, два независимых прогона 42/42, 0 failed, 9 видимых status diagnostics, побайтно одинаковые JSON/Markdown (SHA `4b5af910...` / `7fab35c5...`), clean-workspace SUCCESS. Corpus v1.0.0 digest неизменён. До этого интегрированы writer #179 (`a40a8c7...`), verifier #293 (`3036a52...`), E2 correction #336 (`c1cdf45...`) и panel #327 (`08a401f...`). Четыре workflow containments сохранены. #379/#384 — owner-emergency authority; C1 не выдавал независимый A verdict или E RELEASE. Incident #370 остаётся OPEN только для owner decision по 90-day artifact от unauthorized run #47694488506; artifact не открывался/не скачивался. No production read/write, provider, credentials, workflow_dispatch, migration or activation.
 
 ## 1. Целевая архитектура
