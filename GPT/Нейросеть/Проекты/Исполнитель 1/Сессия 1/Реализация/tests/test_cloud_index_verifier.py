@@ -527,7 +527,7 @@ def _retired_heading_parent_fixture(tmp_path, *, reintroduce=False):
     index_vault(root, tmp_path / "sidecar")
     if reintroduce:
         note.write_text(
-            "Текст 🧪. Ещё обновлено.\n\n# Восстановленный раздел\n\nНовый раздел.\n",
+            "Текст 🧪. Ещё обновлено.\n\n# Заголовок\n\nНовый раздел.\n",
             encoding="utf-8",
         )
         index_vault(root, tmp_path / "sidecar")
