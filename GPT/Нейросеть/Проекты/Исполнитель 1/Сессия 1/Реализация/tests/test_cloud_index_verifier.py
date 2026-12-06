@@ -578,7 +578,13 @@ def _retired_heading_parent_fixture(tmp_path, *, reintroduce=False):
                    ORDER BY node_pk DESC LIMIT 1""",
                 (parent["document_pk"],),
             ).fetchone()
-            assert new_parent is not None
+            assert new_parent is not None, [
+                dict(row) for row in connection.execute(
+                    """SELECT node_pk, node_id, node_type, status, created_generation,
+                              updated_generation, stale_generation, document_pk, raw_text
+                       FROM structural_nodes ORDER BY node_pk"""
+                ).fetchall()
+            ]
             assert new_parent["node_id"] != parent["node_id"]
     finally:
         connection.close()
