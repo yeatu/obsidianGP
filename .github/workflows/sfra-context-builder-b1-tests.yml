@@ -21,9 +21,6 @@ permissions:
 
 jobs:
   unit-tests:
-    if: >-
-      github.event_name != 'pull_request' ||
-      !startsWith(github.event.pull_request.head.ref, 'executor-1/e1-source-read-api')
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
