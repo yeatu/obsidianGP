@@ -813,9 +813,18 @@ class SFRAIndex:
 
                 if len(term_hits) < 2:
                     # Preserve legacy exact partial search only when this is the
-                    # sole query term with any hit in the complete active index.
+                    # sole query term with any hit and is rare across the active index.
                     # A lone morphology lemma is deliberately insufficient.
                     if channel != "exact" or len(term_hits) != 1:
+                        return set()
+                    active_document_count = int(
+                        conn.execute("SELECT COUNT(*) FROM documents WHERE state='active'").fetchone()[0]
+                    )
+                    only_term = next(iter(term_hits))
+                    if (
+                        active_document_count == 0
+                        or term_document_frequency[only_term] / active_document_count > 0.20
+                    ):
                         return set()
                     only_term_hits = {
                         int(hit["version_id"]) for hit in next(iter(term_hits.values()))
