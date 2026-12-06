@@ -125,32 +125,33 @@ jobs:
         run: |
           set -euo pipefail
           git diff --exit-code
-          find . -type d -name .pytest_cache -prune -exec rm -rf {} +
-          find . -type d -name __pycache__ -prune -exec rm -rf {} +
           for package_dir in \
             "GPT/Нейросеть/Проекты/Исполнитель 1/Сессия 1/Реализация" \
             "GPT/Нейросеть/Проекты/Исполнитель 2/Сессия 1/Реализация/source" \
             "GPT/Нейросеть/Проекты/Исполнитель 3/Сессия 1/Реализация/Этап Б1" \
             "GPT/Нейросеть/Проекты/Исполнитель 3/Сессия 1/Реализация/Этап В1"; do
-            find "$package_dir" -type d \( -name build -o -name '*.egg-info' -o -name dist \) -prune -exec rm -rf {} +
+            find "$package_dir" -type d \( -name .pytest_cache -o -name __pycache__ -o -name '*.egg-info' -o -name build -o -name dist \) -prune -exec rm -rf {} +
           done
           status="$(git -c core.quotePath=false status --porcelain)"
-          printf '%s\n' "$status"
+          echo "$status"
           test -z "$status"
 
       - name: Enforce aggregate validation gate
         if: always()
         shell: bash
         env:
-          INSTALL_OUTCOME: ${{ steps.install.outcome }}
-          E2_TESTS_OUTCOME: ${{ steps.e2_tests.outcome }}
-          GOLD_PREFLIGHT_OUTCOME: ${{ steps.gold_preflight.outcome }}
-          GOLD_RUNS_OUTCOME: ${{ steps.gold_runs.outcome }}
-          WORKSPACE_CLEAN_OUTCOME: ${{ steps.workspace_clean.outcome }}
+          INSTALL_OUTCOME: \${{ steps.install.outcome }}
+          E2_TESTS_OUTCOME: \${{ steps.e2_tests.outcome }}
+          GOLD_PREFLIGHT_OUTCOME: \${{ steps.gold_preflight.outcome }}
+          GOLD_RUNS_OUTCOME: \${{ steps.gold_runs.outcome }}
+          WORKSPACE_CLEAN_OUTCOME: \${{ steps.workspace_clean.outcome }}
         run: |
           set -euo pipefail
-          printf 'install=%s\\nE2-tests=%s\\ngold-preflight=%s\\ngold-runs=%s\\nworkspace-clean=%s\\n' \\
-            "$INSTALL_OUTCOME" "$E2_TESTS_OUTCOME" "$GOLD_PREFLIGHT_OUTCOME" "$GOLD_RUNS_OUTCOME" "$WORKSPACE_CLEAN_OUTCOME"
+          echo "install=$INSTALL_OUTCOME"
+          echo "E2-tests=$E2_TESTS_OUTCOME"
+          echo "gold-preflight=$GOLD_PREFLIGHT_OUTCOME"
+          echo "gold-runs=$GOLD_RUNS_OUTCOME"
+          echo "workspace-clean=$WORKSPACE_CLEAN_OUTCOME"
           test "$INSTALL_OUTCOME" = success
           test "$E2_TESTS_OUTCOME" = success
           test "$GOLD_PREFLIGHT_OUTCOME" = success
