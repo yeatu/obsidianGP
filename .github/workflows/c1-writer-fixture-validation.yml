@@ -60,6 +60,7 @@ jobs:
             find "$package_dir" -maxdepth 4 -type d -name '*.egg-info' -prune -print -exec rm -rf {} +
             find "$package_dir" -type d \( -name __pycache__ -o -name .pytest_cache \) -prune -print -exec rm -rf {} +
           done
+          rm -rf "$B1_DIR/build" "$E2_DIR/build" "$E3_DIR/build"
           echo "Residual checkout status:"
           git status --short
           git diff --exit-code
