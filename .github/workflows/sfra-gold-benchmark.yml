@@ -1,0 +1,100 @@
+name: SFRA synthetic gold benchmark
+
+on:
+  pull_request:
+    paths:
+      - ".github/workflows/sfra-gold-benchmark.yml"
+      - "PROJECT_TASKS.md"
+      - "GPT/Нейросеть/Проекты/Аналитик 1/Сессия 4/Issue 41/**"
+      - "GPT/Нейросеть/Проекты/Исполнитель 1/Сессия 1/Реализация/**"
+      - "GPT/Нейросеть/Проекты/Исполнитель 1/Сессия 2/Benchmark/**"
+      - "GPT/Нейросеть/Проекты/Исполнитель 2/Сессия 1/Реализация/source/**"
+      - "GPT/Нейросеть/Проекты/Исполнитель 3/Сессия 1/Реализация/Этап Б1/**"
+      - "GPT/Нейросеть/Проекты/Исполнитель 3/Сессия 1/Реализация/Этап В1/**"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sfra-gold-benchmark-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  synthetic-e2-e3-b1:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout repository source only
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install schema validator and existing SFRA packages
+        shell: bash
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install "jsonschema[format]==4.25.1"
+          python -m pip install \
+            "GPT/Нейросеть/Проекты/Исполнитель 1/Сессия 1/Реализация" \
+            "GPT/Нейросеть/Проекты/Исполнитель 2/Сессия 1/Реализация/source" \
+            "GPT/Нейросеть/Проекты/Исполнитель 3/Сессия 1/Реализация/Этап Б1" \
+            "GPT/Нейросеть/Проекты/Исполнитель 3/Сессия 1/Реализация/Этап В1"
+          python -m pip install "pytest==8.4.2"
+
+      - name: Run benchmark preflight tests
+        run: >-
+          python -m pytest -q
+          "GPT/Нейросеть/Проекты/Исполнитель 1/Сессия 2/Benchmark/test_runner.py"
+
+      - name: Run two independent synthetic end-to-end benchmark attempts
+        env:
+          PYTHONHASHSEED: "0"
+          PYTHONDONTWRITEBYTECODE: "1"
+          BENCHMARK_PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          BENCHMARK_PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          BENCHMARK_CHECKOUT_SHA: ${{ github.sha }}
+          BENCHMARK_PR_NUMBER: ${{ github.event.pull_request.number }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          benchmark_dir="GPT/Нейросеть/Проекты/Исполнитель 1/Сессия 2/Benchmark"
+          output_root="$RUNNER_TEMP/sfra-gold-benchmark"
+          mkdir -p "$output_root"
+          python "$benchmark_dir/runner.py" --output-dir "$output_root/attempt-1"
+          python "$benchmark_dir/runner.py" --output-dir "$output_root/attempt-2"
+          test -s "$output_root/attempt-1/benchmark.json"
+          test -s "$output_root/attempt-1/benchmark.md"
+          test -s "$output_root/attempt-2/benchmark.json"
+          test -s "$output_root/attempt-2/benchmark.md"
+          cmp "$output_root/attempt-1/benchmark.json" "$output_root/attempt-2/benchmark.json"
+          cmp "$output_root/attempt-1/benchmark.md" "$output_root/attempt-2/benchmark.md"
+          sha256sum "$output_root/attempt-1/benchmark.json" "$output_root/attempt-1/benchmark.md"
+          sha256sum "$output_root/attempt-2/benchmark.json" "$output_root/attempt-2/benchmark.md"
+
+      - name: Assert synthetic benchmark left the repository clean
+        shell: bash
+        run: |
+          set -euo pipefail
+          for package_dir in \
+            "GPT/Нейросеть/Проекты/Исполнитель 1/Сессия 1/Реализация" \
+            "GPT/Нейросеть/Проекты/Исполнитель 2/Сессия 1/Реализация/source" \
+            "GPT/Нейросеть/Проекты/Исполнитель 3/Сессия 1/Реализация/Этап Б1" \
+            "GPT/Нейросеть/Проекты/Исполнитель 3/Сессия 1/Реализация/Этап В1"; do
+            find "$package_dir" -type d \( -name .pytest_cache -o -name __pycache__ -o -name '*.egg-info' -o -name build -o -name dist \) -prune -exec rm -rf {} +
+          done
+          git diff --exit-code
+          status="$(git -c core.quotePath=false status --porcelain)"
+          echo "$status"
+          test -z "$status"
+
+      - name: Upload synthetic benchmark report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: sfra-synthetic-gold-benchmark-attempt-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/sfra-gold-benchmark/
+          if-no-files-found: ignore
+          retention-days: 14
