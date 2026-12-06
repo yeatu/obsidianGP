@@ -571,21 +571,15 @@ def _retired_heading_parent_fixture(tmp_path, *, reintroduce=False):
         new_parent = None
         if reintroduce:
             new_parent = connection.execute(
-                """SELECT node_pk, node_id FROM structural_nodes
+                """SELECT node_pk, node_id, created_generation FROM structural_nodes
                    WHERE document_pk=? AND node_type='heading'
-                     AND status IN ('active', 'ambiguous')
-                     AND stale_generation IS NULL
+                     AND node_id != ?
                    ORDER BY node_pk DESC LIMIT 1""",
-                (parent["document_pk"],),
+                (parent["document_pk"], parent["node_id"]),
             ).fetchone()
-            assert new_parent is not None, [
-                dict(row) for row in connection.execute(
-                    """SELECT node_pk, node_id, node_type, status, created_generation,
-                              updated_generation, stale_generation, document_pk, raw_text
-                       FROM structural_nodes ORDER BY node_pk"""
-                ).fetchall()
-            ]
+            assert new_parent is not None
             assert new_parent["node_id"] != parent["node_id"]
+            assert new_parent["created_generation"] > parent["stale_generation"]
     finally:
         connection.close()
 
