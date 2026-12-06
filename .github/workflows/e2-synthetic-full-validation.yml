@@ -126,8 +126,17 @@ jobs:
           git diff --exit-code
           find . -type d -name .pytest_cache -prune -exec rm -rf {} +
           find . -type d -name __pycache__ -prune -exec rm -rf {} +
-          status="$(git status --porcelain)"
-          echo "$status"
+          for package_dir in \
+            "GPT/Нейросеть/Проекты/Исполнитель 1/Сессия 1/Реализация" \
+            "GPT/Нейросеть/Проекты/Исполнитель 2/Сессия 1/Реализация/source" \
+            "GPT/Нейросеть/Проекты/Исполнитель 3/Сессия 1/Реализация/Этап Б1" \
+            "GPT/Нейросеть/Проекты/Исполнитель 3/Сессия 1/Реализация/Этап В1"; do
+            find "$package_dir" -type d \\
+              \( -name build -o -name '*.egg-info' -o -name dist \\) \\
+              -prune -exec rm -rf {} +
+          done
+          status="$(git -c core.quotePath=false status --porcelain)"
+          printf '%s\\n' "$status"
           test -z "$status"
 
       - name: Enforce aggregate validation gate
