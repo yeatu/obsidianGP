@@ -821,8 +821,16 @@ class SFRAIndex:
                         conn.execute("SELECT COUNT(*) FROM documents WHERE state='active'").fetchone()[0]
                     )
                     only_term = next(iter(term_hits))
+                    all_channel_terms = set(term_hits)
+                    for term in terms:
+                        if term in all_channel_terms:
+                            continue
+                        morphology_query = build_morph_fts_query(term, self.morphology)
+                        if fetch_term_rows(morphology_query):
+                            all_channel_terms.add(term)
                     if (
-                        active_document_count == 0
+                        len(all_channel_terms) != 1
+                        or active_document_count == 0
                         or term_document_frequency[only_term] / active_document_count > 0.20
                     ):
                         return set()

@@ -609,7 +609,7 @@ def test_partial_fallback_does_not_allow_single_morphology_anchor(index):
 
 def test_partial_fallback_does_not_combine_distinct_sections_in_one_document(index):
     north = node(
-        "north_section", "docs/shared.md", "Северный пост расположен у моря.",
+        "north_section", "docs/shared.md", "Пост Север расположен у моря.",
     )
     north["parent_node_id"] = "section_north"
     temperature = node(
@@ -617,7 +617,14 @@ def test_partial_fallback_does_not_combine_distinct_sections_in_one_document(ind
         line=5,
     )
     temperature["parent_node_id"] = "section_conditions"
-    index.import_nodes([north, temperature])
+    noise = [
+        node(f"noise_{i}", f"docs/noise_{i}.md", f"Нейтральная запись номер {i}.")
+        for i in range(5)
+    ]
+    index.import_nodes([north, temperature, *noise])
 
-    assert results(index, "Север температура") == []
+    # "поста" is a morphology-channel hit in a different parent section;
+    # "температура" is an exact hit, rare enough to trip the exact-only path
+    # unless hits from both channels are considered together.
+    assert results(index, "поста температура") == []
 
