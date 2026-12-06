@@ -710,3 +710,18 @@ def test_partial_anchor_keeps_rare_same_document_parent_child_match(index):
         for item in found
         if item["node_id"] in {"lighthouse", "temperature"}
     )
+
+
+def test_partial_morphology_does_not_count_inflection_variants_as_distinct_terms(index):
+    items = [
+        node("single_lemma", "synthetic/one-lemma.md", "Датчик установлен на панели.")
+    ]
+    items.extend(
+        node(f"lemma_noise_{i}", f"synthetic/lemma-noise-{i}.md", f"Нейтральная заметка номер {i}.")
+        for i in range(50)
+    )
+    index.import_nodes(items)
+
+    # Both original forms normalize to the same lemma. They must not become
+    # two independent morphology terms that admit a one-lemma OR fallback.
+    assert results(index, "датчика датчиком неизвестная") == []
