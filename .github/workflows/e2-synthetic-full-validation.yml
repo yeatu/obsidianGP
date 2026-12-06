@@ -124,9 +124,10 @@ jobs:
         run: |
           set -euo pipefail
           git diff --exit-code
-          find . -type d \\( -name .pytest_cache -o -name __pycache__ \\) -prune -exec rm -rf {} +
+          find . -type d -name .pytest_cache -prune -exec rm -rf {} +
+          find . -type d -name __pycache__ -prune -exec rm -rf {} +
           status="$(git status --porcelain)"
-          printf '%s\\n' "$status"
+          echo "$status"
           test -z "$status"
 
       - name: Enforce aggregate validation gate
