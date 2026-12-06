@@ -790,11 +790,12 @@ class SFRAIndex:
                 is never sufficient for a multi-token request.
                 """
                 raw_terms = _non_numeric_query_tokens(query)
-                if channel == "morphology":
-                    terms = [self.morphology.normalize_word(term) for term in raw_terms]
-                else:
-                    terms = raw_terms
-                terms = list(dict.fromkeys(term for term in terms if term and len(term) >= 3))
+                # Keep each distinct original query token as one logical term.
+                # Exact and morphology matches contribute to that same token's
+                # prevalence; they must never be counted as separate query terms.
+                terms = list(dict.fromkeys(
+                    term for term in raw_terms if term and len(term) >= 3
+                ))
                 if len(terms) < 2 or not fallback_rows:
                     return set()
 
@@ -809,25 +810,34 @@ class SFRAIndex:
                     hits = fetch_term_rows(term_query)
                     if hits:
                         term_hits[term] = hits
-                        term_document_frequency[term] = len({hit["source_path"] for hit in hits})
+
+                    # Rarity is a property of the original query token, not of
+                    # the channel used to discover the fallback candidate. Always
+                    # query both channels, including morphology for a token that
+                    # already has an exact surface-form hit.
+                    exact_rows = fetch_term_rows(build_fts_query(term))
+                    morphology_rows = fetch_term_rows(
+                        build_morph_fts_query(term, self.morphology)
+                    )
+                    exact_documents = {row["source_path"] for row in exact_rows}
+                    morphology_documents = {row["source_path"] for row in morphology_rows}
+                    term_document_frequency[term] = len(exact_documents | morphology_documents)
 
                 if len(term_hits) < 2:
-                    # Preserve legacy exact partial search only when this is the
-                    # sole query term with any hit and is rare across the active index.
-                    # A lone morphology lemma is deliberately insufficient.
+                    # Preserve legacy exact partial search only when exactly one
+                    # original query token has hits across exact AND morphology.
+                    # The same token's two channels remain one logical query term.
+                    # A lone morphology hit is deliberately insufficient.
                     if channel != "exact" or len(term_hits) != 1:
                         return set()
                     active_document_count = int(
                         conn.execute("SELECT COUNT(*) FROM documents WHERE state='active'").fetchone()[0]
                     )
                     only_term = next(iter(term_hits))
-                    all_channel_terms = set(term_hits)
-                    for term in terms:
-                        if term in all_channel_terms:
-                            continue
-                        morphology_query = build_morph_fts_query(term, self.morphology)
-                        if fetch_term_rows(morphology_query):
-                            all_channel_terms.add(term)
+                    all_channel_terms = {
+                        term for term, frequency in term_document_frequency.items()
+                        if frequency > 0
+                    }
                     if (
                         len(all_channel_terms) != 1
                         or active_document_count == 0

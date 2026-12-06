@@ -628,3 +628,85 @@ def test_partial_fallback_does_not_combine_distinct_sections_in_one_document(ind
     # unless hits from both channels are considered together.
     assert results(index, "поста температура") == []
 
+
+
+def test_partial_exact_compatibility_rejects_common_same_token_morphology(index):
+    items = [
+        node("surface_form", "synthetic/surface.md", "Проверка положения датчика."),
+        node("lemma_one", "synthetic/lemma-one.md", "Датчик установлен на панели."),
+        node("lemma_two", "synthetic/lemma-two.md", "Датчик заменён после осмотра."),
+        node("noise_one", "synthetic/noise-one.md", "Нейтральная заметка номер один."),
+        node("noise_two", "synthetic/noise-two.md", "Нейтральная заметка номер два."),
+        node("noise_three", "synthetic/noise-three.md", "Нейтральная заметка номер три."),
+    ]
+    index.import_nodes(items)
+
+    # "датчика" is an exact surface hit in one document, but its lemma is
+    # present in half of the active documents. That is not a rare partial hit.
+    assert results(index, "датчика калибровка") == []
+
+
+def test_partial_exact_compatibility_keeps_combined_rare_same_token_hit(index):
+    items = [
+        node("rare_surface", "synthetic/rare-surface.md", "Положение датчика проверено."),
+        node("noise_one", "synthetic/rare-noise-one.md", "Нейтральная заметка номер один."),
+        node("noise_two", "synthetic/rare-noise-two.md", "Нейтральная заметка номер два."),
+        node("noise_three", "synthetic/rare-noise-three.md", "Нейтральная заметка номер три."),
+        node("noise_four", "synthetic/rare-noise-four.md", "Нейтральная заметка номер четыре."),
+        node("noise_five", "synthetic/rare-noise-five.md", "Нейтральная заметка номер пять."),
+    ]
+    index.import_nodes(items)
+
+    found = results(index, "датчика калибровка")
+    assert {item["node_id"] for item in found} == {"rare_surface"}
+    assert found[0]["relevance"]["tier"] == 6
+    assert "fts_exact_tokens_or_fallback" in found[0]["match_reasons"]
+
+
+def test_partial_anchor_rejects_exact_rare_but_morphology_common_token(index):
+    surface = node(
+        "surface", "synthetic/shared.md", "Показания датчика записаны.",
+    )
+    sibling = node(
+        "calibration", "synthetic/shared.md", "Калибровка завершена.",
+        line=2,
+    )
+    sibling["parent_node_id"] = "surface"
+    items = [
+        surface,
+        sibling,
+        node("lemma_one", "synthetic/lemma-one.md", "Датчик установлен."),
+        node("lemma_two", "synthetic/lemma-two.md", "Датчик заменён."),
+        node("calibration_one", "synthetic/calibration-one.md", "Калибровка прибора выполнена."),
+        node("calibration_two", "synthetic/calibration-two.md", "Калибровка системы завершена."),
+    ]
+    index.import_nodes(items)
+
+    # Exact "датчика" is rare, but its morphology lemma is common. The other
+    # query term is also common, so neither can be the <=2% anchor.
+    assert results(index, "датчика калибровка") == []
+
+
+def test_partial_anchor_keeps_rare_same_document_parent_child_match(index):
+    parent = node(
+        "lighthouse", "synthetic/local.md", "Маяк установлен у северного берега.",
+    )
+    child = node(
+        "temperature", "synthetic/local.md", "Температура воды измерена отдельно.",
+        line=2,
+    )
+    child["parent_node_id"] = "lighthouse"
+    noise = [
+        node(f"local_noise_{i}", f"synthetic/local-noise-{i}.md", f"Нейтральная запись номер {i}.")
+        for i in range(5)
+    ]
+    index.import_nodes([parent, child, *noise])
+
+    found = results(index, "маяк температура")
+    found_ids = {item["node_id"] for item in found}
+    assert {"lighthouse", "temperature"}.issubset(found_ids)
+    assert all(
+        item["relevance"]["tier"] == 6
+        for item in found
+        if item["node_id"] in {"lighthouse", "temperature"}
+    )
