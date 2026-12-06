@@ -523,8 +523,13 @@ def _retired_heading_parent_fixture(tmp_path, *, reintroduce=False):
     note = root / "nested" / "note.md"
     note.write_text("Текст 🧪.\\n", encoding="utf-8")
     index_vault(root, tmp_path / "sidecar")
+    note.write_text("Текст 🧪. Обновлено.\\n", encoding="utf-8")
+    index_vault(root, tmp_path / "sidecar")
     if reintroduce:
-        note.write_text("# Заголовок\\n\\nТекст 🧪.\\n", encoding="utf-8")
+        note.write_text(
+            "Текст 🧪. Ещё обновлено.\\n\\n# Заголовок\\n\\nНовый раздел.\\n",
+            encoding="utf-8",
+        )
         index_vault(root, tmp_path / "sidecar")
     inventory = _refresh_attestation(root, db_path, attestation)
 
@@ -550,13 +555,19 @@ def _retired_heading_parent_fixture(tmp_path, *, reintroduce=False):
         assert child is not None
         retired_generation = parent["stale_generation"]
         retired_child_version = connection.execute(
-            """SELECT node_version_pk, generation, parent_node_id
+            """SELECT node_version_pk, node_pk, generation, parent_node_id
                FROM node_versions
-               WHERE node_pk=? AND generation=?
+               WHERE generation=? AND node_type='paragraph'
+                 AND raw_text LIKE '%Текст%'
                ORDER BY node_version_pk LIMIT 1""",
-            (child["node_pk"], retired_generation),
+            (retired_generation,),
         ).fetchone()
         assert retired_child_version is not None
+        assert connection.execute(
+            """SELECT 1 FROM node_versions
+               WHERE node_pk=? AND generation>? LIMIT 1""",
+            (retired_child_version["node_pk"], retired_generation),
+        ).fetchone() is not None
         new_parent = None
         if reintroduce:
             new_parent = connection.execute(
@@ -587,9 +598,9 @@ def test_accepts_historical_parent_link_before_parent_retirement(tmp_path):
     try:
         before_retirement = connection.execute(
             """SELECT generation, parent_node_id FROM node_versions
-               WHERE node_pk=? AND generation < ?
+               WHERE parent_node_id=? AND generation < ?
                ORDER BY generation LIMIT 1""",
-            (child["node_pk"], parent["stale_generation"]),
+            (parent["node_id"], parent["stale_generation"]),
         ).fetchone()
         assert before_retirement is not None
         assert before_retirement[1] == parent["node_id"]
