@@ -42,6 +42,10 @@ _ALLOWED_NODE_TYPES = frozenset({
     "document", "heading", "paragraph", "list", "list_item", "quote",
     "callout", "table", "code_block", "html_block", "thematic_break",
 })
+
+_PARENT_RETIREMENT_EVENT_TYPES = frozenset({
+    "stale", "stale_ambiguous_candidate", "document_deleted",
+})
 _REQUIRED_COLUMNS = {
     "schema_info": {"singleton", "schema_version"},
     "documents": {"document_pk", "source_path", "source_size_bytes", "parser_name",
@@ -1003,6 +1007,22 @@ def _validate_historical_content_spans(row: dict[str, Any]) -> None:
     )
 
 
+def _parent_identity_live_at_generation(
+    parent_node_id: str,
+    generation: int,
+    events_by_node: dict[str, list[dict[str, Any]]],
+) -> bool:
+    """Return whether a parent identity had not been retired by this generation."""
+    lifecycle_events = [
+        event for event in events_by_node.get(parent_node_id, ())
+        if event["generation"] <= generation
+    ]
+    return bool(lifecycle_events) and not any(
+        event["event_type"] in _PARENT_RETIREMENT_EVENT_TYPES
+        for event in lifecycle_events
+    )
+
+
 def _verify_database_consistency(
     db_path: Path,
     source_root: Path,
@@ -1059,6 +1079,13 @@ def _verify_database_consistency(
         events_by_doc: dict[int, list[dict[str, Any]]] = {}
         for doc_pk, doc in doc_by_pk.items():
             events_by_doc[doc_pk] = _validate_events(connection, doc_pk, doc["generation"])
+
+        events_by_node_by_doc: dict[int, dict[str, list[dict[str, Any]]]] = {}
+        for doc_pk, events in events_by_doc.items():
+            grouped: dict[str, list[dict[str, Any]]] = {}
+            for event in events:
+                grouped.setdefault(event["node_id"], []).append(event)
+            events_by_node_by_doc[doc_pk] = grouped
 
         node_ids: set[str] = set()
         node_ids_by_doc: dict[int, set[str]] = {}
@@ -1146,6 +1173,28 @@ def _verify_database_consistency(
                 )
             elif status is None:
                 raise CloudIndexVerificationError("node_integrity_failure")
+
+        for doc_pk, current_nodes in nodes_by_doc.items():
+            document = doc_by_pk[doc_pk]
+            nodes_by_id = {
+                node["node_id"]: node
+                for node in nodes
+                if node["document_pk"] == doc_pk
+            }
+            lifecycle_events = events_by_node_by_doc[doc_pk]
+            for _child, parent_id, _heading_path in current_nodes:
+                if parent_id is None:
+                    continue
+                parent = nodes_by_id.get(parent_id)
+                if (
+                    parent is None
+                    or parent["status"] not in {"active", "ambiguous"}
+                    or parent.get("stale_generation") is not None
+                    or not _parent_identity_live_at_generation(
+                        parent_id, document["generation"], lifecycle_events
+                    )
+                ):
+                    raise CloudIndexVerificationError("node_reference_mismatch")
 
         for doc_pk, events in events_by_doc.items():
             document_node_ids = node_ids_by_doc.get(doc_pk, set())
@@ -1273,6 +1322,12 @@ def _verify_database_consistency(
                 if not any(
                     parent_version["generation"] <= historical_version["generation"]
                     for parent_version in parent_history
+                ):
+                    raise CloudIndexVerificationError("node_generation_mismatch")
+                if not _parent_identity_live_at_generation(
+                    historical_parent_id,
+                    historical_version["generation"],
+                    events_by_node_by_doc[doc_pk],
                 ):
                     raise CloudIndexVerificationError("node_generation_mismatch")
             if (
