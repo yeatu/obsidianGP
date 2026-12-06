@@ -48,9 +48,19 @@ jobs:
           set -euo pipefail
           E3_DIR="GPT/Нейросеть/Проекты/Исполнитель 3/Сессия 1/Реализация/Этап В1"
           python -m pytest -q "$E3_DIR/tests/test_cloud_snapshot_writer.py" --junitxml "$RUNNER_TEMP/c1-writer-fixture.xml"
-      - name: Assert checkout remains unchanged
+      - name: Remove generated packaging/test caches and assert checkout unchanged
         shell: bash
         run: |
           set -euo pipefail
+          E1_DIR="GPT/Нейросеть/Проекты/Исполнитель 1/Сессия 1/Реализация"
+          B1_DIR="GPT/Нейросеть/Проекты/Исполнитель 3/Сессия 1/Реализация/Этап Б1"
+          E2_DIR="GPT/Нейросеть/Проекты/Исполнитель 2/Сессия 1/Реализация/source"
+          E3_DIR="GPT/Нейросеть/Проекты/Исполнитель 3/Сессия 1/Реализация/Этап В1"
+          for package_dir in "$E1_DIR" "$B1_DIR" "$E2_DIR" "$E3_DIR"; do
+            find "$package_dir" -maxdepth 4 -type d -name '*.egg-info' -prune -print -exec rm -rf {} +
+            find "$package_dir" -type d \( -name __pycache__ -o -name .pytest_cache \) -prune -print -exec rm -rf {} +
+          done
+          echo "Residual checkout status:"
+          git status --short
           git diff --exit-code
           test -z "$(git status --porcelain)"
