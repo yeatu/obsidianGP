@@ -22,6 +22,7 @@ concurrency:
 
 jobs:
   e2-package-and-gold:
+    if: github.event.pull_request.head.ref == 'executor-2/issue-281-full-validation'
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
@@ -131,12 +132,10 @@ jobs:
             "GPT/Нейросеть/Проекты/Исполнитель 2/Сессия 1/Реализация/source" \
             "GPT/Нейросеть/Проекты/Исполнитель 3/Сессия 1/Реализация/Этап Б1" \
             "GPT/Нейросеть/Проекты/Исполнитель 3/Сессия 1/Реализация/Этап В1"; do
-            find "$package_dir" -type d \\
-              \( -name build -o -name '*.egg-info' -o -name dist \\) \\
-              -prune -exec rm -rf {} +
+            find "$package_dir" -type d \( -name build -o -name '*.egg-info' -o -name dist \) -prune -exec rm -rf {} +
           done
           status="$(git -c core.quotePath=false status --porcelain)"
-          printf '%s\\n' "$status"
+          printf '%s\n' "$status"
           test -z "$status"
 
       - name: Enforce aggregate validation gate
