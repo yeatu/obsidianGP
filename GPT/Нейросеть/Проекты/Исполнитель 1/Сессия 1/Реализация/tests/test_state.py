@@ -15,16 +15,20 @@ from sfra_indexer import (
 )
 
 
-def _indexed_database(tmp_path):
+def _indexed_database(tmp_path, *, node_id_strategy=None, source_identity=None):
     vault = tmp_path / "vault"
     vault.mkdir()
     (vault / "note.md").write_text(
-        "# Profile\n\nStable paragraph.\n",
+        "# Profile\\n\\nStable paragraph.\\n",
         encoding="utf-8",
     )
-    result = index_vault(vault, tmp_path / "working-index")
+    options = {}
+    if node_id_strategy is not None:
+        options["node_id_strategy"] = node_id_strategy
+    if source_identity is not None:
+        options["source_identity"] = source_identity
+    result = index_vault(vault, tmp_path / "working-index", **options)
     return result.database_path
-
 
 def test_snapshot_manifest_and_database_are_verified(tmp_path):
     source_db = _indexed_database(tmp_path)
@@ -162,7 +166,12 @@ def test_legacy_manifest_source_branch_aliases_remain_readable(tmp_path):
 
 
 def test_source_address_node_id_strategy_and_namespace_are_attested_in_manifest(tmp_path):
-    source_db = _indexed_database(tmp_path)
+    source_identity = "github:yeatu/obsidianGP@main:ГП"
+    source_db = _indexed_database(
+        tmp_path,
+        node_id_strategy="source-address-v1",
+        source_identity=source_identity,
+    )
     state_dir = tmp_path / "source-address-state"
     manifest = create_state_snapshot(
         source_db,
@@ -172,12 +181,35 @@ def test_source_address_node_id_strategy_and_namespace_are_attested_in_manifest(
         vault_commit_sha="d" * 40,
         workflow_run_id="source-address-test",
         node_id_strategy="source-address-v1",
-        node_id_source_identity="github:yeatu/obsidianGP@main:ГП",
+        node_id_source_identity=source_identity,
     )
     assert manifest["node_id_strategy"] == "source-address-v1"
-    assert manifest["node_id_source_identity"] == "github:yeatu/obsidianGP@main:ГП"
+    assert manifest["node_id_source_identity"] == source_identity
     assert verify_state_directory(state_dir) == manifest
 
+    # A manifest cannot relabel a deterministic-ID snapshot as incremental UUID4.
+    manifest_path = state_dir / "state/manifest.json"
+    relabelled = dict(manifest)
+    relabelled["node_id_strategy"] = "incremental-uuid4-v1"
+    relabelled.pop("node_id_source_identity")
+    manifest_path.write_text(json.dumps(relabelled), encoding="utf-8")
+    with pytest.raises(StateError, match="does not match manifest Node ID strategy"):
+        verify_state_directory(state_dir)
+
+
+def test_state_snapshot_rejects_node_id_strategy_mismatch_before_publication(tmp_path):
+    source_db = _indexed_database(tmp_path)
+    with pytest.raises(StateError, match="does not match manifest Node ID strategy"):
+        create_state_snapshot(
+            source_db,
+            tmp_path / "mismatched-source-address-state",
+            source_repository="yeatu/obsidianGP",
+            vault_ref="main",
+            vault_commit_sha="f" * 40,
+            workflow_run_id="wrong-strategy",
+            node_id_strategy="source-address-v1",
+            node_id_source_identity="github:yeatu/obsidianGP@main:ГП",
+        )
 
 def test_source_address_strategy_requires_its_namespace_in_state_manifest(tmp_path):
     source_db = _indexed_database(tmp_path)
