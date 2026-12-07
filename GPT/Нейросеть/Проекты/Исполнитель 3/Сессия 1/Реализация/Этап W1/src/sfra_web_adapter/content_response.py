@@ -166,10 +166,10 @@ def _validate_projection(value: object, operation: str, expected_snapshot_id: st
         "invalid_request", "source_unavailable", "integrity_error", "budget_exceeded",
         "snapshot_mismatch",
     }
-    if business_status not in allowed_statuses:
+    if not isinstance(business_status, str) or business_status not in allowed_statuses:
         raise ContentProjectionError("Content response business_status is unsupported")
     content_status = value.get("content_status")
-    if content_status not in {"included", "no_content", "omitted_too_large"}:
+    if not isinstance(content_status, str) or content_status not in {"included", "no_content", "omitted_too_large"}:
         raise ContentProjectionError("Content response content_status is unsupported")
     counts = value.get("counts")
     if not isinstance(counts, Mapping) or set(counts) != {"items", "deferred", "content_bytes"}:
@@ -218,7 +218,8 @@ def _validate_projection(value: object, operation: str, expected_snapshot_id: st
             raise ContentProjectionError("Content response item exceeds its byte limit")
         total_bytes += size
         role = item.get("role")
-        if not isinstance(role, str) or not role:
+        allowed_roles = {"included", "target", "parent_context", "previous_neighbor", "next_neighbor", "document"}
+        if not isinstance(role, str) or role not in allowed_roles:
             raise ContentProjectionError(f"items[{index}].role is invalid")
         if operation == "search_vault":
             if role != "included":
@@ -367,6 +368,8 @@ def project_read_source_result(result: object) -> dict[str, Any]:
         raise ContentProjectionError("Successful ReadSourceResult has no fragments")
     items, seen = [], set()
     for index, fragment in enumerate(result.fragments):
+        if fragment.role not in {"target", "parent_context", "previous_neighbor", "next_neighbor", "document"}:
+            raise ContentProjectionError(f"fragments[{index}].role is unsupported")
         node_id = _node_id(fragment.node_id)
         if node_id in seen:
             raise ContentProjectionError("ReadSourceResult has duplicate node IDs")

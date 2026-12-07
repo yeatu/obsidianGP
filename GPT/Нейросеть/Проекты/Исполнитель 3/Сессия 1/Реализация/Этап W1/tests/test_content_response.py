@@ -217,3 +217,37 @@ def test_oversized_item_collection_is_omitted_as_a_whole():
     assert projection["content_status"] == "omitted_too_large"
     assert projection["items"] == []
     assert projection["counts"]["items"] == 13
+
+
+
+def test_read_projection_rejects_unknown_fragment_role():
+    result = read_result()
+    fragment = result.fragments[0]
+    unknown = SourceFragment(
+        role="internal_debug",
+        node_id=fragment.node_id,
+        source_path=fragment.source_path,
+        content_hash=fragment.content_hash,
+        raw_text=fragment.raw_text,
+        index_generation=fragment.index_generation,
+        document_hash=fragment.document_hash,
+        attributes=fragment.attributes,
+    )
+    invalid = ReadSourceResult(request=result.request, status="ok", fragments=(unknown,))
+    with pytest.raises(ContentProjectionError, match="role"):
+        project_read_source_result(invalid)
+
+
+def test_projection_rejects_non_string_status_fields_without_leaking_type_errors():
+    projection = project_search_result(search_result())
+    projection["business_status"] = []
+    with pytest.raises(ContentProjectionError, match="business_status"):
+        validate_content_response_projection(
+            projection, operation="search_vault", expected_snapshot_id=snapshot().snapshot_id
+        )
+    projection = project_search_result(search_result())
+    projection["content_status"] = {}
+    with pytest.raises(ContentProjectionError, match="content_status"):
+        validate_content_response_projection(
+            projection, operation="search_vault", expected_snapshot_id=snapshot().snapshot_id
+        )
