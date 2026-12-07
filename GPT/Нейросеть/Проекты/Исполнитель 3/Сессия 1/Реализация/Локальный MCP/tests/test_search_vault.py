@@ -226,8 +226,13 @@ def test_build_search_vault_handler_exposes_the_contract_signature():
         "budget_tokens",
         "known",
         "focus",
+        "ctx",
     ]
-    response = handler("wrapper query", budget_tokens=250)
+    from types import SimpleNamespace
+    ctx = SimpleNamespace(request_context=SimpleNamespace(params={
+        "arguments": {"query": "wrapper query", "budget_tokens": 250},
+    }))
+    response = handler("wrapper query", budget_tokens=250, ctx=ctx)
     assert response["context_pack"] is service.result.context_pack
     assert service.calls[0].query == "wrapper query"
     assert service.calls[0].budget_tokens == 250
@@ -327,3 +332,21 @@ def test_search_vault_accepts_structured_focus_and_preserves_match_mode() -> Non
     assert aspect.label == "critical rule"
     assert aspect.terms == ("must", "never")
     assert aspect.match_mode == "all"
+
+
+
+def test_sdk_handler_rejects_unknown_raw_json_rpc_arguments_before_service_call():
+    from types import SimpleNamespace
+    from mcp.server.mcpserver.exceptions import ToolError
+    from sfra_mcp_server.search_vault import build_search_vault_handler
+
+    service = _service()
+    handler = build_search_vault_handler(service, _snapshot())
+    ctx = SimpleNamespace(request_context=SimpleNamespace(params={
+        "arguments": {"query": "valid query", "unrecognized": "must fail closed"},
+    }))
+
+    with pytest.raises(ToolError):
+        handler("valid query", ctx=ctx)
+
+    assert service.calls == []

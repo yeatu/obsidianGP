@@ -319,6 +319,10 @@ def build_search_vault_handler(
     the already-created SearchVaultService and its one pinned SnapshotRef without
     duplicating validation or response projection.
     """
+    from mcp.server.mcpserver.context import Context
+    from mcp.server.mcpserver.exceptions import ToolError
+    from .tools import _SEARCH_FIELDS, _reject_unknown_arguments
+
     tool = SearchVaultTool(search_service, snapshot)
 
     def search_vault(
@@ -330,6 +334,8 @@ def build_search_vault_handler(
         budget_tokens: int = 3000,
         known: list[KnownVersionInput] | None = None,
         focus: list[FocusInput] | None = None,
+        *,
+        ctx: Context,
     ) -> dict[str, Any]:
         arguments: dict[str, Any] = {
             "query": query,
@@ -347,7 +353,11 @@ def build_search_vault_handler(
             arguments["known"] = known
         if focus is not None:
             arguments["focus"] = focus
-        return tool.handle(arguments)
+        _reject_unknown_arguments(ctx, _SEARCH_FIELDS)
+        try:
+            return tool.handle(arguments)
+        except SearchVaultToolError as exc:
+            raise ToolError(exc.code) from exc
 
     return search_vault
 
