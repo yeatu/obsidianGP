@@ -112,12 +112,15 @@ def _event_body_envelope(request: OpenedIssueRequest) -> Mapping[str, object] | 
 def _bind_status_to_event(
     status: Mapping[str, object],
     request: OpenedIssueRequest,
+    worker_commit_sha: str,
 ) -> None:
     """Refuse to publish a valid status unless it belongs to this exact Issue event."""
     if status["issue_number"] != request.issue_number:
         raise ValueError("worker status Issue number differs from the opened event")
     if status["request_body_sha256"] != "sha256:" + request.body_sha256:
         raise ValueError("worker status body digest differs from the opened event")
+    if status["worker_commit_sha"] != worker_commit_sha:
+        raise ValueError("worker status commit differs from the executing GitHub Actions commit")
 
     envelope = _event_body_envelope(request)
     version = status["status_schema_version"]
@@ -250,7 +253,7 @@ def handle_opened_event(payload: Mapping[str, object], *, event_name: str, actio
         request.issue_number, snapshot=snapshot, worker_commit_sha=worker_commit_sha
     )
     mapping = _safe_status_mapping(status)
-    _bind_status_to_event(mapping, request)
+    _bind_status_to_event(mapping, request, worker_commit_sha)
     state = mapping["transport_status"]
     projection = None
     if state == "COMPLETED" and response_projection is not None:
