@@ -115,7 +115,7 @@ def run_case(spec, snapshot, runtime, second_runtime):
             scope="node",
         ),),
     )
-    if not integrated.source_reads or integrated.source_reads[0].status != "ok":
+    if not integrated.source_reads or integrated.source_reads[0].get("status") != "ok":
         raise PilotFailure(spec["label"] + ": E3 pipeline source read failed")
     pack = integrated.context_pack
     if pack.get("status") not in {"ok", "budget_limited"}:
@@ -146,7 +146,7 @@ def run_case(spec, snapshot, runtime, second_runtime):
         "document_bytes": len(document["raw_text"].encode("utf-8")),
         "node_hash_verified": True,
         "document_hash_verified": True,
-        "pipeline_read_status": integrated.source_reads[0].status,
+        "pipeline_read_status": integrated.source_reads[0]["status"],
         "context_pack_status": pack["status"],
         "included": len(pack.get("Included", [])),
         "deferred": len(pack.get("Deferred", [])),
