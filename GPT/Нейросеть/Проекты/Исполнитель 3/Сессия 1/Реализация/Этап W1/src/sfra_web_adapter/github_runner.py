@@ -19,6 +19,7 @@ from .github_worker import GitHubW1Execution, handle_github_issue_opened_event
 _REPOSITORY = "yeatu/obsidianGP"
 _SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 _POSITIVE_INT_RE = re.compile(r"^[1-9][0-9]{0,17}$")
+_MAX_EVENT_BYTES = 1024 * 1024
 
 
 class WorkerEntrypointError(RuntimeError):
@@ -63,6 +64,7 @@ def execute_from_environment(
 
     repository = _required(environ, "GITHUB_REPOSITORY")
     event_name = _required(environ, "GITHUB_EVENT_NAME")
+    event_ref = _required(environ, "GITHUB_REF")
     action = _required(environ, "GITHUB_EVENT_ACTION")
     source_sha = _required(environ, "GITHUB_SHA")
     event_path_value = _required(environ, "GITHUB_EVENT_PATH")
@@ -76,6 +78,8 @@ def execute_from_environment(
         raise WorkerEntrypointError("GITHUB_REPOSITORY is not the approved repository")
     if event_name != "issues" or action != "opened":
         raise WorkerEntrypointError("Only issues.opened events are supported")
+    if event_ref != "refs/heads/main":
+        raise WorkerEntrypointError("GITHUB_REF must identify the approved default branch main")
     if _SHA_RE.fullmatch(source_sha) is None:
         raise WorkerEntrypointError("GITHUB_SHA must be a lowercase 40-character commit SHA")
 
@@ -83,10 +87,15 @@ def execute_from_environment(
     if event_path.is_symlink() or not event_path.is_file():
         raise WorkerEntrypointError("GitHub event payload file is unavailable")
     try:
-        with event_path.open("r", encoding="utf-8") as stream:
-            payload = json.load(stream)
+        with event_path.open("rb") as stream:
+            raw_event = stream.read(_MAX_EVENT_BYTES + 1)
+        if len(raw_event) > _MAX_EVENT_BYTES:
+            raise WorkerEntrypointError("GitHub event payload exceeds the 1 MiB limit")
+        payload = json.loads(raw_event.decode("utf-8", errors="strict"))
+    except WorkerEntrypointError:
+        raise
     except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
-        raise WorkerEntrypointError("GitHub event payload is not valid JSON") from exc
+        raise WorkerEntrypointError("GitHub event payload is not valid bounded UTF-8 JSON") from exc
     if not isinstance(payload, Mapping):
         raise WorkerEntrypointError("GitHub event payload must be a JSON object")
 
