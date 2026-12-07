@@ -16,12 +16,13 @@ _SAFE_DIAGNOSTIC_CODES = frozenset({
     "snapshot_mismatch", "document_hash_mismatch", "snapshot_generation_mismatch",
     "source_unavailable", "integrity_error", "dependency_missing",
     "dependency_unresolved", "search_incomplete", "retrieval_error",
+    "source_reader_error", "search_result_truncated",
 })
 _SAFE_BUSINESS_STATUSES = frozenset({
     "ok", "stale", "stale_source", "ambiguous", "deleted", "not_found",
     "invalid_request", "source_unavailable", "integrity_error", "budget_exceeded",
     "snapshot_mismatch", "complete", "partial", "empty", "error",
-    "budget_limited", "failed",
+    "budget_limited", "failed", "integrity_warning",
 })
 _SCOPES = frozenset({"node", "parent", "neighbors", "document"})
 
@@ -124,7 +125,9 @@ class SafeResultProjector:
         )
         return SafeResultProjection(
             operation="search_vault",
-            business_status=_safe_status(pack.get("Status")),
+            business_status=_safe_status(
+                pack.get("status") if "status" in pack else pack.get("Status")
+            ),
             scope=None,
             counts=MappingProxyType(counts),
             diagnostic_codes=codes,
