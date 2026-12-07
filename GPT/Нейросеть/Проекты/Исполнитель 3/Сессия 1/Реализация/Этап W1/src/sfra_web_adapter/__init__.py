@@ -32,3 +32,7 @@ __all__ += [
     "project_search_result",
     "validate_content_response_projection",
 ]
+
+from .composition import EphemeralW1Composition, build_ephemeral_w1_composition
+
+__all__ += ["EphemeralW1Composition", "build_ephemeral_w1_composition"]
