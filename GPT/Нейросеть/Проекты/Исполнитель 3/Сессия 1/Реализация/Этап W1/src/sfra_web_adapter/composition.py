@@ -64,14 +64,13 @@ class _CapturingReadSourceApplication:
 
 @dataclass(frozen=True, slots=True)
 class EphemeralW1Composition:
-    """One Issue-run composition; never share it concurrently across requests."""
+    """One runner-level composition; process Issues sequentially, never concurrently."""
 
     snapshot_build: Any
     worker: Any
     worker_commit_sha: str
     _search_capture: Any
     _read_capture: Any
-    _run_state: dict[str, bool]
 
     @property
     def snapshot(self) -> Any:
@@ -79,10 +78,7 @@ class EphemeralW1Composition:
         return self.snapshot_build.snapshot
 
     def run(self, issue_number: int) -> Any:
-        """Run exactly one Issue through the V2.2 core on this V1 SnapshotRef."""
-        if self._run_state.get("used", False):
-            raise RuntimeError("EphemeralW1Composition is single-use; create one per Issue")
-        self._run_state["used"] = True
+        """Run one Issue sequentially through the V2.2 core on this pinned snapshot."""
         return self.worker.run(
             issue_number,
             snapshot=self.snapshot.ref,
@@ -93,8 +89,6 @@ class EphemeralW1Composition:
         """Build the separate bounded W1 source-content projection."""
         from .content_response import project_read_source_result, project_search_result
 
-        if not self._run_state.get("used", False):
-            raise RuntimeError("Run one Issue before projecting its W1 response")
         if operation == "search_vault":
             return project_search_result(self._search_capture.last_result)
         if operation == "read_source":
@@ -204,7 +198,6 @@ def build_ephemeral_w1_composition(
         worker_commit_sha=worker_commit_sha,
         _search_capture=search_capture,
         _read_capture=read_capture,
-        _run_state={},
     )
 
 
