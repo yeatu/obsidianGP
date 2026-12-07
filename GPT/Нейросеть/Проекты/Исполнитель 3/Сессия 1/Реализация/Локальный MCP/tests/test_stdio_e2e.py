@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
-import io
+import tempfile
 import json
 import os
 from pathlib import Path
@@ -129,7 +129,7 @@ def test_stdio_search_then_read_source_uses_one_snapshot_and_changes_no_checkout
 
     before_vault = tree_fingerprint(vault_git_root)
     before_sidecar = tree_fingerprint(sidecar_root)
-    stderr_capture = io.StringIO()
+    stderr_capture = tempfile.TemporaryFile(mode="w+t")
 
     async def exercise_stdio() -> tuple[dict, dict]:
         params = StdioServerParameters(
@@ -183,6 +183,8 @@ def test_stdio_search_then_read_source_uses_one_snapshot_and_changes_no_checkout
 
     assert tree_fingerprint(vault_git_root) == before_vault
     assert tree_fingerprint(sidecar_root) == before_sidecar
-    stderr_text = stderr_capture.getvalue()
+    stderr_capture.seek(0)
+    stderr_text = stderr_capture.read()
+    stderr_capture.close()
     assert SOURCE_MARKER not in stderr_text
     assert QUERY not in stderr_text
