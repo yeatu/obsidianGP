@@ -311,9 +311,11 @@ if __name__ == "__main__":
         print(json.dumps({"status": "failed", "reason": str(exc)}, ensure_ascii=False))
         raise SystemExit(1)
     except Exception as exc:
-        safe_reason = str(exc) if type(exc).__name__ == "EphemeralSnapshotError" else None
         payload = {"status": "failed", "error_type": type(exc).__name__}
-        if safe_reason:
-            payload["reason"] = safe_reason
+        if type(exc).__name__ == "EphemeralSnapshotError":
+            payload["reason"] = str(exc)
+            cause = exc.__cause__
+            if cause is not None:
+                payload["cause_type"] = type(cause).__name__
         print(json.dumps(payload, ensure_ascii=False))
         raise SystemExit(1)
