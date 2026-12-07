@@ -459,3 +459,212 @@ def test_active_cloud_handle_fails_closed_after_materialized_source_tamper(tmp_p
 
     with pytest.raises(CloudQueryBindingError):
         handle.verify_current()
+
+
+def test_cloud_worker_rejects_wrong_snapshot_tuple_before_any_source_read(tmp_path):
+    context = _active_cloud_context(tmp_path)
+    handle = context["handle"]
+    api = PublicE1SourceAPI()
+    _, search_app, read_app = _pipeline(handle, api)
+    issue_reader = MutableIssueReader()
+    worker = CoreWorkerPort(IssueWorkerCore(
+        issue_reader=issue_reader,
+        status_store=InMemoryTransportStatusStore(),
+        search_application=search_app,
+        read_source_application=read_app,
+    ))
+    comments = InMemoryComments()
+    wrong_snapshot_id = "sha256:" + "0" * 64
+    body = _v2_body(
+        wrong_snapshot_id,
+        "8f2f5b1e-6ab7-4a9e-9c2b-c0c9846c7d16",
+        "search_vault",
+        {"query": "dragon treaty"},
+    )
+    issue_reader.bodies[703] = body
+
+    outcome = handle_opened_event(
+        _event(703, body),
+        event_name="issues",
+        action="opened",
+        comments=comments,
+        worker=worker,
+        snapshot=handle,
+        worker_commit_sha=WORKER_SHA,
+    )
+
+    assert outcome == "REJECTED"
+    status = _status_from_comment(comments.items[-1]["body"])
+    assert status["transport_status"] == "REJECTED"
+    assert status["error_code"] == "snapshot_mismatch"
+    assert status["snapshot_id"] == wrong_snapshot_id
+    assert status["result"] is None
+    assert search_app.last_result is None
+    assert api.scope_calls == 0
+    assert SOURCE_TEXT not in str(comments.items)
+
+
+def test_cloud_worker_rejects_read_after_source_workspace_tamper_without_fragments(tmp_path):
+    context = _active_cloud_context(tmp_path)
+    handle = context["handle"]
+    api = PublicE1SourceAPI()
+    _, search_app, read_app = _pipeline(handle, api)
+    issue_reader = MutableIssueReader()
+    worker = CoreWorkerPort(IssueWorkerCore(
+        issue_reader=issue_reader,
+        status_store=InMemoryTransportStatusStore(),
+        search_application=search_app,
+        read_source_application=read_app,
+    ))
+    comments = InMemoryComments()
+
+    search_body = _v2_body(
+        handle.snapshot_id,
+        "9f2f5b1e-6ab7-4a9e-9c2b-c0c9846c7d17",
+        "search_vault",
+        {"query": "dragon treaty", "budget_tokens": 2400},
+    )
+    issue_reader.bodies[704] = search_body
+    assert handle_opened_event(
+        _event(704, search_body), event_name="issues", action="opened",
+        comments=comments, worker=worker, snapshot=handle,
+        worker_commit_sha=WORKER_SHA,
+    ) == "COMPLETED"
+    candidate = search_app.last_result.search.batch.candidates[0]
+    previous_scope_calls = api.scope_calls
+
+    # Mutate only the disposable materialized workspace after its query handle
+    # has been issued. The request must fail before E1 returns source fragments.
+    (context["materialized"].source_root / "policy.md").write_text(
+        "Tampered cloud source must never be returned.\\n", encoding="utf-8"
+    )
+    read_body = _v2_body(
+        handle.snapshot_id,
+        "af2f5b1e-6ab7-4a9e-9c2b-c0c9846c7d18",
+        "read_source",
+        {
+            "node_id": candidate.node_id,
+            "expected_hash": candidate.content_hash,
+            "scope": "node",
+            "budget_tokens": 1200,
+        },
+    )
+    issue_reader.bodies[705] = read_body
+
+    outcome = handle_opened_event(
+        _event(705, read_body), event_name="issues", action="opened",
+        comments=comments, worker=worker, snapshot=handle,
+        worker_commit_sha=WORKER_SHA,
+    )
+
+    assert outcome in {"REJECTED", "FAILED"}
+    status = _status_from_comment(comments.items[-1]["body"])
+    assert status["transport_status"] in {"REJECTED", "FAILED"}
+    assert status["result"] is None
+    assert api.scope_calls == previous_scope_calls
+    assert "Tampered cloud source" not in str(comments.items)
+    assert SOURCE_TEXT not in str(comments.items)
+    with pytest.raises(CloudQueryBindingError):
+        handle.verify_current()
+
+
+def test_catalogue_switch_during_e1_read_prevents_partial_source_result(tmp_path):
+    context = _active_cloud_context(tmp_path)
+    handle = context["handle"]
+    catalogue = context["catalogue"]
+
+    class SwitchingE1SourceAPI(PublicE1SourceAPI):
+        switch_on_next_read = False
+
+        def read_source_scope(
+            self, db_path, vault_root, node_id, expected_hash, *,
+            scope, snapshot_id,
+        ):
+            response = super().read_source_scope(
+                db_path, vault_root, node_id, expected_hash,
+                scope=scope, snapshot_id=snapshot_id,
+            )
+            if self.switch_on_next_read:
+                self.switch_on_next_read = False
+                alternate = build_cloud_snapshot_v2(CloudSnapshotManifestV1(
+                    source_revision=GitCommitSourceRevision("d" * 40),
+                    source_bundle=ImmutableObjectVersion(
+                        key="synthetic/during-read/source.zip",
+                        version_id="during-read-source-v1",
+                        sha256="sha256:" + "4" * 64,
+                        byte_size=1,
+                    ),
+                    index_bundle=ImmutableObjectVersion(
+                        key="synthetic/during-read/index.zip",
+                        version_id="during-read-index-v1",
+                        sha256="sha256:" + "5" * 64,
+                        byte_size=1,
+                    ),
+                    indexer_identity=INDEXER,
+                    sqlite_schema_identity=SQLITE_SCHEMA,
+                )).ref
+                catalogue.stage(alternate)
+                catalogue.mark_verified(alternate.snapshot_id)
+                state = catalogue.read_state()
+                catalogue.activate(
+                    alternate.snapshot_id,
+                    expected_generation=state.generation,
+                    expected_active_snapshot_id=handle.snapshot_id,
+                )
+            return response
+
+    api = SwitchingE1SourceAPI()
+    _, search_app, read_app = _pipeline(handle, api)
+    issue_reader = MutableIssueReader()
+    worker = CoreWorkerPort(IssueWorkerCore(
+        issue_reader=issue_reader,
+        status_store=InMemoryTransportStatusStore(),
+        search_application=search_app,
+        read_source_application=read_app,
+    ))
+    comments = InMemoryComments()
+
+    search_body = _v2_body(
+        handle.snapshot_id,
+        "bf2f5b1e-6ab7-4a9e-9c2b-c0c9846c7d19",
+        "search_vault",
+        {"query": "dragon treaty", "budget_tokens": 2400},
+    )
+    issue_reader.bodies[706] = search_body
+    assert handle_opened_event(
+        _event(706, search_body), event_name="issues", action="opened",
+        comments=comments, worker=worker, snapshot=handle,
+        worker_commit_sha=WORKER_SHA,
+    ) == "COMPLETED"
+    candidate = search_app.last_result.search.batch.candidates[0]
+
+    api.switch_on_next_read = True
+    read_body = _v2_body(
+        handle.snapshot_id,
+        "cf2f5b1e-6ab7-4a9e-9c2b-c0c9846c7d20",
+        "read_source",
+        {
+            "node_id": candidate.node_id,
+            "expected_hash": candidate.content_hash,
+            "scope": "node",
+            "budget_tokens": 1200,
+        },
+    )
+    issue_reader.bodies[707] = read_body
+
+    outcome = handle_opened_event(
+        _event(707, read_body), event_name="issues", action="opened",
+        comments=comments, worker=worker, snapshot=handle,
+        worker_commit_sha=WORKER_SHA,
+    )
+
+    assert outcome == "FAILED"
+    status = _status_from_comment(comments.items[-1]["body"])
+    assert status["transport_status"] == "FAILED"
+    assert status["result"] is None
+    assert status["error_code"] == "application_service_failed"
+    assert SOURCE_TEXT not in str(comments.items)
+    assert str(context["materialized"].source_root) not in str(comments.items)
+    assert catalogue.read_state().active_snapshot_id != handle.snapshot_id
+    with pytest.raises(CloudQueryBindingError):
+        handle.verify_current()
