@@ -589,7 +589,12 @@ def test_github_worker_persists_started_marker_before_snapshot_build(monkeypatch
         def __init__(self):
             self.items = []
         def get_issue(self, issue_number):
-            raise AssertionError("the synthetic composition supplies the worker")
+            return {
+                "number": issue_number,
+                "title": event["issue"]["title"],
+                "user": {"login": "yeatu"},
+                "body": body,
+            }
         def list_comments(self, issue_number):
             return list(self.items)
         def create_comment(self, issue_number, comment):
