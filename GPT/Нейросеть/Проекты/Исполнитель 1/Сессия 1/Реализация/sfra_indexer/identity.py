@@ -86,6 +86,47 @@ def deterministic_node_id(source_identity: str, node: StructuralNode) -> str:
     )
     return "node_" + hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
+def source_address_collision_node_id(
+    source_identity: str,
+    base_node_id: str,
+    structural_path: tuple[tuple[str, int], ...],
+) -> str:
+    """Disambiguate one repeated base address using its structural tree path."""
+    if not isinstance(base_node_id, str) or not base_node_id.startswith("node_"):
+        raise ValueError("base_node_id must be a source-address Node ID")
+    if not isinstance(structural_path, tuple) or not structural_path:
+        raise ValueError("structural_path must be a non-empty tuple")
+    normalized_path: list[dict[str, Any]] = []
+    for item in structural_path:
+        if (
+            not isinstance(item, tuple)
+            or len(item) != 2
+            or not isinstance(item[0], str)
+            or not item[0].startswith("node_")
+            or isinstance(item[1], bool)
+            or not isinstance(item[1], int)
+            or item[1] < 0
+        ):
+            raise ValueError("structural_path entries must be (Node ID, non-negative ordinal)")
+        normalized_path.append({
+            "base_node_id": item[0],
+            "same_address_sibling": item[1],
+        })
+    collision_address = {
+        "strategy": "source-address-v1-collision-v1",
+        "source_identity": source_identity,
+        "base_node_id": base_node_id,
+        "structural_path": normalized_path,
+    }
+    canonical = json.dumps(
+        collision_address,
+        ensure_ascii=False,
+        separators=(",", ":"),
+        sort_keys=True,
+    )
+    return "node_" + hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
 def source_address_node_ids(
     source_identity: str,
     document: ParsedDocument,
@@ -153,24 +194,11 @@ def source_address_node_ids(
         if base_counts[base_id] == 1:
             result[node.local_key] = base_id
             continue
-        collision_address = {
-            "strategy": "source-address-v1-collision-v1",
-            "source_identity": source_identity,
-            "base_node_id": base_id,
-            "structural_path": [
-                {"base_node_id": ancestor_id, "same_address_sibling": ordinal}
-                for ancestor_id, ordinal in structural_paths[node.local_key]
-            ],
-        }
-        canonical = json.dumps(
-            collision_address,
-            ensure_ascii=False,
-            separators=(",", ":"),
-            sort_keys=True,
+        result[node.local_key] = source_address_collision_node_id(
+            source_identity,
+            base_id,
+            structural_paths[node.local_key],
         )
-        result[node.local_key] = "node_" + hashlib.sha256(
-            canonical.encode("utf-8")
-        ).hexdigest()
 
     if len(set(result.values())) != len(result):
         raise ValueError("source-address-v1 collision disambiguation was not unique")
@@ -382,4 +410,4 @@ def build_match_plan(old_nodes: list[dict[str, Any]],
     return plan
 
 
-__all__ = ["DETERMINISTIC_NODE_ID_STRATEGY", "MatchPlan", "build_match_plan", "content_hash", "deterministic_node_id", "source_address_node_ids"]
+__all__ = ["DETERMINISTIC_NODE_ID_STRATEGY", "MatchPlan", "build_match_plan", "content_hash", "deterministic_node_id", "source_address_node_ids", "source_address_collision_node_id"]
