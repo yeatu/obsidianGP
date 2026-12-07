@@ -188,6 +188,16 @@ def test_source_address_node_id_strategy_and_namespace_are_attested_in_manifest(
     assert manifest["node_id_source_identity"] == source_identity
     assert verify_state_directory(state_dir) == manifest
 
+    # The manifest namespace is part of the logical ID derivation, not a free label.
+    manifest_path = state_dir / "state/manifest.json"
+    wrong_namespace = dict(manifest)
+    wrong_namespace["node_id_source_identity"] = "github:another/repository@main:ГП"
+    manifest_path.write_text(json.dumps(wrong_namespace), encoding="utf-8")
+    with pytest.raises(StateError, match="does not match its source address and manifest namespace"):
+        verify_state_directory(state_dir)
+
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+
     # A manifest cannot relabel a deterministic-ID snapshot as incremental UUID4.
     manifest_path = state_dir / "state/manifest.json"
     relabelled = dict(manifest)
