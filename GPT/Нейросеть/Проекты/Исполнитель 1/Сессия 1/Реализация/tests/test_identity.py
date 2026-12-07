@@ -648,3 +648,49 @@ def test_source_address_ids_disambiguate_repeated_identical_fragments_by_span(tm
     assert rows[0]["line_start"] != rows[1]["line_start"]
     assert rows[0]["byte_start"] != rows[1]["byte_start"]
     assert all(len(row["node_id"]) == 69 for row in rows)
+
+
+def test_source_address_strategy_indexes_multiple_documents_in_one_fresh_index(tmp_path):
+    vault = tmp_path / "vault"
+    nested = vault / "nested"
+    nested.mkdir(parents=True)
+    (vault / "first.md").write_text(
+        "# First\n\nFirst source paragraph.\n", encoding="utf-8"
+    )
+    (nested / "second.md").write_text(
+        "# Second\n\nSecond source paragraph.\n", encoding="utf-8"
+    )
+    source_identity = "github:yeatu/obsidianGP@main:ГП"
+
+    first = index_vault(
+        vault,
+        tmp_path / "runner-one",
+        node_id_strategy="source-address-v1",
+        source_identity=source_identity,
+    )
+    second = index_vault(
+        vault,
+        tmp_path / "runner-two",
+        node_id_strategy="source-address-v1",
+        source_identity=source_identity,
+    )
+
+    assert first.documents_seen == 2
+    assert first.documents_indexed == 2
+    assert first.documents_skipped == 0
+    assert second.documents_indexed == 2
+    assert _node_address_rows(first) == _node_address_rows(second)
+
+    with open_db(first) as connection:
+        paths = [
+            row[0] for row in connection.execute(
+                "SELECT source_path FROM documents ORDER BY source_path"
+            ).fetchall()
+        ]
+        node_ids = [
+            row[0] for row in connection.execute(
+                "SELECT node_id FROM structural_nodes"
+            ).fetchall()
+        ]
+    assert paths == ["first.md", "nested/second.md"]
+    assert len(node_ids) == len(set(node_ids))
