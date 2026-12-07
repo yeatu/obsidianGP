@@ -6,6 +6,7 @@ on:
       - c1/issue-124-cloud-lifecycle-conformance
     paths:
       - "GPT/Нейросеть/Проекты/Исполнитель 3/Сессия 1/Реализация/Этап В1/tests/test_cloud_snapshot_lifecycle.py"
+      - "GPT/Нейросеть/Проекты/Исполнитель 3/Сессия 1/Реализация/Этап В1/tests/test_cloud_snapshot_binding.py"
       - ".github/workflows/sfra-e3-cloud-lifecycle-tests.yml"
   pull_request:
     branches:
@@ -56,4 +57,4 @@ jobs:
         run: |
           set -euo pipefail
           E3_DIR="GPT/Нейросеть/Проекты/Исполнитель 3/Сессия 1/Реализация/Этап В1"
-          python -m pytest -q "$E3_DIR/tests/test_cloud_snapshot_lifecycle.py"
+          python -m pytest -q "$E3_DIR/tests/test_cloud_snapshot_lifecycle.py" "$E3_DIR/tests/test_cloud_snapshot_binding.py"
