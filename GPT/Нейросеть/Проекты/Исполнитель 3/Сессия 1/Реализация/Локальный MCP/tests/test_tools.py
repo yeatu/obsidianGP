@@ -9,12 +9,35 @@ from mcp.server.context import ServerRequestContext
 from mcp.server.mcpserver.context import Context
 from mcp.server.mcpserver.exceptions import ToolError
 
-from sfra_mcp_server.tools import register_tool_slots
+from sfra_context_builder import SnapshotRef
+from sfra_context_integrations import ApplicationServiceError
+from sfra_mcp_server.search_vault import build_search_vault_handler
+from sfra_mcp_server.read_source import build_read_source_handler
+from sfra_mcp_server.tools import register_tool_handlers
+
+
+SNAPSHOT = SnapshotRef("a" * 40, "b" * 40, "sha256:" + "c" * 64)
+
+
+class FakeSearchService:
+    def search(self, request, *, source_reads=()):
+        raise ApplicationServiceError("fixture_search_error", "safe fixture failure")
+
+
+class FakeReadSourceService:
+    pinned_snapshot = SNAPSHOT
+
+    def read(self, request):
+        raise ApplicationServiceError("fixture_read_error", "safe fixture failure")
 
 
 def _server() -> MCPServer:
     server = MCPServer("SFRA schema fixture")
-    register_tool_slots(server)
+    register_tool_handlers(
+        server,
+        search_handler=build_search_vault_handler(FakeSearchService(), SNAPSHOT),
+        read_source_handler=build_read_source_handler(FakeReadSourceService(), SNAPSHOT),
+    )
     return server
 
 
@@ -139,9 +162,9 @@ def test_search_rejects_invalid_or_unknown_arguments_before_handler_work(
         _invoke(server, "search_vault", arguments)
 
 
-def test_search_valid_request_reaches_only_fail_closed_placeholder() -> None:
+def test_search_valid_request_delegates_to_the_composed_service() -> None:
     server = _server()
-    with pytest.raises(ToolError, match="Issue #39"):
+    with pytest.raises(ToolError, match="fixture_search_error"):
         _invoke(server, "search_vault", {"query": "fixture"})
 
 
@@ -221,7 +244,7 @@ def test_read_source_rejects_invalid_or_unknown_arguments_before_handler_work(
         _invoke(server, "read_source", arguments)
 
 
-def test_read_source_requires_snapshot_and_keeps_handler_disabled() -> None:
+def test_read_source_requires_snapshot_then_delegates_to_the_composed_service() -> None:
     server = _server()
     with pytest.raises(ToolError):
         _invoke(
@@ -234,7 +257,7 @@ def test_read_source_requires_snapshot_and_keeps_handler_disabled() -> None:
             },
         )
 
-    with pytest.raises(ToolError, match="Issue #40"):
+    with pytest.raises(ToolError, match="fixture_read_error"):
         _invoke(
             server,
             "read_source",
