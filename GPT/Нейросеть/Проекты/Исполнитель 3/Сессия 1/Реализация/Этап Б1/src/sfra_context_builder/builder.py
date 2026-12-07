@@ -15,7 +15,7 @@ from .budget import (
 from .coverage import build_coverage, focus_matches
 from .dependencies import DependencyGroup, build_dependency_groups
 from .integrity import content_hash
-from .models import DependencyResolver, RetrievalCandidate, SearchBatch, SearchRequest, SnapshotRef, TokenCounterProtocol
+from .models import DependencyResolver, RetrievalCandidate, SearchBatch, SearchRequest, SnapshotIdentity, TokenCounterProtocol
 from .ranking import rank_key
 from .validation import ContractValidationError, parse_candidate, parse_search_batch, parse_search_request, validate_context_pack
 
@@ -32,7 +32,7 @@ class ContextBuilder:
         batch: Mapping[str, Any] | SearchBatch,
         dependency_resolver: DependencyResolver | None = None,
         *,
-        snapshot: SnapshotRef | None = None,
+        snapshot: SnapshotIdentity | None = None,
     ) -> dict[str, Any]:
         normalized_request = (
             request if isinstance(request, SearchRequest) else parse_search_request(request)

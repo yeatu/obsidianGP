@@ -36,10 +36,12 @@ pack = builder.build(request_json, search_batch_json)
 Для разрешения отсутствующих обязательных узлов передаётся объект с методом:
 
 ```python
-resolve_node(node_id: str, snapshot: SnapshotRef) -> Mapping | None
+resolve_node(node_id: str, snapshot: SnapshotIdentity) -> Mapping | None
 ```
 
 При использовании resolver параметр `snapshot` обязателен. Resolver должен читать только закреплённую пару source/sidecar commit. Ядро не открывает SQLite и не выбирает ветки само.
+
+`SnapshotIdentity` — минимальный B1 Protocol с единственным полем `snapshot_id: str`. Существующий `SnapshotRef` v1 соответствует ему без изменения своих полей и правил проверки; v2-shaped identity может передаваться структурно без импорта E3-типа. Protocol нужен только для точной передачи идентичности: он не подтверждает проверку snapshot и не даёт права читать источник.
 
 ## Границы Б1
 

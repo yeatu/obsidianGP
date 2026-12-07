@@ -19,6 +19,11 @@ class FakeResolver:
         return self.values.get(node_id)
 
 
+class V2SnapshotIdentity:
+    def __init__(self, snapshot_id: str):
+        self.snapshot_id = snapshot_id
+
+
 def candidate(raw):
     return parse_candidate(raw, original_order=0)
 
@@ -106,3 +111,24 @@ def test_document_generation_mismatch_marks_dependency_unresolved():
         diagnostics=[],
     )
     assert groups[0].has_unresolved
+
+
+def test_required_chain_passes_v2_snapshot_identity_unchanged():
+    a = make_candidate("A", "node A", required_with=["B"])
+    b = make_candidate("B", "node B")
+    resolver = FakeResolver({"B": b})
+    snapshot = V2SnapshotIdentity("cloud-snapshot:v2:" + "a" * 64)
+
+    groups, all_candidates, rejected = build_dependency_groups(
+        [candidate(a)],
+        resolver=resolver,
+        snapshot=snapshot,
+        verify_resolved_hash=lambda item: content_hash(item.raw_text) == item.content_hash,
+        diagnostics=[],
+    )
+
+    assert resolver.seen_snapshot is snapshot
+    assert resolver.seen_snapshot.snapshot_id == "cloud-snapshot:v2:" + "a" * 64
+    assert resolver.calls == ["B"]
+    assert {item.node_id for item in groups[0].members} == {"A", "B"}
+    assert rejected == 0

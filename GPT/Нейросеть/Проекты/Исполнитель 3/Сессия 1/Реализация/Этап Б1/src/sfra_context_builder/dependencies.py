@@ -7,7 +7,7 @@ from collections import defaultdict
 from dataclasses import dataclass
 from typing import Callable, Mapping, Sequence
 
-from .models import DependencyResolver, RetrievalCandidate, SnapshotRef
+from .models import DependencyResolver, RetrievalCandidate, SnapshotIdentity
 from .ranking import rank_key
 from .validation import ContractValidationError, parse_candidate
 
@@ -73,7 +73,7 @@ def build_dependency_groups(
     candidates: Sequence[RetrievalCandidate],
     *,
     resolver: DependencyResolver | None,
-    snapshot: SnapshotRef | None,
+    snapshot: SnapshotIdentity | None,
     verify_resolved_hash: Callable[[RetrievalCandidate], bool],
     diagnostics: list[dict[str, object]],
 ) -> tuple[list[DependencyGroup], list[RetrievalCandidate], int]:
