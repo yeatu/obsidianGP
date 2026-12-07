@@ -1,14 +1,45 @@
 from __future__ import annotations
 
+import asyncio
+import json
 from pathlib import Path
 import subprocess
 
-from sfra_context_integrations import SearchVaultService
-from sfra_context_builder import parse_search_request
-from sfra_context_integrations import ReadSourceRequest, ReadSourceService
+from mcp.server import MCPServer
+from mcp.server.context import ServerRequestContext
+from mcp.server.mcpserver.context import Context
+from sfra_context_integrations import SearchVaultService, ReadSourceService
 from sfra_indexer import create_state_snapshot, index_vault
 from sfra_mcp_server.composition import build_application_services
 from sfra_mcp_server.config import ServerConfig
+from sfra_mcp_server.tools import register_tool_handlers
+
+
+def _call_mcp_tool(server: MCPServer, name: str, arguments: dict) -> dict:
+    request_context = ServerRequestContext(
+        session=None,
+        lifespan_context={},
+        protocol_version="2025-03-26",
+        method="tools/call",
+        params={"name": name, "arguments": arguments},
+        request_id=f"fixture-{name}",
+    )
+    context = Context(request_context=request_context, mcp_server=server)
+    result = asyncio.run(server.call_tool(name, arguments, context))
+    payload = result.model_dump(by_alias=True) if hasattr(result, "model_dump") else {}
+    structured = payload.get("structuredContent") or payload.get("structured_content")
+    if isinstance(structured, dict):
+        return structured
+    for item in payload.get("content", []):
+        text = item.get("text") if isinstance(item, dict) else getattr(item, "text", None)
+        if isinstance(text, str):
+            try:
+                decoded = json.loads(text)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(decoded, dict):
+                return decoded
+    raise AssertionError("MCP tool call did not return a structured JSON object")
 
 
 def run_git(root: Path, *args: str) -> str:
@@ -94,28 +125,33 @@ def test_real_fixture_binds_and_composes_one_verified_search_snapshot(
     manifest_before = manifest_path.read_bytes()
     source_before = source_path.read_bytes()
 
-    search_result = services.search_vault.search(parse_search_request({
+    server = MCPServer("SFRA runtime E2E fixture")
+    register_tool_handlers(server, services)
+
+    search_result = _call_mcp_tool(server, "search_vault", {
         "query": "Synthetic SFRA integration fixture",
         "task": "local MCP runtime conformance",
         "budget_tokens": 2000,
-    }))
-    assert search_result.snapshot == services.snapshot
-    assert search_result.context_pack["Included"]
-    hit = search_result.context_pack["Included"][0]
+    })
+    assert search_result["schema_version"] == "sfra.search_vault.v1"
+    assert search_result["snapshot"]["snapshot_id"] == services.snapshot.snapshot_id
+    assert search_result["context_pack"]["Included"]
+    hit = search_result["context_pack"]["Included"][0]
 
-    read_result = services.read_source.read(ReadSourceRequest(
-        node_id=hit["node_id"],
-        expected_hash=hit["content_hash"],
-        scope="node",
-        snapshot=services.snapshot,
-    ))
-    assert read_result.status == "ok"
-    assert read_result.snapshot == search_result.snapshot
-    assert read_result.snapshot_id == search_result.snapshot.snapshot_id
-    assert read_result.fragments
-    assert read_result.fragments[0].node_id == hit["node_id"]
-    assert read_result.fragments[0].content_hash == hit["content_hash"]
-    assert read_result.fragments[0].raw_text == hit["raw_text"]
+    read_result = _call_mcp_tool(server, "read_source", {
+        "node_id": hit["node_id"],
+        "expected_hash": hit["content_hash"],
+        "scope": "node",
+        "snapshot": search_result["snapshot"],
+    })
+    assert read_result["status"] == "ok"
+    assert read_result["snapshot"]["snapshot_id"] == search_result["snapshot"]["snapshot_id"]
+    assert read_result["requested"]["node_id"] == hit["node_id"]
+    assert read_result["requested"]["expected_hash"] == hit["content_hash"]
+    assert read_result["fragments"]
+    assert read_result["fragments"][0]["node_id"] == hit["node_id"]
+    assert read_result["fragments"][0]["content_hash"] == hit["content_hash"]
+    assert read_result["fragments"][0]["raw_text"] == hit["raw_text"]
 
     # Both operations are read-only over the disposable fixture checkout.
     assert source_path.read_bytes() == source_before
