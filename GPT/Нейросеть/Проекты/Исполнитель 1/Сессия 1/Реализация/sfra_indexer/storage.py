@@ -339,6 +339,12 @@ def save_parsed_document(
     source_size_bytes = len(document.raw_text.encode("utf-8"))
 
     with connection:
+        if node_id_strategy == "source-address-v1":
+            any_existing_document = connection.execute(
+                "SELECT 1 FROM documents LIMIT 1"
+            ).fetchone()
+            if any_existing_document is not None:
+                raise ValueError("source-address-v1 is valid only for a fresh E1 index")
         existing_doc = connection.execute(
             """SELECT document_pk, generation FROM documents
                WHERE source_path = ?""",

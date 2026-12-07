@@ -578,3 +578,34 @@ def test_source_address_id_changes_when_an_unchanged_fragment_moves(tmp_path):
     assert original["node_id"] != moved["node_id"]
     assert original["line_start"] != moved["line_start"]
     assert original["byte_start"] != moved["byte_start"]
+
+
+
+def test_source_address_save_api_rejects_any_existing_incremental_database(tmp_path):
+    import pytest
+    from sfra_indexer import parse_markdown, save_parsed_document
+
+    vault = tmp_path / "vault"
+    vault.mkdir()
+    (vault / "existing.md").write_text("Existing UUID-backed content.\n", encoding="utf-8")
+    index_dir = tmp_path / "mixed-index"
+    index_vault(vault, index_dir)
+
+    connection = connect_database(index_dir / "structure.sqlite3")
+    try:
+        parsed = parse_markdown("New source-address content.\n", "new.md")
+        with pytest.raises(ValueError, match="fresh E1 index"):
+            save_parsed_document(
+                connection,
+                parsed,
+                node_id_strategy="source-address-v1",
+                source_identity="github:yeatu/obsidianGP@main:ГП",
+            )
+        document_paths = [
+            row[0] for row in connection.execute(
+                "SELECT source_path FROM documents ORDER BY source_path"
+            ).fetchall()
+        ]
+        assert document_paths == ["existing.md"]
+    finally:
+        connection.close()
