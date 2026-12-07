@@ -104,6 +104,7 @@ def index_vault(
                 source_hash,
                 node_id_strategy=node_id_strategy,
                 source_identity=source_identity,
+                fresh_index=(node_id_strategy == "source-address-v1"),
             )
             documents_indexed += 1
             nodes_saved += sum(1 for _ in parsed.iter_nodes())
