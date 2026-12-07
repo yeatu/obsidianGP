@@ -117,10 +117,23 @@ def _bind_status_to_event(
     """Refuse to publish a valid status unless it belongs to this exact Issue event."""
     if status["issue_number"] != request.issue_number:
         raise ValueError("worker status Issue number differs from the opened event")
-    if status["request_body_sha256"] != "sha256:" + request.body_sha256:
+    digest_matches_event = (
+        status["request_body_sha256"] == "sha256:" + request.body_sha256
+    )
+    body_changed_rejection = (
+        status["transport_status"] == "REJECTED"
+        and status["error_code"] == "request_body_changed"
+    )
+    if not digest_matches_event and not body_changed_rejection:
         raise ValueError("worker status body digest differs from the opened event")
     if status["worker_commit_sha"] != worker_commit_sha:
         raise ValueError("worker status commit differs from the executing GitHub Actions commit")
+
+    # The worker has re-read a different current body and intentionally rejected
+    # it. Its current-body digest is expected to differ from this webhook event;
+    # do not bind that rejection to stale event request metadata.
+    if body_changed_rejection:
+        return
 
     envelope = _event_body_envelope(request)
     version = status["status_schema_version"]
