@@ -1,0 +1,182 @@
+"""Disabled-by-default GitHub Actions entrypoint for the W1 SFRA worker.
+
+The entrypoint performs no work unless an explicit environment kill-switch is
+set. No existing workflow calls it. GitHub clients and event readers are
+injectable so every test can run without credentials or network access.
+"""
+from __future__ import annotations
+
+from collections.abc import Mapping
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+from typing import Any, Callable
+
+from .event import EventRejection, parse_opened_issue_event
+from .github_worker import GitHubW1Execution, handle_github_issue_opened_event
+
+_REPOSITORY = "yeatu/obsidianGP"
+_MAIN_REF = "refs/heads/main"
+_SHA_RE = re.compile(r"^[0-9a-f]{40}$")
+_DECIMAL_RE = re.compile(r"^[1-9][0-9]*$")
+
+
+class WorkerEntrypointDisabled(RuntimeError):
+    """The explicit W1 execution kill-switch is not enabled."""
+
+
+class WorkerEntrypointConfigurationError(RuntimeError):
+    """The Actions context is incomplete or does not match the approved source."""
+
+
+def _required(environ: Mapping[str, str], name: str) -> str:
+    value = environ.get(name)
+    if not isinstance(value, str) or not value.strip():
+        raise WorkerEntrypointConfigurationError(f"Required Actions setting is missing: {name}")
+    return value
+
+
+def _read_event_file(path: str) -> Mapping[str, object]:
+    event_path = Path(path)
+    if event_path.is_symlink() or not event_path.is_file():
+        raise WorkerEntrypointConfigurationError("GitHub event payload file is unavailable")
+    try:
+        with event_path.open("r", encoding="utf-8") as stream:
+            payload = json.load(stream)
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise WorkerEntrypointConfigurationError("GitHub event payload is invalid") from exc
+    if not isinstance(payload, Mapping):
+        raise WorkerEntrypointConfigurationError("GitHub event payload must be a JSON object")
+    return payload
+
+
+def _default_client_factory(token: str, repository: str) -> Any:
+    from .github_api import GitHubREST
+
+    return GitHubREST(token=token, repository=repository)
+
+
+def run_enabled_worker(
+    environ: Mapping[str, str],
+    *,
+    event_reader: Callable[[str], Mapping[str, object]] = _read_event_file,
+    client_factory: Callable[[str, str], Any] = _default_client_factory,
+) -> GitHubW1Execution:
+    """Run one Issue invocation only when every explicit gate is satisfied.
+
+    The kill-switch is checked before event-file access, client construction or
+    source checkout inspection. The worker/source commit is the exact SHA
+    supplied by the GitHub Issues event on the repository's default main ref.
+    A unique temp workspace is created by the existing W1 builder and removed
+    on success or failure.
+    """
+    if not isinstance(environ, Mapping):
+        raise TypeError("environ must be a mapping")
+    if environ.get("SFRA_GITHUB_WORKER_ENABLED") != "1":
+        raise WorkerEntrypointDisabled("SFRA GitHub worker is disabled")
+
+    repository = _required(environ, "GITHUB_REPOSITORY")
+    event_name = _required(environ, "GITHUB_EVENT_NAME")
+    action = _required(environ, "GITHUB_EVENT_ACTION")
+    event_path = _required(environ, "GITHUB_EVENT_PATH")
+    worker_sha = _required(environ, "GITHUB_SHA")
+    git_ref = _required(environ, "GITHUB_REF")
+    checkout_text = _required(environ, "GITHUB_WORKSPACE")
+    runner_temp_text = _required(environ, "RUNNER_TEMP")
+    run_id = _required(environ, "GITHUB_RUN_ID")
+    run_attempt = _required(environ, "GITHUB_RUN_ATTEMPT")
+    token = _required(environ, "GITHUB_TOKEN")
+
+    if repository != _REPOSITORY:
+        raise WorkerEntrypointConfigurationError("GitHub repository is not allowlisted")
+    if event_name != "issues" or action != "opened":
+        raise WorkerEntrypointConfigurationError("Only issues.opened events are supported")
+    if git_ref != _MAIN_REF:
+        raise WorkerEntrypointConfigurationError("Only the main branch event context is supported")
+    if not _SHA_RE.fullmatch(worker_sha):
+        raise WorkerEntrypointConfigurationError("GITHUB_SHA must be a lowercase 40-character commit SHA")
+    if not _DECIMAL_RE.fullmatch(run_id) or not _DECIMAL_RE.fullmatch(run_attempt):
+        raise WorkerEntrypointConfigurationError("GitHub run ID/attempt must be positive decimal values")
+
+    checkout = Path(checkout_text).expanduser()
+    runner_temp = Path(runner_temp_text).expanduser()
+    if checkout.is_symlink() or runner_temp.is_symlink():
+        raise WorkerEntrypointConfigurationError("Checkout and runner temp paths must not be symlinks")
+    try:
+        checkout = checkout.resolve(strict=True)
+        runner_temp = runner_temp.resolve(strict=True)
+    except (OSError, RuntimeError) as exc:
+        raise WorkerEntrypointConfigurationError("Checkout or runner temp path is unavailable") from exc
+    if not checkout.is_dir() or not runner_temp.is_dir():
+        raise WorkerEntrypointConfigurationError("Checkout and runner temp must be directories")
+    if runner_temp == checkout or checkout in runner_temp.parents:
+        raise WorkerEntrypointConfigurationError("RUNNER_TEMP must be outside GITHUB_WORKSPACE")
+
+    workspace = runner_temp / f"sfra-w1-{run_id}-attempt-{run_attempt}"
+    if workspace.exists() or workspace.is_symlink():
+        raise WorkerEntrypointConfigurationError("The per-run SFRA temp workspace already exists")
+
+    # Read and authenticate the exact webhook before constructing a GitHub client
+    # or touching the source checkout through the indexing composition.
+    payload = event_reader(event_path)
+    if not isinstance(payload, Mapping):
+        raise WorkerEntrypointConfigurationError("GitHub event reader returned an invalid payload")
+    parse_opened_issue_event(payload, event_name=event_name, action=action)
+
+    client = client_factory(token, repository)
+    result: GitHubW1Execution | None = None
+    try:
+        result = handle_github_issue_opened_event(
+            client=client,
+            payload=payload,
+            event_name=event_name,
+            action=action,
+            vault_git_root=str(checkout),
+            vault_root=str(checkout / "ГП"),
+            workspace_root=str(workspace),
+            source_commit_sha=worker_sha,
+            workflow_run_id=f"{run_id}.{run_attempt}",
+            worker_commit_sha=worker_sha,
+        )
+        return result
+    finally:
+        # This directory is unique to this run/attempt and was required absent
+        # above. Never follow or remove a substituted symlink.
+        if workspace.is_symlink():
+            raise WorkerEntrypointConfigurationError("The SFRA temp workspace became a symlink")
+        if workspace.exists():
+            try:
+                resolved_workspace = workspace.resolve(strict=True)
+                if resolved_workspace.parent != runner_temp:
+                    raise WorkerEntrypointConfigurationError("The SFRA temp workspace escaped RUNNER_TEMP")
+                shutil.rmtree(resolved_workspace)
+            except OSError as exc:
+                raise WorkerEntrypointConfigurationError("The SFRA temp workspace could not be removed") from exc
+
+
+def main() -> int:
+    """CLI shim; stdout exposes only a bounded outcome label."""
+    try:
+        result = run_enabled_worker(os.environ)
+    except WorkerEntrypointDisabled:
+        print("SFRA_W1_OUTCOME=DISABLED")
+        return 0
+    except Exception:
+        print("SFRA_W1_OUTCOME=FAILED")
+        return 1
+    print("SFRA_W1_OUTCOME=" + result.outcome)
+    return 0 if result.outcome in {"COMPLETED", "already_completed", "first_observation"} else 1
+
+
+__all__ = [
+    "WorkerEntrypointDisabled",
+    "WorkerEntrypointConfigurationError",
+    "run_enabled_worker",
+    "main",
+]
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
