@@ -1,0 +1,233 @@
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Any
+
+import pytest
+
+from sfra_context_builder.models import SnapshotRef
+from sfra_context_integrations.application import ReadSourceService
+from sfra_mcp_server.read_source import ReadSourceTool, ReadSourceToolError
+
+
+def sha(letter: str) -> str:
+    return "sha256:" + letter * 64
+
+
+def snapshot() -> SnapshotRef:
+    return SnapshotRef("a" * 40, "b" * 40, sha("c"))
+
+
+@dataclass(frozen=True)
+class FakePinned:
+    ref: SnapshotRef
+
+
+class FakeSourceReader:
+    def __init__(self, *, status: str = "ok", scope_override: str | None = None):
+        self.pinned_snapshot = FakePinned(snapshot())
+        self.status = status
+        self.scope_override = scope_override
+        self.calls: list[tuple[Any, ...]] = []
+        self.text = "A verified disposable source fragment.\n"
+
+    def read_scope(self, node_id, expected_hash, scope, requested_snapshot, *, budget_tokens=None):
+        self.calls.append((node_id, expected_hash, scope, requested_snapshot, budget_tokens))
+        if self.scope_override is not None:
+            scope = self.scope_override
+        if self.status != "ok":
+            return {
+                "snapshot_id": requested_snapshot.snapshot_id,
+                "scope": scope,
+                "status": self.status,
+                "fragments": [],
+                "diagnostics": [],
+                "error": {"code": self.status, "message": "fixture error"},
+            }
+        return {
+            "snapshot_id": requested_snapshot.snapshot_id,
+            "scope": scope,
+            "status": "ok",
+            "fragments": [{
+                "role": "target",
+                "node_id": node_id,
+                "source_path": "fixtures/sample.md",
+                "content_hash": expected_hash,
+                "raw_text": self.text,
+                "document_hash": sha("d"),
+                "index_generation": 7,
+                "node_type": "paragraph",
+                "parent_node_id": None,
+                "heading_path": ["Sample"],
+                "line_start": 2,
+                "line_end": 2,
+                "char_start": 12,
+                "char_end": 50,
+                "byte_start": 12,
+                "byte_end": 50,
+                "metadata": {"secret": "must-not-be-serialized"},
+            }],
+            "diagnostics": [{
+                "code": "fixture_warning",
+                "severity": "warning",
+                "message": "safe fixture diagnostic",
+                "node_ids": [node_id],
+                "details": {"path": "must-not-be-serialized"},
+            }],
+        }
+
+
+def make_tool(*, status: str = "ok", scope_override: str | None = None):
+    reader = FakeSourceReader(status=status, scope_override=scope_override)
+    service = ReadSourceService(reader)
+    return ReadSourceTool(service, snapshot()), reader, service
+
+
+def payload(**changes):
+    value = {
+        "node_id": "node_fixture",
+        "expected_hash": sha("d"),
+        "scope": "node",
+        "snapshot": {
+            "vault_commit_sha": "a" * 40,
+            "sidecar_commit_sha": "b" * 40,
+            "manifest_sha256": sha("c"),
+            "snapshot_id": snapshot().snapshot_id,
+        },
+    }
+    value.update(changes)
+    return value
+
+
+def test_read_source_returns_snapshot_and_explicit_fragment_allowlist():
+    tool, reader, _ = make_tool()
+    response = tool.handle(payload())
+
+    assert response["schema_version"] == "sfra.read_source.v1"
+    assert response["status"] == "ok"
+    assert response["snapshot"] == {
+        "vault_commit_sha": "a" * 40,
+        "sidecar_commit_sha": "b" * 40,
+        "manifest_sha256": sha("c"),
+        "snapshot_id": snapshot().snapshot_id,
+    }
+    assert response["requested"]["scope"] == "node"
+    assert len(response["fragments"]) == 1
+    fragment = response["fragments"][0]
+    assert fragment["raw_text"] == reader.text
+    assert fragment["heading_path"] == ["Sample"]
+    assert fragment["line_start"] == 2
+    assert fragment["char_start"] == 12
+    assert "metadata" not in fragment
+    assert "secret" not in str(response)
+    assert "must-not-be-serialized" not in str(response)
+    assert response["diagnostics"] == [{
+        "code": "fixture_warning",
+        "severity": "warning",
+        "node_ids": ["node_fixture"],
+    }]
+    assert response["token_accounting"] is not None
+    assert response["token_accounting"]["budget_owner"] == "E3"
+    assert reader.calls[0][3] == snapshot()
+
+
+@pytest.mark.parametrize(
+    "status",
+    ["stale", "stale_source", "ambiguous", "deleted", "not_found",
+     "invalid_request", "source_unavailable", "integrity_error",
+     "budget_exceeded", "snapshot_mismatch"],
+)
+def test_non_ok_status_never_contains_fragments(status):
+    tool, _, _ = make_tool(status=status)
+    response = tool.handle(payload())
+
+    assert response["status"] == status
+    assert response["fragments"] == []
+    assert response["error"] == {"code": status}
+
+
+def test_snapshot_mismatch_fails_before_service_or_e1_invocation():
+    tool, reader, _ = make_tool()
+    other = {
+        "vault_commit_sha": "e" * 40,
+        "sidecar_commit_sha": "b" * 40,
+        "manifest_sha256": sha("c"),
+    }
+
+    with pytest.raises(ReadSourceToolError) as raised:
+        tool.handle(payload(snapshot=other))
+
+    assert raised.value.code == "snapshot_mismatch"
+    assert reader.calls == []
+
+
+def test_supplied_snapshot_id_is_only_an_assertion_and_must_match():
+    tool, reader, _ = make_tool()
+    invalid = {
+        "vault_commit_sha": "a" * 40,
+        "sidecar_commit_sha": "b" * 40,
+        "manifest_sha256": sha("c"),
+        "snapshot_id": "wrong",
+    }
+
+    with pytest.raises(ReadSourceToolError) as raised:
+        tool.handle(payload(snapshot=invalid))
+
+    assert raised.value.code == "snapshot_mismatch"
+    assert reader.calls == []
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        {},
+        {"node_id": ""},
+        {"expected_hash": "sha256:" + "A" * 64},
+        {"scope": "all"},
+        {"budget_tokens": True},
+        {"budget_tokens": 0},
+        {"extra": "not allowed"},
+    ],
+)
+def test_invalid_request_fails_before_service_or_e1_call(bad):
+    tool, reader, _ = make_tool()
+    arguments = payload()
+    arguments.update(bad)
+
+    with pytest.raises(ReadSourceToolError):
+        tool.handle(arguments)
+
+    assert reader.calls == []
+
+
+def test_scope_echo_mismatch_is_a_typed_contract_error_without_fragments():
+    tool, reader, _ = make_tool(scope_override="document")
+
+    with pytest.raises(ReadSourceToolError) as raised:
+        tool.handle(payload())
+
+    assert raised.value.code == "scope_mismatch"
+    assert len(reader.calls) == 1
+
+
+def test_e3_budget_exceeded_returns_no_partial_text():
+    reader = FakeSourceReader()
+    reader.text = "one two three four five six seven eight"
+    service = ReadSourceService(reader)
+    tool = ReadSourceTool(service, snapshot())
+
+    response = tool.handle(payload(budget_tokens=1))
+
+    assert response["status"] == "budget_exceeded"
+    assert response["fragments"] == []
+    assert response["token_accounting"]["budget_owner"] == "E3"
+    assert response["token_accounting"]["tokens_used"] > 1
+    assert response["error"]["code"] == "budget_exceeded"
+
+
+def test_source_fragment_extra_metadata_is_never_copied_verbatim():
+    tool, _, _ = make_tool()
+    response = tool.handle(payload())
+
+    assert "metadata" not in response["fragments"][0]
+    assert "details" not in response["diagnostics"][0]
