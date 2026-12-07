@@ -193,13 +193,12 @@ def test_source_address_node_id_strategy_and_namespace_are_attested_in_manifest(
     wrong_namespace = dict(manifest)
     wrong_namespace["node_id_source_identity"] = "github:another/repository@main:ГП"
     manifest_path.write_text(json.dumps(wrong_namespace), encoding="utf-8")
-    with pytest.raises(StateError, match="does not match its source address and manifest namespace"):
+    with pytest.raises(StateError, match="does not match manifest Node ID strategy"):
         verify_state_directory(state_dir)
 
     manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
 
     # A manifest cannot relabel a deterministic-ID snapshot as incremental UUID4.
-    manifest_path = state_dir / "state/manifest.json"
     relabelled = dict(manifest)
     relabelled["node_id_strategy"] = "incremental-uuid4-v1"
     relabelled.pop("node_id_source_identity")
@@ -221,6 +220,7 @@ def test_state_snapshot_rejects_node_id_strategy_mismatch_before_publication(tmp
             node_id_strategy="source-address-v1",
             node_id_source_identity="github:yeatu/obsidianGP@main:ГП",
         )
+
 
 def test_source_address_strategy_requires_its_namespace_in_state_manifest(tmp_path):
     source_db = _indexed_database(tmp_path)
