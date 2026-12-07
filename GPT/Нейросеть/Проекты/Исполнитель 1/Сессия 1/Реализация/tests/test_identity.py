@@ -609,3 +609,32 @@ def test_source_address_save_api_rejects_any_existing_incremental_database(tmp_p
         assert document_paths == ["existing.md"]
     finally:
         connection.close()
+
+
+
+def test_source_address_ids_disambiguate_repeated_identical_fragments_by_span(tmp_path):
+    vault = tmp_path / "vault"
+    vault.mkdir()
+    (vault / "note.md").write_text(
+        "# Header\n\nRepeated source fragment.\n\nRepeated source fragment.\n",
+        encoding="utf-8",
+    )
+    result = index_vault(
+        vault,
+        tmp_path / "source-address-index",
+        node_id_strategy="source-address-v1",
+        source_identity="github:yeatu/obsidianGP@main:ГП",
+    )
+    with open_db(result) as connection:
+        rows = connection.execute(
+            "SELECT node_id, content_hash, line_start, byte_start FROM structural_nodes "
+            "WHERE node_type='paragraph' AND raw_text=? AND stale_generation IS NULL "
+            "ORDER BY line_start",
+            ("Repeated source fragment.\n",),
+        ).fetchall()
+    assert len(rows) == 2
+    assert rows[0]["content_hash"] == rows[1]["content_hash"]
+    assert rows[0]["node_id"] != rows[1]["node_id"]
+    assert rows[0]["line_start"] != rows[1]["line_start"]
+    assert rows[0]["byte_start"] != rows[1]["byte_start"]
+    assert all(len(row["node_id"]) == 69 for row in rows)
