@@ -21,6 +21,7 @@ _REPOSITORY = "yeatu/obsidianGP"
 _MAIN_REF = "refs/heads/main"
 _SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 _DECIMAL_RE = re.compile(r"^[1-9][0-9]*$")
+_MAX_EVENT_FILE_BYTES = 256 * 1024
 
 
 class WorkerEntrypointDisabled(RuntimeError):
@@ -43,6 +44,8 @@ def _read_event_file(path: str) -> Mapping[str, object]:
     if event_path.is_symlink() or not event_path.is_file():
         raise WorkerEntrypointConfigurationError("GitHub event payload file is unavailable")
     try:
+        if event_path.stat().st_size > _MAX_EVENT_FILE_BYTES:
+            raise WorkerEntrypointConfigurationError("GitHub event payload exceeds the 256 KiB limit")
         with event_path.open("r", encoding="utf-8") as stream:
             payload = json.load(stream)
     except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
@@ -164,8 +167,15 @@ def main() -> int:
     except Exception:
         print("SFRA_W1_OUTCOME=FAILED")
         return 1
+    allowed_outcomes = {
+        "COMPLETED", "REJECTED", "FAILED",
+        "already_completed", "terminal_state", "ledger_conflict",
+    }
+    if result.outcome not in allowed_outcomes:
+        print("SFRA_W1_OUTCOME=FAILED")
+        return 1
     print("SFRA_W1_OUTCOME=" + result.outcome)
-    return 0 if result.outcome in {"COMPLETED", "already_completed", "first_observation"} else 1
+    return 0 if result.outcome in {"COMPLETED", "already_completed", "terminal_state"} else 1
 
 
 __all__ = [
