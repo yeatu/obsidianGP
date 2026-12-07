@@ -142,6 +142,8 @@ def test_source_reader_preserves_explicit_non_ok_status_without_fragments(tmp_pa
     )
 
     assert result["status"] == status
+    assert result["snapshot_id"] == pinned.ref.snapshot_id
+    assert result["scope"] == "node"
     assert result["fragments"] == []
 
 
