@@ -12,7 +12,19 @@ from sfra_context_integrations.application import (
     ReadSourceResult,
 )
 
+from mcp.server.mcpserver.context import Context
+from mcp.server.mcpserver.exceptions import ToolError
+
 from .read_source_contract import parse_read_source_request
+from .tools import (
+    LowerSha256,
+    NonEmptyString,
+    PositiveBudget,
+    SnapshotInput,
+    SourceScope,
+    _READ_SOURCE_FIELDS,
+    _reject_unknown_arguments,
+)
 
 _HASH = re.compile(r"^sha256:[0-9a-f]{64}$")
 _STATUSES = frozenset({
@@ -300,18 +312,6 @@ def build_read_source_handler(
     snapshot: SnapshotRef,
 ) -> Callable[..., dict[str, Any]]:
     """Build the typed MCP SDK handler; runtime registration is a separate gate."""
-    from mcp.server.mcpserver.context import Context
-    from mcp.server.mcpserver.exceptions import ToolError
-    from .tools import (
-        LowerSha256,
-        NonEmptyString,
-        PositiveBudget,
-        SnapshotInput,
-        SourceScope,
-        _READ_SOURCE_FIELDS,
-        _reject_unknown_arguments,
-    )
-
     tool = ReadSourceTool(read_service, snapshot)
 
     def read_source(

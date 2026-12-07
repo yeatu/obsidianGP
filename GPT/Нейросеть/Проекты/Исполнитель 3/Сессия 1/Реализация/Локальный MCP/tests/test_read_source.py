@@ -1,17 +1,49 @@
 from __future__ import annotations
 
+import asyncio
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, get_type_hints
 
 import pytest
 
+from mcp.server import MCPServer
+from mcp.server.context import ServerRequestContext
+from mcp.server.mcpserver.context import Context
+from mcp.server.mcpserver.exceptions import ToolError
 from sfra_context_builder.models import SnapshotRef
 from sfra_context_integrations.application import ApplicationServiceError, ReadSourceService
 from sfra_mcp_server.read_source import ReadSourceTool, ReadSourceToolError
+from sfra_mcp_server.tools import (
+    FocusInput,
+    KnownVersionInput,
+    LowerSha256,
+    NonEmptyString,
+    PositiveBudget,
+    SnapshotInput,
+    SourceScope,
+    _close_root_schemas,
+)
 
 
 def sha(letter: str) -> str:
     return "sha256:" + letter * 64
+
+
+def _schema_only_search_vault(
+    query: NonEmptyString,
+    task: NonEmptyString | None = None,
+    entities: list[NonEmptyString] = [],
+    facets: list[NonEmptyString] = [],
+    zones: list[NonEmptyString] = [],
+    budget_tokens: PositiveBudget = 3000,
+    known: list[KnownVersionInput] = [],
+    focus: list[FocusInput] = [],
+    *,
+    ctx: Context,
+) -> dict[str, str]:
+    raise ToolError("search_vault is disabled in this read_source schema fixture")
+
+
 
 
 def snapshot() -> SnapshotRef:
@@ -324,13 +356,94 @@ def test_application_service_error_maps_only_the_stable_code() -> None:
     assert "SENTINEL_PRIVATE_DIAGNOSTIC" not in str(raised.value)
 
 
-def test_read_source_builder_signature_keeps_context_outside_wire_arguments() -> None:
+def test_read_source_builder_publishes_strict_sdk_schema_and_raw_argument_guard() -> None:
     from inspect import signature
     from sfra_mcp_server.read_source import build_read_source_handler
 
-    tool, _, service = make_tool()
+    _, reader, service = make_tool()
     handler = build_read_source_handler(service, snapshot())
+    server = MCPServer("ReadSource schema fixture")
+    server.tool(name="read_source")(handler)
+    server.tool(name="search_vault")(_schema_only_search_vault)
+    _close_root_schemas(server)
 
     assert list(signature(handler).parameters) == [
         "node_id", "expected_hash", "scope", "snapshot", "budget_tokens", "ctx",
     ]
+    hints = get_type_hints(handler, include_extras=True)
+    assert hints["node_id"] is NonEmptyString
+    assert hints["expected_hash"] is LowerSha256
+    assert hints["scope"] is SourceScope
+    assert hints["snapshot"] is SnapshotInput
+    assert hints["budget_tokens"] == PositiveBudget | None
+
+    published = {
+        item.name: item.model_dump(by_alias=True)["inputSchema"]
+        for item in asyncio.run(server.list_tools())
+    }
+    assert set(published) == {"search_vault", "read_source"}
+    read_schema = published["read_source"]
+    assert read_schema["additionalProperties"] is False
+    properties = read_schema["properties"]
+    assert properties["node_id"]["minLength"] == 1
+    assert properties["expected_hash"]["pattern"] == "^sha256:[0-9a-f]{64}$"
+    assert properties["scope"]["enum"] == ["node", "parent", "neighbors", "document"]
+    assert any(
+        option.get("minimum") == 1
+        for option in properties["budget_tokens"]["anyOf"]
+    )
+    snapshot_ref = properties["snapshot"]["$ref"].rsplit("/", 1)[-1]
+    snapshot_schema = read_schema["$defs"][snapshot_ref]
+    assert snapshot_schema["additionalProperties"] is False
+    assert set(snapshot_schema["required"]) == {
+        "vault_commit_sha", "sidecar_commit_sha", "manifest_sha256",
+    }
+    assert snapshot_schema["properties"]["vault_commit_sha"]["pattern"] == "^[0-9a-f]{40}$"
+    assert snapshot_schema["properties"]["sidecar_commit_sha"]["pattern"] == "^[0-9a-f]{40}$"
+    assert snapshot_schema["properties"]["manifest_sha256"]["pattern"] == "^sha256:[0-9a-f]{64}$"
+
+    arguments = payload()
+    good_context = Context(
+        request_context=ServerRequestContext(
+            session=None,
+            lifespan_context={},
+            protocol_version="2025-03-26",
+            method="tools/call",
+            params={"name": "read_source", "arguments": arguments},
+            request_id="fixture-read-source",
+        ),
+        mcp_server=server,
+    )
+    response = handler(
+        arguments["node_id"],
+        arguments["expected_hash"],
+        arguments["scope"],
+        arguments["snapshot"],
+        arguments["budget_tokens"],
+        ctx=good_context,
+    )
+    assert response["status"] == "ok"
+    assert len(reader.calls) == 1
+
+    bad_arguments = dict(arguments, unexpected="reject before service")
+    bad_context = Context(
+        request_context=ServerRequestContext(
+            session=None,
+            lifespan_context={},
+            protocol_version="2025-03-26",
+            method="tools/call",
+            params={"name": "read_source", "arguments": bad_arguments},
+            request_id="fixture-read-source-extra",
+        ),
+        mcp_server=server,
+    )
+    with pytest.raises(ToolError):
+        handler(
+            arguments["node_id"],
+            arguments["expected_hash"],
+            arguments["scope"],
+            arguments["snapshot"],
+            arguments["budget_tokens"],
+            ctx=bad_context,
+        )
+    assert len(reader.calls) == 1
