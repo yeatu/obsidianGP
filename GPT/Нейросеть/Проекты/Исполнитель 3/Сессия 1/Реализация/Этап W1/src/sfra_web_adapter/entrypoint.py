@@ -14,7 +14,7 @@ import re
 import shutil
 from typing import Any, Callable
 
-from .event import EventRejection, parse_opened_issue_event
+from .event import parse_opened_issue_event
 from .github_worker import GitHubW1Execution, handle_github_issue_opened_event
 
 _REPOSITORY = "yeatu/obsidianGP"
@@ -126,9 +126,8 @@ def run_enabled_worker(
     parse_opened_issue_event(payload, event_name=event_name, action=action)
 
     client = client_factory(token, repository)
-    result: GitHubW1Execution | None = None
     try:
-        result = handle_github_issue_opened_event(
+        return handle_github_issue_opened_event(
             client=client,
             payload=payload,
             event_name=event_name,
@@ -140,7 +139,6 @@ def run_enabled_worker(
             workflow_run_id=f"{run_id}.{run_attempt}",
             worker_commit_sha=worker_sha,
         )
-        return result
     finally:
         # This directory is unique to this run/attempt and was required absent
         # above. Never follow or remove a substituted symlink.
