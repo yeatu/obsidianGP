@@ -171,9 +171,11 @@ numeric user ID and Bot type expected by the marker authenticator.
 It verifies the full `issues.opened` event gate, first-seen body digest,
 V2.2 worker, E1/E2/E3/B1/V2.1 retrieval, separate content projection and
 the final intended synthetic Issue comment for both search and read_source.
-A second Issue gets its own runner workspace and physical snapshot while
-remaining pinned to the same source commit. An unauthorised sender and a
-mutated body are rejected before either application service is invoked.
+A second Issue is processed sequentially in the same runner against the same
+pinned snapshot and E1 Node ID mapping. An unauthorised sender and a mutated
+body are rejected before either application service is invoked. A separate
+W1 test documents that independently rebuilt runner snapshots do not preserve
+E1 UUID-backed Node IDs across runs.
 
 No GitHub REST call, real Issue write, real Issues event or production worker
 activation occurs in this test.
