@@ -418,3 +418,288 @@ def test_ephemeral_w1_composition_runs_v22_worker_and_bounded_search_read_respon
     composition.snapshot.verify_current()
     assert _git(checkout, "status", "--porcelain", "--untracked-files=all") == ""
     assert _git(composition.snapshot_build.sidecar_root, "status", "--porcelain", "--untracked-files=all") == ""
+
+
+
+def _synthetic_issue_record(number: int, operation: str, payload: dict, request_id: str):
+    import json
+
+    from sfra_issue_core import IssueRecord
+
+    body = json.dumps(
+        {
+            "protocol_version": "sfra.issue.v1",
+            "request_id": request_id,
+            "operation": operation,
+            "payload": payload,
+        },
+        ensure_ascii=False,
+        separators=(",", ":"),
+    )
+    issue = IssueRecord(
+        number=number,
+        title=f"[SFRA] synthetic {operation}",
+        repository_full_name="yeatu/obsidianGP",
+        author_login="yeatu",
+        body=body,
+        is_pull_request=False,
+    )
+    event = {
+        "repository": {"full_name": "yeatu/obsidianGP"},
+        "sender": {"login": "yeatu"},
+        "issue": {
+            "number": number,
+            "title": issue.title,
+            "body": body,
+            "user": {"login": "yeatu"},
+        },
+    }
+    return issue, event
+
+
+class _SyntheticAuthenticatedCommentPort:
+    """In-memory GitHub comment port with the real Actions bot identity."""
+
+    def __init__(self) -> None:
+        self.by_issue: dict[int, list[dict[str, object]]] = {}
+
+    def list_comments(self, issue_number: int) -> list[dict[str, object]]:
+        return list(self.by_issue.get(issue_number, ()))
+
+    def create_comment(self, issue_number: int, body: str) -> None:
+        self.by_issue.setdefault(issue_number, []).append({
+            "body": body,
+            "user": {"login": "github-actions[bot]", "id": 41898282, "type": "Bot"},
+        })
+
+
+def _source_projection_from_comment(body: str) -> dict:
+    import json
+
+    assert "SFRA source content v1\\n" in body
+    payload = body.split("SFRA source content v1\\n", 1)[1]
+    payload = payload.split("```json\\n", 1)[1].split("\\n```", 1)[0]
+    return json.loads(payload)
+
+
+def test_ephemeral_composition_runs_full_w1_event_worker_and_comment_round_trip(tmp_path: Path):
+    import hashlib
+    import json
+
+    import pytest
+
+    from sfra_issue_core import TransportStatusV2
+    from sfra_web_adapter import handle_opened_event
+    from sfra_web_adapter.event import EventRejection
+    from sfra_web_adapter.ports import GitHubCommentStatusStore
+    from sfra_web_adapter.composition import build_ephemeral_w1_composition
+
+    worker_sha = "e" * 40
+    checkout, source, source_sha = _source_checkout(tmp_path)
+    comments = _SyntheticAuthenticatedCommentPort()
+
+    search_issue, search_event = _synthetic_issue_record(
+        601,
+        "search_vault",
+        {"query": "Синтетическая запись для проверки", "budget_tokens": 3000},
+        "b9d6d108-b1e0-4a77-9b1b-779a3c8c0c01",
+    )
+
+    class MutableIssueReader:
+        def __init__(self, current):
+            self.current = current
+            self.calls = []
+
+        def read_issue(self, issue_number):
+            self.calls.append(issue_number)
+            assert issue_number == self.current.number
+            return self.current
+
+    search_reader = MutableIssueReader(search_issue)
+    search_composition = build_ephemeral_w1_composition(
+        vault_git_root=str(checkout),
+        vault_root=str(source),
+        workspace_root=str(tmp_path / "runner-search"),
+        source_commit_sha=source_sha,
+        workflow_run_id="synthetic-w1-search",
+        worker_commit_sha=worker_sha,
+        issue_reader=search_reader,
+        status_store=GitHubCommentStatusStore(comments),
+    )
+
+    # An unapproved sender must be rejected before a marker, comment or worker call.
+    bad_event = dict(search_event)
+    bad_event["sender"] = {"login": "not-the-owner"}
+    with pytest.raises(EventRejection, match="sender_not_allowed"):
+        handle_opened_event(
+            bad_event,
+            event_name="issues",
+            action="opened",
+            comments=comments,
+            worker=search_composition.worker,
+            snapshot=search_composition.snapshot,
+            worker_commit_sha=worker_sha,
+            response_projection=search_composition.project_response,
+        )
+    assert comments.by_issue == {}
+    assert search_reader.calls == []
+    assert search_composition._search_capture.last_result is None
+
+    search_outcome = handle_opened_event(
+        search_event,
+        event_name="issues",
+        action="opened",
+        comments=comments,
+        worker=search_composition.worker,
+        snapshot=search_composition.snapshot,
+        worker_commit_sha=worker_sha,
+        response_projection=search_composition.project_response,
+    )
+    assert search_outcome == "COMPLETED"
+    assert search_reader.calls == [601]
+    search_comments = comments.by_issue[601]
+    assert len(search_comments) == 2
+    assert "STARTED" in str(search_comments[0]["body"])
+    search_comment = str(search_comments[-1]["body"])
+    assert "SFRA transport status v2" in search_comment
+    assert '"transport_status":"COMPLETED"' in search_comment
+    assert '"request_id":"b9d6d108-b1e0-4a77-9b1b-779a3c8c0c01"' in search_comment
+    assert '"worker_commit_sha":"' + worker_sha + '"' in search_comment
+    assert len(search_comment.encode("utf-8")) <= 60 * 1024
+
+    search_projection = _source_projection_from_comment(search_comment)
+    candidate = search_composition._search_capture.last_result.search.batch.candidates[0]
+    assert search_projection["snapshot_id"] == search_composition.snapshot.ref.snapshot_id
+    assert search_projection["source_revision"] == {
+        "kind": "git_commit",
+        "commit_sha": source_sha,
+    }
+    assert any(
+        item["node_id"] == candidate.node_id
+        and item["content_hash"] == candidate.content_hash
+        and item["raw_text"] == candidate.raw_text
+        for item in search_projection["items"]
+    )
+    assert "deferred" not in json.dumps(search_projection["items"], ensure_ascii=False)
+    search_composition.snapshot.verify_current()
+
+    # One Issue corresponds to one hosted-run composition. The second runner
+    # rebuilds its own temporary sidecar, but keeps the exact source revision.
+    read_issue, read_event = _synthetic_issue_record(
+        602,
+        "read_source",
+        {
+            "node_id": candidate.node_id,
+            "expected_hash": candidate.content_hash,
+            "scope": "node",
+        },
+        "7f1511bf-46a5-46cb-a1f7-6b1bb18b3f55",
+    )
+    read_reader = MutableIssueReader(read_issue)
+    read_composition = build_ephemeral_w1_composition(
+        vault_git_root=str(checkout),
+        vault_root=str(source),
+        workspace_root=str(tmp_path / "runner-read"),
+        source_commit_sha=source_sha,
+        workflow_run_id="synthetic-w1-read",
+        worker_commit_sha=worker_sha,
+        issue_reader=read_reader,
+        status_store=GitHubCommentStatusStore(comments),
+    )
+    assert read_composition.snapshot.ref.vault_commit_sha == search_composition.snapshot.ref.vault_commit_sha
+    assert read_composition.snapshot.ref.snapshot_id != search_composition.snapshot.ref.snapshot_id
+
+    read_outcome = handle_opened_event(
+        read_event,
+        event_name="issues",
+        action="opened",
+        comments=comments,
+        worker=read_composition.worker,
+        snapshot=read_composition.snapshot,
+        worker_commit_sha=worker_sha,
+        response_projection=read_composition.project_response,
+    )
+    assert read_outcome == "COMPLETED"
+    assert read_reader.calls == [602]
+    read_comments = comments.by_issue[602]
+    assert len(read_comments) == 2
+    read_comment = str(read_comments[-1]["body"])
+    assert "SFRA transport status v2" in read_comment
+    assert '"transport_status":"COMPLETED"' in read_comment
+    read_projection = _source_projection_from_comment(read_comment)
+    assert read_projection["snapshot_id"] == read_composition.snapshot.ref.snapshot_id
+    assert read_projection["source_revision"] == {
+        "kind": "git_commit",
+        "commit_sha": source_sha,
+    }
+    assert read_projection["items"][0]["node_id"] == candidate.node_id
+    assert read_projection["items"][0]["content_hash"] == candidate.content_hash
+    assert read_projection["items"][0]["raw_text"] == candidate.raw_text
+    assert len(read_comment.encode("utf-8")) <= 60 * 1024
+
+    assert _git(checkout, "status", "--porcelain", "--untracked-files=all") == ""
+    assert _git(search_composition.snapshot_build.sidecar_root, "status", "--porcelain", "--untracked-files=all") == ""
+    assert _git(read_composition.snapshot_build.sidecar_root, "status", "--porcelain", "--untracked-files=all") == ""
+    search_composition.snapshot.verify_current()
+    read_composition.snapshot.verify_current()
+
+
+def test_w1_handler_rejects_changed_issue_body_before_ephemeral_worker_services(tmp_path: Path):
+    import json
+
+    from sfra_issue_core import TransportStatusV2
+    from sfra_web_adapter import handle_opened_event
+    from sfra_web_adapter.ports import GitHubCommentStatusStore
+    from sfra_web_adapter.composition import build_ephemeral_w1_composition
+
+    worker_sha = "e" * 40
+    checkout, source, source_sha = _source_checkout(tmp_path)
+    original, event = _synthetic_issue_record(
+        603,
+        "search_vault",
+        {"query": "Синтетическая запись", "budget_tokens": 3000},
+        "9b1d2713-53f0-4b42-8a61-2e60b6c9b05a",
+    )
+    changed, _ = _synthetic_issue_record(
+        603,
+        "search_vault",
+        {"query": "изменённый текст запроса", "budget_tokens": 3000},
+        "9b1d2713-53f0-4b42-8a61-2e60b6c9b05a",
+    )
+
+    class ChangedIssueReader:
+        def read_issue(self, issue_number):
+            assert issue_number == 603
+            return changed
+
+    comments = _SyntheticAuthenticatedCommentPort()
+    composition = build_ephemeral_w1_composition(
+        vault_git_root=str(checkout),
+        vault_root=str(source),
+        workspace_root=str(tmp_path / "runner-changed"),
+        source_commit_sha=source_sha,
+        workflow_run_id="synthetic-w1-changed-body",
+        worker_commit_sha=worker_sha,
+        issue_reader=ChangedIssueReader(),
+        status_store=GitHubCommentStatusStore(comments),
+    )
+    outcome = handle_opened_event(
+        event,
+        event_name="issues",
+        action="opened",
+        comments=comments,
+        worker=composition.worker,
+        snapshot=composition.snapshot,
+        worker_commit_sha=worker_sha,
+        response_projection=composition.project_response,
+    )
+    assert outcome == "REJECTED"
+    assert composition._search_capture.last_result is None
+    assert composition._read_capture.last_result is None
+    assert len(comments.by_issue[603]) == 2
+    rendered = str(comments.by_issue[603][-1]["body"])
+    assert '"transport_status":"REJECTED"' in rendered
+    assert "request_body_changed" in rendered
+    assert "Синтетическая запись" not in rendered
+    assert "изменённый текст запроса" not in rendered
+    composition.snapshot.verify_current()

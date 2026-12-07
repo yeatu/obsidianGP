@@ -159,3 +159,21 @@ No GitHub client, token, network request, provider or workflow is created by
 the factory. The synthetic test runs both `sfra.issue.v1` search and
 `read_source` through the existing V2.2 worker and verifies W1 content output
 against one exact temporary source commit.
+
+
+## Complete synthetic W1 event → worker → comment round-trip
+
+The next integration fixture executes the existing `handle_opened_event()`
+with the request-local composition factory, a fake IssueReader and an
+in-memory comment port that carries the exact GitHub Actions bot login,
+numeric user ID and Bot type expected by the marker authenticator.
+
+It verifies the full `issues.opened` event gate, first-seen body digest,
+V2.2 worker, E1/E2/E3/B1/V2.1 retrieval, separate content projection and
+the final intended synthetic Issue comment for both search and read_source.
+A second Issue gets its own runner workspace and physical snapshot while
+remaining pinned to the same source commit. An unauthorised sender and a
+mutated body are rejected before either application service is invoked.
+
+No GitHub REST call, real Issue write, real Issues event or production worker
+activation occurs in this test.
