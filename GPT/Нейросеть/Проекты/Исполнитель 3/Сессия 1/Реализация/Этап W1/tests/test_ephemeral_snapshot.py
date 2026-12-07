@@ -630,7 +630,11 @@ def test_ephemeral_composition_runs_full_w1_event_worker_and_comment_round_trip(
         f"status={stored_read_status.transport_status}; "
         f"error={stored_read_status.error_code}; "
         f"exception={read_composition._read_capture.last_error_type}; "
-        f"exception_code={read_composition._read_capture.last_error_code}"
+        f"exception_code={read_composition._read_capture.last_error_code}; "
+        f"e1_requested_scope={read_composition._read_capture._service._source_reader._source_api.last_requested_scope}; "
+        f"e1_returned_scope={read_composition._read_capture._service._source_reader._source_api.last_returned_scope}; "
+        f"e1_returned_status={read_composition._read_capture._service._source_reader._source_api.last_returned_status}; "
+        f"e1_error_code={read_composition._read_capture._service._source_reader._source_api.last_returned_error_code}"
     )
     assert read_reader.calls == [602]
     read_comments = comments.by_issue[602]

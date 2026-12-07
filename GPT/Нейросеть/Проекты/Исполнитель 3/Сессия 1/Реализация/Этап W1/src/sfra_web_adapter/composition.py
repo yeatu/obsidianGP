@@ -12,6 +12,34 @@ from typing import Any
 _SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 
 
+class _E1PublicSourceAPI:
+    """Narrow E1 public API bridge; retains only non-content diagnostic labels."""
+
+    def __init__(self, read_api: Any, resolve_api: Any) -> None:
+        self._read_api = read_api
+        self._resolve_api = resolve_api
+        self.last_requested_scope: str | None = None
+        self.last_returned_scope: str | None = None
+        self.last_returned_status: str | None = None
+        self.last_returned_error_code: str | None = None
+
+    def read_source_scope(self, *args: Any, **kwargs: Any) -> Any:
+        self.last_requested_scope = kwargs.get("scope") if isinstance(kwargs.get("scope"), str) else None
+        result = self._read_api(*args, **kwargs)
+        scope = getattr(result, "scope", None)
+        status = getattr(result, "status", None)
+        error_code = getattr(result, "error_code", None)
+        self.last_returned_scope = scope if isinstance(scope, str) else None
+        self.last_returned_status = (
+            getattr(status, "value", status) if isinstance(getattr(status, "value", status), str) else None
+        )
+        self.last_returned_error_code = error_code if isinstance(error_code, str) else None
+        return result
+
+    def resolve_current_node(self, *args: Any, **kwargs: Any) -> Any:
+        return self._resolve_api(*args, **kwargs)
+
+
 class _CapturingSearchApplication:
     """Capture the typed V2.1 result for a separate W1 content projection."""
 
@@ -146,14 +174,7 @@ def build_ephemeral_w1_composition(
     snapshot.verify_current()
 
     token_counter = TiktokenCounter(token_encoding)
-    source_api = type(
-        "_E1PublicSourceAPI",
-        (),
-        {
-            "read_source_scope": staticmethod(read_source_scope),
-            "resolve_current_node": staticmethod(resolve_current_node),
-        },
-    )()
+    source_api = _E1PublicSourceAPI(read_source_scope, resolve_current_node)
     source_reader = E1SourceReader(source_api, snapshot, token_counter)
     search_adapter = E2SearchAdapter(
         snapshot,
