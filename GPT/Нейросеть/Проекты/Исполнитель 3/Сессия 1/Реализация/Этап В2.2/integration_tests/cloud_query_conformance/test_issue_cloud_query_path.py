@@ -20,6 +20,10 @@ from sfra_context_integrations import (
 from sfra_context_integrations.cloud_snapshot_v2 import ImmutableImportSourceRevision
 from sfra_context_integrations.pipeline import ContextIntegrationPipeline
 from sfra_context_integrations.search_adapter import _default_search
+from sfra_context_integrations.snapshot_catalogue import (
+    InMemorySnapshotCatalogue,
+    SnapshotLifecycleState,
+)
 from sfra_issue_core import (
     InMemoryTransportStatusStore,
     IssueRecord,
@@ -238,6 +242,7 @@ def test_active_pointer_change_before_worker_invocation_is_rejected(tmp_path):
     worker, api, _, _ = _build_worker(context, issue)
 
     _activate_b(context.catalogue, context.ref)
+    assert context.catalogue.get_exact(context.ref.snapshot_id).state is SnapshotLifecycleState.RETIRED
     status = worker.run(138, snapshot=context.handle, worker_commit_sha=WORKER_SHA)
 
     assert status.transport_status == "REJECTED"
@@ -304,6 +309,19 @@ def test_materialized_source_or_index_tamper_is_rejected_before_e1_reads(tmp_pat
     assert status.result is None
     assert api.resolve_calls == 0
     assert api.scope_calls == 0
+
+
+def test_missing_catalogue_entry_cannot_mint_a_query_capability(tmp_path):
+    context = _active_context(tmp_path)
+
+    with pytest.raises(CloudQueryBindingError) as error:
+        bind_cloud_query_handle(
+            InMemorySnapshotCatalogue(),
+            context.materialized,
+            context.report,
+        )
+
+    assert error.value.code == "snapshot_not_active"
 
 
 def test_manifest_tamper_cannot_mint_a_query_capability(tmp_path):
