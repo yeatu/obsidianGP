@@ -23,6 +23,15 @@ def test_production_worker_workflow_is_dedicated_and_default_off():
     assert "group: sfra-w1-issue-${{ github.event.issue.number }}" in header
     assert "cancel-in-progress: false" in header
     assert "queue: max" in header
+
+    admission_job = jobs.split("  admission:", maxsplit=1)[1].split("  w1-worker:", maxsplit=1)[0]
+    assert "permissions: {}" in admission_job
+    assert "timeout-minutes: 2" in admission_job
+    assert "slot: ${{ steps.select-slot.outputs.slot }}" in admission_job
+    assert "slot = int(issue_number_text) % 2" in admission_job
+    assert "GITHUB_TOKEN" not in admission_job
+    assert "actions/checkout" not in admission_job
+
     assert "vars.SFRA_W1_PRODUCTION_ENABLED == '1'" in jobs
     assert "github.repository == 'yeatu/obsidianGP'" in jobs
     assert "github.ref == 'refs/heads/main'" in jobs
@@ -31,6 +40,10 @@ def test_production_worker_workflow_is_dedicated_and_default_off():
     assert "timeout-minutes: 20" in jobs
 
     worker_job = jobs.split("  w1-worker:", maxsplit=1)[1]
+    assert "needs: admission" in worker_job
+    assert "needs.admission.result == 'success'" in worker_job
+    assert "group: sfra-w1-worker-slot-${{ needs.admission.outputs.slot }}" in worker_job
+    assert "queue: max" in worker_job
     permissions_block = worker_job.split("    steps:", maxsplit=1)[0]
     assert "    permissions:\n      contents: read\n      issues: write\n" in permissions_block
     assert "contents: write" not in permissions_block

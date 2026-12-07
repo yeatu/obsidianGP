@@ -14,8 +14,45 @@ concurrency:
   queue: max
 
 jobs:
-  w1-worker:
+  admission:
     if: >-
+      github.repository == 'yeatu/obsidianGP' &&
+      github.ref == 'refs/heads/main' &&
+      github.event_name == 'issues' &&
+      github.event.action == 'opened' &&
+      github.event.issue.user.login == 'yeatu' &&
+      startsWith(github.event.issue.title, '[SFRA]') &&
+      vars.SFRA_W1_PRODUCTION_ENABLED == '1'
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    permissions: {}
+    outputs:
+      slot: ${{ steps.select-slot.outputs.slot }}
+    steps:
+      - name: Assign a deterministic worker slot without checkout or credentials
+        id: select-slot
+        shell: bash
+        env:
+          ISSUE_NUMBER: ${{ github.event.issue.number }}
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import os
+          issue_number_text = os.environ.get('ISSUE_NUMBER', '')
+          if not issue_number_text.isdecimal() or int(issue_number_text) < 1:
+              raise SystemExit('invalid Issue number')
+          slot = int(issue_number_text) % 2
+          with open(os.environ['GITHUB_OUTPUT'], 'a', encoding='utf-8') as output:
+              output.write(f'slot={slot}\n')
+          PY
+  w1-worker:
+    needs: admission
+    concurrency:
+      group: sfra-w1-worker-slot-${{ needs.admission.outputs.slot }}
+      cancel-in-progress: false
+      queue: max
+    if: >-
+      needs.admission.result == 'success' &&
       github.repository == 'yeatu/obsidianGP' &&
       github.ref == 'refs/heads/main' &&
       github.event_name == 'issues' &&

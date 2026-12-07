@@ -8,7 +8,7 @@ def _repo_root() -> Path:
     raise AssertionError("repository root with .github directory was not found")
 
 
-def test_hosted_scheduler_probe_is_synthetic_and_tests_same_vs_distinct_keys():
+def test_hosted_scheduler_probe_is_synthetic_and_tests_two_slot_admission():
     path = _repo_root() / ".github" / "workflows" / "sfra-w1-scheduler-probe.yml"
     text = path.read_text(encoding="utf-8")
 
@@ -17,13 +17,15 @@ def test_hosted_scheduler_probe_is_synthetic_and_tests_same_vs_distinct_keys():
     assert ".github/workflows/sfra-w1-scheduler-probe.yml" in text
     assert "permissions: {}" in text
     assert "max-parallel: 5" in text
-    assert "group: sfra-w1-scheduler-probe-${{ matrix.issue_key }}" in text
+    assert "group: sfra-w1-scheduler-slot-${{ matrix.slot }}" in text
     assert "cancel-in-progress: false" in text
     assert "queue: max" in text
 
-    assert text.count("issue_key: \"990001\"") == 3
-    assert text.count("issue_key: \"990002\"") == 1
-    assert text.count("issue_key: \"990003\"") == 1
+    assert text.count('issue_number: "990002"') == 3
+    assert text.count('issue_number: "990001"') == 1
+    assert text.count('issue_number: "990004"') == 1
+    assert text.count('slot: "0"') == 4
+    assert text.count('slot: "1"') == 1
     assert "sleep 40" in text
     assert "SFRA_W1_SCHEDULER_PROBE|START|" in text
     assert "SFRA_W1_SCHEDULER_PROBE|END|" in text
