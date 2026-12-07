@@ -317,5 +317,7 @@ if __name__ == "__main__":
             cause = exc.__cause__
             if cause is not None:
                 payload["cause_type"] = type(cause).__name__
+                if type(cause).__name__ == "IntegrityError":
+                    payload["constraint"] = str(cause)
         print(json.dumps(payload, ensure_ascii=False))
         raise SystemExit(1)
