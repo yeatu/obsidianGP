@@ -156,18 +156,18 @@ The ephemeral builder selects E1's explicit `source-address-v1`
 Node ID strategy. A Node ID is derived from the stable source namespace
 (`github:yeatu/obsidianGP@main:ГП`), relative Markdown path, node type,
 heading path, parent Node ID, exact source span and Content Hash. The pinned
-Git commit is deliberately reported as provenance but excluded from the
-stable address, so an unchanged fragment can retain its Node ID across commits
-and fresh runners.
+Git commit is reported as provenance but deliberately excluded from the stable
+address, so an unchanged fragment can retain its Node ID across commits and
+fresh runners.
 
 Two independently built E1 databases therefore produce the same Node ID for
-an unchanged exact source address, allowing a later runner to read the prior
-search result by Node ID + Content Hash without restoring the earlier SQLite.
-A content, path, heading, parent or coordinate change yields a different
-Node ID. The old Node ID + expected Content Hash then fails closed as
-not_found/stale rather than returning a new fragment. The physical sidecar
-commit, manifest digest and PinnedSnapshot ID still differ per invocation;
-only logical source address identity is stable.
+an unchanged exact source address. A later runner can read a prior search
+result by Node ID + Content Hash without restoring the earlier SQLite. A
+content, path, heading, parent or coordinate change yields a different Node ID.
+The old Node ID + expected Content Hash then fails closed as not_found/stale
+rather than returning a new fragment. The physical sidecar commit, manifest
+digest and PinnedSnapshot ID still differ per invocation; only logical source
+address identity is stable.
 
 The established incremental UUID4 strategy remains the E1 default and is
 unchanged for existing consumers. `source-address-v1` is opt-in and restricted
