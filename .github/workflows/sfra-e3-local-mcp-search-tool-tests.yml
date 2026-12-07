@@ -1,12 +1,18 @@
 name: SFRA E3 local MCP search_vault handler tests
 
 on:
+  push:
+    branches:
+      - "c1/issue-39-search-vault-adapter"
+    paths:
+      - "GPT/Нейросеть/Проекты/Исполнитель 3/Сессия 1/Реализация/Локальный MCP/**"
+      - ".github/workflows/sfra-e3-local-mcp-search-tool-tests.yml"
   pull_request:
     branches:
       - main
     paths:
       - "GPT/Нейросеть/Проекты/Исполнитель 3/Сессия 1/Реализация/Локальный MCP/**"
-      - ".github/workflows/sfra-e3-local-mcp-bootstrap-tests.yml"
+      - ".github/workflows/sfra-e3-local-mcp-search-tool-tests.yml"
 
 permissions:
   contents: read
