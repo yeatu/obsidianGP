@@ -10,6 +10,8 @@ from dataclasses import dataclass
 import re
 from typing import Any, Mapping
 
+from sfra_issue_core import IssueRequestError, IssueRequestParser, TransportStatusV2
+
 from .composition import build_ephemeral_w1_composition
 from .event import parse_opened_issue_event
 from .handler import handle_opened_event, prepare_opened_event
@@ -76,6 +78,50 @@ def handle_github_issue_opened_event(
             snapshot_id=None,
             source_commit_sha=source_commit_sha,
         )
+
+    # Re-read only the Issue envelope/body before paying for E1/E3. This is
+    # not a replacement for the worker's later read: the core deliberately
+    # re-reads again after indexing to protect against a body edit between this
+    # preflight and execution (TOCTOU). Only an exact byte mismatch is fast-
+    # rejected here; all other metadata/contract validation remains in V2.2.
+    current_issue = GitHubIssueReader(client).read_issue(prepared.request.issue_number)
+    if getattr(current_issue, "number", None) == prepared.request.issue_number:
+        try:
+            current_material = IssueRequestParser().body_material(current_issue.body)
+        except IssueRequestError:
+            current_material = None
+        if current_material is not None and current_material.raw_bytes != prepared.request.body:
+            status = TransportStatusV2(
+                status_schema_version=2,
+                issue_number=prepared.request.issue_number,
+                request_id=None,
+                operation=None,
+                transport_status="REJECTED",
+                request_body_sha256=current_material.request_body_sha256,
+                worker_commit_sha=worker_commit_sha,
+                error_code="request_body_changed",
+                result=None,
+            )
+
+            class _PreflightRejectionWorker:
+                def run(self, issue_number, *, snapshot, worker_commit_sha):
+                    return status
+
+            outcome = handle_opened_event(
+                payload,
+                event_name=event_name,
+                action=action,
+                comments=client,
+                worker=_PreflightRejectionWorker(),
+                snapshot=None,
+                worker_commit_sha=worker_commit_sha,
+                prepared=prepared,
+            )
+            return GitHubW1Execution(
+                outcome=outcome,
+                snapshot_id=None,
+                source_commit_sha=source_commit_sha,
+            )
 
     composition = build_ephemeral_w1_composition(
         vault_git_root=vault_git_root,

@@ -589,7 +589,12 @@ def test_github_worker_persists_started_marker_before_snapshot_build(monkeypatch
         def __init__(self):
             self.items = []
         def get_issue(self, issue_number):
-            raise AssertionError("the synthetic composition supplies the worker")
+            return {
+                "number": issue_number,
+                "title": event["issue"]["title"],
+                "user": {"login": "yeatu"},
+                "body": body,
+            }
         def list_comments(self, issue_number):
             return list(self.items)
         def create_comment(self, issue_number, comment):
@@ -689,3 +694,64 @@ def test_github_worker_rejects_changed_webhook_body_before_snapshot_build(monkey
     assert result.outcome == "request_body_changed"
     assert result.snapshot_id is None
     assert "request_body_changed" in client.items[-1]["body"]
+
+
+def test_github_worker_rejects_current_issue_body_change_before_snapshot_build(monkeypatch):
+    import hashlib
+    from sfra_web_adapter.github_worker import handle_github_issue_opened_event
+    from sfra_web_adapter.ledger import authenticated_markers
+    import sfra_web_adapter.github_worker as github_worker
+
+    event = payload()
+    changed_body = '{"protocol_version":"sfra.issue.v1","edited":true}'
+
+    class Client:
+        def __init__(self):
+            self.items = []
+            self.issue_reads = 0
+        def get_issue(self, issue_number):
+            self.issue_reads += 1
+            return {
+                "number": issue_number,
+                "title": "[SFRA] synthetic",
+                "user": {"login": "yeatu"},
+                "body": changed_body,
+            }
+        def list_comments(self, issue_number):
+            return list(self.items)
+        def create_comment(self, issue_number, comment):
+            self.items.append({
+                "body": comment,
+                "user": {"login": "github-actions[bot]", "id": 41898282, "type": "Bot"},
+            })
+
+    def forbidden_build(**kwargs):
+        raise AssertionError("changed current Issue body must skip E1/E3 composition")
+
+    client = Client()
+    monkeypatch.setattr(github_worker, "build_ephemeral_w1_composition", forbidden_build)
+
+    result = handle_github_issue_opened_event(
+        client=client,
+        payload=event,
+        event_name="issues",
+        action="opened",
+        vault_git_root="/synthetic/checkout",
+        vault_root="/synthetic/checkout/ГП",
+        workspace_root="/synthetic/runner-temp/run-4",
+        source_commit_sha="b" * 40,
+        workflow_run_id="103.1",
+        worker_commit_sha="a" * 40,
+    )
+
+    assert result.outcome == "REJECTED"
+    assert result.snapshot_id is None
+    assert client.issue_reads == 1
+    assert len(client.items) == 2
+    assert "request_body_changed" in client.items[-1]["body"]
+    assert hashlib.sha256(changed_body.encode("utf-8")).hexdigest() in client.items[-1]["body"]
+    markers = authenticated_markers(21, client.items)
+    assert {marker.state for marker in markers} == {"STARTED", "REJECTED"}
+    assert {marker.body_sha256 for marker in markers} == {
+        hashlib.sha256(event["issue"]["body"].encode("utf-8")).hexdigest()
+    }
