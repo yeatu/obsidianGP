@@ -116,3 +116,22 @@ canonical synthetic gold-evidence projection remains supported.
 
 All new tests use synthetic snapshots and in-memory Issue comments. No real
 source is indexed and no live Issues event worker is enabled.
+
+
+## Ephemeral E1 → E2/E3 → B1 → V2.1 composition test
+
+The synthetic composition test uses the same real public packages that production
+composition uses: E1 `read_source_scope` / `resolve_current_node`, the one-shot
+E2 `search_structural_database` runtime, E3 `E1SourceReader` and
+`E1DependencyResolver`, B1 `ContextBuilder`, V2.1 `SearchVaultService` /
+`ReadSourceService`, and the W1 bounded content-response serializer.
+
+It builds only a disposable synthetic Git checkout under pytest's temporary
+directory. The E1 database and local `sfra-state` sidecar are also temporary.
+The test verifies exact source commit continuity, Node ID and Content Hash
+continuity from E2 through E1 reads and B1 Included, the same pinned snapshot
+through the application services, and the final W1 content projections.
+Source and sidecar tree fingerprints and clean Git worktrees must be unchanged.
+
+This is an integration test over synthetic data, not a production data read,
+not a GitHub Issue event, and not a live worker activation.
