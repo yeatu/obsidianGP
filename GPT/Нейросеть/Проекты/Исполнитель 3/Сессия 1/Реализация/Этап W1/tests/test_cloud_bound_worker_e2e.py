@@ -42,7 +42,10 @@ from sfra_context_integrations.snapshot_catalogue import (
     InMemorySnapshotCatalogue,
     SnapshotLifecycleState,
 )
-from sfra_context_integrations.snapshot_materializer import CloudSnapshotMaterializer
+from sfra_context_integrations.snapshot_materializer import (
+    CloudSnapshotMaterializer,
+    SnapshotMaterializationStateError,
+)
 from sfra_issue_core import (
     InMemoryTransportStatusStore,
     IssueRecord,
@@ -344,16 +347,22 @@ def test_cloud_query_handle_cannot_be_minted_while_catalogue_is_staged_or_verifi
         _workspace(tmp_path / "verification"),
     )
 
-    with pytest.raises(CloudQueryBindingError) as staged_error:
-        bind_cloud_query_handle(catalogue, verification_materialization, None)
-    assert staged_error.value.code == "snapshot_not_active"
+    # A verification workspace is not a query materialization. The public
+    # query materializer must refuse both pre-ACTIVE lifecycle states.
+    with pytest.raises(SnapshotMaterializationStateError):
+        materializer.materialize(
+            ref.snapshot_id,
+            _workspace(tmp_path / "premature-staged"),
+        )
     assert catalogue.get_exact(ref.snapshot_id).state is SnapshotLifecycleState.STAGED
 
     report = _verify_then_mark(catalogue, verification_materialization, ref)
     assert catalogue.get_exact(ref.snapshot_id).state is SnapshotLifecycleState.VERIFIED
-    with pytest.raises(CloudQueryBindingError) as verified_error:
-        bind_cloud_query_handle(catalogue, verification_materialization, report)
-    assert verified_error.value.code == "snapshot_not_active"
+    with pytest.raises(SnapshotMaterializationStateError):
+        materializer.materialize(
+            ref.snapshot_id,
+            _workspace(tmp_path / "premature-verified"),
+        )
 
     _activate(catalogue, ref.snapshot_id)
     active_materialization = materializer.materialize(
@@ -363,6 +372,15 @@ def test_cloud_query_handle_cannot_be_minted_while_catalogue_is_staged_or_verifi
     handle = bind_cloud_query_handle(catalogue, active_materialization, report)
     assert handle.snapshot_id == ref.snapshot_id
     handle.verify_current()
+
+    # Once A→B CAS retires this identity, the exact same materialized bytes
+    # and E1 report can no longer mint or validate a query capability.
+    _activate_b(catalogue, ref)
+    with pytest.raises(CloudQueryBindingError) as retired_error:
+        bind_cloud_query_handle(catalogue, active_materialization, report)
+    assert retired_error.value.code == "snapshot_not_active"
+    with pytest.raises(CloudQueryBindingError):
+        handle.verify_current()
 
 
 def test_w1_rejects_v3_request_bound_to_different_snapshot_before_e1_calls(tmp_path):
