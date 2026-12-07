@@ -779,3 +779,37 @@ def test_source_address_collision_resolution_does_not_renumber_unrelated_nodes(t
     for node in first_document.iter_nodes():
         if first_counts[first_by_key[node.local_key]] == 1:
             assert first_ids[node.local_key] == first_by_key[node.local_key]
+
+
+def test_source_address_state_verifier_reconstructs_collision_aware_tree(tmp_path):
+    from sfra_indexer.state import create_state_snapshot, verify_state_directory
+
+    vault = tmp_path / "vault"
+    vault.mkdir()
+    (vault / "nested.md").write_text(
+        "# Nested\n\n"
+        "- - **Outer item**\n"
+        "\t- First child\n"
+        "\t- Second child\n"
+        "\t\t- - **Nested compact item**\n",
+        encoding="utf-8",
+    )
+    identity = "github:yeatu/obsidianGP@main:ГП"
+    indexed = index_vault(
+        vault,
+        tmp_path / "index",
+        node_id_strategy="source-address-v1",
+        source_identity=identity,
+    )
+    state_dir = tmp_path / "state"
+    manifest = create_state_snapshot(
+        indexed.database_path,
+        state_dir,
+        source_repository="yeatu/obsidianGP",
+        vault_ref="main",
+        vault_commit_sha="8afb6deb5b1879abda26698d59614f46e1e0b248",
+        workflow_run_id="nested-list-state-test",
+        node_id_strategy="source-address-v1",
+        node_id_source_identity=identity,
+    )
+    assert verify_state_directory(state_dir) == manifest
