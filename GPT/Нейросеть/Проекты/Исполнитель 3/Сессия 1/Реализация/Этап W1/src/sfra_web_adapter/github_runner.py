@@ -71,7 +71,6 @@ def execute_from_environment(
     runner_temp_value = _required(environ, "RUNNER_TEMP")
     run_id = _positive_int(environ, "GITHUB_RUN_ID")
     run_attempt = _positive_int(environ, "GITHUB_RUN_ATTEMPT")
-    token = _required(environ, "GITHUB_TOKEN")
 
     if repository != _REPOSITORY:
         raise WorkerEntrypointError("GITHUB_REPOSITORY is not the approved repository")
@@ -118,7 +117,13 @@ def execute_from_environment(
     if temp_root == checkout or checkout in temp_root.parents:
         raise WorkerEntrypointError("RUNNER_TEMP must be outside GITHUB_WORKSPACE")
 
-    request_workspace = temp_root / "sfra-w1" / f"{run_id}-{run_attempt}"
+    namespace_root = temp_root / "sfra-w1"
+    if namespace_root.is_symlink():
+        raise WorkerEntrypointError("The SFRA workspace namespace must not be a symlink")
+    if namespace_root.exists() and not namespace_root.is_dir():
+        raise WorkerEntrypointError("The SFRA workspace namespace must be a directory")
+
+    request_workspace = namespace_root / f"{run_id}-{run_attempt}"
     if request_workspace.is_symlink():
         raise WorkerEntrypointError("The SFRA request workspace must not be a symlink")
     if request_workspace.exists():
@@ -127,7 +132,9 @@ def execute_from_environment(
         if any(request_workspace.iterdir()):
             raise WorkerEntrypointError("This Actions run/attempt already has a non-empty SFRA workspace")
 
-    # Client creation happens only after feature, environment and webhook gates.
+    # Read the token only after the feature, environment, workspace and webhook
+    # gates. No client or secret is touched for rejected requests.
+    token = _required(environ, "GITHUB_TOKEN")
     client = client_factory(token=token, repository=repository)
     result = handle_github_issue_opened_event(
         client=client,
