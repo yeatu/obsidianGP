@@ -37,6 +37,7 @@ jobs:
           W1_DIR="GPT/Нейросеть/Проекты/Исполнитель 3/Сессия 1/Реализация/Этап W1"
           python -m pip install --upgrade pip
           python -m pip install -e "$E1_DIR"
+          python -m pip install -r "$E1_DIR/requirements-dev.txt"
           python -m pip install -e "$B1_DIR"
           python -m pip install -e "$E3_DIR[test]"
           python -m pip install -e "$E2_DIR"
