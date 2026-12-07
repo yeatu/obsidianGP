@@ -61,6 +61,13 @@ jobs:
           python -m pip install -e "$V2_2_DIR[test]"
           python -m pip install -e "$W1_DIR[test]"
 
+      - name: Verify E1 source-address indexing contract
+        shell: bash
+        run: |
+          set -euo pipefail
+          E1_DIR="GPT/Нейросеть/Проекты/Исполнитель 1/Сессия 1/Реализация"
+          python -m pytest "$E1_DIR/tests/test_identity.py" "$E1_DIR/tests/test_storage.py" -q
+
       - name: Run real-materials pilot
         env:
           SFRA_SOURCE_SHA: ${{ github.event.pull_request.base.sha }}
