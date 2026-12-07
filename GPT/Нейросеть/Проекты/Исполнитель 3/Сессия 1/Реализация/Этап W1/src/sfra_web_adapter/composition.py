@@ -31,9 +31,21 @@ class _CapturingReadSourceApplication:
     def __init__(self, service: Any) -> None:
         self._service = service
         self.last_result: Any | None = None
+        self.last_error_type: str | None = None
+        self.last_error_code: str | None = None
 
     def read(self, request: Any) -> Any:
-        result = self._service.read(request)
+        self.last_error_type = None
+        self.last_error_code = None
+        try:
+            result = self._service.read(request)
+        except Exception as exc:
+            # Retain only a safe class/code diagnostic. Never retain exception
+            # messages, request data, source text or arbitrary exception attrs.
+            self.last_error_type = type(exc).__name__
+            code = getattr(exc, "code", None)
+            self.last_error_code = code if isinstance(code, str) and code else None
+            raise
         self.last_result = result
         return result
 
