@@ -2,9 +2,9 @@
 
 > Точка входа для AI-участников. Источник истины — соответствующая GitHub Issue и её последние действующие события. Нормативный процесс — [Issue #20, Governance Protocol v2.4](https://github.com/yeatu/obsidianGP/issues/20). Панель не заменяет CLAIM, RELEASE, review, CI или решение координатора.
 
-**Снимок:** 2026-12-07, после guarded merge PR #481 и открытия production-readiness Issue #483.
-**Текущий main:** `6593b151fa828f14c409b035b51b37ae2a3cb708`.
-**Последнее интегрированное изменение:** PR #478 — injectable GitHub Issue/comment adapter composition поверх ephemeral SFRA E1/E2/E3/B1/V2.1/V2.2.
+**Снимок:** 2026-12-07, после guarded merge PR #487 и синхронизации disabled-by-default W1 entrypoint.
+**Текущий main:** `10e7b34508d02d7772b875d801df0cbb11786ae6`.
+**Последние интегрированные изменения:** PR #486 (disabled-by-default W1 Actions entrypoint) и PR #487 (webhook action + bounded event hardening).
 **Активные открытые Issues:** #436 (C1 emergency directive), #145 (owner operational inputs), #20 (Governance v2.4), #483 (authorization-gated W1 production readiness). Открытые инженерные Draft PR: только #381 и #382, оба validation-only и не являются merge targets.
 
 ## 0. Current state override — 2026-12-07 (controlling current status)
@@ -30,10 +30,20 @@
 - Exact-head W1 fixture run [#47911598577](https://github.com/yeatu/obsidianGP/actions/runs/47911598577) SUCCESS: E1 structural suite passed; W1 adapter suite 124 passed; CloudQuery/V1/V2.2 cross-layer regressions 109 passed; setup/cleanup SUCCESS.
 - OWNER_EMERGENCY_ACCEPTANCE: [PR #478 comment #7495178480](https://github.com/yeatu/obsidianGP/pull/478#issuecomment-7495178480); C1 execution report: [comment #7495199935](https://github.com/yeatu/obsidianGP/pull/478#issuecomment-7495199935).
 
+### Disabled-by-default Actions entrypoint — Issue #482 / PR #486 / PR #487
+
+- Issue #482 закрыта после merge PR #486; точный первоначальный entrypoint PR HEAD `3872a495d793c23c57a19231e59d437c6c40a36f`, merge commit `e73dc79495199b15f343765d92de57001fa20a06`.
+- Entry point `sfra_web_adapter.entrypoint` требует `SFRA_GITHUB_WORKER_ENABLED=1`; иначе завершается до event-file read, REST client construction и source/index access. Ни один существующий workflow не вызывает модуль и не задаёт этот флаг.
+- PR #487 hardens action binding and input parsing. Exact PR HEAD `8490585790e719c1a3cb94043894de0ea043c1bf`; merge/current main `10e7b34508d02d7772b875d801df0cbb11786ae6`.
+- Issues action берётся из `payload.action`; `GITHUB_EVENT_ACTION` необязателен и, если передан, должен совпасть. Event JSON читается strict UTF-8 bounded read до 256 KiB; токен извлекается только после webhook и workspace validation.
+- Per-run RUNNER_TEMP workspace очищается в finally. Exact-head W1 CI run [#47914727070](https://github.com/yeatu/obsidianGP/actions/runs/47914727070) SUCCESS: 131 W1 tests + 109 cross-layer regressions; E1 structural and setup/cleanup SUCCESS.
+- Параллельный PR #485 закрыт как superseded комментарием #7495576592; его полезные action/payload hardening меры включены в #487, а #486 retains `finally` cleanup.
+- Owner-emergency acceptance: [PR #486 comment #7495485951](https://github.com/yeatu/obsidianGP/pull/486#issuecomment-7495485951), [PR #487 comment #7495580801](https://github.com/yeatu/obsidianGP/pull/487#issuecomment-7495580801).
+- Merge не активировал worker: workflow, triggers, jobs, permissions и secrets не менялись; production remains HOLD.
 ### Production status — HOLD
 
 - Product target remains a computer-independent ChatGPT Web/mobile workflow.
-- PR #478 adds an adapter-composition boundary only; it does not wire or activate the existing `runner.py` as a live Issue worker. `runner.py` remains synthetic/fixture-oriented.
+- PR #478 adds an injected adapter-composition boundary; PRs #486/#487 add a separate disabled-by-default entrypoint, but do not wire or activate it through any workflow. `runner.py` remains synthetic/fixture-oriented.
 - W1 workflow remains fixture-only: PR/manual triggers, `permissions: contents: read`, checkout `persist-credentials: false`; no live W1 worker trigger/job or `issues: write` permission.
 - A separate `sfra-issue-bridge-smoke.yml` handles only owner-authored `[SFRA-BRIDGE-TEST]` opened/edited events and posts a transport-status comment; it does not access Vault or run SFRA retrieval. Do not treat it as a production worker.
 - Legacy `sfra-state-persistence.yml` is a fail-closed `workflow_dispatch` refusal stub with `permissions: {}` and no checkout/data commands. Do not restore, dispatch or rerun it.
@@ -50,7 +60,7 @@
 - [#483](https://github.com/yeatu/obsidianGP/issues/483) — authorization-gated production W1 design/activation checklist; implementation planning only, live activation remains blocked.
 - [#381](https://github.com/yeatu/obsidianGP/pull/381) and [#382](https://github.com/yeatu/obsidianGP/pull/382) — Draft validation-only PRs; keep open/Draft/unmerged.
 
-Older comments/rows below are retained as historical evidence. Any stale status describing #471/#473/#477/#478 as open or the cross-run/Web composition work as unvalidated is superseded by this block and linked exact refs.
+Older comments/rows below are retained as historical evidence. Any stale status describing #471/#473/#477/#478/#482 or #485 as open, or the cross-run/Web/entrypoint work as unvalidated, is superseded by this block and linked exact refs.
 
 ### Completed synthetic engineering
 
