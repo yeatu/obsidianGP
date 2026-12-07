@@ -37,6 +37,9 @@ def test_production_worker_workflow_is_dedicated_and_default_off():
 
     assert "ref: ${{ github.sha }}" in worker_job
     assert "persist-credentials: false" in worker_job
+    assert "sparse-checkout: |" in worker_job
+    assert "            ГП/" in worker_job
+    assert "Этап W1/" in worker_job
     assert 'SFRA_GITHUB_WORKER_ENABLED: "1"' in worker_job
     assert "GITHUB_TOKEN: ${{ github.token }}" in worker_job
     assert "actions/upload-artifact" not in worker_job
