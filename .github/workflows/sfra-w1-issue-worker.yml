@@ -11,6 +11,7 @@ permissions: {}
 concurrency:
   group: sfra-w1-issue-${{ github.event.issue.number }}
   cancel-in-progress: false
+  queue: max
 
 jobs:
   w1-worker:
