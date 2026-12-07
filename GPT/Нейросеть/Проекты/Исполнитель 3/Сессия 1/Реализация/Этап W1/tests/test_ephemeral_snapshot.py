@@ -174,3 +174,147 @@ def test_rejects_workspace_inside_source_checkout(tmp_path: Path):
             source_commit_sha=source_sha,
             workflow_run_id="synthetic-run-5",
         )
+
+
+
+def _tree_fingerprint(root: Path) -> dict[str, tuple[int, str]]:
+    import hashlib
+
+    files = {}
+    for path in sorted(root.rglob("*")):
+        if path.is_symlink():
+            raise AssertionError("synthetic snapshot tree unexpectedly contains a symlink")
+        if path.is_file():
+            raw = path.read_bytes()
+            files[path.relative_to(root).as_posix()] = (
+                len(raw),
+                hashlib.sha256(raw).hexdigest(),
+            )
+    return files
+
+
+def test_ephemeral_pinned_snapshot_composes_through_real_e1_e2_e3_b1_v21_and_w1(tmp_path: Path):
+    from types import SimpleNamespace
+
+    from sfra_indexer import read_source_scope, resolve_current_node
+    from sfra_search.runtime import search_structural_database
+    from sfra_context_builder import ContextBuilder, TiktokenCounter, parse_search_request
+    from sfra_context_integrations import (
+        ContextIntegrationPipeline,
+        E1DependencyResolver,
+        E1SourceReader,
+        E2SearchAdapter,
+        ReadSourceRequest,
+        ReadSourceService,
+        SearchVaultService,
+    )
+    from sfra_web_adapter.content_response import (
+        project_read_source_result,
+        project_search_result,
+    )
+
+    checkout, source, source_sha, built = _build(tmp_path)
+    snapshot = built.snapshot
+    token_counter = TiktokenCounter("o200k_base")
+    source_api = SimpleNamespace(
+        read_source_scope=read_source_scope,
+        resolve_current_node=resolve_current_node,
+    )
+
+    source_reader = E1SourceReader(source_api, snapshot, token_counter)
+    search_adapter = E2SearchAdapter(
+        snapshot,
+        source_reader,
+        search_call=search_structural_database,
+        search_limit=20,
+    )
+    dependency_resolver = E1DependencyResolver(source_reader)
+    pipeline = ContextIntegrationPipeline(
+        pinned_snapshot=snapshot,
+        search_adapter=search_adapter,
+        context_builder=ContextBuilder(token_counter),
+        source_reader=source_reader,
+        dependency_resolver=dependency_resolver,
+    )
+    search_service = SearchVaultService(pipeline)
+    read_service = ReadSourceService(source_reader)
+
+    request = parse_search_request({
+        "query": "Синтетическая запись для проверки",
+        "task": "Verify ephemeral source through existing SFRA application services",
+        "budget_tokens": 3000,
+    })
+
+    source_before = _tree_fingerprint(source)
+    sidecar_before = _tree_fingerprint(built.sidecar_root)
+    search_result = search_service.search(request)
+
+    assert search_result.snapshot == snapshot.ref
+    assert pipeline._pinned is snapshot
+    assert search_adapter.pinned_snapshot is snapshot
+    assert source_reader.pinned_snapshot is snapshot
+    assert search_adapter.source_reader is source_reader
+    assert pipeline._source_reader is source_reader
+    assert search_service._pipeline is pipeline
+
+    candidates = search_result.search.batch.candidates
+    assert candidates, "E2 must find the exact synthetic source through the ephemeral E1 database"
+    candidate = candidates[0]
+    assert candidate.node_id
+    assert candidate.content_hash.startswith("sha256:")
+    assert "Синтетическая запись" in candidate.raw_text
+    assert search_result.context_pack["Included"]
+    included = search_result.context_pack["Included"]
+    assert any(
+        item["node_id"] == candidate.node_id
+        and item["content_hash"] == candidate.content_hash
+        for item in included
+    )
+
+    search_projection = project_search_result(search_result)
+    assert search_projection["snapshot_id"] == snapshot.ref.snapshot_id
+    assert search_projection["source_revision"] == {
+        "kind": "git_commit",
+        "commit_sha": source_sha,
+    }
+    assert search_projection["content_status"] == "included"
+    assert any(
+        item["node_id"] == candidate.node_id
+        and item["raw_text"] == candidate.raw_text
+        for item in search_projection["items"]
+    )
+
+    read_result = read_service.read(ReadSourceRequest(
+        node_id=candidate.node_id,
+        expected_hash=candidate.content_hash,
+        scope="node",
+        snapshot=snapshot.ref,
+    ))
+    assert read_result.status == "ok"
+    assert read_result.snapshot_id == snapshot.ref.snapshot_id
+    assert read_service.pinned_snapshot == snapshot.ref
+    assert read_service._source_reader is source_reader
+    assert read_result.fragments
+    assert any(
+        fragment.node_id == candidate.node_id
+        and fragment.content_hash == candidate.content_hash
+        and fragment.raw_text == candidate.raw_text
+        for fragment in read_result.fragments
+    )
+
+    read_projection = project_read_source_result(read_result)
+    assert read_projection["snapshot_id"] == snapshot.ref.snapshot_id
+    assert read_projection["source_revision"] == {
+        "kind": "git_commit",
+        "commit_sha": source_sha,
+    }
+    assert read_projection["content_status"] == "included"
+    assert read_projection["items"][0]["node_id"] == candidate.node_id
+    assert read_projection["items"][0]["content_hash"] == candidate.content_hash
+    assert read_projection["items"][0]["raw_text"] == candidate.raw_text
+
+    snapshot.verify_current()
+    assert _tree_fingerprint(source) == source_before
+    assert _tree_fingerprint(built.sidecar_root) == sidecar_before
+    assert _git(checkout, "status", "--porcelain", "--untracked-files=all") == ""
+    assert _git(built.sidecar_root, "status", "--porcelain", "--untracked-files=all") == ""
