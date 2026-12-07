@@ -418,7 +418,10 @@ def test_ephemeral_w1_composition_runs_one_v22_issue_per_temporary_snapshot(tmp_
     )
     read_status = read_composition.run(502)
     assert isinstance(read_status, TransportStatusV2)
-    assert read_status.transport_status == "COMPLETED", read_status.to_mapping()
+    assert read_status.transport_status == "COMPLETED", {
+        "error_code": read_status.error_code,
+        "captured_read_status": getattr(read_composition._read_capture.last_result, "status", None),
+    }
     assert read_status.operation == "read_source"
     read_result = read_composition._read_capture.last_result
     assert read_result is not None and read_result.status == "ok"
