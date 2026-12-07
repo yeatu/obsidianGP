@@ -125,6 +125,11 @@ def _fingerprint(root: Path) -> str:
     return digest.hexdigest()
 
 
+def _workspace(path: Path) -> Path:
+    path.mkdir(parents=True, exist_ok=True)
+    return path
+
+
 def _active_cloud_context(tmp_path: Path):
     source_root = tmp_path / "input-source"
     source_root.mkdir(parents=True)
@@ -165,10 +170,10 @@ def _active_cloud_context(tmp_path: Path):
 
     # STAGED and VERIFIED are verification states, not query capabilities.
     with pytest.raises(SnapshotMaterializationStateError):
-        materializer.materialize(ref.snapshot_id, tmp_path / "premature-staged")
+        materializer.materialize(ref.snapshot_id, _workspace(tmp_path / "premature-staged"))
 
     verification = materializer.materialize_for_verification(
-        ref.snapshot_id, tmp_path / "verification-workspace"
+        ref.snapshot_id, _workspace(tmp_path / "verification-workspace")
     )
     assert verification.catalogue_state is SnapshotLifecycleState.STAGED
     report = verify_materialized_cloud_index(
@@ -183,7 +188,7 @@ def _active_cloud_context(tmp_path: Path):
     assert catalogue.get_exact(ref.snapshot_id).state is SnapshotLifecycleState.VERIFIED
 
     with pytest.raises(SnapshotMaterializationStateError):
-        materializer.materialize(ref.snapshot_id, tmp_path / "premature-verified")
+        materializer.materialize(ref.snapshot_id, _workspace(tmp_path / "premature-verified"))
 
     state = catalogue.read_state()
     catalogue.activate(
@@ -193,7 +198,7 @@ def _active_cloud_context(tmp_path: Path):
     )
     assert catalogue.get_exact(ref.snapshot_id).state is SnapshotLifecycleState.ACTIVE
     materialized = materializer.materialize(
-        ref.snapshot_id, tmp_path / "active-workspace"
+        ref.snapshot_id, _workspace(tmp_path / "active-workspace")
     )
     handle = bind_cloud_query_handle(catalogue, materialized, report)
     assert handle.snapshot_id == ref.snapshot_id
