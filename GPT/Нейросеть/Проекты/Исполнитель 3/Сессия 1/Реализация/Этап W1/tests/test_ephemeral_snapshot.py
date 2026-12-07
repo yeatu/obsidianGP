@@ -318,3 +318,103 @@ def test_ephemeral_pinned_snapshot_composes_through_real_e1_e2_e3_b1_v21_and_w1(
     assert _tree_fingerprint(built.sidecar_root) == sidecar_before
     assert _git(checkout, "status", "--porcelain", "--untracked-files=all") == ""
     assert _git(built.sidecar_root, "status", "--porcelain", "--untracked-files=all") == ""
+
+
+
+def test_ephemeral_w1_composition_runs_v22_worker_and_bounded_search_read_responses(tmp_path: Path):
+    import json
+
+    from sfra_issue_core import InMemoryTransportStatusStore, IssueRecord, TransportStatusV2
+    from sfra_web_adapter.composition import build_ephemeral_w1_composition
+
+    worker_sha = "d" * 40
+    issues = {}
+
+    class FakeIssueReader:
+        def read_issue(self, issue_number: int):
+            return issues[issue_number]
+
+    def issue_record(number: int, operation: str, payload: dict, request_id: str) -> IssueRecord:
+        body = json.dumps({
+            "protocol_version": "sfra.issue.v1",
+            "request_id": request_id,
+            "operation": operation,
+            "payload": payload,
+        }, ensure_ascii=False, separators=(",", ":"))
+        return IssueRecord(
+            number=number,
+            title=f"[SFRA] synthetic {operation}",
+            repository_full_name="yeatu/obsidianGP",
+            author_login="yeatu",
+            body=body,
+            is_pull_request=False,
+        )
+
+    checkout, source, source_sha = _source_checkout(tmp_path)
+    composition = build_ephemeral_w1_composition(
+        vault_git_root=str(checkout),
+        vault_root=str(source),
+        workspace_root=str(tmp_path / "runner-temp"),
+        source_commit_sha=source_sha,
+        workflow_run_id="synthetic-v22-worker-run",
+        worker_commit_sha=worker_sha,
+        issue_reader=FakeIssueReader(),
+        status_store=InMemoryTransportStatusStore(),
+        search_limit=20,
+    )
+
+    issues[501] = issue_record(
+        501,
+        "search_vault",
+        {"query": "Синтетическая запись для проверки", "budget_tokens": 3000},
+        "b9d6d108-b1e0-4a77-9b1b-779a3c8c0c01",
+    )
+    search_status = composition.run(501)
+    assert isinstance(search_status, TransportStatusV2)
+    assert search_status.transport_status == "COMPLETED"
+    assert search_status.operation == "search_vault"
+    search_result = composition._search_capture.last_result
+    assert search_result is not None
+    candidate = search_result.search.batch.candidates[0]
+    search_projection = composition.project_response("search_vault")
+    assert search_projection["snapshot_id"] == composition.snapshot.ref.snapshot_id
+    assert search_projection["source_revision"] == {
+        "kind": "git_commit",
+        "commit_sha": source_sha,
+    }
+    assert any(
+        item["node_id"] == candidate.node_id
+        and item["content_hash"] == candidate.content_hash
+        and item["raw_text"] == candidate.raw_text
+        for item in search_projection["items"]
+    )
+
+    issues[502] = issue_record(
+        502,
+        "read_source",
+        {
+            "node_id": candidate.node_id,
+            "expected_hash": candidate.content_hash,
+            "scope": "node",
+        },
+        "7f1511bf-46a5-46cb-a1f7-6b1bb18b3f55",
+    )
+    read_status = composition.run(502)
+    assert isinstance(read_status, TransportStatusV2)
+    assert read_status.transport_status == "COMPLETED"
+    assert read_status.operation == "read_source"
+    read_result = composition._read_capture.last_result
+    assert read_result is not None and read_result.status == "ok"
+    read_projection = composition.project_response("read_source")
+    assert read_projection["snapshot_id"] == composition.snapshot.ref.snapshot_id
+    assert read_projection["source_revision"] == {
+        "kind": "git_commit",
+        "commit_sha": source_sha,
+    }
+    assert read_projection["items"][0]["node_id"] == candidate.node_id
+    assert read_projection["items"][0]["content_hash"] == candidate.content_hash
+    assert read_projection["items"][0]["raw_text"] == candidate.raw_text
+
+    composition.snapshot.verify_current()
+    assert _git(checkout, "status", "--porcelain", "--untracked-files=all") == ""
+    assert _git(composition.snapshot_build.sidecar_root, "status", "--porcelain", "--untracked-files=all") == ""
