@@ -176,7 +176,8 @@ def _validate_database_node_id_strategy(
                 expected_id = "node_" + hashlib.sha256(canonical.encode("utf-8")).hexdigest()
                 if node_id != expected_id:
                     raise StateError(
-                        "SQLite structural node Node ID does not match its source address and manifest namespace"
+                        "SQLite structural node Node ID does not match manifest Node ID strategy: "
+                        "source address or manifest namespace mismatch"
                     )
         else:
             for row in connection.execute("SELECT node_id FROM structural_nodes"):
