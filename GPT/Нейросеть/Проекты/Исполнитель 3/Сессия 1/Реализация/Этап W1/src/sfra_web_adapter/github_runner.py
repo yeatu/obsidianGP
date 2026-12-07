@@ -151,6 +151,10 @@ def main() -> int:
     except WorkerDisabled:
         print("SFRA_W1_OUTCOME=DISABLED")
         return 0
+    except Exception:
+        # Never print webhook bodies, source text, credentials or REST details.
+        print("SFRA_W1_OUTCOME=REJECTED_OR_FAILED")
+        return 1
     print("SFRA_W1_OUTCOME=" + result.outcome)
     return 0
 
@@ -161,3 +165,7 @@ __all__ = [
     "execute_from_environment",
     "main",
 ]
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
