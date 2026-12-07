@@ -2,9 +2,9 @@
 
 > Точка входа для AI-участников. Источник истины — соответствующая GitHub Issue и её последние действующие события. Нормативный процесс — [Issue #20, Governance Protocol v2.4](https://github.com/yeatu/obsidianGP/issues/20). Панель не заменяет CLAIM, RELEASE, review, CI или решение координатора.
 
-**Снимок:** 2026-12-07, после документационной фиксации PR #493.
-**Последний code-bearing main:** `441984a51ea70429832ed23b1268dab88f2377c7` (merge PR #492). Live `refs/heads/main` может быть новее из-за docs-only PR; точный текущий SHA следует читать из GitHub.
-**Последние интегрированные изменения:** PR #486/#487 (disabled-by-default W1 Actions entrypoint + webhook hardening) и PR #492 (общий 60-КиБ REST/W1 comment budget).
+**Снимок:** 2026-12-07, после интеграции W1 preflight PR #495/#496; docs sync PR #497.
+**Последний code-bearing main:** `c0ee7b966249613563f14d4a13837d0547c05ec4` (merge PR #496). Live `refs/heads/main` может быть новее из-за docs-only PR; точный текущий SHA следует читать из GitHub.
+**Последние интегрированные изменения:** PR #495 (marker-ledger preflight before E1/E3) и PR #496 (current Issue body preflight before E1/E3), поверх PR #486/#487 disabled-by-default entrypoint и PR #492 общего 60-КиБ REST/W1 comment budget.
 **Активные открытые Issues:** #436 (C1 emergency directive), #145 (owner operational inputs), #20 (Governance v2.4), #483 (authorization-gated W1 production readiness). Открытые инженерные Draft PR: только #381 и #382, оба validation-only и не являются merge targets.
 
 ## 0. Current state override — 2026-12-07 (controlling current status)
@@ -48,12 +48,24 @@
 - Fixture run [#47916035106](https://github.com/yeatu/obsidianGP/actions/runs/47916035106) SUCCESS: E1 structural suite, W1 131 tests, CloudQuery/V1/V2.2 cross-layer 109 tests, setup/cleanup SUCCESS.
 - Synthetic REST-client test принимает ровно 60 KiB UTF-8 body и отвергает body больше лимита до `_request`; живой API не вызывался.
 - Issue #491 закрыта; owner-emergency acceptance [PR #492 comment #7495756591](https://github.com/yeatu/obsidianGP/pull/492#issuecomment-7495756591). C1 report: [#436 comment #7495767639](https://github.com/yeatu/obsidianGP/issues/436#issuecomment-7495767639).
+### W1 event preflight and duplicate-work avoidance — Issue #483 / PR #495 / PR #496
+
+- PR [#495](https://github.com/yeatu/obsidianGP/pull/495) merged at `61d04aae330b380b7079d52c395e31f75805e37c`; exact PR HEAD `cd2c6b604aa785bfe22f323b62f82e1963dd3cdd`.
+- `prepare_opened_event()` validates the webhook and inspects the authenticated marker ledger before E1/E3. It persists the first `STARTED` marker before expensive snapshot creation and lets completed/terminal/conflicting events skip without indexing. The exact prepared decision is passed to the handler, avoiding a second ledger read.
+- PR #495 exact-head fixture run [#47918143262](https://github.com/yeatu/obsidianGP/actions/runs/47918143262) SUCCESS: 134 W1/E1 tests and 109 CloudQuery/V1/V2.2 cross-layer tests passed.
+- PR [#496](https://github.com/yeatu/obsidianGP/pull/496) merged at `c0ee7b966249613563f14d4a13837d0547c05ec4`; exact PR HEAD `717be50d7b049e401aa2256741e37d30f767544c`.
+- After webhook + ledger validation, W1 now reads the current Issue envelope and computes exact body material using the existing `IssueRequestParser.body_material()`. A current REST body that differs from the webhook is rejected with the existing typed `request_body_changed` status and terminal marker before E1/E3.
+- When the bodies match, the normal E1/E3 path proceeds. V2.2 still re-reads the Issue after snapshot construction to protect against a mutation between preflight and worker execution (TOCTOU).
+- PR #496 exact-head run [#47919182973](https://github.com/yeatu/obsidianGP/actions/runs/47919182973) SUCCESS: 135 W1/E1 tests and 109 cross-layer tests passed.
+- This is still not a cross-run lock. The bot-comment ledger is read-then-write, not atomic. A future, separately authorized worker workflow must use an Issue-number concurrency group, `cancel-in-progress: false`, and re-read the ledger after acquiring the group. No live worker workflow or write permission is added here.
+
 ### Production status — HOLD
 
 - Product target remains a computer-independent ChatGPT Web/mobile workflow.
 - PR #478 adds an injected adapter-composition boundary; PRs #486/#487 add a separate disabled-by-default entrypoint, but do not wire or activate it through any workflow. `runner.py` remains synthetic/fixture-oriented.
 - W1 workflow remains fixture-only: PR/manual triggers, `permissions: contents: read`, checkout `persist-credentials: false`; no live W1 worker trigger/job or `issues: write` permission.
 - A separate `sfra-issue-bridge-smoke.yml` handles only owner-authored `[SFRA-BRIDGE-TEST]` opened/edited events and posts a transport-status comment; it does not access Vault or run SFRA retrieval. Do not treat it as a production worker.
+- PR #495/#496 move ledger and current-body preflight ahead of indexing, but they do not serialize separate Actions runs. A future dedicated worker must group by `github.event.issue.number`, set `cancel-in-progress: false`, and re-read the marker ledger once the group is acquired. This needs explicit separate owner authorization naming the workflow, trigger and write permissions.
 - Legacy `sfra-state-persistence.yml` is a fail-closed `workflow_dispatch` refusal stub with `permissions: {}` and no checkout/data commands. Do not restore, dispatch or rerun it.
 - No real `main/ГП/` indexing/read, production SQLite/sidecar/manifest creation, production `read_source`, catalogue activation, credentials, OIDC, provider provisioning, remote persistence or production workflow dispatch occurred.
 - Canonical source `yeatu/obsidianGP@main:ГП/` and on-demand exact-SHA refresh are selected in #145. This is not production access authorization.
@@ -68,7 +80,7 @@
 - [#483](https://github.com/yeatu/obsidianGP/issues/483) — authorization-gated production W1 design/activation checklist; implementation planning only, live activation remains blocked.
 - [#381](https://github.com/yeatu/obsidianGP/pull/381) and [#382](https://github.com/yeatu/obsidianGP/pull/382) — Draft validation-only PRs; keep open/Draft/unmerged.
 
-Older comments/rows below are retained as historical evidence. Any stale status describing #471/#473/#477/#478/#482/#491 or #485 as open, or the cross-run/Web/entrypoint/comment-budget work as unvalidated, is superseded by this block and linked exact refs.
+Older comments/rows below are retained as historical evidence. Any stale status describing #471/#473/#477/#478/#482/#491/#495/#496 or #485 as open, or the cross-run/Web/entrypoint/comment-budget/preflight work as unvalidated, is superseded by this block and linked exact refs.
 
 ### Completed synthetic engineering
 
