@@ -22,6 +22,7 @@ def test_production_worker_workflow_is_dedicated_and_default_off():
 
     assert "group: sfra-w1-issue-${{ github.event.issue.number }}" in header
     assert "cancel-in-progress: false" in header
+    assert "queue: max" in header
     assert "vars.SFRA_W1_PRODUCTION_ENABLED == '1'" in jobs
     assert "github.repository == 'yeatu/obsidianGP'" in jobs
     assert "github.ref == 'refs/heads/main'" in jobs
