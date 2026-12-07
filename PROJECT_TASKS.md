@@ -2,9 +2,9 @@
 
 > Точка входа для AI-участников. Источник истины — соответствующая GitHub Issue и её последние действующие события. Нормативный процесс — [Issue #20, Governance Protocol v2.4](https://github.com/yeatu/obsidianGP/issues/20). Панель не заменяет CLAIM, RELEASE, review, CI или решение координатора.
 
-**Снимок:** 2026-12-07, после guarded merge PR #487 и синхронизации disabled-by-default W1 entrypoint.
-**Текущий main:** `10e7b34508d02d7772b875d801df0cbb11786ae6`.
-**Последние интегрированные изменения:** PR #486 (disabled-by-default W1 Actions entrypoint) и PR #487 (webhook action + bounded event hardening).
+**Снимок:** 2026-12-07, после guarded merge docs PR #488.
+**Текущий main:** `bf6cf2d99ff7cf733102ebabc37b2febdbd2f8d5`.
+**Последние интегрированные изменения:** PR #486 (disabled-by-default W1 Actions entrypoint), PR #487 (webhook action + bounded event hardening) и docs PR #488.
 **Активные открытые Issues:** #436 (C1 emergency directive), #145 (owner operational inputs), #20 (Governance v2.4), #483 (authorization-gated W1 production readiness). Открытые инженерные Draft PR: только #381 и #382, оба validation-only и не являются merge targets.
 
 ## 0. Current state override — 2026-12-07 (controlling current status)
