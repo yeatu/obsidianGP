@@ -154,6 +154,49 @@ def run_case(spec, snapshot, runtime, second_runtime):
     }
 
 
+def scan_node_id_collisions(vault_root):
+    from sfra_indexer import parse_markdown, read_markdown_file
+    from sfra_indexer.identity import deterministic_node_id
+
+    namespace = "github:yeatu/obsidianGP@main:ГП"
+    seen = {}
+    collisions = []
+    total_nodes = 0
+    markdown_files = sorted(
+        (item for item in vault_root.rglob("*") if item.is_file() and item.suffix.lower() == ".md"),
+        key=lambda item: item.as_posix().casefold(),
+    )
+    for source_file in markdown_files:
+        relative_path = source_file.relative_to(vault_root).as_posix()
+        parsed = parse_markdown(read_markdown_file(source_file), relative_path)
+        for node in parsed.iter_nodes():
+            total_nodes += 1
+            node_id = deterministic_node_id(namespace, node)
+            address = {
+                "path": relative_path,
+                "node_type": node.node_type,
+                "line_start": node.line_start,
+                "line_end": node.line_end,
+                "byte_start": node.byte_start,
+                "byte_end": node.byte_end,
+                "content_hash": node.content_hash,
+            }
+            previous = seen.get(node_id)
+            if previous is not None:
+                collisions.append({
+                    "node_id": node_id,
+                    "first": previous,
+                    "second": address,
+                })
+            else:
+                seen[node_id] = address
+    return {
+        "documents": len(markdown_files),
+        "nodes": total_nodes,
+        "collisions": collisions,
+    }
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--source-git-root", type=Path, required=True)
@@ -182,6 +225,13 @@ def main():
 
     from sfra_web_adapter.ephemeral_snapshot import build_ephemeral_pinned_snapshot
     from sfra_indexer import get_database_summary
+
+    collision_scan = scan_node_id_collisions(source_root)
+    if collision_scan["collisions"]:
+        raise PilotFailure(
+            "source-address-v1 Node ID collisions: "
+            + json.dumps(collision_scan["collisions"][:20], ensure_ascii=False)
+        )
 
     specs = (
         {
