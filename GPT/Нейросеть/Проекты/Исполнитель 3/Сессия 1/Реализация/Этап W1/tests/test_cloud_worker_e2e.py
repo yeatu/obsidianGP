@@ -364,6 +364,9 @@ def test_cloud_bound_v3_worker_search_then_read_source_through_real_w1_handler(t
     candidate = candidates[0]
     assert candidate.node_id.startswith("node_")
     assert candidate.content_hash.startswith("sha256:")
+    address = reader.resolve_current_node(candidate.node_id, handle)
+    assert address["status"] == "ok"
+    assert address["address"]["content_hash"] == candidate.content_hash
 
     read_body = _v2_body(
         handle.snapshot_id,
