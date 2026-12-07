@@ -1220,3 +1220,34 @@ def test_w1_actions_entrypoint_runs_exact_sha_with_fake_rest_and_cleans_temp_wor
     assert not workspace.exists()
     assert list(runner_temp.iterdir()) == []
     assert _git(checkout, "status", "--porcelain", "--untracked-files=all") == ""
+
+
+def test_w1_actions_entrypoint_rejects_non_main_ref_before_reading_event(tmp_path: Path):
+    from sfra_web_adapter.entrypoint import WorkerEntrypointConfigurationError, run_enabled_worker
+
+    checkout, source, source_sha = _source_checkout(tmp_path)
+    runner_temp = tmp_path / "runner-temp"
+    runner_temp.mkdir()
+    env = _disabled_worker_environment(checkout, runner_temp, tmp_path / "missing-event.json", source_sha)
+    env["GITHUB_REF"] = "refs/heads/feature"
+    calls = []
+
+    with pytest.raises(WorkerEntrypointConfigurationError, match="main branch event context"):
+        run_enabled_worker(
+            env,
+            event_reader=lambda path: calls.append(("event", path)),
+            client_factory=lambda token, repository: calls.append(("client", repository)),
+        )
+
+    assert calls == []
+    assert list(runner_temp.iterdir()) == []
+    assert _git(checkout, "status", "--porcelain", "--untracked-files=all") == ""
+
+
+def test_w1_actions_entrypoint_event_file_size_is_bounded(tmp_path: Path):
+    from sfra_web_adapter.entrypoint import WorkerEntrypointConfigurationError, _read_event_file
+
+    event_path = tmp_path / "oversized-event.json"
+    event_path.write_bytes(b" " * (256 * 1024 + 1))
+    with pytest.raises(WorkerEntrypointConfigurationError, match="256 KiB limit"):
+        _read_event_file(str(event_path))
