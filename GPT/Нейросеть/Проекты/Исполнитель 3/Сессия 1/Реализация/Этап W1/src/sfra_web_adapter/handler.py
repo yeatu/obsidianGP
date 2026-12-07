@@ -96,15 +96,13 @@ def _event_body_envelope(request: OpenedIssueRequest) -> Mapping[str, object] | 
     try:
         text = request.body.decode("utf-8", errors="strict")
         candidate = text
-        if text.lstrip().startswith("\\x60\\x60\\x60"):
-            match = re.fullmatch(
-                r"\\s*\\x60{3}json[ \\t]*\\r?\\n(.*?)\\r?\\n\\x60{3}[ \\t]*\\s*",
-                text,
-                re.DOTALL,
-            )
-            if match is None:
+        fence = chr(96) * 3
+        stripped = text.strip()
+        if stripped.startswith(fence):
+            lines = stripped.splitlines()
+            if len(lines) < 3 or lines[0] != fence + "json" or lines[-1] != fence:
                 return None
-            candidate = match.group(1)
+            candidate = "\\n".join(lines[1:-1])
         parsed = json.loads(candidate, object_pairs_hook=_reject_duplicate_pairs)
     except (UnicodeDecodeError, json.JSONDecodeError, ValueError, RecursionError):
         return None
