@@ -1316,3 +1316,82 @@ def test_w1_actions_entrypoint_rejects_environment_action_mismatch(tmp_path: Pat
     assert calls == []
     assert list(runner_temp.iterdir()) == []
     assert _git(checkout, "status", "--porcelain", "--untracked-files=all") == ""
+
+
+@pytest.mark.parametrize("failure_stage", ["build", "worker"])
+def test_w1_actions_entrypoint_cleans_partial_workspace_after_failure(
+    tmp_path: Path, monkeypatch, failure_stage: str
+):
+    import json
+
+    from sfra_web_adapter.entrypoint import run_enabled_worker
+    import sfra_web_adapter.github_worker as github_worker
+
+    checkout, source, source_sha = _source_checkout(tmp_path)
+    runner_temp = tmp_path / "runner-temp"
+    runner_temp.mkdir()
+    issue, event = _synthetic_issue_record(
+        913,
+        "search_vault",
+        {"query": "Синтетическая проверка очистки", "budget_tokens": 3000},
+        "e3111c4f-e5b1-4672-b2bd-5ba2e1b8912a",
+    )
+    event["action"] = "opened"
+    client = _FakeGitHubRESTClient()
+    client.set_issue(_fake_rest_issue(issue))
+    event_path = tmp_path / "event.json"
+    event_path.write_text(json.dumps(event, ensure_ascii=False), encoding="utf-8")
+    env = _disabled_worker_environment(checkout, runner_temp, event_path, source_sha)
+
+    class _Snapshot:
+        ref = type(
+            "SnapshotRef",
+            (),
+            {"snapshot_id": "sha256:" + "c" * 64, "vault_commit_sha": source_sha},
+        )()
+
+        def verify_current(self):
+            return None
+
+    class _FailingWorker:
+        def run(self, issue_number, *, snapshot, worker_commit_sha):
+            raise RuntimeError("synthetic worker failure")
+
+    def partial_build(**kwargs):
+        workspace = Path(kwargs["workspace_root"])
+        workspace.mkdir(parents=True)
+        (workspace / "partial-index.sqlite").write_bytes(b"synthetic partial index")
+        if failure_stage == "build":
+            raise RuntimeError("synthetic snapshot build failure")
+        return type(
+            "SyntheticComposition",
+            (),
+            {
+                "snapshot": _Snapshot(),
+                "worker": _FailingWorker(),
+                "project_response": staticmethod(lambda operation: None),
+            },
+        )()
+
+    monkeypatch.setattr(
+        github_worker, "build_ephemeral_w1_composition", partial_build
+    )
+
+    expected_message = (
+        "synthetic snapshot build failure"
+        if failure_stage == "build"
+        else "synthetic worker failure"
+    )
+    with pytest.raises(RuntimeError, match=expected_message):
+        run_enabled_worker(
+            env,
+            client_factory=lambda token, repository: client,
+        )
+
+    workspace = runner_temp / "sfra-w1-30001-attempt-1"
+    assert not workspace.exists()
+    assert list(runner_temp.iterdir()) == []
+    assert client.issue_reads == [913]
+    assert len(client.by_issue[913]) == 1
+    assert "state=STARTED" in str(client.by_issue[913][0]["body"])
+    assert _git(checkout, "status", "--porcelain", "--untracked-files=all") == ""
