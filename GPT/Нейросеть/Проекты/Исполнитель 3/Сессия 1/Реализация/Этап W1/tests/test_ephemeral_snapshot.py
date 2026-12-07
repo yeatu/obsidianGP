@@ -677,8 +677,6 @@ def test_ephemeral_composition_runs_full_w1_event_worker_and_comment_round_trip(
     )
     assert "deferred" not in json.dumps(search_projection["items"], ensure_ascii=False)
     search_composition.snapshot.verify_current()
-    read_composition.snapshot.verify_current()
-    assert _git(read_composition.snapshot_build.sidecar_root, "status", "--porcelain", "--untracked-files=all") == ""
 
     # A later runner rebuilds the E1 index from the same exact source commit.
     # source-address-v1 preserves the logical Node ID while the physical
@@ -744,6 +742,8 @@ def test_ephemeral_composition_runs_full_w1_event_worker_and_comment_round_trip(
     assert _git(checkout, "status", "--porcelain", "--untracked-files=all") == ""
     assert _git(search_composition.snapshot_build.sidecar_root, "status", "--porcelain", "--untracked-files=all") == ""
     search_composition.snapshot.verify_current()
+    read_composition.snapshot.verify_current()
+    assert _git(read_composition.snapshot_build.sidecar_root, "status", "--porcelain", "--untracked-files=all") == ""
 
 
 def test_w1_handler_rejects_changed_issue_body_before_ephemeral_worker_services(tmp_path: Path):
