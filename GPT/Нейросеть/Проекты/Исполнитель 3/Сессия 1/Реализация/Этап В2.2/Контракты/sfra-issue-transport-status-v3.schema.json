@@ -46,7 +46,7 @@
               "ok", "stale", "stale_source", "ambiguous", "deleted", "not_found",
               "invalid_request", "source_unavailable", "integrity_error",
               "budget_exceeded", "snapshot_mismatch", "complete", "partial",
-              "empty", "error", "unknown", "budget_limited", "failed"
+              "empty", "error", "unknown", "budget_limited", "failed", "integrity_warning"
             ]},
             "scope": {
               "oneOf": [
@@ -76,7 +76,7 @@
                 "invalid_request", "stale_source", "ambiguous", "deleted", "not_found",
                 "snapshot_mismatch", "document_hash_mismatch", "snapshot_generation_mismatch",
                 "source_unavailable", "integrity_error", "dependency_missing",
-                "dependency_unresolved", "search_incomplete", "retrieval_error"
+                "dependency_unresolved", "search_incomplete", "retrieval_error", "source_reader_error", "search_result_truncated"
               ]}
             }
           }

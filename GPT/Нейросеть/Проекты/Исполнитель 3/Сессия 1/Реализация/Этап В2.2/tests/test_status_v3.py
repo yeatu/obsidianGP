@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import pytest
 
-from sfra_issue_core import TransportStatusV3, validate_transport_status_v3
+from sfra_issue_core import TransportStatusV3, validate_transport_status_v2, validate_transport_status_v3
 from conftest import REQUEST_ID, WORKER_SHA
 
 SNAPSHOT_ID = "sha256:" + "c" * 64
@@ -67,3 +67,63 @@ def test_status_v3_rejects_invalid_identity_and_unbounded_fields(mutation):
     mutation(data)
     with pytest.raises(ValueError):
         validate_transport_status_v3(data)
+
+
+def test_status_v3_round_trips_new_safe_b1_integrity_values():
+    result = {
+        "operation": "search_vault",
+        "business_status": "integrity_warning",
+        "scope": None,
+        "counts": {"included": 0, "candidates": 0},
+        "diagnostic_codes": ["source_reader_error", "search_result_truncated"],
+    }
+    status = TransportStatusV3(
+        status_schema_version=3,
+        issue_number=15,
+        request_id=REQUEST_ID,
+        operation="search_vault",
+        transport_status="COMPLETED",
+        request_body_sha256="sha256:" + "b" * 64,
+        worker_commit_sha=WORKER_SHA,
+        snapshot_schema_version=2,
+        snapshot_id=SNAPSHOT_ID,
+        result=result,
+    )
+
+    wire = status.to_mapping()
+    assert wire["result"]["business_status"] == "integrity_warning"
+    assert wire["result"]["diagnostic_codes"] == [
+        "source_reader_error",
+        "search_result_truncated",
+    ]
+    assert validate_transport_status_v3(wire)["result"] == wire["result"]
+
+
+@pytest.mark.parametrize(
+    ("business_status", "diagnostic_codes"),
+    [
+        ("integrity_warning", []),
+        ("complete", ["source_reader_error"]),
+        ("complete", ["search_result_truncated"]),
+    ],
+)
+def test_legacy_v2_allowlists_remain_unchanged(business_status, diagnostic_codes):
+    legacy = {
+        "status_schema_version": 2,
+        "issue_number": 15,
+        "request_id": REQUEST_ID,
+        "operation": "search_vault",
+        "transport_status": "COMPLETED",
+        "request_body_sha256": "sha256:" + "b" * 64,
+        "worker_commit_sha": WORKER_SHA,
+        "error_code": None,
+        "result": {
+            "operation": "search_vault",
+            "business_status": business_status,
+            "scope": None,
+            "counts": {},
+            "diagnostic_codes": diagnostic_codes,
+        },
+    }
+    with pytest.raises(ValueError):
+        validate_transport_status_v2(legacy)
