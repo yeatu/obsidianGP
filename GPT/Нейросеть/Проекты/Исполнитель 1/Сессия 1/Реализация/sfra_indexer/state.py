@@ -7,6 +7,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import sqlite3
 import uuid
 from typing import Any
@@ -66,6 +67,69 @@ def _inspect_database(path: Path) -> int:
         return schema_version
     except sqlite3.Error as exc:
         raise StateError(f"SQLite integrity/schema inspection failed: {exc}") from exc
+    finally:
+        connection.close()
+
+
+_UUID_NODE_ID_RE = re.compile(
+    r"node_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\\Z"
+)
+_SOURCE_ADDRESS_NODE_ID_RE = re.compile(r"node_[0-9a-f]{64}\\Z")
+
+
+def _validate_database_node_id_strategy(path: Path, strategy: str | None) -> None:
+    """Ensure every stored/reference Node ID matches the manifest's declared strategy.
+
+    Older manifests without a strategy remain readable. New strategy-bearing
+    manifests must not relabel a UUID4 index as source-address-v1 or vice versa.
+    """
+    if strategy is None:
+        return
+    pattern = (
+        _UUID_NODE_ID_RE
+        if strategy == "incremental-uuid4-v1"
+        else _SOURCE_ADDRESS_NODE_ID_RE
+    )
+    connection = _read_only_connection(path)
+    try:
+        tables = {
+            row[0]
+            for row in connection.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'table'"
+            )
+        }
+        required = {"structural_nodes", "node_match_events", "node_versions"}
+        if not required.issubset(tables):
+            raise StateError("Node ID strategy validation requires the E1 schema v2 tables")
+
+        def check(value: Any, location: str, *, nullable: bool = False) -> None:
+            if nullable and value is None:
+                return
+            if not isinstance(value, str) or pattern.fullmatch(value) is None:
+                raise StateError(
+                    f"SQLite {location} does not match manifest Node ID strategy {strategy!r}"
+                )
+
+        for row in connection.execute("SELECT node_id FROM structural_nodes"):
+            check(row[0], "structural_nodes.node_id")
+
+        for row in connection.execute(
+            "SELECT node_id, candidate_node_ids_json FROM node_match_events"
+        ):
+            check(row[0], "node_match_events.node_id")
+            try:
+                candidates = json.loads(row[1])
+            except (TypeError, json.JSONDecodeError) as exc:
+                raise StateError("SQLite node_match_events candidate IDs are malformed") from exc
+            if not isinstance(candidates, list):
+                raise StateError("SQLite node_match_events candidate IDs must be an array")
+            for candidate in candidates:
+                check(candidate, "node_match_events.candidate_node_ids_json")
+
+        for row in connection.execute("SELECT parent_node_id FROM node_versions"):
+            check(row[0], "node_versions.parent_node_id", nullable=True)
+    except sqlite3.Error as exc:
+        raise StateError(f"Cannot validate SQLite Node ID strategy: {exc}") from exc
     finally:
         connection.close()
 
@@ -164,6 +228,9 @@ def verify_state_directory(state_dir: str | Path) -> dict[str, Any]:
             f"SQLite schema version mismatch: manifest={manifest_schema}, "
             f"database={schema_version}"
         )
+    if node_id_strategy is not None and schema_version < 2:
+        raise StateError("Manifest Node ID strategy requires E1 SQLite schema v2")
+    _validate_database_node_id_strategy(database_path, node_id_strategy)
     return manifest
 
 
@@ -222,6 +289,11 @@ def create_state_snapshot(
     source_path = Path(db_path).expanduser().resolve()
     if not source_path.is_file():
         raise StateError(f"Source SQLite database does not exist: {source_path}")
+    if node_id_strategy is not None:
+        source_schema = _inspect_database(source_path)
+        if source_schema < 2:
+            raise StateError("Manifest Node ID strategy requires E1 SQLite schema v2")
+        _validate_database_node_id_strategy(source_path, node_id_strategy)
 
     root = Path(state_dir).expanduser().resolve()
     database_path = root / DATABASE_RELATIVE_PATH
