@@ -2,51 +2,53 @@
 
 > Точка входа для AI-участников. Источник истины — соответствующая GitHub Issue и её последние действующие события. Нормативный процесс — [Issue #20, Governance Protocol v2.4](https://github.com/yeatu/obsidianGP/issues/20). Панель не заменяет CLAIM, RELEASE, review, CI или решение координатора.
 
-**Снимок:** 2026-12-07, после guarded merge PR #473.
-**Текущий main:** `8df29c8fa13537e29f852a1dcfff83db5aa16da6`.
-**Последнее интегрированное изменение:** PR #473, deterministic E1 source-address Node IDs для независимых ephemeral runners.
-**Активные открытые Issues:** #436 (C1 emergency directive), #145 (owner operational inputs), #20 (Governance v2.4). Открытые инженерные Draft PR: только #381 и #382, оба validation-only и не являются merge targets.
+**Снимок:** 2026-12-07, после guarded merge PR #478.
+**Текущий main:** `f92e7a7dbfbb7f043392a00930210289fe905fc1`.
+**Последние инженерные интеграции:** PR #473 (E1 deterministic cross-run Node IDs) и PR #478 (инъецируемый GitHub REST → ephemeral SFRA W1 composition).
+**Активные открытые Issues:** #436 (C1 emergency directive), #145 (owner runtime inputs), #20 (Governance v2.4). Открытые инженерные Draft PR: #381 и #382, оба validation-only и не merge targets.
 
 ## 0. Current state override — 2026-12-07 (controlling current status)
 
-### Завершение cross-run identity — Issue #471 / PR #473
+### Cross-run identity — Issue #471 / PR #473
 
-- Issue #471 автоматически закрыта после merge PR #473.
-- PR #473 слит в main merge-коммитом `8df29c8fa13537e29f852a1dcfff83db5aa16da6`.
-- Точный принятый PR HEAD: `0034a0d69db89058225986f163fc3a6a0b63b648`; base/main перед merge: `758107c367629c40db71034aba49028ec0efe078`.
-- Diff: 13 файлов в E1 и W1; base не отставал, merge выполнен с expected-head guard.
-- `source-address-v1` — opt-in deterministic SHA-256 Node ID из source namespace, path, node type/heading provenance, exact spans и Content Hash. UUID4 остаётся стандартным поведением E1 для существующих потребителей.
-- Новый runner может выполнить `read_source` по Node ID + Content Hash, возвращённым предыдущим runner, если логический source address и содержимое не изменились. Физические SQLite/sidecar/PinnedSnapshot identities у runner независимы и не смешиваются.
-- Manifest verifier теперь сверяет объявленную стратегию с реальными Node ID в SQLite; для deterministic режима пересчитывает каждый ID по исходному фрагменту и manifest namespace. Подмена namespace, ID-стратегии или содержимого приводит к fail-closed.
-- OWNER_EMERGENCY_ACCEPTANCE зафиксирован в [PR #473 comment #7494769995](https://github.com/yeatu/obsidianGP/pull/473#issuecomment-7494769995). Это не независимый A verdict и не E RELEASE.
+- Issue #471 закрыта автоматически после merge PR #473.
+- PR #473 слит merge-коммитом `8df29c8fa13537e29f852a1dcfff83db5aa16da6`; точный PR HEAD `0034a0d69db89058225986f163fc3a6a0b63b648`; base перед merge `758107c367629c40db71034aba49028ec0efe078`.
+- Diff: 13 E1/W1 файлов; merge был guarded по expected HEAD.
+- `source-address-v1` создаёт opt-in deterministic SHA-256 Node ID из source namespace, path, node type/heading provenance, exact source spans и Content Hash. UUID4 остаётся default для существующих E1 потребителей.
+- Между независимыми runners сохраняется логическая Node ID + Content Hash идентичность; физические SQLite/sidecar/PinnedSnapshot identities различаются.
+- Manifest verifier сверяет стратегию и namespace с фактическими SQLite IDs; для deterministic режима пересчитывает ID из исходного фрагмента и namespace, fail-closed при mismatch.
+- Exact-head CI: E1 structural #47908571926 SUCCESS; E1 cloud verifier #47908571834 SUCCESS; W1 #47908571604 SUCCESS (122 tests + 109 cross-layer); B1 #47908571897 SUCCESS (47); synthetic gold benchmark #47908572229 SUCCESS.
+- Owner-emergency acceptance: [PR #473 comment #7494769995](https://github.com/yeatu/obsidianGP/pull/473#issuecomment-7494769995).
 
-### Exact-head validation — PR #473
+### GitHub REST → ephemeral SFRA composition — Issue #477 / PR #478
 
-Все обязательные synthetic-контуры завершились SUCCESS на точном HEAD `0034a0d69db89058225986f163fc3a6a0b63b648`:
-
-- E1 structural/contract suite: run [#47908571926](https://github.com/yeatu/obsidianGP/actions/runs/47908571926) SUCCESS; полный unit/contract suite, CLI и fixture-only boundary прошли.
-- E1 cloud-index verifier/regression suite: run [#47908571834](https://github.com/yeatu/obsidianGP/actions/runs/47908571834) SUCCESS.
-- W1 adapter + CloudQuery/V1/V2.2 cross-layer: run [#47908571604](https://github.com/yeatu/obsidianGP/actions/runs/47908571604) SUCCESS; 122 W1 tests и 109 cross-layer tests passed.
-- B1 unit suite: run [#47908571897](https://github.com/yeatu/obsidianGP/actions/runs/47908571897) SUCCESS; 47 tests passed.
-- Дополнительный synthetic gold benchmark: run [#47908572229](https://github.com/yeatu/obsidianGP/actions/runs/47908572229) SUCCESS; два независимых synthetic E2E прохода, проверка чистоты checkout и upload отчёта прошли.
+- Issue #477 закрыта автоматически после merge PR #478.
+- PR #478 слит в `main` merge-коммитом `f92e7a7dbfbb7f043392a00930210289fe905fc1`; exact PR HEAD `c20d647d4fb6f5b6ec3c09f8e791d28db15f6403`; base `ff4af59e9d68d027182a6945881347152cb8c50e`.
+- Изменены ровно 3 W1 файла: package exports, новый `github_worker.py`, synthetic adapter tests. Workflow, triggers, job graph, permissions, token scope, production config и runtime entrypoint не менялись.
+- Новый `handle_github_issue_opened_event()` принимает injected GitHub REST-compatible client; проверяет owner-authored opened-event envelope до индексации; затем соединяет `GitHubIssueReader` + `GitHubCommentStatusStore` с существующей ephemeral E1/E2/E3/B1/V2.1/V2.2 composition и bounded content projection.
+- Composition не создаёт GitHub client, не читает credentials/environment, не открывает сеть и не dispatch-ит workflow. Реальный SFRA runtime tested только на synthetic Git checkout/SQLite и fake REST client.
+- Synthetic E2E подтверждает: runner A выполняет search, runner B строит новый snapshot и читает переданный Node ID + Content Hash; source commit совпадает, physical snapshot IDs различаются, исходный текст и newline сохраняются, Issue body digest/request ID/worker SHA привязаны к комментариям.
+- Exact-head fixture CI: [run #47911598577](https://github.com/yeatu/obsidianGP/actions/runs/47911598577) SUCCESS; E1 structural suite SUCCESS, W1 adapter suite 124 passed, CloudQuery/V1/V2.2 cross-layer 109 passed, setup/cleanup SUCCESS.
+- Owner-emergency acceptance: [PR #478 comment #7495178480](https://github.com/yeatu/obsidianGP/pull/478#issuecomment-7495178480) и [comment #7495186831](https://github.com/yeatu/obsidianGP/pull/478#issuecomment-7495186831). Это C1 owner-authorized acceptance, не независимый A verdict и не E RELEASE.
 
 ### Production status — HOLD
 
-- Цель проекта по-прежнему полноценный computer-independent ChatGPT Web/mobile workflow.
-- Web adapter W1 пока остаётся fixture-only. В main нет активного production `issues` trigger/worker job, `issues: write` permission или live Issue processing.
-- Реальный `main/ГП/` не индексировался и не читался; production SQLite/sidecar/manifest не создавались; production `read_source`, catalogue activation, credentials, OIDC, provider provisioning и remote persistence не выполнялись.
-- Канонический источник `yeatu/obsidianGP@main:ГП/` и on-demand exact-SHA refresh уже выбраны владельцем в #145. Это не является разрешением на production read/index/import или activation.
-- #112 остаётся принятым provider-neutral направлением долговременного data plane: immutable snapshot bundles + versioned catalogue + exact-version resolver. Старую mutable `sfra-state` workflow-схему не восстанавливать.
-- До production остаются workload/peak concurrency, p95 latency, retention, RPO/RTO, response-size/chunking и numeric budget inputs; provider/region не выбран. Нужен отдельный безопасный production plan и конкретное owner authorization.
+- Продуктовая цель: компьютер-независимый ChatGPT Web/mobile → GitHub Issues → GitHub-hosted Actions → SFRA → bounded ответ в исходном Issue.
+- W1 adapter/composition технически соединён с GitHub REST adapters, но W1 workflow остаётся fixture-only. В `main` нет live `issues` trigger/worker job, `issues: write` permission или production entrypoint.
+- Реальная `main/ГП/` не индексировалась и не читалась. Production SQLite/sidecar/manifest не создавались; live Issue writes, production `read_source`, catalogue activation, credentials, OIDC, provider provisioning и remote persistence не выполнялись.
+- Владелец подтвердил в #145 источник `yeatu/obsidianGP@main:ГП/` и on-demand refresh с exact `main` SHA. Это source selection и update model, но не разрешение на production read/index/import или worker activation.
+- #112: принята provider-neutral архитектура immutable snapshot bundles + versioned catalogue + exact-version resolver/materializer. Однако в #145 владелец отдельно предпочёл сначала GitHub-native low-cost ephemeral indexing; не создавать внешний provider/bucket без measured justification и отдельного approval.
+- Workload/peak concurrency, p95 latency, retention, RPO/RTO и numeric budget остаются UNDECIDED. Нельзя выдавать синтетические тесты за production SLO.
+- Legacy `.github/workflows/sfra-state-persistence.yml` сохранён, но не одобрен для нового data plane; не dispatch/rerun/преднамеренно не триггерить. Его matching push trigger процедурно остаётся потенциально активным, если GitHub Actions включён; техническое изменение trigger/settings требует отдельной узкой авторизации.
 
 ### Текущие управляющие записи
 
-- [#436](https://github.com/yeatu/obsidianGP/issues/436) — активное распоряжение C1 emergency execution; полномочия действуют в synthetic/code scope, production hold сохраняется.
-- [#145](https://github.com/yeatu/obsidianGP/issues/145) — source и refresh model выбраны; эксплуатационные оценки остаются UNDECIDED.
+- [#436](https://github.com/yeatu/obsidianGP/issues/436) — действует C1 emergency authority для code/synthetic work; production hold сохраняется.
+- [#145](https://github.com/yeatu/obsidianGP/issues/145) — канонический SFRA source и on-demand exact-SHA refresh выбраны; workload/SLO/retention/budget остаются UNDECIDED.
 - [#20](https://github.com/yeatu/obsidianGP/issues/20) — Governance Protocol v2.4, открыт.
-- [#381](https://github.com/yeatu/obsidianGP/pull/381) и [#382](https://github.com/yeatu/obsidianGP/pull/382) — Draft validation-only PRs; сохранять открытыми/Draft и не сливать.
+- [#381](https://github.com/yeatu/obsidianGP/pull/381) и [#382](https://github.com/yeatu/obsidianGP/pull/382) — Draft validation-only PRs; не merge targets.
 
-Older comments/rows below are retained as historical evidence. Any stale status that describes #471/#473 as open or cross-run identity as unvalidated is superseded by this block and the linked exact refs.
+Older comments and rows below are retained as historical evidence. Any older statement that #471/#473 or #477/#478 is open, or that the REST→SFRA composition is absent, is superseded by this block and the exact linked refs.
 
 ### Completed synthetic engineering
 
