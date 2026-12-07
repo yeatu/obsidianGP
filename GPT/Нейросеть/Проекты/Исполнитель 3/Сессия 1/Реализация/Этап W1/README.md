@@ -135,3 +135,27 @@ Source and sidecar tree fingerprints and clean Git worktrees must be unchanged.
 
 This is an integration test over synthetic data, not a production data read,
 not a GitHub Issue event, and not a live worker activation.
+
+
+## Request-local W1 composition factory
+
+`build_ephemeral_w1_composition()` is the single assembly point for a
+GitHub-hosted request runner. It takes an already-checked-out source tree, the
+exact source commit SHA, an isolated temp workspace, a worker commit SHA, and
+injected Issue/status ports. It builds the E1/E3 ephemeral snapshot, binds
+E1SourceReader/E2SearchAdapter/E1DependencyResolver, then composes B1,
+V2.1 application services and the existing V2.2 IssueWorkerCore.
+
+The returned object exposes:
+- `snapshot`: the exact factory-created E3 PinnedSnapshot;
+- `worker`: the V2.2 worker over the injected ports and the same snapshot;
+- `run(issue_number)`: invoke the worker with that pinned SnapshotRef and worker SHA;
+- `project_response(operation)`: project the exact last typed V2.1 result into
+  the separate bounded W1 content response.
+
+The composition is one-request/one-runner scoped. Its captured V2.1 result is
+not thread-safe and the object must not be shared concurrently between Issues.
+No GitHub client, token, network request, provider or workflow is created by
+the factory. The synthetic test runs both `sfra.issue.v1` search and
+`read_source` through the existing V2.2 worker and verifies W1 content output
+against one exact temporary source commit.
