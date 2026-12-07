@@ -35,6 +35,10 @@ The workflow checks that each expected note is retrieved, the exact node and ful
 The workflow is intentionally pull-request-only and runs only for same-repository PRs targeting main. It is separate from the synthetic fixture workflow.
 
 
-## Current limitation
+## Current limitations and fixes
 
-The first full-corpus E1 attempt found duplicate `structural_nodes.node_id` values where compact nested list syntax creates two structural list nodes with the same source path, type, span and content hash. The current source-address-v1 identity does not distinguish those nested structural occurrences. Until E1 identity semantics are updated, the full 66-file E1 build is not accepted. The pilot therefore tests the complete E1/E2/E3/B1 runtime on four real notes that pass the address-collision preflight, while retaining the full-corpus collision count as explicit diagnostic evidence.
+The full-corpus preflight found duplicate `structural_nodes.node_id` values where compact nested list syntax creates two structural list nodes with the same source path, type, span and content hash. The current source-address-v1 identity does not distinguish those nested structural occurrences, so the full 66-file E1 build remains blocked and is reported explicitly.
+
+The first four-note build also exposed a separate E1 guard bug: the low-level save routine rechecked the global empty-database condition for every document. The `index_vault()` API already performs this check once before a fresh source-address-v1 build. This PR now passes that verified fresh-index state through to the save routine and adds a regression test for multiple Markdown documents in one fresh source-address-v1 index. The low-level save API continues to reject an existing database unless the caller explicitly carries the fresh-index authorization.
+
+The pilot therefore tests the complete E1/E2/E3/B1 runtime on four real notes that pass the address-collision preflight, while retaining the full-corpus collision count as explicit diagnostic evidence. It does not claim full-corpus W1 readiness.
