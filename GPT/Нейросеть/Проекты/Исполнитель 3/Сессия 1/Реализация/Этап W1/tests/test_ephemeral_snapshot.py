@@ -1110,7 +1110,6 @@ def _disabled_worker_environment(checkout: Path, runner_temp: Path, event_path: 
         "SFRA_GITHUB_WORKER_ENABLED": "1",
         "GITHUB_REPOSITORY": "yeatu/obsidianGP",
         "GITHUB_EVENT_NAME": "issues",
-        "GITHUB_EVENT_ACTION": "opened",
         "GITHUB_EVENT_PATH": str(event_path),
         "GITHUB_SHA": source_sha,
         "GITHUB_REF": "refs/heads/main",
@@ -1159,6 +1158,7 @@ def test_w1_actions_entrypoint_rejects_unauthorised_event_before_client_or_index
         {"query": "Синтетическая запись для проверки", "budget_tokens": 3000},
         "c11a4a5d-8365-45e4-b8eb-0d2b379fb911",
     )
+    event["action"] = "opened"
     event["sender"] = {"login": "not-the-owner"}
     event_path = tmp_path / "event.json"
     event_path.write_text(json.dumps(event, ensure_ascii=False), encoding="utf-8")
@@ -1191,6 +1191,7 @@ def test_w1_actions_entrypoint_runs_exact_sha_with_fake_rest_and_cleans_temp_wor
         {"query": "Синтетическая запись для проверки", "budget_tokens": 3000},
         "d2111c4f-e5b1-4672-b2bd-5ba2e1b8912a",
     )
+    event["action"] = "opened"
     client = _FakeGitHubRESTClient()
     client.set_issue(_fake_rest_issue(issue))
     event_path = tmp_path / "event.json"
@@ -1251,3 +1252,67 @@ def test_w1_actions_entrypoint_event_file_size_is_bounded(tmp_path: Path):
     event_path.write_bytes(b" " * (256 * 1024 + 1))
     with pytest.raises(WorkerEntrypointConfigurationError, match="256 KiB limit"):
         _read_event_file(str(event_path))
+
+
+def test_w1_actions_entrypoint_rejects_non_opened_payload_action_before_client(tmp_path: Path):
+    import json
+
+    from sfra_web_adapter.event import EventRejection
+    from sfra_web_adapter.entrypoint import run_enabled_worker
+
+    checkout, _, source_sha = _source_checkout(tmp_path)
+    runner_temp = tmp_path / "runner-temp"
+    runner_temp.mkdir()
+    issue, event = _synthetic_issue_record(
+        916,
+        "search_vault",
+        {"query": "Синтетическая запись для проверки", "budget_tokens": 3000},
+        "e18d7b39-d7ac-48ef-8a40-c5df9616b916",
+    )
+    event["action"] = "edited"
+    event_path = tmp_path / "edited-event.json"
+    event_path.write_text(json.dumps(event, ensure_ascii=False), encoding="utf-8")
+    env = _disabled_worker_environment(checkout, runner_temp, event_path, source_sha)
+    calls = []
+
+    with pytest.raises(EventRejection, match="unsupported_event"):
+        run_enabled_worker(
+            env,
+            client_factory=lambda token, repository: calls.append((token, repository)),
+        )
+
+    assert calls == []
+    assert list(runner_temp.iterdir()) == []
+    assert _git(checkout, "status", "--porcelain", "--untracked-files=all") == ""
+
+
+def test_w1_actions_entrypoint_rejects_environment_action_mismatch(tmp_path: Path):
+    import json
+
+    from sfra_web_adapter.entrypoint import WorkerEntrypointConfigurationError, run_enabled_worker
+
+    checkout, _, source_sha = _source_checkout(tmp_path)
+    runner_temp = tmp_path / "runner-temp"
+    runner_temp.mkdir()
+    issue, event = _synthetic_issue_record(
+        917,
+        "search_vault",
+        {"query": "Синтетическая запись для проверки", "budget_tokens": 3000},
+        "e28d7b39-d7ac-48ef-8a40-c5df9616b917",
+    )
+    event["action"] = "opened"
+    event_path = tmp_path / "event.json"
+    event_path.write_text(json.dumps(event, ensure_ascii=False), encoding="utf-8")
+    env = _disabled_worker_environment(checkout, runner_temp, event_path, source_sha)
+    env["GITHUB_EVENT_ACTION"] = "edited"
+    calls = []
+
+    with pytest.raises(WorkerEntrypointConfigurationError, match="differs from the webhook payload action"):
+        run_enabled_worker(
+            env,
+            client_factory=lambda token, repository: calls.append((token, repository)),
+        )
+
+    assert calls == []
+    assert list(runner_temp.iterdir()) == []
+    assert _git(checkout, "status", "--porcelain", "--untracked-files=all") == ""

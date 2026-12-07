@@ -44,10 +44,13 @@ def _read_event_file(path: str) -> Mapping[str, object]:
     if event_path.is_symlink() or not event_path.is_file():
         raise WorkerEntrypointConfigurationError("GitHub event payload file is unavailable")
     try:
-        if event_path.stat().st_size > _MAX_EVENT_FILE_BYTES:
+        with event_path.open("rb") as stream:
+            raw = stream.read(_MAX_EVENT_FILE_BYTES + 1)
+        if len(raw) > _MAX_EVENT_FILE_BYTES:
             raise WorkerEntrypointConfigurationError("GitHub event payload exceeds the 256 KiB limit")
-        with event_path.open("r", encoding="utf-8") as stream:
-            payload = json.load(stream)
+        payload = json.loads(raw.decode("utf-8", errors="strict"))
+    except WorkerEntrypointConfigurationError:
+        raise
     except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise WorkerEntrypointConfigurationError("GitHub event payload is invalid") from exc
     if not isinstance(payload, Mapping):
@@ -82,7 +85,6 @@ def run_enabled_worker(
 
     repository = _required(environ, "GITHUB_REPOSITORY")
     event_name = _required(environ, "GITHUB_EVENT_NAME")
-    action = _required(environ, "GITHUB_EVENT_ACTION")
     event_path = _required(environ, "GITHUB_EVENT_PATH")
     worker_sha = _required(environ, "GITHUB_SHA")
     git_ref = _required(environ, "GITHUB_REF")
@@ -90,12 +92,11 @@ def run_enabled_worker(
     runner_temp_text = _required(environ, "RUNNER_TEMP")
     run_id = _required(environ, "GITHUB_RUN_ID")
     run_attempt = _required(environ, "GITHUB_RUN_ATTEMPT")
-    token = _required(environ, "GITHUB_TOKEN")
 
     if repository != _REPOSITORY:
         raise WorkerEntrypointConfigurationError("GitHub repository is not allowlisted")
-    if event_name != "issues" or action != "opened":
-        raise WorkerEntrypointConfigurationError("Only issues.opened events are supported")
+    if event_name != "issues":
+        raise WorkerEntrypointConfigurationError("Only issues events are supported")
     if git_ref != _MAIN_REF:
         raise WorkerEntrypointConfigurationError("Only the main branch event context is supported")
     if not _SHA_RE.fullmatch(worker_sha):
@@ -126,8 +127,15 @@ def run_enabled_worker(
     payload = event_reader(event_path)
     if not isinstance(payload, Mapping):
         raise WorkerEntrypointConfigurationError("GitHub event reader returned an invalid payload")
+    action = payload.get("action")
+    if not isinstance(action, str):
+        raise WorkerEntrypointConfigurationError("GitHub event payload action is missing or malformed")
+    environment_action = environ.get("GITHUB_EVENT_ACTION")
+    if environment_action is not None and environment_action != action:
+        raise WorkerEntrypointConfigurationError("GITHUB_EVENT_ACTION differs from the webhook payload action")
     parse_opened_issue_event(payload, event_name=event_name, action=action)
 
+    token = _required(environ, "GITHUB_TOKEN")
     client = client_factory(token, repository)
     try:
         return handle_github_issue_opened_event(
