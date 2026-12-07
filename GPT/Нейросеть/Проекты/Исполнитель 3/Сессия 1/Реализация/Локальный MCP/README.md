@@ -84,6 +84,8 @@ CLI строит verified search service graph до запуска stdio server.
 
 ## Передача на независимую проверку
 
-Текущая реализация bootstrap/schema восстановлена на свежей ветке от main в PR #421. Exact HEAD: `cf1910e99c6015c64f1e05adcb4f149817aa514c`; base main: `954b5377d25e9a6347c7e97c2073c7eeadad9b6e`; fixture-only CI [47827680244](https://github.com/yeatu/obsidianGP/actions/runs/47827680244) завершился success: SDK `mcp==2.3.0`, 40 tests passed. Независимая проверка запрошена в [#422](https://github.com/yeatu/obsidianGP/issues/422).
+Текущий bootstrap/schema candidate ведётся в PR [#421](https://github.com/yeatu/obsidianGP/pull/421). Независимая проверка публичной composition/security boundary отслеживается в [Review Request #422](https://github.com/yeatu/obsidianGP/issues/422). Там фиксируются актуальные HEAD, base, дерево, diff и exact-head CI; при синхронизации ветки обновляется именно этот review target.
 
-PR #421 остаётся открытым и не слитым до независимого A review и отдельного C acceptance межмодульной composition/public security boundary. Обработчики #39 и #40 подготовлены отдельными PR #424 и #425; `read_source` остаётся fail-closed в runtime до отдельной C-интеграции после A review этих адаптеров.
+Обработчики реализуются отдельно: [#424 search_vault](https://github.com/yeatu/obsidianGP/pull/424) и [#425 read_source](https://github.com/yeatu/obsidianGP/pull/425). Они не регистрируются в runtime до независимой A-проверки родительской composition boundary и отдельной C-приёмки. read_source остаётся fail-closed до завершения этих gates.
+
+Все CI для этой ветки используют только synthetic/disposable fixtures. Зелёный прогон не является разрешением на real Vault, SQLite, sidecar, provider credentials, production source reads или активацию.
