@@ -246,6 +246,7 @@ class E1SourceReader:
             return {
                 "status": status,
                 "snapshot_id": snapshot.snapshot_id,
+                "scope": scope,
                 "target_source": None,
                 "fragments": [],
                 "diagnostics": [],
