@@ -47,9 +47,10 @@ Delivery is at-least-once for service execution, not exactly-once. Per-Issue con
 ## Safety
 
 - Synthetic corpus v1.0.0 and disposable fixture data only.
-- Never check out or mount the real Vault, production SQLite or sidecar.
-- read_source is serviced by an injected synthetic port only. Production read_source activation remains blocked pending independent A review and C acceptance of the verifier chain.
-- No issues.edited, issue_comment, HTTP server, MCP, production persistence or source-bearing artifacts.
+- The fixture workflow never checks out or mounts the real `ГП/` corpus, production SQLite or sidecar.
+- If later activated, the dedicated worker checks out only the allowlisted runtime directories and `ГП/`, then builds SQLite and the sidecar under its disposable runner workspace.
+- Fixture tests use synthetic ports and data. Production `read_source` activation remains blocked pending independent A review and C acceptance of the verifier chain.
+- The worker has no `issues.edited`, `issue_comment`, HTTP server, MCP, production persistence or source-bearing artifact trigger.
 - Workflow stdout contains only a bounded outcome label. Synthetic excerpts and provenance are emitted only in the intended Issue response comment, never in logs, artifacts or exception text.
 
 ## Tests
