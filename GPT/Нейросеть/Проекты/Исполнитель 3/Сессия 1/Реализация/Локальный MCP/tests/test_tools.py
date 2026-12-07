@@ -78,6 +78,13 @@ def _assert_positive_integer_or_null(schema: dict[str, Any]) -> None:
     assert any(branch.get("type") == "null" for branch in branches)
 
 
+def _array_schema(schema: dict[str, Any]) -> dict[str, Any]:
+    branches = schema.get("anyOf", schema.get("oneOf"))
+    if branches is None:
+        return schema
+    return next(branch for branch in branches if branch.get("type") == "array")
+
+
 def test_actual_mcp_tool_list_publishes_both_closed_contract_schemas() -> None:
     server = _server()
     schemas = _listed_schemas(server)
@@ -94,15 +101,18 @@ def test_actual_mcp_tool_list_publishes_both_closed_contract_schemas() -> None:
     assert search["properties"]["budget_tokens"]["default"] == 3000
 
     for field in ("entities", "facets", "zones"):
-        assert search["properties"][field]["items"]["minLength"] == 1
+        array = _array_schema(search["properties"][field])
+        assert array["items"]["minLength"] == 1
 
-    known = _resolve(search, search["properties"]["known"]["items"])
+    known_array = _array_schema(search["properties"]["known"])
+    known = _resolve(search, known_array["items"])
     assert known["additionalProperties"] is False
     assert known["required"] == ["node_id", "content_hash"]
     assert known["properties"]["node_id"]["minLength"] == 1
     assert known["properties"]["content_hash"]["pattern"] == r"^sha256:[0-9a-fA-F]{64}$"
 
-    focus_item = search["properties"]["focus"]["items"]
+    focus_array = _array_schema(search["properties"]["focus"])
+    focus_item = focus_array["items"]
     focus_branches = focus_item.get("anyOf", focus_item.get("oneOf"))
     assert focus_branches is not None
     string_branch = next(branch for branch in focus_branches if branch.get("type") == "string")
@@ -114,7 +124,8 @@ def test_actual_mcp_tool_list_publishes_both_closed_contract_schemas() -> None:
     assert aspect["properties"]["id"]["minLength"] == 1
     assert aspect["properties"]["label"]["minLength"] == 1
     for field in ("entities", "facets", "terms"):
-        assert aspect["properties"][field]["items"]["minLength"] == 1
+        array = _array_schema(aspect["properties"][field])
+        assert array["items"]["minLength"] == 1
     assert aspect["properties"]["match_mode"]["enum"] == ["any", "all"]
 
     read = schemas["read_source"]
