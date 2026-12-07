@@ -8,9 +8,7 @@ local MCP envelope.
 
 from collections.abc import Mapping, Sequence
 import math
-from typing import Any, Callable, Literal
-
-from typing_extensions import NotRequired, TypedDict
+from typing import Any, Callable
 
 from sfra_context_builder.models import SnapshotRef
 from sfra_context_builder.validation import (
@@ -19,6 +17,13 @@ from sfra_context_builder.validation import (
 )
 from sfra_context_integrations.application import ApplicationServiceError
 from sfra_context_integrations.pipeline import ContextIntegrationResult
+
+from .tools import (
+    FocusInput as PublishedFocusInput,
+    KnownVersionInput as PublishedKnownVersionInput,
+    NonEmptyString,
+    PositiveBudget,
+)
 
 
 _ALLOWED_FIELDS = frozenset({
@@ -34,23 +39,6 @@ _ALLOWED_FIELDS = frozenset({
 _ARRAY_FIELDS = ("entities", "facets", "zones", "known", "focus")
 _FOCUS_ARRAY_FIELDS = ("entities", "facets", "terms")
 _FOCUS_FIELDS = frozenset({"id", "label", *_FOCUS_ARRAY_FIELDS, "match_mode"})
-
-
-class KnownVersionInput(TypedDict):
-    node_id: str
-    content_hash: str
-
-
-class FocusAspectInput(TypedDict):
-    id: str
-    label: str
-    entities: NotRequired[list[str]]
-    facets: NotRequired[list[str]]
-    terms: NotRequired[list[str]]
-    match_mode: NotRequired[Literal["any", "all"]]
-
-
-FocusInput = str | FocusAspectInput
 
 
 class SearchVaultToolError(ValueError):
@@ -321,20 +309,13 @@ def build_search_vault_handler(
     """
     from mcp.server.mcpserver.context import Context
     from mcp.server.mcpserver.exceptions import ToolError
-    from .tools import (
-        FocusInput as PublishedFocusInput,
-        KnownVersionInput as PublishedKnownVersionInput,
-        NonEmptyString,
-        PositiveBudget,
-        _SEARCH_FIELDS,
-        _reject_unknown_arguments,
-    )
+    from .tools import _SEARCH_FIELDS, _reject_unknown_arguments
 
     tool = SearchVaultTool(search_service, snapshot)
 
     def search_vault(
         query: NonEmptyString,
-        task: str | None = None,
+        task: NonEmptyString | None = None,
         entities: list[NonEmptyString] | None = None,
         facets: list[NonEmptyString] | None = None,
         zones: list[NonEmptyString] | None = None,
