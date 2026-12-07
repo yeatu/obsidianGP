@@ -22,7 +22,7 @@ The one-time synthetic worker probe authorized for Issue #227 and Actions run #4
 Workflow separation and current activation state:
 
 - `.github/workflows/sfra-web-adapter-w1-tests.yml` remains fixture-only. `pull_request` and `workflow_dispatch` run synthetic tests with `contents: read`; they never invoke the worker.
-- `.github/workflows/sfra-w1-issue-worker.yml` is the dedicated production-worker definition. It listens only for `issues.opened`, grants `contents: read` and `issues: write` only to its guarded job, and serializes by Issue number with `cancel-in-progress: false`.
+- `.github/workflows/sfra-w1-issue-worker.yml` is the dedicated production-worker definition. It listens only for `issues.opened`, grants `contents: read` and `issues: write` only to its guarded job, and serializes by Issue number with `cancel-in-progress: false` and `queue: max` (up to 100 pending runs per Issue concurrency group).
 - The worker job is default-off and is skipped unless the repository variable `SFRA_W1_PRODUCTION_ENABLED` is explicitly set to `1`. The job also sets the entrypoint's existing `SFRA_GITHUB_WORKER_ENABLED=1` kill-switch only after that guard passes.
 - The Python event parser remains authoritative: exact repository, author/sender `yeatu`, `[SFRA]` title prefix, non-PR Issue, and a maximum 32 KiB UTF-8 request body. The worker uses the event's exact `GITHUB_SHA` for both code and source and indexes only the `ГП/` subtree.
 - The REST client reads the triggering Issue and its bounded comment ledger, then creates comments on that same Issue only. Checkout uses `persist-credentials: false`; no PAT, OIDC, provider, source artifact, external persistence or source-bearing log is used.
@@ -35,7 +35,7 @@ The body must contain the exact sfra.issue.v1 request envelope accepted by V2.2.
 
 ## Delivery and recovery
 
-Delivery is at-least-once for service execution, not exactly-once. Per-Issue concurrency serializes active runs but is not a durable FIFO queue; GitHub may replace a pending run in a concurrency group. A crash after a read-only application call but before the terminal comment can cause the application call to repeat. A bot-authored terminal marker suppresses later duplicate deliveries as best-effort deduplication.
+Delivery is at-least-once for service execution, not exactly-once. Per-Issue concurrency serializes active runs. The worker opts into `queue: max`, allowing up to 100 pending runs in each Issue group; once that bound is reached, additional queued runs are rejected by GitHub. This is a bounded Actions queue, not durable application storage. A crash after a read-only application call but before the terminal comment can cause the application call to repeat. A bot-authored terminal marker suppresses later duplicate deliveries as best-effort deduplication.
 
 - STARTED with no terminal marker is retryable after a runner interruption.
 - COMPLETED, REJECTED and FAILED are terminal for that Issue/body digest.
