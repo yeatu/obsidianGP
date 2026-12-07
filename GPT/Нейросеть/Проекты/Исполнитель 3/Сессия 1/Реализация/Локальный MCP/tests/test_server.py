@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -7,6 +8,8 @@ import pytest
 from mcp.server import MCPServer
 
 import sfra_mcp_server.server as server_module
+from sfra_context_builder import SnapshotRef
+from sfra_context_integrations import ApplicationServiceError
 from sfra_mcp_server.config import ServerConfig
 from sfra_mcp_server.server import ServerRuntime, build_runtime, run_stdio
 
@@ -28,13 +31,29 @@ def valid_config(tmp_path: Path) -> ServerConfig:
 
 
 def fake_services():
+    snapshot = SnapshotRef("a" * 40, "b" * 40, "sha256:" + "c" * 64)
+
+    class FakeSearchService:
+        def search(self, request, *, source_reads=()):
+            raise ApplicationServiceError("fixture_search_error", "safe fixture failure")
+
+    class FakeReadSourceService:
+        pinned_snapshot = snapshot
+
+        def read(self, request):
+            raise ApplicationServiceError("fixture_read_error", "safe fixture failure")
+
     return SimpleNamespace(
-        pinned_snapshot=object(), source_reader=object(), pipeline=object(),
-        search_vault=object(),
+        pinned_snapshot=SimpleNamespace(ref=snapshot),
+        snapshot=snapshot,
+        source_reader=object(),
+        pipeline=object(),
+        search_vault=FakeSearchService(),
+        read_source=FakeReadSourceService(),
     )
 
 
-def test_build_runtime_composes_services_and_registers_tool_slots(
+def test_build_runtime_composes_services_and_registers_two_live_tools(
     tmp_path: Path, monkeypatch
 ) -> None:
     services = fake_services()
@@ -43,6 +62,12 @@ def test_build_runtime_composes_services_and_registers_tool_slots(
     assert isinstance(runtime, ServerRuntime)
     assert isinstance(runtime.server, MCPServer)
     assert runtime.services is services
+
+    listed = asyncio.run(runtime.server.list_tools())
+    schemas = {tool.name: tool.model_dump(by_alias=True)["inputSchema"] for tool in listed}
+    assert set(schemas) == {"search_vault", "read_source"}
+    assert schemas["search_vault"]["additionalProperties"] is False
+    assert schemas["read_source"]["additionalProperties"] is False
 
 
 def test_build_runtime_rejects_unvalidated_config() -> None:

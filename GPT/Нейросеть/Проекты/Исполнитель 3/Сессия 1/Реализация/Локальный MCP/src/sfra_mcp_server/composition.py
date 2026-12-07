@@ -55,6 +55,7 @@ class ApplicationServices:
     source_reader: Any
     pipeline: Any
     search_vault: Any
+    read_source: Any
 
     @property
     def snapshot(self) -> Any:
@@ -68,10 +69,9 @@ def build_application_services(config: ServerConfig) -> ApplicationServices:
     with monkeypatches local to the test module; no caller-provided verifier or
     snapshot factory is exposed through the CLI or runtime API.
 
-    ReadSourceService is deliberately not constructed here. The verifier chain
-    #36/#51/#67/#79 is already accepted; read_source service construction and
-    registration remain a separate #40 implementation and parent #38 C-integration
-    gate after independent A review.
+    ReadSourceService is built from the same E1SourceReader used by the search
+    pipeline. Both adapters therefore share the exact same factory-pinned
+    SnapshotRef and verifier lifecycle.
     """
     if not isinstance(config, ServerConfig):
         raise TypeError("config must be a validated ServerConfig")
@@ -99,11 +99,14 @@ def build_application_services(config: ServerConfig) -> ApplicationServices:
             context_builder=context_builder,
             source_reader=source_reader,
         )
+        search_vault = integration.SearchVaultService(pipeline)
+        read_source = integration.ReadSourceService(source_reader)
         return ApplicationServices(
             pinned_snapshot=pinned,
             source_reader=source_reader,
             pipeline=pipeline,
-            search_vault=integration.SearchVaultService(pipeline),
+            search_vault=search_vault,
+            read_source=read_source,
         )
     except CompositionError:
         raise

@@ -114,6 +114,12 @@ def test_application_composition_uses_one_verified_snapshot_and_search_services(
         def __init__(self, pipeline_arg):
             assert pipeline_arg.kwargs["pinned_snapshot"] is pinned
 
+    class FakeReadSourceService:
+        def __init__(self, reader):
+            calls.append(("read_source_service", reader))
+            assert reader is fake_reader
+            self.pinned_snapshot = ref
+
     fake_e1 = SimpleNamespace(
         verify_state_directory=verify_state_directory,
         read_source_scope=lambda *args, **kwargs: None,
@@ -129,6 +135,7 @@ def test_application_composition_uses_one_verified_snapshot_and_search_services(
         E2SearchAdapter=FakeSearchAdapter,
         ContextIntegrationPipeline=FakePipeline,
         SearchVaultService=FakeSearchService,
+        ReadSourceService=FakeReadSourceService,
     )
     modules = {
         "sfra_indexer": fake_e1,
@@ -149,7 +156,8 @@ def test_application_composition_uses_one_verified_snapshot_and_search_services(
     assert result.source_reader is fake_reader
     assert result.snapshot == ref
     assert result.search_vault is not None
-    assert not hasattr(result, "read_source")
+    assert result.read_source.pinned_snapshot == ref
+    assert ("read_source_service", fake_reader) in calls
 
 
 def test_missing_local_dependency_fails_closed(tmp_path: Path, monkeypatch) -> None:
