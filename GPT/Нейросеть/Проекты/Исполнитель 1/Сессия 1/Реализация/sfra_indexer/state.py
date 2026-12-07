@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import defaultdict
 from datetime import datetime, timezone
 import hashlib
 import json
@@ -12,6 +13,8 @@ import sqlite3
 import uuid
 from typing import Any
 
+from .identity import deterministic_node_id, source_address_collision_node_id
+from .models import SourceSpan, StructuralNode
 from .storage import SCHEMA_VERSION
 
 STATE_FORMAT_VERSION = 1
@@ -120,24 +123,37 @@ def _validate_database_node_id_strategy(
 
         if strategy == "source-address-v1":
             rows = connection.execute(
-                """SELECT n.node_id, d.source_path, n.node_type, n.heading_path_json,
-                          n.line_start, n.line_end, n.char_start, n.char_end,
-                          n.byte_start, n.byte_end, n.raw_text, n.content_hash
+                """SELECT n.node_pk, n.parent_node_pk, n.node_id, d.source_path,
+                          n.node_type, n.heading_path_json, n.line_start, n.line_end,
+                          n.char_start, n.char_end, n.byte_start, n.byte_end,
+                          n.raw_text, n.content_hash
                    FROM structural_nodes AS n
-                   JOIN documents AS d ON d.document_pk = n.document_pk"""
-            )
+                   JOIN documents AS d ON d.document_pk = n.document_pk
+                   ORDER BY n.node_pk"""
+            ).fetchall()
+
+            base_ids: dict[int, str] = {}
+            stored_ids: dict[int, str] = {}
+            parent_by_pk: dict[int, int | None] = {}
+            children_by_parent: dict[int | None, list[int]] = defaultdict(list)
+            node_count_by_base_id: dict[str, int] = defaultdict(int)
+
             for row in rows:
-                node_id = row[0]
-                source_path = row[1]
-                node_type = row[2]
-                heading_json = row[3]
-                spans = row[4:10]
-                raw_text = row[10]
-                stored_hash = row[11]
+                node_pk = int(row[0])
+                parent_pk = int(row[1]) if row[1] is not None else None
+                node_id = row[2]
+                source_path = row[3]
+                node_type = row[4]
+                heading_json = row[5]
+                spans = row[6:12]
+                raw_text = row[12]
+                stored_hash = row[13]
                 if not all(isinstance(value, str) and value for value in (
-                    source_path, node_type, heading_json, raw_text, stored_hash
+                    node_id, source_path, node_type, heading_json, raw_text, stored_hash
                 )):
                     raise StateError("SQLite structural node source-address fields are malformed")
+                if _SOURCE_ADDRESS_NODE_ID_RE.fullmatch(node_id) is None:
+                    raise StateError("SQLite structural node ID has an invalid source-address format")
                 try:
                     heading_path = json.loads(heading_json)
                 except (TypeError, json.JSONDecodeError) as exc:
@@ -151,35 +167,67 @@ def _validate_database_node_id_strategy(
                 actual_hash = "sha256:" + hashlib.sha256(raw_text.encode("utf-8")).hexdigest()
                 if stored_hash != actual_hash:
                     raise StateError("SQLite structural node Content Hash does not match its raw text")
-                address = {
-                    "strategy": "source-address-v1",
-                    "source_identity": source_identity,
-                    "source_path": source_path,
-                    "node_type": node_type,
-                    "heading_path": heading_path,
-                    "span": {
-                        "line_start": spans[0],
-                        "line_end": spans[1],
-                        "char_start": spans[2],
-                        "char_end": spans[3],
-                        "byte_start": spans[4],
-                        "byte_end": spans[5],
-                    },
-                    "content_hash": stored_hash,
-                }
-                canonical = json.dumps(
-                    address,
-                    ensure_ascii=False,
-                    separators=(",", ":"),
-                    sort_keys=True,
+
+                node = StructuralNode(
+                    local_key=str(node_pk),
+                    source_path=source_path,
+                    node_type=node_type,
+                    span=SourceSpan(*spans),
+                    heading_path=tuple(heading_path),
+                    raw_text=raw_text,
                 )
-                expected_id = "node_" + hashlib.sha256(canonical.encode("utf-8")).hexdigest()
-                if node_id != expected_id:
+                base_id = deterministic_node_id(source_identity, node)
+                base_ids[node_pk] = base_id
+                stored_ids[node_pk] = node_id
+                parent_by_pk[node_pk] = parent_pk
+                children_by_parent[parent_pk].append(node_pk)
+                node_count_by_base_id[base_id] += 1
+
+            structural_paths: dict[int, tuple[tuple[str, int], ...]] = {}
+            visited: set[int] = set()
+            stack: list[tuple[int, tuple[tuple[str, int], ...]]] = []
+            for root_pk in children_by_parent.get(None, []):
+                root_base_id = base_ids[root_pk]
+                stack.append((root_pk, ((root_base_id, 0),)))
+
+            while stack:
+                parent_pk, parent_path = stack.pop()
+                if parent_pk in visited:
+                    raise StateError("SQLite structural node parent graph contains a cycle")
+                visited.add(parent_pk)
+                occurrences: dict[str, int] = defaultdict(int)
+                child_entries: list[tuple[int, tuple[tuple[str, int], ...]]] = []
+                for child_pk in children_by_parent.get(parent_pk, []):
+                    child_base_id = base_ids[child_pk]
+                    ordinal = occurrences[child_base_id]
+                    occurrences[child_base_id] += 1
+                    child_path = parent_path + ((child_base_id, ordinal),)
+                    structural_paths[child_pk] = child_path
+                    child_entries.append((child_pk, child_path))
+                stack.extend(reversed(child_entries))
+
+            if len(visited) != len(rows):
+                raise StateError("SQLite structural node parent graph is incomplete")
+
+            resolved_ids: set[str] = set()
+            for node_pk, base_id in base_ids.items():
+                if node_count_by_base_id[base_id] > 1:
+                    expected_id = source_address_collision_node_id(
+                        source_identity,
+                        base_id,
+                        structural_paths[node_pk],
+                    )
+                else:
+                    expected_id = base_id
+                if stored_ids[node_pk] != expected_id:
                     raise StateError(
                         "SQLite structural node Node ID does not match manifest Node ID strategy: "
-                        "source address or manifest namespace mismatch"
+                        "source address or structural path mismatch"
                     )
-        else:
+                if expected_id in resolved_ids:
+                    raise StateError("SQLite structural Node ID collision remains unresolved")
+                resolved_ids.add(expected_id)
+                else:
             for row in connection.execute("SELECT node_id FROM structural_nodes"):
                 check(row[0], "structural_nodes.node_id")
 
