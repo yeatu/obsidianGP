@@ -211,8 +211,15 @@ def test_search_vault_sdk_types_keep_known_and_focus_fields_closed():
 
 def test_build_search_vault_handler_exposes_the_contract_signature():
     from inspect import signature
+    from typing import get_type_hints
 
     from sfra_mcp_server.search_vault import build_search_vault_handler
+    from sfra_mcp_server.tools import (
+        FocusInput as PublishedFocusInput,
+        KnownVersionInput as PublishedKnownVersionInput,
+        NonEmptyString,
+        PositiveBudget,
+    )
 
     service = _service()
     handler = build_search_vault_handler(service, _snapshot())
@@ -228,6 +235,14 @@ def test_build_search_vault_handler_exposes_the_contract_signature():
         "focus",
         "ctx",
     ]
+    hints = get_type_hints(handler, include_extras=True)
+    assert hints["query"] is NonEmptyString
+    assert hints["budget_tokens"] is PositiveBudget
+    assert hints["entities"] == list[NonEmptyString] | None
+    assert hints["facets"] == list[NonEmptyString] | None
+    assert hints["zones"] == list[NonEmptyString] | None
+    assert hints["known"] == list[PublishedKnownVersionInput] | None
+    assert hints["focus"] == list[PublishedFocusInput] | None
     from types import SimpleNamespace
     ctx = SimpleNamespace(request_context=SimpleNamespace(params={
         "arguments": {"query": "wrapper query", "budget_tokens": 250},

@@ -321,19 +321,26 @@ def build_search_vault_handler(
     """
     from mcp.server.mcpserver.context import Context
     from mcp.server.mcpserver.exceptions import ToolError
-    from .tools import _SEARCH_FIELDS, _reject_unknown_arguments
+    from .tools import (
+        FocusInput as PublishedFocusInput,
+        KnownVersionInput as PublishedKnownVersionInput,
+        NonEmptyString,
+        PositiveBudget,
+        _SEARCH_FIELDS,
+        _reject_unknown_arguments,
+    )
 
     tool = SearchVaultTool(search_service, snapshot)
 
     def search_vault(
-        query: str,
+        query: NonEmptyString,
         task: str | None = None,
-        entities: list[str] | None = None,
-        facets: list[str] | None = None,
-        zones: list[str] | None = None,
-        budget_tokens: int = 3000,
-        known: list[KnownVersionInput] | None = None,
-        focus: list[FocusInput] | None = None,
+        entities: list[NonEmptyString] | None = None,
+        facets: list[NonEmptyString] | None = None,
+        zones: list[NonEmptyString] | None = None,
+        budget_tokens: PositiveBudget = 3000,
+        known: list[PublishedKnownVersionInput] | None = None,
+        focus: list[PublishedFocusInput] | None = None,
         *,
         ctx: Context,
     ) -> dict[str, Any]:
