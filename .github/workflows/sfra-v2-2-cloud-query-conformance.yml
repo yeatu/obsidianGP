@@ -4,7 +4,7 @@ name: SFRA V2.2 cloud query-path conformance (synthetic only)
 on:
   push:
     branches:
-      - executor-1/issue-138-cloud-query-conformance
+      - c1/issue-138-cloud-query-conformance-owner-delegated
     paths:
       - "GPT/Нейросеть/Проекты/Исполнитель 3/Сессия 1/Реализация/Этап В2.2/integration_tests/cloud_query_conformance/**"
       - ".github/workflows/sfra-v2-2-cloud-query-conformance.yml"
