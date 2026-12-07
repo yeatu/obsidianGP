@@ -14,6 +14,7 @@ TransportState = Literal["REJECTED", "COMPLETED", "FAILED"]
 
 _SHA256_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
 _GIT_SHA_RE = re.compile(r"^[0-9a-f]{40}$")
+_SNAPSHOT_ID_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
 _UUID4_RE = re.compile(
     r"^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
 )
@@ -185,19 +186,118 @@ class InMemoryTransportStatusStore:
 
     def __init__(self) -> None:
         self._body_hashes: dict[int, str] = {}
-        self._statuses: dict[int, TransportStatusV2] = {}
+        self._statuses: dict[int, TransportStatusV2 | TransportStatusV3] = {}
 
     def bind_request_body_sha256(self, issue_number: int, digest: str) -> str:
         current = self._body_hashes.setdefault(issue_number, digest)
         return current
 
-    def put_status(self, status: TransportStatusV2) -> None:
-        if not isinstance(status, TransportStatusV2):
-            raise TypeError("status store accepts TransportStatusV2 only")
+    def put_status(self, status: TransportStatusV2 | TransportStatusV3) -> None:
+        if not isinstance(status, (TransportStatusV2, TransportStatusV3)):
+            raise TypeError("status store accepts TransportStatusV2 or TransportStatusV3 only")
         self._statuses[status.issue_number] = status
 
-    def get_status(self, issue_number: int) -> TransportStatusV2 | None:
+    def get_status(self, issue_number: int) -> TransportStatusV2 | TransportStatusV3 | None:
         return self._statuses.get(issue_number)
 
     def get_bound_body_sha256(self, issue_number: int) -> str | None:
         return self._body_hashes.get(issue_number)
+
+
+
+def validate_transport_status_v3(value: object) -> Mapping[str, object]:
+    """Validate the exact status-v3 shape for parsed sfra.issue.v2 requests."""
+
+    required = {
+        "status_schema_version", "issue_number", "request_id", "operation",
+        "transport_status", "request_body_sha256", "worker_commit_sha",
+        "snapshot_schema_version", "snapshot_id", "error_code", "result",
+    }
+    if not isinstance(value, Mapping) or set(value.keys()) != required:
+        raise ValueError("transport status v3 must contain exactly the required fields")
+    if type(value["status_schema_version"]) is not int or value["status_schema_version"] != 3:
+        raise ValueError("status_schema_version must be integer 3")
+    if type(value["snapshot_schema_version"]) is not int or value["snapshot_schema_version"] != 2:
+        raise ValueError("snapshot_schema_version must be integer 2")
+    snapshot_id = value["snapshot_id"]
+    if not isinstance(snapshot_id, str) or not _SNAPSHOT_ID_RE.fullmatch(snapshot_id):
+        raise ValueError("snapshot_id must be canonical sha256:<64 lowercase hex>")
+    request_id = value["request_id"]
+    if not isinstance(request_id, str) or not _UUID4_RE.fullmatch(request_id):
+        raise ValueError("request_id must be a canonical UUID v4")
+    if uuid.UUID(request_id).version != 4:
+        raise ValueError("request_id must be UUID v4")
+    operation = value["operation"]
+    if not isinstance(operation, str) or operation not in _OPERATIONS:
+        raise ValueError("operation must be an allowed operation")
+    error_code = value["error_code"]
+    if error_code is not None and (
+        not isinstance(error_code, str)
+        or error_code not in (_ERROR_CODES | {"snapshot_mismatch"})
+    ):
+        raise ValueError("error_code is not an allowlisted operational code")
+
+    # Reuse the complete v2 validation for common fields and bounded result
+    # projection. The cloud-specific mismatch code is mapped only for this
+    # common-shape validation; its original typed code remains in v3.
+    common = {
+        "status_schema_version": 2,
+        "issue_number": value["issue_number"],
+        "request_id": request_id,
+        "operation": operation,
+        "transport_status": value["transport_status"],
+        "request_body_sha256": value["request_body_sha256"],
+        "worker_commit_sha": value["worker_commit_sha"],
+        "error_code": (
+            "unsafe_result_contract" if error_code == "snapshot_mismatch" else error_code
+        ),
+        "result": value["result"],
+    }
+    validate_transport_status_v2(common)
+    return MappingProxyType(dict(value))
+
+
+@dataclass(frozen=True, slots=True)
+class TransportStatusV3:
+    """Strict status carrying one exact E3-bound CloudSnapshotRef v2 identity."""
+
+    status_schema_version: Literal[3]
+    issue_number: int
+    request_id: str
+    operation: str
+    transport_status: TransportState
+    request_body_sha256: str
+    worker_commit_sha: str
+    snapshot_schema_version: Literal[2]
+    snapshot_id: str
+    error_code: str | None = None
+    result: Mapping[str, object] | None = None
+
+    def to_mapping(self) -> dict[str, object]:
+        safe_result = None
+        if self.result is not None:
+            safe_result = {
+                "operation": self.result["operation"],
+                "business_status": self.result["business_status"],
+                "scope": self.result["scope"],
+                "counts": dict(self.result["counts"]),
+                "diagnostic_codes": list(self.result["diagnostic_codes"]),
+            }
+        value: dict[str, object] = {
+            "status_schema_version": self.status_schema_version,
+            "issue_number": self.issue_number,
+            "request_id": self.request_id,
+            "operation": self.operation,
+            "transport_status": self.transport_status,
+            "request_body_sha256": self.request_body_sha256,
+            "worker_commit_sha": self.worker_commit_sha,
+            "snapshot_schema_version": self.snapshot_schema_version,
+            "snapshot_id": self.snapshot_id,
+            "error_code": self.error_code,
+            "result": safe_result,
+        }
+        validate_transport_status_v3(value)
+        return value
+
+    def __post_init__(self) -> None:
+        self.to_mapping()
