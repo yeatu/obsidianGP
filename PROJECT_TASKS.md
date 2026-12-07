@@ -2,10 +2,10 @@
 
 > Точка входа для AI-участников. Источник истины — соответствующая GitHub Issue и её последние действующие события. Нормативный процесс — [Issue #20, Governance Protocol v2.4](https://github.com/yeatu/obsidianGP/issues/20). Панель не заменяет CLAIM, RELEASE, review, CI или решение координатора.
 
-**Снимок:** 2026-12-07, после документационной синхронизации W1 на main.
-**Текущий main:** `bd7b5565019dd548151eeb77e7df7b9559c614df`.
+**Снимок:** 2026-12-07, после guarded merge PR #481 и открытия production-readiness Issue #483.
+**Текущий main:** `6593b151fa828f14c409b035b51b37ae2a3cb708`.
 **Последнее интегрированное изменение:** PR #478 — injectable GitHub Issue/comment adapter composition поверх ephemeral SFRA E1/E2/E3/B1/V2.1/V2.2.
-**Активные открытые Issues:** #436 (C1 emergency directive), #145 (owner operational inputs), #20 (Governance v2.4). Открытые инженерные Draft PR: только #381 и #382, оба validation-only и не являются merge targets.
+**Активные открытые Issues:** #436 (C1 emergency directive), #145 (owner operational inputs), #20 (Governance v2.4), #483 (authorization-gated W1 production readiness). Открытые инженерные Draft PR: только #381 и #382, оба validation-only и не являются merge targets.
 
 ## 0. Current state override — 2026-12-07 (controlling current status)
 
@@ -34,7 +34,9 @@
 
 - Product target remains a computer-independent ChatGPT Web/mobile workflow.
 - PR #478 adds an adapter-composition boundary only; it does not wire or activate the existing `runner.py` as a live Issue worker. `runner.py` remains synthetic/fixture-oriented.
-- W1 workflow remains fixture-only: PR/manual triggers, `permissions: contents: read`, checkout `persist-credentials: false`; no live `issues` trigger, worker job, `issues: write` permission or real Issue processing.
+- W1 workflow remains fixture-only: PR/manual triggers, `permissions: contents: read`, checkout `persist-credentials: false`; no live W1 worker trigger/job or `issues: write` permission.
+- A separate `sfra-issue-bridge-smoke.yml` handles only owner-authored `[SFRA-BRIDGE-TEST]` opened/edited events and posts a transport-status comment; it does not access Vault or run SFRA retrieval. Do not treat it as a production worker.
+- Legacy `sfra-state-persistence.yml` is a fail-closed `workflow_dispatch` refusal stub with `permissions: {}` and no checkout/data commands. Do not restore, dispatch or rerun it.
 - No real `main/ГП/` indexing/read, production SQLite/sidecar/manifest creation, production `read_source`, catalogue activation, credentials, OIDC, provider provisioning, remote persistence or production workflow dispatch occurred.
 - Canonical source `yeatu/obsidianGP@main:ГП/` and on-demand exact-SHA refresh are selected in #145. This is not production access authorization.
 - #112 remains the accepted provider-neutral durable data-plane direction: immutable snapshot bundles + versioned catalogue + exact-version resolver/materializer. Do not restore the old mutable `sfra-state` workflow.
@@ -45,6 +47,7 @@
 - [#436](https://github.com/yeatu/obsidianGP/issues/436) — active C1 emergency directive; synthetic/code execution authorized, production hold remains.
 - [#145](https://github.com/yeatu/obsidianGP/issues/145) — source/sync selected; production operational inputs remain UNDECIDED.
 - [#20](https://github.com/yeatu/obsidianGP/issues/20) — Governance Protocol v2.4, open.
+- [#483](https://github.com/yeatu/obsidianGP/issues/483) — authorization-gated production W1 design/activation checklist; implementation planning only, live activation remains blocked.
 - [#381](https://github.com/yeatu/obsidianGP/pull/381) and [#382](https://github.com/yeatu/obsidianGP/pull/382) — Draft validation-only PRs; keep open/Draft/unmerged.
 
 Older comments/rows below are retained as historical evidence. Any stale status describing #471/#473/#477/#478 as open or the cross-run/Web composition work as unvalidated is superseded by this block and linked exact refs.
