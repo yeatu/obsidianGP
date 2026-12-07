@@ -189,6 +189,30 @@ def test_status_store_ignores_human_forged_first_seen_marker():
     assert len(client.created) == 1
     assert "state=STARTED" in client.created[0]
 
+def test_github_status_store_accepts_typed_v3_status_without_downgrade():
+    from sfra_web_adapter.ports import GitHubCommentStatusStore
+
+    body = payload()["issue"]["body"]
+    status = TransportStatusV3(
+        status_schema_version=3,
+        issue_number=21,
+        request_id=REQUEST_ID,
+        operation="search_vault",
+        transport_status="FAILED",
+        request_body_sha256="sha256:" + hashlib.sha256(body.encode("utf-8")).hexdigest(),
+        worker_commit_sha="a" * 40,
+        snapshot_schema_version=2,
+        snapshot_id=SNAPSHOT_ID,
+        error_code="application_service_failed",
+        result=None,
+    )
+    store = GitHubCommentStatusStore(Comments())
+
+    store.put_status(status)
+
+    assert store.get_status(21) is status
+
+
 def test_handler_renders_only_allowlisted_canonical_gold_evidence_in_issue_comment():
     from sfra_web_adapter.corpus import SyntheticGoldCorpus
     comments, worker = Comments(), Worker()
