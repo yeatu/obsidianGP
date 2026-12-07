@@ -525,3 +525,167 @@ def test_github_comment_status_store_still_rejects_untyped_status_objects():
     store = GitHubCommentStatusStore(Comments())
     with pytest.raises(TypeError, match="TransportStatusV2 or TransportStatusV3"):
         store.put_status(object())
+
+
+def test_github_worker_skips_terminal_ledger_before_building_snapshot(monkeypatch):
+    import hashlib
+    from sfra_web_adapter import ledger
+    from sfra_web_adapter.github_worker import handle_github_issue_opened_event
+    import sfra_web_adapter.github_worker as github_worker
+
+    body = payload()["issue"]["body"]
+    digest = hashlib.sha256(body.encode("utf-8")).hexdigest()
+    marker = ledger.MarkerLedger._marker(21, digest, "COMPLETED")
+
+    class Client:
+        def __init__(self):
+            self.items = [{
+                "body": marker,
+                "user": {"login": "github-actions[bot]", "id": 41898282, "type": "Bot"},
+            }]
+        def get_issue(self, issue_number):
+            raise AssertionError("terminal ledger must skip before issue read or indexing")
+        def list_comments(self, issue_number):
+            return list(self.items)
+        def create_comment(self, issue_number, comment):
+            self.items.append({
+                "body": comment,
+                "user": {"login": "github-actions[bot]", "id": 41898282, "type": "Bot"},
+            })
+
+    def forbidden_build(**kwargs):
+        raise AssertionError("terminal ledger must skip before E1/E3 composition")
+
+    monkeypatch.setattr(github_worker, "build_ephemeral_w1_composition", forbidden_build)
+    result = handle_github_issue_opened_event(
+        client=Client(),
+        payload=payload(),
+        event_name="issues",
+        action="opened",
+        vault_git_root="/synthetic/checkout",
+        vault_root="/synthetic/checkout/ГП",
+        workspace_root="/synthetic/runner-temp/run-1",
+        source_commit_sha="b" * 40,
+        workflow_run_id="100.1",
+        worker_commit_sha="a" * 40,
+    )
+
+    assert result.outcome == "already_completed"
+    assert result.snapshot_id is None
+    assert result.source_commit_sha == "b" * 40
+
+
+def test_github_worker_persists_started_marker_before_snapshot_build(monkeypatch):
+    import hashlib
+    from types import SimpleNamespace
+    from sfra_web_adapter.github_worker import handle_github_issue_opened_event
+    from sfra_web_adapter.ledger import authenticated_markers
+    import sfra_web_adapter.github_worker as github_worker
+
+    event = payload()
+    body = event["issue"]["body"]
+
+    class Client:
+        def __init__(self):
+            self.items = []
+        def get_issue(self, issue_number):
+            raise AssertionError("the synthetic composition supplies the worker")
+        def list_comments(self, issue_number):
+            return list(self.items)
+        def create_comment(self, issue_number, comment):
+            self.items.append({
+                "body": comment,
+                "user": {"login": "github-actions[bot]", "id": 41898282, "type": "Bot"},
+            })
+
+    class Snapshot:
+        ref = SimpleNamespace(
+            snapshot_id="sha256:" + "b" * 64,
+            vault_commit_sha="b" * 40,
+        )
+        def verify_current(self):
+            return None
+
+    client = Client()
+    worker = Worker()
+    snapshot = Snapshot()
+    observed = []
+
+    def fake_build(**kwargs):
+        markers = authenticated_markers(21, client.items)
+        observed.append(tuple(marker.state for marker in markers))
+        assert observed[-1] == ("STARTED",)
+        return SimpleNamespace(
+            snapshot=snapshot,
+            worker=worker,
+            project_response=lambda operation: None,
+        )
+
+    monkeypatch.setattr(github_worker, "build_ephemeral_w1_composition", fake_build)
+    result = handle_github_issue_opened_event(
+        client=client,
+        payload=event,
+        event_name="issues",
+        action="opened",
+        vault_git_root="/synthetic/checkout",
+        vault_root="/synthetic/checkout/ГП",
+        workspace_root="/synthetic/runner-temp/run-2",
+        source_commit_sha="b" * 40,
+        workflow_run_id="101.1",
+        worker_commit_sha="a" * 40,
+    )
+
+    assert observed == [("STARTED",)]
+    assert result.outcome == "COMPLETED"
+    assert result.snapshot_id == "sha256:" + "b" * 64
+    assert result.source_commit_sha == "b" * 40
+    final_markers = authenticated_markers(21, client.items)
+    assert {marker.state for marker in final_markers} == {"STARTED", "COMPLETED"}
+
+
+def test_github_worker_rejects_changed_webhook_body_before_snapshot_build(monkeypatch):
+    import hashlib
+    from sfra_web_adapter.github_worker import handle_github_issue_opened_event
+    from sfra_web_adapter.ledger import MarkerLedger
+    import sfra_web_adapter.github_worker as github_worker
+
+    body = payload()["issue"]["body"]
+    existing = MarkerLedger._marker(21, "f" * 64, "STARTED")
+
+    class Client:
+        def __init__(self):
+            self.items = [{
+                "body": existing,
+                "user": {"login": "github-actions[bot]", "id": 41898282, "type": "Bot"},
+            }]
+        def get_issue(self, issue_number):
+            raise AssertionError("body conflict must be rejected before issue read or indexing")
+        def list_comments(self, issue_number):
+            return list(self.items)
+        def create_comment(self, issue_number, comment):
+            self.items.append({
+                "body": comment,
+                "user": {"login": "github-actions[bot]", "id": 41898282, "type": "Bot"},
+            })
+
+    def forbidden_build(**kwargs):
+        raise AssertionError("body conflict must skip E1/E3 composition")
+
+    client = Client()
+    monkeypatch.setattr(github_worker, "build_ephemeral_w1_composition", forbidden_build)
+    result = handle_github_issue_opened_event(
+        client=client,
+        payload=payload(),
+        event_name="issues",
+        action="opened",
+        vault_git_root="/synthetic/checkout",
+        vault_root="/synthetic/checkout/ГП",
+        workspace_root="/synthetic/runner-temp/run-3",
+        source_commit_sha="b" * 40,
+        workflow_run_id="102.1",
+        worker_commit_sha="a" * 40,
+    )
+
+    assert result.outcome == "request_body_changed"
+    assert result.snapshot_id is None
+    assert "request_body_changed" in client.items[-1]["body"]
