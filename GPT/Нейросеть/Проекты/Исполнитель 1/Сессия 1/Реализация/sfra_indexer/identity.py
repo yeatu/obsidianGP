@@ -26,9 +26,10 @@ def deterministic_node_id(source_identity: str, node: StructuralNode) -> str:
 
     The namespace identifies the logical repository/ref/source root. The
     relative path, structural type/heading path, exact source span and content
-    hash distinguish nodes. The mutable Git commit and ancestor IDs are
-    deliberately excluded: edits elsewhere in the same document do not
-    renumber an unchanged source slice.
+    hash form the base address. The mutable Git commit and ancestor IDs are
+    deliberately excluded here. source_address_node_ids() retains this base
+    ID for unique addresses and adds a structural-path discriminator only
+    when multiple nodes share the same base address.
     """
     if (
         not isinstance(source_identity, str)
