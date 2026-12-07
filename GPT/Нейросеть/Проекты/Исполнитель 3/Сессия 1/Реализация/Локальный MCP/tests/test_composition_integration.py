@@ -4,6 +4,8 @@ from pathlib import Path
 import subprocess
 
 from sfra_context_integrations import SearchVaultService
+from sfra_context_builder import parse_search_request
+from sfra_context_integrations import ReadSourceRequest, ReadSourceService
 from sfra_indexer import create_state_snapshot, index_vault
 from sfra_mcp_server.composition import build_application_services
 from sfra_mcp_server.config import ServerConfig
@@ -71,6 +73,8 @@ def test_real_fixture_binds_and_composes_one_verified_search_snapshot(
     services = build_application_services(config)
 
     assert isinstance(services.search_vault, SearchVaultService)
+    assert isinstance(services.read_source, ReadSourceService)
+    assert services.read_source.pinned_snapshot == services.snapshot
     assert services.snapshot.vault_commit_sha == vault_sha
     assert services.snapshot.sidecar_commit_sha == run_git(
         sidecar_root, "rev-parse", "HEAD"
@@ -80,5 +84,40 @@ def test_real_fixture_binds_and_composes_one_verified_search_snapshot(
         f"{services.snapshot.sidecar_commit_sha}:"
         f"{services.snapshot.manifest_sha256}"
     )
-    # Exercise the real verifier, but deliberately do not read source content.
+    # Exercise the complete local application path on disposable files:
+    # SearchVaultService -> the same pinned E1SourceReader -> ReadSourceService.
+    # This is a temporary synthetic checkout and SQLite DB, never a user Vault.
+    source_path = vault_root / "fixture.md"
+    database_before = indexed.database_path.read_bytes()
+    manifest_path = sidecar_root / "state" / "manifest.json"
+    manifest_before = manifest_path.read_bytes()
+    source_before = source_path.read_bytes()
+
+    search_result = services.search_vault.search(parse_search_request({
+        "query": "Synthetic SFRA integration fixture",
+        "task": "local MCP runtime conformance",
+        "budget_tokens": 2000,
+    }))
+    assert search_result.snapshot == services.snapshot
+    assert search_result.context_pack["Included"]
+    hit = search_result.context_pack["Included"][0]
+
+    read_result = services.read_source.read(ReadSourceRequest(
+        node_id=hit["node_id"],
+        expected_hash=hit["content_hash"],
+        scope="node",
+        snapshot=services.snapshot,
+    ))
+    assert read_result.status == "ok"
+    assert read_result.snapshot == search_result.snapshot
+    assert read_result.snapshot_id == search_result.snapshot.snapshot_id
+    assert read_result.fragments
+    assert read_result.fragments[0].node_id == hit["node_id"]
+    assert read_result.fragments[0].content_hash == hit["content_hash"]
+    assert read_result.fragments[0].raw_text == hit["raw_text"]
+
+    # Both operations are read-only over the disposable fixture checkout.
+    assert source_path.read_bytes() == source_before
+    assert indexed.database_path.read_bytes() == database_before
+    assert manifest_path.read_bytes() == manifest_before
     services.pinned_snapshot.verify_current()
