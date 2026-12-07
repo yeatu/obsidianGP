@@ -227,7 +227,7 @@ def _validate_database_node_id_strategy(
                 if expected_id in resolved_ids:
                     raise StateError("SQLite structural Node ID collision remains unresolved")
                 resolved_ids.add(expected_id)
-                else:
+        else:
             for row in connection.execute("SELECT node_id FROM structural_nodes"):
                 check(row[0], "structural_nodes.node_id")
 
