@@ -1,0 +1,61 @@
+name: SFRA V2.2 cloud query-path conformance (synthetic only)
+
+on:
+  push:
+    branches:
+      - executor-1/issue-138-cloud-query-conformance
+    paths:
+      - "GPT/Нейросеть/Проекты/Исполнитель 3/Сессия 1/Реализация/Этап В2.2/tests/cloud_query_conformance/**"
+      - ".github/workflows/sfra-v2-2-cloud-query-conformance.yml"
+  pull_request:
+    branches:
+      - main
+    paths:
+      - "GPT/Нейросеть/Проекты/Исполнитель 3/Сессия 1/Реализация/Этап В2.2/tests/cloud_query_conformance/**"
+      - ".github/workflows/sfra-v2-2-cloud-query-conformance.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sfra-v2-2-cloud-query-conformance
+  cancel-in-progress: false
+
+jobs:
+  cloud-query-conformance:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Check out repository source only
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+
+      - name: Install only repository-local Python packages
+        shell: bash
+        run: |
+          set -euo pipefail
+          E1_DIR="GPT/Нейросеть/Проекты/Исполнитель 1/Сессия 1/Реализация"
+          E2_DIR="GPT/Нейросеть/Проекты/Исполнитель 2/Сессия 1/Реализация/source"
+          B1_DIR="GPT/Нейросеть/Проекты/Исполнитель 3/Сессия 1/Реализация/Этап Б1"
+          E3_DIR="GPT/Нейросеть/Проекты/Исполнитель 3/Сессия 1/Реализация/Этап В1"
+          V2_2_DIR="GPT/Нейросеть/Проекты/Исполнитель 3/Сессия 1/Реализация/Этап В2.2"
+          python -m pip install --upgrade pip
+          python -m pip install -e "$E1_DIR"
+          python -m pip install -e "$B1_DIR"
+          python -m pip install -e "$E2_DIR"
+          python -m pip install -e "$E3_DIR[test]"
+          python -m pip install -e "$V2_2_DIR[test]"
+
+      - name: Run cloud query-path conformance and preserve V1 regressions
+        shell: bash
+        run: |
+          set -euo pipefail
+          V2_2_DIR="GPT/Нейросеть/Проекты/Исполнитель 3/Сессия 1/Реализация/Этап В2.2"
+          python -m pytest -q "$V2_2_DIR/tests/cloud_query_conformance" "$V2_2_DIR/tests"
