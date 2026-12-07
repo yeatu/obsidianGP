@@ -697,6 +697,7 @@ def test_source_address_strategy_indexes_multiple_documents_in_one_fresh_index(t
     assert len(node_ids) == len(set(node_ids))
 
 
+
 def test_source_address_ids_disambiguate_compact_nested_list_nodes(tmp_path):
     source = (
         "# Судебная власть\n\n"
@@ -713,33 +714,33 @@ def test_source_address_ids_disambiguate_compact_nested_list_nodes(tmp_path):
 
     first_document = parse_markdown(source, "nested-lists.md")
     second_document = parse_markdown(source, "nested-lists.md")
+    first_nodes = list(first_document.iter_nodes())
+    second_nodes = list(second_document.iter_nodes())
     base_ids = [
         deterministic_node_id(source_identity, node)
-        for node in first_document.iter_nodes()
+        for node in first_nodes
     ]
-    assert len(base_ids) > len(set(base_ids)), (
+    base_counts = {base_id: base_ids.count(base_id) for base_id in set(base_ids)}
+    assert any(count > 1 for count in base_counts.values()), (
         "fixture must reproduce repeated source-address-v1 base addresses"
     )
 
     first_ids = source_address_node_ids(source_identity, first_document)
     second_ids = source_address_node_ids(source_identity, second_document)
-    assert len(first_ids) == len(base_ids)
+    assert len(first_ids) == len(first_nodes)
     assert len(set(first_ids.values())) == len(first_ids)
     assert first_ids == second_ids
 
-    collision_keys = {
-        node.local_key
-        for node, base_id in zip(first_document.iter_nodes(), base_ids)
-        if base_ids.count(base_id) > 1
-    }
-    assert collision_keys
-    assert all(first_ids[key] != base_ids[index] for index, key in enumerate(
-        node.local_key for node in first_document.iter_nodes()
-    ) if key in collision_keys)
+    for node, base_id in zip(first_nodes, base_ids):
+        if base_counts[base_id] == 1:
+            assert first_ids[node.local_key] == base_id
+        else:
+            assert first_ids[node.local_key] != base_id
 
 
-def test_source_address_collision_resolution_preserves_non_colliding_ids(tmp_path):
-    source = (
+def test_source_address_collision_resolution_does_not_renumber_unrelated_nodes(tmp_path):
+    source_identity = "github:yeatu/obsidianGP@main:ГП"
+    first_source = (
         "# Header\n\n"
         "Stable paragraph.\n\n"
         "- - Nested item\n"
@@ -748,12 +749,33 @@ def test_source_address_collision_resolution_preserves_non_colliding_ids(tmp_pat
         "\n"
         "Tail paragraph.\n"
     )
-    source_identity = "github:yeatu/obsidianGP@main:ГП"
-    document = parse_markdown(source, "stable.md")
-    ids = source_address_node_ids(source_identity, document)
-    for node in document.iter_nodes():
-        assert ids[node.local_key] == deterministic_node_id(source_identity, node) or sum(
-            deterministic_node_id(source_identity, other)
-            == deterministic_node_id(source_identity, node)
-            for other in document.iter_nodes()
-        ) > 1
+    second_source = first_source.replace(
+        "Tail paragraph.", "An unrelated longer tail paragraph."
+    )
+    first_document = parse_markdown(first_source, "stable.md")
+    second_document = parse_markdown(second_source, "stable.md")
+    first_ids = source_address_node_ids(source_identity, first_document)
+    second_ids = source_address_node_ids(source_identity, second_document)
+
+    first_stable = next(
+        node for node in first_document.iter_nodes()
+        if node.node_type == "paragraph" and node.raw_text == "Stable paragraph.\n"
+    )
+    second_stable = next(
+        node for node in second_document.iter_nodes()
+        if node.node_type == "paragraph" and node.raw_text == "Stable paragraph.\n"
+    )
+    assert first_ids[first_stable.local_key] == second_ids[second_stable.local_key]
+
+    first_base_ids = [
+        deterministic_node_id(source_identity, node)
+        for node in first_document.iter_nodes()
+    ]
+    first_counts = {base_id: first_base_ids.count(base_id) for base_id in set(first_base_ids)}
+    first_by_key = {
+        node.local_key: deterministic_node_id(source_identity, node)
+        for node in first_document.iter_nodes()
+    }
+    for node in first_document.iter_nodes():
+        if first_counts[first_by_key[node.local_key]] == 1:
+            assert first_ids[node.local_key] == first_by_key[node.local_key]
