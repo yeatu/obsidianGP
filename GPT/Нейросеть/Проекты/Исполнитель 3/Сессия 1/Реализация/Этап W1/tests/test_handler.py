@@ -529,13 +529,13 @@ def test_github_comment_status_store_still_rejects_untyped_status_objects():
 
 def test_github_worker_skips_terminal_ledger_before_building_snapshot(monkeypatch):
     import hashlib
-    from sfra_web_adapter import ledger
+    from sfra_web_adapter.ledger import MarkerLedger
     from sfra_web_adapter.github_worker import handle_github_issue_opened_event
     import sfra_web_adapter.github_worker as github_worker
 
     body = payload()["issue"]["body"]
     digest = hashlib.sha256(body.encode("utf-8")).hexdigest()
-    marker = ledger.MarkerLedger._marker(21, digest, "COMPLETED")
+    marker = MarkerLedger._marker(21, digest, "COMPLETED")
 
     class Client:
         def __init__(self):
