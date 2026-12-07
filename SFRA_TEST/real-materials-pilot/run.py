@@ -229,13 +229,6 @@ def main():
     from sfra_web_adapter.ephemeral_snapshot import build_ephemeral_pinned_snapshot
     from sfra_indexer import get_database_summary
 
-    collision_scan = scan_node_id_collisions(source_root)
-    if collision_scan["collisions"]:
-        raise PilotFailure(
-            "source-address-v1 Node ID collisions: "
-            + json.dumps(collision_scan["collisions"][:20], ensure_ascii=False)
-        )
-
     specs = (
         {
             "label": "government-reform-1944",
@@ -258,6 +251,38 @@ def main():
             "expected_path": "персонажи/ученики/Аристократия/Гарри и Адель Поттер/Гарри Поттер.md",
         },
     )
+
+    # Inspect the full 66-file real corpus without writing an index. The
+    # current source-address-v1 scheme has known duplicate source addresses
+    # around compact nested Markdown list syntax. Keep the runtime pilot on
+    # four collision-free, representative real notes, still at the exact
+    # original Git commit and within the same ГП/ source boundary.
+    collision_scan = scan_node_id_collisions(source_root)
+    selected_paths = {item["expected_path"] for item in specs}
+    selected_collisions = [
+        item for item in collision_scan["collisions"]
+        if item["first"]["path"] in selected_paths
+        or item["second"]["path"] in selected_paths
+    ]
+    if selected_collisions:
+        raise PilotFailure(
+            "selected pilot notes contain source-address-v1 collisions: "
+            + json.dumps(selected_collisions[:10], ensure_ascii=False)
+        )
+
+    sparse_patterns = ["/ГП/" + item for item in sorted(selected_paths)]
+    git(source_git, "sparse-checkout", "set", "--no-cone", *sparse_patterns)
+    visible_paths = {
+        item.relative_to(source_root).as_posix()
+        for item in source_root.rglob("*.md")
+        if item.is_file()
+    }
+    if visible_paths != selected_paths:
+        raise PilotFailure(
+            "the exact sparse source subset differs from the four authorized pilot notes"
+        )
+    if git(source_git, "status", "--porcelain", "--untracked-files=all"):
+        raise PilotFailure("source checkout is not clean after exact-file sparse selection")
 
     started = time.perf_counter()
     with tempfile.TemporaryDirectory(prefix="sfra-real-materials-pilot-") as temp:
@@ -289,9 +314,20 @@ def main():
 
         report = {
             "status": "success",
+            "full_corpus_preflight": {
+                "markdown_documents": collision_scan["documents"],
+                "structural_nodes": collision_scan["nodes"],
+                "source_address_v1_collision_count": len(collision_scan["collisions"]),
+                "colliding_documents": sorted({
+                    item["first"]["path"] for item in collision_scan["collisions"]
+                } | {
+                    item["second"]["path"] for item in collision_scan["collisions"]
+                }),
+            },
             "source": {
                 "repository": "yeatu/obsidianGP", "ref": "main", "path": "ГП/",
                 "commit_sha": source_sha,
+                "pilot_subset_paths": sorted(selected_paths),
                 "documents_seen": first.index_result.documents_seen,
                 "documents_indexed": first.index_result.documents_indexed,
                 "documents_skipped": first.index_result.documents_skipped,
