@@ -1,0 +1,104 @@
+"""Injected GitHub Issue/comment adapter over the ephemeral SFRA W1 runtime.
+
+This module is a composition seam only. It creates no GitHub client, reads no
+environment variables and never activates a workflow. Callers supply an
+already-pinned checkout, exact source SHA and a GitHub REST-compatible port.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass
+import re
+from typing import Any, Mapping
+
+from .composition import build_ephemeral_w1_composition
+from .event import parse_opened_issue_event
+from .handler import handle_opened_event
+from .ports import GitHubCommentStatusStore, GitHubIssueReader
+
+_SHA_RE = re.compile(r"^[0-9a-f]{40}$")
+
+
+@dataclass(frozen=True, slots=True)
+class GitHubW1Execution:
+    """Bounded outcome metadata; no token, client or source body is returned."""
+
+    outcome: str
+    snapshot_id: str
+    source_commit_sha: str
+
+
+def handle_github_issue_opened_event(
+    *,
+    client: Any,
+    payload: Mapping[str, object],
+    event_name: str,
+    action: str,
+    vault_git_root: str,
+    vault_root: str,
+    workspace_root: str,
+    source_commit_sha: str,
+    workflow_run_id: str | int,
+    worker_commit_sha: str,
+    search_limit: int = 20,
+    token_encoding: str = "o200k_base",
+) -> GitHubW1Execution:
+    """Handle one authenticated Issue event through real SFRA application services.
+
+    ``client`` is an injected object implementing ``get_issue``,
+    ``list_comments`` and ``create_comment``. The function composes the existing
+    GitHub adapters with the pinned ephemeral E1/E2/E3/B1/V2.1/V2.2 runtime.
+    It does not construct a network client, inspect process environment, dispatch
+    workflows or change GitHub permissions.
+
+    The event is validated before indexing so unsupported or unauthorised
+    payloads fail closed without building an E1 index. A fresh composition is
+    created for every runner invocation; do not share it concurrently.
+    """
+    # Authenticate and validate the immutable webhook envelope before any
+    # source checkout is indexed or any REST adapter is allowed to read an Issue.
+    parse_opened_issue_event(payload, event_name=event_name, action=action)
+
+    for method_name in ("get_issue", "list_comments", "create_comment"):
+        if not callable(getattr(client, method_name, None)):
+            raise TypeError(f"client must implement {method_name}")
+
+    if not isinstance(source_commit_sha, str) or not _SHA_RE.fullmatch(source_commit_sha):
+        raise ValueError("source_commit_sha must be a lowercase 40-character Git SHA")
+    if not isinstance(worker_commit_sha, str) or not _SHA_RE.fullmatch(worker_commit_sha):
+        raise ValueError("worker_commit_sha must be a lowercase 40-character Git SHA")
+
+    composition = build_ephemeral_w1_composition(
+        vault_git_root=vault_git_root,
+        vault_root=vault_root,
+        workspace_root=workspace_root,
+        source_commit_sha=source_commit_sha,
+        workflow_run_id=workflow_run_id,
+        worker_commit_sha=worker_commit_sha,
+        issue_reader=GitHubIssueReader(client),
+        status_store=GitHubCommentStatusStore(client),
+        search_limit=search_limit,
+        token_encoding=token_encoding,
+    )
+    snapshot = composition.snapshot
+    snapshot.verify_current()
+
+    outcome = handle_opened_event(
+        payload,
+        event_name=event_name,
+        action=action,
+        comments=client,
+        worker=composition.worker,
+        snapshot=snapshot.ref,
+        worker_commit_sha=worker_commit_sha,
+        response_projection=composition.project_response,
+        content_snapshot=snapshot,
+    )
+    snapshot.verify_current()
+    return GitHubW1Execution(
+        outcome=outcome,
+        snapshot_id=snapshot.ref.snapshot_id,
+        source_commit_sha=snapshot.ref.vault_commit_sha,
+    )
+
+
+__all__ = ["GitHubW1Execution", "handle_github_issue_opened_event"]
