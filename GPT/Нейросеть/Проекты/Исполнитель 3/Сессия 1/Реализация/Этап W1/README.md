@@ -88,3 +88,31 @@ is the logical retry identity or whether a durable derived snapshot is needed.
 This experiment does not replace the accepted #112 object-store/catalogue
 architecture decision, alter CloudSnapshotRef v2, enable production Issues
 events, or authorize indexing the real `ГП/` corpus.
+
+
+## Bounded source-content response (synthetic-only)
+
+The additive `sfra.web.content-response.v1` projection is separate from
+V2.2 `SafeResultProjector` and its V2/V3 transport status contracts. Transport
+status remains content-free. The optional second Issue-comment block contains
+only allowlisted verified content:
+- `search_vault`: only B1 `ContextPack.Included` items, never Deferred,
+  diagnostics, arbitrary candidate metadata or the Issue query body;
+- `read_source`: only typed E3 fragments from a successful `ReadSourceResult`.
+  Non-ok results must contain no fragments and therefore publish no text.
+
+Every item is checked for exact snapshot identity, source revision, safe
+repository-relative path, line span, index generation and
+`SHA-256(raw_text UTF-8) == content_hash`. The document hash is carried only
+as provenance after E3 has verified it against the whole source document.
+Only fixed fields are serialized; arbitrary attributes and exception details
+are never copied. The owner permits intended content publication (#75), but
+credentials and secrets remain protected.
+
+Hard limits are 12 items, 24 KiB per item, 36 KiB total source text, 48 KiB
+serialized projection and 60 KiB final Issue comment. Oversized responses omit
+all content rather than truncating or publishing a partial set. The existing
+canonical synthetic gold-evidence projection remains supported.
+
+All new tests use synthetic snapshots and in-memory Issue comments. No real
+source is indexed and no live Issues event worker is enabled.

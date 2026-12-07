@@ -550,3 +550,87 @@ def test_w1_active_pointer_change_during_e1_read_never_publishes_partial_source(
     assert '"result":null' in rendered
     assert "Exact immutable fixture bytes" not in rendered
     assert "raw_text" not in rendered
+
+
+def test_bounded_content_projection_publishes_only_verified_text_in_intended_comments(tmp_path):
+    from sfra_web_adapter.content_response import (
+        project_read_source_result,
+        project_search_result,
+    )
+
+    context = _active_context(tmp_path / "bounded-content")
+    comments = SyntheticIssueComments()
+    before_source = _file_fingerprints(context.materialized.source_root)
+    before_index = _file_fingerprints(context.materialized.index_root)
+
+    search_issue = _issue(
+        context,
+        "search_vault",
+        {"query": "immutable fixture bytes", "budget_tokens": 1200},
+        number=44808,
+    )
+    search_worker, _, search_service, _, search_store, _, _, _ = _build_web_worker(
+        context, search_issue, comments
+    )
+    search_outcome = handle_opened_event(
+        _event(search_issue),
+        event_name="issues",
+        action="opened",
+        comments=comments,
+        worker=search_worker,
+        snapshot=context.handle,
+        worker_commit_sha=WORKER_SHA,
+        response_projection=lambda operation: project_search_result(search_service.last_result),
+    )
+    assert search_outcome == "COMPLETED"
+    search_status = search_store.get_status(search_issue.number)
+    assert isinstance(search_status, TransportStatusV3)
+    assert search_status.snapshot_id == context.handle.snapshot_id
+    search_result = search_service.last_result
+    assert search_result is not None and search_result.context_pack["Included"]
+    search_comment = _status_comment(comments, search_issue.number)
+    assert "SFRA source content v1" in search_comment
+    for item in search_result.context_pack["Included"]:
+        assert item["raw_text"] in search_comment
+        assert item["source_path"] in search_comment
+        assert item["content_hash"] in search_comment
+    assert "Отложенный материал" not in search_comment
+    assert len(search_comment.encode("utf-8")) <= 60 * 1024
+
+    first = search_result.search.batch.candidates[0]
+    read_issue = _issue(
+        context,
+        "read_source",
+        {"node_id": first.node_id, "expected_hash": first.content_hash, "scope": "node"},
+        number=44809,
+    )
+    read_worker, _, _, read_service, read_store, _, _, _ = _build_web_worker(
+        context, read_issue, comments
+    )
+    read_outcome = handle_opened_event(
+        _event(read_issue),
+        event_name="issues",
+        action="opened",
+        comments=comments,
+        worker=read_worker,
+        snapshot=context.handle,
+        worker_commit_sha=WORKER_SHA,
+        response_projection=lambda operation: project_read_source_result(read_service.last_result),
+    )
+    assert read_outcome == "COMPLETED"
+    read_status = read_store.get_status(read_issue.number)
+    assert isinstance(read_status, TransportStatusV3)
+    assert read_status.snapshot_id == context.handle.snapshot_id
+    read_result = read_service.last_result
+    assert read_result is not None and read_result.status == "ok"
+    read_comment = _status_comment(comments, read_issue.number)
+    assert "SFRA source content v1" in read_comment
+    assert read_result.fragments[0].raw_text in read_comment
+    assert read_result.fragments[0].source_path in read_comment
+    assert read_result.fragments[0].content_hash in read_comment
+    assert len(read_comment.encode("utf-8")) <= 60 * 1024
+
+    # Content is emitted only to these intended synthetic Issue comments.
+    assert _file_fingerprints(context.materialized.source_root) == before_source
+    assert _file_fingerprints(context.materialized.index_root) == before_index
+    context.handle.verify_current()

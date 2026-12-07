@@ -18,3 +18,17 @@ from .ephemeral_snapshot import (
 )
 
 __all__ += ["EphemeralSnapshotBuild", "EphemeralSnapshotError", "build_ephemeral_pinned_snapshot"]
+
+from .content_response import (
+    ContentProjectionError,
+    project_read_source_result,
+    project_search_result,
+    validate_content_response_projection,
+)
+
+__all__ += [
+    "ContentProjectionError",
+    "project_read_source_result",
+    "project_search_result",
+    "validate_content_response_projection",
+]

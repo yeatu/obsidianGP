@@ -8,6 +8,7 @@ from sfra_issue_core import validate_transport_status_v2, validate_transport_sta
 from .event import OpenedIssueRequest, parse_opened_issue_event
 from .ledger import MarkerLedger
 from .corpus import CORPUS_ID, CORPUS_SHA256, CORPUS_VERSION
+from .content_response import SCHEMA_VERSION as CONTENT_RESPONSE_SCHEMA, validate_content_response_projection
 
 CANONICAL_CASE_ID = "gq-004-exception-pair"
 CANONICAL_QUERY = "обычный лимит шлюза и исключение для учений"
@@ -232,6 +233,9 @@ def _safe_synthetic_projection(value: object, operation: str) -> dict[str, objec
         "evidence": safe_items,
     }
 
+MAX_COMMENT_BODY_BYTES = 60 * 1024
+
+
 def _render_status(status: Mapping[str, object], marker: str,
                    projection: Mapping[str, object] | None = None) -> str:
     encoded = json.dumps(status, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
@@ -240,8 +244,37 @@ def _render_status(status: Mapping[str, object], marker: str,
     parts = [marker, f"SFRA transport status v{version}", "", fence + "json", encoded, fence]
     if projection is not None:
         projected = json.dumps(projection, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
-        parts.extend(["", "SFRA synthetic evidence v1", "", fence + "json", projected, fence])
-    return "\n".join(parts)
+        heading = (
+            "SFRA source content v1"
+            if projection.get("schema_version") == CONTENT_RESPONSE_SCHEMA
+            else "SFRA synthetic evidence v1"
+        )
+        parts.extend(["", heading, "", fence + "json", projected, fence])
+    rendered = "\n".join(parts)
+    if len(rendered.encode("utf-8")) > MAX_COMMENT_BODY_BYTES:
+        raise ValueError("Rendered SFRA Issue comment exceeds the hard UTF-8 byte limit")
+    return rendered
+
+
+def _expected_content_snapshot_id(status: Mapping[str, object], snapshot: object) -> str:
+    from sfra_context_integrations.cloud_snapshot_binding import (
+        CloudQueryHandle,
+        require_cloud_query_handle,
+    )
+    from sfra_context_integrations.snapshot import PinnedSnapshot, require_pinned_snapshot
+
+    if status.get("status_schema_version") == 3:
+        if type(snapshot) is not CloudQueryHandle:
+            raise ValueError("V3 content response requires the exact CloudQueryHandle")
+        handle = require_cloud_query_handle(snapshot, consumer="W1 content response")
+        if handle.snapshot_id != status.get("snapshot_id"):
+            raise ValueError("Worker status and CloudQueryHandle snapshot IDs differ")
+        return handle.snapshot_id
+    if type(snapshot) is not PinnedSnapshot:
+        raise ValueError("V2 content response requires a factory-created PinnedSnapshot")
+    pinned = require_pinned_snapshot(snapshot, consumer="W1 content response")
+    pinned.verify_current()
+    return pinned.ref.snapshot_id
 
 def handle_opened_event(payload: Mapping[str, object], *, event_name: str, action: str,
                         comments: CommentPort, worker: WorkerPort, snapshot: object,
@@ -270,9 +303,18 @@ def handle_opened_event(payload: Mapping[str, object], *, event_name: str, actio
     state = mapping["transport_status"]
     projection = None
     if state == "COMPLETED" and response_projection is not None:
-        candidate = response_projection(str(mapping["operation"]))
+        operation = str(mapping["operation"])
+        candidate = response_projection(operation)
         if candidate is not None:
-            projection = _safe_synthetic_projection(candidate, str(mapping["operation"]))
+            if isinstance(candidate, Mapping) and candidate.get("schema_version") == CONTENT_RESPONSE_SCHEMA:
+                expected_snapshot_id = _expected_content_snapshot_id(mapping, snapshot)
+                projection = validate_content_response_projection(
+                    candidate,
+                    operation=operation,
+                    expected_snapshot_id=expected_snapshot_id,
+                )
+            else:
+                projection = _safe_synthetic_projection(candidate, operation)
     marker_state = state if state in {"COMPLETED", "REJECTED", "FAILED"} else "FAILED"
     marker = MarkerLedger._marker(request.issue_number, request.body_sha256, marker_state)
     comments.create_comment(request.issue_number, _render_status(mapping, marker, projection))
