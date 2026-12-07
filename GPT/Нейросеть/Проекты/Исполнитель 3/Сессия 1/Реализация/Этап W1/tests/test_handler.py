@@ -452,3 +452,37 @@ def test_v3_status_worker_commit_must_match_running_actions_sha():
             event, event_name="issues", action="opened", comments=comments,
             worker=worker, snapshot=object(), worker_commit_sha="b" * 40,
         )
+
+
+def test_handler_accepts_v3_rejected_status_without_result():
+    body = cloud_body()
+    comments = Comments()
+    worker = CloudWorker(body, CloudStatus(body, state="REJECTED"))
+    outcome = handle_opened_event(
+        payload(body), event_name="issues", action="opened",
+        comments=comments, worker=worker, snapshot=object(),
+        worker_commit_sha="a" * 40,
+    )
+    assert outcome == "REJECTED"
+    rendered = comments.items[-1]["body"]
+    assert "SFRA transport status v3" in rendered
+    assert '"error_code":"invalid_payload"' in rendered
+    assert '"result":null' in rendered
+
+
+def test_handler_rejects_v3_request_id_or_operation_mismatch():
+    import pytest
+
+    body = cloud_body()
+    event = payload(body)
+    cases = (
+        CloudStatus(body, request_id="a12f5b1e-6ab7-4a9e-9c2b-c0c9846c7d14"),
+        CloudStatus(body, operation="read_source"),
+    )
+    for status in cases:
+        with pytest.raises(ValueError, match="V3 status identity"):
+            handle_opened_event(
+                event, event_name="issues", action="opened",
+                comments=Comments(), worker=CloudWorker(body, status),
+                snapshot=object(), worker_commit_sha="a" * 40,
+            )
