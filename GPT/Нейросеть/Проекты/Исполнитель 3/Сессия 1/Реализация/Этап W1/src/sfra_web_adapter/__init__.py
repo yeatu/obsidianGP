@@ -40,4 +40,3 @@ __all__ += ["EphemeralW1Composition", "build_ephemeral_w1_composition"]
 from .github_worker import GitHubW1Execution, handle_github_issue_opened_event
 
 __all__ += ["GitHubW1Execution", "handle_github_issue_opened_event"]
-
