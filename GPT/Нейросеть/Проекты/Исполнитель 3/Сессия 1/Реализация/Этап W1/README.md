@@ -165,3 +165,26 @@ The factory itself creates no GitHub client, credentials, provider, network
 request or workflow. All new composition tests use temporary synthetic Git
 checkouts and in-memory Issue/status ports. No live Issue event or real
 `ГП/` data is involved.
+
+
+## Complete synthetic W1 event → worker → comment round-trip
+
+The integration fixture executes the existing `handle_opened_event()` with the
+runner-local composition factory, a fake IssueReader and an in-memory comment
+port carrying the exact GitHub Actions bot identity expected by the marker
+authenticator.
+
+It verifies the `issues.opened` event gate, first-seen body digest, V2.2
+worker, E1/E2/E3/B1/V2.1 retrieval, separate bounded content projection and
+the intended synthetic Issue comment for both search and read_source. The
+follow-up Issue is processed sequentially in the same runner against the same
+pinned snapshot and E1 Node ID mapping. An unauthorised sender and a mutated
+body are rejected before application services are invoked.
+
+The V1 worker receives only its immutable `SnapshotRef`. The W1 content
+publisher separately receives the factory-created E3 `PinnedSnapshot` and
+re-verifies it before emitting source text. This does not change the
+transport-neutral worker contract.
+
+No GitHub REST call, real Issue write, real Issues event or production worker
+activation occurs in these tests.
