@@ -6,7 +6,7 @@ from typing import Any
 import pytest
 
 from sfra_context_builder.models import SnapshotRef
-from sfra_context_integrations.application import ReadSourceService
+from sfra_context_integrations.application import ApplicationServiceError, ReadSourceService
 from sfra_mcp_server.read_source import ReadSourceTool, ReadSourceToolError
 
 
