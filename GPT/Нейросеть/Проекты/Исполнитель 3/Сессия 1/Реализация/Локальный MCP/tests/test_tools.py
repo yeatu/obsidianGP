@@ -159,13 +159,21 @@ def test_actual_mcp_tool_list_publishes_both_closed_contract_schemas() -> None:
         assert array_branch["items"]["minLength"] == 1
         assert any(item.get("type") == "null" for item in branches)
 
-    known = _resolve(search, search["properties"]["known"]["items"])
+    known_schema = search["properties"]["known"]
+    known_branches = known_schema.get("anyOf", known_schema.get("oneOf", [known_schema]))
+    known_array = next(item for item in known_branches if item.get("type") == "array")
+    assert any(item.get("type") == "null" for item in known_branches)
+    known = _resolve(search, known_array["items"])
     assert known["additionalProperties"] is False
     assert known["required"] == ["node_id", "content_hash"]
     assert known["properties"]["node_id"]["minLength"] == 1
     assert known["properties"]["content_hash"]["pattern"] == r"^sha256:[0-9a-fA-F]{64}$"
 
-    focus_item = search["properties"]["focus"]["items"]
+    focus_schema = search["properties"]["focus"]
+    focus_outer_branches = focus_schema.get("anyOf", focus_schema.get("oneOf", [focus_schema]))
+    focus_array = next(item for item in focus_outer_branches if item.get("type") == "array")
+    assert any(item.get("type") == "null" for item in focus_outer_branches)
+    focus_item = focus_array["items"]
     focus_branches = focus_item.get("anyOf", focus_item.get("oneOf"))
     assert focus_branches is not None
     string_branch = next(branch for branch in focus_branches if branch.get("type") == "string")
