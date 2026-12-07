@@ -20,32 +20,39 @@ jobs:
       max-parallel: 5
       matrix:
         include:
-          # Three jobs deliberately share one synthetic Issue key.
+          # Three deliveries for Issue 990002 all map to slot 0.
           - case_name: same-issue-a
-            issue_key: "990001"
+            issue_number: "990002"
+            slot: "0"
           - case_name: same-issue-b
-            issue_key: "990001"
+            issue_number: "990002"
+            slot: "0"
           - case_name: same-issue-c
-            issue_key: "990001"
-          # These two use different keys and should overlap in time.
+            issue_number: "990002"
+            slot: "0"
+          # Different parity maps to slot 1 and may run at the same time.
           - case_name: different-issue-a
-            issue_key: "990002"
+            issue_number: "990001"
+            slot: "1"
+          # A different Issue in slot 0 must serialize behind the slot-0 queue.
           - case_name: different-issue-b
-            issue_key: "990003"
+            issue_number: "990004"
+            slot: "0"
     concurrency:
-      group: sfra-w1-scheduler-probe-${{ matrix.issue_key }}
+      group: sfra-w1-scheduler-slot-${{ matrix.slot }}
       cancel-in-progress: false
       queue: max
     steps:
-      - name: Measure the hosted scheduler critical section
+      - name: Measure the two-slot hosted scheduler critical section
         shell: bash
         env:
           CASE_NAME: ${{ matrix.case_name }}
-          ISSUE_KEY: ${{ matrix.issue_key }}
+          ISSUE_NUMBER: ${{ matrix.issue_number }}
+          SLOT: ${{ matrix.slot }}
         run: |
           set -euo pipefail
           start="$(date -u +%s.%N)"
-          echo "SFRA_W1_SCHEDULER_PROBE|START|${CASE_NAME}|${ISSUE_KEY}|${start}"
+          echo "SFRA_W1_SCHEDULER_PROBE|START|${CASE_NAME}|${ISSUE_NUMBER}|${SLOT}|${start}"
           sleep 40
           finish="$(date -u +%s.%N)"
-          echo "SFRA_W1_SCHEDULER_PROBE|END|${CASE_NAME}|${ISSUE_KEY}|${finish}"
+          echo "SFRA_W1_SCHEDULER_PROBE|END|${CASE_NAME}|${ISSUE_NUMBER}|${SLOT}|${finish}"
