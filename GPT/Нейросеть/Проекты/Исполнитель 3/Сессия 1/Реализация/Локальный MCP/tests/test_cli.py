@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -91,3 +92,49 @@ def test_runtime_tool_discovery_exposes_exactly_two_closed_read_only_slots(
         schema = tool.model_dump(by_alias=True)["inputSchema"]
         assert schema["type"] == "object"
         assert schema["additionalProperties"] is False
+
+
+
+def _fixture_fingerprint(root: Path) -> tuple[tuple[str, str, str], ...]:
+    entries: list[tuple[str, str, str]] = []
+    for path in sorted(root.rglob("*")):
+        relative = path.relative_to(root).as_posix()
+        if path.is_symlink():
+            entries.append((relative, "symlink", str(path.readlink())))
+        elif path.is_dir():
+            entries.append((relative, "directory", ""))
+        elif path.is_file():
+            digest = hashlib.sha256(path.read_bytes()).hexdigest()
+            entries.append((relative, "file", digest))
+        else:
+            entries.append((relative, "other", ""))
+    return tuple(entries)
+
+
+def test_runtime_bootstrap_discovery_does_not_mutate_disposable_vault_or_sidecar(
+    tmp_path, monkeypatch
+) -> None:
+    config = _valid_config(tmp_path)
+    (config.vault_root / "fixture.md").write_text(
+        "Synthetic, disposable Vault content.\n",
+        encoding="utf-8",
+    )
+    before = _fixture_fingerprint(tmp_path)
+
+    fake_services = SimpleNamespace(
+        pinned_snapshot=object(),
+        source_reader=object(),
+        pipeline=object(),
+        search_vault=object(),
+    )
+    monkeypatch.setattr(
+        server_module,
+        "build_application_services",
+        lambda supplied: fake_services,
+    )
+
+    runtime = server_module.build_runtime(config)
+    discovered = asyncio.run(runtime.server.list_tools())
+
+    assert {tool.name for tool in discovered} == {"search_vault", "read_source"}
+    assert _fixture_fingerprint(tmp_path) == before
