@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 from typing import Any
+from types import SimpleNamespace
 
 import pytest
 from mcp.server import MCPServer
