@@ -131,6 +131,10 @@ class E2SearchAdapter:
         if isinstance(search_limit, bool) or not isinstance(search_limit, int) or not 1 <= search_limit <= 500:
             raise ValueError("search_limit must be between 1 and 500")
         verify_snapshot_binding(pinned_snapshot, consumer="E2SearchAdapter")
+        if type(pinned_snapshot) is CloudQueryHandle and (
+            getattr(source_reader, "pinned_snapshot", None) is not pinned_snapshot
+        ):
+            raise TypeError("cloud E2SearchAdapter and E1 source reader must share one CloudQueryHandle")
         self._snapshot = pinned_snapshot
         self._snapshot_identity = snapshot_identity_for_binding(
             pinned_snapshot, consumer="E2SearchAdapter"

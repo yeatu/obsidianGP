@@ -190,7 +190,7 @@ class E1SourceReader:
         node_id: str,
         expected_hash: str,
         scope: str,
-        snapshot: SnapshotRef,
+        snapshot: SnapshotIdentity,
         *,
         budget_tokens: int | None = None,
     ) -> Mapping[str, Any]:
@@ -297,7 +297,7 @@ class E1SourceReader:
         node_id: str,
         expected_hash: str,
         scope: str,
-        snapshot: SnapshotRef,
+        snapshot: SnapshotIdentity,
     ) -> dict[str, Any]:
         """Map E1 SourceScopeResult.to_dict() into E3's role-labelled envelope."""
         anchor = self._mapping(response.get("anchor"), "E1 scope anchor")
@@ -484,7 +484,7 @@ class E1SourceReader:
         self,
         node_id: str,
         expected_hash: str,
-        snapshot: SnapshotRef,
+        snapshot: SnapshotIdentity,
     ) -> Mapping[str, Any]:
         """Adapt exact scope=node into SearchAdapter's source node envelope."""
         response = self.read_scope(node_id, expected_hash, "node", snapshot)
@@ -509,7 +509,7 @@ class E1SourceReader:
         }
 
     @staticmethod
-    def _check_echoed_snapshot(response: Mapping[str, Any], snapshot: SnapshotRef) -> None:
+    def _check_echoed_snapshot(response: Mapping[str, Any], snapshot: SnapshotIdentity) -> None:
         if response.get("snapshot_id") != snapshot.snapshot_id:
             raise SourceReaderContractError(
                 "E1 response snapshot_id does not match the pinned SnapshotRef",

@@ -26,6 +26,10 @@ class E1DependencyResolver:
         self._reader = source_reader
         self.diagnostics: list[Mapping[str, Any]] = []
 
+    @property
+    def source_reader(self) -> E1SourceReader:
+        return self._reader
+
     def begin_request(self) -> None:
         """Drop diagnostics from previous pipeline requests."""
         self.diagnostics.clear()

@@ -61,6 +61,12 @@ class ContextIntegrationPipeline:
                 raise ValueError("SourceReader and pipeline use different SnapshotRef values")
         if search_adapter.source_reader is not source_reader:
             raise ValueError("SearchAdapter and pipeline must share the same SourceReader instance")
+        if type(pinned_snapshot) is CloudQueryHandle and dependency_resolver is not None:
+            if (
+                type(dependency_resolver) is not E1DependencyResolver
+                or dependency_resolver.source_reader is not source_reader
+            ):
+                raise ValueError("cloud pipeline requires E1DependencyResolver bound to the same E1SourceReader")
         self._pinned = pinned_snapshot
         self._snapshot_identity = snapshot_identity_for_binding(
             pinned_snapshot, consumer="ContextIntegrationPipeline"

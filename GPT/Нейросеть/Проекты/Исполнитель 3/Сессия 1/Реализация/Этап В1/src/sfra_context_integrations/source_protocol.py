@@ -60,7 +60,7 @@ class SourceReader(Protocol):
         node_id: str,
         expected_hash: str,
         scope: str,
-        snapshot: SnapshotRef,
+        snapshot: SnapshotIdentity,
         *,
         budget_tokens: int | None = None,
     ) -> Mapping[str, Any]:
@@ -70,7 +70,7 @@ class SourceReader(Protocol):
         self,
         node_id: str,
         expected_hash: str,
-        snapshot: SnapshotRef,
+        snapshot: SnapshotIdentity,
     ) -> Mapping[str, Any]:
         ...
 
@@ -79,6 +79,6 @@ class DependencyResolver(Protocol):
     def resolve_node(
         self,
         node_id: str,
-        snapshot: SnapshotRef,
+        snapshot: SnapshotIdentity,
     ) -> Mapping[str, Any] | None:
         ...

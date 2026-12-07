@@ -14,7 +14,6 @@ import weakref
 from pathlib import Path
 from typing import Any
 
-from sfra_context_builder.models import SnapshotRef
 from sfra_indexer import (
     CloudIndexAttestation,
     CloudIndexVerificationError,
@@ -273,7 +272,7 @@ def _verify_e1_evidence(
         )
     except CloudQueryBindingError:
         raise
-    except (CloudIndexVerificationError, Exception) as exc:
+    except Exception as exc:
         raise CloudQueryBindingError(
             "e1_verification_failed",
             "E1 could not verify the exact materialized cloud snapshot",
@@ -485,7 +484,13 @@ del _create_cloud_query_handle_api
 
 
 def is_cloud_query_handle(value: object) -> bool:
-    return type(value) is CloudQueryHandle and _handle_state(value) is not None
+    if type(value) is not CloudQueryHandle:
+        return False
+    try:
+        _handle_state(value)
+    except CloudQueryBindingError:
+        return False
+    return True
 
 
 def require_cloud_query_handle(value: object, *, consumer: str) -> CloudQueryHandle:
