@@ -174,12 +174,15 @@ def scan_node_id_collisions(vault_root):
             node_id = deterministic_node_id(namespace, node)
             address = {
                 "path": relative_path,
+                "local_key": node.local_key,
+                "parent_key": node.parent_key,
                 "node_type": node.node_type,
+                "heading_path": list(node.heading_path),
                 "line_start": node.line_start,
                 "line_end": node.line_end,
                 "byte_start": node.byte_start,
                 "byte_end": node.byte_end,
-                "content_hash": node.content_hash,
+                "content_hash": sha256_text(node.raw_text),
             }
             previous = seen.get(node_id)
             if previous is not None:
