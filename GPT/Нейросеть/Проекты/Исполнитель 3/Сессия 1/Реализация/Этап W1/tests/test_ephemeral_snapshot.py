@@ -960,6 +960,8 @@ def _fake_rest_issue(issue):
 
 
 def test_github_rest_ports_compose_real_sfra_search_and_cross_runner_read(tmp_path: Path):
+    import hashlib
+
     from sfra_web_adapter import handle_github_issue_opened_event
 
     worker_sha = "a" * 40
@@ -990,9 +992,15 @@ def test_github_rest_ports_compose_real_sfra_search_and_cross_runner_read(tmp_pa
     assert search_execution.source_commit_sha == source_sha
     assert client.issue_reads == [901]
     assert len(client.by_issue[901]) == 2
-    search_comment = str(client.by_issue[901][-1]["body"])
+    search_comments = client.by_issue[901]
+    search_body_digest = hashlib.sha256(search_issue.body.encode("utf-8")).hexdigest()
+    assert f"body_sha256={search_body_digest} state=STARTED" in str(search_comments[0]["body"])
+    assert client.comment_reads.count(901) >= 2
+    search_comment = str(search_comments[-1]["body"])
     assert "SFRA transport status v2" in search_comment
     assert '"transport_status":"COMPLETED"' in search_comment
+    assert f'"request_id":"{search_issue.body.split(chr(34) + "request_id" + chr(34) + ":" + chr(34))[1].split(chr(34))[0]}"' in search_comment
+    assert f'"worker_commit_sha":"{worker_sha}"' in search_comment
     search_projection = _source_projection_from_comment(search_comment)
     assert search_projection["snapshot_id"] == search_execution.snapshot_id
     assert search_projection["source_revision"] == {
@@ -1035,9 +1043,14 @@ def test_github_rest_ports_compose_real_sfra_search_and_cross_runner_read(tmp_pa
     assert read_execution.snapshot_id != search_execution.snapshot_id
     assert client.issue_reads == [901, 902]
     assert len(client.by_issue[902]) == 2
-    read_comment = str(client.by_issue[902][-1]["body"])
+    read_comments = client.by_issue[902]
+    read_body_digest = hashlib.sha256(read_issue.body.encode("utf-8")).hexdigest()
+    assert f"body_sha256={read_body_digest} state=STARTED" in str(read_comments[0]["body"])
+    assert client.comment_reads.count(902) >= 2
+    read_comment = str(read_comments[-1]["body"])
     assert "SFRA transport status v2" in read_comment
     assert '"transport_status":"COMPLETED"' in read_comment
+    assert f'"worker_commit_sha":"{worker_sha}"' in read_comment
     read_projection = _source_projection_from_comment(read_comment)
     assert read_projection["snapshot_id"] == read_execution.snapshot_id
     assert read_projection["snapshot_id"] != search_projection["snapshot_id"]
