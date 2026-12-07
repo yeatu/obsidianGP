@@ -534,7 +534,7 @@ def test_w1_active_pointer_change_during_e1_read_never_publishes_partial_source(
         },
         number=44807,
     )
-    read_worker, read_api, _, read_capture, store, read_reader, read_adapter, read_pipeline = _build_web_worker(
+    read_worker, read_api, _, read_capture, store, read_reader, read_search_adapter, read_pipeline = _build_web_worker(
         context, read_issue, comments, api=api
     )
 
