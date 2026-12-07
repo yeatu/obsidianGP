@@ -198,14 +198,16 @@ def test_invalid_wire_input_fails_before_service_call(arguments):
     assert service.calls == []
 
 
-def test_search_vault_sdk_types_keep_known_and_focus_fields_closed():
+def test_search_vault_typed_dicts_publish_the_expected_field_names():
+    from typing import get_type_hints
+
     from sfra_mcp_server.tools import FocusAspectInput, KnownVersionInput
 
-    assert KnownVersionInput.__required_keys__ == {"node_id", "content_hash"}
-    assert KnownVersionInput.__optional_keys__ == set()
-    assert FocusAspectInput.__required_keys__ == {"id", "label"}
-    assert FocusAspectInput.__optional_keys__ == {
-        "entities", "facets", "terms", "match_mode",
+    assert set(get_type_hints(KnownVersionInput, include_extras=True)) == {
+        "node_id", "content_hash",
+    }
+    assert set(get_type_hints(FocusAspectInput, include_extras=True)) == {
+        "id", "label", "entities", "facets", "terms", "match_mode",
     }
 
 
@@ -229,7 +231,29 @@ def test_build_search_vault_handler_exposes_the_contract_signature():
     handler = build_search_vault_handler(service, _snapshot())
     server = MCPServer("SearchVault schema fixture")
     server.tool(name="search_vault")(handler)
-    from sfra_mcp_server.tools import _close_root_schemas
+
+    # Register the second accepted tool slot as a typed fail-closed placeholder
+    # so the shared root-schema closer can validate both public object schemas.
+    from mcp.server.mcpserver.exceptions import ToolError
+    from sfra_mcp_server.tools import (
+        LowerSha256,
+        SnapshotInput,
+        SourceScope,
+        _close_root_schemas,
+    )
+
+    @server.tool(name="read_source")
+    def read_source(
+        node_id: NonEmptyString,
+        expected_hash: LowerSha256,
+        scope: SourceScope,
+        snapshot: SnapshotInput,
+        budget_tokens: PositiveBudget | None = None,
+        *,
+        ctx: Context,
+    ) -> dict[str, str]:
+        raise ToolError("read_source is disabled in this schema fixture")
+
     _close_root_schemas(server)
 
     assert list(signature(handler).parameters) == [
@@ -268,14 +292,26 @@ def test_build_search_vault_handler_exposes_the_contract_signature():
     assert service.calls[0].query == "wrapper query"
     assert service.calls[0].budget_tokens == 250
 
-    published = asyncio.run(server.list_tools())[0].model_dump(by_alias=True)["inputSchema"]
-    assert published["additionalProperties"] is False or "additionalProperties" not in published
+    published_tools = {
+        item.name: item.model_dump(by_alias=True)["inputSchema"]
+        for item in asyncio.run(server.list_tools())
+    }
+    published = published_tools["search_vault"]
+    read_source_schema = published_tools["read_source"]
+    assert published["additionalProperties"] is False
+    assert read_source_schema["additionalProperties"] is False
     assert published["properties"]["query"]["minLength"] == 1
     assert published["properties"]["task"]["anyOf"][0]["minLength"] == 1
     assert published["properties"]["budget_tokens"]["minimum"] == 1
     known = published["$defs"]["KnownVersionInput"]
     assert known["additionalProperties"] is False
     assert known["properties"]["node_id"]["minLength"] == 1
+    focus = published["$defs"]["FocusAspectInput"]
+    assert focus["additionalProperties"] is False
+    assert set(focus["properties"]) == {
+        "id", "label", "entities", "facets", "terms", "match_mode",
+    }
+    assert set(focus["required"]) == {"id", "label"}
     focus_item = published["properties"]["focus"]["anyOf"][0]["items"]["anyOf"]
     assert any(item.get("minLength") == 1 for item in focus_item)
 
