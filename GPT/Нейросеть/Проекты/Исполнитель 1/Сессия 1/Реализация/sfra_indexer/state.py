@@ -72,9 +72,9 @@ def _inspect_database(path: Path) -> int:
 
 
 _UUID_NODE_ID_RE = re.compile(
-    r"node_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\\Z"
+    r"node_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\Z"
 )
-_SOURCE_ADDRESS_NODE_ID_RE = re.compile(r"node_[0-9a-f]{64}\\Z")
+_SOURCE_ADDRESS_NODE_ID_RE = re.compile(r"node_[0-9a-f]{64}\Z")
 
 
 def _validate_database_node_id_strategy(path: Path, strategy: str | None) -> None:
