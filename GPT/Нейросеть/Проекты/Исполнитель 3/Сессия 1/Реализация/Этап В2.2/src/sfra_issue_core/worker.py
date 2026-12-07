@@ -149,7 +149,10 @@ class IssueWorkerCore:
             if is_v2:
                 # E3 rechecks its capability at each source boundary; recheck it
                 # again here immediately before any successful result projection.
-                require_cloud_query_handle(snapshot, consumer="IssueWorkerCore result projection")
+                try:
+                    require_cloud_query_handle(snapshot, consumer="IssueWorkerCore result projection")
+                except Exception as exc:
+                    raise _SnapshotIdentityMismatch from exc
             safe_result = self._projector.project(request.operation, business_result)
             if is_v2:
                 status: TransportStatusV2 | TransportStatusV3 = TransportStatusV3(

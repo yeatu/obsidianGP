@@ -192,7 +192,7 @@ class InMemoryTransportStatusStore:
         current = self._body_hashes.setdefault(issue_number, digest)
         return current
 
-    def put_status(self, status: TransportStatusV2) -> None:
+    def put_status(self, status: TransportStatusV2 | TransportStatusV3) -> None:
         if not isinstance(status, (TransportStatusV2, TransportStatusV3)):
             raise TypeError("status store accepts TransportStatusV2 or TransportStatusV3 only")
         self._statuses[status.issue_number] = status

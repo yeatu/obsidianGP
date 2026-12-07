@@ -206,7 +206,9 @@ class IssueRequestParser:
             if protocol_version == "sfra.issue.v1":
                 checked = _expect_object(envelope, required=v1_fields, allowed=v1_fields, path="envelope")
             elif protocol_version == "sfra.issue.v2":
-                if "snapshot_schema_version" not in envelope and "snapshot_id" not in envelope:
+                # Preserve the historical v1-shaped relabelled-v2 rejection,
+                # while treating incomplete v2-shaped envelopes as missing fields.
+                if set(envelope.keys()) == v1_fields:
                     raise IssueRequestError("unsupported_protocol", "Unsupported protocol version")
                 checked = _expect_object(envelope, required=v2_fields, allowed=v2_fields, path="envelope")
                 version = checked.get("snapshot_schema_version")
@@ -218,7 +220,14 @@ class IssueRequestParser:
                 snapshot_schema_version = 2
                 snapshot_id = candidate_id
             else:
-                _expect_object(envelope, required=v1_fields, allowed=v1_fields, path="envelope")
+                # Unknown protocol labels stay typed unsupported_protocol even
+                # when they carry otherwise well-shaped v1/v2 identity fields.
+                _expect_object(
+                    envelope,
+                    required=v1_fields,
+                    allowed=v1_fields | v2_fields,
+                    path="envelope",
+                )
                 raise IssueRequestError("unsupported_protocol", "Unsupported protocol version")
 
             request_id = checked.get("request_id")

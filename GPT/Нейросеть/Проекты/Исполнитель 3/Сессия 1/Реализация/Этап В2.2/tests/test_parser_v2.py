@@ -109,4 +109,16 @@ def test_parser_rejects_unknown_protocol_version():
         IssueRequestParser().parse(
             issue_record(json.dumps(envelope, separators=(",", ":")))
         )
+    assert error.value.code == "unsupported_protocol"
+
+
+def test_parser_rejects_v2_with_both_identity_fields_missing():
+    envelope = v2_envelope()
+    del envelope["snapshot_schema_version"]
+    del envelope["snapshot_id"]
+    envelope["unexpected"] = "no"
+    with pytest.raises(IssueRequestError) as error:
+        IssueRequestParser().parse(
+            issue_record(json.dumps(envelope, separators=(",", ":")))
+        )
     assert error.value.code == "extra_fields"
