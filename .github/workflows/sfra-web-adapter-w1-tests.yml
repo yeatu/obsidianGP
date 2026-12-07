@@ -6,6 +6,7 @@ on:
       - "GPT/Нейросеть/Проекты/Исполнитель 3/Сессия 1/Реализация/Этап W1/**"
       - ".github/workflows/sfra-web-adapter-w1-tests.yml"
       - ".github/workflows/sfra-w1-issue-worker.yml"
+      - ".github/workflows/sfra-w1-scheduler-probe.yml"
   workflow_dispatch:
 
 permissions:

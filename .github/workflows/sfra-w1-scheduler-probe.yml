@@ -1,0 +1,51 @@
+name: W1 hosted concurrency probe (synthetic only)
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - ".github/workflows/sfra-w1-scheduler-probe.yml"
+  workflow_dispatch:
+
+# This probe has no checkout, secrets, token, source reads, artifacts, or GitHub writes.
+permissions: {}
+
+jobs:
+  scheduler-probe:
+    name: "${{ matrix.case_name }}"
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    strategy:
+      fail-fast: false
+      max-parallel: 5
+      matrix:
+        include:
+          # Three jobs deliberately share one synthetic Issue key.
+          - case_name: same-issue-a
+            issue_key: "990001"
+          - case_name: same-issue-b
+            issue_key: "990001"
+          - case_name: same-issue-c
+            issue_key: "990001"
+          # These two use different keys and should overlap in time.
+          - case_name: different-issue-a
+            issue_key: "990002"
+          - case_name: different-issue-b
+            issue_key: "990003"
+    concurrency:
+      group: sfra-w1-scheduler-probe-${{ matrix.issue_key }}
+      cancel-in-progress: false
+      queue: max
+    steps:
+      - name: Measure the hosted scheduler critical section
+        shell: bash
+        env:
+          CASE_NAME: ${{ matrix.case_name }}
+          ISSUE_KEY: ${{ matrix.issue_key }}
+        run: |
+          set -euo pipefail
+          start="$(date -u +%s.%N)"
+          echo "SFRA_W1_SCHEDULER_PROBE|START|${CASE_NAME}|${ISSUE_KEY}|${start}"
+          sleep 40
+          finish="$(date -u +%s.%N)"
+          echo "SFRA_W1_SCHEDULER_PROBE|END|${CASE_NAME}|${ISSUE_KEY}|${finish}"
