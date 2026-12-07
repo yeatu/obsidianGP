@@ -9,12 +9,76 @@ from mcp.server.context import ServerRequestContext
 from mcp.server.mcpserver.context import Context
 from mcp.server.mcpserver.exceptions import ToolError
 
-from sfra_mcp_server.tools import register_tool_slots
+from sfra_context_builder.models import SearchBatch, SnapshotRef
+from sfra_context_integrations.application import ReadSourceResult, SourceFragment
+from sfra_context_integrations.pipeline import ContextIntegrationResult
+from sfra_context_integrations.search_adapter import SearchAdapterResult
+from sfra_mcp_server.tools import register_tool_handlers
+
+
+def _snapshot() -> SnapshotRef:
+    return SnapshotRef("a" * 40, "b" * 40, "sha256:" + "c" * 64)
+
+
+def _services() -> Any:
+    snapshot = _snapshot()
+
+    class FakeSearchService:
+        def search(self, request):
+            search = SearchAdapterResult(
+                batch=SearchBatch(
+                    complete=True,
+                    inspected_count=1,
+                    candidates=(),
+                    cursor=None,
+                    truncated_by_limit=False,
+                ),
+                diagnostics=(),
+                engine_status="ok",
+                engine_result_count=0,
+            )
+            return ContextIntegrationResult(
+                snapshot=snapshot,
+                search=search,
+                context_pack={
+                    "schema_version": "sfra.context_pack.v1",
+                    "status": "complete",
+                    "search_complete": True,
+                    "Included": [],
+                    "Deferred": [],
+                    "Coverage": [],
+                    "Diagnostics": [],
+                },
+                source_reads=(),
+            )
+
+    class FakeReadSourceService:
+        pinned_snapshot = snapshot
+
+        def read(self, request):
+            return ReadSourceResult(
+                request=request,
+                status="ok",
+                fragments=(SourceFragment(
+                    role="target",
+                    node_id=request.node_id,
+                    source_path="fixtures/tool-test.md",
+                    content_hash=request.expected_hash,
+                    raw_text="Synthetic tool fixture fragment.",
+                    index_generation=7,
+                ),),
+            )
+
+    return SimpleNamespace(
+        snapshot=snapshot,
+        search_vault=FakeSearchService(),
+        read_source=FakeReadSourceService(),
+    )
 
 
 def _server() -> MCPServer:
     server = MCPServer("SFRA schema fixture")
-    register_tool_slots(server)
+    register_tool_handlers(server, _services())
     return server
 
 
@@ -139,10 +203,13 @@ def test_search_rejects_invalid_or_unknown_arguments_before_handler_work(
         _invoke(server, "search_vault", arguments)
 
 
-def test_search_valid_request_reaches_only_fail_closed_placeholder() -> None:
+def test_search_valid_request_reaches_the_composed_read_only_service() -> None:
     server = _server()
-    with pytest.raises(ToolError, match="Issue #39"):
-        _invoke(server, "search_vault", {"query": "fixture"})
+    response = _invoke(server, "search_vault", {"query": "fixture"})
+
+    assert response["schema_version"] == "sfra.search_vault.v1"
+    assert response["snapshot"]["snapshot_id"] == _snapshot().snapshot_id
+    assert response["context_pack"]["status"] == "complete"
 
 
 @pytest.mark.parametrize(
@@ -221,7 +288,7 @@ def test_read_source_rejects_invalid_or_unknown_arguments_before_handler_work(
         _invoke(server, "read_source", arguments)
 
 
-def test_read_source_requires_snapshot_and_keeps_handler_disabled() -> None:
+def test_read_source_requires_snapshot_and_reaches_the_composed_read_service() -> None:
     server = _server()
     with pytest.raises(ToolError):
         _invoke(
@@ -234,18 +301,22 @@ def test_read_source_requires_snapshot_and_keeps_handler_disabled() -> None:
             },
         )
 
-    with pytest.raises(ToolError, match="Issue #40"):
-        _invoke(
-            server,
-            "read_source",
-            {
-                "node_id": "node",
-                "expected_hash": "sha256:" + "a" * 64,
-                "scope": "node",
-                "snapshot": {
-                    "vault_commit_sha": "a" * 40,
-                    "sidecar_commit_sha": "b" * 40,
-                    "manifest_sha256": "sha256:" + "c" * 64,
-                },
+    response = _invoke(
+        server,
+        "read_source",
+        {
+            "node_id": "node",
+            "expected_hash": "sha256:" + "a" * 64,
+            "scope": "node",
+            "snapshot": {
+                "vault_commit_sha": "a" * 40,
+                "sidecar_commit_sha": "b" * 40,
+                "manifest_sha256": "sha256:" + "c" * 64,
+                "snapshot_id": _snapshot().snapshot_id,
             },
-        )
+        },
+    )
+    assert response["status"] == "ok"
+    assert response["snapshot"]["snapshot_id"] == _snapshot().snapshot_id
+    assert response["fragments"][0]["node_id"] == "node"
+    assert response["fragments"][0]["raw_text"] == "Synthetic tool fixture fragment."
