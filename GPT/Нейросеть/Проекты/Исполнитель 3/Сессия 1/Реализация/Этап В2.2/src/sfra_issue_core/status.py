@@ -34,6 +34,11 @@ _BUSINESS_STATUSES = frozenset({
     "snapshot_mismatch", "complete", "partial", "empty", "error", "unknown",
     "budget_limited", "failed",
 })
+
+# V3 is additive: these B1 statuses/diagnostics were introduced after the
+# frozen V2 allowlists. Keep the legacy V2 validator's accepted values intact.
+_V3_BUSINESS_STATUSES = _BUSINESS_STATUSES | frozenset({"integrity_warning"})
+_V3_DIAGNOSTICS = _DIAGNOSTICS | frozenset({"source_reader_error", "search_result_truncated"})
 _ERROR_CODES = frozenset({
     "invalid_issue_record", "invalid_issue_number", "pull_request_not_allowed",
     "wrong_repository", "wrong_title_prefix", "author_not_allowed",
@@ -49,8 +54,13 @@ def _is_int(value: object, minimum: int = 0) -> bool:
     return isinstance(value, int) and not isinstance(value, bool) and value >= minimum
 
 
-def validate_transport_status_v2(value: object) -> Mapping[str, object]:
-    """Validate the exact status-v2 wire shape and reject all extra fields."""
+def _validate_transport_status_common(
+    value: object,
+    *,
+    business_statuses: frozenset[str],
+    diagnostics: frozenset[str],
+) -> Mapping[str, object]:
+    """Validate a strict transport status shape with the supplied result allowlists."""
 
     required = {
         "status_schema_version", "issue_number", "request_id", "operation",
@@ -107,7 +117,7 @@ def validate_transport_status_v2(value: object) -> Mapping[str, object]:
         business_status = result["business_status"]
         if (
             not isinstance(business_status, str)
-            or business_status not in _BUSINESS_STATUSES
+            or business_status not in business_statuses
         ):
             raise ValueError("business_status is unsupported")
         scope = result["scope"]
@@ -128,7 +138,7 @@ def validate_transport_status_v2(value: object) -> Mapping[str, object]:
             raise ValueError("counts values must be non-negative integers")
         codes = result["diagnostic_codes"]
         if not isinstance(codes, (list, tuple)) or any(
-            not isinstance(code, str) or code not in _DIAGNOSTICS for code in codes
+            not isinstance(code, str) or code not in diagnostics for code in codes
         ):
             raise ValueError("diagnostic_codes contains an unsupported value")
         if len(set(codes)) != len(codes):
@@ -139,6 +149,15 @@ def validate_transport_status_v2(value: object) -> Mapping[str, object]:
     if state in {"REJECTED", "FAILED"} and (error_code is None or result is not None):
         raise ValueError("REJECTED and FAILED statuses require an error and no result")
     return MappingProxyType(dict(value))
+
+
+def validate_transport_status_v2(value: object) -> Mapping[str, object]:
+    """Validate the frozen V2 wire shape and original V2 allowlists."""
+    return _validate_transport_status_common(
+        value,
+        business_statuses=_BUSINESS_STATUSES,
+        diagnostics=_DIAGNOSTICS,
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -253,7 +272,11 @@ def validate_transport_status_v3(value: object) -> Mapping[str, object]:
         ),
         "result": value["result"],
     }
-    validate_transport_status_v2(common)
+    _validate_transport_status_common(
+        common,
+        business_statuses=_V3_BUSINESS_STATUSES,
+        diagnostics=_V3_DIAGNOSTICS,
+    )
     return MappingProxyType(dict(value))
 
 
