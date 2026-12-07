@@ -396,12 +396,16 @@ def test_handler_rejects_v2_event_downgraded_to_legacy_v2_status():
     body = cloud_body()
     event = payload(body)
     comments = Comments()
-    worker = Worker()
+
+    class BoundLegacyWorker:
+        def run(self, issue_number, *, snapshot, worker_commit_sha):
+            import hashlib
+            return Status(hashlib.sha256(body.encode("utf-8")).hexdigest())
 
     with pytest.raises(ValueError, match="cannot be published with a V2 status"):
         handle_opened_event(
             event, event_name="issues", action="opened", comments=comments,
-            worker=worker, snapshot=object(), worker_commit_sha="a" * 40,
+            worker=BoundLegacyWorker(), snapshot=object(), worker_commit_sha="a" * 40,
         )
 
 
@@ -416,3 +420,35 @@ def test_handler_preserves_legacy_v2_status_heading_for_v1_requests():
     assert outcome == "COMPLETED"
     assert "SFRA transport status v2" in comments.items[-1]["body"]
     assert "SFRA transport status v3" not in comments.items[-1]["body"]
+
+
+def test_v3_rejects_extra_fields_and_wrong_snapshot_schema():
+    import pytest
+    from sfra_web_adapter.handler import _safe_status_mapping
+
+    body = cloud_body()
+    mapping = CloudStatus(body).to_mapping()
+    extra = dict(mapping)
+    extra["debug"] = "must not pass"
+    with pytest.raises(ValueError, match="exactly"):
+        _safe_status_mapping(type("StatusObject", (), {"to_mapping": lambda self: extra})())
+
+    wrong_schema = dict(mapping)
+    wrong_schema["snapshot_schema_version"] = 1
+    with pytest.raises(ValueError, match="snapshot_schema_version"):
+        _safe_status_mapping(type("StatusObject", (), {"to_mapping": lambda self: wrong_schema})())
+
+
+def test_v3_status_worker_commit_must_match_running_actions_sha():
+    import pytest
+
+    body = cloud_body()
+    event = payload(body)
+    comments = Comments()
+    worker = CloudWorker(body, CloudStatus(body))
+
+    with pytest.raises(ValueError, match="executing GitHub Actions commit"):
+        handle_opened_event(
+            event, event_name="issues", action="opened", comments=comments,
+            worker=worker, snapshot=object(), worker_commit_sha="b" * 40,
+        )
