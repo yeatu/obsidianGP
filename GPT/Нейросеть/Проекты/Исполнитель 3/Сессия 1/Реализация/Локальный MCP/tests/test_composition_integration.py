@@ -88,7 +88,8 @@ def test_real_fixture_binds_and_composes_one_verified_search_snapshot(
     # SearchVaultService -> the same pinned E1SourceReader -> ReadSourceService.
     # This is a temporary synthetic checkout and SQLite DB, never a user Vault.
     source_path = vault_root / "fixture.md"
-    database_before = indexed.database_path.read_bytes()
+    database_path = Path(indexed.database_path)
+    database_before = database_path.read_bytes()
     manifest_path = sidecar_root / "state" / "manifest.json"
     manifest_before = manifest_path.read_bytes()
     source_before = source_path.read_bytes()
@@ -118,6 +119,6 @@ def test_real_fixture_binds_and_composes_one_verified_search_snapshot(
 
     # Both operations are read-only over the disposable fixture checkout.
     assert source_path.read_bytes() == source_before
-    assert indexed.database_path.read_bytes() == database_before
+    assert database_path.read_bytes() == database_before
     assert manifest_path.read_bytes() == manifest_before
     services.pinned_snapshot.verify_current()
