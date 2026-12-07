@@ -29,12 +29,14 @@ jobs:
           cache: pip
       - name: Install SFRA core and isolated adapter
         run: |
+          E1_DIR="GPT/Нейросеть/Проекты/Исполнитель 1/Сессия 1/Реализация"
           B1_DIR="GPT/Нейросеть/Проекты/Исполнитель 3/Сессия 1/Реализация/Этап Б1"
           E3_DIR="GPT/Нейросеть/Проекты/Исполнитель 3/Сессия 1/Реализация/Этап В1"
           E2_DIR="GPT/Нейросеть/Проекты/Исполнитель 2/Сессия 1/Реализация/source"
           V2_2_DIR="GPT/Нейросеть/Проекты/Исполнитель 3/Сессия 1/Реализация/Этап В2.2"
           W1_DIR="GPT/Нейросеть/Проекты/Исполнитель 3/Сессия 1/Реализация/Этап W1"
           python -m pip install --upgrade pip
+          python -m pip install -e "$E1_DIR"
           python -m pip install -e "$B1_DIR"
           python -m pip install -e "$E3_DIR[test]"
           python -m pip install -e "$E2_DIR"
