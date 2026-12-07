@@ -152,14 +152,29 @@ concurrently between Issues. All those sequential requests use the same exact
 PinnedSnapshot, temporary SQLite and local sidecar, preserving E1's Node ID
 mapping for search followed by read_source within that runner.
 
-A later Actions runner starts from a fresh E1 database. E1 assigns UUID4 Node
-IDs to newly indexed nodes, so a fresh ephemeral rebuild from the same source
-commit preserves the source commit and Content Hash but does **not** guarantee
-the same Node ID or sidecar snapshot ID. A read_source request carrying a Node
-ID returned by a previous runner will therefore fail closed unless the durable
-snapshot/Node ID mapping is reused. This GitHub-native prototype is not a
-cross-run durable index and does not replace #112's accepted immutable
-bundle/catalogue direction.
+The ephemeral builder selects E1's explicit `source-address-v1`
+Node ID strategy. A Node ID is derived from the stable source namespace
+(`github:yeatu/obsidianGP@main:ГП`), relative Markdown path, node type,
+heading path, parent Node ID, exact source span and Content Hash. The pinned
+Git commit is deliberately reported as provenance but excluded from the
+stable address, so an unchanged fragment can retain its Node ID across commits
+and fresh runners.
+
+Two independently built E1 databases therefore produce the same Node ID for
+an unchanged exact source address, allowing a later runner to read the prior
+search result by Node ID + Content Hash without restoring the earlier SQLite.
+A content, path, heading, parent or coordinate change yields a different
+Node ID. The old Node ID + expected Content Hash then fails closed as
+not_found/stale rather than returning a new fragment. The physical sidecar
+commit, manifest digest and PinnedSnapshot ID still differ per invocation;
+only logical source address identity is stable.
+
+The established incremental UUID4 strategy remains the E1 default and is
+unchanged for existing consumers. `source-address-v1` is opt-in and restricted
+to a fresh index; it cannot be mixed into an existing incremental sidecar.
+The ephemeral manifest records the selected strategy. This is a bounded
+GitHub-native bootstrap, not a durable index or a replacement for #112's
+accepted immutable bundle/catalogue direction.
 
 The factory itself creates no GitHub client, credentials, provider, network
 request or workflow. All new composition tests use temporary synthetic Git
