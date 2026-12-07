@@ -1110,6 +1110,7 @@ def _github_runner_environment(*, checkout: Path, runner_temp: Path, event_path:
         "SFRA_GITHUB_WORKER_ENABLED": "1",
         "GITHUB_REPOSITORY": "yeatu/obsidianGP",
         "GITHUB_EVENT_NAME": "issues",
+        "GITHUB_REF": "refs/heads/main",
         "GITHUB_EVENT_ACTION": "opened",
         "GITHUB_SHA": source_sha,
         "GITHUB_EVENT_PATH": str(event_path),
