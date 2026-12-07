@@ -129,3 +129,79 @@ def test_unknown_business_status_and_diagnostic_values_fail_closed_to_safe_defau
     assert projected.diagnostic_codes == ()
     assert SECRET_TEXT not in json.dumps(projected.to_mapping())
     assert SECRET_TITLE not in json.dumps(projected.to_mapping())
+
+
+
+def test_search_projection_uses_canonical_b1_status_and_integrity_warning_allowlist() -> None:
+    result = ContextIntegrationResult(
+        snapshot=SNAPSHOT,
+        search=SimpleNamespace(
+            batch=SimpleNamespace(inspected_count=1, candidates=()),
+            diagnostics=(
+                {"code": "source_reader_error", "message": SECRET_TEXT, "details": {"path": SECRET_PATH}},
+            ),
+        ),
+        context_pack={
+            "status": "integrity_warning",
+            "Status": "budget_limited",
+            "Included": [],
+            "Deferred": [],
+            "Coverage": {"covered": 0, "uncovered": 0},
+            "Diagnostics": [
+                {"code": "search_result_truncated", "message": SECRET_TEXT, "details": {"path": SECRET_PATH}},
+            ],
+        },
+        source_reads=(),
+    )
+
+    projected = SafeResultProjector().project("search_vault", result)
+    serialized = json.dumps(projected.to_mapping(), sort_keys=True)
+
+    assert projected.business_status == "integrity_warning"
+    assert projected.diagnostic_codes == ("search_result_truncated", "source_reader_error")
+    assert SECRET_TEXT not in serialized
+    assert SECRET_PATH not in serialized
+
+
+def test_search_projection_uses_canonical_lowercase_status_when_legacy_key_is_absent() -> None:
+    result = ContextIntegrationResult(
+        snapshot=SNAPSHOT,
+        search=SimpleNamespace(
+            batch=SimpleNamespace(inspected_count=0, candidates=()),
+            diagnostics=(),
+        ),
+        context_pack={
+            "status": "complete",
+            "Included": [],
+            "Deferred": [],
+            "Coverage": {"covered": 1, "uncovered": 0},
+            "Diagnostics": [],
+        },
+        source_reads=(),
+    )
+
+    projected = SafeResultProjector().project("search_vault", result)
+
+    assert projected.business_status == "complete"
+
+
+def test_unknown_canonical_lowercase_status_fails_closed_even_with_legacy_key_absent() -> None:
+    result = ContextIntegrationResult(
+        snapshot=SNAPSHOT,
+        search=SimpleNamespace(
+            batch=SimpleNamespace(inspected_count=0, candidates=()),
+            diagnostics=(),
+        ),
+        context_pack={
+            "status": SECRET_TITLE,
+            "Included": [],
+            "Deferred": [],
+            "Diagnostics": [],
+        },
+        source_reads=(),
+    )
+
+    projected = SafeResultProjector().project("search_vault", result)
+
+    assert projected.business_status == "unknown"
+    assert SECRET_TITLE not in json.dumps(projected.to_mapping())
