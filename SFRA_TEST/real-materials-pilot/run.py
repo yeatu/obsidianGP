@@ -401,6 +401,8 @@ if __name__ == "__main__":
         raise SystemExit(1)
     except Exception as exc:
         payload = {"status": "failed", "error_type": type(exc).__name__}
+        if type(exc).__name__ in {"AttributeError", "KeyError", "TypeError", "ValueError"}:
+            payload["message"] = str(exc)
         if type(exc).__name__ == "EphemeralSnapshotError":
             payload["reason"] = str(exc)
             cause = exc.__cause__
