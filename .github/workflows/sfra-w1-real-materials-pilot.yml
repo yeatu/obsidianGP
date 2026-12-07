@@ -1,0 +1,73 @@
+name: SFRA real-materials pilot (read-only)
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - "SFRA_TEST/real-materials-pilot/**"
+      - ".github/workflows/sfra-w1-real-materials-pilot.yml"
+
+permissions: {}
+
+jobs:
+  real-materials-pilot:
+    if: >-
+      github.repository == 'yeatu/obsidianGP' &&
+      github.event.pull_request.base.ref == 'main' &&
+      github.event.pull_request.head.repo.full_name == 'yeatu/obsidianGP'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - name: Check out the pilot harness
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+
+      - name: Check out canonical source at the exact PR base SHA
+        uses: actions/checkout@v4
+        with:
+          repository: yeatu/obsidianGP
+          ref: ${{ github.event.pull_request.base.sha }}
+          path: source-checkout
+          persist-credentials: false
+          sparse-checkout: |
+            ГП/
+          sparse-checkout-cone-mode: true
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install accepted SFRA runtime packages
+        shell: bash
+        run: |
+          set -euo pipefail
+          E1_DIR="GPT/Нейросеть/Проекты/Исполнитель 1/Сессия 1/Реализация"
+          B1_DIR="GPT/Нейросеть/Проекты/Исполнитель 3/Сессия 1/Реализация/Этап Б1"
+          E3_DIR="GPT/Нейросеть/Проекты/Исполнитель 3/Сессия 1/Реализация/Этап В1"
+          E2_DIR="GPT/Нейросеть/Проекты/Исполнитель 2/Сессия 1/Реализация/source"
+          V2_2_DIR="GPT/Нейросеть/Проекты/Исполнитель 3/Сессия 1/Реализация/Этап В2.2"
+          W1_DIR="GPT/Нейросеть/Проекты/Исполнитель 3/Сессия 1/Реализация/Этап W1"
+          python -m pip install --upgrade pip
+          python -m pip install -e "$E1_DIR"
+          python -m pip install -r "$E1_DIR/requirements-dev.txt"
+          python -m pip install -e "$B1_DIR"
+          python -m pip install -e "$E3_DIR[test]"
+          python -m pip install -e "$E2_DIR"
+          python -m pip install -e "$V2_2_DIR[test]"
+          python -m pip install -e "$W1_DIR[test]"
+
+      - name: Run real-materials pilot
+        env:
+          SFRA_SOURCE_SHA: ${{ github.event.pull_request.base.sha }}
+          SFRA_CODE_SHA: ${{ github.event.pull_request.head.sha }}
+          SFRA_RUN_ID: ${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          python "SFRA_TEST/real-materials-pilot/run.py" \
+            --source-git-root "source-checkout" \
+            --source-root "source-checkout/ГП"
