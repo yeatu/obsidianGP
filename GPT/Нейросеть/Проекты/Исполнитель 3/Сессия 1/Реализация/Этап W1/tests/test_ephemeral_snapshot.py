@@ -557,7 +557,10 @@ def test_ephemeral_composition_runs_full_w1_event_worker_and_comment_round_trip(
         response_projection=search_composition.project_response,
         content_snapshot=search_composition.snapshot,
     )
-    assert search_outcome == "COMPLETED"
+    assert search_outcome == "COMPLETED", {
+        "stored_status": search_composition.worker._status_store.get_status(601).to_mapping(),
+        "comments": comments.by_issue.get(601),
+    }
     assert search_reader.calls == [601]
     search_comments = comments.by_issue[601]
     assert len(search_comments) == 2
