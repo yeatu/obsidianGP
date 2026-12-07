@@ -6,6 +6,7 @@ from types import SimpleNamespace
 import pytest
 
 import sfra_issue_core.worker as worker_module
+import sfra_context_integrations.application as application_module
 from sfra_context_integrations import ContextIntegrationResult, ReadSourceResult, SourceFragment
 from sfra_issue_core import InMemoryTransportStatusStore, IssueWorkerCore, TransportStatusV3
 from conftest import CONTENT_HASH, WORKER_SHA, issue_record
@@ -128,6 +129,7 @@ def factory_handle_api(monkeypatch):
     # E3 factory registration and lifecycle are independently tested by #136.
     # This synthetic seam exercises V2.2 dispatch and the exact handle check.
     monkeypatch.setattr(worker_module, "CloudQueryHandle", FakeCloudHandle)
+    monkeypatch.setattr(application_module, "CloudQueryHandle", FakeCloudHandle)
 
     def require(value, *, consumer):
         if type(value) is not FakeCloudHandle or not value.active:
@@ -135,6 +137,7 @@ def factory_handle_api(monkeypatch):
         return value
 
     monkeypatch.setattr(worker_module, "require_cloud_query_handle", require)
+    monkeypatch.setattr(application_module, "require_cloud_query_handle", require)
 
 
 def test_v2_search_consumes_exact_bound_handle_and_emits_status_v3(factory_handle_api):
