@@ -7,9 +7,11 @@ from types import MappingProxyType
 
 from sfra_context_builder.models import FocusAspect, KnownVersion, SearchRequest, SnapshotRef
 from sfra_context_integrations import (
+    CloudQueryHandle,
     ReadSourceApplication,
     ReadSourceRequest,
     SearchVaultApplication,
+    require_cloud_query_handle,
 )
 
 from .models import (
@@ -22,9 +24,13 @@ from .models import (
 )
 from .parser import IssueRequestParser
 from .projector import SafeProjectionError, SafeResultProjector
-from .status import TransportStatusV2
+from .status import TransportStatusV2, TransportStatusV3
 
 _GIT_SHA_RE = re.compile(r"^[0-9a-f]{40}$")
+
+
+class _SnapshotIdentityMismatch(Exception):
+    """Request, bound capability or application result identity diverged."""
 
 
 class IssueWorkerCore:
@@ -61,13 +67,13 @@ class IssueWorkerCore:
         self,
         issue_number: int,
         *,
-        snapshot: SnapshotRef,
+        snapshot: SnapshotRef | CloudQueryHandle,
         worker_commit_sha: str,
-    ) -> TransportStatusV2:
+    ) -> TransportStatusV2 | TransportStatusV3:
         if isinstance(issue_number, bool) or not isinstance(issue_number, int) or issue_number < 1:
             raise IssueWorkerError("issue_number must be a positive integer")
-        if not isinstance(snapshot, SnapshotRef):
-            raise IssueWorkerError("a single pinned SnapshotRef must be supplied")
+        if not isinstance(snapshot, SnapshotRef) and type(snapshot) is not CloudQueryHandle:
+            raise IssueWorkerError("snapshot must be a pinned SnapshotRef v1 or factory-issued CloudQueryHandle v2")
         if not isinstance(worker_commit_sha, str) or not _GIT_SHA_RE.fullmatch(worker_commit_sha):
             raise IssueWorkerError("worker_commit_sha must be a lowercase 40-character Git SHA")
 
@@ -83,13 +89,12 @@ class IssueWorkerCore:
             raise IssueWorkerError("Issue body cannot be represented as exact UTF-8 bytes") from exc
 
         # Bind the immutable first-seen digest before metadata validation. Even
-        # an Issue rejected for title/repository/author metadata has been observed;
-        # changing its body before correcting metadata must never create a new baseline.
+        # metadata-rejected requests pin their first body and cannot later mutate.
         baseline = self._status_store.bind_request_body_sha256(
             issue_number, material.request_body_sha256
         )
         if baseline != material.request_body_sha256:
-            return self._store_status(self._rejected(
+            return self._store_status(self._rejected_v2(
                 issue_number=issue_number,
                 body_hash=material.request_body_sha256,
                 worker_sha=worker_commit_sha,
@@ -99,7 +104,7 @@ class IssueWorkerCore:
         try:
             self._parser.validate_issue_metadata(issue)
         except IssueRequestError as exc:
-            return self._store_status(self._rejected(
+            return self._store_status(self._rejected_v2(
                 issue_number=issue_number,
                 body_hash=material.request_body_sha256,
                 worker_sha=worker_commit_sha,
@@ -109,44 +114,104 @@ class IssueWorkerCore:
         try:
             request = self._parser.parse_material(issue, material)
         except IssueRequestError as exc:
-            return self._store_status(self._rejected(
+            return self._store_status(self._rejected_v2(
                 issue_number=issue_number,
                 body_hash=material.request_body_sha256,
                 worker_sha=worker_commit_sha,
                 error_code=exc.code,
             ))
 
+        is_v2 = request.snapshot_schema_version == 2
+        if is_v2:
+            try:
+                if type(snapshot) is not CloudQueryHandle:
+                    raise _SnapshotIdentityMismatch
+                bound = require_cloud_query_handle(snapshot, consumer="IssueWorkerCore")
+                snapshot_ref = bound.snapshot_ref
+                if (
+                    bound.snapshot_id != request.snapshot_id
+                    or getattr(snapshot_ref, "snapshot_schema_version", None)
+                    != request.snapshot_schema_version
+                ):
+                    raise _SnapshotIdentityMismatch
+            except Exception:
+                return self._store_status(self._rejected_v3(
+                    request=request,
+                    worker_sha=worker_commit_sha,
+                    error_code="snapshot_mismatch",
+                ))
+        elif not isinstance(snapshot, SnapshotRef):
+            # A legacy v1 body is deliberately never paired with a cloud handle.
+            raise IssueWorkerError("sfra.issue.v1 requires the existing pinned SnapshotRef v1")
+
         try:
             business_result = self._invoke(request, snapshot)
+            if is_v2:
+                # E3 rechecks its capability at each source boundary; recheck it
+                # again here immediately before any successful result projection.
+                require_cloud_query_handle(snapshot, consumer="IssueWorkerCore result projection")
             safe_result = self._projector.project(request.operation, business_result)
-            status = TransportStatusV2(
-                status_schema_version=2,
-                issue_number=issue_number,
-                request_id=request.request_id,
-                operation=request.operation,
-                transport_status="COMPLETED",
-                request_body_sha256=request.request_body_sha256,
-                worker_commit_sha=worker_commit_sha,
-                result=MappingProxyType(safe_result.to_mapping()),
-            )
+            if is_v2:
+                status: TransportStatusV2 | TransportStatusV3 = TransportStatusV3(
+                    status_schema_version=3,
+                    issue_number=issue_number,
+                    request_id=request.request_id,
+                    operation=request.operation,
+                    transport_status="COMPLETED",
+                    request_body_sha256=request.request_body_sha256,
+                    worker_commit_sha=worker_commit_sha,
+                    snapshot_schema_version=2,
+                    snapshot_id=request.snapshot_id,
+                    result=MappingProxyType(safe_result.to_mapping()),
+                )
+            else:
+                status = TransportStatusV2(
+                    status_schema_version=2,
+                    issue_number=issue_number,
+                    request_id=request.request_id,
+                    operation=request.operation,
+                    transport_status="COMPLETED",
+                    request_body_sha256=request.request_body_sha256,
+                    worker_commit_sha=worker_commit_sha,
+                    result=MappingProxyType(safe_result.to_mapping()),
+                )
+        except _SnapshotIdentityMismatch:
+            if is_v2:
+                status = self._failed_v3(
+                    request=request, worker_sha=worker_commit_sha, error_code="snapshot_mismatch"
+                )
+            else:
+                status = self._failed_v2(
+                    request=request, worker_sha=worker_commit_sha, error_code="application_service_failed"
+                )
         except SafeProjectionError:
-            status = self._failed(
-                request=request,
-                worker_sha=worker_commit_sha,
-                error_code="unsafe_result_contract",
-            )
+            if is_v2:
+                status = self._failed_v3(
+                    request=request, worker_sha=worker_commit_sha, error_code="unsafe_result_contract"
+                )
+            else:
+                status = self._failed_v2(
+                    request=request, worker_sha=worker_commit_sha, error_code="unsafe_result_contract"
+                )
         except Exception:
-            # Do not copy exception text/details: injected services may include
-            # source text or other untrusted values in their messages.
-            status = self._failed(
-                request=request,
-                worker_sha=worker_commit_sha,
-                error_code="application_service_failed",
-            )
+            # Never copy exception messages or details into the transport status.
+            if is_v2:
+                status = self._failed_v3(
+                    request=request, worker_sha=worker_commit_sha, error_code="application_service_failed"
+                )
+            else:
+                status = self._failed_v2(
+                    request=request, worker_sha=worker_commit_sha, error_code="application_service_failed"
+                )
         return self._store_status(status)
 
-    def _invoke(self, request: ParsedIssueRequest, snapshot: SnapshotRef) -> object:
+    def _invoke(
+        self,
+        request: ParsedIssueRequest,
+        snapshot: SnapshotRef | CloudQueryHandle,
+    ) -> object:
         payload = request.payload
+        is_v2 = request.snapshot_schema_version == 2
         if request.operation == "search_vault":
             known = tuple(
                 KnownVersion(node_id=item["node_id"], content_hash=item["content_hash"])
@@ -176,7 +241,10 @@ class IssueWorkerCore:
                 focus=tuple(focus),
             )
             result = self._search.search(search_request)
-            if getattr(result, "snapshot", None) != snapshot:
+            result_snapshot = getattr(result, "snapshot", None)
+            if is_v2:
+                self._assert_cloud_result_identity(request, snapshot, result_snapshot)
+            elif result_snapshot != snapshot:
                 raise IssueWorkerError("Search application returned a different SnapshotRef")
             return result
 
@@ -188,12 +256,32 @@ class IssueWorkerCore:
             budget_tokens=payload.get("budget_tokens"),
         )
         result = self._read_source.read(read_request)
-        if getattr(getattr(result, "request", None), "snapshot", None) != snapshot:
+        result_snapshot = getattr(getattr(result, "request", None), "snapshot", None)
+        if is_v2:
+            self._assert_cloud_result_identity(request, snapshot, result_snapshot)
+        elif result_snapshot != snapshot:
             raise IssueWorkerError("ReadSource application returned a different SnapshotRef")
         return result
 
     @staticmethod
-    def _rejected(
+    def _assert_cloud_result_identity(
+        request: ParsedIssueRequest,
+        snapshot: SnapshotRef | CloudQueryHandle,
+        result_snapshot: object,
+    ) -> None:
+        if (
+            type(snapshot) is not CloudQueryHandle
+            or result_snapshot is not snapshot
+            or getattr(result_snapshot, "snapshot_id", None) != request.snapshot_id
+        ):
+            raise _SnapshotIdentityMismatch
+        try:
+            require_cloud_query_handle(snapshot, consumer="IssueWorkerCore application result")
+        except Exception as exc:
+            raise _SnapshotIdentityMismatch from exc
+
+    @staticmethod
+    def _rejected_v2(
         *,
         issue_number: int,
         body_hash: str,
@@ -212,7 +300,27 @@ class IssueWorkerCore:
         )
 
     @staticmethod
-    def _failed(
+    def _rejected_v3(
+        *,
+        request: ParsedIssueRequest,
+        worker_sha: str,
+        error_code: str,
+    ) -> TransportStatusV3:
+        return TransportStatusV3(
+            status_schema_version=3,
+            issue_number=request.issue_number,
+            request_id=request.request_id,
+            operation=request.operation,
+            transport_status="REJECTED",
+            request_body_sha256=request.request_body_sha256,
+            worker_commit_sha=worker_sha,
+            snapshot_schema_version=2,
+            snapshot_id=request.snapshot_id,
+            error_code=error_code,
+        )
+
+    @staticmethod
+    def _failed_v2(
         *,
         request: ParsedIssueRequest,
         worker_sha: str,
@@ -229,6 +337,29 @@ class IssueWorkerCore:
             error_code=error_code,
         )
 
-    def _store_status(self, status: TransportStatusV2) -> TransportStatusV2:
+    @staticmethod
+    def _failed_v3(
+        *,
+        request: ParsedIssueRequest,
+        worker_sha: str,
+        error_code: str,
+    ) -> TransportStatusV3:
+        return TransportStatusV3(
+            status_schema_version=3,
+            issue_number=request.issue_number,
+            request_id=request.request_id,
+            operation=request.operation,
+            transport_status="FAILED",
+            request_body_sha256=request.request_body_sha256,
+            worker_commit_sha=worker_sha,
+            snapshot_schema_version=2,
+            snapshot_id=request.snapshot_id,
+            error_code=error_code,
+        )
+
+    def _store_status(
+        self,
+        status: TransportStatusV2 | TransportStatusV3,
+    ) -> TransportStatusV2 | TransportStatusV3:
         self._status_store.put_status(status)
         return status

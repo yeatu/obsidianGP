@@ -22,6 +22,7 @@ _CONTENT_HASH_RE = re.compile(r"^sha256:[0-9a-fA-F]{64}$")
 _UUID4_RE = re.compile(
     r"^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
 )
+_SNAPSHOT_ID_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
 _FENCED_JSON_RE = re.compile(
     r"\A\s*\x60{3}json[ \t]*\r?\n(?P<json>.*?)\r?\n\x60{3}[ \t]*\s*\Z",
     re.DOTALL,
@@ -193,15 +194,33 @@ class IssueRequestParser:
                 request_body_sha256=digest,
             )
 
+        snapshot_schema_version: int | None = None
+        snapshot_id: str | None = None
         try:
-            checked = _expect_object(
-                envelope,
-                required={"protocol_version", "request_id", "operation", "payload"},
-                allowed={"protocol_version", "request_id", "operation", "payload"},
-                path="envelope",
-            )
-            if checked.get("protocol_version") != "sfra.issue.v1":
+            protocol_version = envelope.get("protocol_version")
+            v1_fields = {"protocol_version", "request_id", "operation", "payload"}
+            v2_fields = {
+                "protocol_version", "snapshot_schema_version", "snapshot_id",
+                "request_id", "operation", "payload",
+            }
+            if protocol_version == "sfra.issue.v1":
+                checked = _expect_object(envelope, required=v1_fields, allowed=v1_fields, path="envelope")
+            elif protocol_version == "sfra.issue.v2":
+                if "snapshot_schema_version" not in envelope and "snapshot_id" not in envelope:
+                    raise IssueRequestError("unsupported_protocol", "Unsupported protocol version")
+                checked = _expect_object(envelope, required=v2_fields, allowed=v2_fields, path="envelope")
+                version = checked.get("snapshot_schema_version")
+                if type(version) is not int or version != 2:
+                    raise IssueRequestError("invalid_field", "snapshot_schema_version must be integer 2")
+                candidate_id = checked.get("snapshot_id")
+                if not isinstance(candidate_id, str) or not _SNAPSHOT_ID_RE.fullmatch(candidate_id):
+                    raise IssueRequestError("invalid_field", "snapshot_id must be sha256 followed by 64 lowercase hexadecimal characters")
+                snapshot_schema_version = 2
+                snapshot_id = candidate_id
+            else:
+                _expect_object(envelope, required=v1_fields, allowed=v1_fields, path="envelope")
                 raise IssueRequestError("unsupported_protocol", "Unsupported protocol version")
+
             request_id = checked.get("request_id")
             if not isinstance(request_id, str) or not _UUID4_RE.fullmatch(request_id):
                 raise IssueRequestError("invalid_request_id", "request_id must be a canonical UUID v4")
@@ -216,11 +235,7 @@ class IssueRequestParser:
                 raise IssueRequestError("unsupported_operation", "Unsupported SFRA operation")
             payload = self._validate_payload(operation, checked.get("payload"))
         except IssueRequestError as exc:
-            raise IssueRequestError(
-                exc.code,
-                str(exc),
-                request_body_sha256=digest,
-            ) from exc
+            raise IssueRequestError(exc.code, str(exc), request_body_sha256=digest) from exc
 
         return ParsedIssueRequest(
             issue_number=issue.number,
@@ -228,6 +243,8 @@ class IssueRequestParser:
             operation=operation,
             payload=MappingProxyType(dict(payload)),
             request_body_sha256=digest,
+            snapshot_schema_version=snapshot_schema_version,
+            snapshot_id=snapshot_id,
         )
 
     def parse(self, issue: IssueRecord) -> ParsedIssueRequest:
