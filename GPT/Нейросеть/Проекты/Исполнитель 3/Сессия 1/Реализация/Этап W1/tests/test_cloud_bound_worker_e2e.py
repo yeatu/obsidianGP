@@ -590,8 +590,8 @@ def test_bounded_content_projection_publishes_only_verified_text_in_intended_com
     assert search_result is not None and search_result.context_pack["Included"]
     search_comment = _status_comment(comments, search_issue.number)
     assert "SFRA source content v1" in search_comment
-    search_json = search_comment.split("SFRA source content v1\\n", 1)[1]
-    search_json = search_json.split("```json\\n", 1)[1].split("\\n```", 1)[0]
+    search_json = search_comment.split("SFRA source content v1\n", 1)[1]
+    search_json = search_json.split("```json\n", 1)[1].split("\n```", 1)[0]
     search_projection = json.loads(search_json)
     assert [item["raw_text"] for item in search_projection["items"]] == [
         item["raw_text"] for item in search_result.context_pack["Included"]
@@ -633,8 +633,8 @@ def test_bounded_content_projection_publishes_only_verified_text_in_intended_com
     assert read_result is not None and read_result.status == "ok"
     read_comment = _status_comment(comments, read_issue.number)
     assert "SFRA source content v1" in read_comment
-    read_json = read_comment.split("SFRA source content v1\\n", 1)[1]
-    read_json = read_json.split("```json\\n", 1)[1].split("\\n```", 1)[0]
+    read_json = read_comment.split("SFRA source content v1\n", 1)[1]
+    read_json = read_json.split("```json\n", 1)[1].split("\n```", 1)[0]
     read_projection = json.loads(read_json)
     assert read_projection["items"][0]["raw_text"] == read_result.fragments[0].raw_text
     assert read_projection["items"][0]["source_path"] == read_result.fragments[0].source_path
