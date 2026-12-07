@@ -72,6 +72,7 @@ def test_builds_exact_ephemeral_e1_sidecar_and_binds_existing_e3_snapshot(tmp_pa
     assert built.snapshot.manifest["source_repository"] == "yeatu/obsidianGP"
     assert built.snapshot.manifest["vault_ref"] == "main"
     assert built.snapshot.manifest["workflow_run_id"] == "synthetic-run-1"
+    assert built.snapshot.manifest["node_id_strategy"] == "source-address-v1"
     assert built.index_result.documents_seen == 1
     assert built.index_result.documents_indexed == 1
     assert Path(built.index_result.database_path).is_relative_to(built.workspace_root)
@@ -495,6 +496,7 @@ def test_fresh_ephemeral_reindex_preserves_source_address_node_ids(tmp_path: Pat
     assert result.fragments
     assert result.fragments[0].node_id == first_hit["node_id"]
     assert result.fragments[0].content_hash == first_hit["content_hash"]
+    assert result.fragments[0].raw_text
     projection = project_read_source_result(result)
     assert projection["snapshot_id"] == second.snapshot.ref.snapshot_id
     assert projection["source_revision"] == {
@@ -503,7 +505,7 @@ def test_fresh_ephemeral_reindex_preserves_source_address_node_ids(tmp_path: Pat
     }
     assert projection["items"][0]["node_id"] == first_hit["node_id"]
     assert projection["items"][0]["content_hash"] == first_hit["content_hash"]
-    assert projection["items"][0]["raw_text"] == first_hit["raw_text"]
+    assert projection["items"][0]["raw_text"] == result.fragments[0].raw_text
     first.snapshot.verify_current()
     second.snapshot.verify_current()
     assert _git(checkout, "status", "--porcelain", "--untracked-files=all") == ""
