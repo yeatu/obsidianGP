@@ -12,10 +12,12 @@ from types import MappingProxyType
 import re
 from typing import Literal, Protocol
 
-from sfra_context_builder.models import SearchRequest, SnapshotRef
+from sfra_context_builder.models import SearchRequest, SnapshotIdentity, SnapshotRef
 
 from .pipeline import ContextIntegrationResult, SourceReadRequest
 from .source_protocol import SourceReader
+from .cloud_snapshot_binding import CloudQueryHandle, require_cloud_query_handle
+from .snapshot import PinnedSnapshot
 
 
 SourceScope = Literal["node", "parent", "neighbors", "document"]
@@ -91,7 +93,7 @@ class ReadSourceRequest:
     node_id: str
     expected_hash: str
     scope: SourceScope
-    snapshot: SnapshotRef
+    snapshot: SnapshotIdentity
     budget_tokens: int | None = None
 
     def __post_init__(self) -> None:
@@ -109,9 +111,12 @@ class ReadSourceRequest:
                 "unsupported_scope", f"Unsupported source scope: {self.scope!r}"
             )
         if not isinstance(self.snapshot, SnapshotRef):
-            raise ApplicationServiceError(
-                "invalid_snapshot", "snapshot must be a SnapshotRef"
-            )
+            try:
+                require_cloud_query_handle(self.snapshot, consumer="ReadSourceRequest")
+            except (TypeError, ValueError) as exc:
+                raise ApplicationServiceError(
+                    "invalid_snapshot", "snapshot must be a SnapshotRef or factory-created CloudQueryHandle"
+                ) from exc
         if self.budget_tokens is not None and (
             isinstance(self.budget_tokens, bool)
             or not isinstance(self.budget_tokens, int)
@@ -176,7 +181,7 @@ class ReadSourceResult:
     error: ServiceError | None = None
 
     @property
-    def snapshot(self) -> SnapshotRef:
+    def snapshot(self) -> SnapshotIdentity:
         return self.request.snapshot
 
     @property
@@ -234,10 +239,13 @@ class SearchVaultService:
                 "Pipeline must return ContextIntegrationResult",
             )
         if not isinstance(result.snapshot, SnapshotRef):
-            raise ApplicationServiceContractError(
-                "invalid_pipeline_snapshot",
-                "ContextIntegrationResult.snapshot must be a SnapshotRef",
-            )
+            try:
+                require_cloud_query_handle(result.snapshot, consumer="SearchVaultService")
+            except (TypeError, ValueError) as exc:
+                raise ApplicationServiceContractError(
+                    "invalid_pipeline_snapshot",
+                    "ContextIntegrationResult.snapshot must be a SnapshotRef or factory-created CloudQueryHandle",
+                ) from exc
         return result
 
 
@@ -252,14 +260,18 @@ class ReadSourceService:
         if not callable(getattr(source_reader, "read_scope", None)):
             raise TypeError("source_reader must implement read_scope")
         pinned = getattr(source_reader, "pinned_snapshot", None)
-        pinned_ref = getattr(pinned, "ref", None)
-        if not isinstance(pinned_ref, SnapshotRef):
-            raise TypeError("source_reader must expose a PinnedSnapshot with a SnapshotRef")
+        if type(pinned) is PinnedSnapshot:
+            pinned_ref = pinned.ref
+        elif type(pinned) is CloudQueryHandle:
+            require_cloud_query_handle(pinned, consumer="ReadSourceService")
+            pinned_ref = pinned
+        else:
+            raise TypeError("source_reader must expose a factory-created PinnedSnapshot or CloudQueryHandle")
         self._source_reader = source_reader
         self._pinned_snapshot = pinned_ref
 
     @property
-    def pinned_snapshot(self) -> SnapshotRef:
+    def pinned_snapshot(self) -> SnapshotIdentity:
         return self._pinned_snapshot
 
     def read(self, request: ReadSourceRequest) -> ReadSourceResult:
@@ -267,7 +279,18 @@ class ReadSourceService:
             raise ApplicationServiceError(
                 "invalid_read_request", "request must be a ReadSourceRequest"
             )
-        if request.snapshot != self._pinned_snapshot:
+        if type(self._pinned_snapshot) is CloudQueryHandle:
+            if request.snapshot is not self._pinned_snapshot:
+                raise ApplicationServiceError(
+                    "snapshot_mismatch",
+                    "Requested CloudQueryHandle differs from the reader's exact bound capability",
+                details={
+                    "requested_snapshot_id": request.snapshot.snapshot_id,
+                    "pinned_snapshot_id": self._pinned_snapshot.snapshot_id,
+                },
+            )
+            require_cloud_query_handle(self._pinned_snapshot, consumer="ReadSourceService")
+        elif request.snapshot != self._pinned_snapshot:
             raise ApplicationServiceError(
                 "snapshot_mismatch",
                 "Requested SnapshotRef differs from the reader's pinned snapshot",

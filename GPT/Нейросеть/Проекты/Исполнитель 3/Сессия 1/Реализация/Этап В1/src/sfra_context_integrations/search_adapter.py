@@ -12,9 +12,15 @@ from sfra_context_builder.models import (
     RetrievalCandidate,
     SearchBatch,
     SearchRequest,
+    SnapshotIdentity,
 )
 
-from .snapshot import PinnedSnapshot, SnapshotBindingError, require_pinned_snapshot
+from .snapshot import PinnedSnapshot, SnapshotBindingError
+from .cloud_snapshot_binding import (
+    CloudQueryHandle,
+    snapshot_identity_for_binding,
+    verify_snapshot_binding,
+)
 from .source_protocol import E1NodeReader
 
 
@@ -115,7 +121,7 @@ class E2SearchAdapter:
 
     def __init__(
         self,
-        pinned_snapshot: PinnedSnapshot,
+        pinned_snapshot: PinnedSnapshot | CloudQueryHandle,
         source_reader: E1NodeReader,
         *,
         search_call: SearchCallable | None = None,
@@ -124,8 +130,11 @@ class E2SearchAdapter:
     ) -> None:
         if isinstance(search_limit, bool) or not isinstance(search_limit, int) or not 1 <= search_limit <= 500:
             raise ValueError("search_limit must be between 1 and 500")
-        require_pinned_snapshot(pinned_snapshot, consumer="E2SearchAdapter")
+        verify_snapshot_binding(pinned_snapshot, consumer="E2SearchAdapter")
         self._snapshot = pinned_snapshot
+        self._snapshot_identity = snapshot_identity_for_binding(
+            pinned_snapshot, consumer="E2SearchAdapter"
+        )
         self._source_reader = source_reader
         self._search_call = search_call or _default_search
         self._search_limit = search_limit
@@ -133,7 +142,7 @@ class E2SearchAdapter:
         self._verify_pinned_snapshot()
 
     @property
-    def pinned_snapshot(self) -> PinnedSnapshot:
+    def pinned_snapshot(self) -> PinnedSnapshot | CloudQueryHandle:
         """Expose the immutable snapshot bound to this adapter."""
         return self._snapshot
 
@@ -144,7 +153,7 @@ class E2SearchAdapter:
 
     def _verify_pinned_snapshot(self) -> None:
         try:
-            self._snapshot.verify_current()
+            verify_snapshot_binding(self._snapshot, consumer="E2SearchAdapter")
         except SnapshotBindingError as exc:
             raise SearchAdapterError(
                 "Pinned snapshot changed after binding; search rejected",
@@ -259,7 +268,7 @@ class E2SearchAdapter:
                 source_response = self._source_reader.read_node(
                     node_id,
                     expected_hash,
-                    self._snapshot.ref,
+                    self._snapshot_identity,
                 )
             except Exception as exc:
                 source_rejections += 1

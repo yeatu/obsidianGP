@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from typing import Any, Mapping, Protocol
 
-from sfra_context_builder.models import SnapshotRef
+from sfra_context_builder.models import SnapshotIdentity
 
 
 class E1PublicSourceAPI(Protocol):
@@ -43,7 +43,7 @@ class E1NodeReader(Protocol):
         self,
         node_id: str,
         expected_hash: str,
-        snapshot: SnapshotRef,
+        snapshot: SnapshotIdentity,
     ) -> Mapping[str, Any]:
         ...
 

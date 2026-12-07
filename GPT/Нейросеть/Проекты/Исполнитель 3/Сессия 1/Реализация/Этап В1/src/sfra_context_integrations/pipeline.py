@@ -7,11 +7,16 @@ from dataclasses import dataclass
 from typing import Any
 
 from sfra_context_builder import ContextBuilder
-from sfra_context_builder.models import DependencyResolver, SearchRequest, SnapshotRef
+from sfra_context_builder.models import DependencyResolver, SearchRequest, SnapshotIdentity
 
 from .dependency_resolver import E1DependencyResolver
 from .search_adapter import E2SearchAdapter, SearchAdapterResult
-from .snapshot import PinnedSnapshot, require_pinned_snapshot
+from .snapshot import PinnedSnapshot
+from .cloud_snapshot_binding import (
+    CloudQueryHandle,
+    snapshot_identity_for_binding,
+    verify_snapshot_binding,
+)
 from .source_reader import E1SourceReader, SourceReaderContractError, SCOPES
 
 
@@ -25,7 +30,7 @@ class SourceReadRequest:
 
 @dataclass(frozen=True, slots=True)
 class ContextIntegrationResult:
-    snapshot: SnapshotRef
+    snapshot: SnapshotIdentity
     search: SearchAdapterResult
     context_pack: Mapping[str, Any]
     source_reads: tuple[Mapping[str, Any], ...]
@@ -37,21 +42,29 @@ class ContextIntegrationPipeline:
     def __init__(
         self,
         *,
-        pinned_snapshot: PinnedSnapshot,
+        pinned_snapshot: PinnedSnapshot | CloudQueryHandle,
         search_adapter: E2SearchAdapter,
         context_builder: ContextBuilder,
         source_reader: E1SourceReader,
         dependency_resolver: DependencyResolver | None = None,
     ) -> None:
-        require_pinned_snapshot(pinned_snapshot, consumer="ContextIntegrationPipeline")
-        pinned_snapshot.verify_current()
-        if search_adapter.pinned_snapshot.ref != pinned_snapshot.ref:
-            raise ValueError("SearchAdapter and pipeline use different SnapshotRef values")
-        if source_reader.pinned_snapshot.ref != pinned_snapshot.ref:
-            raise ValueError("SourceReader and pipeline use different SnapshotRef values")
+        verify_snapshot_binding(pinned_snapshot, consumer="ContextIntegrationPipeline")
+        if type(pinned_snapshot) is CloudQueryHandle:
+            if search_adapter.pinned_snapshot is not pinned_snapshot:
+                raise ValueError("SearchAdapter and pipeline must share the same CloudQueryHandle instance")
+            if source_reader.pinned_snapshot is not pinned_snapshot:
+                raise ValueError("SourceReader and pipeline must share the same CloudQueryHandle instance")
+        else:
+            if search_adapter.pinned_snapshot.ref != pinned_snapshot.ref:
+                raise ValueError("SearchAdapter and pipeline use different SnapshotRef values")
+            if source_reader.pinned_snapshot.ref != pinned_snapshot.ref:
+                raise ValueError("SourceReader and pipeline use different SnapshotRef values")
         if search_adapter.source_reader is not source_reader:
             raise ValueError("SearchAdapter and pipeline must share the same SourceReader instance")
         self._pinned = pinned_snapshot
+        self._snapshot_identity = snapshot_identity_for_binding(
+            pinned_snapshot, consumer="ContextIntegrationPipeline"
+        )
         self._search = search_adapter
         self._builder = context_builder
         self._source_reader = source_reader
@@ -70,12 +83,14 @@ class ContextIntegrationPipeline:
         if not isinstance(request, SearchRequest):
             raise TypeError("request must be a SearchRequest")
 
+        verify_snapshot_binding(self._pinned, consumer="ContextIntegrationPipeline")
         begin_request = getattr(self._dependency_resolver, "begin_request", None)
         if callable(begin_request):
             begin_request()
 
         search_result = self._search.search(request)
-        snapshot = self._pinned.ref
+        verify_snapshot_binding(self._pinned, consumer="ContextIntegrationPipeline")
+        snapshot = self._snapshot_identity
         pack = self._builder.build(
             request,
             search_result.batch,
@@ -128,6 +143,7 @@ class ContextIntegrationPipeline:
                 )
             read_results.append(response)
 
+        verify_snapshot_binding(self._pinned, consumer="ContextIntegrationPipeline")
         return ContextIntegrationResult(
             snapshot=snapshot,
             search=search_result,
