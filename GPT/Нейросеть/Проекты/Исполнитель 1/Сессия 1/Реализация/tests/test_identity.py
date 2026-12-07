@@ -376,3 +376,275 @@ def test_parent_context_resolves_duplicate_heading_key_without_false_ambiguity(t
     assert sum(row["node_id"] == old_id for row in current) == 1
     assert {row["status"] for row in current} == {"active"}
     assert ambiguity_events == 0
+
+
+
+def _node_address_rows(index_result):
+    with open_db(index_result) as connection:
+        return [
+            tuple(row)
+            for row in connection.execute(
+                """
+                SELECT d.source_path, n.node_id, n.node_type, n.content_hash,
+                       n.line_start, n.line_end, n.char_start, n.char_end,
+                       n.byte_start, n.byte_end
+                FROM structural_nodes AS n
+                JOIN documents AS d ON d.document_pk = n.document_pk
+                WHERE n.stale_generation IS NULL
+                ORDER BY d.source_path, n.char_start, n.node_type
+                """
+            )
+        ]
+
+
+def test_source_address_strategy_is_stable_across_independent_empty_indexes(tmp_path):
+    vault = tmp_path / "vault"
+    nested = vault / "Персонажи"
+    nested.mkdir(parents=True)
+    (nested / "Ариана.md").write_text(
+        "# Ариана\n\nПервое описание.\n\n## Голос\nСпокойный.\n",
+        encoding="utf-8",
+    )
+    source_identity = "github:yeatu/obsidianGP@main:ГП"
+
+    first = index_vault(
+        vault,
+        tmp_path / "runner-one",
+        node_id_strategy="source-address-v1",
+        source_identity=source_identity,
+    )
+    second = index_vault(
+        vault,
+        tmp_path / "runner-two",
+        node_id_strategy="source-address-v1",
+        source_identity=source_identity,
+    )
+
+    first_rows = _node_address_rows(first)
+    second_rows = _node_address_rows(second)
+    assert first_rows == second_rows
+    assert first_rows
+    assert all(row[1].startswith("node_") for row in first_rows)
+
+    isolated = index_vault(
+        vault,
+        tmp_path / "different-source-identity",
+        node_id_strategy="source-address-v1",
+        source_identity="github:another/repository@main:ГП",
+    )
+    isolated_rows = _node_address_rows(isolated)
+    assert [row[0] for row in first_rows] == [row[0] for row in isolated_rows]
+    assert [row[2:] for row in first_rows] == [row[2:] for row in isolated_rows]
+    assert {row[1] for row in first_rows}.isdisjoint({row[1] for row in isolated_rows})
+
+
+def test_source_address_change_fails_closed_for_old_node_id_and_hash(tmp_path):
+    from sfra_indexer import NodeLookupStatus, get_node_by_id
+
+    vault = tmp_path / "vault"
+    vault.mkdir()
+    note = vault / "note.md"
+    note.write_text("# Header\n\nOriginal paragraph.\n", encoding="utf-8")
+    source_identity = "github:yeatu/obsidianGP@main:ГП"
+
+    first = index_vault(
+        vault,
+        tmp_path / "runner-one",
+        node_id_strategy="source-address-v1",
+        source_identity=source_identity,
+    )
+    with open_db(first) as connection:
+        old = connection.execute(
+            """
+            SELECT node_id, content_hash, source_path
+            FROM structural_nodes
+            JOIN documents USING(document_pk)
+            WHERE node_type = 'paragraph' AND stale_generation IS NULL
+            """
+        ).fetchone()
+    assert old is not None
+
+    note.write_text("# Header\n\nReplaced paragraph.\n", encoding="utf-8")
+    second = index_vault(
+        vault,
+        tmp_path / "runner-two",
+        node_id_strategy="source-address-v1",
+        source_identity=source_identity,
+    )
+    with open_db(second) as connection:
+        current = connection.execute(
+            """
+            SELECT node_id, content_hash
+            FROM structural_nodes
+            WHERE node_type = 'paragraph' AND stale_generation IS NULL
+            """
+        ).fetchone()
+    assert current is not None
+    assert current["node_id"] != old["node_id"]
+    assert current["content_hash"] != old["content_hash"]
+
+    current_lookup = get_node_by_id(
+        second.database_path,
+        current["node_id"],
+        current["content_hash"],
+        vault,
+    )
+    assert current_lookup.status is NodeLookupStatus.OK
+    assert current_lookup.node is not None
+    assert current_lookup.node.raw_text == "Replaced paragraph.\n"
+
+    lookup = get_node_by_id(
+        second.database_path,
+        old["node_id"],
+        old["content_hash"],
+        vault,
+    )
+    assert lookup.status is NodeLookupStatus.NOT_FOUND
+    assert lookup.node is None
+
+
+def test_source_address_mode_rejects_an_existing_incremental_index(tmp_path):
+    vault = tmp_path / "vault"
+    vault.mkdir()
+    (vault / "note.md").write_text("A stable paragraph.\n", encoding="utf-8")
+    index_dir = tmp_path / "sidecar"
+    index_vault(vault, index_dir)
+
+    import pytest
+    with pytest.raises(ValueError, match="fresh E1 index"):
+        index_vault(
+            vault,
+            index_dir,
+            node_id_strategy="source-address-v1",
+            source_identity="github:yeatu/obsidianGP@main:ГП",
+        )
+
+
+def test_default_e1_mode_keeps_independent_uuid4_identity_behavior(tmp_path):
+    vault = tmp_path / "vault"
+    vault.mkdir()
+    (vault / "note.md").write_text("# Header\n\nDefault mode paragraph.\n", encoding="utf-8")
+
+    first = index_vault(vault, tmp_path / "default-one")
+    second = index_vault(vault, tmp_path / "default-two")
+    first_ids = {row[1] for row in _node_address_rows(first)}
+    second_ids = {row[1] for row in _node_address_rows(second)}
+
+    assert first_ids
+    assert second_ids
+    assert first_ids.isdisjoint(second_ids)
+
+
+
+def test_source_address_id_does_not_cascade_after_unrelated_tail_edit(tmp_path):
+    vault = tmp_path / "vault"
+    vault.mkdir()
+    note = vault / "note.md"
+    source_identity = "github:yeatu/obsidianGP@main:ГП"
+    note.write_text("# Header\n\nStable paragraph.\n\nTail text one.\n", encoding="utf-8")
+    first = index_vault(vault, tmp_path / "runner-one", node_id_strategy="source-address-v1", source_identity=source_identity)
+    with open_db(first) as connection:
+        original = connection.execute(
+            "SELECT node_id, content_hash, line_start, byte_start FROM structural_nodes "
+            "WHERE node_type='paragraph' AND raw_text=? AND stale_generation IS NULL",
+            ("Stable paragraph.\n",),
+        ).fetchone()
+    assert original is not None
+    note.write_text("# Header\n\nStable paragraph.\n\nA much longer changed tail.\n", encoding="utf-8")
+    second = index_vault(vault, tmp_path / "runner-two", node_id_strategy="source-address-v1", source_identity=source_identity)
+    with open_db(second) as connection:
+        unchanged = connection.execute(
+            "SELECT node_id, content_hash, line_start, byte_start FROM structural_nodes "
+            "WHERE node_type='paragraph' AND raw_text=? AND stale_generation IS NULL",
+            ("Stable paragraph.\n",),
+        ).fetchone()
+    assert unchanged is not None
+    assert tuple(unchanged) == tuple(original)
+
+
+def test_source_address_id_changes_when_an_unchanged_fragment_moves(tmp_path):
+    vault = tmp_path / "vault"
+    vault.mkdir()
+    note = vault / "note.md"
+    source_identity = "github:yeatu/obsidianGP@main:ГП"
+    note.write_text("# Header\n\nTarget paragraph.\n", encoding="utf-8")
+    first = index_vault(vault, tmp_path / "runner-one", node_id_strategy="source-address-v1", source_identity=source_identity)
+    with open_db(first) as connection:
+        original = connection.execute(
+            "SELECT node_id, content_hash, line_start, byte_start FROM structural_nodes "
+            "WHERE node_type='paragraph' AND raw_text=? AND stale_generation IS NULL",
+            ("Target paragraph.\n",),
+        ).fetchone()
+    note.write_text("# Header\n\nInserted paragraph.\n\nTarget paragraph.\n", encoding="utf-8")
+    second = index_vault(vault, tmp_path / "runner-two", node_id_strategy="source-address-v1", source_identity=source_identity)
+    with open_db(second) as connection:
+        moved = connection.execute(
+            "SELECT node_id, content_hash, line_start, byte_start FROM structural_nodes "
+            "WHERE node_type='paragraph' AND raw_text=? AND stale_generation IS NULL",
+            ("Target paragraph.\n",),
+        ).fetchone()
+    assert original is not None and moved is not None
+    assert original["content_hash"] == moved["content_hash"]
+    assert original["node_id"] != moved["node_id"]
+    assert original["line_start"] != moved["line_start"]
+    assert original["byte_start"] != moved["byte_start"]
+
+
+
+def test_source_address_save_api_rejects_any_existing_incremental_database(tmp_path):
+    import pytest
+    from sfra_indexer import parse_markdown, save_parsed_document
+
+    vault = tmp_path / "vault"
+    vault.mkdir()
+    (vault / "existing.md").write_text("Existing UUID-backed content.\n", encoding="utf-8")
+    index_dir = tmp_path / "mixed-index"
+    index_vault(vault, index_dir)
+
+    connection = connect_database(index_dir / "structure.sqlite3")
+    try:
+        parsed = parse_markdown("New source-address content.\n", "new.md")
+        with pytest.raises(ValueError, match="fresh E1 index"):
+            save_parsed_document(
+                connection,
+                parsed,
+                node_id_strategy="source-address-v1",
+                source_identity="github:yeatu/obsidianGP@main:ГП",
+            )
+        document_paths = [
+            row[0] for row in connection.execute(
+                "SELECT source_path FROM documents ORDER BY source_path"
+            ).fetchall()
+        ]
+        assert document_paths == ["existing.md"]
+    finally:
+        connection.close()
+
+
+
+def test_source_address_ids_disambiguate_repeated_identical_fragments_by_span(tmp_path):
+    vault = tmp_path / "vault"
+    vault.mkdir()
+    (vault / "note.md").write_text(
+        "# Header\n\nRepeated source fragment.\n\nRepeated source fragment.\n",
+        encoding="utf-8",
+    )
+    result = index_vault(
+        vault,
+        tmp_path / "source-address-index",
+        node_id_strategy="source-address-v1",
+        source_identity="github:yeatu/obsidianGP@main:ГП",
+    )
+    with open_db(result) as connection:
+        rows = connection.execute(
+            "SELECT node_id, content_hash, line_start, byte_start FROM structural_nodes "
+            "WHERE node_type='paragraph' AND raw_text=? AND stale_generation IS NULL "
+            "ORDER BY line_start",
+            ("Repeated source fragment.\n",),
+        ).fetchall()
+    assert len(rows) == 2
+    assert rows[0]["content_hash"] == rows[1]["content_hash"]
+    assert rows[0]["node_id"] != rows[1]["node_id"]
+    assert rows[0]["line_start"] != rows[1]["line_start"]
+    assert rows[0]["byte_start"] != rows[1]["byte_start"]
+    assert all(len(row["node_id"]) == 69 for row in rows)

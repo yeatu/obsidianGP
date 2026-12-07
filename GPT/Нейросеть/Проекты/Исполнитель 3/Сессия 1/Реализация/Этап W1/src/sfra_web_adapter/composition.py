@@ -94,9 +94,9 @@ def build_ephemeral_w1_composition(
     sidecar workspace for that runner's lifetime. Multiple Issue requests may
     be processed sequentially; project each response before starting the next.
     The composition is not thread-safe and must never be shared concurrently.
-    A later runner rebuilds the E1 index from scratch, so E1-generated Node IDs
-    are not guaranteed to survive across runners even when source commit and
-    Content Hash values remain stable.
+    The ephemeral builder opts into source-address-v1 Node IDs, stable across
+    fresh runners when path, heading, source span and Content Hash are unchanged.
+    Each runner still has its own SQLite, sidecar and E3 snapshot identity.
     """
     if not isinstance(worker_commit_sha, str) or not _SHA_RE.fullmatch(worker_commit_sha):
         raise ValueError("worker_commit_sha must be a lowercase 40-character Git SHA")

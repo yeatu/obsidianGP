@@ -37,11 +37,16 @@ jobs:
           W1_DIR="GPT/Нейросеть/Проекты/Исполнитель 3/Сессия 1/Реализация/Этап W1"
           python -m pip install --upgrade pip
           python -m pip install -e "$E1_DIR"
+          python -m pip install -r "$E1_DIR/requirements-dev.txt"
           python -m pip install -e "$B1_DIR"
           python -m pip install -e "$E3_DIR[test]"
           python -m pip install -e "$E2_DIR"
           python -m pip install -e "$V2_2_DIR[test]"
           python -m pip install -e "$W1_DIR[test]"
+      - name: Run E1 isolated structural-indexer fixture suite
+        working-directory: "GPT/Нейросеть/Проекты/Исполнитель 1/Сессия 1/Реализация"
+        run: python -m pytest -q
+
       - name: Run fixture-only adapter tests
         working-directory: "GPT/Нейросеть/Проекты/Исполнитель 3/Сессия 1/Реализация/Этап W1"
         run: python -m pytest -q

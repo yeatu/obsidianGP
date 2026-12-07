@@ -16,6 +16,8 @@ from typing import Any
 _REPOSITORY = "yeatu/obsidianGP"
 _SOURCE_REF = "main"
 _SOURCE_DIRECTORY = "ГП"
+_SOURCE_IDENTITY = "github:yeatu/obsidianGP@main:ГП"
+_NODE_ID_STRATEGY = "source-address-v1"
 _GIT_SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 _ALLOWED_REMOTES = frozenset(
     {
@@ -150,7 +152,12 @@ def build_ephemeral_pinned_snapshot(
         raise EphemeralSnapshotError("The accepted E1 and E3 packages must be installed") from exc
 
     try:
-        index_result = index_vault(source, index_root)
+        index_result = index_vault(
+            source,
+            index_root,
+            node_id_strategy=_NODE_ID_STRATEGY,
+            source_identity=_SOURCE_IDENTITY,
+        )
     except Exception as exc:
         raise EphemeralSnapshotError("E1 indexing failed for the pinned source revision") from exc
 
@@ -162,6 +169,8 @@ def build_ephemeral_pinned_snapshot(
             vault_ref=_SOURCE_REF,
             vault_commit_sha=source_commit_sha,
             workflow_run_id=workflow_run_id,
+            node_id_strategy=_NODE_ID_STRATEGY,
+            node_id_source_identity=_SOURCE_IDENTITY,
         )
         _git(sidecar_root, "init", "--initial-branch=sfra-state")
         _git(sidecar_root, "config", "user.name", "SFRA ephemeral snapshot")
@@ -193,6 +202,10 @@ def build_ephemeral_pinned_snapshot(
         )
         if snapshot.ref.vault_commit_sha != source_commit_sha:
             raise EphemeralSnapshotError("E3 bound a different source commit than requested")
+        if snapshot.manifest.get("node_id_strategy") != _NODE_ID_STRATEGY:
+            raise EphemeralSnapshotError("E3 manifest does not attest the selected Node ID strategy")
+        if snapshot.manifest.get("node_id_source_identity") != _SOURCE_IDENTITY:
+            raise EphemeralSnapshotError("E3 manifest does not attest the Node ID source namespace")
         snapshot.verify_current()
     except EphemeralSnapshotError:
         raise

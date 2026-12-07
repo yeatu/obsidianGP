@@ -13,7 +13,13 @@ from .cloud_index_verifier import (
     verify_materialized_cloud_index,
 )
 
-from .identity import MatchPlan, build_match_plan, content_hash
+from .identity import (
+    DETERMINISTIC_NODE_ID_STRATEGY,
+    MatchPlan,
+    build_match_plan,
+    content_hash,
+    deterministic_node_id,
+)
 from .indexer import IndexResult, get_database_summary, index_vault, read_markdown_file
 from .lookup import (
     CurrentNodeAddress,
@@ -75,9 +81,11 @@ __all__ = [
     "get_parent_by_id",
     "get_neighbors_by_id",
     "get_document_by_id",
+    "DETERMINISTIC_NODE_ID_STRATEGY",
     "MatchPlan",
     "build_match_plan",
     "content_hash",
+    "deterministic_node_id",
     "get_database_summary",
     "ParsedDocument",
     "Passage",
