@@ -14,16 +14,6 @@ import weakref
 from pathlib import Path
 from typing import Any
 
-from sfra_indexer import (
-    CloudIndexAttestation,
-    CloudIndexVerificationError,
-    CloudIndexVerificationReport,
-    GitCommitSourceRevision as E1GitCommitSourceRevision,
-    ImmutableImportSourceRevision as E1ImmutableImportSourceRevision,
-    parse_cloud_index_attestation,
-    verify_materialized_cloud_index,
-)
-
 from .cloud_snapshot_bundle import (
     ATTESTATION_PATH,
     BUNDLE_FORMAT,
@@ -70,6 +60,11 @@ def _sha256(raw: bytes) -> str:
 
 
 def _expected_e1_revision(ref: CloudSnapshotRefV2):
+    from sfra_indexer import (
+        GitCommitSourceRevision as E1GitCommitSourceRevision,
+        ImmutableImportSourceRevision as E1ImmutableImportSourceRevision,
+    )
+
     revision = ref.source_revision
     if type(revision) is GitCommitSourceRevision:
         return E1GitCommitSourceRevision(revision.commit_sha)
@@ -252,6 +247,13 @@ def _verify_e1_evidence(
     supplied_report: Any,
     ref: CloudSnapshotRefV2,
 ) -> CloudIndexVerificationReport:
+    from sfra_indexer import (
+        CloudIndexAttestation,
+        CloudIndexVerificationReport,
+        parse_cloud_index_attestation,
+        verify_materialized_cloud_index,
+    )
+
     if type(supplied_report) is not CloudIndexVerificationReport:
         raise CloudQueryBindingError(
             "e1_report_invalid", "Factory requires the exact E1 CloudIndexVerificationReport type"
