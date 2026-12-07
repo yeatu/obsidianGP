@@ -3,7 +3,7 @@ from sfra_web_adapter import handle_opened_event
 
 BOT = {"login": "github-actions[bot]", "id": 41898282, "type": "Bot"}
 
-def payload(body='{"protocol_version":"sfra.issue.v1"}'):
+def payload(body='{"protocol_version":"sfra.issue.v1","request_id":"6f2f5b1e-6ab7-4a9e-9c2b-c0c9846c7d14","operation":"search_vault","payload":{"query":"synthetic"}}'):
     return {"repository": {"full_name": "yeatu/obsidianGP"},
             "sender": {"login": "yeatu"},
             "issue": {"number": 21, "title": "[SFRA] synthetic", "body": body,
@@ -238,3 +238,251 @@ def test_handler_rejects_canonical_node_with_tampered_excerpt_even_when_hash_fie
     projection["evidence"][0]["excerpt"] += "forged"
     with pytest.raises(ValueError, match="excerpt does not match"):
         _safe_synthetic_projection(projection, "search_vault")
+
+
+def cloud_body(*, snapshot_id="sha256:" + "b" * 64, request_id="6f2f5b1e-6ab7-4a9e-9c2b-c0c9846c7d14", operation="search_vault"):
+    import json
+
+    return json.dumps({
+        "protocol_version": "sfra.issue.v2",
+        "snapshot_schema_version": 2,
+        "snapshot_id": snapshot_id,
+        "request_id": request_id,
+        "operation": operation,
+        "payload": {"query": "synthetic cloud query"},
+    }, separators=(",", ":"))
+
+
+class CloudStatus:
+    def __init__(
+        self,
+        body: str,
+        *,
+        state: str = "COMPLETED",
+        snapshot_id: str = "sha256:" + "b" * 64,
+        issue_number: int = 21,
+        request_id: str = "6f2f5b1e-6ab7-4a9e-9c2b-c0c9846c7d14",
+        operation: str = "search_vault",
+    ):
+        self.body = body
+        self.state = state
+        self.snapshot_id = snapshot_id
+        self.issue_number = issue_number
+        self.request_id = request_id
+        self.operation = operation
+
+    def to_mapping(self):
+        import hashlib
+        from sfra_issue_core import TransportStatusV3
+
+        completed = self.state == "COMPLETED"
+        status = TransportStatusV3(
+            status_schema_version=3,
+            issue_number=self.issue_number,
+            request_id=self.request_id,
+            operation=self.operation,
+            transport_status=self.state,
+            request_body_sha256="sha256:" + hashlib.sha256(self.body.encode("utf-8")).hexdigest(),
+            worker_commit_sha="a" * 40,
+            snapshot_schema_version=2,
+            snapshot_id=self.snapshot_id,
+            error_code=None if completed else (
+                "snapshot_mismatch" if self.state == "FAILED" else "invalid_payload"
+            ),
+            result={
+                "operation": self.operation,
+                "business_status": "complete",
+                "scope": None,
+                "counts": {"candidates": 2},
+                "diagnostic_codes": [],
+            } if completed else None,
+        )
+        return status.to_mapping()
+
+
+class CloudWorker:
+    def __init__(self, body: str, status: CloudStatus):
+        self.body = body
+        self.status = status
+        self.calls = 0
+
+    def run(self, issue_number, *, snapshot, worker_commit_sha):
+        self.calls += 1
+        return self.status
+
+
+def test_handler_accepts_and_renders_exact_cloud_v3_status():
+    body = cloud_body()
+    event = payload(body)
+    comments = Comments()
+    status = CloudStatus(body)
+    worker = CloudWorker(body, status)
+
+    outcome = handle_opened_event(
+        event, event_name="issues", action="opened", comments=comments,
+        worker=worker, snapshot=object(), worker_commit_sha="a" * 40,
+    )
+
+    assert outcome == "COMPLETED"
+    rendered = comments.items[-1]["body"]
+    assert "SFRA transport status v3" in rendered
+    assert '"status_schema_version":3' in rendered
+    assert '"snapshot_schema_version":2' in rendered
+    assert '"snapshot_id":"sha256:' + "b" * 64 + '"' in rendered
+    assert worker.calls == 1
+
+
+def test_handler_accepts_v3_failed_status_without_result():
+    body = cloud_body()
+    event = payload(body)
+    comments = Comments()
+    worker = CloudWorker(body, CloudStatus(body, state="FAILED"))
+
+    outcome = handle_opened_event(
+        event, event_name="issues", action="opened", comments=comments,
+        worker=worker, snapshot=object(), worker_commit_sha="a" * 40,
+    )
+
+    assert outcome == "FAILED"
+    rendered = comments.items[-1]["body"]
+    assert "SFRA transport status v3" in rendered
+    assert '"error_code":"snapshot_mismatch"' in rendered
+    assert '"result":null' in rendered
+
+
+def test_handler_rejects_v3_snapshot_id_mismatch_before_terminal_comment():
+    import pytest
+
+    body = cloud_body()
+    event = payload(body)
+    comments = Comments()
+    worker = CloudWorker(
+        body,
+        CloudStatus(body, snapshot_id="sha256:" + "c" * 64),
+    )
+
+    with pytest.raises(ValueError, match="V3 status identity"):
+        handle_opened_event(
+            event, event_name="issues", action="opened", comments=comments,
+            worker=worker, snapshot=object(), worker_commit_sha="a" * 40,
+        )
+
+    assert worker.calls == 1
+    assert "state=STARTED" in comments.items[0]["body"]
+    assert len(comments.items) == 1
+
+
+def test_handler_rejects_v3_issue_number_or_body_digest_mismatch():
+    import pytest
+
+    body = cloud_body()
+    event = payload(body)
+    for status in (
+        CloudStatus(body, issue_number=22),
+        CloudStatus(body + " ", issue_number=21),
+    ):
+        comments = Comments()
+        worker = CloudWorker(body, status)
+        with pytest.raises(ValueError, match="Issue number|body digest"):
+            handle_opened_event(
+                event, event_name="issues", action="opened", comments=comments,
+                worker=worker, snapshot=object(), worker_commit_sha="a" * 40,
+            )
+
+
+def test_handler_rejects_v2_event_downgraded_to_legacy_v2_status():
+    import pytest
+
+    body = cloud_body()
+    event = payload(body)
+    comments = Comments()
+
+    class BoundLegacyWorker:
+        def run(self, issue_number, *, snapshot, worker_commit_sha):
+            import hashlib
+            return Status(hashlib.sha256(body.encode("utf-8")).hexdigest())
+
+    with pytest.raises(ValueError, match="cannot be published with a V2 status"):
+        handle_opened_event(
+            event, event_name="issues", action="opened", comments=comments,
+            worker=BoundLegacyWorker(), snapshot=object(), worker_commit_sha="a" * 40,
+        )
+
+
+def test_handler_preserves_legacy_v2_status_heading_for_v1_requests():
+    comments, worker = Comments(), Worker()
+    outcome = handle_opened_event(
+        payload(), event_name="issues", action="opened",
+        comments=comments, worker=worker, snapshot=object(),
+        worker_commit_sha="a" * 40,
+    )
+
+    assert outcome == "COMPLETED"
+    assert "SFRA transport status v2" in comments.items[-1]["body"]
+    assert "SFRA transport status v3" not in comments.items[-1]["body"]
+
+
+def test_v3_rejects_extra_fields_and_wrong_snapshot_schema():
+    import pytest
+    from sfra_web_adapter.handler import _safe_status_mapping
+
+    body = cloud_body()
+    mapping = CloudStatus(body).to_mapping()
+    extra = dict(mapping)
+    extra["debug"] = "must not pass"
+    with pytest.raises(ValueError, match="exactly"):
+        _safe_status_mapping(type("StatusObject", (), {"to_mapping": lambda self: extra})())
+
+    wrong_schema = dict(mapping)
+    wrong_schema["snapshot_schema_version"] = 1
+    with pytest.raises(ValueError, match="snapshot_schema_version"):
+        _safe_status_mapping(type("StatusObject", (), {"to_mapping": lambda self: wrong_schema})())
+
+
+def test_v3_status_worker_commit_must_match_running_actions_sha():
+    import pytest
+
+    body = cloud_body()
+    event = payload(body)
+    comments = Comments()
+    worker = CloudWorker(body, CloudStatus(body))
+
+    with pytest.raises(ValueError, match="executing GitHub Actions commit"):
+        handle_opened_event(
+            event, event_name="issues", action="opened", comments=comments,
+            worker=worker, snapshot=object(), worker_commit_sha="b" * 40,
+        )
+
+
+def test_handler_accepts_v3_rejected_status_without_result():
+    body = cloud_body()
+    comments = Comments()
+    worker = CloudWorker(body, CloudStatus(body, state="REJECTED"))
+    outcome = handle_opened_event(
+        payload(body), event_name="issues", action="opened",
+        comments=comments, worker=worker, snapshot=object(),
+        worker_commit_sha="a" * 40,
+    )
+    assert outcome == "REJECTED"
+    rendered = comments.items[-1]["body"]
+    assert "SFRA transport status v3" in rendered
+    assert '"error_code":"invalid_payload"' in rendered
+    assert '"result":null' in rendered
+
+
+def test_handler_rejects_v3_request_id_or_operation_mismatch():
+    import pytest
+
+    body = cloud_body()
+    event = payload(body)
+    cases = (
+        CloudStatus(body, request_id="a12f5b1e-6ab7-4a9e-9c2b-c0c9846c7d14"),
+        CloudStatus(body, operation="read_source"),
+    )
+    for status in cases:
+        with pytest.raises(ValueError, match="V3 status identity"):
+            handle_opened_event(
+                event, event_name="issues", action="opened",
+                comments=Comments(), worker=CloudWorker(body, status),
+                snapshot=object(), worker_commit_sha="a" * 40,
+            )
