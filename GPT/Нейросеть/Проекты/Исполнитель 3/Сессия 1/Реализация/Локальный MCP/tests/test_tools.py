@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from typing import Any
 from types import SimpleNamespace
 
@@ -103,7 +104,23 @@ def _invoke(server: MCPServer, name: str, arguments: dict[str, Any]) -> Any:
         request_id="fixture-request",
     )
     context = Context(request_context=request_context, mcp_server=server)
-    return asyncio.run(server.call_tool(name, arguments, context))
+    result = asyncio.run(server.call_tool(name, arguments, context))
+    if isinstance(result, dict):
+        return result
+    payload = result.model_dump(by_alias=True) if hasattr(result, "model_dump") else {}
+    structured = payload.get("structuredContent") or payload.get("structured_content")
+    if isinstance(structured, dict):
+        return structured
+    for item in payload.get("content", []):
+        text = item.get("text") if isinstance(item, dict) else getattr(item, "text", None)
+        if isinstance(text, str):
+            try:
+                value = json.loads(text)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(value, dict):
+                return value
+    raise AssertionError("MCP CallToolResult did not expose a structured JSON tool response")
 
 
 def _resolve(schema: dict[str, Any], value: dict[str, Any]) -> dict[str, Any]:
@@ -136,7 +153,11 @@ def test_actual_mcp_tool_list_publishes_both_closed_contract_schemas() -> None:
     assert search["properties"]["budget_tokens"]["default"] == 3000
 
     for field in ("entities", "facets", "zones"):
-        assert search["properties"][field]["items"]["minLength"] == 1
+        schema = search["properties"][field]
+        branches = schema.get("anyOf", schema.get("oneOf", [schema]))
+        array_branch = next(item for item in branches if item.get("type") == "array")
+        assert array_branch["items"]["minLength"] == 1
+        assert any(item.get("type") == "null" for item in branches)
 
     known = _resolve(search, search["properties"]["known"]["items"])
     assert known["additionalProperties"] is False
