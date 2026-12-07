@@ -376,6 +376,10 @@ def main():
             "Runtime code SHA: " + code_sha,
             "Markdown files indexed: " + str(report["source"]["documents_indexed"]),
             "Structural nodes: " + str(report["source"]["nodes_saved"]),
+            "Base-address duplicate nodes disambiguated: "
+                + str(report["full_corpus_preflight"]["disambiguated_node_count"]),
+            "Unresolved Node ID collisions: "
+                + str(report["full_corpus_preflight"]["unresolved_collision_count"]),
             "Passages: " + str(report["source"]["passages_saved"]),
             "Elapsed seconds: " + str(report["elapsed_seconds"]), "",
             "| Test | Retrieved note | Node read | Document read | Context Pack | Stable ID |",
