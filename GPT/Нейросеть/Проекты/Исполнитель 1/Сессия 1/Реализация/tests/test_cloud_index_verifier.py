@@ -3,7 +3,9 @@ from __future__ import annotations
 import hashlib
 import importlib.metadata
 import json
+import os
 from pathlib import Path
+import shutil
 import sqlite3
 
 import pytest
@@ -1352,3 +1354,142 @@ def test_rejects_extra_schema_info_row_even_when_singleton_is_unique(
     with pytest.raises(CloudIndexVerificationError) as error:
         _verify(root, db_path, inventory, attestation)
     assert error.value.code == "schema_mismatch"
+
+
+def _valid_database_variant(source: Path, destination: Path) -> tuple[str, str]:
+    """Copy a valid E1 DB and change only unconsumed event timestamp metadata."""
+    shutil.copy2(source, destination)
+    connection = sqlite3.connect(destination)
+    try:
+        original = connection.execute(
+            "SELECT created_at FROM node_match_events ORDER BY event_pk LIMIT 1"
+        ).fetchone()[0]
+        assert isinstance(original, str)
+        replacement = "2099-12-31T23:59:59.000000+00:00"
+        if replacement == original:
+            replacement = "2099-12-30T23:59:59.000000+00:00"
+        connection.execute(
+            "UPDATE node_match_events SET created_at=? "
+            "WHERE event_pk=(SELECT MIN(event_pk) FROM node_match_events)",
+            (replacement,),
+        )
+        connection.commit()
+        assert connection.execute(
+            "SELECT created_at FROM node_match_events ORDER BY event_pk LIMIT 1"
+        ).fetchone()[0] == replacement
+    finally:
+        connection.close()
+    return original, replacement
+
+
+def _attestation_for_database(attestation: dict, database_path: Path) -> dict:
+    value = json.loads(json.dumps(attestation))
+    raw = database_path.read_bytes()
+    value["database"]["sha256"] = _sha(raw)
+    value["database"]["byte_size"] = len(raw)
+    return value
+
+
+def test_fd_sqlite_uri_reads_the_hashed_database_when_path_names_valid_database_b(tmp_path):
+    root, db_path, inventory, attestation = _fixture(tmp_path)
+    original_a = db_path.read_bytes()
+    variant = tmp_path / "valid-database-b.sqlite3"
+    timestamp_a, timestamp_b = _valid_database_variant(db_path, variant)
+
+    # B is independently valid and differs only in an event timestamp that is
+    # intentionally outside the verifier's semantic contract.
+    report_b = _verify(
+        root,
+        variant,
+        inventory,
+        _attestation_for_database(attestation, variant),
+    )
+    assert report_b.database_sha256 == _sha(variant.read_bytes())
+
+    hashed_path, digest, byte_size, signature, descriptor = verifier._database_bytes(db_path)
+    connection = None
+    backup = tmp_path / "database-a-held.sqlite3"
+    try:
+        assert hashed_path == db_path
+        assert digest == attestation["database"]["sha256"]
+        assert byte_size == db_path.stat().st_size
+
+        os.replace(db_path, backup)
+        os.replace(variant, db_path)
+
+        # The mutable pathname now names valid DB B, but SQLite must follow the
+        # still-open descriptor and therefore read the exact hashed DB A.
+        connection = verifier._read_only_connection_for_descriptor(descriptor)
+        actual = connection.execute(
+            "SELECT created_at FROM node_match_events ORDER BY event_pk LIMIT 1"
+        ).fetchone()[0]
+        assert actual == timestamp_a
+        assert actual != timestamp_b
+        assert connection.in_transaction
+        assert connection.execute("PRAGMA query_only").fetchone()[0] == 1
+
+        # Even if query_only is disabled on this connection, URI mode=ro remains
+        # an independent no-write boundary.
+        connection.execute("PRAGMA query_only = OFF")
+        with pytest.raises(sqlite3.OperationalError):
+            connection.execute(
+                "UPDATE node_match_events SET created_at='must-not-write'"
+            )
+    finally:
+        if connection is not None:
+            connection.close()
+        db_path.unlink(missing_ok=True)
+        os.replace(backup, db_path)
+        os.close(descriptor)
+
+    assert db_path.read_bytes() == original_a
+    assert _sha(db_path.read_bytes()) == attestation["database"]["sha256"]
+
+
+def test_verifier_fails_closed_when_database_path_is_rebound_after_hashing(
+    tmp_path, monkeypatch
+):
+    root, db_path, inventory, attestation = _fixture(tmp_path)
+    original_a = db_path.read_bytes()
+    variant = tmp_path / "valid-database-b.sqlite3"
+    _, _ = _valid_database_variant(db_path, variant)
+
+    # Prove B is independently semantically valid, not a malformed decoy.
+    _verify(
+        root,
+        variant,
+        inventory,
+        _attestation_for_database(attestation, variant),
+    )
+
+    original_consistency = verifier._verify_database_consistency
+    backup = tmp_path / "database-a-held.sqlite3"
+
+    def replace_path_after_hash(
+        path_arg, database_descriptor, database_signature, source_root, source_files
+    ):
+        os.replace(path_arg, backup)
+        os.replace(variant, path_arg)
+        try:
+            return original_consistency(
+                path_arg,
+                database_descriptor,
+                database_signature,
+                source_root,
+                source_files,
+            )
+        finally:
+            path_arg.unlink(missing_ok=True)
+            os.replace(backup, path_arg)
+
+    monkeypatch.setattr(
+        verifier, "_verify_database_consistency", replace_path_after_hash
+    )
+
+    with pytest.raises(CloudIndexVerificationError) as error:
+        _verify(root, db_path, inventory, attestation)
+
+    assert error.value.code == "database_invalid"
+    assert error.value.__cause__ is None
+    assert str(db_path) not in str(error.value)
+    assert db_path.read_bytes() == original_a

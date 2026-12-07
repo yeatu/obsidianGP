@@ -16,7 +16,7 @@ from typing import Any
 
 from .lookup import (
     _LookupFailure, _check_db_snapshot, _decode_json,
-    _line_span_for_chars, _open_beneath, _open_canonical_root, _read_only_connection,
+    _line_span_for_chars, _open_beneath, _open_canonical_root,
     _resolve_db_status, _safe_source_components, _stat_signature,
     _validate_events, _verify_database, _verify_document_bytes,
     _verify_node_from_source, _valid_hash, _valid_node_id,
@@ -793,14 +793,94 @@ def _read_regular(path: Path) -> bytes:
         os.close(descriptor)
 
 
-def _database_bytes(path: str | Path) -> tuple[Path, str, int, tuple[int, int, int, int, int]]:
-    """Hash the SQLite file incrementally without retaining its contents."""
+def _assert_database_fd_identity(
+    path: Path,
+    descriptor: int,
+    expected_signature: tuple[int, int, int, int, int],
+) -> None:
+    """Require the pathname and procfs descriptor to identify the hashed file."""
+    proc_fd_root = Path("/proc/self/fd")
+    try:
+        if not proc_fd_root.is_dir():
+            raise CloudIndexVerificationError("database_invalid")
+        fd_info = os.fstat(descriptor)
+        path_info = path.lstat()
+        proc_info = (proc_fd_root / str(descriptor)).stat()
+    except CloudIndexVerificationError:
+        raise
+    except (OSError, RuntimeError, ValueError, TypeError):
+        raise CloudIndexVerificationError("database_invalid") from None
+
+    identity = (fd_info.st_dev, fd_info.st_ino)
+    if (
+        not stat.S_ISREG(fd_info.st_mode)
+        or not stat.S_ISREG(path_info.st_mode)
+        or _stat_signature(fd_info) != expected_signature
+        or _stat_signature(path_info) != expected_signature
+        or (path_info.st_dev, path_info.st_ino) != identity
+        or (proc_info.st_dev, proc_info.st_ino) != identity
+    ):
+        raise CloudIndexVerificationError("database_invalid")
+
+
+def _read_only_connection_for_descriptor(descriptor: int) -> sqlite3.Connection:
+    """Open SQLite through the already-hashed FD, never through its mutable pathname."""
+    proc_fd_root = Path("/proc/self/fd")
+    connection: sqlite3.Connection | None = None
+    try:
+        if not proc_fd_root.is_dir():
+            raise CloudIndexVerificationError("database_invalid")
+        fd_info = os.fstat(descriptor)
+        proc_fd = proc_fd_root / str(descriptor)
+        proc_info = proc_fd.stat()
+        if (
+            not stat.S_ISREG(fd_info.st_mode)
+            or (proc_info.st_dev, proc_info.st_ino) != (fd_info.st_dev, fd_info.st_ino)
+        ):
+            raise CloudIndexVerificationError("database_invalid")
+
+        uri = proc_fd.as_uri() + "?mode=ro"
+        connection = sqlite3.connect(
+            uri,
+            uri=True,
+            timeout=5,
+            isolation_level=None,
+        )
+        connection.row_factory = sqlite3.Row
+        connection.execute("PRAGMA query_only = ON")
+        connection.execute("BEGIN")
+        if (
+            not connection.in_transaction
+            or connection.execute("PRAGMA query_only").fetchone()[0] != 1
+        ):
+            raise CloudIndexVerificationError("sqlite_integrity_failure")
+        return connection
+    except CloudIndexVerificationError:
+        if connection is not None:
+            connection.close()
+        raise
+    except sqlite3.Error:
+        if connection is not None:
+            connection.close()
+        raise CloudIndexVerificationError("sqlite_integrity_failure") from None
+    except (OSError, RuntimeError, ValueError, TypeError):
+        if connection is not None:
+            connection.close()
+        raise CloudIndexVerificationError("database_invalid") from None
+
+
+def _database_bytes(
+    path: str | Path,
+) -> tuple[Path, str, int, tuple[int, int, int, int, int], int]:
+    """Hash the SQLite file and retain its read-only descriptor for SQL verification."""
     requested = Path(path).expanduser()
+    descriptor: int | None = None
+    retained = False
     try:
         if requested.is_symlink():
             raise CloudIndexVerificationError("database_invalid")
         canonical = requested.resolve(strict=True)
-        before = canonical.stat()
+        before = canonical.lstat()
         if not stat.S_ISREG(before.st_mode):
             raise CloudIndexVerificationError("database_invalid")
         flags = (
@@ -808,40 +888,49 @@ def _database_bytes(path: str | Path) -> tuple[Path, str, int, tuple[int, int, i
             | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
         )
         descriptor = os.open(canonical, flags)
+        opened = os.fstat(descriptor)
+        if (
+            not stat.S_ISREG(opened.st_mode)
+            or (before.st_dev, before.st_ino) != (opened.st_dev, opened.st_ino)
+        ):
+            raise CloudIndexVerificationError("database_invalid")
+
+        digest = hashlib.sha256()
+        total = 0
+        while True:
+            chunk = os.read(descriptor, 1024 * 1024)
+            if not chunk:
+                break
+            total += len(chunk)
+            digest.update(chunk)
+
+        after_fd = os.fstat(descriptor)
         try:
-            opened = os.fstat(descriptor)
-            if (
-                not stat.S_ISREG(opened.st_mode)
-                or (before.st_dev, before.st_ino) != (opened.st_dev, opened.st_ino)
-            ):
-                raise CloudIndexVerificationError("database_invalid")
-            digest = hashlib.sha256()
-            total = 0
-            while True:
-                chunk = os.read(descriptor, 1024 * 1024)
-                if not chunk:
-                    break
-                total += len(chunk)
-                digest.update(chunk)
-            after_fd = os.fstat(descriptor)
-            try:
-                after_path = canonical.stat()
-            except OSError:
-                raise CloudIndexVerificationError("database_invalid") from None
-            if (
-                _stat_signature(opened) != _stat_signature(after_fd)
-                or (after_fd.st_dev, after_fd.st_ino) != (after_path.st_dev, after_path.st_ino)
-                or total != after_fd.st_size
-            ):
-                raise CloudIndexVerificationError("database_invalid")
-            signature = _stat_signature(after_fd)
-            return canonical, "sha256:" + digest.hexdigest(), total, signature
-        finally:
-            os.close(descriptor)
+            after_path = canonical.lstat()
+        except OSError:
+            raise CloudIndexVerificationError("database_invalid") from None
+        if (
+            _stat_signature(opened) != _stat_signature(after_fd)
+            or (after_fd.st_dev, after_fd.st_ino) != (after_path.st_dev, after_path.st_ino)
+            or not stat.S_ISREG(after_path.st_mode)
+            or total != after_fd.st_size
+        ):
+            raise CloudIndexVerificationError("database_invalid")
+
+        signature = _stat_signature(after_fd)
+        _assert_database_fd_identity(canonical, descriptor, signature)
+        retained = True
+        return canonical, "sha256:" + digest.hexdigest(), total, signature, descriptor
     except CloudIndexVerificationError:
         raise
     except (OSError, RuntimeError, ValueError, TypeError):
         raise CloudIndexVerificationError("database_invalid") from None
+    finally:
+        if descriptor is not None and not retained:
+            try:
+                os.close(descriptor)
+            except OSError:
+                pass
 
 
 def _required_schema(connection: sqlite3.Connection) -> None:
@@ -1025,6 +1114,8 @@ def _parent_identity_live_at_generation(
 
 def _verify_database_consistency(
     db_path: Path,
+    database_descriptor: int,
+    database_signature: tuple[int, int, int, int, int],
     source_root: Path,
     source_files: tuple[tuple[str, int, str], ...],
 ) -> tuple[tuple[int, int, int, int, int], tuple[ParserIdentity, ...]]:
@@ -1035,7 +1126,9 @@ def _verify_database_consistency(
         if len(source_by_path) != len(source_files):
             raise CloudIndexVerificationError("inventory_mismatch")
 
-        connection = _read_only_connection(db_path)
+        _assert_database_fd_identity(db_path, database_descriptor, database_signature)
+        connection = _read_only_connection_for_descriptor(database_descriptor)
+        _assert_database_fd_identity(db_path, database_descriptor, database_signature)
         if (not connection.in_transaction
                 or connection.execute("PRAGMA query_only").fetchone()[0] != 1):
             raise CloudIndexVerificationError("sqlite_integrity_failure")
@@ -1371,6 +1464,7 @@ def _verify_database_consistency(
                 parser_pairs, key=lambda pair: (pair[0].encode("utf-8"), pair[1].encode("utf-8"))
             )
         )
+        _assert_database_fd_identity(db_path, database_descriptor, database_signature)
         return counts, parsers
     except CloudIndexVerificationError:
         raise
@@ -1466,6 +1560,7 @@ def verify_materialized_cloud_index(
     provider immutability or the outer CloudSnapshotRef itself.
     """
     parsed = parse_cloud_index_attestation(attestation)
+    database_descriptor: int | None = None
     try:
         if type(expected_source_revision) not in (
             GitCommitSourceRevision, ImmutableImportSourceRevision
@@ -1503,13 +1598,15 @@ def verify_materialized_cloud_index(
         expected_inventory = _expected_inventory(source_files)
         _validate_inventory(markdown_inventory, expected_inventory, parsed)
 
-        db_path, actual_digest, database_size, signature = _database_bytes(database_path)
+        db_path, actual_digest, database_size, signature, database_descriptor = _database_bytes(database_path)
         if actual_digest != parsed.database_sha256:
             raise CloudIndexVerificationError("database_digest_mismatch")
         if database_size != parsed.database_byte_size:
             raise CloudIndexVerificationError("database_size_mismatch")
 
-        counts, parsers = _verify_database_consistency(db_path, root, source_files)
+        counts, parsers = _verify_database_consistency(
+            db_path, database_descriptor, signature, root, source_files
+        )
 
         # Re-scan using the same descriptor-rooted admission rules. This catches
         # tree replacement or inventory drift during the SQLite verification.
@@ -1517,12 +1614,7 @@ def verify_materialized_cloud_index(
         if source_files_after != source_files:
             raise CloudIndexVerificationError("filesystem_race")
 
-        try:
-            after = db_path.stat()
-        except OSError:
-            raise CloudIndexVerificationError("database_invalid") from None
-        if _stat_signature(after) != signature:
-            raise CloudIndexVerificationError("database_invalid")
+        _assert_database_fd_identity(db_path, database_descriptor, signature)
 
         if parsed.markdown_document_count != parsed.active_document_count:
             raise CloudIndexVerificationError("document_mismatch")
@@ -1555,6 +1647,12 @@ def verify_materialized_cloud_index(
         raise CloudIndexVerificationError("node_integrity_failure") from None
     except (OSError, UnicodeError, ValueError, TypeError, KeyError, sqlite3.Error):
         raise CloudIndexVerificationError("verification_failed") from None
+    finally:
+        if database_descriptor is not None:
+            try:
+                os.close(database_descriptor)
+            except OSError:
+                pass
 
 
 
