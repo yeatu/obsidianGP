@@ -52,13 +52,21 @@ def test_comment_history_over_pagination_limit_fails_closed(monkeypatch):
         instance.list_comments(9)
 
 
-def test_comment_body_size_is_bounded_before_network_call(monkeypatch):
+def test_comment_body_accepts_exact_60_kib_utf8_limit_and_rejects_overflow(monkeypatch):
     instance = client()
-    called = []
-    monkeypatch.setattr(instance, "_request", lambda *args, **kwargs: called.append(True))
-    with pytest.raises(ValueError, match="45 KiB"):
-        instance.create_comment(9, "x" * (45 * 1024 + 1))
-    assert called == []
+    calls = []
+    monkeypatch.setattr(instance, "_request", lambda *args, **kwargs: calls.append(args))
+    exact_limit = "я" * (30 * 1024)
+    assert len(exact_limit.encode("utf-8")) == 60 * 1024
+
+    instance.create_comment(9, exact_limit)
+    assert len(calls) == 1
+    assert calls[0][0] == "POST"
+    assert calls[0][2] == {"body": exact_limit}
+
+    with pytest.raises(ValueError, match="60 KiB"):
+        instance.create_comment(9, exact_limit + "x")
+    assert len(calls) == 1
 
 
 class FakeComments:
