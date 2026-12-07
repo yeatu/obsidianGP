@@ -17,11 +17,17 @@ This isolated package implements the approved GitHub Issues → GitHub Actions �
 
 ## Workflow status
 
-The one-time synthetic worker probe authorized for Issue #227 and Actions run #44397740749 completed successfully; that authorization is consumed. The live workflow has therefore been reduced to fixture validation only:
+The one-time synthetic worker probe authorized for Issue #227 and Actions run #44397740749 completed successfully; that authorization is consumed.
 
-- `pull_request` runs the isolated package tests.
-- `workflow_dispatch`, when explicitly invoked, runs the same fixture tests only.
-- There is no `issues` event trigger, no worker job, no GitHub token, and no `issues: write` permission.
+Workflow separation and current activation state:
+
+- `.github/workflows/sfra-web-adapter-w1-tests.yml` remains fixture-only. `pull_request` and `workflow_dispatch` run synthetic tests with `contents: read`; they never invoke the worker.
+- `.github/workflows/sfra-w1-issue-worker.yml` is the dedicated production-worker definition. It listens only for `issues.opened`, grants `contents: read` and `issues: write` only to its guarded job, and serializes by Issue number with `cancel-in-progress: false`.
+- The worker job is default-off and is skipped unless the repository variable `SFRA_W1_PRODUCTION_ENABLED` is explicitly set to `1`. The job also sets the entrypoint's existing `SFRA_GITHUB_WORKER_ENABLED=1` kill-switch only after that guard passes.
+- The Python event parser remains authoritative: exact repository, author/sender `yeatu`, `[SFRA]` title prefix, non-PR Issue, and a maximum 32 KiB UTF-8 request body. The worker uses the event's exact `GITHUB_SHA` for both code and source and indexes only the `ГП/` subtree.
+- The REST client reads the triggering Issue and its bounded comment ledger, then creates comments on that same Issue only. Checkout uses `persist-credentials: false`; no PAT, OIDC, provider, source artifact, external persistence or source-bearing log is used.
+
+The repository variable is intentionally not created or set. Therefore the presence of the workflow definition does not activate a production read or worker run. Independent verifier review, exact-head synthetic acceptance, and operational acceptance remain required before enabling it.
 
 A future Issues → Actions worker execution requires a new, separately scoped owner authorization and a current cloud data-plane decision. The completed W1 package and historical Issue #227 evidence remain preserved, but the worker is dormant.
 
