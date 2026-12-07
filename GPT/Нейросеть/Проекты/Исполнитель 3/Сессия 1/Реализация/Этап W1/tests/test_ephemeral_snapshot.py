@@ -677,9 +677,12 @@ def test_ephemeral_composition_runs_full_w1_event_worker_and_comment_round_trip(
     )
     assert "deferred" not in json.dumps(search_projection["items"], ensure_ascii=False)
     search_composition.snapshot.verify_current()
+    read_composition.snapshot.verify_current()
+    assert _git(read_composition.snapshot_build.sidecar_root, "status", "--porcelain", "--untracked-files=all") == ""
 
-    # A second Issue is handled sequentially in the same runner against the
-    # same E1/E3 snapshot, preserving the UUID-backed Node ID mapping.
+    # A later runner rebuilds the E1 index from the same exact source commit.
+    # source-address-v1 preserves the logical Node ID while the physical
+    # PinnedSnapshot and local sidecar identities are new.
     read_issue, read_event = _synthetic_issue_record(
         602,
         "read_source",
@@ -690,31 +693,45 @@ def test_ephemeral_composition_runs_full_w1_event_worker_and_comment_round_trip(
         },
         "7f1511bf-46a5-46cb-a1f7-6b1bb18b3f55",
     )
-    search_reader.current = read_issue
+    read_reader = MutableIssueReader(read_issue)
+    read_composition = build_ephemeral_w1_composition(
+        vault_git_root=str(checkout),
+        vault_root=str(source),
+        workspace_root=str(tmp_path / "runner-read"),
+        source_commit_sha=source_sha,
+        workflow_run_id="synthetic-w1-read",
+        worker_commit_sha=worker_sha,
+        issue_reader=read_reader,
+        status_store=GitHubCommentStatusStore(comments),
+    )
+    assert read_composition.snapshot.ref.vault_commit_sha == source_sha
+    assert read_composition.snapshot.ref.snapshot_id != search_composition.snapshot.ref.snapshot_id
+
     read_outcome = handle_opened_event(
         read_event,
         event_name="issues",
         action="opened",
         comments=comments,
-        worker=search_composition.worker,
-        snapshot=search_composition.snapshot.ref,
+        worker=read_composition.worker,
+        snapshot=read_composition.snapshot.ref,
         worker_commit_sha=worker_sha,
-        response_projection=search_composition.project_response,
-        content_snapshot=search_composition.snapshot,
+        response_projection=read_composition.project_response,
+        content_snapshot=read_composition.snapshot,
     )
-    stored_read_status = search_composition.worker._status_store.get_status(602)
+    stored_read_status = read_composition.worker._status_store.get_status(602)
     assert read_outcome == "COMPLETED", {
         "transport_status": stored_read_status.transport_status,
         "error_code": stored_read_status.error_code,
     }
-    assert search_reader.calls == [601, 602]
+    assert read_reader.calls == [602]
     read_comments = comments.by_issue[602]
     assert len(read_comments) == 2
     read_comment = str(read_comments[-1]["body"])
     assert "SFRA transport status v2" in read_comment
     assert '"transport_status":"COMPLETED"' in read_comment
     read_projection = _source_projection_from_comment(read_comment)
-    assert read_projection["snapshot_id"] == search_composition.snapshot.ref.snapshot_id
+    assert read_projection["snapshot_id"] == read_composition.snapshot.ref.snapshot_id
+    assert read_projection["snapshot_id"] != search_projection["snapshot_id"]
     assert read_projection["source_revision"] == {
         "kind": "git_commit",
         "commit_sha": source_sha,
