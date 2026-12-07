@@ -3,6 +3,8 @@ import hashlib
 import json
 from types import SimpleNamespace
 
+import pytest
+
 from sfra_issue_core import InMemoryTransportStatusStore, IssueRecord, IssueWorkerCore
 from sfra_web_adapter import MarkerLedger, handle_opened_event
 from sfra_web_adapter.ledger import authenticated_markers
@@ -120,14 +122,17 @@ def test_event_body_digest_is_rechecked_against_api_reread_before_any_service_ca
         "issue": {"number": 29, "title": "[SFRA] synthetic", "body": event_body,
                   "user": {"login": "yeatu"}},
     }
-    outcome = handle_opened_event(
-        event, event_name="issues", action="opened", comments=comments,
-        worker=worker, snapshot=SNAPSHOT, worker_commit_sha=WORKER_SHA,
-    )
-    assert outcome == "REJECTED"
+    with pytest.raises(ValueError, match="body digest"):
+        handle_opened_event(
+            event, event_name="issues", action="opened", comments=comments,
+            worker=worker, snapshot=SNAPSHOT, worker_commit_sha=WORKER_SHA,
+        )
     assert search_app.calls == 0
     assert read_app.calls == 0
-    assert "request_body_changed" in comments.items[-1]["body"]
+    # The API reread saw a different body. Its V2 REJECTED status digest is
+    # deliberately not rendered as a terminal response for the opened event.
+    assert len(comments.items) == 1
+    assert "state=STARTED" in comments.items[0]["body"]
 
 
 def test_noncanonical_search_query_never_returns_or_projects_corpus_evidence():
