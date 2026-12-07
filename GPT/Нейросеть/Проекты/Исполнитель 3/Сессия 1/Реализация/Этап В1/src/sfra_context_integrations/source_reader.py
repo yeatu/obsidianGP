@@ -9,7 +9,7 @@ from typing import Any
 
 from sfra_context_builder.models import SnapshotIdentity, SnapshotRef, TokenCounterProtocol
 
-from .snapshot import PinnedSnapshot, SnapshotBindingError
+from .snapshot import PinnedSnapshot, SnapshotBindingError, require_pinned_snapshot
 from .cloud_snapshot_binding import (
     CloudQueryHandle,
     snapshot_identity_for_binding,
@@ -71,7 +71,10 @@ class E1SourceReader:
             raise TypeError("source_api must implement read_source_scope")
         if not callable(getattr(source_api, "resolve_current_node", None)):
             raise TypeError("source_api must implement resolve_current_node")
-        verify_snapshot_binding(pinned_snapshot, consumer="E1SourceReader")
+        if type(pinned_snapshot) is CloudQueryHandle:
+            verify_snapshot_binding(pinned_snapshot, consumer="E1SourceReader")
+        else:
+            require_pinned_snapshot(pinned_snapshot, consumer="E1SourceReader")
         if not callable(getattr(token_counter, "count", None)):
             raise TypeError("token_counter must implement TokenCounterProtocol.count")
         self._source_api = source_api
@@ -99,7 +102,7 @@ class E1SourceReader:
             return
         if not isinstance(snapshot, SnapshotRef):
             raise TypeError("snapshot must be a SnapshotRef or exact CloudQueryHandle")
-        if snapshot != self._snapshot_identity:
+        if snapshot != self._pinned.ref:
             raise SourceReaderContractError(
                 "Requested SnapshotRef differs from the SourceReader's pinned snapshot",
                 code="snapshot_mismatch",
@@ -107,7 +110,10 @@ class E1SourceReader:
 
     def _verify_pinned_snapshot(self) -> None:
         try:
-            verify_snapshot_binding(self._pinned, consumer="E1SourceReader")
+            if type(self._pinned) is CloudQueryHandle:
+                verify_snapshot_binding(self._pinned, consumer="E1SourceReader")
+            else:
+                self._pinned.verify_current()
         except SnapshotBindingError as exc:
             raise SourceReaderContractError(
                 "Pinned snapshot changed after binding; source read rejected",

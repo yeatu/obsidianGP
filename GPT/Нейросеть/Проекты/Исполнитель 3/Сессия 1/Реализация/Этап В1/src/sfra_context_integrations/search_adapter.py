@@ -15,7 +15,7 @@ from sfra_context_builder.models import (
     SnapshotIdentity,
 )
 
-from .snapshot import PinnedSnapshot, SnapshotBindingError
+from .snapshot import PinnedSnapshot, SnapshotBindingError, require_pinned_snapshot
 from .cloud_snapshot_binding import (
     CloudQueryHandle,
     snapshot_identity_for_binding,
@@ -130,7 +130,10 @@ class E2SearchAdapter:
     ) -> None:
         if isinstance(search_limit, bool) or not isinstance(search_limit, int) or not 1 <= search_limit <= 500:
             raise ValueError("search_limit must be between 1 and 500")
-        verify_snapshot_binding(pinned_snapshot, consumer="E2SearchAdapter")
+        if type(pinned_snapshot) is CloudQueryHandle:
+            verify_snapshot_binding(pinned_snapshot, consumer="E2SearchAdapter")
+        else:
+            require_pinned_snapshot(pinned_snapshot, consumer="E2SearchAdapter")
         if type(pinned_snapshot) is CloudQueryHandle and (
             getattr(source_reader, "pinned_snapshot", None) is not pinned_snapshot
         ):
@@ -157,7 +160,10 @@ class E2SearchAdapter:
 
     def _verify_pinned_snapshot(self) -> None:
         try:
-            verify_snapshot_binding(self._snapshot, consumer="E2SearchAdapter")
+            if type(self._snapshot) is CloudQueryHandle:
+                verify_snapshot_binding(self._snapshot, consumer="E2SearchAdapter")
+            else:
+                self._snapshot.verify_current()
         except SnapshotBindingError as exc:
             raise SearchAdapterError(
                 "Pinned snapshot changed after binding; search rejected",
@@ -272,7 +278,7 @@ class E2SearchAdapter:
                 source_response = self._source_reader.read_node(
                     node_id,
                     expected_hash,
-                    self._snapshot_identity,
+                    self._snapshot if type(self._snapshot) is CloudQueryHandle else self._snapshot.ref,
                 )
             except Exception as exc:
                 source_rejections += 1

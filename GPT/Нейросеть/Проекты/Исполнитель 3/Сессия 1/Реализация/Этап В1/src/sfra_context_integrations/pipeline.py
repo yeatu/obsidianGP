@@ -11,7 +11,7 @@ from sfra_context_builder.models import DependencyResolver, SearchRequest, Snaps
 
 from .dependency_resolver import E1DependencyResolver
 from .search_adapter import E2SearchAdapter, SearchAdapterResult
-from .snapshot import PinnedSnapshot
+from .snapshot import PinnedSnapshot, require_pinned_snapshot
 from .cloud_snapshot_binding import (
     CloudQueryHandle,
     snapshot_identity_for_binding,
@@ -48,7 +48,10 @@ class ContextIntegrationPipeline:
         source_reader: E1SourceReader,
         dependency_resolver: DependencyResolver | None = None,
     ) -> None:
-        verify_snapshot_binding(pinned_snapshot, consumer="ContextIntegrationPipeline")
+        if type(pinned_snapshot) is CloudQueryHandle:
+            verify_snapshot_binding(pinned_snapshot, consumer="ContextIntegrationPipeline")
+        else:
+            require_pinned_snapshot(pinned_snapshot, consumer="ContextIntegrationPipeline")
         if type(pinned_snapshot) is CloudQueryHandle:
             if search_adapter.pinned_snapshot is not pinned_snapshot:
                 raise ValueError("SearchAdapter and pipeline must share the same CloudQueryHandle instance")
@@ -80,6 +83,12 @@ class ContextIntegrationPipeline:
             else E1DependencyResolver(source_reader)
         )
 
+    def _verify_snapshot_binding(self) -> None:
+        if type(self._pinned) is CloudQueryHandle:
+            verify_snapshot_binding(self._pinned, consumer="ContextIntegrationPipeline")
+        else:
+            self._pinned.verify_current()
+
     def run(
         self,
         request: SearchRequest,
@@ -89,14 +98,14 @@ class ContextIntegrationPipeline:
         if not isinstance(request, SearchRequest):
             raise TypeError("request must be a SearchRequest")
 
-        verify_snapshot_binding(self._pinned, consumer="ContextIntegrationPipeline")
+        self._verify_snapshot_binding()
         begin_request = getattr(self._dependency_resolver, "begin_request", None)
         if callable(begin_request):
             begin_request()
 
         search_result = self._search.search(request)
         verify_snapshot_binding(self._pinned, consumer="ContextIntegrationPipeline")
-        snapshot = self._snapshot_identity
+        snapshot = self._pinned if type(self._pinned) is CloudQueryHandle else self._pinned.ref
         pack = self._builder.build(
             request,
             search_result.batch,
