@@ -70,12 +70,12 @@ class MaterializedE1PublicAPI:
         return result
 
     def read_source_scope(
-        self, db_path, node_id, expected_hash, *, scope, snapshot_id
+        self, db_path, vault_root, node_id, expected_hash, *, scope, snapshot_id
     ):
         self.scope_calls += 1
         result = read_source_scope(
             db_path,
-            self.handle.source_root,
+            vault_root,
             node_id,
             expected_hash,
             scope=scope,
@@ -240,8 +240,8 @@ def test_active_pointer_change_before_worker_invocation_is_rejected(tmp_path):
     assert status.error_code == "snapshot_mismatch"
     assert status.snapshot_id == context.ref.snapshot_id
     assert status.result is None
-    assert api.resolve_calls == []
-    assert api.scope_calls == []
+    assert api.resolve_calls == 0
+    assert api.scope_calls == 0
 
 
 def test_active_pointer_change_during_e2_search_fails_without_rebinding(tmp_path):
