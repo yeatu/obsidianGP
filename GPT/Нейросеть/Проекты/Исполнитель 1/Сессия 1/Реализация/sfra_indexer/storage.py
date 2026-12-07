@@ -328,7 +328,12 @@ def save_parsed_document(
     source_identity: str | None = None,
     fresh_index: bool = False,
 ) -> int:
-    """Persist a parsed source version while retaining Node IDs and history."""
+    """Persist one parsed source version while retaining Node IDs and history.
+
+    fresh_index is an explicit assertion from the batch indexer that the
+    database was empty before this source-address-v1 indexing invocation.
+    Direct callers default to the conservative existing-database rejection.
+    """
     if node_id_strategy not in {"incremental-uuid4-v1", "source-address-v1"}:
         raise ValueError("Unsupported E1 Node ID strategy")
     if node_id_strategy == "source-address-v1":
