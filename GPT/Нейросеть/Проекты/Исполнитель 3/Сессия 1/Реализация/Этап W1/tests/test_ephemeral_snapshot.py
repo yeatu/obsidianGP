@@ -918,3 +918,174 @@ def test_w1_search_result_can_be_read_from_a_fresh_runner_snapshot(tmp_path: Pat
     assert _git(checkout, "status", "--porcelain", "--untracked-files=all") == ""
     assert _git(search_composition.snapshot_build.sidecar_root, "status", "--porcelain", "--untracked-files=all") == ""
     assert _git(read_composition.snapshot_build.sidecar_root, "status", "--porcelain", "--untracked-files=all") == ""
+
+
+class _FakeGitHubRESTClient:
+    """In-memory GitHub REST shape for the production adapter ports."""
+
+    def __init__(self):
+        self.issues = {}
+        self.by_issue = {}
+        self.issue_reads = []
+        self.comment_reads = []
+        self.comment_writes = []
+
+    def set_issue(self, issue):
+        self.issues[issue["number"]] = issue
+
+    def get_issue(self, issue_number):
+        self.issue_reads.append(issue_number)
+        return dict(self.issues[issue_number])
+
+    def list_comments(self, issue_number):
+        self.comment_reads.append(issue_number)
+        return list(self.by_issue.get(issue_number, ()))
+
+    def create_comment(self, issue_number, body):
+        record = {
+            "body": body,
+            "user": {"login": "github-actions[bot]", "id": 41898282, "type": "Bot"},
+        }
+        self.by_issue.setdefault(issue_number, []).append(record)
+        self.comment_writes.append((issue_number, body))
+
+
+def _fake_rest_issue(issue):
+    return {
+        "number": issue.number,
+        "title": issue.title,
+        "body": issue.body,
+        "user": {"login": issue.author_login},
+    }
+
+
+def test_github_rest_ports_compose_real_sfra_search_and_cross_runner_read(tmp_path: Path):
+    from sfra_web_adapter import handle_github_issue_opened_event
+
+    worker_sha = "a" * 40
+    checkout, source, source_sha = _source_checkout(tmp_path)
+    client = _FakeGitHubRESTClient()
+
+    search_issue, search_event = _synthetic_issue_record(
+        901,
+        "search_vault",
+        {"query": "Синтетическая запись для проверки", "budget_tokens": 3000},
+        "a9d6d108-b1e0-4a77-9b1b-779a3c8c0c01",
+    )
+    client.set_issue(_fake_rest_issue(search_issue))
+    search_execution = handle_github_issue_opened_event(
+        client=client,
+        payload=search_event,
+        event_name="issues",
+        action="opened",
+        vault_git_root=str(checkout),
+        vault_root=str(source),
+        workspace_root=str(tmp_path / "github-runner-search"),
+        source_commit_sha=source_sha,
+        workflow_run_id="synthetic-github-search",
+        worker_commit_sha=worker_sha,
+    )
+
+    assert search_execution.outcome == "COMPLETED"
+    assert search_execution.source_commit_sha == source_sha
+    assert client.issue_reads == [901]
+    assert len(client.by_issue[901]) == 2
+    search_comment = str(client.by_issue[901][-1]["body"])
+    assert "SFRA transport status v2" in search_comment
+    assert '"transport_status":"COMPLETED"' in search_comment
+    search_projection = _source_projection_from_comment(search_comment)
+    assert search_projection["snapshot_id"] == search_execution.snapshot_id
+    assert search_projection["source_revision"] == {
+        "kind": "git_commit",
+        "commit_sha": source_sha,
+    }
+    assert search_projection["items"]
+    candidate = search_projection["items"][0]
+    assert candidate["node_id"].startswith("node_")
+    assert candidate["content_hash"].startswith("sha256:")
+    assert candidate["raw_text"] == "> [!note] Состояние\n> Синтетическая запись для проверки.\n"
+
+    # A second independent runner reads the exact logical address returned by A.
+    read_issue, read_event = _synthetic_issue_record(
+        902,
+        "read_source",
+        {
+            "node_id": candidate["node_id"],
+            "expected_hash": candidate["content_hash"],
+            "scope": "node",
+        },
+        "b7cbd31d-cd15-4a38-8c68-9be3b3188a3e",
+    )
+    client.set_issue(_fake_rest_issue(read_issue))
+    read_execution = handle_github_issue_opened_event(
+        client=client,
+        payload=read_event,
+        event_name="issues",
+        action="opened",
+        vault_git_root=str(checkout),
+        vault_root=str(source),
+        workspace_root=str(tmp_path / "github-runner-read"),
+        source_commit_sha=source_sha,
+        workflow_run_id="synthetic-github-read",
+        worker_commit_sha=worker_sha,
+    )
+
+    assert read_execution.outcome == "COMPLETED"
+    assert read_execution.source_commit_sha == source_sha
+    assert read_execution.snapshot_id != search_execution.snapshot_id
+    assert client.issue_reads == [901, 902]
+    assert len(client.by_issue[902]) == 2
+    read_comment = str(client.by_issue[902][-1]["body"])
+    assert "SFRA transport status v2" in read_comment
+    assert '"transport_status":"COMPLETED"' in read_comment
+    read_projection = _source_projection_from_comment(read_comment)
+    assert read_projection["snapshot_id"] == read_execution.snapshot_id
+    assert read_projection["snapshot_id"] != search_projection["snapshot_id"]
+    assert read_projection["source_revision"] == search_projection["source_revision"]
+    assert read_projection["items"][0]["node_id"] == candidate["node_id"]
+    assert read_projection["items"][0]["content_hash"] == candidate["content_hash"]
+    assert read_projection["items"][0]["raw_text"] == candidate["raw_text"]
+    assert len(read_comment.encode("utf-8")) <= 60 * 1024
+
+    assert len(client.comment_writes) == 4
+    assert all(len(body.encode("utf-8")) <= 60 * 1024 for _, body in client.comment_writes)
+    assert _git(checkout, "status", "--porcelain", "--untracked-files=all") == ""
+    assert _git(tmp_path / "github-runner-search" / "sidecar", "status", "--porcelain", "--untracked-files=all") == ""
+    assert _git(tmp_path / "github-runner-read" / "sidecar", "status", "--porcelain", "--untracked-files=all") == ""
+
+
+def test_github_rest_composition_rejects_unauthorised_event_before_indexing(tmp_path: Path):
+    from sfra_web_adapter import EventRejection, handle_github_issue_opened_event
+
+    worker_sha = "b" * 40
+    checkout, source, source_sha = _source_checkout(tmp_path)
+    issue, event = _synthetic_issue_record(
+        903,
+        "search_vault",
+        {"query": "Синтетическая запись для проверки", "budget_tokens": 3000},
+        "c9d6d108-b1e0-4a77-9b1b-779a3c8c0c01",
+    )
+    event["sender"] = {"login": "not-the-owner"}
+    client = _FakeGitHubRESTClient()
+    client.set_issue(_fake_rest_issue(issue))
+    workspace = tmp_path / "unauthorised-runner"
+
+    with pytest.raises(EventRejection, match="sender_not_allowed"):
+        handle_github_issue_opened_event(
+            client=client,
+            payload=event,
+            event_name="issues",
+            action="opened",
+            vault_git_root=str(checkout),
+            vault_root=str(source),
+            workspace_root=str(workspace),
+            source_commit_sha=source_sha,
+            workflow_run_id="synthetic-github-unauthorised",
+            worker_commit_sha=worker_sha,
+        )
+
+    assert client.issue_reads == []
+    assert client.comment_reads == []
+    assert client.comment_writes == []
+    assert not workspace.exists()
+    assert _git(checkout, "status", "--porcelain", "--untracked-files=all") == ""
