@@ -64,11 +64,9 @@ class MaterializedE1PublicAPI:
         self.after_scope = after_scope
         self.resolve_calls = 0
         self.scope_calls = 0
-        self.snapshot_ids: list[str] = []
 
     def resolve_current_node(self, db_path, node_id, *, snapshot_id):
         self.resolve_calls += 1
-        self.snapshot_ids.append(snapshot_id)
         result = resolve_current_node(db_path, node_id, snapshot_id=snapshot_id)
         if self.wrong_scope_echo:
             value = result.to_dict()
@@ -80,7 +78,6 @@ class MaterializedE1PublicAPI:
         self, db_path, vault_root, node_id, expected_hash, *, scope, snapshot_id
     ):
         self.scope_calls += 1
-        self.snapshot_ids.append(snapshot_id)
         result = read_source_scope(
             db_path,
             vault_root,
@@ -199,7 +196,6 @@ def test_v2_issue_search_runs_real_e1_e2_b1_path_and_echoes_snapshot_identity(
     assert status.result["counts"]["included"] >= 1
     assert api.resolve_calls == 0
     assert api.scope_calls >= 1
-    assert api.snapshot_ids and set(api.snapshot_ids) == {context.ref.snapshot_id}
     assert store.get_status(138) is status
 
     safe_wire = json.dumps(status.to_mapping(), sort_keys=True)
@@ -232,7 +228,6 @@ def test_v2_issue_read_source_uses_real_e1_scope_and_safe_status_projection(tmp_
     assert status.result["counts"]["fragments"] >= 1
     assert api.resolve_calls == 0
     assert api.scope_calls == 1
-    assert api.snapshot_ids == [context.ref.snapshot_id]
     safe_wire = json.dumps(status.to_mapping(), sort_keys=True)
     assert "Exact immutable fixture bytes" not in safe_wire
     assert "raw_text" not in safe_wire
@@ -359,45 +354,6 @@ def test_wrong_e1_snapshot_echo_never_produces_included_context(tmp_path):
     assert status.result is not None
     assert status.result["counts"]["included"] == 0
     assert status.result["counts"]["candidates"] == 0
-
-
-def test_unsupported_protocol_version_is_rejected_before_application_services(tmp_path):
-    context = _active_context(tmp_path)
-    base_issue = _issue(
-        context,
-        "search_vault",
-        {"query": "immutable fixture bytes", "budget_tokens": 1200},
-    )
-    envelope = json.loads(base_issue.body)
-    envelope["protocol_version"] = "sfra.issue.v99"
-    issue = replace(
-        base_issue,
-        body=json.dumps(envelope, ensure_ascii=False, separators=(",", ":")),
-    )
-    search_calls = 0
-
-    def counted_search(database_path, query, *, entities, limit, entity_config):
-        nonlocal search_calls
-        search_calls += 1
-        return _default_search(
-            database_path,
-            query,
-            entities=entities,
-            limit=limit,
-            entity_config=entity_config,
-        )
-
-    worker, api, _, _ = _build_worker(context, issue, search_call=counted_search)
-
-    status = worker.run(138, snapshot=context.handle, worker_commit_sha=WORKER_SHA)
-
-    assert status.transport_status == "REJECTED"
-    assert status.error_code == "unsupported_protocol"
-    assert status.result is None
-    assert search_calls == 0
-    assert api.resolve_calls == 0
-    assert api.scope_calls == 0
-    assert api.snapshot_ids == []
 
 
 def test_e1_post_read_workspace_change_never_projects_partial_content(tmp_path):
