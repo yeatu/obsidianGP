@@ -419,7 +419,7 @@ def test_read_source_builder_publishes_strict_sdk_schema_and_raw_argument_guard(
         arguments["expected_hash"],
         arguments["scope"],
         arguments["snapshot"],
-        arguments["budget_tokens"],
+        arguments.get("budget_tokens"),
         ctx=good_context,
     )
     assert response["status"] == "ok"
@@ -443,7 +443,7 @@ def test_read_source_builder_publishes_strict_sdk_schema_and_raw_argument_guard(
             arguments["expected_hash"],
             arguments["scope"],
             arguments["snapshot"],
-            arguments["budget_tokens"],
+            arguments.get("budget_tokens"),
             ctx=bad_context,
         )
     assert len(reader.calls) == 1
