@@ -1,3 +1,4 @@
+# Exact-head conformance rerun after explicit retired-catalogue assertion.
 name: SFRA V2.2 cloud query-path conformance (synthetic only)
 
 on:
