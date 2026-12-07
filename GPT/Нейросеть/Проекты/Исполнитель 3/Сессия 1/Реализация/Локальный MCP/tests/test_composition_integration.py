@@ -3,7 +3,7 @@ from __future__ import annotations
 from pathlib import Path
 import subprocess
 
-from sfra_context_integrations import SearchVaultService
+from sfra_context_integrations import ReadSourceService, SearchVaultService
 from sfra_indexer import create_state_snapshot, index_vault
 from sfra_mcp_server.composition import build_application_services
 from sfra_mcp_server.config import ServerConfig
@@ -71,6 +71,8 @@ def test_real_fixture_binds_and_composes_one_verified_search_snapshot(
     services = build_application_services(config)
 
     assert isinstance(services.search_vault, SearchVaultService)
+    assert isinstance(services.read_source, ReadSourceService)
+    assert services.read_source.pinned_snapshot == services.snapshot
     assert services.snapshot.vault_commit_sha == vault_sha
     assert services.snapshot.sidecar_commit_sha == run_git(
         sidecar_root, "rev-parse", "HEAD"
