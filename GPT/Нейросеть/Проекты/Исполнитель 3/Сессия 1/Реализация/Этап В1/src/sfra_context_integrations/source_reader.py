@@ -7,9 +7,14 @@ import hashlib
 import re
 from typing import Any
 
-from sfra_context_builder.models import SnapshotRef, TokenCounterProtocol
+from sfra_context_builder.models import SnapshotIdentity, SnapshotRef, TokenCounterProtocol
 
 from .snapshot import PinnedSnapshot, SnapshotBindingError, require_pinned_snapshot
+from .cloud_snapshot_binding import (
+    CloudQueryHandle,
+    snapshot_identity_for_binding,
+    verify_snapshot_binding,
+)
 from .source_protocol import E1PublicSourceAPI
 
 
@@ -59,14 +64,17 @@ class E1SourceReader:
     def __init__(
         self,
         source_api: E1PublicSourceAPI,
-        pinned_snapshot: PinnedSnapshot,
+        pinned_snapshot: PinnedSnapshot | CloudQueryHandle,
         token_counter: TokenCounterProtocol,
     ) -> None:
         if not callable(getattr(source_api, "read_source_scope", None)):
             raise TypeError("source_api must implement read_source_scope")
         if not callable(getattr(source_api, "resolve_current_node", None)):
             raise TypeError("source_api must implement resolve_current_node")
-        require_pinned_snapshot(pinned_snapshot, consumer="E1SourceReader")
+        if type(pinned_snapshot) is CloudQueryHandle:
+            verify_snapshot_binding(pinned_snapshot, consumer="E1SourceReader")
+        else:
+            require_pinned_snapshot(pinned_snapshot, consumer="E1SourceReader")
         if not callable(getattr(token_counter, "count", None)):
             raise TypeError("token_counter must implement TokenCounterProtocol.count")
         self._source_api = source_api
@@ -75,14 +83,27 @@ class E1SourceReader:
         # Reject an invalid/stale binding while constructing the reader, before
         # any caller can trigger an E1 address or source read.
         self._verify_pinned_snapshot()
+        self._snapshot_identity = (
+            pinned_snapshot
+            if type(pinned_snapshot) is CloudQueryHandle
+            else pinned_snapshot.ref
+        )
 
     @property
-    def pinned_snapshot(self) -> PinnedSnapshot:
+    def pinned_snapshot(self) -> PinnedSnapshot | CloudQueryHandle:
         return self._pinned
 
-    def _check_snapshot(self, snapshot: SnapshotRef) -> None:
+    def _check_snapshot(self, snapshot: SnapshotIdentity) -> None:
+        if type(self._pinned) is CloudQueryHandle:
+            if snapshot is not self._snapshot_identity:
+                raise SourceReaderContractError(
+                    "Requested cloud identity is not the exact handle bound to this SourceReader",
+                    code="snapshot_mismatch",
+                )
+            self._verify_pinned_snapshot()
+            return
         if not isinstance(snapshot, SnapshotRef):
-            raise TypeError("snapshot must be a SnapshotRef")
+            raise TypeError("snapshot must be a SnapshotRef or exact CloudQueryHandle")
         if snapshot != self._pinned.ref:
             raise SourceReaderContractError(
                 "Requested SnapshotRef differs from the SourceReader's pinned snapshot",
@@ -91,7 +112,10 @@ class E1SourceReader:
 
     def _verify_pinned_snapshot(self) -> None:
         try:
-            self._pinned.verify_current()
+            if type(self._pinned) is CloudQueryHandle:
+                verify_snapshot_binding(self._pinned, consumer="E1SourceReader")
+            else:
+                self._pinned.verify_current()
         except SnapshotBindingError as exc:
             raise SourceReaderContractError(
                 "Pinned snapshot changed after binding; source read rejected",
@@ -112,7 +136,7 @@ class E1SourceReader:
     def resolve_current_node(
         self,
         node_id: str,
-        snapshot: SnapshotRef,
+        snapshot: SnapshotIdentity,
     ) -> Mapping[str, Any]:
         """Resolve a current address using E1's CurrentNodeAddress result."""
         _required_text(node_id, "node_id")
@@ -174,7 +198,7 @@ class E1SourceReader:
         node_id: str,
         expected_hash: str,
         scope: str,
-        snapshot: SnapshotRef,
+        snapshot: SnapshotIdentity,
         *,
         budget_tokens: int | None = None,
     ) -> Mapping[str, Any]:
@@ -281,7 +305,7 @@ class E1SourceReader:
         node_id: str,
         expected_hash: str,
         scope: str,
-        snapshot: SnapshotRef,
+        snapshot: SnapshotIdentity,
     ) -> dict[str, Any]:
         """Map E1 SourceScopeResult.to_dict() into E3's role-labelled envelope."""
         anchor = self._mapping(response.get("anchor"), "E1 scope anchor")
@@ -468,7 +492,7 @@ class E1SourceReader:
         self,
         node_id: str,
         expected_hash: str,
-        snapshot: SnapshotRef,
+        snapshot: SnapshotIdentity,
     ) -> Mapping[str, Any]:
         """Adapt exact scope=node into SearchAdapter's source node envelope."""
         response = self.read_scope(node_id, expected_hash, "node", snapshot)
@@ -493,7 +517,7 @@ class E1SourceReader:
         }
 
     @staticmethod
-    def _check_echoed_snapshot(response: Mapping[str, Any], snapshot: SnapshotRef) -> None:
+    def _check_echoed_snapshot(response: Mapping[str, Any], snapshot: SnapshotIdentity) -> None:
         if response.get("snapshot_id") != snapshot.snapshot_id:
             raise SourceReaderContractError(
                 "E1 response snapshot_id does not match the pinned SnapshotRef",

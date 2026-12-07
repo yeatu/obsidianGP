@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 from typing import Any
 
-from sfra_context_builder.models import SnapshotRef
+from sfra_context_builder.models import SnapshotIdentity
 
 from .source_reader import E1SourceReader, SourceReaderContractError
 
@@ -26,6 +26,10 @@ class E1DependencyResolver:
         self._reader = source_reader
         self.diagnostics: list[Mapping[str, Any]] = []
 
+    @property
+    def source_reader(self) -> E1SourceReader:
+        return self._reader
+
     def begin_request(self) -> None:
         """Drop diagnostics from previous pipeline requests."""
         self.diagnostics.clear()
@@ -33,7 +37,7 @@ class E1DependencyResolver:
     def resolve_node(
         self,
         node_id: str,
-        snapshot: SnapshotRef,
+        snapshot: SnapshotIdentity,
     ) -> Mapping[str, Any] | None:
         try:
             response = self._reader.resolve_current_node(node_id, snapshot)

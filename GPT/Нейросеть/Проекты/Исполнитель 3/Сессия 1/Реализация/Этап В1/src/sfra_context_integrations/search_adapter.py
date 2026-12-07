@@ -12,9 +12,15 @@ from sfra_context_builder.models import (
     RetrievalCandidate,
     SearchBatch,
     SearchRequest,
+    SnapshotIdentity,
 )
 
 from .snapshot import PinnedSnapshot, SnapshotBindingError, require_pinned_snapshot
+from .cloud_snapshot_binding import (
+    CloudQueryHandle,
+    snapshot_identity_for_binding,
+    verify_snapshot_binding,
+)
 from .source_protocol import E1NodeReader
 
 
@@ -115,7 +121,7 @@ class E2SearchAdapter:
 
     def __init__(
         self,
-        pinned_snapshot: PinnedSnapshot,
+        pinned_snapshot: PinnedSnapshot | CloudQueryHandle,
         source_reader: E1NodeReader,
         *,
         search_call: SearchCallable | None = None,
@@ -124,16 +130,28 @@ class E2SearchAdapter:
     ) -> None:
         if isinstance(search_limit, bool) or not isinstance(search_limit, int) or not 1 <= search_limit <= 500:
             raise ValueError("search_limit must be between 1 and 500")
-        require_pinned_snapshot(pinned_snapshot, consumer="E2SearchAdapter")
+        if type(pinned_snapshot) is CloudQueryHandle:
+            verify_snapshot_binding(pinned_snapshot, consumer="E2SearchAdapter")
+        else:
+            require_pinned_snapshot(pinned_snapshot, consumer="E2SearchAdapter")
+        if type(pinned_snapshot) is CloudQueryHandle and (
+            getattr(source_reader, "pinned_snapshot", None) is not pinned_snapshot
+        ):
+            raise TypeError("cloud E2SearchAdapter and E1 source reader must share one CloudQueryHandle")
         self._snapshot = pinned_snapshot
         self._source_reader = source_reader
         self._search_call = search_call or _default_search
         self._search_limit = search_limit
         self._entity_config = entity_config
         self._verify_pinned_snapshot()
+        self._snapshot_identity = (
+            pinned_snapshot
+            if type(pinned_snapshot) is CloudQueryHandle
+            else pinned_snapshot.ref
+        )
 
     @property
-    def pinned_snapshot(self) -> PinnedSnapshot:
+    def pinned_snapshot(self) -> PinnedSnapshot | CloudQueryHandle:
         """Expose the immutable snapshot bound to this adapter."""
         return self._snapshot
 
@@ -144,7 +162,10 @@ class E2SearchAdapter:
 
     def _verify_pinned_snapshot(self) -> None:
         try:
-            self._snapshot.verify_current()
+            if type(self._snapshot) is CloudQueryHandle:
+                verify_snapshot_binding(self._snapshot, consumer="E2SearchAdapter")
+            else:
+                self._snapshot.verify_current()
         except SnapshotBindingError as exc:
             raise SearchAdapterError(
                 "Pinned snapshot changed after binding; search rejected",
@@ -259,7 +280,7 @@ class E2SearchAdapter:
                 source_response = self._source_reader.read_node(
                     node_id,
                     expected_hash,
-                    self._snapshot.ref,
+                    self._snapshot if type(self._snapshot) is CloudQueryHandle else self._snapshot.ref,
                 )
             except Exception as exc:
                 source_rejections += 1
@@ -485,6 +506,7 @@ class E2SearchAdapter:
         if truncated or zone_requested or source_rejections or unsupported_facets:
             complete = False
 
+        self._verify_pinned_snapshot()
         return SearchAdapterResult(
             batch=SearchBatch(
                 complete=complete,
