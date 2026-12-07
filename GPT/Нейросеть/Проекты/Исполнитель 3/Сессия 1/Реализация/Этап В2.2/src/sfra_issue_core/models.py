@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal, Mapping, Protocol
 
 if TYPE_CHECKING:
-    from .status import TransportStatusV2
+    from .status import TransportStatusV2, TransportStatusV3
 
 Operation = Literal["search_vault", "read_source"]
 
@@ -38,6 +38,8 @@ class ParsedIssueRequest:
     operation: Operation
     payload: Mapping[str, object]
     request_body_sha256: str
+    snapshot_schema_version: int | None = None
+    snapshot_id: str | None = None
 
 
 class IssueRequestError(ValueError):
@@ -70,6 +72,6 @@ class TransportStatusStorePort(Protocol):
         """Atomically bind the first body digest and return the immutable baseline."""
         ...
 
-    def put_status(self, status: TransportStatusV2) -> None:
+    def put_status(self, status: TransportStatusV2 | TransportStatusV3) -> None:
         """Store a typed, source-content-free transport status."""
         ...
