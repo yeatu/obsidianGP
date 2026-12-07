@@ -238,7 +238,7 @@ def test_different_issue_deliveries_can_build_independent_compositions_concurren
 
     def build(**kwargs):
         with lock:
-            builds.append(kwargs["vault_root"])
+            builds.append(kwargs["workspace_root"])
         # Both synthetic invocations must be able to enter their own build at
         # the same time; there is deliberately no shared composition object.
         barrier.wait()
@@ -259,7 +259,7 @@ def test_different_issue_deliveries_can_build_independent_compositions_concurren
 
     assert first.outcome == second.outcome == "COMPLETED"
     assert len(builds) == 2
-    assert len(set(builds)) == 1  # same synthetic checkout, separate runner workspaces
+    assert len(set(builds)) == 2  # each Issue gets its own runner workspace
     for issue_number, client in clients.items():
         assert client.issue_reads == 1
         markers = authenticated_markers(issue_number, client.comments)
