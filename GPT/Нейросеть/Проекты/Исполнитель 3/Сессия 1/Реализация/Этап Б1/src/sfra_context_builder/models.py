@@ -114,11 +114,23 @@ class SnapshotRef:
         )
 
 
+class SnapshotIdentity(Protocol):
+    """Minimal transport-neutral identity propagated by B1.
+
+    Structural conformance is a typing seam only. It is not proof that a
+    snapshot has been verified or is safe to read.
+    """
+
+    @property
+    def snapshot_id(self) -> str:
+        ...
+
+
 class DependencyResolver(Protocol):
     def resolve_node(
         self,
         node_id: str,
-        snapshot: SnapshotRef,
+        snapshot: SnapshotIdentity,
     ) -> Mapping[str, Any] | None:
         """Return a complete normalized candidate from the exact pinned snapshot."""
         ...

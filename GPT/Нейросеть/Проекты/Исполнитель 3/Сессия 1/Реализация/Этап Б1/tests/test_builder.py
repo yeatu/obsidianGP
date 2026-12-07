@@ -4,6 +4,7 @@ import hashlib
 import json
 
 from sfra_context_builder.validation import validate_context_pack
+from sfra_context_builder import SnapshotIdentity
 from conftest import make_batch, make_candidate, make_request
 
 
@@ -334,3 +335,35 @@ def test_truncated_flag_prevents_claiming_complete_search(builder):
     assert pack["search_complete"] is False
     assert pack["status"] == "partial"
     assert "SearchBatch.complete=false" in pack["Coverage"][0]["diagnostic_note"]
+
+
+def test_context_builder_preserves_v2_snapshot_identity_for_dependency_resolution(builder):
+    class V2SnapshotIdentity:
+        snapshot_id = "cloud-snapshot:v2:" + "b" * 64
+
+    class Resolver:
+        def __init__(self):
+            self.seen_snapshot = None
+            self.calls = []
+
+        def resolve_node(self, node_id, snapshot):
+            self.seen_snapshot = snapshot
+            self.calls.append(node_id)
+            return make_candidate("B", "node B") if node_id == "B" else None
+
+    snapshot = V2SnapshotIdentity()
+    resolver = Resolver()
+    parent = make_candidate("A", "node A", required_with=["B"])
+
+    pack = builder.build(
+        make_request(),
+        make_batch(parent),
+        dependency_resolver=resolver,
+        snapshot=snapshot,
+    )
+
+    assert isinstance(snapshot, SnapshotIdentity)
+    assert resolver.seen_snapshot is snapshot
+    assert resolver.seen_snapshot.snapshot_id == snapshot.snapshot_id
+    assert resolver.calls == ["B"]
+    assert {item["node_id"] for item in pack["Included"]} == {"A", "B"}
