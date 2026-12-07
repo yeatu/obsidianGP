@@ -408,5 +408,7 @@ if __name__ == "__main__":
                 payload["cause_type"] = type(cause).__name__
                 if type(cause).__name__ == "IntegrityError":
                     payload["constraint"] = str(cause)
+                elif type(cause).__name__ == "ValueError":
+                    payload["cause_message"] = str(cause)
         print(json.dumps(payload, ensure_ascii=False))
         raise SystemExit(1)
