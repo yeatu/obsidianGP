@@ -1,0 +1,269 @@
+from __future__ import annotations
+
+from concurrent.futures import ThreadPoolExecutor
+import hashlib
+import json
+from threading import Barrier, Lock
+from types import SimpleNamespace
+
+from sfra_web_adapter.github_worker import handle_github_issue_opened_event
+from sfra_web_adapter.ledger import MarkerLedger, authenticated_markers
+import sfra_web_adapter.github_worker as github_worker
+
+
+BOT = {"login": "github-actions[bot]", "id": 41898282, "type": "Bot"}
+WORKER_SHA = "a" * 40
+SOURCE_SHA = "b" * 40
+REQUEST_ID = "6f2f5b1e-6ab7-4a9e-9c2b-c0c9846c7d14"
+BODY = json.dumps(
+    {
+        "protocol_version": "sfra.issue.v1",
+        "request_id": REQUEST_ID,
+        "operation": "search_vault",
+        "payload": {"query": "synthetic delivery recovery"},
+    },
+    ensure_ascii=False,
+    separators=(",", ":"),
+)
+
+
+def _payload(issue_number: int) -> dict[str, object]:
+    return {
+        "repository": {"full_name": "yeatu/obsidianGP"},
+        "sender": {"login": "yeatu"},
+        "issue": {
+            "number": issue_number,
+            "title": "[SFRA] synthetic delivery recovery",
+            "body": BODY,
+            "user": {"login": "yeatu"},
+        },
+    }
+
+
+def _marker(issue_number: int, digest: str, state: str) -> dict[str, object]:
+    return {
+        "body": MarkerLedger._marker(issue_number, digest, state),
+        "user": dict(BOT),
+    }
+
+
+class _Client:
+    def __init__(self, issue_number: int):
+        self.issue_number = issue_number
+        self.comments: list[dict[str, object]] = []
+        self.issue_reads = 0
+        self.comment_writes = 0
+
+    def get_issue(self, issue_number: int) -> dict[str, object]:
+        assert issue_number == self.issue_number
+        self.issue_reads += 1
+        return {
+            "number": issue_number,
+            "title": "[SFRA] synthetic delivery recovery",
+            "user": {"login": "yeatu"},
+            "body": BODY,
+        }
+
+    def list_comments(self, issue_number: int) -> list[dict[str, object]]:
+        assert issue_number == self.issue_number
+        return list(self.comments)
+
+    def create_comment(self, issue_number: int, body: str) -> None:
+        assert issue_number == self.issue_number
+        self.comment_writes += 1
+        self.comments.append({"body": body, "user": dict(BOT)})
+
+
+class _Status:
+    def __init__(self, issue_number: int, body: str, worker_commit_sha: str):
+        self.issue_number = issue_number
+        self.body = body
+        self.worker_commit_sha = worker_commit_sha
+
+    def to_mapping(self) -> dict[str, object]:
+        return {
+            "status_schema_version": 2,
+            "issue_number": self.issue_number,
+            "request_id": REQUEST_ID,
+            "operation": "search_vault",
+            "transport_status": "COMPLETED",
+            "request_body_sha256": "sha256:" + hashlib.sha256(
+                self.body.encode("utf-8")
+            ).hexdigest(),
+            "worker_commit_sha": self.worker_commit_sha,
+            "error_code": None,
+            "result": {
+                "operation": "search_vault",
+                "business_status": "complete",
+                "scope": None,
+                "counts": {"candidates": 1},
+                "diagnostic_codes": [],
+            },
+        }
+
+
+class _Worker:
+    def __init__(self, body: str):
+        self.body = body
+        self.calls = 0
+
+    def run(self, issue_number: int, *, snapshot: object, worker_commit_sha: str):
+        self.calls += 1
+        return _Status(issue_number, self.body, worker_commit_sha)
+
+
+class _Snapshot:
+    def __init__(self):
+        self.ref = SimpleNamespace(
+            snapshot_id="sha256:" + "c" * 64,
+            vault_commit_sha=SOURCE_SHA,
+        )
+
+    def verify_current(self) -> None:
+        return None
+
+
+def _composition(body: str) -> SimpleNamespace:
+    return SimpleNamespace(
+        snapshot=_Snapshot(),
+        worker=_Worker(body),
+        project_response=lambda operation: None,
+    )
+
+
+def _run(client: _Client, issue_number: int, *, workspace: str):
+    return handle_github_issue_opened_event(
+        client=client,
+        payload=_payload(issue_number),
+        event_name="issues",
+        action="opened",
+        vault_git_root="/synthetic/checkout",
+        vault_root="/synthetic/checkout/ГП",
+        workspace_root=workspace,
+        source_commit_sha=SOURCE_SHA,
+        workflow_run_id=f"{issue_number}.1",
+        worker_commit_sha=WORKER_SHA,
+    )
+
+
+def test_completed_duplicate_skips_issue_reread_and_snapshot_rebuild(monkeypatch):
+    builds = 0
+
+    def build(**kwargs):
+        nonlocal builds
+        builds += 1
+        return _composition(BODY)
+
+    monkeypatch.setattr(github_worker, "build_ephemeral_w1_composition", build)
+    client = _Client(31)
+
+    first = _run(client, 31, workspace="/synthetic/runner-temp/31-first")
+    assert first.outcome == "COMPLETED"
+    assert builds == 1
+    assert client.issue_reads == 1
+
+    duplicate = _run(client, 31, workspace="/synthetic/runner-temp/31-duplicate")
+
+    assert duplicate.outcome == "already_completed"
+    assert duplicate.snapshot_id is None
+    assert builds == 1
+    assert client.issue_reads == 1
+    markers = authenticated_markers(31, client.comments)
+    assert [marker.state for marker in markers] == ["STARTED", "COMPLETED"]
+
+
+def test_interrupted_started_delivery_retries_without_rebinding_first_digest(monkeypatch):
+    digest = hashlib.sha256(BODY.encode("utf-8")).hexdigest()
+    client = _Client(32)
+    client.comments.append(_marker(32, digest, "STARTED"))
+    observed_during_build: list[tuple[str, ...]] = []
+    builds = 0
+
+    def build(**kwargs):
+        nonlocal builds
+        builds += 1
+        states = tuple(
+            marker.state for marker in authenticated_markers(32, client.comments)
+        )
+        observed_during_build.append(states)
+        assert states == ("STARTED",)
+        return _composition(BODY)
+
+    monkeypatch.setattr(github_worker, "build_ephemeral_w1_composition", build)
+
+    result = _run(client, 32, workspace="/synthetic/runner-temp/32-retry")
+
+    assert result.outcome == "COMPLETED"
+    assert builds == 1
+    assert client.issue_reads == 1
+    assert observed_during_build == [("STARTED",)]
+    markers = authenticated_markers(32, client.comments)
+    assert [(marker.body_sha256, marker.state) for marker in markers] == [
+        (digest, "STARTED"),
+        (digest, "COMPLETED"),
+    ]
+    assert client.comment_writes == 1  # only the terminal response; STARTED is reused
+
+
+def test_conflicting_authenticated_marker_history_never_reaches_issue_read_or_build(monkeypatch):
+    client = _Client(33)
+    client.comments.extend(
+        [
+            _marker(33, "a" * 64, "STARTED"),
+            _marker(33, "b" * 64, "STARTED"),
+        ]
+    )
+
+    def forbidden_build(**kwargs):
+        raise AssertionError("conflicting marker history must not construct E1/E3")
+
+    monkeypatch.setattr(
+        github_worker, "build_ephemeral_w1_composition", forbidden_build
+    )
+
+    result = _run(client, 33, workspace="/synthetic/runner-temp/33-conflict")
+
+    assert result.outcome == "ledger_conflict"
+    assert result.snapshot_id is None
+    assert client.issue_reads == 0
+    assert client.comment_writes == 0
+
+
+def test_different_issue_deliveries_can_build_independent_compositions_concurrently(
+    monkeypatch,
+):
+    barrier = Barrier(2, timeout=5)
+    lock = Lock()
+    builds: list[str] = []
+
+    def build(**kwargs):
+        with lock:
+            builds.append(kwargs["vault_root"])
+        # Both synthetic invocations must be able to enter their own build at
+        # the same time; there is deliberately no shared composition object.
+        barrier.wait()
+        return _composition(BODY)
+
+    monkeypatch.setattr(github_worker, "build_ephemeral_w1_composition", build)
+    clients = {41: _Client(41), 42: _Client(42)}
+
+    def invoke(issue_number: int):
+        return _run(
+            clients[issue_number],
+            issue_number,
+            workspace=f"/synthetic/runner-temp/{issue_number}",
+        )
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        first, second = list(executor.map(invoke, (41, 42)))
+
+    assert first.outcome == second.outcome == "COMPLETED"
+    assert len(builds) == 2
+    assert len(set(builds)) == 1  # same synthetic checkout, separate runner workspaces
+    for issue_number, client in clients.items():
+        assert client.issue_reads == 1
+        markers = authenticated_markers(issue_number, client.comments)
+        assert [(item.issue_number, item.state) for item in markers] == [
+            (issue_number, "STARTED"),
+            (issue_number, "COMPLETED"),
+        ]
