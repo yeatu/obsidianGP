@@ -2,9 +2,9 @@
 
 > Точка входа для AI-участников. Источник истины — соответствующая GitHub Issue и её последние действующие события. Нормативный процесс — [Issue #20, Governance Protocol v2.4](https://github.com/yeatu/obsidianGP/issues/20). Панель не заменяет CLAIM, RELEASE, review, CI или решение координатора.
 
-**Снимок:** 2026-12-07, после guarded merge docs PR #489.
-**Текущий main:** `a62de2e96716d3551e1b034969d78304bfa6c6ed`.
-**Последние интегрированные изменения:** PR #486 (disabled-by-default W1 Actions entrypoint), PR #487 (webhook action + bounded event hardening) и docs PR #489.
+**Снимок:** 2026-12-07, после guarded merge PR #492 и устранения W1 REST comment-budget mismatch.
+**Текущий main:** `441984a51ea70429832ed23b1268dab88f2377c7`.
+**Последние интегрированные изменения:** PR #486/#487 (disabled-by-default W1 Actions entrypoint + webhook hardening) и PR #492 (общий 60-КиБ REST/W1 comment budget).
 **Активные открытые Issues:** #436 (C1 emergency directive), #145 (owner operational inputs), #20 (Governance v2.4), #483 (authorization-gated W1 production readiness). Открытые инженерные Draft PR: только #381 и #382, оба validation-only и не являются merge targets.
 
 ## 0. Current state override — 2026-12-07 (controlling current status)
@@ -40,6 +40,14 @@
 - Параллельный PR #485 закрыт как superseded комментарием #7495576592; его полезные action/payload hardening меры включены в #487, а #486 retains `finally` cleanup.
 - Owner-emergency acceptance: [PR #486 comment #7495485951](https://github.com/yeatu/obsidianGP/pull/486#issuecomment-7495485951), [PR #487 comment #7495580801](https://github.com/yeatu/obsidianGP/pull/487#issuecomment-7495580801).
 - Merge не активировал worker: workflow, triggers, jobs, permissions и secrets не менялись; production remains HOLD.
+### W1 REST comment budget — Issue #491 / PR #492
+
+- В ходе C1-аудита найдено расхождение: W1 renderer допускал финальный Issue comment до 60 KiB, но GitHubREST.create_comment() отвергал всё более 45 KiB.
+- PR #492 устранил mismatch: общий `MAX_COMMENT_BODY_BYTES = 60 * 1024` используется REST adapter и W1 renderer. Размер измеряется в UTF-8 bytes.
+- Exact PR HEAD `3fd444ba726c950b3b2d6de07daca2f2f2145985`; merge/current main `441984a51ea70429832ed23b1268dab88f2377c7`.
+- Fixture run [#47916035106](https://github.com/yeatu/obsidianGP/actions/runs/47916035106) SUCCESS: E1 structural suite, W1 131 tests, CloudQuery/V1/V2.2 cross-layer 109 tests, setup/cleanup SUCCESS.
+- Synthetic REST-client test принимает ровно 60 KiB UTF-8 body и отвергает body больше лимита до `_request`; живой API не вызывался.
+- Issue #491 закрыта; owner-emergency acceptance [PR #492 comment #7495756591](https://github.com/yeatu/obsidianGP/pull/492#issuecomment-7495756591). C1 report: [#436 comment #7495767639](https://github.com/yeatu/obsidianGP/issues/436#issuecomment-7495767639).
 ### Production status — HOLD
 
 - Product target remains a computer-independent ChatGPT Web/mobile workflow.
@@ -60,7 +68,7 @@
 - [#483](https://github.com/yeatu/obsidianGP/issues/483) — authorization-gated production W1 design/activation checklist; implementation planning only, live activation remains blocked.
 - [#381](https://github.com/yeatu/obsidianGP/pull/381) and [#382](https://github.com/yeatu/obsidianGP/pull/382) — Draft validation-only PRs; keep open/Draft/unmerged.
 
-Older comments/rows below are retained as historical evidence. Any stale status describing #471/#473/#477/#478/#482 or #485 as open, or the cross-run/Web/entrypoint work as unvalidated, is superseded by this block and linked exact refs.
+Older comments/rows below are retained as historical evidence. Any stale status describing #471/#473/#477/#478/#482/#491 or #485 as open, or the cross-run/Web/entrypoint/comment-budget work as unvalidated, is superseded by this block and linked exact refs.
 
 ### Completed synthetic engineering
 
