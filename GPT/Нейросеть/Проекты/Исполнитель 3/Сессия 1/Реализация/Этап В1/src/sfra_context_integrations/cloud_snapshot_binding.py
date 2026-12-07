@@ -550,7 +550,6 @@ def bind_cloud_query_handle(
     ref = materialized.snapshot_ref
     _verify_active_catalogue(catalogue, ref)
     _validate_materialized_layout(materialized)
-    verify_cloud_snapshot_manifest(ref, materialized.manifest_bytes)
     _verify_outer_bundle(materialized, ref)
     fresh_report = _verify_e1_evidence(materialized, verification_report, ref)
     source_signature, index_signature = _workspace_signature(materialized)

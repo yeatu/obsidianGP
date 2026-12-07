@@ -13,6 +13,7 @@ on:
       - main
     paths:
       - "GPT/Нейросеть/Проекты/Исполнитель 3/Сессия 1/Реализация/Этап В1/tests/test_cloud_snapshot_lifecycle.py"
+      - "GPT/Нейросеть/Проекты/Исполнитель 3/Сессия 1/Реализация/Этап В1/tests/test_cloud_snapshot_binding.py"
       - ".github/workflows/sfra-e3-cloud-lifecycle-tests.yml"
 
 permissions:
