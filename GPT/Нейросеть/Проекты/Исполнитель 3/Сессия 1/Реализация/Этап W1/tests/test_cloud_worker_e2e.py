@@ -22,6 +22,7 @@ from sfra_context_integrations import (
     E2SearchAdapter,
     ReadSourceService,
     SearchVaultService,
+    SourceReaderContractError,
     bind_cloud_query_handle,
 )
 from sfra_context_integrations.cloud_snapshot_bundle import build_prepared_cloud_snapshot_bundle
@@ -219,8 +220,10 @@ class RecordingSearchApplication:
     def __init__(self, service: SearchVaultService) -> None:
         self.service = service
         self.last_result = None
+        self.calls = 0
 
     def search(self, request, *, source_reads=()):
+        self.calls += 1
         self.last_result = self.service.search(request, source_reads=source_reads)
         return self.last_result
 
@@ -397,6 +400,38 @@ def test_cloud_bound_v3_worker_search_then_read_source_through_real_w1_handler(t
     assert read_status["result"]["business_status"] == "ok"
     assert read_status["result"]["counts"]["fragments"] == 1
 
+    # A syntactically valid but different snapshot claim is rejected before
+    # E2 or E1 is invoked, and the V3 rejection remains bound to that exact body.
+    calls_before_rejection = (search_app.calls, api.resolve_calls, api.scope_calls)
+    wrong_snapshot_body = _v2_body(
+        "sha256:" + "f" * 64,
+        "8f2f5b1e-6ab7-4a9e-9c2b-c0c9846c7d16",
+        "read_source",
+        {
+            "node_id": candidate.node_id,
+            "expected_hash": candidate.content_hash,
+            "scope": "node",
+            "budget_tokens": 1200,
+        },
+    )
+    issue_reader.bodies[703] = wrong_snapshot_body
+    rejected_outcome = handle_opened_event(
+        _event(703, wrong_snapshot_body),
+        event_name="issues",
+        action="opened",
+        comments=comments,
+        worker=worker,
+        snapshot=handle,
+        worker_commit_sha=WORKER_SHA,
+    )
+    assert rejected_outcome == "REJECTED"
+    rejected_status = _status_from_comment(comments.items[-1]["body"])
+    assert rejected_status["transport_status"] == "REJECTED"
+    assert rejected_status["error_code"] == "snapshot_mismatch"
+    assert rejected_status["snapshot_id"] == "sha256:" + "f" * 64
+    assert rejected_status["result"] is None
+    assert (search_app.calls, api.resolve_calls, api.scope_calls) == calls_before_rejection
+
     # The W1 transport comment contains safe V3 status only, never the source text.
     rendered_comments = "\n".join(str(item["body"]) for item in comments.items)
     assert SOURCE_TEXT not in rendered_comments
@@ -449,6 +484,18 @@ def test_active_cloud_handle_fails_closed_after_catalogue_switch(tmp_path):
 
     with pytest.raises(CloudQueryBindingError):
         handle.verify_current()
+
+    api = PublicE1SourceAPI()
+    reader = E1SourceReader(api, handle, FixtureTokenCounter())
+    with pytest.raises(SourceReaderContractError):
+        reader.read_scope(
+            "node_00000000-0000-4000-8000-000000000001",
+            "sha256:" + "0" * 64,
+            "node",
+            handle,
+        )
+    assert api.resolve_calls == 0
+    assert api.scope_calls == 0
 
 
 def test_active_cloud_handle_fails_closed_after_materialized_source_tamper(tmp_path):
