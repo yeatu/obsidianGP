@@ -65,7 +65,6 @@ def execute_from_environment(
     repository = _required(environ, "GITHUB_REPOSITORY")
     event_name = _required(environ, "GITHUB_EVENT_NAME")
     event_ref = _required(environ, "GITHUB_REF")
-    action = _required(environ, "GITHUB_EVENT_ACTION")
     source_sha = _required(environ, "GITHUB_SHA")
     event_path_value = _required(environ, "GITHUB_EVENT_PATH")
     workspace_value = _required(environ, "GITHUB_WORKSPACE")
@@ -76,8 +75,8 @@ def execute_from_environment(
 
     if repository != _REPOSITORY:
         raise WorkerEntrypointError("GITHUB_REPOSITORY is not the approved repository")
-    if event_name != "issues" or action != "opened":
-        raise WorkerEntrypointError("Only issues.opened events are supported")
+    if event_name != "issues":
+        raise WorkerEntrypointError("Only issues events are supported")
     if event_ref != "refs/heads/main":
         raise WorkerEntrypointError("GITHUB_REF must identify the approved default branch main")
     if _SHA_RE.fullmatch(source_sha) is None:
@@ -98,9 +97,13 @@ def execute_from_environment(
         raise WorkerEntrypointError("GitHub event payload is not valid bounded UTF-8 JSON") from exc
     if not isinstance(payload, Mapping):
         raise WorkerEntrypointError("GitHub event payload must be a JSON object")
+    action = payload.get("action")
+    if not isinstance(action, str):
+        raise WorkerEntrypointError("GitHub event payload action is missing or malformed")
 
-    # Reject unauthorised/unsupported events before creating a REST client or
-    # allowing the source checkout to be indexed.
+    # The issues action is part of the webhook payload; GitHub does not list a
+    # GITHUB_EVENT_ACTION default environment variable. Reject unsupported
+    # actions before creating a REST client or indexing the source.
     parse_opened_issue_event(payload, event_name=event_name, action=action)
 
     workspace = Path(workspace_value).expanduser()
