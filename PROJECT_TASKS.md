@@ -2,12 +2,39 @@
 
 > Точка входа для AI-участников. Источник истины — соответствующая GitHub Issue и её последние действующие события. Нормативный процесс — [Issue #20, Governance Protocol v2.4](https://github.com/yeatu/obsidianGP/issues/20). Панель не заменяет CLAIM, RELEASE, review, CI или решение координатора.
 
-**Снимок:** 2026-12-07, после интеграции W1 preflight PR #495/#496; docs sync PR #497.
-**Последний code-bearing main:** `c0ee7b966249613563f14d4a13837d0547c05ec4` (merge PR #496). Live `refs/heads/main` может быть новее из-за docs-only PR; точный текущий SHA следует читать из GitHub.
-**Последние интегрированные изменения:** PR #495 (marker-ledger preflight before E1/E3) и PR #496 (current Issue body preflight before E1/E3), поверх PR #486/#487 disabled-by-default entrypoint и PR #492 общего 60-КиБ REST/W1 comment budget.
+**Снимок:** 2026-12-08, после PR #501/#502/#503 и hosted two-slot scheduler proof.
+**Текущий `main`:** `7ac8236442b5243546900d1cda94761b092ff387` (PR #503 merge). Точный live SHA следует перепроверять в GitHub перед каждой интеграцией.
+**Последние W1 изменения:** PR #501 — synthetic hosted scheduler probe; PR #502 — bounded per-Issue `queue: max`; PR #503 — credential-free modulo-two admission and two worker slots. Предыдущие PR #495/#496 preflight, #498 dormant worker, #499 recovery tests и #500 failure cleanup входят в текущий main.
 **Активные открытые Issues:** #436 (C1 emergency directive), #145 (owner operational inputs), #20 (Governance v2.4), #483 (authorization-gated W1 production readiness). Открытые инженерные Draft PR: только #381 и #382, оба validation-only и не являются merge targets.
 
-## 0. Current state override — 2026-12-07 (controlling current status)
+
+## 0. Current state override — 2026-12-08 (controlling current status)
+
+### Dedicated W1 worker and hosted scheduler — PRs #498–#503
+
+- Current `main`: `7ac8236442b5243546900d1cda94761b092ff387`.
+- PR #498 merged the dedicated `.github/workflows/sfra-w1-issue-worker.yml`: `issues.opened` only, workflow `permissions: {}`, guarded worker job with `contents: read` + `issues: write`, exact event-SHA checkout, sparse `ГП/` + runtime scope, default-off behind `vars.SFRA_W1_PRODUCTION_ENABLED == '1'`.
+- PR #499 added synthetic delivery recovery tests (duplicate COMPLETED skip, interrupted STARTED retry, conflicting markers fail-closed, distinct-Issue isolation); exact CI #47931072998 SUCCESS (140 W1 / 109 cross-layer).
+- PR #500 added cleanup tests for partial workspace failures during snapshot build and worker execution; exact CI #47931534116 SUCCESS (142 W1 / 109 cross-layer).
+- PR #501 added a synthetic-only hosted scheduler probe. Exact fixture CI #47934371603 SUCCESS; initial hosted probe #47934545661 SUCCESS, 5/5.
+- PR #502 added `queue: max` to per-Issue workflow concurrency; up to 100 pending per concurrency group, overflow canceled by GitHub. Exact fixture CI #47935095585 SUCCESS (143 W1 / 109 cross-layer).
+- PR #503 added a credential-free admission job mapping Issue number modulo 2 to one of two job-level worker slots. Admission has `permissions: {}` and no checkout/token/source access. Worker-slot concurrency caps active W1 indexers at two. Exact fixture CI #47935729691 SUCCESS (143 W1 / 109 cross-layer).
+- Hosted two-slot probe #47935904930 SUCCESS, 5/5: distinct slots overlapped about 39.7 seconds; three slot-0 jobs serialized with no interval overlap; no job was canceled or replaced.
+- C1 current-main audit and OWNER_EMERGENCY_ACCEPTANCE under #436: [#436 comment #7498961737](https://github.com/yeatu/obsidianGP/issues/436#issuecomment-7498961737). This is an owner-authorized emergency waiver of ordinary A review for this bounded synthetic/dormant scope, not an independent A verdict.
+- Gate report and residual production conditions: [#483 comment #7498970932](https://github.com/yeatu/obsidianGP/issues/483#issuecomment-7498970932).
+
+### Production status — HOLD
+
+- The dedicated worker workflow now exists and has a live `issues.opened` trigger, but remains dormant/default-off. `SFRA_W1_PRODUCTION_ENABLED` has not been created or enabled by this work.
+- The worker has not processed a real SFRA Issue. No production `ГП/` content has been read or indexed; no live response comment, production snapshot, SQLite/sidecar or catalogue activation was performed.
+- The W1 fixture workflow remains separate: PR/manual tests, `contents: read`, `persist-credentials: false`; it does not invoke the production worker.
+- The narrow `[SFRA-BRIDGE-TEST]` smoke workflow remains transport-only and is not W1. The fail-closed `sfra-state-persistence.yml` stub remains untouched and must not be run/restored.
+- Per-Issue and per-slot Actions queues are bounded (`queue: max`, up to 100 pending in each group). This is not durable queue storage or exactly-once execution. Marker ledger remains read-then-write; scheduler serialization is scoped to this one worker workflow.
+- The C1 pilot envelope in #483 is a proposal only. #145 still records owner-UNDECIDED workload, peak concurrency, p95, retention, RPO/RTO and numeric budget. Actions log/check retention has not been inspected or changed.
+- Separate explicit owner authorization is still required to set `SFRA_W1_PRODUCTION_ENABLED=1` and perform any live W1 execution. Do not infer that authorization from #436, the dormant workflow authorization, the scheduler probe, or the instruction to continue.
+- No provider, OIDC, PAT, external object store, production credentials, catalogue activation or durable production data plane is enabled.
+
+## 0H. Historical state override — 2026-12-07 (superseded by 2026-12-08 status above)
 
 ### Завершение cross-run identity — Issue #471 / PR #473
 
@@ -57,7 +84,7 @@
 - After webhook + ledger validation, W1 now reads the current Issue envelope and computes exact body material using the existing `IssueRequestParser.body_material()`. A current REST body that differs from the webhook is rejected with the existing typed `request_body_changed` status and terminal marker before E1/E3.
 - When the bodies match, the normal E1/E3 path proceeds. V2.2 still re-reads the Issue after snapshot construction to protect against a mutation between preflight and worker execution (TOCTOU).
 - PR #496 exact-head run [#47919182973](https://github.com/yeatu/obsidianGP/actions/runs/47919182973) SUCCESS: 135 W1/E1 tests and 109 cross-layer tests passed.
-- This is still not a cross-run lock. The bot-comment ledger is read-then-write, not atomic. A future, separately authorized worker workflow must use an Issue-number concurrency group, `cancel-in-progress: false`, and re-read the ledger after acquiring the group. No live worker workflow or write permission is added here.
+- The bot-comment ledger remains read-then-write, not atomic. PR #498 adds the separate default-off worker with an Issue-number concurrency group; PR #502 adds bounded `queue: max`; PR #503 adds the two-slot worker cap. The worker is dormant and this scheduler boundary is not a general distributed lock or exactly-once guarantee.
 
 ### Production status — HOLD
 
@@ -102,7 +129,7 @@ Older comments/rows below are retained as historical evidence. Any stale status 
 - Remaining owner inputs for sizing/operations: expected request rate and peak concurrency, cold-start/p95 latency, retention horizon, RPO/RTO, numeric budget ceiling and response-size/chunking targets. Source selection and on-demand exact-SHA refresh are settled. Source publication is allowed by owner preference, but it does not authorize credentials, destructive mutation or production execution.
 - Historical incident #370 is CLOSED for repository remediation after deletion of artifact `16006671639`; whether it was downloaded/viewed before deletion remains unknown. The legacy E1 persistence workflow is independently contained by #374; incident closure does not claim that the historical artifact was never accessed. Issue #53 is CLOSED after the owner waived historical artifact removal for confidentiality; the real-Vault workflow remains disabled.
 
-**Project disposition (2026-12-07):** synthetic engineering and compatibility/conformance work is integrated, including deterministic cross-run E1 identity via merged PR #473. Issue #471 is CLOSED. The end-to-end production service is **not** declared complete: the live W1 worker, production source access/indexing, durable snapshot materialization/activation and operational inputs remain outstanding. The owner-selected source and on-demand refresh model do not authorize production execution. Do not infer additional production authority from emergency directive #436.
+**Project disposition (superseded 2026-12-08):** synthetic engineering, W1 dormant-worker composition, recovery/cleanup tests and hosted two-slot scheduling policy are integrated on `main` `7ac8236442b5243546900d1cda94761b092ff387`. The dedicated worker is present but default-off. The end-to-end production service is **not** declared complete: production source execution, durable snapshot materialization/activation and operational inputs remain outstanding. The owner-selected source and on-demand refresh model do not authorize production execution. Keep the production HOLD until the separate activation decision.
 
 ## 1. Целевая архитектура
 
