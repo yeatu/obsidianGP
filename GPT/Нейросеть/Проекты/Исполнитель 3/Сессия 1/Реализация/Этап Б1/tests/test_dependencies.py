@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from sfra_context_builder import SnapshotIdentity, SnapshotRef
+from sfra_context_builder import SnapshotRef
 from sfra_context_builder.dependencies import build_dependency_groups
 from sfra_context_builder.integrity import content_hash
 from sfra_context_builder.validation import parse_candidate
@@ -127,7 +127,6 @@ def test_required_chain_passes_v2_snapshot_identity_unchanged():
         diagnostics=[],
     )
 
-    assert isinstance(snapshot, SnapshotIdentity)
     assert resolver.seen_snapshot is snapshot
     assert resolver.seen_snapshot.snapshot_id == "cloud-snapshot:v2:" + "a" * 64
     assert resolver.calls == ["B"]

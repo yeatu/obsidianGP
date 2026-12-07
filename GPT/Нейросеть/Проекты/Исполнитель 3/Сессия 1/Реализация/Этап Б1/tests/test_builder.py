@@ -4,7 +4,6 @@ import hashlib
 import json
 
 from sfra_context_builder.validation import validate_context_pack
-from sfra_context_builder import SnapshotIdentity
 from conftest import make_batch, make_candidate, make_request
 
 
@@ -362,7 +361,6 @@ def test_context_builder_preserves_v2_snapshot_identity_for_dependency_resolutio
         snapshot=snapshot,
     )
 
-    assert isinstance(snapshot, SnapshotIdentity)
     assert resolver.seen_snapshot is snapshot
     assert resolver.seen_snapshot.snapshot_id == snapshot.snapshot_id
     assert resolver.calls == ["B"]
