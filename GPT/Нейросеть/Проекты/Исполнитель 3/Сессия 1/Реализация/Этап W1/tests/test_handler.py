@@ -7,6 +7,8 @@ from sfra_issue_core import TransportStatusV3
 from sfra_web_adapter import handle_opened_event
 
 BOT = {"login": "github-actions[bot]", "id": 41898282, "type": "Bot"}
+REQUEST_ID = "6f2f5b1e-6ab7-4a9e-9c2b-c0c9846c7d14"
+SNAPSHOT_ID = "sha256:" + "b" * 64
 
 def payload(body='{"protocol_version":"sfra.issue.v1","request_id":"6f2f5b1e-6ab7-4a9e-9c2b-c0c9846c7d14","operation":"search_vault","payload":{"query":"synthetic"}}'):
     return {"repository": {"full_name": "yeatu/obsidianGP"},
