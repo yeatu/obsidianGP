@@ -255,10 +255,11 @@ def test_real_cloud_worker_round_trips_search_then_exact_read_through_w1_handler
         assert receipt.version_id == descriptor.version_id
         assert receipt.sha256 == descriptor.sha256
         assert receipt.byte_size == descriptor.byte_size
-        exact_payload = context.reader_store.read_exact(descriptor.key, descriptor.version_id)
-        assert exact_payload is not None
-        assert len(exact_payload) == descriptor.byte_size
-        assert "sha256:" + hashlib.sha256(exact_payload).hexdigest() == descriptor.sha256
+        exact_read = context.reader_store.read_exact(descriptor.key, descriptor.version_id)
+        assert exact_read.key == descriptor.key
+        assert exact_read.version_id == descriptor.version_id
+        assert len(exact_read.payload) == descriptor.byte_size
+        assert "sha256:" + hashlib.sha256(exact_read.payload).hexdigest() == descriptor.sha256
 
     before_source = _file_fingerprints(context.materialized.source_root)
     before_index = _file_fingerprints(context.materialized.index_root)
