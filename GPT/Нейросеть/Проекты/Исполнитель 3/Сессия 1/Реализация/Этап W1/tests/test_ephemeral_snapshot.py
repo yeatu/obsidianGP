@@ -806,3 +806,115 @@ def test_w1_handler_rejects_changed_issue_body_before_ephemeral_worker_services(
     assert "Синтетическая запись" not in rendered
     assert "изменённый текст запроса" not in rendered
     composition.snapshot.verify_current()
+
+
+
+def test_w1_search_result_can_be_read_from_a_fresh_runner_snapshot(tmp_path: Path):
+    from sfra_web_adapter import handle_opened_event
+    from sfra_web_adapter.ports import GitHubCommentStatusStore
+    from sfra_web_adapter.composition import build_ephemeral_w1_composition
+
+    worker_sha = "f" * 40
+    checkout, source, source_sha = _source_checkout(tmp_path)
+    comments = _SyntheticAuthenticatedCommentPort()
+
+    search_issue, search_event = _synthetic_issue_record(
+        801,
+        "search_vault",
+        {"query": "Синтетическая запись для проверки", "budget_tokens": 3000},
+        "40d4a4b5-7d8a-41a9-a6d4-9d08d09a3801",
+    )
+
+    class FixedIssueReader:
+        def __init__(self, issue):
+            self.issue = issue
+            self.calls = []
+
+        def read_issue(self, issue_number):
+            self.calls.append(issue_number)
+            assert issue_number == self.issue.number
+            return self.issue
+
+    search_reader = FixedIssueReader(search_issue)
+    search_composition = build_ephemeral_w1_composition(
+        vault_git_root=str(checkout),
+        vault_root=str(source),
+        workspace_root=str(tmp_path / "runner-a"),
+        source_commit_sha=source_sha,
+        workflow_run_id="synthetic-cross-run-search",
+        worker_commit_sha=worker_sha,
+        issue_reader=search_reader,
+        status_store=GitHubCommentStatusStore(comments),
+    )
+    search_outcome = handle_opened_event(
+        search_event,
+        event_name="issues",
+        action="opened",
+        comments=comments,
+        worker=search_composition.worker,
+        snapshot=search_composition.snapshot.ref,
+        worker_commit_sha=worker_sha,
+        response_projection=search_composition.project_response,
+        content_snapshot=search_composition.snapshot,
+    )
+    assert search_outcome == "COMPLETED"
+    assert search_reader.calls == [801]
+    search_comment = str(comments.by_issue[801][-1]["body"])
+    search_projection = _source_projection_from_comment(search_comment)
+    candidate = search_composition._search_capture.last_result.search.batch.candidates[0]
+    assert any(
+        item["node_id"] == candidate.node_id
+        and item["content_hash"] == candidate.content_hash
+        and item["raw_text"] == candidate.raw_text
+        for item in search_projection["items"]
+    )
+
+    read_issue, read_event = _synthetic_issue_record(
+        802,
+        "read_source",
+        {"node_id": candidate.node_id, "expected_hash": candidate.content_hash, "scope": "node"},
+        "d7cbd31d-cd15-4a38-8c68-9be3b3188a3e",
+    )
+    read_reader = FixedIssueReader(read_issue)
+    read_composition = build_ephemeral_w1_composition(
+        vault_git_root=str(checkout),
+        vault_root=str(source),
+        workspace_root=str(tmp_path / "runner-b"),
+        source_commit_sha=source_sha,
+        workflow_run_id="synthetic-cross-run-read",
+        worker_commit_sha=worker_sha,
+        issue_reader=read_reader,
+        status_store=GitHubCommentStatusStore(comments),
+    )
+    assert read_composition.snapshot.ref.vault_commit_sha == source_sha
+    assert read_composition.snapshot.ref.snapshot_id != search_composition.snapshot.ref.snapshot_id
+    assert read_composition.snapshot.manifest["node_id_strategy"] == "source-address-v1"
+    assert read_composition.snapshot.manifest["node_id_source_identity"] == "github:yeatu/obsidianGP@main:ГП"
+
+    read_outcome = handle_opened_event(
+        read_event,
+        event_name="issues",
+        action="opened",
+        comments=comments,
+        worker=read_composition.worker,
+        snapshot=read_composition.snapshot.ref,
+        worker_commit_sha=worker_sha,
+        response_projection=read_composition.project_response,
+        content_snapshot=read_composition.snapshot,
+    )
+    assert read_outcome == "COMPLETED"
+    assert read_reader.calls == [802]
+    read_result = read_composition._read_capture.last_result
+    assert read_result is not None and read_result.status == "ok"
+    read_projection = _source_projection_from_comment(str(comments.by_issue[802][-1]["body"]))
+    assert read_projection["snapshot_id"] == read_composition.snapshot.ref.snapshot_id
+    assert read_projection["snapshot_id"] != search_projection["snapshot_id"]
+    assert read_projection["source_revision"] == {"kind": "git_commit", "commit_sha": source_sha}
+    assert read_projection["items"][0]["node_id"] == candidate.node_id
+    assert read_projection["items"][0]["content_hash"] == candidate.content_hash
+    assert read_projection["items"][0]["raw_text"] == candidate.raw_text
+    search_composition.snapshot.verify_current()
+    read_composition.snapshot.verify_current()
+    assert _git(checkout, "status", "--porcelain", "--untracked-files=all") == ""
+    assert _git(search_composition.snapshot_build.sidecar_root, "status", "--porcelain", "--untracked-files=all") == ""
+    assert _git(read_composition.snapshot_build.sidecar_root, "status", "--porcelain", "--untracked-files=all") == ""

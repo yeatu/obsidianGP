@@ -7,7 +7,6 @@ from dataclasses import dataclass, field
 import hashlib
 import json
 from pathlib import PurePosixPath
-import uuid
 from typing import Any
 
 from .models import ParsedDocument, StructuralNode
@@ -20,21 +19,16 @@ def content_hash(raw_text: str) -> str:
 
 
 DETERMINISTIC_NODE_ID_STRATEGY = "source-address-v1"
-_DETERMINISTIC_NODE_NAMESPACE = uuid.UUID("22dba6e2-8ea3-5e97-bf21-6c31d2ad7a47")
 
 
-def deterministic_node_id(
-    source_identity: str,
-    node: StructuralNode,
-    *,
-    parent_node_id: str | None = None,
-) -> str:
-    """Return a stable Node ID for one exact source address.
+def deterministic_node_id(source_identity: str, node: StructuralNode) -> str:
+    """Return a stable SHA-256 Node ID for one exact source address.
 
     The namespace identifies the logical repository/ref/source root. The
-    relative path, structural type/heading, parent identity, exact span and
-    content hash distinguish nodes. The mutable Git commit is deliberately
-    excluded, so unchanged nodes retain their address across commits.
+    relative path, structural type/heading path, exact source span and content
+    hash distinguish nodes. The mutable Git commit and ancestor IDs are
+    deliberately excluded: edits elsewhere in the same document do not
+    renumber an unchanged source slice.
     """
     if (
         not isinstance(source_identity, str)
@@ -42,6 +36,7 @@ def deterministic_node_id(
         or source_identity.strip() != source_identity
         or len(source_identity) > 1024
         or any(ord(char) < 32 or ord(char) == 127 for char in source_identity)
+        or chr(92) in source_identity
     ):
         raise ValueError("source_identity must be bounded canonical text")
     if not isinstance(node, StructuralNode):
@@ -49,7 +44,7 @@ def deterministic_node_id(
     if (
         not isinstance(node.source_path, str)
         or not node.source_path
-        or "\\" in node.source_path
+        or chr(92) in node.source_path
     ):
         raise ValueError("node.source_path must be a relative POSIX path")
     path = PurePosixPath(node.source_path)
@@ -59,10 +54,12 @@ def deterministic_node_id(
         or any(part in {"", ".", ".."} for part in node.source_path.split("/"))
     ):
         raise ValueError("node.source_path must be a canonical relative POSIX path")
-    if parent_node_id is not None and (
-        not isinstance(parent_node_id, str) or not parent_node_id.startswith("node_")
+    if not isinstance(node.node_type, str) or not node.node_type:
+        raise ValueError("node.node_type must be a non-empty string")
+    if not isinstance(node.heading_path, (tuple, list)) or any(
+        not isinstance(part, str) for part in node.heading_path
     ):
-        raise ValueError("parent_node_id must be a Node ID or None")
+        raise ValueError("node.heading_path must contain only strings")
 
     address = {
         "strategy": DETERMINISTIC_NODE_ID_STRATEGY,
@@ -70,7 +67,6 @@ def deterministic_node_id(
         "source_path": node.source_path,
         "node_type": node.node_type,
         "heading_path": list(node.heading_path),
-        "parent_node_id": parent_node_id,
         "span": {
             "line_start": node.line_start,
             "line_end": node.line_end,
@@ -87,8 +83,7 @@ def deterministic_node_id(
         separators=(",", ":"),
         sort_keys=True,
     )
-    return "node_" + str(uuid.uuid5(_DETERMINISTIC_NODE_NAMESPACE, canonical))
-
+    return "node_" + hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 def _heading_key(node_type: str, metadata: dict[str, Any]) -> tuple | None:
     if node_type != "heading":

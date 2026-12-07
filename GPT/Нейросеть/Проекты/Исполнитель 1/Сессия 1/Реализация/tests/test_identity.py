@@ -523,3 +523,58 @@ def test_default_e1_mode_keeps_independent_uuid4_identity_behavior(tmp_path):
     assert first_ids
     assert second_ids
     assert first_ids.isdisjoint(second_ids)
+
+
+
+def test_source_address_id_does_not_cascade_after_unrelated_tail_edit(tmp_path):
+    vault = tmp_path / "vault"
+    vault.mkdir()
+    note = vault / "note.md"
+    source_identity = "github:yeatu/obsidianGP@main:ГП"
+    note.write_text("# Header\n\nStable paragraph.\n\nTail text one.\n", encoding="utf-8")
+    first = index_vault(vault, tmp_path / "runner-one", node_id_strategy="source-address-v1", source_identity=source_identity)
+    with open_db(first) as connection:
+        original = connection.execute(
+            "SELECT node_id, content_hash, line_start, byte_start FROM structural_nodes "
+            "WHERE node_type='paragraph' AND raw_text=? AND stale_generation IS NULL",
+            ("Stable paragraph.\n",),
+        ).fetchone()
+    assert original is not None
+    note.write_text("# Header\n\nStable paragraph.\n\nA much longer changed tail.\n", encoding="utf-8")
+    second = index_vault(vault, tmp_path / "runner-two", node_id_strategy="source-address-v1", source_identity=source_identity)
+    with open_db(second) as connection:
+        unchanged = connection.execute(
+            "SELECT node_id, content_hash, line_start, byte_start FROM structural_nodes "
+            "WHERE node_type='paragraph' AND raw_text=? AND stale_generation IS NULL",
+            ("Stable paragraph.\n",),
+        ).fetchone()
+    assert unchanged is not None
+    assert tuple(unchanged) == tuple(original)
+
+
+def test_source_address_id_changes_when_an_unchanged_fragment_moves(tmp_path):
+    vault = tmp_path / "vault"
+    vault.mkdir()
+    note = vault / "note.md"
+    source_identity = "github:yeatu/obsidianGP@main:ГП"
+    note.write_text("# Header\n\nTarget paragraph.\n", encoding="utf-8")
+    first = index_vault(vault, tmp_path / "runner-one", node_id_strategy="source-address-v1", source_identity=source_identity)
+    with open_db(first) as connection:
+        original = connection.execute(
+            "SELECT node_id, content_hash, line_start, byte_start FROM structural_nodes "
+            "WHERE node_type='paragraph' AND raw_text=? AND stale_generation IS NULL",
+            ("Target paragraph.\n",),
+        ).fetchone()
+    note.write_text("# Header\n\nInserted paragraph.\n\nTarget paragraph.\n", encoding="utf-8")
+    second = index_vault(vault, tmp_path / "runner-two", node_id_strategy="source-address-v1", source_identity=source_identity)
+    with open_db(second) as connection:
+        moved = connection.execute(
+            "SELECT node_id, content_hash, line_start, byte_start FROM structural_nodes "
+            "WHERE node_type='paragraph' AND raw_text=? AND stale_generation IS NULL",
+            ("Target paragraph.\n",),
+        ).fetchone()
+    assert original is not None and moved is not None
+    assert original["content_hash"] == moved["content_hash"]
+    assert original["node_id"] != moved["node_id"]
+    assert original["line_start"] != moved["line_start"]
+    assert original["byte_start"] != moved["byte_start"]

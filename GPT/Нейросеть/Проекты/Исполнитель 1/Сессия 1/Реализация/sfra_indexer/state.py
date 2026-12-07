@@ -95,6 +95,25 @@ def verify_state_directory(state_dir: str | Path) -> dict[str, Any]:
     if manifest.get("database") != DATABASE_RELATIVE_PATH:
         raise StateError("Manifest database path is not the approved state database path")
 
+    node_id_strategy = manifest.get("node_id_strategy")
+    if node_id_strategy is not None and node_id_strategy not in {
+        "incremental-uuid4-v1", "source-address-v1"
+    }:
+        raise StateError("Manifest Node ID strategy is unsupported")
+    node_id_source_identity = manifest.get("node_id_source_identity")
+    if node_id_strategy == "source-address-v1":
+        if (
+            not isinstance(node_id_source_identity, str)
+            or not node_id_source_identity.strip()
+            or node_id_source_identity.strip() != node_id_source_identity
+            or len(node_id_source_identity) > 1024
+            or any(ord(char) < 32 or ord(char) == 127 for char in node_id_source_identity)
+            or chr(92) in node_id_source_identity
+        ):
+            raise StateError("Manifest source-address Node ID namespace is missing or malformed")
+    elif node_id_source_identity is not None:
+        raise StateError("Manifest Node ID source identity has no matching strategy")
+
     # New snapshots write explicit Vault provenance. Older format-v1 manifests
     # remain readable through the legacy source_branch/source_commit aliases.
     vault_ref = manifest.get("vault_ref", manifest.get("source_branch"))
@@ -172,12 +191,25 @@ def create_state_snapshot(
     vault_commit_sha: str,
     workflow_run_id: str | int,
     node_id_strategy: str | None = None,
+    node_id_source_identity: str | None = None,
 ) -> dict[str, Any]:
     """Create a consistent SQLite Backup API snapshot and its integrity manifest."""
     if node_id_strategy is not None and node_id_strategy not in {
         "incremental-uuid4-v1", "source-address-v1"
     }:
         raise StateError("Unsupported Node ID strategy in state manifest")
+    if node_id_strategy == "source-address-v1":
+        if (
+            not isinstance(node_id_source_identity, str)
+            or not node_id_source_identity.strip()
+            or node_id_source_identity.strip() != node_id_source_identity
+            or len(node_id_source_identity) > 1024
+            or any(ord(char) < 32 or ord(char) == 127 for char in node_id_source_identity)
+            or chr(92) in node_id_source_identity
+        ):
+            raise StateError("source-address-v1 requires a bounded canonical source identity")
+    elif node_id_source_identity is not None:
+        raise StateError("node_id_source_identity requires source-address-v1")
     if not isinstance(vault_ref, str) or not vault_ref.strip():
         raise StateError("vault_ref must be a non-empty branch, tag, or commit ref")
     if (
@@ -237,6 +269,8 @@ def create_state_snapshot(
         }
         if node_id_strategy is not None:
             manifest["node_id_strategy"] = node_id_strategy
+        if node_id_source_identity is not None:
+            manifest["node_id_source_identity"] = node_id_source_identity
         _atomic_write_json(manifest_path, manifest)
         return verify_state_directory(root)
     except sqlite3.Error as exc:

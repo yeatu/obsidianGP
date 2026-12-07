@@ -158,3 +158,36 @@ def test_legacy_manifest_source_branch_aliases_remain_readable(tmp_path):
     verified = verify_state_directory(state_dir)
     assert verified["source_branch"] == "executor-1/sfra-indexer-session-1"
     assert verified["source_commit"] == "b" * 40
+
+
+
+def test_source_address_node_id_strategy_and_namespace_are_attested_in_manifest(tmp_path):
+    source_db = _indexed_database(tmp_path)
+    state_dir = tmp_path / "source-address-state"
+    manifest = create_state_snapshot(
+        source_db,
+        state_dir,
+        source_repository="yeatu/obsidianGP",
+        vault_ref="main",
+        vault_commit_sha="d" * 40,
+        workflow_run_id="source-address-test",
+        node_id_strategy="source-address-v1",
+        node_id_source_identity="github:yeatu/obsidianGP@main:ГП",
+    )
+    assert manifest["node_id_strategy"] == "source-address-v1"
+    assert manifest["node_id_source_identity"] == "github:yeatu/obsidianGP@main:ГП"
+    assert verify_state_directory(state_dir) == manifest
+
+
+def test_source_address_strategy_requires_its_namespace_in_state_manifest(tmp_path):
+    source_db = _indexed_database(tmp_path)
+    with pytest.raises(StateError, match="source identity"):
+        create_state_snapshot(
+            source_db,
+            tmp_path / "invalid-source-address-state",
+            source_repository="yeatu/obsidianGP",
+            vault_ref="main",
+            vault_commit_sha="e" * 40,
+            workflow_run_id="missing-source-identity",
+            node_id_strategy="source-address-v1",
+        )

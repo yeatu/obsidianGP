@@ -446,7 +446,7 @@ def save_parsed_document(
                 node.content_hash = fields["content_hash"]
             else:
                 node_id = (
-                    deterministic_node_id(source_identity, node, parent_node_id=parent_id)
+                    deterministic_node_id(source_identity, node)
                     if node_id_strategy == "source-address-v1"
                     else "node_" + str(uuid.uuid4())
                 )

@@ -170,6 +170,7 @@ def build_ephemeral_pinned_snapshot(
             vault_commit_sha=source_commit_sha,
             workflow_run_id=workflow_run_id,
             node_id_strategy=_NODE_ID_STRATEGY,
+            node_id_source_identity=_SOURCE_IDENTITY,
         )
         _git(sidecar_root, "init", "--initial-branch=sfra-state")
         _git(sidecar_root, "config", "user.name", "SFRA ephemeral snapshot")
@@ -203,6 +204,8 @@ def build_ephemeral_pinned_snapshot(
             raise EphemeralSnapshotError("E3 bound a different source commit than requested")
         if snapshot.manifest.get("node_id_strategy") != _NODE_ID_STRATEGY:
             raise EphemeralSnapshotError("E3 manifest does not attest the selected Node ID strategy")
+        if snapshot.manifest.get("node_id_source_identity") != _SOURCE_IDENTITY:
+            raise EphemeralSnapshotError("E3 manifest does not attest the Node ID source namespace")
         snapshot.verify_current()
     except EphemeralSnapshotError:
         raise
