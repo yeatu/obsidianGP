@@ -52,6 +52,7 @@ class ContextIntegrationPipeline:
             verify_snapshot_binding(pinned_snapshot, consumer="ContextIntegrationPipeline")
         else:
             require_pinned_snapshot(pinned_snapshot, consumer="ContextIntegrationPipeline")
+            pinned_snapshot.verify_current()
         if type(pinned_snapshot) is CloudQueryHandle:
             if search_adapter.pinned_snapshot is not pinned_snapshot:
                 raise ValueError("SearchAdapter and pipeline must share the same CloudQueryHandle instance")
@@ -71,8 +72,10 @@ class ContextIntegrationPipeline:
             ):
                 raise ValueError("cloud pipeline requires E1DependencyResolver bound to the same E1SourceReader")
         self._pinned = pinned_snapshot
-        self._snapshot_identity = snapshot_identity_for_binding(
-            pinned_snapshot, consumer="ContextIntegrationPipeline"
+        self._snapshot_identity = (
+            pinned_snapshot
+            if type(pinned_snapshot) is CloudQueryHandle
+            else pinned_snapshot.ref
         )
         self._search = search_adapter
         self._builder = context_builder
@@ -85,7 +88,7 @@ class ContextIntegrationPipeline:
 
     def _verify_snapshot_binding(self) -> None:
         if type(self._pinned) is CloudQueryHandle:
-            verify_snapshot_binding(self._pinned, consumer="ContextIntegrationPipeline")
+            self._verify_snapshot_binding()
         else:
             self._pinned.verify_current()
 
@@ -104,7 +107,7 @@ class ContextIntegrationPipeline:
             begin_request()
 
         search_result = self._search.search(request)
-        verify_snapshot_binding(self._pinned, consumer="ContextIntegrationPipeline")
+        self._verify_snapshot_binding()
         snapshot = self._pinned if type(self._pinned) is CloudQueryHandle else self._pinned.ref
         pack = self._builder.build(
             request,
@@ -112,7 +115,7 @@ class ContextIntegrationPipeline:
             self._dependency_resolver,
             snapshot=snapshot,
         )
-        verify_snapshot_binding(self._pinned, consumer="ContextIntegrationPipeline")
+        self._verify_snapshot_binding()
 
         dependency_diagnostics = getattr(self._dependency_resolver, "diagnostics", ())
         if dependency_diagnostics:
@@ -159,7 +162,7 @@ class ContextIntegrationPipeline:
                 )
             read_results.append(response)
 
-        verify_snapshot_binding(self._pinned, consumer="ContextIntegrationPipeline")
+        self._verify_snapshot_binding()
         return ContextIntegrationResult(
             snapshot=snapshot,
             search=search_result,
