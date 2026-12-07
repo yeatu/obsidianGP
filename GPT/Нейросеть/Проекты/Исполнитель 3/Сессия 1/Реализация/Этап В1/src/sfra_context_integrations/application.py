@@ -260,13 +260,16 @@ class ReadSourceService:
         if not callable(getattr(source_reader, "read_scope", None)):
             raise TypeError("source_reader must implement read_scope")
         pinned = getattr(source_reader, "pinned_snapshot", None)
-        if type(pinned) is PinnedSnapshot:
-            pinned_ref = pinned.ref
-        elif type(pinned) is CloudQueryHandle:
+        if type(pinned) is CloudQueryHandle:
             require_cloud_query_handle(pinned, consumer="ReadSourceService")
             pinned_ref = pinned
         else:
-            raise TypeError("source_reader must expose a factory-created PinnedSnapshot or CloudQueryHandle")
+            # Preserve the existing v1 application port: test and injected
+            # readers may expose a SnapshotRef structurally. Cloud handles
+            # remain exact factory-issued objects and are never duck-typed.
+            pinned_ref = getattr(pinned, "ref", None)
+            if not isinstance(pinned_ref, SnapshotRef):
+                raise TypeError("source_reader must expose a pinned SnapshotRef or factory-created CloudQueryHandle")
         self._source_reader = source_reader
         self._pinned_snapshot = pinned_ref
 

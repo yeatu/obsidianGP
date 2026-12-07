@@ -88,7 +88,7 @@ class ContextIntegrationPipeline:
 
     def _verify_snapshot_binding(self) -> None:
         if type(self._pinned) is CloudQueryHandle:
-            self._verify_snapshot_binding()
+            verify_snapshot_binding(self._pinned, consumer="ContextIntegrationPipeline")
         else:
             self._pinned.verify_current()
 
