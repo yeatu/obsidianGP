@@ -203,3 +203,18 @@ transport-neutral worker contract.
 
 No GitHub REST call, real Issue write, real Issues event or production worker
 activation occurs in these tests.
+
+
+## Disabled-by-default GitHub Actions entrypoint candidate
+
+`sfra_web_adapter.github_runner` is an additive, fail-closed entrypoint candidate for a future separately authorized worker workflow. It is not called by the current `runner.py` or by any repository workflow.
+
+- It returns `SFRA_W1_OUTCOME=DISABLED` and performs no event-file read, client construction or source access unless `SFRA_GITHUB_WORKER_ENABLED=1` is explicitly set by a future caller.
+- It accepts only `yeatu/obsidianGP`, `issues` + payload action `opened`, `GITHUB_REF=refs/heads/main`, and a lowercase exact `GITHUB_SHA`. The `action` comes from the webhook payload; no undocumented `GITHUB_EVENT_ACTION` environment variable is assumed.
+- The event payload is limited to 1 MiB and is authenticated by the existing owner/repository/title/sender gate before the GitHub REST client is created.
+- The token is read only after event and workspace validation. The client factory is injectable for tests.
+- The request workspace is unique to `GITHUB_RUN_ID` + `GITHUB_RUN_ATTEMPT` under `RUNNER_TEMP/sfra-w1/`, outside the checkout. Symlinked workspace namespaces are rejected.
+- For a future `issues` event, `GITHUB_SHA` is used as both the source and worker revision. The caller must check out that exact SHA; E3 independently verifies checkout HEAD, repository origin and fixed `ГП/` scope.
+- `python -m sfra_web_adapter.github_runner` invokes the module's bounded CLI. Only outcome labels are printed; event bodies, source text, tokens and REST details are not logged.
+
+**Not activated:** the current W1 workflow remains PR/manual fixture-only with read-only contents permission. No workflow calls this module, no environment enables the flag, and no live Issues trigger or `issues:write` permission is added. Merging this candidate does not activate production processing.
