@@ -37,10 +37,9 @@ class _CapturingReadSourceApplication:
         self.last_result = result
         return result
 
-
 @dataclass(frozen=True, slots=True)
 class EphemeralW1Composition:
-    """One Issue-run composition; never share it concurrently across requests."""
+    """One runner-level composition; process Issues sequentially, never concurrently."""
 
     snapshot_build: Any
     worker: Any
@@ -54,7 +53,7 @@ class EphemeralW1Composition:
         return self.snapshot_build.snapshot
 
     def run(self, issue_number: int) -> Any:
-        """Run the injected V2.2 core against this exact V1 SnapshotRef."""
+        """Run one Issue sequentially through the V2.2 core on this pinned snapshot."""
         return self.worker.run(
             issue_number,
             snapshot=self.snapshot.ref,
@@ -91,9 +90,13 @@ def build_ephemeral_w1_composition(
     SHA. All source/index/sidecar files are request-local temporary data. Issue
     and status ports are injected; this factory performs no network calls.
 
-    Create one composition per runner invocation. The captured application
-    result is intentionally request-local and is not thread-safe or suitable
-    for concurrent Issue processing in one process.
+    Create one composition per runner/job invocation and keep its source and
+    sidecar workspace for that runner's lifetime. Multiple Issue requests may
+    be processed sequentially; project each response before starting the next.
+    The composition is not thread-safe and must never be shared concurrently.
+    A later runner rebuilds the E1 index from scratch, so E1-generated Node IDs
+    are not guaranteed to survive across runners even when source commit and
+    Content Hash values remain stable.
     """
     if not isinstance(worker_commit_sha, str) or not _SHA_RE.fullmatch(worker_commit_sha):
         raise ValueError("worker_commit_sha must be a lowercase 40-character Git SHA")
