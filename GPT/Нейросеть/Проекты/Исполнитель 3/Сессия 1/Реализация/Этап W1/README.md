@@ -15,9 +15,15 @@ This isolated package implements the approved GitHub Issues → GitHub Actions �
 - Runtime-enforced evidence allowlist: only the exact canonical query/case gq-004-exception-pair can create search evidence. Only nodes gate_rule and gate_exception with their exact pinned paths, SHA-256 hashes and line spans can create read evidence. The response projection validator independently enforces the same identity and verifies the excerpt bytes against the pinned content hash. Corpus v1.0.0 remains pinned by digest sha256:915304e812906f64003d9aacb0dd4b7701f7fbcf4f24fdc3cda21d1108b13068.
 - Per-Issue Actions concurrency with cancel-in-progress disabled. Fixture tests and issue-worker jobs have separate event gates and permissions.
 
-## Workflow
+## Workflow status
 
-Only an owner-authored [SFRA] Issue opened in yeatu/obsidianGP enters the worker job. issues.edited, issue_comment, pull requests, workflow_dispatch and other repositories do not execute the worker. The worker job uses only contents: read and issues: write.
+The one-time synthetic worker probe authorized for Issue #227 and Actions run #44397740749 completed successfully; that authorization is consumed. The live workflow has therefore been reduced to fixture validation only:
+
+- `pull_request` runs the isolated package tests.
+- `workflow_dispatch`, when explicitly invoked, runs the same fixture tests only.
+- There is no `issues` event trigger, no worker job, no GitHub token, and no `issues: write` permission.
+
+A future Issues → Actions worker execution requires a new, separately scoped owner authorization and a current cloud data-plane decision. The completed W1 package and historical Issue #227 evidence remain preserved, but the worker is dormant.
 
 The body must contain the exact sfra.issue.v1 request envelope accepted by V2.2. The handler binds the immutable event body digest, then the worker rereads the Issue through the GitHub API and compares its current body with the first-seen digest before invoking either application port. A response is written as a comment on that same synthetic request Issue.
 
