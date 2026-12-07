@@ -321,7 +321,7 @@ def test_ephemeral_pinned_snapshot_composes_through_real_e1_e2_e3_b1_v21_and_w1(
 
 
 
-def test_ephemeral_w1_composition_runs_v22_worker_and_bounded_search_read_responses(tmp_path: Path):
+def test_ephemeral_w1_composition_runs_one_v22_issue_per_temporary_snapshot(tmp_path: Path):
     import json
 
     from sfra_issue_core import InMemoryTransportStatusStore, IssueRecord, TransportStatusV2
@@ -351,33 +351,35 @@ def test_ephemeral_w1_composition_runs_v22_worker_and_bounded_search_read_respon
         )
 
     checkout, source, source_sha = _source_checkout(tmp_path)
-    composition = build_ephemeral_w1_composition(
+    issue_reader = FakeIssueReader()
+    status_store = InMemoryTransportStatusStore()
+
+    search_composition = build_ephemeral_w1_composition(
         vault_git_root=str(checkout),
         vault_root=str(source),
-        workspace_root=str(tmp_path / "runner-temp"),
+        workspace_root=str(tmp_path / "runner-temp-search"),
         source_commit_sha=source_sha,
-        workflow_run_id="synthetic-v22-worker-run",
+        workflow_run_id="synthetic-v22-search-run",
         worker_commit_sha=worker_sha,
-        issue_reader=FakeIssueReader(),
-        status_store=InMemoryTransportStatusStore(),
+        issue_reader=issue_reader,
+        status_store=status_store,
         search_limit=20,
     )
-
     issues[501] = issue_record(
         501,
         "search_vault",
         {"query": "Синтетическая запись для проверки", "budget_tokens": 3000},
         "b9d6d108-b1e0-4a77-9b1b-779a3c8c0c01",
     )
-    search_status = composition.run(501)
+    search_status = search_composition.run(501)
     assert isinstance(search_status, TransportStatusV2)
     assert search_status.transport_status == "COMPLETED"
     assert search_status.operation == "search_vault"
-    search_result = composition._search_capture.last_result
+    search_result = search_composition._search_capture.last_result
     assert search_result is not None
     candidate = search_result.search.batch.candidates[0]
-    search_projection = composition.project_response("search_vault")
-    assert search_projection["snapshot_id"] == composition.snapshot.ref.snapshot_id
+    search_projection = search_composition.project_response("search_vault")
+    assert search_projection["snapshot_id"] == search_composition.snapshot.ref.snapshot_id
     assert search_projection["source_revision"] == {
         "kind": "git_commit",
         "commit_sha": source_sha,
@@ -388,7 +390,22 @@ def test_ephemeral_w1_composition_runs_v22_worker_and_bounded_search_read_respon
         and item["raw_text"] == candidate.raw_text
         for item in search_projection["items"]
     )
+    with pytest.raises(RuntimeError, match="single-use"):
+        search_composition.run(501)
 
+    # A new Issue gets a new runner workspace, E1 index and local sidecar;
+    # source commit, Node ID and Content Hash remain stable across the two runs.
+    read_composition = build_ephemeral_w1_composition(
+        vault_git_root=str(checkout),
+        vault_root=str(source),
+        workspace_root=str(tmp_path / "runner-temp-read"),
+        source_commit_sha=source_sha,
+        workflow_run_id="synthetic-v22-read-run",
+        worker_commit_sha=worker_sha,
+        issue_reader=issue_reader,
+        status_store=status_store,
+        search_limit=20,
+    )
     issues[502] = issue_record(
         502,
         "read_source",
@@ -399,14 +416,15 @@ def test_ephemeral_w1_composition_runs_v22_worker_and_bounded_search_read_respon
         },
         "7f1511bf-46a5-46cb-a1f7-6b1bb18b3f55",
     )
-    read_status = composition.run(502)
+    read_status = read_composition.run(502)
     assert isinstance(read_status, TransportStatusV2)
     assert read_status.transport_status == "COMPLETED"
     assert read_status.operation == "read_source"
-    read_result = composition._read_capture.last_result
+    read_result = read_composition._read_capture.last_result
     assert read_result is not None and read_result.status == "ok"
-    read_projection = composition.project_response("read_source")
-    assert read_projection["snapshot_id"] == composition.snapshot.ref.snapshot_id
+    read_projection = read_composition.project_response("read_source")
+    assert read_projection["snapshot_id"] == read_composition.snapshot.ref.snapshot_id
+    assert read_projection["snapshot_id"] != search_projection["snapshot_id"]
     assert read_projection["source_revision"] == {
         "kind": "git_commit",
         "commit_sha": source_sha,
@@ -415,6 +433,8 @@ def test_ephemeral_w1_composition_runs_v22_worker_and_bounded_search_read_respon
     assert read_projection["items"][0]["content_hash"] == candidate.content_hash
     assert read_projection["items"][0]["raw_text"] == candidate.raw_text
 
-    composition.snapshot.verify_current()
+    search_composition.snapshot.verify_current()
+    read_composition.snapshot.verify_current()
     assert _git(checkout, "status", "--porcelain", "--untracked-files=all") == ""
-    assert _git(composition.snapshot_build.sidecar_root, "status", "--porcelain", "--untracked-files=all") == ""
+    assert _git(search_composition.snapshot_build.sidecar_root, "status", "--porcelain", "--untracked-files=all") == ""
+    assert _git(read_composition.snapshot_build.sidecar_root, "status", "--porcelain", "--untracked-files=all") == ""
