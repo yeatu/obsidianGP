@@ -107,8 +107,13 @@ def execute_from_environment(
         raise WorkerEntrypointError("RUNNER_TEMP must be outside GITHUB_WORKSPACE")
 
     request_workspace = temp_root / "sfra-w1" / f"{run_id}-{run_attempt}"
-    if request_workspace.exists() and any(request_workspace.iterdir()):
-        raise WorkerEntrypointError("This Actions run/attempt already has a non-empty SFRA workspace")
+    if request_workspace.is_symlink():
+        raise WorkerEntrypointError("The SFRA request workspace must not be a symlink")
+    if request_workspace.exists():
+        if not request_workspace.is_dir():
+            raise WorkerEntrypointError("The SFRA request workspace path is not a directory")
+        if any(request_workspace.iterdir()):
+            raise WorkerEntrypointError("This Actions run/attempt already has a non-empty SFRA workspace")
 
     # Client creation happens only after feature, environment and webhook gates.
     client = client_factory(token=token, repository=repository)
