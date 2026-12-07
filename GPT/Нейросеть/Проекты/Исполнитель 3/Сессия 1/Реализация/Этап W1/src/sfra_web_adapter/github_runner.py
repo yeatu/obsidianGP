@@ -1,0 +1,146 @@
+"""Disabled-by-default GitHub Actions entrypoint for the SFRA W1 adapter.
+
+The current repository workflow does not invoke this module. A separately
+authorized worker workflow would have to explicitly set
+SFRA_GITHUB_WORKER_ENABLED=1 and check out GITHUB_SHA before invocation.
+"""
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+import re
+from typing import Any, Callable, Mapping
+
+from .event import parse_opened_issue_event
+from .github_api import GitHubREST
+from .github_worker import GitHubW1Execution, handle_github_issue_opened_event
+
+_REPOSITORY = "yeatu/obsidianGP"
+_SHA_RE = re.compile(r"^[0-9a-f]{40}$")
+_POSITIVE_INT_RE = re.compile(r"^[1-9][0-9]{0,17}$")
+
+
+class WorkerEntrypointError(RuntimeError):
+    """The Actions environment is incomplete or outside the approved contract."""
+
+
+class WorkerDisabled(WorkerEntrypointError):
+    """The live worker is disabled unless explicitly enabled by its caller."""
+
+
+def _required(env: Mapping[str, str], name: str) -> str:
+    value = env.get(name)
+    if not isinstance(value, str) or not value.strip():
+        raise WorkerEntrypointError(f"Required GitHub Actions value is missing: {name}")
+    return value
+
+
+def _positive_int(env: Mapping[str, str], name: str) -> str:
+    value = _required(env, name)
+    if _POSITIVE_INT_RE.fullmatch(value) is None:
+        raise WorkerEntrypointError(f"GitHub Actions value is not a positive integer: {name}")
+    return value
+
+
+def execute_from_environment(
+    environ: Mapping[str, str],
+    *,
+    client_factory: Callable[..., Any] = GitHubREST,
+) -> GitHubW1Execution:
+    """Execute one issues.opened request, but only after an explicit opt-in.
+
+    The disabled gate is checked before accessing the event file, source
+    checkout, runner temp directory or client factory. The function is
+    intentionally not called by the repository's current fixture workflow.
+
+    GitHub documents GITHUB_SHA for an ``issues`` event as the last commit on
+    the default branch. A future workflow must check out that exact SHA; the
+    existing ephemeral E3 composer independently verifies the checkout HEAD.
+    """
+    if environ.get("SFRA_GITHUB_WORKER_ENABLED") != "1":
+        raise WorkerDisabled("SFRA GitHub worker is disabled; explicit opt-in is required")
+
+    repository = _required(environ, "GITHUB_REPOSITORY")
+    event_name = _required(environ, "GITHUB_EVENT_NAME")
+    action = _required(environ, "GITHUB_EVENT_ACTION")
+    source_sha = _required(environ, "GITHUB_SHA")
+    event_path_value = _required(environ, "GITHUB_EVENT_PATH")
+    workspace_value = _required(environ, "GITHUB_WORKSPACE")
+    runner_temp_value = _required(environ, "RUNNER_TEMP")
+    run_id = _positive_int(environ, "GITHUB_RUN_ID")
+    run_attempt = _positive_int(environ, "GITHUB_RUN_ATTEMPT")
+    token = _required(environ, "GITHUB_TOKEN")
+
+    if repository != _REPOSITORY:
+        raise WorkerEntrypointError("GITHUB_REPOSITORY is not the approved repository")
+    if event_name != "issues" or action != "opened":
+        raise WorkerEntrypointError("Only issues.opened events are supported")
+    if _SHA_RE.fullmatch(source_sha) is None:
+        raise WorkerEntrypointError("GITHUB_SHA must be a lowercase 40-character commit SHA")
+
+    event_path = Path(event_path_value).expanduser()
+    if event_path.is_symlink() or not event_path.is_file():
+        raise WorkerEntrypointError("GitHub event payload file is unavailable")
+    try:
+        with event_path.open("r", encoding="utf-8") as stream:
+            payload = json.load(stream)
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise WorkerEntrypointError("GitHub event payload is not valid JSON") from exc
+    if not isinstance(payload, Mapping):
+        raise WorkerEntrypointError("GitHub event payload must be a JSON object")
+
+    # Reject unauthorised/unsupported events before creating a REST client or
+    # allowing the source checkout to be indexed.
+    parse_opened_issue_event(payload, event_name=event_name, action=action)
+
+    workspace = Path(workspace_value).expanduser()
+    runner_temp = Path(runner_temp_value).expanduser()
+    if workspace.is_symlink() or not workspace.is_dir():
+        raise WorkerEntrypointError("GITHUB_WORKSPACE must be an existing directory")
+    if runner_temp.is_symlink() or not runner_temp.is_dir():
+        raise WorkerEntrypointError("RUNNER_TEMP must be an existing directory")
+
+    checkout = workspace.resolve(strict=True)
+    temp_root = runner_temp.resolve(strict=True)
+    if temp_root == checkout or checkout in temp_root.parents:
+        raise WorkerEntrypointError("RUNNER_TEMP must be outside GITHUB_WORKSPACE")
+
+    request_workspace = temp_root / "sfra-w1" / f"{run_id}-{run_attempt}"
+    if request_workspace.exists() and any(request_workspace.iterdir()):
+        raise WorkerEntrypointError("This Actions run/attempt already has a non-empty SFRA workspace")
+
+    # Client creation happens only after feature, environment and webhook gates.
+    client = client_factory(token=token, repository=repository)
+    result = handle_github_issue_opened_event(
+        client=client,
+        payload=payload,
+        event_name=event_name,
+        action=action,
+        vault_git_root=str(checkout),
+        vault_root=str(checkout / "ГП"),
+        workspace_root=str(request_workspace),
+        source_commit_sha=source_sha,
+        workflow_run_id=f"{run_id}-{run_attempt}",
+        worker_commit_sha=source_sha,
+    )
+    return result
+
+
+def main() -> int:
+    """CLI entrypoint. Disabled-by-default is a successful no-op."""
+    try:
+        result = execute_from_environment(os.environ)
+    except WorkerDisabled:
+        print("SFRA_W1_OUTCOME=DISABLED")
+        return 0
+    print("SFRA_W1_OUTCOME=" + result.outcome)
+    return 0
+
+
+__all__ = [
+    "WorkerDisabled",
+    "WorkerEntrypointError",
+    "execute_from_environment",
+    "main",
+]
