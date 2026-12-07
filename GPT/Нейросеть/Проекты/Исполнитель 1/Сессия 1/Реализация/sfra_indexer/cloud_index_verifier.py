@@ -1560,6 +1560,7 @@ def verify_materialized_cloud_index(
     provider immutability or the outer CloudSnapshotRef itself.
     """
     parsed = parse_cloud_index_attestation(attestation)
+    database_descriptor: int | None = None
     try:
         if type(expected_source_revision) not in (
             GitCommitSourceRevision, ImmutableImportSourceRevision
@@ -1597,13 +1598,15 @@ def verify_materialized_cloud_index(
         expected_inventory = _expected_inventory(source_files)
         _validate_inventory(markdown_inventory, expected_inventory, parsed)
 
-        db_path, actual_digest, database_size, signature = _database_bytes(database_path)
+        db_path, actual_digest, database_size, signature, database_descriptor = _database_bytes(database_path)
         if actual_digest != parsed.database_sha256:
             raise CloudIndexVerificationError("database_digest_mismatch")
         if database_size != parsed.database_byte_size:
             raise CloudIndexVerificationError("database_size_mismatch")
 
-        counts, parsers = _verify_database_consistency(db_path, root, source_files)
+        counts, parsers = _verify_database_consistency(
+            db_path, database_descriptor, signature, root, source_files
+        )
 
         # Re-scan using the same descriptor-rooted admission rules. This catches
         # tree replacement or inventory drift during the SQLite verification.
@@ -1611,12 +1614,7 @@ def verify_materialized_cloud_index(
         if source_files_after != source_files:
             raise CloudIndexVerificationError("filesystem_race")
 
-        try:
-            after = db_path.stat()
-        except OSError:
-            raise CloudIndexVerificationError("database_invalid") from None
-        if _stat_signature(after) != signature:
-            raise CloudIndexVerificationError("database_invalid")
+        _assert_database_fd_identity(db_path, database_descriptor, signature)
 
         if parsed.markdown_document_count != parsed.active_document_count:
             raise CloudIndexVerificationError("document_mismatch")
@@ -1649,6 +1647,12 @@ def verify_materialized_cloud_index(
         raise CloudIndexVerificationError("node_integrity_failure") from None
     except (OSError, UnicodeError, ValueError, TypeError, KeyError, sqlite3.Error):
         raise CloudIndexVerificationError("verification_failed") from None
+    finally:
+        if database_descriptor is not None:
+            try:
+                os.close(database_descriptor)
+            except OSError:
+                pass
 
 
 
