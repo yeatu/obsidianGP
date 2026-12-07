@@ -142,7 +142,10 @@ def test_stdio_search_then_read_source_uses_one_snapshot_and_changes_no_checkout
                 await session.initialize()
 
                 listed = await session.list_tools()
-                schemas = {tool.name: tool.inputSchema for tool in listed.tools}
+                schemas = {
+                    tool.name: tool.model_dump(by_alias=True)["inputSchema"]
+                    for tool in listed.tools
+                }
                 assert set(schemas) == {"search_vault", "read_source"}
                 assert schemas["search_vault"]["additionalProperties"] is False
                 assert schemas["read_source"]["additionalProperties"] is False
