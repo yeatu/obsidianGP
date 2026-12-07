@@ -483,6 +483,16 @@ def test_source_address_change_fails_closed_for_old_node_id_and_hash(tmp_path):
     assert current["node_id"] != old["node_id"]
     assert current["content_hash"] != old["content_hash"]
 
+    current_lookup = get_node_by_id(
+        second.database_path,
+        current["node_id"],
+        current["content_hash"],
+        vault,
+    )
+    assert current_lookup.status is NodeLookupStatus.OK
+    assert current_lookup.node is not None
+    assert current_lookup.node.raw_text == "Replaced paragraph."
+
     lookup = get_node_by_id(
         second.database_path,
         old["node_id"],
