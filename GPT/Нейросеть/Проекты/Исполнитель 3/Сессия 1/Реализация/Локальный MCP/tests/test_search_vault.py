@@ -210,9 +210,13 @@ def test_search_vault_sdk_types_keep_known_and_focus_fields_closed():
 
 
 def test_build_search_vault_handler_exposes_the_contract_signature():
+    import asyncio
     from inspect import signature
     from typing import get_type_hints
 
+    from mcp.server import MCPServer
+    from mcp.server.context import ServerRequestContext
+    from mcp.server.mcpserver.context import Context
     from sfra_mcp_server.search_vault import build_search_vault_handler
     from sfra_mcp_server.tools import (
         FocusInput as PublishedFocusInput,
@@ -223,6 +227,8 @@ def test_build_search_vault_handler_exposes_the_contract_signature():
 
     service = _service()
     handler = build_search_vault_handler(service, _snapshot())
+    server = MCPServer("SearchVault schema fixture")
+    server.tool(name="search_vault")(handler)
 
     assert list(signature(handler).parameters) == [
         "query",
@@ -237,20 +243,39 @@ def test_build_search_vault_handler_exposes_the_contract_signature():
     ]
     hints = get_type_hints(handler, include_extras=True)
     assert hints["query"] is NonEmptyString
+    assert hints["task"] == NonEmptyString | None
     assert hints["budget_tokens"] is PositiveBudget
     assert hints["entities"] == list[NonEmptyString] | None
     assert hints["facets"] == list[NonEmptyString] | None
     assert hints["zones"] == list[NonEmptyString] | None
     assert hints["known"] == list[PublishedKnownVersionInput] | None
     assert hints["focus"] == list[PublishedFocusInput] | None
-    from types import SimpleNamespace
-    ctx = SimpleNamespace(request_context=SimpleNamespace(params={
-        "arguments": {"query": "wrapper query", "budget_tokens": 250},
-    }))
+    request_context = ServerRequestContext(
+        session=None,
+        lifespan_context={},
+        protocol_version="2025-03-26",
+        method="tools/call",
+        params={"name": "search_vault", "arguments": {
+            "query": "wrapper query", "budget_tokens": 250,
+        }},
+        request_id="fixture-search",
+    )
+    ctx = Context(request_context=request_context, mcp_server=server)
     response = handler("wrapper query", budget_tokens=250, ctx=ctx)
     assert response["context_pack"] is service.result.context_pack
     assert service.calls[0].query == "wrapper query"
     assert service.calls[0].budget_tokens == 250
+
+    published = asyncio.run(server.list_tools())[0].model_dump(by_alias=True)["inputSchema"]
+    assert published["additionalProperties"] is False or "additionalProperties" not in published
+    assert published["properties"]["query"]["minLength"] == 1
+    assert published["properties"]["task"]["anyOf"][0]["minLength"] == 1
+    assert published["properties"]["budget_tokens"]["minimum"] == 1
+    known = published["$defs"]["KnownVersionInput"]
+    assert known["additionalProperties"] is False
+    assert known["properties"]["node_id"]["minLength"] == 1
+    focus_item = published["properties"]["focus"]["anyOf"][0]["items"]["anyOf"]
+    assert any(item.get("minLength") == 1 for item in focus_item)
 
 
 def test_search_vault_rejects_result_from_another_snapshot():
@@ -351,15 +376,26 @@ def test_search_vault_accepts_structured_focus_and_preserves_match_mode() -> Non
 
 
 def test_sdk_handler_rejects_unknown_raw_json_rpc_arguments_before_service_call():
-    from types import SimpleNamespace
+    from mcp.server import MCPServer
+    from mcp.server.context import ServerRequestContext
+    from mcp.server.mcpserver.context import Context
     from mcp.server.mcpserver.exceptions import ToolError
     from sfra_mcp_server.search_vault import build_search_vault_handler
 
     service = _service()
     handler = build_search_vault_handler(service, _snapshot())
-    ctx = SimpleNamespace(request_context=SimpleNamespace(params={
-        "arguments": {"query": "valid query", "unrecognized": "must fail closed"},
-    }))
+    server = MCPServer("SearchVault raw argument fixture")
+    request_context = ServerRequestContext(
+        session=None,
+        lifespan_context={},
+        protocol_version="2025-03-26",
+        method="tools/call",
+        params={"name": "search_vault", "arguments": {
+            "query": "valid query", "unrecognized": "must fail closed",
+        }},
+        request_id="fixture-raw-arguments",
+    )
+    ctx = Context(request_context=request_context, mcp_server=server)
 
     with pytest.raises(ToolError):
         handler("valid query", ctx=ctx)
