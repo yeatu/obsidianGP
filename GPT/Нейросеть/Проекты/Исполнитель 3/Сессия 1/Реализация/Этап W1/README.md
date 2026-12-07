@@ -52,3 +52,39 @@ Delivery is at-least-once for service execution, not exactly-once. Per-Issue con
     pytest
 
 All adapter tests are synthetic. The fixture workflow installs the accepted B1, V2.1 integration, E2 search and V2.2 core layers without production data.
+
+
+## GitHub-native ephemeral snapshot prototype (synthetic-only)
+
+The additive `ephemeral_snapshot` composer is a bounded experiment for the
+owner-selected `yeatu/obsidianGP@main:ГП/` source model. It requires the caller
+to pass the exact source commit SHA from the GitHub event context; it never
+resolves a moving branch name itself.
+
+The composer:
+1. validates the checkout origin, exact HEAD, clean worktree and exact `ГП/`
+   source root;
+2. rejects symlinks and special files before E1 traversal;
+3. builds the E1 SQLite index outside the source checkout;
+4. creates the E1 manifest and verifies SQLite integrity/digest;
+5. creates a temporary local Git repository on `sfra-state` under the runner
+   workspace and commits only the two allowlisted state files;
+6. passes both exact clean checkouts through the existing E3
+   `bind_pinned_snapshot()` verifier and returns the factory-created
+   `PinnedSnapshot`.
+
+The temporary sidecar is never pushed, uploaded, or placed in the source
+checkout. It is disposable runner state. The helper is exercised only against
+synthetic source fixtures in this PR; it is not called by the live workflow.
+
+**Important limit:** the E3 V1 SnapshotRef is exact for one invocation. A new
+runner attempt rebuilds its own derived SQLite/manifest/temporary sidecar and
+therefore receives a new physical sidecar identity, even when the source
+commit is the same. This prototype does not provide a durable cross-run
+snapshot cache or retry-stable physical sidecar identity. Production request
+recovery/provenance must explicitly define whether the immutable source commit
+is the logical retry identity or whether a durable derived snapshot is needed.
+
+This experiment does not replace the accepted #112 object-store/catalogue
+architecture decision, alter CloudSnapshotRef v2, enable production Issues
+events, or authorize indexing the real `ГП/` corpus.

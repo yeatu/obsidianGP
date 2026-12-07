@@ -1,0 +1,212 @@
+"""GitHub-native, per-run E1/E3 snapshot composition for synthetic validation.
+
+The source checkout is immutable and pinned to one exact commit. The E1
+SQLite database, manifest and a temporary local sidecar Git commit live only
+under the caller-provided runner workspace; nothing is pushed or persisted.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass
+import re
+import stat
+import subprocess
+from pathlib import Path
+from typing import Any
+
+_REPOSITORY = "yeatu/obsidianGP"
+_SOURCE_REF = "main"
+_SOURCE_DIRECTORY = "ГП"
+_GIT_SHA_RE = re.compile(r"^[0-9a-f]{40}$")
+_ALLOWED_REMOTES = frozenset(
+    {
+        "https://github.com/yeatu/obsidianGP",
+        "https://github.com/yeatu/obsidianGP.git",
+        "git@github.com:yeatu/obsidianGP",
+        "git@github.com:yeatu/obsidianGP.git",
+        "ssh://git@github.com/yeatu/obsidianGP",
+        "ssh://git@github.com/yeatu/obsidianGP.git",
+    }
+)
+
+
+class EphemeralSnapshotError(ValueError):
+    """The exact source checkout or temporary E1/E3 snapshot is invalid."""
+
+
+@dataclass(frozen=True, slots=True)
+class EphemeralSnapshotBuild:
+    """One request-local, E3-verified snapshot and its temporary build metadata."""
+
+    snapshot: Any
+    index_result: Any
+    workspace_root: Path
+    sidecar_root: Path
+
+
+def _git(root: Path, *arguments: str) -> str:
+    try:
+        result = subprocess.run(
+            ["git", "-C", str(root), *arguments],
+            check=True,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+        )
+    except (OSError, subprocess.CalledProcessError) as exc:
+        raise EphemeralSnapshotError("Git snapshot verification failed") from exc
+    return result.stdout.strip()
+
+
+def _validate_source_tree(vault_root: Path) -> None:
+    """Reject symlinks and special files before E1 traverses the source scope."""
+    if vault_root.is_symlink() or not vault_root.is_dir():
+        raise EphemeralSnapshotError("The pinned ГП source root is unavailable")
+    try:
+        for path in vault_root.rglob("*"):
+            info = path.lstat()
+            if stat.S_ISLNK(info.st_mode):
+                raise EphemeralSnapshotError("The pinned source tree contains a symlink")
+            if not (stat.S_ISDIR(info.st_mode) or stat.S_ISREG(info.st_mode)):
+                raise EphemeralSnapshotError("The pinned source tree contains a special file")
+    except OSError as exc:
+        raise EphemeralSnapshotError("The pinned source tree could not be inspected") from exc
+
+
+def _validate_checkout(vault_git_root: Path, vault_root: Path, expected_sha: str) -> None:
+    if vault_git_root.is_symlink() or not vault_git_root.is_dir():
+        raise EphemeralSnapshotError("The source Git checkout is unavailable")
+    try:
+        checkout = vault_git_root.resolve(strict=True)
+        source = vault_root.resolve(strict=True)
+        if source != checkout / _SOURCE_DIRECTORY:
+            raise EphemeralSnapshotError("Only the exact repository ГП/ subtree may be indexed")
+    except (OSError, RuntimeError) as exc:
+        raise EphemeralSnapshotError("The source checkout paths are invalid") from exc
+
+    actual_sha = _git(checkout, "rev-parse", "--verify", "HEAD^{commit}")
+    if not _GIT_SHA_RE.fullmatch(actual_sha) or actual_sha != expected_sha:
+        raise EphemeralSnapshotError("The source checkout HEAD differs from the pinned commit SHA")
+
+    remote = _git(checkout, "remote", "get-url", "origin")
+    if remote not in _ALLOWED_REMOTES:
+        raise EphemeralSnapshotError("The source checkout origin is not yeatu/obsidianGP")
+
+    if _git(checkout, "status", "--porcelain", "--untracked-files=all"):
+        raise EphemeralSnapshotError("The pinned source checkout is dirty")
+    _validate_source_tree(source)
+
+
+def _prepare_workspace(workspace_root: Path, vault_git_root: Path) -> Path:
+    if workspace_root.is_symlink():
+        raise EphemeralSnapshotError("The temporary workspace must not be a symlink")
+    workspace = workspace_root.resolve()
+    checkout = vault_git_root.resolve()
+    if workspace == checkout or checkout in workspace.parents:
+        raise EphemeralSnapshotError("The temporary workspace must be outside the source checkout")
+    try:
+        if workspace.exists() and any(workspace.iterdir()):
+            raise EphemeralSnapshotError("The temporary workspace must be empty")
+        workspace.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        raise EphemeralSnapshotError("The temporary workspace is unavailable") from exc
+    return workspace
+
+
+def build_ephemeral_pinned_snapshot(
+    *,
+    vault_git_root: str | Path,
+    vault_root: str | Path,
+    workspace_root: str | Path,
+    source_commit_sha: str,
+    workflow_run_id: str | int,
+) -> EphemeralSnapshotBuild:
+    """Build a temporary E1 index and bind it through the existing E3 V1 verifier.
+
+    The caller must supply the immutable commit SHA from the GitHub event
+    context (never resolve `main` inside this function). The source scope is
+    fixed to `yeatu/obsidianGP@main:ГП/`. The temporary sidecar Git commit is
+    local to `workspace_root`; this function never pushes or calls a provider.
+    """
+    if not isinstance(source_commit_sha, str) or not _GIT_SHA_RE.fullmatch(source_commit_sha):
+        raise EphemeralSnapshotError("source_commit_sha must be a lowercase 40-character Git SHA")
+    if isinstance(workflow_run_id, bool) or not isinstance(workflow_run_id, (str, int)):
+        raise EphemeralSnapshotError("workflow_run_id must be a string or integer")
+    if not str(workflow_run_id).strip():
+        raise EphemeralSnapshotError("workflow_run_id must be non-empty")
+
+    checkout = Path(vault_git_root).expanduser()
+    source = Path(vault_root).expanduser()
+    workspace_input = Path(workspace_root).expanduser()
+    _validate_checkout(checkout, source, source_commit_sha)
+    workspace = _prepare_workspace(workspace_input, checkout)
+
+    index_root = workspace / "index-build"
+    sidecar_root = workspace / "sidecar"
+    try:
+        from sfra_indexer import index_vault
+        from sfra_indexer.state import create_state_snapshot, verify_state_directory
+        from sfra_context_integrations import bind_pinned_snapshot
+    except ImportError as exc:
+        raise EphemeralSnapshotError("The accepted E1 and E3 packages must be installed") from exc
+
+    try:
+        index_result = index_vault(source, index_root)
+    except Exception as exc:
+        raise EphemeralSnapshotError("E1 indexing failed for the pinned source revision") from exc
+
+    try:
+        create_state_snapshot(
+            index_result.database_path,
+            sidecar_root,
+            source_repository=_REPOSITORY,
+            vault_ref=_SOURCE_REF,
+            vault_commit_sha=source_commit_sha,
+            workflow_run_id=workflow_run_id,
+        )
+        _git(sidecar_root, "init", "--initial-branch=sfra-state")
+        _git(sidecar_root, "config", "user.name", "SFRA ephemeral snapshot")
+        _git(sidecar_root, "config", "user.email", "sfra-ephemeral@localhost")
+        _git(sidecar_root, "add", "--", "state/manifest.json", "state/structure.sqlite3")
+        staged = set(_git(sidecar_root, "diff", "--cached", "--name-only").splitlines())
+        if staged != {"state/manifest.json", "state/structure.sqlite3"}:
+            raise EphemeralSnapshotError("The temporary sidecar contains an unexpected file set")
+        _git(
+            sidecar_root,
+            "commit",
+            "--no-gpg-sign",
+            "-m",
+            f"Ephemeral E1 snapshot for source {source_commit_sha}",
+        )
+    except EphemeralSnapshotError:
+        raise
+    except Exception as exc:
+        raise EphemeralSnapshotError("The temporary E1 sidecar could not be committed locally") from exc
+
+    try:
+        snapshot = bind_pinned_snapshot(
+            sidecar_root=sidecar_root,
+            vault_git_root=checkout,
+            vault_root=source,
+            state_verifier=verify_state_directory,
+            expected_repository=_REPOSITORY,
+            expected_sidecar_branch="sfra-state",
+        )
+        if snapshot.ref.vault_commit_sha != source_commit_sha:
+            raise EphemeralSnapshotError("E3 bound a different source commit than requested")
+        snapshot.verify_current()
+    except EphemeralSnapshotError:
+        raise
+    except Exception as exc:
+        raise EphemeralSnapshotError("E3 refused the temporary pinned snapshot") from exc
+
+    if _git(checkout, "status", "--porcelain", "--untracked-files=all"):
+        raise EphemeralSnapshotError("The source checkout changed during temporary indexing")
+    if _git(sidecar_root, "status", "--porcelain", "--untracked-files=all"):
+        raise EphemeralSnapshotError("The temporary sidecar is not clean after binding")
+
+    return EphemeralSnapshotBuild(
+        snapshot=snapshot,
+        index_result=index_result,
+        workspace_root=workspace,
+        sidecar_root=sidecar_root,
+    )

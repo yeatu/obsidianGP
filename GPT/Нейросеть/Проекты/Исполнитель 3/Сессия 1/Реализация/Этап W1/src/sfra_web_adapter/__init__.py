@@ -10,3 +10,11 @@ from .ports import GitHubCommentStatusStore, GitHubIssueReader
 
 __all__ += ["GitHubAPIError", "GitHubREST", "handle_opened_event",
             "GitHubCommentStatusStore", "GitHubIssueReader"]
+
+from .ephemeral_snapshot import (
+    EphemeralSnapshotBuild,
+    EphemeralSnapshotError,
+    build_ephemeral_pinned_snapshot,
+)
+
+__all__ += ["EphemeralSnapshotBuild", "EphemeralSnapshotError", "build_ephemeral_pinned_snapshot"]
