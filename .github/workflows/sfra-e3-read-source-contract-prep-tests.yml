@@ -48,7 +48,7 @@ jobs:
               raise SystemExit(f"Expected MCP SDK 2.3.0, found {actual}")
           print("MCP SDK version:", actual)
           PY
-      - name: Run fixture-only read_source request contract tests
+      - name: Run fixture-only read_source contract and adapter tests
         run: |
           MCP_DIR="GPT/Нейросеть/Проекты/Исполнитель 3/Сессия 1/Реализация/Локальный MCP"
           python -m pytest -q "$MCP_DIR/tests/test_read_source_contract.py" "$MCP_DIR/tests/test_read_source.py"

@@ -210,7 +210,7 @@ def test_supplied_snapshot_id_is_only_an_assertion_and_must_match():
 @pytest.mark.parametrize(
     "bad",
     [
-        {},
+        {"node_id": None},
         {"node_id": ""},
         {"expected_hash": "sha256:" + "A" * 64},
         {"scope": "all"},
