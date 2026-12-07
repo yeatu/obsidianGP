@@ -4,7 +4,8 @@ import hashlib
 import json
 import sqlite3
 
-from sfra_indexer import connect_database, index_vault
+from sfra_indexer import connect_database, index_vault, parse_markdown, source_address_node_ids
+from sfra_indexer.identity import deterministic_node_id
 
 
 def open_db(index_result):
@@ -694,3 +695,65 @@ def test_source_address_strategy_indexes_multiple_documents_in_one_fresh_index(t
         ]
     assert paths == ["first.md", "nested/second.md"]
     assert len(node_ids) == len(set(node_ids))
+
+
+def test_source_address_ids_disambiguate_compact_nested_list_nodes(tmp_path):
+    source = (
+        "# Судебная власть\n\n"
+        "- - **Высокий суд** рассматривает сложные гражданские дела\n"
+        "\t- Королевская скамья\n"
+        "\t- Канцлерское отделение\n"
+        "\t- Семейное отделение\n"
+        "- **Апелляционный суд** рассматривает апелляции\n"
+        "\t- Гражданское отделение\n"
+        "\t- Уголовное отделение\n"
+        "\t\t- - **Уголовные дела** возбуждаются от имени Короны\n"
+    )
+    source_identity = "github:yeatu/obsidianGP@main:ГП"
+
+    first_document = parse_markdown(source, "nested-lists.md")
+    second_document = parse_markdown(source, "nested-lists.md")
+    base_ids = [
+        deterministic_node_id(source_identity, node)
+        for node in first_document.iter_nodes()
+    ]
+    assert len(base_ids) > len(set(base_ids)), (
+        "fixture must reproduce repeated source-address-v1 base addresses"
+    )
+
+    first_ids = source_address_node_ids(source_identity, first_document)
+    second_ids = source_address_node_ids(source_identity, second_document)
+    assert len(first_ids) == len(base_ids)
+    assert len(set(first_ids.values())) == len(first_ids)
+    assert first_ids == second_ids
+
+    collision_keys = {
+        node.local_key
+        for node, base_id in zip(first_document.iter_nodes(), base_ids)
+        if base_ids.count(base_id) > 1
+    }
+    assert collision_keys
+    assert all(first_ids[key] != base_ids[index] for index, key in enumerate(
+        node.local_key for node in first_document.iter_nodes()
+    ) if key in collision_keys)
+
+
+def test_source_address_collision_resolution_preserves_non_colliding_ids(tmp_path):
+    source = (
+        "# Header\n\n"
+        "Stable paragraph.\n\n"
+        "- - Nested item\n"
+        "\t- Child item\n"
+        "\t- Another child\n"
+        "\n"
+        "Tail paragraph.\n"
+    )
+    source_identity = "github:yeatu/obsidianGP@main:ГП"
+    document = parse_markdown(source, "stable.md")
+    ids = source_address_node_ids(source_identity, document)
+    for node in document.iter_nodes():
+        assert ids[node.local_key] == deterministic_node_id(source_identity, node) or sum(
+            deterministic_node_id(source_identity, other)
+            == deterministic_node_id(source_identity, node)
+            for other in document.iter_nodes()
+        ) > 1
