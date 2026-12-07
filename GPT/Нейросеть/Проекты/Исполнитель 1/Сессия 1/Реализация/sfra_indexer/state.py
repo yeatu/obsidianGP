@@ -171,8 +171,13 @@ def create_state_snapshot(
     vault_ref: str,
     vault_commit_sha: str,
     workflow_run_id: str | int,
+    node_id_strategy: str | None = None,
 ) -> dict[str, Any]:
     """Create a consistent SQLite Backup API snapshot and its integrity manifest."""
+    if node_id_strategy is not None and node_id_strategy not in {
+        "incremental-uuid4-v1", "source-address-v1"
+    }:
+        raise StateError("Unsupported Node ID strategy in state manifest")
     if not isinstance(vault_ref, str) or not vault_ref.strip():
         raise StateError("vault_ref must be a non-empty branch, tag, or commit ref")
     if (
@@ -230,6 +235,8 @@ def create_state_snapshot(
             "workflow_run_id": str(workflow_run_id),
             "updated_at": datetime.now(timezone.utc).isoformat(),
         }
+        if node_id_strategy is not None:
+            manifest["node_id_strategy"] = node_id_strategy
         _atomic_write_json(manifest_path, manifest)
         return verify_state_directory(root)
     except sqlite3.Error as exc:
