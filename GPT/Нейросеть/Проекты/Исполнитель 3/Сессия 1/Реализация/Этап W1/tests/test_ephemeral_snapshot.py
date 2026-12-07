@@ -418,15 +418,14 @@ def test_ephemeral_w1_composition_runs_one_v22_issue_per_temporary_snapshot(tmp_
     )
     read_status = read_composition.run(502)
     assert isinstance(read_status, TransportStatusV2)
-    assert read_status.transport_status == "COMPLETED", {
-        "error_code": read_status.error_code,
-        "captured_read_status": getattr(read_composition._read_capture.last_result, "status", None),
-        "captured_error_type": read_composition._read_capture.last_error_type,
-        "captured_error_code": read_composition._read_capture.last_error_code,
-        "captured_expected_scope": read_composition._read_capture.last_error_expected_scope,
-        "captured_actual_scope": read_composition._read_capture.last_error_actual_scope,
-        "captured_requested_scope": read_composition._read_capture.last_requested_scope,
-    }
+    assert read_status.transport_status == "COMPLETED", (
+        f"worker={read_status.error_code}; "
+        f"error={read_composition._read_capture.last_error_type}/"
+        f"{read_composition._read_capture.last_error_code}; "
+        f"requested={read_composition._read_capture.last_requested_scope!r}; "
+        f"expected={read_composition._read_capture.last_error_expected_scope!r}; "
+        f"actual={read_composition._read_capture.last_error_actual_scope!r}"
+    )
     assert read_status.operation == "read_source"
     read_result = read_composition._read_capture.last_result
     assert read_result is not None and read_result.status == "ok"
