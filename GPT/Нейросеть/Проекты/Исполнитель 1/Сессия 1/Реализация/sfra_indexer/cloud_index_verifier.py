@@ -1114,6 +1114,8 @@ def _parent_identity_live_at_generation(
 
 def _verify_database_consistency(
     db_path: Path,
+    database_descriptor: int,
+    database_signature: tuple[int, int, int, int, int],
     source_root: Path,
     source_files: tuple[tuple[str, int, str], ...],
 ) -> tuple[tuple[int, int, int, int, int], tuple[ParserIdentity, ...]]:
@@ -1124,7 +1126,9 @@ def _verify_database_consistency(
         if len(source_by_path) != len(source_files):
             raise CloudIndexVerificationError("inventory_mismatch")
 
-        connection = _read_only_connection(db_path)
+        _assert_database_fd_identity(db_path, database_descriptor, database_signature)
+        connection = _read_only_connection_for_descriptor(database_descriptor)
+        _assert_database_fd_identity(db_path, database_descriptor, database_signature)
         if (not connection.in_transaction
                 or connection.execute("PRAGMA query_only").fetchone()[0] != 1):
             raise CloudIndexVerificationError("sqlite_integrity_failure")
@@ -1460,6 +1464,7 @@ def _verify_database_consistency(
                 parser_pairs, key=lambda pair: (pair[0].encode("utf-8"), pair[1].encode("utf-8"))
             )
         )
+        _assert_database_fd_identity(db_path, database_descriptor, database_signature)
         return counts, parsers
     except CloudIndexVerificationError:
         raise
