@@ -78,10 +78,10 @@ def test_builds_exact_ephemeral_e1_sidecar_and_binds_existing_e3_snapshot(tmp_pa
     assert _git(built.sidecar_root, "branch", "--show-current") == "sfra-state"
     assert _git(built.sidecar_root, "status", "--porcelain", "--untracked-files=all") == ""
     assert _git(checkout, "status", "--porcelain", "--untracked-files=all") == ""
-    assert list((built.sidecar_root / "state").iterdir()) == [
-        built.sidecar_root / "state" / "manifest.json",
-        built.sidecar_root / "state" / "structure.sqlite3",
-    ]
+    assert {path.name for path in (built.sidecar_root / "state").iterdir()} == {
+        "manifest.json",
+        "structure.sqlite3",
+    }
     built.snapshot.verify_current()
 
 
