@@ -1392,6 +1392,7 @@ def _attestation_for_database(attestation: dict, database_path: Path) -> dict:
 
 def test_fd_sqlite_uri_reads_the_hashed_database_when_path_names_valid_database_b(tmp_path):
     root, db_path, inventory, attestation = _fixture(tmp_path)
+    original_a = db_path.read_bytes()
     variant = tmp_path / "valid-database-b.sqlite3"
     timestamp_a, timestamp_b = _valid_database_variant(db_path, variant)
 
@@ -1441,14 +1442,8 @@ def test_fd_sqlite_uri_reads_the_hashed_database_when_path_names_valid_database_
         os.replace(backup, db_path)
         os.close(descriptor)
 
-    assert db_path.read_bytes() == _fixture_database_bytes(attestation, db_path)
-
-
-def _fixture_database_bytes(attestation: dict, path: Path) -> bytes:
-    """Return restored A bytes after asserting the original attested digest."""
-    raw = path.read_bytes()
-    assert _sha(raw) == attestation["database"]["sha256"]
-    return raw
+    assert db_path.read_bytes() == original_a
+    assert _sha(db_path.read_bytes()) == attestation["database"]["sha256"]
 
 
 def test_verifier_fails_closed_when_database_path_is_rebound_after_hashing(
