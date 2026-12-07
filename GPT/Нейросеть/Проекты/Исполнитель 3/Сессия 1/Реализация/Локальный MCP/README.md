@@ -58,6 +58,30 @@ python -m sfra_mcp_server
 
 CLI строит verified search service graph до запуска stdio server. Ошибка конфигурации или composition завершает процесс с кодом 2; удалённый transport API не предоставляется.
 
+## Пример подключения к MCP host
+
+Для host, который запускает локальные MCP server через stdio, добавьте запись в его конфигурацию серверов. Это общий формат `command` / `args` / `env`; расположение самого файла конфигурации определяется конкретным host.
+
+```json
+{
+  "mcpServers": {
+    "sfra-local": {
+      "command": "python",
+      "args": ["-m", "sfra_mcp_server"],
+      "env": {
+        "SFRA_SIDECAR_ROOT": "/absolute/path/to/sidecar-checkout",
+        "SFRA_VAULT_GIT_ROOT": "/absolute/path/to/vault-checkout",
+        "SFRA_VAULT_SUBDIR": "ГП"
+      }
+    }
+  }
+}
+```
+
+Замените абсолютные пути на локальные пути двух независимых Git checkout. Не помещайте токены, пароли или provider credentials в эти параметры: данный сервер не использует удалённые provider credentials.
+
+**Текущий статус интерфейса:** bootstrap публикует две схемы tool discovery, но `search_vault` и `read_source` пока остаются fail-closed placeholders. Реальные обработчики и их runtime wiring будут включены только после независимой A-проверки и отдельных C-приёмок #38, #39 и #40. Этот фрагмент конфигурации проверяет форму подключения по stdio, но сам по себе не означает, что поиск/чтение уже включены.
+
 ## Передача на независимую проверку
 
 Текущая реализация bootstrap/schema восстановлена на свежей ветке от main в PR #421. Exact HEAD: `cf1910e99c6015c64f1e05adcb4f149817aa514c`; base main: `954b5377d25e9a6347c7e97c2073c7eeadad9b6e`; fixture-only CI [47827680244](https://github.com/yeatu/obsidianGP/actions/runs/47827680244) завершился success: SDK `mcp==2.3.0`, 40 tests passed. Независимая проверка запрошена в [#422](https://github.com/yeatu/obsidianGP/issues/422).
