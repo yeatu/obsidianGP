@@ -626,16 +626,12 @@ def test_ephemeral_composition_runs_full_w1_event_worker_and_comment_round_trip(
         content_snapshot=read_composition.snapshot,
     )
     stored_read_status = read_composition.worker._status_store.get_status(602)
-    assert read_outcome == "COMPLETED", {
-        "status_schema_version": stored_read_status.status_schema_version,
-        "transport_status": stored_read_status.transport_status,
-        "error_code": stored_read_status.error_code,
-        "operation": stored_read_status.operation,
-        "request_id": stored_read_status.request_id,
-        "captured_read_status": getattr(read_composition._read_capture.last_result, "status", None),
-        "captured_exception_type": read_composition._read_capture.last_error_type,
-        "captured_exception_code": read_composition._read_capture.last_error_code,
-    }
+    assert read_outcome == "COMPLETED", (
+        f"status={stored_read_status.transport_status}; "
+        f"error={stored_read_status.error_code}; "
+        f"exception={read_composition._read_capture.last_error_type}; "
+        f"exception_code={read_composition._read_capture.last_error_code}"
+    )
     assert read_reader.calls == [602]
     read_comments = comments.by_issue[602]
     assert len(read_comments) == 2
