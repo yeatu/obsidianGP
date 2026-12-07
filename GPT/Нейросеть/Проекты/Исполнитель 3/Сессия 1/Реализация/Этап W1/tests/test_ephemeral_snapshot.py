@@ -423,6 +423,9 @@ def test_ephemeral_w1_composition_runs_one_v22_issue_per_temporary_snapshot(tmp_
         "captured_read_status": getattr(read_composition._read_capture.last_result, "status", None),
         "captured_error_type": read_composition._read_capture.last_error_type,
         "captured_error_code": read_composition._read_capture.last_error_code,
+        "captured_expected_scope": read_composition._read_capture.last_error_expected_scope,
+        "captured_actual_scope": read_composition._read_capture.last_error_actual_scope,
+        "captured_requested_scope": read_composition._read_capture.last_requested_scope,
     }
     assert read_status.operation == "read_source"
     read_result = read_composition._read_capture.last_result

@@ -33,18 +33,30 @@ class _CapturingReadSourceApplication:
         self.last_result: Any | None = None
         self.last_error_type: str | None = None
         self.last_error_code: str | None = None
+        self.last_error_expected_scope: str | None = None
+        self.last_error_actual_scope: str | None = None
+        self.last_requested_scope: str | None = None
 
     def read(self, request: Any) -> Any:
         self.last_error_type = None
         self.last_error_code = None
+        self.last_error_expected_scope = None
+        self.last_error_actual_scope = None
+        self.last_requested_scope = getattr(request, "scope", None)
         try:
             result = self._service.read(request)
         except Exception as exc:
-            # Retain only a safe class/code diagnostic. Never retain exception
-            # messages, request data, source text or arbitrary exception attrs.
+            # Retain only a safe class/code/scope diagnostic. Never retain
+            # exception messages, request data, source text or arbitrary attrs.
             self.last_error_type = type(exc).__name__
             code = getattr(exc, "code", None)
             self.last_error_code = code if isinstance(code, str) and code else None
+            details = getattr(exc, "details", {})
+            if isinstance(details, dict) or hasattr(details, "get"):
+                expected = details.get("expected_scope")
+                actual = details.get("actual_scope")
+                self.last_error_expected_scope = expected if isinstance(expected, str) else None
+                self.last_error_actual_scope = actual if isinstance(actual, str) else None
             raise
         self.last_result = result
         return result
