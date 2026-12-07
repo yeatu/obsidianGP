@@ -5,6 +5,7 @@ import hashlib
 from pathlib import Path
 from types import SimpleNamespace
 
+from sfra_context_builder import SnapshotRef
 from sfra_mcp_server import cli as cli_module
 from sfra_mcp_server import composition as composition_module
 from sfra_mcp_server import server as server_module
@@ -71,11 +72,25 @@ def test_composition_failure_sanitizes_private_import_detail_and_keeps_stdout_em
 def test_runtime_tool_discovery_exposes_exactly_two_closed_read_only_slots(
     tmp_path, monkeypatch
 ) -> None:
+    snapshot = SnapshotRef("a" * 40, "b" * 40, "sha256:" + "c" * 64)
+
+    class FakeSearchService:
+        def search(self, request, *, source_reads=()):
+            raise AssertionError("discovery must not invoke search")
+
+    class FakeReadSourceService:
+        pinned_snapshot = snapshot
+
+        def read(self, request):
+            raise AssertionError("discovery must not invoke read_source")
+
     fake_services = SimpleNamespace(
-        pinned_snapshot=object(),
+        pinned_snapshot=SimpleNamespace(ref=snapshot),
+        snapshot=snapshot,
         source_reader=object(),
         pipeline=object(),
-        search_vault=object(),
+        search_vault=FakeSearchService(),
+        read_source=FakeReadSourceService(),
     )
     monkeypatch.setattr(
         server_module,
@@ -121,11 +136,25 @@ def test_runtime_bootstrap_discovery_does_not_mutate_disposable_vault_or_sidecar
     )
     before = _fixture_fingerprint(tmp_path)
 
+    snapshot = SnapshotRef("a" * 40, "b" * 40, "sha256:" + "c" * 64)
+
+    class FakeSearchService:
+        def search(self, request, *, source_reads=()):
+            raise AssertionError("discovery must not invoke search")
+
+    class FakeReadSourceService:
+        pinned_snapshot = snapshot
+
+        def read(self, request):
+            raise AssertionError("discovery must not invoke read_source")
+
     fake_services = SimpleNamespace(
-        pinned_snapshot=object(),
+        pinned_snapshot=SimpleNamespace(ref=snapshot),
+        snapshot=snapshot,
         source_reader=object(),
         pipeline=object(),
-        search_vault=object(),
+        search_vault=FakeSearchService(),
+        read_source=FakeReadSourceService(),
     )
     monkeypatch.setattr(
         server_module,
