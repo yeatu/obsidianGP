@@ -1269,3 +1269,35 @@ def test_github_runner_entrypoint_requires_runner_temp_outside_checkout_before_c
 
     assert calls == []
     assert _git(checkout, "status", "--porcelain", "--untracked-files=all") == ""
+
+
+def test_github_runner_entrypoint_rejects_non_default_branch_before_event_read(tmp_path: Path):
+    from sfra_web_adapter.github_runner import WorkerEntrypointError, execute_from_environment
+
+    calls = []
+
+    def client_factory(**kwargs):
+        calls.append(kwargs)
+        return _FakeGitHubRESTClient()
+
+    runner_temp = tmp_path / "runner-temp"
+    runner_temp.mkdir()
+    env = {
+        "SFRA_GITHUB_WORKER_ENABLED": "1",
+        "GITHUB_REPOSITORY": "yeatu/obsidianGP",
+        "GITHUB_EVENT_NAME": "issues",
+        "GITHUB_REF": "refs/heads/feature",
+        "GITHUB_EVENT_ACTION": "opened",
+        "GITHUB_SHA": "a" * 40,
+        "GITHUB_EVENT_PATH": str(tmp_path / "missing-event.json"),
+        "GITHUB_WORKSPACE": str(tmp_path),
+        "RUNNER_TEMP": str(runner_temp),
+        "GITHUB_RUN_ID": "123456789",
+        "GITHUB_RUN_ATTEMPT": "1",
+        "GITHUB_TOKEN": "synthetic-test-token",
+    }
+    with pytest.raises(WorkerEntrypointError, match="default branch main"):
+        execute_from_environment(env, client_factory=client_factory)
+
+    assert calls == []
+    assert not (runner_temp / "sfra-w1").exists()
