@@ -38,7 +38,7 @@ Composition root связывает E1 read_source_scope / resolve_current_node 
 
 Публичная identity состоит из vault_commit_sha, sidecar_commit_sha и manifest_sha256; snapshot_id является их производным значением. MCP caller переносит identity из ответа поиска в запрос чтения, а сервер не подменяет старый snapshot текущим.
 
-ReadSourceService намеренно не создаётся в runtime composition. Подключение read_source заблокировано координатором до независимой проверки и C acceptance для #36/#51. Сам зарегистрированный tool slot пока возвращает явную ошибку и не вызывает E1.
+ReadSourceService намеренно не создаётся в runtime composition. Verifier chain #36/#51/#67/#79 уже независимо проверена и принята. Оставшийся gate для read_source — завершение адаптера #40, его независимый A-review и отдельная C-приёмка интеграции в #38. До этого зарегистрированный tool slot возвращает явную ошибку и не вызывает E1.
 
 ## MCP tools и граница child issues
 
@@ -60,6 +60,6 @@ CLI строит verified search service graph до запуска stdio server.
 
 ## Передача на независимую проверку
 
-Issue #38 реализована в пределах утверждённого scope и передана независимой роли A через [Review Request #65](https://github.com/yeatu/obsidianGP/issues/65). Проверяемый code baseline: `6f356763abe9b6d55dd1fc66839c6b01a7023f2d`; dedicated fixture CI run [44228442072](https://github.com/yeatu/obsidianGP/actions/runs/44228442072) завершился success, 24 tests passed, SDK `mcp==2.3.0`.
+Текущая реализация bootstrap/schema восстановлена на свежей ветке от main в PR #421. Exact HEAD: `cf1910e99c6015c64f1e05adcb4f149817aa514c`; base main: `954b5377d25e9a6347c7e97c2073c7eeadad9b6e`; fixture-only CI [47827680244](https://github.com/yeatu/obsidianGP/actions/runs/47827680244) завершился success: SDK `mcp==2.3.0`, 40 tests passed. Независимая проверка запрошена в [#422](https://github.com/yeatu/obsidianGP/issues/422).
 
-PR #47 не слит. После A review требуется C acceptance, так как изменение затрагивает межмодульную composition и публичную security boundary. `read_source` не включён в runtime composition до принятия #36/#51 и C acceptance.
+PR #421 остаётся открытым и не слитым до независимого A review и отдельного C acceptance межмодульной composition/public security boundary. Обработчики #39 и #40 подготовлены отдельными PR #424 и #427; `read_source` остаётся fail-closed в runtime до отдельной C-интеграции после A review этих адаптеров.
