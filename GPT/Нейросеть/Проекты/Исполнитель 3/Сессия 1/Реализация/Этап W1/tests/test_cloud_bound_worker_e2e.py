@@ -590,11 +590,19 @@ def test_bounded_content_projection_publishes_only_verified_text_in_intended_com
     assert search_result is not None and search_result.context_pack["Included"]
     search_comment = _status_comment(comments, search_issue.number)
     assert "SFRA source content v1" in search_comment
-    for item in search_result.context_pack["Included"]:
-        assert item["raw_text"] in search_comment
-        assert item["source_path"] in search_comment
-        assert item["content_hash"] in search_comment
-    assert "Отложенный материал" not in search_comment
+    search_json = search_comment.split("SFRA source content v1\\n", 1)[1]
+    search_json = search_json.split("```json\\n", 1)[1].split("\\n```", 1)[0]
+    search_projection = json.loads(search_json)
+    assert [item["raw_text"] for item in search_projection["items"]] == [
+        item["raw_text"] for item in search_result.context_pack["Included"]
+    ]
+    assert [item["source_path"] for item in search_projection["items"]] == [
+        item["source_path"] for item in search_result.context_pack["Included"]
+    ]
+    assert [item["content_hash"] for item in search_projection["items"]] == [
+        item["content_hash"] for item in search_result.context_pack["Included"]
+    ]
+    assert "Отложенный материал" not in search_json
     assert len(search_comment.encode("utf-8")) <= 60 * 1024
 
     first = search_result.search.batch.candidates[0]
@@ -625,9 +633,12 @@ def test_bounded_content_projection_publishes_only_verified_text_in_intended_com
     assert read_result is not None and read_result.status == "ok"
     read_comment = _status_comment(comments, read_issue.number)
     assert "SFRA source content v1" in read_comment
-    assert read_result.fragments[0].raw_text in read_comment
-    assert read_result.fragments[0].source_path in read_comment
-    assert read_result.fragments[0].content_hash in read_comment
+    read_json = read_comment.split("SFRA source content v1\\n", 1)[1]
+    read_json = read_json.split("```json\\n", 1)[1].split("\\n```", 1)[0]
+    read_projection = json.loads(read_json)
+    assert read_projection["items"][0]["raw_text"] == read_result.fragments[0].raw_text
+    assert read_projection["items"][0]["source_path"] == read_result.fragments[0].source_path
+    assert read_projection["items"][0]["content_hash"] == read_result.fragments[0].content_hash
     assert len(read_comment.encode("utf-8")) <= 60 * 1024
 
     # Content is emitted only to these intended synthetic Issue comments.
