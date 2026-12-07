@@ -32,13 +32,27 @@ def _file_hash(source: str) -> str:
     return "sha256:" + hashlib.sha256(source.encode("utf-8")).hexdigest()
 
 
-def index_vault(vault_path: str | Path, index_dir: str | Path) -> IndexResult:
-    """Incrementally index Markdown files into an external SQLite sidecar.
+def index_vault(
+    vault_path: str | Path,
+    index_dir: str | Path,
+    *,
+    node_id_strategy: str = "incremental-uuid4-v1",
+    source_identity: str | None = None,
+) -> IndexResult:
+    """Index Markdown files into an external SQLite sidecar.
 
-    Only files with a changed whole-file SHA-256 are parsed. Each changed
-    document is committed atomically, including node matching, new versions,
-    stale/ambiguous states, match events and Passage replacement.
+    The default retains the established incremental UUID4 identity behavior.
+    Explicit source-address-v1 mode is restricted to a fresh database so it
+    cannot be mixed with a persistent incremental Node ID history.
     """
+    if node_id_strategy not in {"incremental-uuid4-v1", "source-address-v1"}:
+        raise ValueError("Unsupported E1 Node ID strategy")
+    if node_id_strategy == "source-address-v1" and (
+        not isinstance(source_identity, str)
+        or not source_identity.strip()
+        or source_identity.strip() != source_identity
+    ):
+        raise ValueError("source-address-v1 requires canonical source_identity")
     vault = Path(vault_path).expanduser().resolve()
     destination = Path(index_dir).expanduser().resolve()
     if not vault.is_dir():
@@ -59,6 +73,9 @@ def index_vault(vault_path: str | Path, index_dir: str | Path) -> IndexResult:
                 "SELECT document_pk, source_path, source_sha256, status FROM documents"
             ).fetchall()
         }
+        if node_id_strategy == "source-address-v1" and existing_documents:
+            raise ValueError("source-address-v1 requires a fresh E1 index directory")
+
         markdown_files = sorted(
             (item for item in vault.rglob("*") if item.is_file() and item.suffix.lower() == ".md"),
             key=lambda item: item.as_posix().casefold(),
@@ -81,7 +98,13 @@ def index_vault(vault_path: str | Path, index_dir: str | Path) -> IndexResult:
                 continue
 
             parsed = parse_markdown(source, relative_path)
-            save_parsed_document(connection, parsed, source_hash)
+            save_parsed_document(
+                connection,
+                parsed,
+                source_hash,
+                node_id_strategy=node_id_strategy,
+                source_identity=source_identity,
+            )
             documents_indexed += 1
             nodes_saved += sum(1 for _ in parsed.iter_nodes())
             passages_saved += len(parsed.passages)
