@@ -491,7 +491,7 @@ def test_source_address_change_fails_closed_for_old_node_id_and_hash(tmp_path):
     )
     assert current_lookup.status is NodeLookupStatus.OK
     assert current_lookup.node is not None
-    assert current_lookup.node.raw_text == "Replaced paragraph."
+    assert current_lookup.node.raw_text == "Replaced paragraph.\n"
 
     lookup = get_node_by_id(
         second.database_path,
