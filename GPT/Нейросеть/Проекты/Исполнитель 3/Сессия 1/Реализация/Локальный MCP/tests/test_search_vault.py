@@ -11,6 +11,28 @@ from sfra_context_integrations.pipeline import ContextIntegrationResult
 from sfra_context_integrations.search_adapter import SearchAdapterResult
 from sfra_mcp_server.search_vault import SearchVaultTool, SearchVaultToolError
 
+from mcp.server.mcpserver.context import Context
+from mcp.server.mcpserver.exceptions import ToolError
+from sfra_mcp_server.tools import (
+    LowerSha256,
+    NonEmptyString,
+    PositiveBudget,
+    SnapshotInput,
+    SourceScope,
+)
+
+
+def _schema_only_read_source(
+    node_id: NonEmptyString,
+    expected_hash: LowerSha256,
+    scope: SourceScope,
+    snapshot: SnapshotInput,
+    budget_tokens: PositiveBudget | None = None,
+    *,
+    ctx: Context,
+) -> dict[str, str]:
+    raise ToolError("read_source is disabled in this search schema fixture")
+
 
 def _snapshot() -> SnapshotRef:
     return SnapshotRef(
@@ -234,26 +256,9 @@ def test_build_search_vault_handler_exposes_the_contract_signature():
 
     # Register the second accepted tool slot as a typed fail-closed placeholder
     # so the shared root-schema closer can validate both public object schemas.
-    from mcp.server.mcpserver.exceptions import ToolError
-    from sfra_mcp_server.tools import (
-        LowerSha256,
-        SnapshotInput,
-        SourceScope,
-        _close_root_schemas,
-    )
+    from sfra_mcp_server.tools import _close_root_schemas
 
-    @server.tool(name="read_source")
-    def read_source(
-        node_id: NonEmptyString,
-        expected_hash: LowerSha256,
-        scope: SourceScope,
-        snapshot: SnapshotInput,
-        budget_tokens: PositiveBudget | None = None,
-        *,
-        ctx: Context,
-    ) -> dict[str, str]:
-        raise ToolError("read_source is disabled in this schema fixture")
-
+    server.tool(name="read_source")(_schema_only_read_source)
     _close_root_schemas(server)
 
     assert list(signature(handler).parameters) == [
