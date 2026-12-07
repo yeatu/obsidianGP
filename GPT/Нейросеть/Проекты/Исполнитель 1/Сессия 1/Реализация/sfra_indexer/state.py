@@ -77,7 +77,11 @@ _UUID_NODE_ID_RE = re.compile(
 _SOURCE_ADDRESS_NODE_ID_RE = re.compile(r"node_[0-9a-f]{64}\Z")
 
 
-def _validate_database_node_id_strategy(path: Path, strategy: str | None) -> None:
+def _validate_database_node_id_strategy(
+    path: Path,
+    strategy: str | None,
+    source_identity: str | None = None,
+) -> None:
     """Ensure every stored/reference Node ID matches the manifest's declared strategy.
 
     Older manifests without a strategy remain readable. New strategy-bearing
@@ -90,6 +94,10 @@ def _validate_database_node_id_strategy(path: Path, strategy: str | None) -> Non
         if strategy == "incremental-uuid4-v1"
         else _SOURCE_ADDRESS_NODE_ID_RE
     )
+    if strategy == "source-address-v1" and (
+        not isinstance(source_identity, str) or not source_identity.strip()
+    ):
+        raise StateError("source-address-v1 database validation requires its source identity")
     connection = _read_only_connection(path)
     try:
         tables = {
@@ -110,8 +118,68 @@ def _validate_database_node_id_strategy(path: Path, strategy: str | None) -> Non
                     f"SQLite {location} does not match manifest Node ID strategy {strategy!r}"
                 )
 
-        for row in connection.execute("SELECT node_id FROM structural_nodes"):
-            check(row[0], "structural_nodes.node_id")
+        if strategy == "source-address-v1":
+            rows = connection.execute(
+                """SELECT node_id, source_path, node_type, heading_path_json,
+                          line_start, line_end, char_start, char_end,
+                          byte_start, byte_end, raw_text, content_hash
+                   FROM structural_nodes"""
+            )
+            for row in rows:
+                node_id = row[0]
+                source_path = row[1]
+                node_type = row[2]
+                heading_json = row[3]
+                spans = row[4:10]
+                raw_text = row[10]
+                stored_hash = row[11]
+                if not all(isinstance(value, str) and value for value in (
+                    source_path, node_type, heading_json, raw_text, stored_hash
+                )):
+                    raise StateError("SQLite structural node source-address fields are malformed")
+                try:
+                    heading_path = json.loads(heading_json)
+                except (TypeError, json.JSONDecodeError) as exc:
+                    raise StateError("SQLite structural node heading path is malformed") from exc
+                if not isinstance(heading_path, list) or not all(
+                    isinstance(part, str) for part in heading_path
+                ):
+                    raise StateError("SQLite structural node heading path is malformed")
+                if any(isinstance(value, bool) or not isinstance(value, int) for value in spans):
+                    raise StateError("SQLite structural node source span is malformed")
+                actual_hash = "sha256:" + hashlib.sha256(raw_text.encode("utf-8")).hexdigest()
+                if stored_hash != actual_hash:
+                    raise StateError("SQLite structural node Content Hash does not match its raw text")
+                address = {
+                    "strategy": "source-address-v1",
+                    "source_identity": source_identity,
+                    "source_path": source_path,
+                    "node_type": node_type,
+                    "heading_path": heading_path,
+                    "span": {
+                        "line_start": spans[0],
+                        "line_end": spans[1],
+                        "char_start": spans[2],
+                        "char_end": spans[3],
+                        "byte_start": spans[4],
+                        "byte_end": spans[5],
+                    },
+                    "content_hash": stored_hash,
+                }
+                canonical = json.dumps(
+                    address,
+                    ensure_ascii=False,
+                    separators=(",", ":"),
+                    sort_keys=True,
+                )
+                expected_id = "node_" + hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+                if node_id != expected_id:
+                    raise StateError(
+                        "SQLite structural node Node ID does not match its source address and manifest namespace"
+                    )
+        else:
+            for row in connection.execute("SELECT node_id FROM structural_nodes"):
+                check(row[0], "structural_nodes.node_id")
 
         for row in connection.execute(
             "SELECT node_id, candidate_node_ids_json FROM node_match_events"
@@ -230,7 +298,7 @@ def verify_state_directory(state_dir: str | Path) -> dict[str, Any]:
         )
     if node_id_strategy is not None and schema_version < 2:
         raise StateError("Manifest Node ID strategy requires E1 SQLite schema v2")
-    _validate_database_node_id_strategy(database_path, node_id_strategy)
+    _validate_database_node_id_strategy(database_path, node_id_strategy, node_id_source_identity)
     return manifest
 
 
@@ -293,7 +361,7 @@ def create_state_snapshot(
         source_schema = _inspect_database(source_path)
         if source_schema < 2:
             raise StateError("Manifest Node ID strategy requires E1 SQLite schema v2")
-        _validate_database_node_id_strategy(source_path, node_id_strategy)
+        _validate_database_node_id_strategy(source_path, node_id_strategy, node_id_source_identity)
 
     root = Path(state_dir).expanduser().resolve()
     database_path = root / DATABASE_RELATIVE_PATH
