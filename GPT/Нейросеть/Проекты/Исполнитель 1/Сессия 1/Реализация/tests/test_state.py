@@ -19,7 +19,7 @@ def _indexed_database(tmp_path, *, node_id_strategy=None, source_identity=None):
     vault = tmp_path / "vault"
     vault.mkdir()
     (vault / "note.md").write_text(
-        "# Profile\\n\\nStable paragraph.\\n",
+        "# Profile\n\nStable paragraph.\n",
         encoding="utf-8",
     )
     options = {}
@@ -29,6 +29,7 @@ def _indexed_database(tmp_path, *, node_id_strategy=None, source_identity=None):
         options["source_identity"] = source_identity
     result = index_vault(vault, tmp_path / "working-index", **options)
     return result.database_path
+
 
 def test_snapshot_manifest_and_database_are_verified(tmp_path):
     source_db = _indexed_database(tmp_path)
