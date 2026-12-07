@@ -18,7 +18,8 @@ from typing import Any
 
 
 _NODE_ID_RE = re.compile(
-    r"node_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\Z"
+    r"(?:node_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|"
+    r"node_[0-9a-f]{64})\Z"
 )
 _HASH_RE = re.compile(r"sha256:[0-9a-f]{64}\Z")
 _SUPPORTED_SCHEMA_VERSION = 2
@@ -1396,7 +1397,7 @@ def read_source_scope(
     if not _valid_node_id(node_id):
         return _scope_error(
             snapshot_id, scope, NodeLookupStatus.INVALID_REQUEST,
-            "node_id_invalid", "Node ID must have the canonical node_<UUID4> format.",
+            "node_id_invalid", "Node ID must have the canonical node_<UUID4> or node_<SHA-256> format.",
         )
     if not _valid_hash(expected_hash):
         return _scope_error(
