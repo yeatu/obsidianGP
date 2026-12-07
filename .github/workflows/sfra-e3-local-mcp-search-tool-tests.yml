@@ -9,6 +9,7 @@ on:
       - ".github/workflows/sfra-e3-local-mcp-search-tool-tests.yml"
   pull_request:
     branches:
+      - "main"
       - "c1/issue-38-local-mcp-current-main-reactivation"
     paths:
       - "GPT/Нейросеть/Проекты/Исполнитель 3/Сессия 1/Реализация/Локальный MCP/**"
