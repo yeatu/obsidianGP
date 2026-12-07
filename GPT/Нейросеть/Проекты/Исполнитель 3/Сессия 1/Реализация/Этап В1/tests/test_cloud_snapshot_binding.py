@@ -13,6 +13,7 @@ pytest.importorskip(
 from sfra_indexer import (
     CloudIndexVerificationError,
     GitCommitSourceRevision as E1GitCommitSourceRevision,
+    ImmutableImportSourceRevision as E1ImmutableImportSourceRevision,
     verify_materialized_cloud_index,
 )
 from sfra_context_builder import ContextBuilder, TiktokenCounter
@@ -32,6 +33,7 @@ from sfra_context_integrations import (
     require_cloud_query_handle,
 )
 from sfra_context_integrations.pipeline import ContextIntegrationPipeline
+from sfra_context_integrations.cloud_snapshot_v2 import ImmutableImportSourceRevision
 from sfra_context_integrations.snapshot_catalogue import (
     InMemorySnapshotCatalogue,
     SnapshotLifecycleState,
@@ -53,8 +55,12 @@ from tests.test_cloud_snapshot_lifecycle import (
 )
 
 
-def _active_context(tmp_path):
-    _, _, prepared = _prepare(tmp_path / "input", name="cloud-binding")
+def _active_context(tmp_path, source_revision=None):
+    _, _, prepared = _prepare(
+        tmp_path / "input",
+        name="cloud-binding",
+        revision=source_revision,
+    )
     uploaded, writer_store, reader_store = _upload(prepared)
     ref = uploaded.snapshot_ref
 
@@ -377,3 +383,41 @@ def test_materializer_refuses_staged_verified_retired_and_missing_entries(tmp_pa
             "sha256:" + "0" * 64,
             _workspace(tmp_path / "missing"),
         )
+
+def test_factory_binds_exact_verified_immutable_import_revision(tmp_path):
+    revision = ImmutableImportSourceRevision("synthetic-cloud-import-2026-136")
+    context = _active_context(tmp_path, source_revision=revision)
+
+    assert type(context.ref.source_revision) is ImmutableImportSourceRevision
+    assert context.ref.source_revision.import_id == revision.import_id
+    assert type(context.report.source_revision) is E1ImmutableImportSourceRevision
+    assert context.report.source_revision.import_id == revision.import_id
+    assert type(context.handle) is CloudQueryHandle
+    assert context.handle.snapshot_ref.source_revision == revision
+    context.handle.verify_current()
+
+
+def test_read_source_service_rechecks_active_after_the_read_before_return(tmp_path):
+    context = _active_context(tmp_path)
+
+    class SwitchAfterRead:
+        @property
+        def pinned_snapshot(self):
+            return context.handle
+
+        def read_scope(self, *args, **kwargs):
+            _activate_b(context.catalogue, context.ref)
+            return {}
+
+    service = ReadSourceService(SwitchAfterRead())
+    request = ReadSourceRequest(
+        node_id="node_target",
+        expected_hash="sha256:" + "a" * 64,
+        scope="node",
+        snapshot=context.handle,
+    )
+
+    with pytest.raises(CloudQueryBindingError) as error:
+        service.read(request)
+    assert error.value.code == "snapshot_not_active"
+
