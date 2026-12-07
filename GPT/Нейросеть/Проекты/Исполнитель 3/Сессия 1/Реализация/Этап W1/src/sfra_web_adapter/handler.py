@@ -102,7 +102,7 @@ def _event_body_envelope(request: OpenedIssueRequest) -> Mapping[str, object] | 
             lines = stripped.splitlines()
             if len(lines) < 3 or lines[0] != fence + "json" or lines[-1] != fence:
                 return None
-            candidate = "\\n".join(lines[1:-1])
+            candidate = "\n".join(lines[1:-1])
         parsed = json.loads(candidate, object_pairs_hook=_reject_duplicate_pairs)
     except (UnicodeDecodeError, json.JSONDecodeError, ValueError, RecursionError):
         return None
