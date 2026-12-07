@@ -24,7 +24,9 @@ from .projector import (
 from .status import (
     InMemoryTransportStatusStore,
     TransportStatusV2,
+    TransportStatusV3,
     validate_transport_status_v2,
+    validate_transport_status_v3,
 )
 from .worker import IssueWorkerCore
 
@@ -46,6 +48,8 @@ __all__ = [
     "SafeResultProjector",
     "InMemoryTransportStatusStore",
     "TransportStatusV2",
+    "TransportStatusV3",
     "validate_transport_status_v2",
+    "validate_transport_status_v3",
     "IssueWorkerCore",
 ]
