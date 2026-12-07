@@ -12,7 +12,7 @@ from typing import Any, Mapping
 
 from .composition import build_ephemeral_w1_composition
 from .event import parse_opened_issue_event
-from .handler import handle_opened_event
+from .handler import handle_opened_event, prepare_opened_event
 from .ports import GitHubCommentStatusStore, GitHubIssueReader
 
 _SHA_RE = re.compile(r"^[0-9a-f]{40}$")
@@ -23,7 +23,7 @@ class GitHubW1Execution:
     """Bounded outcome metadata; no token, client or source body is returned."""
 
     outcome: str
-    snapshot_id: str
+    snapshot_id: str | None
     source_commit_sha: str
 
 
@@ -67,6 +67,16 @@ def handle_github_issue_opened_event(
     if not isinstance(worker_commit_sha, str) or not _SHA_RE.fullmatch(worker_commit_sha):
         raise ValueError("worker_commit_sha must be a lowercase 40-character Git SHA")
 
+    prepared = prepare_opened_event(
+        payload, event_name=event_name, action=action, comments=client
+    )
+    if prepared.decision.action in {"SKIP", "REJECT"}:
+        return GitHubW1Execution(
+            outcome=prepared.decision.reason,
+            snapshot_id=None,
+            source_commit_sha=source_commit_sha,
+        )
+
     composition = build_ephemeral_w1_composition(
         vault_git_root=vault_git_root,
         vault_root=vault_root,
@@ -92,6 +102,7 @@ def handle_github_issue_opened_event(
         worker_commit_sha=worker_commit_sha,
         response_projection=composition.project_response,
         content_snapshot=snapshot,
+        prepared=prepared,
     )
     snapshot.verify_current()
     return GitHubW1Execution(

@@ -177,7 +177,7 @@ def main() -> int:
         return 1
     allowed_outcomes = {
         "COMPLETED", "REJECTED", "FAILED",
-        "already_completed", "terminal_state", "ledger_conflict",
+        "already_completed", "terminal_state", "ledger_conflict", "request_body_changed",
     }
     if result.outcome not in allowed_outcomes:
         print("SFRA_W1_OUTCOME=FAILED")

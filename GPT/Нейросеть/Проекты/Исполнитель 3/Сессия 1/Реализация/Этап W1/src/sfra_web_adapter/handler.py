@@ -1,5 +1,6 @@
 """Serialized Issue event orchestration around an injected V2.2 worker."""
 from __future__ import annotations
+from dataclasses import dataclass
 import hashlib
 import json
 import re
@@ -7,7 +8,7 @@ from typing import Callable, Mapping, Protocol
 from sfra_issue_core import validate_transport_status_v2, validate_transport_status_v3
 from .event import OpenedIssueRequest, parse_opened_issue_event
 from .github_api import MAX_COMMENT_BODY_BYTES
-from .ledger import MarkerLedger
+from .ledger import LedgerDecision, MarkerLedger
 from .corpus import CORPUS_ID, CORPUS_SHA256, CORPUS_VERSION
 from .content_response import SCHEMA_VERSION as CONTENT_RESPONSE_SCHEMA, validate_content_response_projection
 
@@ -297,26 +298,63 @@ def _expected_content_snapshot_id(
     pinned.verify_current()
     return pinned.ref.snapshot_id
 
+@dataclass(frozen=True, slots=True)
+class PreparedOpenedEvent:
+    """One ledger decision made before the expensive W1 snapshot build."""
+
+    request: OpenedIssueRequest
+    decision: LedgerDecision
+
+
+def prepare_opened_event(
+    payload: Mapping[str, object],
+    *,
+    event_name: str,
+    action: str,
+    comments: CommentPort,
+) -> PreparedOpenedEvent:
+    """Validate and persist the first-seen marker before any source indexing.
+
+    The caller may use the returned decision to skip completed/terminal events
+    without constructing E1/E3. A STARTED marker is written before expensive
+    work so an interrupted build is recoverable as RETRY on the next delivery.
+    Cross-run serialization remains the responsibility of the workflow.
+    """
+    request = parse_opened_issue_event(payload, event_name=event_name, action=action)
+    decision = MarkerLedger().inspect(
+        request.issue_number, request.body, comments.list_comments(request.issue_number)
+    )
+    if decision.action == "START":
+        assert decision.marker is not None
+        comments.create_comment(request.issue_number, decision.marker)
+    elif decision.action == "REJECT" and decision.reason == "request_body_changed":
+        comments.create_comment(request.issue_number, "SFRA request rejected: request_body_changed")
+    return PreparedOpenedEvent(request=request, decision=decision)
+
+
 def handle_opened_event(payload: Mapping[str, object], *, event_name: str, action: str,
                         comments: CommentPort, worker: WorkerPort, snapshot: object,
                         worker_commit_sha: str,
                         response_projection: Callable[[str], object] | None = None,
-                        content_snapshot: object | None = None) -> str:
+                        content_snapshot: object | None = None,
+                        prepared: PreparedOpenedEvent | None = None) -> str:
     request: OpenedIssueRequest = parse_opened_issue_event(
         payload, event_name=event_name, action=action
     )
-    decision = MarkerLedger().inspect(
-        request.issue_number, request.body, comments.list_comments(request.issue_number)
-    )
+    if prepared is None:
+        prepared = prepare_opened_event(
+            payload, event_name=event_name, action=action, comments=comments
+        )
+    elif prepared.request != request:
+        raise ValueError("prepared ledger decision belongs to a different opened Issue event")
+
+    decision = prepared.decision
     if decision.action == "SKIP":
         return decision.reason
     if decision.action == "REJECT":
-        if decision.reason == "request_body_changed":
-            comments.create_comment(request.issue_number, "SFRA request rejected: request_body_changed")
         return decision.reason
-    if decision.action == "START":
-        assert decision.marker is not None
-        comments.create_comment(request.issue_number, decision.marker)
+    # STARTED was persisted by prepare_opened_event before source indexing.
+    # RETRY reuses the original authenticated STARTED marker unchanged.
     status = worker.run(
         request.issue_number, snapshot=snapshot, worker_commit_sha=worker_commit_sha
     )
