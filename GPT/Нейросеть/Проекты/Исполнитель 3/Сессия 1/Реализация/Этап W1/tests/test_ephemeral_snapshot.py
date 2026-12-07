@@ -476,9 +476,9 @@ class _SyntheticAuthenticatedCommentPort:
 def _source_projection_from_comment(body: str) -> dict:
     import json
 
-    assert "SFRA source content v1\\n" in body
-    payload = body.split("SFRA source content v1\\n", 1)[1]
-    payload = payload.split("```json\\n", 1)[1].split("\\n```", 1)[0]
+    assert "SFRA source content v1\n" in body
+    payload = body.split("SFRA source content v1\n", 1)[1]
+    payload = payload.split("```json\n", 1)[1].split("\n```", 1)[0]
     return json.loads(payload)
 
 
