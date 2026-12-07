@@ -1003,7 +1003,7 @@ def test_github_rest_ports_compose_real_sfra_search_and_cross_runner_read(tmp_pa
     candidate = search_projection["items"][0]
     assert candidate["node_id"].startswith("node_")
     assert candidate["content_hash"].startswith("sha256:")
-    assert candidate["raw_text"] == "> [!note] Состояние\n> Синтетическая запись для проверки.\n"
+    assert candidate["raw_text"] == "# Ариана\n\n> [!note] Состояние\n> Синтетическая запись для проверки.\n"
 
     # A second independent runner reads the exact logical address returned by A.
     read_issue, read_event = _synthetic_issue_record(
