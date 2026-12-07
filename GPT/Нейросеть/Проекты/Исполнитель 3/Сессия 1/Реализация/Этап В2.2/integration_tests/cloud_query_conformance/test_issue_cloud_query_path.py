@@ -23,6 +23,7 @@ from sfra_context_integrations.search_adapter import _default_search
 from sfra_context_integrations.snapshot_catalogue import (
     InMemorySnapshotCatalogue,
     SnapshotLifecycleState,
+    SnapshotRetiredError,
 )
 from sfra_issue_core import (
     InMemoryTransportStatusStore,
@@ -242,7 +243,8 @@ def test_active_pointer_change_before_worker_invocation_is_rejected(tmp_path):
     worker, api, _, _ = _build_worker(context, issue)
 
     _activate_b(context.catalogue, context.ref)
-    assert context.catalogue.get_exact(context.ref.snapshot_id).state is SnapshotLifecycleState.RETIRED
+    with pytest.raises(SnapshotRetiredError):
+        context.catalogue.get_exact(context.ref.snapshot_id)
     status = worker.run(138, snapshot=context.handle, worker_commit_sha=WORKER_SHA)
 
     assert status.transport_status == "REJECTED"
