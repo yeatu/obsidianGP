@@ -455,6 +455,8 @@ def test_active_cloud_handle_fails_closed_after_catalogue_switch(tmp_path):
     catalogue = context["catalogue"]
     handle = context["handle"]
     handle.verify_current()
+    api = PublicE1SourceAPI()
+    reader = E1SourceReader(api, handle, FixtureTokenCounter())
 
     alternate = build_cloud_snapshot_v2(CloudSnapshotManifestV1(
         source_revision=GitCommitSourceRevision("b" * 40),
@@ -485,8 +487,6 @@ def test_active_cloud_handle_fails_closed_after_catalogue_switch(tmp_path):
     with pytest.raises(CloudQueryBindingError):
         handle.verify_current()
 
-    api = PublicE1SourceAPI()
-    reader = E1SourceReader(api, handle, FixtureTokenCounter())
     with pytest.raises(SourceReaderContractError):
         reader.read_scope(
             "node_00000000-0000-4000-8000-000000000001",
