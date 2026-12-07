@@ -5,6 +5,8 @@ from pathlib import Path
 
 import pytest
 
+from sfra_context_integrations.snapshot import SnapshotBindingError
+
 from sfra_web_adapter.ephemeral_snapshot import (
     EphemeralSnapshotError,
     build_ephemeral_pinned_snapshot,
@@ -138,9 +140,18 @@ def test_pinned_snapshot_detects_temporary_sqlite_tampering(tmp_path: Path):
     _, _, _, built = _build(tmp_path)
     database = built.snapshot.database_path
     database.write_bytes(b"tampered synthetic sqlite")
-    with pytest.raises(Exception):
+    with pytest.raises(SnapshotBindingError):
         built.snapshot.verify_current()
 
+
+
+
+def test_pinned_snapshot_detects_temporary_manifest_tampering(tmp_path: Path):
+    _, _, _, built = _build(tmp_path)
+    manifest = built.snapshot.manifest_path
+    manifest.write_text('{"format_version":1,"database":"state/structure.sqlite3"}\n', encoding="utf-8")
+    with pytest.raises(SnapshotBindingError):
+        built.snapshot.verify_current()
 
 def test_pinned_snapshot_detects_source_head_drift(tmp_path: Path):
     checkout, _, _, built = _build(tmp_path)
