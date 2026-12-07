@@ -1157,6 +1157,7 @@ def test_github_runner_entrypoint_rejects_unauthorised_event_before_client_creat
         {"query": "Синтетическая запись для проверки", "budget_tokens": 3000},
         "d9d6d108-b1e0-4a77-9b1b-779a3c8c0c11",
     )
+    event["action"] = "opened"
     event["sender"] = {"login": "not-the-owner"}
     event_path = tmp_path / "event.json"
     event_path.write_text(json.dumps(event), encoding="utf-8")
@@ -1195,6 +1196,7 @@ def test_github_runner_entrypoint_uses_exact_github_sha_and_fake_rest_client(tmp
         {"query": "Синтетическая запись для проверки", "budget_tokens": 3000},
         "e9d6d108-b1e0-4a77-9b1b-779a3c8c0c12",
     )
+    event["action"] = "opened"
     event_path = tmp_path / "event.json"
     event_path.write_text(json.dumps(event), encoding="utf-8")
     client = _FakeGitHubRESTClient()
@@ -1249,6 +1251,7 @@ def test_github_runner_entrypoint_requires_runner_temp_outside_checkout_before_c
         {"query": "Синтетическая запись для проверки", "budget_tokens": 3000},
         "f9d6d108-b1e0-4a77-9b1b-779a3c8c0c13",
     )
+    event["action"] = "opened"
     event_path = tmp_path / "inside-checkout-event.json"
     event_path.write_text(json.dumps(event), encoding="utf-8")
     calls = []
@@ -1355,6 +1358,7 @@ def test_github_runner_entrypoint_rejects_symlinked_workspace_namespace_before_c
         {"query": "Синтетическая запись для проверки", "budget_tokens": 3000},
         "f9d6d108-b1e0-4a77-9b1b-779a3c8c0c15",
     )
+    event["action"] = "opened"
     event_path = tmp_path / "symlink-event.json"
     event_path.write_text(json.dumps(event), encoding="utf-8")
     calls = []
