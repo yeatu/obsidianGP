@@ -148,7 +148,7 @@ def register_tool_slots(server: object) -> None:
         _reject_unknown_arguments(ctx, _READ_SOURCE_FIELDS)
         raise ToolError(
             "read_source is registered but its handler is not enabled; "
-            "Issue #40 and the accepted verifier guard in Issue #36 are required."
+            "The Issue #40 handler and its separately reviewed parent #38 integration are required."
         )
 
     _close_root_schemas(server)

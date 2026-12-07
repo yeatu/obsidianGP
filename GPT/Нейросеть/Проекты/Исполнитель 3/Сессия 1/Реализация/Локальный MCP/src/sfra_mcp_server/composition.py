@@ -68,9 +68,10 @@ def build_application_services(config: ServerConfig) -> ApplicationServices:
     with monkeypatches local to the test module; no caller-provided verifier or
     snapshot factory is exposed through the CLI or runtime API.
 
-    ReadSourceService is deliberately not constructed here. The coordinator
-    prohibited connecting read_source to runtime composition until #36/#51 has
-    passed independent review and C acceptance.
+    ReadSourceService is deliberately not constructed here. The verifier chain
+    #36/#51/#67/#79 is already accepted; read_source service construction and
+    registration remain a separate #40 implementation and parent #38 C-integration
+    gate after independent A review.
     """
     if not isinstance(config, ServerConfig):
         raise TypeError("config must be a validated ServerConfig")
