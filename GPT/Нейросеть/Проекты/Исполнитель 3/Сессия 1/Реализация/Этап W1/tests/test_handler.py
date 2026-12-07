@@ -1,4 +1,9 @@
 from __future__ import annotations
+
+import hashlib
+import pytest
+
+from sfra_issue_core import TransportStatusV3
 from sfra_web_adapter import handle_opened_event
 
 BOT = {"login": "github-actions[bot]", "id": 41898282, "type": "Bot"}
@@ -486,3 +491,35 @@ def test_handler_rejects_v3_request_id_or_operation_mismatch():
                 comments=Comments(), worker=CloudWorker(body, status),
                 snapshot=object(), worker_commit_sha="a" * 40,
             )
+
+
+def test_github_comment_status_store_keeps_typed_transport_status_v3():
+    from sfra_web_adapter.ports import GitHubCommentStatusStore
+
+    body = payload()["issue"]["body"]
+    status = TransportStatusV3(
+        status_schema_version=3,
+        issue_number=21,
+        request_id=REQUEST_ID,
+        operation="search_vault",
+        transport_status="FAILED",
+        request_body_sha256="sha256:" + hashlib.sha256(body.encode("utf-8")).hexdigest(),
+        worker_commit_sha="a" * 40,
+        snapshot_schema_version=2,
+        snapshot_id=SNAPSHOT_ID,
+        error_code="application_service_failed",
+        result=None,
+    )
+    store = GitHubCommentStatusStore(Comments())
+
+    store.put_status(status)
+
+    assert store.get_status(21) is status
+
+
+def test_github_comment_status_store_still_rejects_untyped_status_objects():
+    from sfra_web_adapter.ports import GitHubCommentStatusStore
+
+    store = GitHubCommentStatusStore(Comments())
+    with pytest.raises(TypeError, match="TransportStatusV2 or TransportStatusV3"):
+        store.put_status(object())
