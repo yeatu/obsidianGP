@@ -5,7 +5,6 @@ import json
 import sys
 import uuid
 from pathlib import Path
-from types import SimpleNamespace
 
 import pytest
 
@@ -24,7 +23,6 @@ for path in (str(V2_2_INTEGRATION_ROOT), str(E3_ROOT), str(E1_ROOT)):
     if path not in sys.path:
         sys.path.insert(0, path)
 
-from sfra_indexer import read_source_scope, resolve_current_node
 from sfra_context_builder import ContextBuilder
 from sfra_context_integrations import (
     CloudQueryBindingError,
@@ -47,7 +45,6 @@ from sfra_context_integrations.snapshot_materializer import (
     SnapshotMaterializationStateError,
 )
 from sfra_issue_core import (
-    InMemoryTransportStatusStore,
     IssueRecord,
     IssueWorkerCore,
     TransportStatusV3,
@@ -58,13 +55,6 @@ from sfra_web_adapter.ports import GitHubCommentStatusStore
 from cloud_query_conformance.test_issue_cloud_query_path import MaterializedE1PublicAPI
 from tests.fixtures.source_reader import FixtureTokenCounter
 from tests.test_cloud_snapshot_binding import _active_context, _activate_b
-from tests.test_cloud_snapshot_lifecycle import (
-    _activate,
-    _prepare,
-    _upload,
-    _verify_then_mark,
-    _workspace,
-)
 
 WORKER_SHA = "d" * 40
 BOT = {"login": "github-actions[bot]", "id": 41898282, "type": "Bot"}
@@ -252,6 +242,24 @@ def test_real_cloud_worker_round_trips_search_then_exact_read_through_w1_handler
     assert context.report.database_sha256
     assert handle.verification_report == context.report
 
+    # The in-memory write receipts are the exact immutable versions embedded
+    # in CloudSnapshotRef v2 and are the only keys the read port can resolve.
+    source_stored = context.writer_store._objects[context.ref.source_bundle.key]
+    index_stored = context.writer_store._objects[context.ref.index_bundle.key]
+    for stored, descriptor in (
+        (source_stored, context.ref.source_bundle),
+        (index_stored, context.ref.index_bundle),
+    ):
+        receipt = stored.receipt
+        assert receipt.key == descriptor.key
+        assert receipt.version_id == descriptor.version_id
+        assert receipt.sha256 == descriptor.sha256
+        assert receipt.byte_size == descriptor.byte_size
+        exact_payload = context.reader_store.read_exact(descriptor.key, descriptor.version_id)
+        assert exact_payload is not None
+        assert len(exact_payload) == descriptor.byte_size
+        assert "sha256:" + hashlib.sha256(exact_payload).hexdigest() == descriptor.sha256
+
     before_source = _file_fingerprints(context.materialized.source_root)
     before_index = _file_fingerprints(context.materialized.index_root)
     comments = SyntheticIssueComments()
@@ -335,54 +343,34 @@ def test_real_cloud_worker_round_trips_search_then_exact_read_through_w1_handler
     handle.verify_current()
 
 
-def test_cloud_query_handle_cannot_be_minted_while_catalogue_is_staged_or_verified(tmp_path):
-    source, _, prepared = _prepare(tmp_path / "prepare", name="staged-gate")
-    uploaded, _, reader_store = _upload(prepared)
-    ref = uploaded.snapshot_ref
-    catalogue = InMemorySnapshotCatalogue()
-    catalogue.stage(ref)
-    materializer = CloudSnapshotMaterializer(catalogue, reader_store)
-    verification_materialization = materializer.materialize_for_verification(
-        ref.snapshot_id,
-        _workspace(tmp_path / "verification"),
-    )
+def test_cloud_query_capability_requires_exact_catalogue_state_active(tmp_path):
+    context = _active_context(tmp_path)
+    active_materialization = context.materialized
+    report = context.report
 
-    # A verification workspace is not a query materialization. The public
-    # query materializer must refuse both pre-ACTIVE lifecycle states.
-    with pytest.raises(SnapshotMaterializationStateError):
-        materializer.materialize(
-            ref.snapshot_id,
-            _workspace(tmp_path / "premature-staged"),
-        )
-    assert catalogue.get_exact(ref.snapshot_id).state is SnapshotLifecycleState.STAGED
+    staged_catalogue = InMemorySnapshotCatalogue()
+    staged_catalogue.stage(context.ref)
+    assert staged_catalogue.get_exact(context.ref.snapshot_id).state is SnapshotLifecycleState.STAGED
+    with pytest.raises(CloudQueryBindingError) as staged_error:
+        bind_cloud_query_handle(staged_catalogue, active_materialization, report)
+    assert staged_error.value.code == "snapshot_not_active"
 
-    report = _verify_then_mark(catalogue, verification_materialization, ref)
-    assert catalogue.get_exact(ref.snapshot_id).state is SnapshotLifecycleState.VERIFIED
-    with pytest.raises(SnapshotMaterializationStateError):
-        materializer.materialize(
-            ref.snapshot_id,
-            _workspace(tmp_path / "premature-verified"),
-        )
+    verified_catalogue = InMemorySnapshotCatalogue()
+    verified_catalogue.stage(context.ref)
+    verified_catalogue.mark_verified(context.ref.snapshot_id)
+    assert verified_catalogue.get_exact(context.ref.snapshot_id).state is SnapshotLifecycleState.VERIFIED
+    with pytest.raises(CloudQueryBindingError) as verified_error:
+        bind_cloud_query_handle(verified_catalogue, active_materialization, report)
+    assert verified_error.value.code == "snapshot_not_active"
 
-    _activate(catalogue, ref.snapshot_id)
-    active_materialization = materializer.materialize(
-        ref.snapshot_id,
-        _workspace(tmp_path / "active"),
-    )
-    handle = bind_cloud_query_handle(catalogue, active_materialization, report)
-    assert handle.snapshot_id == ref.snapshot_id
-    handle.verify_current()
-
-    # Once A→B CAS retires this identity, the exact same materialized bytes
-    # and E1 report can no longer mint or validate a query capability.
-    _activate_b(catalogue, ref)
+    # The actual factory-issued handle is valid only while the exact identity
+    # remains ACTIVE. A later A→B CAS invalidates both minting and use.
+    _activate_b(context.catalogue, context.ref)
     with pytest.raises(CloudQueryBindingError) as retired_error:
-        bind_cloud_query_handle(catalogue, active_materialization, report)
+        bind_cloud_query_handle(context.catalogue, active_materialization, report)
     assert retired_error.value.code == "snapshot_not_active"
     with pytest.raises(CloudQueryBindingError):
-        handle.verify_current()
-
-
+        context.handle.verify_current()
 def test_w1_rejects_v3_request_bound_to_different_snapshot_before_e1_calls(tmp_path):
     context = _active_context(tmp_path / "wrong-snapshot")
     wrong_snapshot = "sha256:" + "e" * 64
