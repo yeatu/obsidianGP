@@ -45,3 +45,10 @@ jobs:
       - name: Run fixture-only adapter tests
         working-directory: "GPT/Нейросеть/Проекты/Исполнитель 3/Сессия 1/Реализация/Этап W1"
         run: python -m pytest -q
+
+      - name: Run cloud query-path and V1/V2.2 cross-layer regressions
+        shell: bash
+        run: |
+          set -euo pipefail
+          V2_2_DIR="GPT/Нейросеть/Проекты/Исполнитель 3/Сессия 1/Реализация/Этап В2.2"
+          python -m pytest -q "$V2_2_DIR/integration_tests/cloud_query_conformance" "$V2_2_DIR/tests"
