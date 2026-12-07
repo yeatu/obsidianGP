@@ -16,11 +16,12 @@ def _valid_config(tmp_path: Path) -> ServerConfig:
     vault = tmp_path / "vault"
     (vault / ".git").mkdir(parents=True)
     (vault / "ГП").mkdir()
-    return ServerConfig.from_env({
-        "SFRA_SIDECAR_ROOT": str(sidecar),
-        "SFRA_VAULT_GIT_ROOT": str(vault),
-        "SFRA_VAULT_SUBDIR": "ГП",
-    })
+    return ServerConfig(
+        sidecar_root=sidecar.resolve(),
+        vault_git_root=vault.resolve(),
+        vault_subdir=Path("ГП"),
+        vault_root=(vault / "ГП").resolve(),
+    )
 
 
 def test_configuration_failure_writes_only_safe_startup_diagnostic_to_stderr(
