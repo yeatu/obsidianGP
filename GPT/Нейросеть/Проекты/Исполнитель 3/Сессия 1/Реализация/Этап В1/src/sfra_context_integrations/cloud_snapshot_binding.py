@@ -34,6 +34,8 @@ from .snapshot_catalogue import (
     SnapshotCatalogueEntry,
     SnapshotCataloguePort,
     SnapshotLifecycleState,
+    SnapshotNotFoundError,
+    SnapshotRetiredError,
 )
 
 
@@ -224,6 +226,10 @@ def _verify_active_catalogue(
     try:
         entry = catalogue.get_exact(ref.snapshot_id)
         state = catalogue.read_state()
+    except (SnapshotNotFoundError, SnapshotRetiredError) as exc:
+        raise CloudQueryBindingError(
+            "snapshot_not_active", "The exact cloud snapshot is no longer available for query binding"
+        ) from exc
     except Exception as exc:
         raise CloudQueryBindingError(
             "catalogue_unavailable", "Exact snapshot catalogue state could not be confirmed"
