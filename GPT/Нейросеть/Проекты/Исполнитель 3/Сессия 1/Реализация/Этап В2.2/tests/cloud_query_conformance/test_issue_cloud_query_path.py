@@ -51,11 +51,11 @@ class MaterializedE1PublicAPI:
         self,
         handle,
         *,
-        wrong_resolve_echo: bool = False,
+        wrong_scope_echo: bool = False,
         after_scope: Callable[[], None] | None = None,
     ) -> None:
         self.handle = handle
-        self.wrong_resolve_echo = wrong_resolve_echo
+        self.wrong_scope_echo = wrong_scope_echo
         self.after_scope = after_scope
         self.resolve_calls = 0
         self.scope_calls = 0
@@ -63,7 +63,7 @@ class MaterializedE1PublicAPI:
     def resolve_current_node(self, db_path, node_id, *, snapshot_id):
         self.resolve_calls += 1
         result = resolve_current_node(db_path, node_id, snapshot_id=snapshot_id)
-        if self.wrong_resolve_echo:
+        if self.wrong_scope_echo:
             value = result.to_dict()
             value["snapshot_id"] = OTHER_SNAPSHOT_ID
             return value
@@ -83,6 +83,10 @@ class MaterializedE1PublicAPI:
         )
         if self.after_scope is not None:
             self.after_scope()
+        if self.wrong_scope_echo:
+            value = result.to_dict()
+            value["snapshot_id"] = OTHER_SNAPSHOT_ID
+            return value
         return result
 
 
@@ -185,7 +189,7 @@ def test_v2_issue_search_runs_real_e1_e2_b1_path_and_echoes_snapshot_identity(
     assert status.result is not None
     assert status.result["counts"]["candidates"] >= 1
     assert status.result["counts"]["included"] >= 1
-    assert api.resolve_calls >= 1
+    assert api.resolve_calls == 0
     assert api.scope_calls >= 1
     assert store.get_status(138) is status
 
@@ -217,7 +221,7 @@ def test_v2_issue_read_source_uses_real_e1_scope_and_safe_status_projection(tmp_
     assert status.result is not None
     assert status.result["scope"] == "node"
     assert status.result["counts"]["fragments"] >= 1
-    assert api.resolve_calls >= 1
+    assert api.resolve_calls == 0
     assert api.scope_calls == 1
     safe_wire = json.dumps(status.to_mapping(), sort_keys=True)
     assert "Exact immutable fixture bytes" not in safe_wire
@@ -271,8 +275,8 @@ def test_active_pointer_change_during_e2_search_fails_without_rebinding(tmp_path
     assert status.error_code == "application_service_failed"
     assert status.snapshot_id == context.ref.snapshot_id
     assert status.result is None
-    assert api.resolve_calls == []
-    assert api.scope_calls == []
+    assert api.resolve_calls == 0
+    assert api.scope_calls == 0
 
 
 @pytest.mark.parametrize("target", ["source", "index"])
@@ -298,8 +302,8 @@ def test_materialized_source_or_index_tamper_is_rejected_before_e1_reads(tmp_pat
     assert status.transport_status == "REJECTED"
     assert status.error_code == "snapshot_mismatch"
     assert status.result is None
-    assert api.resolve_calls == []
-    assert api.scope_calls == []
+    assert api.resolve_calls == 0
+    assert api.scope_calls == 0
 
 
 def test_manifest_tamper_cannot_mint_a_query_capability(tmp_path):
@@ -320,7 +324,7 @@ def test_wrong_e1_snapshot_echo_never_produces_included_context(tmp_path):
         "search_vault",
         {"query": "immutable fixture bytes", "budget_tokens": 1200},
     )
-    api = MaterializedE1PublicAPI(context.handle, wrong_resolve_echo=True)
+    api = MaterializedE1PublicAPI(context.handle, wrong_scope_echo=True)
     worker, _, _, _ = _build_worker(context, issue, api=api)
 
     status = worker.run(138, snapshot=context.handle, worker_commit_sha=WORKER_SHA)
