@@ -9,7 +9,7 @@ import uuid
 from pathlib import Path
 from typing import Any
 
-from .identity import build_match_plan, content_hash, deterministic_node_id
+from .identity import build_match_plan, content_hash, source_address_node_ids
 from .models import ParsedDocument, StructuralNode
 
 SCHEMA_VERSION = 2
@@ -343,6 +343,11 @@ def save_parsed_document(
         "sha256:" + hashlib.sha256(document.raw_text.encode("utf-8")).hexdigest()
     )
     source_size_bytes = len(document.raw_text.encode("utf-8"))
+    deterministic_ids = (
+        source_address_node_ids(source_identity, document)
+        if node_id_strategy == "source-address-v1"
+        else {}
+    )
 
     with connection:
         if node_id_strategy == "source-address-v1" and not fresh_index:
@@ -458,7 +463,7 @@ def save_parsed_document(
                 node.content_hash = fields["content_hash"]
             else:
                 node_id = (
-                    deterministic_node_id(source_identity, node)
+                    deterministic_ids[node.local_key]
                     if node_id_strategy == "source-address-v1"
                     else "node_" + str(uuid.uuid4())
                 )
