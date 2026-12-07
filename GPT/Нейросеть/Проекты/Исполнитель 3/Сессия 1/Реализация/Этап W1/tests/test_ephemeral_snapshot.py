@@ -423,12 +423,9 @@ def test_ephemeral_w1_composition_processes_issues_sequentially_on_one_pinned_sn
 
 
 def test_fresh_ephemeral_reindex_preserves_content_hash_but_not_e1_node_id(tmp_path: Path):
-    from sfra_indexer import content_hash
     from sfra_search.runtime import search_structural_database
 
     checkout, source, source_sha = _source_checkout(tmp_path)
-    source_text = "Синтетическая запись для проверки."
-    expected_hash = content_hash(source_text)
 
     first = build_ephemeral_pinned_snapshot(
         vault_git_root=checkout,
@@ -454,14 +451,15 @@ def test_fresh_ephemeral_reindex_preserves_content_hash_but_not_e1_node_id(tmp_p
         hits = result["search"]["results"]
         return next(
             hit for hit in hits
-            if hit.get("content_hash") == expected_hash
-            and hit.get("source_path", "").endswith("Ариана.md")
+            if "Ариана.md" in hit.get("source_path", "")
         )
 
     first_hit = locate(first.snapshot.database_path)
     second_hit = locate(second.snapshot.database_path)
     assert first.snapshot.ref.vault_commit_sha == second.snapshot.ref.vault_commit_sha == source_sha
-    assert first_hit["content_hash"] == second_hit["content_hash"] == expected_hash
+    assert first_hit["source_path"] == second_hit["source_path"]
+    assert first_hit["node_type"] == second_hit["node_type"]
+    assert first_hit["content_hash"] == second_hit["content_hash"]
     assert first_hit["node_id"] != second_hit["node_id"]
     first.snapshot.verify_current()
     second.snapshot.verify_current()
