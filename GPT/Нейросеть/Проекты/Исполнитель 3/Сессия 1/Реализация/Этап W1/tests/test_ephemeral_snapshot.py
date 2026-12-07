@@ -1103,3 +1103,151 @@ def test_github_rest_composition_rejects_unauthorised_event_before_indexing(tmp_
     assert client.comment_writes == []
     assert not workspace.exists()
     assert _git(checkout, "status", "--porcelain", "--untracked-files=all") == ""
+
+
+def _disabled_worker_environment(checkout: Path, runner_temp: Path, event_path: Path, source_sha: str):
+    return {
+        "SFRA_GITHUB_WORKER_ENABLED": "1",
+        "GITHUB_REPOSITORY": "yeatu/obsidianGP",
+        "GITHUB_EVENT_NAME": "issues",
+        "GITHUB_EVENT_ACTION": "opened",
+        "GITHUB_EVENT_PATH": str(event_path),
+        "GITHUB_SHA": source_sha,
+        "GITHUB_REF": "refs/heads/main",
+        "GITHUB_WORKSPACE": str(checkout),
+        "RUNNER_TEMP": str(runner_temp),
+        "GITHUB_RUN_ID": "30001",
+        "GITHUB_RUN_ATTEMPT": "1",
+        "GITHUB_TOKEN": "synthetic-token-never-sent-to-network",
+    }
+
+
+def test_w1_actions_entrypoint_disabled_before_event_or_client_access():
+    from sfra_web_adapter.entrypoint import WorkerEntrypointDisabled, run_enabled_worker
+
+    calls = []
+
+    def event_reader(path):
+        calls.append(("event", path))
+        raise AssertionError("disabled entrypoint must not read the event file")
+
+    def client_factory(token, repository):
+        calls.append(("client", repository))
+        raise AssertionError("disabled entrypoint must not construct a GitHub client")
+
+    with pytest.raises(WorkerEntrypointDisabled):
+        run_enabled_worker(
+            {"SFRA_GITHUB_WORKER_ENABLED": "0"},
+            event_reader=event_reader,
+            client_factory=client_factory,
+        )
+    assert calls == []
+
+
+def test_w1_actions_entrypoint_rejects_unauthorised_event_before_client_or_index(tmp_path: Path):
+    import json
+
+    from sfra_web_adapter.event import EventRejection
+    from sfra_web_adapter.entrypoint import run_enabled_worker
+
+    checkout, source, source_sha = _source_checkout(tmp_path)
+    runner_temp = tmp_path / "runner-temp"
+    runner_temp.mkdir()
+    issue, event = _synthetic_issue_record(
+        911,
+        "search_vault",
+        {"query": "Синтетическая запись для проверки", "budget_tokens": 3000},
+        "c11a4a5d-8365-45e4-b8eb-0d2b379fb911",
+    )
+    event["sender"] = {"login": "not-the-owner"}
+    event_path = tmp_path / "event.json"
+    event_path.write_text(json.dumps(event, ensure_ascii=False), encoding="utf-8")
+    env = _disabled_worker_environment(checkout, runner_temp, event_path, source_sha)
+    client_calls = []
+
+    with pytest.raises(EventRejection, match="sender_not_allowed"):
+        run_enabled_worker(
+            env,
+            client_factory=lambda token, repository: client_calls.append((token, repository)),
+        )
+
+    assert client_calls == []
+    assert list(runner_temp.iterdir()) == []
+    assert _git(checkout, "status", "--porcelain", "--untracked-files=all") == ""
+
+
+def test_w1_actions_entrypoint_runs_exact_sha_with_fake_rest_and_cleans_temp_workspace(tmp_path: Path):
+    import json
+    import hashlib
+
+    from sfra_web_adapter.entrypoint import run_enabled_worker
+
+    checkout, source, source_sha = _source_checkout(tmp_path)
+    runner_temp = tmp_path / "runner-temp"
+    runner_temp.mkdir()
+    issue, event = _synthetic_issue_record(
+        912,
+        "search_vault",
+        {"query": "Синтетическая запись для проверки", "budget_tokens": 3000},
+        "d2111c4f-e5b1-4672-b2bd-5ba2e1b8912a",
+    )
+    client = _FakeGitHubRESTClient()
+    client.set_issue(_fake_rest_issue(issue))
+    event_path = tmp_path / "event.json"
+    event_path.write_text(json.dumps(event, ensure_ascii=False), encoding="utf-8")
+    env = _disabled_worker_environment(checkout, runner_temp, event_path, source_sha)
+    factory_calls = []
+
+    def client_factory(token, repository):
+        factory_calls.append((token, repository))
+        return client
+
+    execution = run_enabled_worker(env, client_factory=client_factory)
+    workspace = runner_temp / "sfra-w1-30001-attempt-1"
+
+    assert execution.outcome == "COMPLETED"
+    assert execution.source_commit_sha == source_sha
+    assert execution.snapshot_id
+    assert factory_calls == [("synthetic-token-never-sent-to-network", "yeatu/obsidianGP")]
+    assert client.issue_reads == [912]
+    assert len(client.by_issue[912]) == 2
+    started = str(client.by_issue[912][0]["body"])
+    final = str(client.by_issue[912][-1]["body"])
+    assert f"body_sha256={hashlib.sha256(issue.body.encode('utf-8')).hexdigest()} state=STARTED" in started
+    assert '"request_id":"d2111c4f-e5b1-4672-b2bd-5ba2e1b8912a"' in final
+    assert f'"worker_commit_sha":"{source_sha}"' in final
+    assert len(final.encode("utf-8")) <= 60 * 1024
+    assert not workspace.exists()
+    assert list(runner_temp.iterdir()) == []
+    assert _git(checkout, "status", "--porcelain", "--untracked-files=all") == ""
+
+
+def test_w1_actions_entrypoint_rejects_non_main_ref_before_reading_event(tmp_path: Path):
+    from sfra_web_adapter.entrypoint import WorkerEntrypointConfigurationError, run_enabled_worker
+
+    checkout, source, source_sha = _source_checkout(tmp_path)
+    runner_temp = tmp_path / "runner-temp"
+    runner_temp.mkdir()
+    env = _disabled_worker_environment(checkout, runner_temp, tmp_path / "missing-event.json", source_sha)
+    env["GITHUB_REF"] = "refs/heads/feature"
+    calls = []
+
+    with pytest.raises(WorkerEntrypointConfigurationError, match="main branch event context"):
+        run_enabled_worker(
+            env,
+            event_reader=lambda path: calls.append(("event", path)),
+            client_factory=lambda token, repository: calls.append(("client", repository)),
+        )
+
+    assert calls == []
+    assert list(runner_temp.iterdir()) == []
+    assert _git(checkout, "status", "--porcelain", "--untracked-files=all") == ""
+
+
+def test_w1_actions_entrypoint_event_file_size_is_bounded(tmp_path: Path):
+    from sfra_web_adapter.entrypoint import WorkerEntrypointConfigurationError, _read_event_file
+
+    event_path = tmp_path / "oversized-event.json"
+    event_path.write_bytes(b" " * (256 * 1024 + 1))
+    with pytest.raises(WorkerEntrypointConfigurationError, match="256 KiB limit"):
+        _read_event_file(str(event_path))
