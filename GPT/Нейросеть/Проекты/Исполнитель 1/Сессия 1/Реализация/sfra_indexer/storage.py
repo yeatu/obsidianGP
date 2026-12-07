@@ -9,7 +9,7 @@ import uuid
 from pathlib import Path
 from typing import Any
 
-from .identity import build_match_plan, content_hash
+from .identity import build_match_plan, content_hash, deterministic_node_id
 from .models import ParsedDocument, StructuralNode
 
 SCHEMA_VERSION = 2
@@ -319,10 +319,20 @@ def connect_database(db_path: str | Path) -> sqlite3.Connection:
     return connection
 
 
-def save_parsed_document(connection: sqlite3.Connection,
-                         document: ParsedDocument,
-                         source_sha256: str | None = None) -> int:
+def save_parsed_document(
+    connection: sqlite3.Connection,
+    document: ParsedDocument,
+    source_sha256: str | None = None,
+    *,
+    node_id_strategy: str = "incremental-uuid4-v1",
+    source_identity: str | None = None,
+) -> int:
     """Persist a parsed source version while retaining Node IDs and history."""
+    if node_id_strategy not in {"incremental-uuid4-v1", "source-address-v1"}:
+        raise ValueError("Unsupported E1 Node ID strategy")
+    if node_id_strategy == "source-address-v1":
+        if not isinstance(source_identity, str) or not source_identity.strip():
+            raise ValueError("source-address-v1 requires source_identity")
     source_sha256 = source_sha256 or (
         "sha256:" + hashlib.sha256(document.raw_text.encode("utf-8")).hexdigest()
     )
@@ -335,6 +345,8 @@ def save_parsed_document(connection: sqlite3.Connection,
             (document.source_path,),
         ).fetchone()
 
+        if existing_doc is not None and node_id_strategy == "source-address-v1":
+            raise ValueError("source-address-v1 is valid only for a fresh E1 index")
         if existing_doc is None:
             cursor = connection.execute(
                 """INSERT INTO documents(
@@ -433,7 +445,11 @@ def save_parsed_document(connection: sqlite3.Connection,
                 node.node_id = node_id
                 node.content_hash = fields["content_hash"]
             else:
-                node_id = "node_" + str(uuid.uuid4())
+                node_id = (
+                    deterministic_node_id(source_identity, node, parent_node_id=parent_id)
+                    if node_id_strategy == "source-address-v1"
+                    else "node_" + str(uuid.uuid4())
+                )
                 node_status = (
                     "ambiguous"
                     if node.local_key in plan.ambiguous_candidates else "active"
