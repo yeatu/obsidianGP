@@ -5,6 +5,8 @@ from typing import Any
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
+MAX_COMMENT_BODY_BYTES = 60 * 1024
+
 class GitHubAPIError(RuntimeError):
     """Sanitized GitHub API failure; response bodies are deliberately omitted."""
 
@@ -66,6 +68,6 @@ class GitHubREST:
         raise GitHubAPIError("Issue comment history exceeds the bounded pagination limit")
 
     def create_comment(self, issue_number: int, body: str) -> None:
-        if not isinstance(body, str) or not body or len(body.encode("utf-8")) > 45 * 1024:
-            raise ValueError("comment body is empty or exceeds 45 KiB")
+        if not isinstance(body, str) or not body or len(body.encode("utf-8")) > MAX_COMMENT_BODY_BYTES:
+            raise ValueError("comment body is empty or exceeds 60 KiB")
         self._request("POST", f"/repos/{self._repository}/issues/{issue_number}/comments", {"body": body})

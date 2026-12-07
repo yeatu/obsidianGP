@@ -6,6 +6,7 @@ import re
 from typing import Callable, Mapping, Protocol
 from sfra_issue_core import validate_transport_status_v2, validate_transport_status_v3
 from .event import OpenedIssueRequest, parse_opened_issue_event
+from .github_api import MAX_COMMENT_BODY_BYTES
 from .ledger import MarkerLedger
 from .corpus import CORPUS_ID, CORPUS_SHA256, CORPUS_VERSION
 from .content_response import SCHEMA_VERSION as CONTENT_RESPONSE_SCHEMA, validate_content_response_projection
@@ -233,7 +234,6 @@ def _safe_synthetic_projection(value: object, operation: str) -> dict[str, objec
         "evidence": safe_items,
     }
 
-MAX_COMMENT_BODY_BYTES = 60 * 1024
 
 
 def _render_status(status: Mapping[str, object], marker: str,
