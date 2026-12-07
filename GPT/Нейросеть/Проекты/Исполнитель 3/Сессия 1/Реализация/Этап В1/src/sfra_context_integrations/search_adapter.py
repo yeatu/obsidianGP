@@ -498,6 +498,7 @@ class E2SearchAdapter:
         if truncated or zone_requested or source_rejections or unsupported_facets:
             complete = False
 
+        self._verify_pinned_snapshot()
         return SearchAdapterResult(
             batch=SearchBatch(
                 complete=complete,

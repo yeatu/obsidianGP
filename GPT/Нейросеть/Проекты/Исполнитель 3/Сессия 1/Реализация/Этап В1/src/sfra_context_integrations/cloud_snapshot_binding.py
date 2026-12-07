@@ -434,7 +434,7 @@ def _create_cloud_query_handle_api():
         reference = weakref.ref(handle, discard)
         entries[key] = (reference, state)
 
-    @dataclass(frozen=True, slots=True, init=False, weakref_slot=True)
+    @dataclass(frozen=True, slots=True, init=False, weakref_slot=True, eq=False)
     class CloudQueryHandle:
         """Opaque request capability; only bind_cloud_query_handle can create one."""
 

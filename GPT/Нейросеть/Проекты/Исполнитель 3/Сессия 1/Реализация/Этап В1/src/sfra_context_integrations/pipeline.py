@@ -103,6 +103,7 @@ class ContextIntegrationPipeline:
             self._dependency_resolver,
             snapshot=snapshot,
         )
+        verify_snapshot_binding(self._pinned, consumer="ContextIntegrationPipeline")
 
         dependency_diagnostics = getattr(self._dependency_resolver, "diagnostics", ())
         if dependency_diagnostics:

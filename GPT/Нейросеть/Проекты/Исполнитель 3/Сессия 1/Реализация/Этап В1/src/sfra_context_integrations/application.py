@@ -307,6 +307,8 @@ class ReadSourceService:
             request.snapshot,
             budget_tokens=request.budget_tokens,
         )
+        if type(self._pinned_snapshot) is CloudQueryHandle:
+            require_cloud_query_handle(self._pinned_snapshot, consumer="ReadSourceService")
         if not isinstance(raw, Mapping):
             raise ApplicationServiceContractError(
                 "invalid_source_result", "SourceReader result must be a mapping"
