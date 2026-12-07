@@ -31,36 +31,11 @@ class _CapturingReadSourceApplication:
     def __init__(self, service: Any) -> None:
         self._service = service
         self.last_result: Any | None = None
-        self.last_error_type: str | None = None
-        self.last_error_code: str | None = None
-        self.last_error_expected_scope: str | None = None
-        self.last_error_actual_scope: str | None = None
-        self.last_requested_scope: str | None = None
 
     def read(self, request: Any) -> Any:
-        self.last_error_type = None
-        self.last_error_code = None
-        self.last_error_expected_scope = None
-        self.last_error_actual_scope = None
-        self.last_requested_scope = getattr(request, "scope", None)
-        try:
-            result = self._service.read(request)
-        except Exception as exc:
-            # Retain only a safe class/code/scope diagnostic. Never retain
-            # exception messages, request data, source text or arbitrary attrs.
-            self.last_error_type = type(exc).__name__
-            code = getattr(exc, "code", None)
-            self.last_error_code = code if isinstance(code, str) and code else None
-            details = getattr(exc, "details", {})
-            if isinstance(details, dict) or hasattr(details, "get"):
-                expected = details.get("expected_scope")
-                actual = details.get("actual_scope")
-                self.last_error_expected_scope = expected if isinstance(expected, str) else None
-                self.last_error_actual_scope = actual if isinstance(actual, str) else None
-            raise
+        result = self._service.read(request)
         self.last_result = result
         return result
-
 
 @dataclass(frozen=True, slots=True)
 class EphemeralW1Composition:
@@ -115,9 +90,13 @@ def build_ephemeral_w1_composition(
     SHA. All source/index/sidecar files are request-local temporary data. Issue
     and status ports are injected; this factory performs no network calls.
 
-    Create one composition per runner invocation. The captured application
-    result is intentionally request-local and is not thread-safe or suitable
-    for concurrent Issue processing in one process.
+    Create one composition per runner/job invocation and keep its source and
+    sidecar workspace for that runner's lifetime. Multiple Issue requests may
+    be processed sequentially; project each response before starting the next.
+    The composition is not thread-safe and must never be shared concurrently.
+    A later runner rebuilds the E1 index from scratch, so E1-generated Node IDs
+    are not guaranteed to survive across runners even when source commit and
+    Content Hash values remain stable.
     """
     if not isinstance(worker_commit_sha, str) or not _SHA_RE.fullmatch(worker_commit_sha):
         raise ValueError("worker_commit_sha must be a lowercase 40-character Git SHA")
