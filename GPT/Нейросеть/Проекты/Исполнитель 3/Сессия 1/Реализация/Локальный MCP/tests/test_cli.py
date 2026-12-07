@@ -57,7 +57,7 @@ def test_composition_failure_sanitizes_private_import_detail_and_keeps_stdout_em
     assert exit_code == 2
     assert captured.out == ""
     assert captured.err == (
-        "SFRA MCP startup error: Application-service composition failed(ImportError)\n"
+        "SFRA MCP startup error: Application-service composition failed (ImportError)\n"
     )
     assert "PRIVATE_SENTINEL" not in captured.err
     assert "/home/user/private-vault" not in captured.err
