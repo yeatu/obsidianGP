@@ -1103,3 +1103,168 @@ def test_github_rest_composition_rejects_unauthorised_event_before_indexing(tmp_
     assert client.comment_writes == []
     assert not workspace.exists()
     assert _git(checkout, "status", "--porcelain", "--untracked-files=all") == ""
+
+
+def _github_runner_environment(*, checkout: Path, runner_temp: Path, event_path: Path, source_sha: str) -> dict[str, str]:
+    return {
+        "SFRA_GITHUB_WORKER_ENABLED": "1",
+        "GITHUB_REPOSITORY": "yeatu/obsidianGP",
+        "GITHUB_EVENT_NAME": "issues",
+        "GITHUB_EVENT_ACTION": "opened",
+        "GITHUB_SHA": source_sha,
+        "GITHUB_EVENT_PATH": str(event_path),
+        "GITHUB_WORKSPACE": str(checkout),
+        "RUNNER_TEMP": str(runner_temp),
+        "GITHUB_RUN_ID": "123456789",
+        "GITHUB_RUN_ATTEMPT": "1",
+        "GITHUB_TOKEN": "synthetic-test-token",
+    }
+
+
+def test_github_runner_entrypoint_is_disabled_before_event_file_or_client_access(tmp_path: Path):
+    from sfra_web_adapter.github_runner import WorkerDisabled, execute_from_environment
+
+    calls = []
+
+    def client_factory(**kwargs):
+        calls.append(kwargs)
+        return _FakeGitHubRESTClient()
+
+    missing_event = tmp_path / "must-not-be-read.json"
+    with pytest.raises(WorkerDisabled, match="disabled"):
+        execute_from_environment(
+            {"GITHUB_EVENT_PATH": str(missing_event)},
+            client_factory=client_factory,
+        )
+
+    assert not missing_event.exists()
+    assert calls == []
+    assert not (tmp_path / "sfra-w1").exists()
+
+
+def test_github_runner_entrypoint_rejects_unauthorised_event_before_client_creation(tmp_path: Path):
+    import json
+
+    from sfra_web_adapter import EventRejection
+    from sfra_web_adapter.github_runner import execute_from_environment
+
+    checkout, _, source_sha = _source_checkout(tmp_path)
+    runner_temp = tmp_path / "runner-temp"
+    runner_temp.mkdir()
+    issue, event = _synthetic_issue_record(
+        911,
+        "search_vault",
+        {"query": "Синтетическая запись для проверки", "budget_tokens": 3000},
+        "d9d6d108-b1e0-4a77-9b1b-779a3c8c0c11",
+    )
+    event["sender"] = {"login": "not-the-owner"}
+    event_path = tmp_path / "event.json"
+    event_path.write_text(json.dumps(event), encoding="utf-8")
+    calls = []
+
+    def client_factory(**kwargs):
+        calls.append(kwargs)
+        return _FakeGitHubRESTClient()
+
+    env = _github_runner_environment(
+        checkout=checkout,
+        runner_temp=runner_temp,
+        event_path=event_path,
+        source_sha=source_sha,
+    )
+    with pytest.raises(EventRejection, match="sender_not_allowed"):
+        execute_from_environment(env, client_factory=client_factory)
+
+    assert calls == []
+    assert not (runner_temp / "sfra-w1").exists()
+    assert _git(checkout, "status", "--porcelain", "--untracked-files=all") == ""
+
+
+def test_github_runner_entrypoint_uses_exact_github_sha_and_fake_rest_client(tmp_path: Path):
+    import json
+    import hashlib
+
+    from sfra_web_adapter.github_runner import execute_from_environment
+
+    checkout, source, source_sha = _source_checkout(tmp_path)
+    runner_temp = tmp_path / "runner-temp"
+    runner_temp.mkdir()
+    issue, event = _synthetic_issue_record(
+        912,
+        "search_vault",
+        {"query": "Синтетическая запись для проверки", "budget_tokens": 3000},
+        "e9d6d108-b1e0-4a77-9b1b-779a3c8c0c12",
+    )
+    event_path = tmp_path / "event.json"
+    event_path.write_text(json.dumps(event), encoding="utf-8")
+    client = _FakeGitHubRESTClient()
+    client.set_issue(_fake_rest_issue(issue))
+    factory_calls = []
+
+    def client_factory(*, token, repository):
+        factory_calls.append((token, repository))
+        return client
+
+    env = _github_runner_environment(
+        checkout=checkout,
+        runner_temp=runner_temp,
+        event_path=event_path,
+        source_sha=source_sha,
+    )
+    execution = execute_from_environment(env, client_factory=client_factory)
+
+    assert execution.outcome == "COMPLETED"
+    assert execution.source_commit_sha == source_sha == env["GITHUB_SHA"]
+    assert factory_calls == [("synthetic-test-token", "yeatu/obsidianGP")]
+    assert client.issue_reads == [912]
+    assert len(client.by_issue[912]) == 2
+    marker_body = str(client.by_issue[912][0]["body"])
+    digest = hashlib.sha256(issue.body.encode("utf-8")).hexdigest()
+    assert f"body_sha256={digest} state=STARTED" in marker_body
+    response = str(client.by_issue[912][-1]["body"])
+    assert '"transport_status":"COMPLETED"' in response
+    assert f'"worker_commit_sha":"{source_sha}"' in response
+    projection = _source_projection_from_comment(response)
+    assert projection["source_revision"] == {"kind": "git_commit", "commit_sha": source_sha}
+    assert projection["snapshot_id"] == execution.snapshot_id
+
+    request_workspace = runner_temp / "sfra-w1" / "123456789-1"
+    assert request_workspace.is_dir()
+    assert request_workspace.is_relative_to(runner_temp)
+    assert not request_workspace.is_relative_to(checkout)
+    assert _git(checkout, "rev-parse", "HEAD") == source_sha
+    assert _git(checkout, "status", "--porcelain", "--untracked-files=all") == ""
+    assert _git(request_workspace / "sidecar", "status", "--porcelain", "--untracked-files=all") == ""
+
+
+def test_github_runner_entrypoint_requires_runner_temp_outside_checkout_before_client(tmp_path: Path):
+    import json
+
+    from sfra_web_adapter.github_runner import WorkerEntrypointError, execute_from_environment
+
+    checkout, _, source_sha = _source_checkout(tmp_path)
+    issue, event = _synthetic_issue_record(
+        913,
+        "search_vault",
+        {"query": "Синтетическая запись для проверки", "budget_tokens": 3000},
+        "f9d6d108-b1e0-4a77-9b1b-779a3c8c0c13",
+    )
+    event_path = tmp_path / "inside-checkout-event.json"
+    event_path.write_text(json.dumps(event), encoding="utf-8")
+    calls = []
+
+    def client_factory(**kwargs):
+        calls.append(kwargs)
+        return _FakeGitHubRESTClient()
+
+    env = _github_runner_environment(
+        checkout=checkout,
+        runner_temp=checkout / "runner-temp",
+        event_path=event_path,
+        source_sha=source_sha,
+    )
+    with pytest.raises(WorkerEntrypointError, match="outside GITHUB_WORKSPACE"):
+        execute_from_environment(env, client_factory=client_factory)
+
+    assert calls == []
+    assert _git(checkout, "status", "--porcelain", "--untracked-files=all") == ""
