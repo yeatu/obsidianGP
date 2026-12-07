@@ -344,7 +344,7 @@ def test_real_cloud_worker_round_trips_search_then_exact_read_through_w1_handler
     assert read_service.service.pinned_snapshot is handle
     assert read_service.service._source_reader is read_reader
     assert read_reader.pinned_snapshot is handle
-    assert read_adapter.pinned_snapshot is handle
+    assert read_search_adapter.pinned_snapshot is handle
     assert read_adapter.source_reader is read_reader
     assert read_pipeline._pinned is handle
     assert read_pipeline._search is read_adapter
