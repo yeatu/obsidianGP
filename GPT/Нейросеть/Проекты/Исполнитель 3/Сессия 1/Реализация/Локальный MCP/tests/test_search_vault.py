@@ -199,7 +199,7 @@ def test_invalid_wire_input_fails_before_service_call(arguments):
 
 
 def test_search_vault_sdk_types_keep_known_and_focus_fields_closed():
-    from sfra_mcp_server.search_vault import FocusAspectInput, KnownVersionInput
+    from sfra_mcp_server.tools import FocusAspectInput, KnownVersionInput
 
     assert KnownVersionInput.__required_keys__ == {"node_id", "content_hash"}
     assert KnownVersionInput.__optional_keys__ == set()
@@ -229,6 +229,8 @@ def test_build_search_vault_handler_exposes_the_contract_signature():
     handler = build_search_vault_handler(service, _snapshot())
     server = MCPServer("SearchVault schema fixture")
     server.tool(name="search_vault")(handler)
+    from sfra_mcp_server.tools import _close_root_schemas
+    _close_root_schemas(server)
 
     assert list(signature(handler).parameters) == [
         "query",
