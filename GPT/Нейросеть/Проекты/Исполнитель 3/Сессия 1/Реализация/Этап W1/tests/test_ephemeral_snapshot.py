@@ -422,7 +422,7 @@ def test_ephemeral_w1_composition_processes_issues_sequentially_on_one_pinned_sn
     assert _git(composition.snapshot_build.sidecar_root, "status", "--porcelain", "--untracked-files=all") == ""
 
 
-def test_fresh_ephemeral_reindex_preserves_content_hash_but_not_e1_node_id(tmp_path: Path):
+def test_fresh_ephemeral_reindex_preserves_source_address_node_ids(tmp_path: Path):
     from sfra_search.runtime import search_structural_database
 
     checkout, source, source_sha = _source_checkout(tmp_path)
@@ -460,7 +460,50 @@ def test_fresh_ephemeral_reindex_preserves_content_hash_but_not_e1_node_id(tmp_p
     assert first_hit["source_path"] == second_hit["source_path"]
     assert first_hit["node_type"] == second_hit["node_type"]
     assert first_hit["content_hash"] == second_hit["content_hash"]
-    assert first_hit["node_id"] != second_hit["node_id"]
+    assert first_hit["node_id"] == second_hit["node_id"]
+    assert first.snapshot.manifest["node_id_strategy"] == "source-address-v1"
+    assert second.snapshot.manifest["node_id_strategy"] == "source-address-v1"
+    assert first.snapshot.ref.snapshot_id != second.snapshot.ref.snapshot_id
+
+    # The first runner's Node ID + Content Hash is readable from a fresh
+    # E1/E3 snapshot in the second runner, without restoring the first SQLite.
+    from types import SimpleNamespace
+
+    from sfra_indexer import read_source_scope, resolve_current_node
+    from sfra_context_builder import TiktokenCounter
+    from sfra_context_integrations import (
+        E1SourceReader,
+        ReadSourceRequest,
+        ReadSourceService,
+    )
+    from sfra_web_adapter.content_response import project_read_source_result
+
+    source_api = SimpleNamespace(
+        read_source_scope=read_source_scope,
+        resolve_current_node=resolve_current_node,
+    )
+    reader = E1SourceReader(source_api, second.snapshot, TiktokenCounter("o200k_base"))
+    service = ReadSourceService(reader)
+    result = service.read(ReadSourceRequest(
+        node_id=first_hit["node_id"],
+        expected_hash=first_hit["content_hash"],
+        scope="node",
+        snapshot=second.snapshot.ref,
+    ))
+    assert result.status == "ok"
+    assert result.snapshot_id == second.snapshot.ref.snapshot_id
+    assert result.fragments
+    assert result.fragments[0].node_id == first_hit["node_id"]
+    assert result.fragments[0].content_hash == first_hit["content_hash"]
+    projection = project_read_source_result(result)
+    assert projection["snapshot_id"] == second.snapshot.ref.snapshot_id
+    assert projection["source_revision"] == {
+        "kind": "git_commit",
+        "commit_sha": source_sha,
+    }
+    assert projection["items"][0]["node_id"] == first_hit["node_id"]
+    assert projection["items"][0]["content_hash"] == first_hit["content_hash"]
+    assert projection["items"][0]["raw_text"] == first_hit["raw_text"]
     first.snapshot.verify_current()
     second.snapshot.verify_current()
     assert _git(checkout, "status", "--porcelain", "--untracked-files=all") == ""
