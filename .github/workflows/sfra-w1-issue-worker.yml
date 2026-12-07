@@ -1,0 +1,74 @@
+name: SFRA W1 GitHub Issue worker (default off)
+
+on:
+  issues:
+    types: [opened]
+
+# No permissions are granted unless the guarded worker job is scheduled.
+permissions: {}
+
+# Serialize deliveries for one Issue. Different Issue numbers remain independent.
+concurrency:
+  group: sfra-w1-issue-${{ github.event.issue.number }}
+  cancel-in-progress: false
+
+jobs:
+  w1-worker:
+    if: >-
+      github.repository == 'yeatu/obsidianGP' &&
+      github.ref == 'refs/heads/main' &&
+      github.event_name == 'issues' &&
+      github.event.action == 'opened' &&
+      github.event.issue.user.login == 'yeatu' &&
+      startsWith(github.event.issue.title, '[SFRA]') &&
+      vars.SFRA_W1_PRODUCTION_ENABLED == '1'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - name: Check out the exact event commit
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          sparse-checkout: |
+            ГП/
+            GPT/Нейросеть/Проекты/Исполнитель 1/Сессия 1/Реализация/
+            GPT/Нейросеть/Проекты/Исполнитель 2/Сессия 1/Реализация/source/
+            GPT/Нейросеть/Проекты/Исполнитель 3/Сессия 1/Реализация/Этап Б1/
+            GPT/Нейросеть/Проекты/Исполнитель 3/Сессия 1/Реализация/Этап В1/
+            GPT/Нейросеть/Проекты/Исполнитель 3/Сессия 1/Реализация/Этап В2.2/
+            GPT/Нейросеть/Проекты/Исполнитель 3/Сессия 1/Реализация/Этап W1/
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install the pinned SFRA runtime packages
+        shell: bash
+        run: |
+          set -euo pipefail
+          E1_DIR="GPT/Нейросеть/Проекты/Исполнитель 1/Сессия 1/Реализация"
+          B1_DIR="GPT/Нейросеть/Проекты/Исполнитель 3/Сессия 1/Реализация/Этап Б1"
+          E3_DIR="GPT/Нейросеть/Проекты/Исполнитель 3/Сессия 1/Реализация/Этап В1"
+          E2_DIR="GPT/Нейросеть/Проекты/Исполнитель 2/Сессия 1/Реализация/source"
+          V2_2_DIR="GPT/Нейросеть/Проекты/Исполнитель 3/Сессия 1/Реализация/Этап В2.2"
+          W1_DIR="GPT/Нейросеть/Проекты/Исполнитель 3/Сессия 1/Реализация/Этап W1"
+          python -m pip install --upgrade pip
+          python -m pip install -e "$E1_DIR"
+          python -m pip install -r "$E1_DIR/requirements-dev.txt"
+          python -m pip install -e "$B1_DIR"
+          python -m pip install -e "$E3_DIR[test]"
+          python -m pip install -e "$E2_DIR"
+          python -m pip install -e "$V2_2_DIR[test]"
+          python -m pip install -e "$W1_DIR[test]"
+
+      - name: Run the W1 worker
+        working-directory: "GPT/Нейросеть/Проекты/Исполнитель 3/Сессия 1/Реализация/Этап W1"
+        env:
+          SFRA_GITHUB_WORKER_ENABLED: "1"
+          GITHUB_TOKEN: ${{ github.token }}
+        run: python -m sfra_web_adapter.entrypoint

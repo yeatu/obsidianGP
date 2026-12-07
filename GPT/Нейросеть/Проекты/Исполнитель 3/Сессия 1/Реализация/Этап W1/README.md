@@ -1,4 +1,4 @@
-# SFRA Web adapter W1 — synthetic-only
+# SFRA Web adapter W1 — synthetic validation; production worker dormant
 
 This isolated package implements the approved GitHub Issues → GitHub Actions → SFRA worker transport. The preserved Local MCP lane is not used by this adapter.
 
@@ -10,20 +10,26 @@ This isolated package implements the approved GitHub Issues → GitHub Actions �
 - Bounded comment pagination reads at most 10 pages of 100 comments; excess history fails closed.
 - GitHub REST Issue/comment ports with bounded responses, sanitized failures and no request/response logging.
 - Thin handler around the existing V2.2 IssueWorkerCore contract.
-- Actions runner injects synthetic-only V2.1-shaped search/read application ports. It does not instantiate production E1 readers, E2 indexes, SQLite, Vault or sidecar.
+- The transport fixture uses injected synthetic-only V2.1-shaped search/read ports. Separately, `build_ephemeral_w1_composition()` can compose the real E1/E2/E3/B1/V2.1/V2.2 packages over a caller-supplied exact-SHA checkout; that production-source path remains dormant and is not exercised against `ГП/` by the fixture workflow.
 - V2.2 status-v2 aggregate plus a separate W1-specific allowlisted synthetic evidence projection in the intended response comment only.
 - Runtime-enforced evidence allowlist: only the exact canonical query/case gq-004-exception-pair can create search evidence. Only nodes gate_rule and gate_exception with their exact pinned paths, SHA-256 hashes and line spans can create read evidence. The response projection validator independently enforces the same identity and verifies the excerpt bytes against the pinned content hash. Corpus v1.0.0 remains pinned by digest sha256:915304e812906f64003d9aacb0dd4b7701f7fbcf4f24fdc3cda21d1108b13068.
 - Per-Issue Actions concurrency with cancel-in-progress disabled. Fixture tests and issue-worker jobs have separate event gates and permissions.
 
 ## Workflow status
 
-The one-time synthetic worker probe authorized for Issue #227 and Actions run #44397740749 completed successfully; that authorization is consumed. The live workflow has therefore been reduced to fixture validation only:
+The one-time synthetic worker probe authorized for Issue #227 and Actions run #44397740749 completed successfully; that authorization is consumed.
 
-- `pull_request` runs the isolated package tests.
-- `workflow_dispatch`, when explicitly invoked, runs the same fixture tests only.
-- There is no `issues` event trigger, no worker job, no GitHub token, and no `issues: write` permission.
+Workflow separation and current activation state:
 
-A future Issues → Actions worker execution requires a new, separately scoped owner authorization and a current cloud data-plane decision. The completed W1 package and historical Issue #227 evidence remain preserved, but the worker is dormant.
+- `.github/workflows/sfra-web-adapter-w1-tests.yml` remains fixture-only. `pull_request` and `workflow_dispatch` run synthetic tests with `contents: read`; they never invoke the worker.
+- `.github/workflows/sfra-w1-issue-worker.yml` is the dedicated production-worker definition. It listens only for `issues.opened`, grants `contents: read` and `issues: write` only to its guarded job, and serializes by Issue number with `cancel-in-progress: false`.
+- The worker job is default-off and is skipped unless the repository variable `SFRA_W1_PRODUCTION_ENABLED` is explicitly set to `1`. The job also sets the entrypoint's existing `SFRA_GITHUB_WORKER_ENABLED=1` kill-switch only after that guard passes.
+- The Python event parser remains authoritative: exact repository, author/sender `yeatu`, `[SFRA]` title prefix, non-PR Issue, and a maximum 32 KiB UTF-8 request body. The worker uses the event's exact `GITHUB_SHA` for both code and source and indexes only the `ГП/` subtree.
+- The REST client reads the triggering Issue and its bounded comment ledger, then creates comments on that same Issue only. Checkout uses `persist-credentials: false`; no PAT, OIDC, provider, source artifact, external persistence or source-bearing log is used.
+
+The repository variable is intentionally not created or set. Therefore the presence of the workflow definition does not activate a production read or worker run. Independent verifier review, exact-head synthetic acceptance, and operational acceptance remain required before enabling it.
+
+The owner authorization for the dormant workflow definition is recorded in Issue #483. Enabling it still requires the independent verifier review, exact-head synthetic acceptance, operational acceptance, and the current cloud data-plane decision. The completed W1 package and historical Issue #227 evidence remain preserved; the worker remains dormant.
 
 The body must contain the exact sfra.issue.v1 request envelope accepted by V2.2. The handler binds the immutable event body digest, then the worker rereads the Issue through the GitHub API and compares its current body with the first-seen digest before invoking either application port. A response is written as a comment on that same synthetic request Issue.
 
@@ -41,9 +47,10 @@ Delivery is at-least-once for service execution, not exactly-once. Per-Issue con
 ## Safety
 
 - Synthetic corpus v1.0.0 and disposable fixture data only.
-- Never check out or mount the real Vault, production SQLite or sidecar.
-- read_source is serviced by an injected synthetic port only. Production read_source activation remains blocked pending independent A review and C acceptance of the verifier chain.
-- No issues.edited, issue_comment, HTTP server, MCP, production persistence or source-bearing artifacts.
+- The fixture workflow never checks out or mounts the real `ГП/` corpus, production SQLite or sidecar.
+- If later activated, the dedicated worker checks out only the allowlisted runtime directories and `ГП/`, then builds SQLite and the sidecar under its disposable runner workspace.
+- Fixture tests use synthetic ports and data. Production `read_source` activation remains blocked pending independent A review and C acceptance of the verifier chain.
+- The worker has no `issues.edited`, `issue_comment`, HTTP server, MCP, production persistence or source-bearing artifact trigger.
 - Workflow stdout contains only a bounded outcome label. Synthetic excerpts and provenance are emitted only in the intended Issue response comment, never in logs, artifacts or exception text.
 
 ## Tests
