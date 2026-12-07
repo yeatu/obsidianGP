@@ -4,7 +4,13 @@ import hashlib
 import json
 import re
 from typing import Callable, Mapping, Protocol
-from sfra_issue_core import validate_transport_status_v2
+from sfra_issue_core import (
+    IssueRecord,
+    IssueRequestError,
+    IssueRequestParser,
+    validate_transport_status_v2,
+    validate_transport_status_v3,
+)
 from .event import OpenedIssueRequest, parse_opened_issue_event
 from .ledger import MarkerLedger
 from .corpus import CORPUS_ID, CORPUS_SHA256, CORPUS_VERSION
@@ -35,31 +41,106 @@ class WorkerPort(Protocol):
     def run(self, issue_number: int, *, snapshot: object, worker_commit_sha: str) -> object: ...
 
 def _safe_status_mapping(status: object) -> dict[str, object]:
+    """Validate and copy one exact public V2 or V3 transport status."""
     method = getattr(status, "to_mapping", None)
     if not callable(method):
         raise TypeError("worker must return a typed transport status")
-    value = method()
-    if not isinstance(value, Mapping):
+    raw = method()
+    if not isinstance(raw, Mapping):
         raise TypeError("transport status must be a mapping")
-    value = validate_transport_status_v2(value)
-    keys = {
-        "status_schema_version", "issue_number", "request_id", "operation",
-        "transport_status", "request_body_sha256", "worker_commit_sha",
-        "error_code", "result",
-    }
+
+    version = raw.get("status_schema_version")
+    if type(version) is not int:
+        raise ValueError("status_schema_version must be an exact integer")
+    if version == 2:
+        value = validate_transport_status_v2(raw)
+        keys = {
+            "status_schema_version", "issue_number", "request_id", "operation",
+            "transport_status", "request_body_sha256", "worker_commit_sha",
+            "error_code", "result",
+        }
+    elif version == 3:
+        value = validate_transport_status_v3(raw)
+        keys = {
+            "status_schema_version", "issue_number", "request_id", "operation",
+            "transport_status", "request_body_sha256", "worker_commit_sha",
+            "snapshot_schema_version", "snapshot_id", "error_code", "result",
+        }
+    else:
+        raise ValueError("worker returned an unsupported transport status version")
+
     if set(value.keys()) != keys:
         raise ValueError("worker returned an unexpected status shape")
-    return {
-        "status_schema_version": value["status_schema_version"],
-        "issue_number": value["issue_number"],
-        "request_id": value["request_id"],
-        "operation": value["operation"],
-        "transport_status": value["transport_status"],
-        "request_body_sha256": value["request_body_sha256"],
-        "worker_commit_sha": value["worker_commit_sha"],
-        "error_code": value["error_code"],
-        "result": value["result"],
-    }
+    return {key: value[key] for key in (
+        "status_schema_version", "issue_number", "request_id", "operation",
+        "transport_status", "request_body_sha256", "worker_commit_sha",
+        *({"snapshot_schema_version", "snapshot_id"} if version == 3 else set()),
+        "error_code", "result",
+    )}
+
+
+def _parse_event_request_identity(request: OpenedIssueRequest):
+    """Parse the exact opened-event body with the same public V2.2 parser as the worker.
+
+    An invalid envelope is represented by None; the worker may then return only
+    its safe V2 REJECTED envelope with null request_id/operation. A valid V2
+    request remains bound to its declared snapshot identity.
+    """
+    issue = IssueRecord(
+        number=request.issue_number,
+        title=request.title,
+        repository_full_name=request.repository,
+        author_login=request.author,
+        body=request.body,
+        is_pull_request=False,
+    )
+    try:
+        parsed = IssueRequestParser().parse(issue)
+    except IssueRequestError:
+        return None
+    if parsed.request_body_sha256 != "sha256:" + request.body_sha256:
+        raise ValueError("opened-event body digest is inconsistent")
+    return parsed
+
+
+def _validate_status_binding(
+    status: Mapping[str, object],
+    request: OpenedIssueRequest,
+    parsed_request: object,
+) -> None:
+    """Bind a terminal worker status to the exact event Issue and body."""
+    if status["issue_number"] != request.issue_number:
+        raise ValueError("worker status Issue number does not match the opened event")
+    if status["request_body_sha256"] != "sha256:" + request.body_sha256:
+        raise ValueError("worker status body digest does not match the opened event")
+
+    if parsed_request is None:
+        if (
+            status["status_schema_version"] != 2
+            or status["transport_status"] != "REJECTED"
+            or status["request_id"] is not None
+            or status["operation"] is not None
+        ):
+            raise ValueError("invalid opened-event body requires an unbound V2 REJECTED status")
+        return
+
+    if (
+        status["request_id"] != parsed_request.request_id
+        or status["operation"] != parsed_request.operation
+    ):
+        raise ValueError("worker status request binding does not match the opened event")
+
+    if parsed_request.snapshot_schema_version is None:
+        if status["status_schema_version"] != 2:
+            raise ValueError("legacy V1 requests require the unchanged V2 transport status")
+        return
+
+    if (
+        status["status_schema_version"] != 3
+        or status["snapshot_schema_version"] != parsed_request.snapshot_schema_version
+        or status["snapshot_id"] != parsed_request.snapshot_id
+    ):
+        raise ValueError("V2 request snapshot identity does not match the V3 transport status")
 
 def _safe_synthetic_projection(value: object, operation: str) -> dict[str, object]:
     """Validate and copy only the single approved W1 evidence projection."""
@@ -136,7 +217,8 @@ def _render_status(status: Mapping[str, object], marker: str,
                    projection: Mapping[str, object] | None = None) -> str:
     encoded = json.dumps(status, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
     fence = chr(96) * 3
-    parts = [marker, "SFRA transport status v2", "", fence + "json", encoded, fence]
+    version = status["status_schema_version"]
+    parts = [marker, f"SFRA transport status v{version}", "", fence + "json", encoded, fence]
     if projection is not None:
         projected = json.dumps(projection, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
         parts.extend(["", "SFRA synthetic evidence v1", "", fence + "json", projected, fence])
@@ -161,10 +243,14 @@ def handle_opened_event(payload: Mapping[str, object], *, event_name: str, actio
     if decision.action == "START":
         assert decision.marker is not None
         comments.create_comment(request.issue_number, decision.marker)
+    parsed_request = _parse_event_request_identity(request)
     status = worker.run(
         request.issue_number, snapshot=snapshot, worker_commit_sha=worker_commit_sha
     )
     mapping = _safe_status_mapping(status)
+    # Never write a terminal comment or marker until the worker status is
+    # bound to this exact authenticated event and request envelope.
+    _validate_status_binding(mapping, request, parsed_request)
     state = mapping["transport_status"]
     projection = None
     if state == "COMPLETED" and response_projection is not None:
