@@ -139,16 +139,16 @@ class E2SearchAdapter:
         ):
             raise TypeError("cloud E2SearchAdapter and E1 source reader must share one CloudQueryHandle")
         self._snapshot = pinned_snapshot
-        self._snapshot_identity = (
-            pinned_snapshot
-            if type(pinned_snapshot) is CloudQueryHandle
-            else pinned_snapshot.ref
-        )
         self._source_reader = source_reader
         self._search_call = search_call or _default_search
         self._search_limit = search_limit
         self._entity_config = entity_config
         self._verify_pinned_snapshot()
+        self._snapshot_identity = (
+            pinned_snapshot
+            if type(pinned_snapshot) is CloudQueryHandle
+            else pinned_snapshot.ref
+        )
 
     @property
     def pinned_snapshot(self) -> PinnedSnapshot | CloudQueryHandle:

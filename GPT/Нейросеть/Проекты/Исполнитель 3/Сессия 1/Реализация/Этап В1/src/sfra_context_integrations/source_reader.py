@@ -79,15 +79,15 @@ class E1SourceReader:
             raise TypeError("token_counter must implement TokenCounterProtocol.count")
         self._source_api = source_api
         self._pinned = pinned_snapshot
+        self._token_counter = token_counter
+        # Reject an invalid/stale binding while constructing the reader, before
+        # any caller can trigger an E1 address or source read.
+        self._verify_pinned_snapshot()
         self._snapshot_identity = (
             pinned_snapshot
             if type(pinned_snapshot) is CloudQueryHandle
             else pinned_snapshot.ref
         )
-        self._token_counter = token_counter
-        # Reject an invalid/stale binding while constructing the reader, before
-        # any caller can trigger an E1 address or source read.
-        self._verify_pinned_snapshot()
 
     @property
     def pinned_snapshot(self) -> PinnedSnapshot | CloudQueryHandle:
