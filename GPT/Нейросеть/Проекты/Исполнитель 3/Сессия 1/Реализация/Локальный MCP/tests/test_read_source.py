@@ -44,10 +44,40 @@ class FakeSourceReader:
                 "diagnostics": [],
                 "error": {"code": self.status, "message": "fixture error"},
             }
+        tokens_used = len(self.text.split())
+        accounting = {
+            "budget_owner": "E3",
+            "tokens_used": tokens_used,
+            "budget_tokens": budget_tokens,
+            "tokenizer": {
+                "name": "fixture-whitespace",
+                "version": "1",
+                "encoding": "words",
+                "exact_for_encoding": True,
+                "exact_for_client_model": False,
+            },
+        }
+        if budget_tokens is not None and tokens_used > budget_tokens:
+            return {
+                "snapshot_id": requested_snapshot.snapshot_id,
+                "scope": scope,
+                "status": "budget_exceeded",
+                "fragments": [],
+                "diagnostics": [{
+                    "code": "scope_budget_exceeded",
+                    "severity": "warning",
+                    "message": "Complete scope exceeds the E3 budget",
+                    "node_ids": [node_id],
+                    "details": accounting,
+                }],
+                "token_accounting": accounting,
+                "error": {"code": "budget_exceeded", "message": "fixture budget exceeded"},
+            }
         return {
             "snapshot_id": requested_snapshot.snapshot_id,
             "scope": scope,
             "status": "ok",
+            "token_accounting": accounting,
             "fragments": [{
                 "role": "target",
                 "node_id": node_id,
