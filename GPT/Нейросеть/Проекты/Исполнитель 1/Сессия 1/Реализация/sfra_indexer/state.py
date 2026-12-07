@@ -120,10 +120,11 @@ def _validate_database_node_id_strategy(
 
         if strategy == "source-address-v1":
             rows = connection.execute(
-                """SELECT node_id, source_path, node_type, heading_path_json,
-                          line_start, line_end, char_start, char_end,
-                          byte_start, byte_end, raw_text, content_hash
-                   FROM structural_nodes"""
+                """SELECT n.node_id, d.source_path, n.node_type, n.heading_path_json,
+                          n.line_start, n.line_end, n.char_start, n.char_end,
+                          n.byte_start, n.byte_end, n.raw_text, n.content_hash
+                   FROM structural_nodes AS n
+                   JOIN documents AS d ON d.document_pk = n.document_pk"""
             )
             for row in rows:
                 node_id = row[0]
