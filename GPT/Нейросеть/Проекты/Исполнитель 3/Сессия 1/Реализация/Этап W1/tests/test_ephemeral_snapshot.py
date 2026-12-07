@@ -633,6 +633,8 @@ def test_ephemeral_composition_runs_full_w1_event_worker_and_comment_round_trip(
         "operation": stored_read_status.operation,
         "request_id": stored_read_status.request_id,
         "captured_read_status": getattr(read_composition._read_capture.last_result, "status", None),
+        "captured_exception_type": read_composition._read_capture.last_error_type,
+        "captured_exception_code": read_composition._read_capture.last_error_code,
     }
     assert read_reader.calls == [602]
     read_comments = comments.by_issue[602]

@@ -31,10 +31,22 @@ class _CapturingReadSourceApplication:
     def __init__(self, service: Any) -> None:
         self._service = service
         self.last_result: Any | None = None
+        self.last_error_type: str | None = None
+        self.last_error_code: str | None = None
 
     def read(self, request: Any) -> Any:
-        result = self._service.read(request)
+        try:
+            result = self._service.read(request)
+        except Exception as exc:
+            # Keep only stable typed diagnostics for synthetic test inspection.
+            # Never retain exception text, source content or arbitrary details.
+            self.last_error_type = type(exc).__name__
+            code = getattr(exc, "code", None)
+            self.last_error_code = code if isinstance(code, str) else None
+            raise
         self.last_result = result
+        self.last_error_type = None
+        self.last_error_code = None
         return result
 
 
