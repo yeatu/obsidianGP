@@ -1337,3 +1337,40 @@ def test_github_runner_entrypoint_rejects_non_opened_payload_action_before_clien
     assert calls == []
     assert not (runner_temp / "sfra-w1").exists()
     assert _git(checkout, "status", "--porcelain", "--untracked-files=all") == ""
+
+
+def test_github_runner_entrypoint_rejects_symlinked_workspace_namespace_before_client(tmp_path: Path):
+    import json
+
+    from sfra_web_adapter.github_runner import WorkerEntrypointError, execute_from_environment
+
+    checkout, _, source_sha = _source_checkout(tmp_path)
+    runner_temp = tmp_path / "runner-temp"
+    runner_temp.mkdir()
+    namespace = runner_temp / "sfra-w1"
+    namespace.symlink_to(checkout, target_is_directory=True)
+    issue, event = _synthetic_issue_record(
+        915,
+        "search_vault",
+        {"query": "Синтетическая запись для проверки", "budget_tokens": 3000},
+        "f9d6d108-b1e0-4a77-9b1b-779a3c8c0c15",
+    )
+    event_path = tmp_path / "symlink-event.json"
+    event_path.write_text(json.dumps(event), encoding="utf-8")
+    calls = []
+
+    def client_factory(**kwargs):
+        calls.append(kwargs)
+        return _FakeGitHubRESTClient()
+
+    env = _github_runner_environment(
+        checkout=checkout,
+        runner_temp=runner_temp,
+        event_path=event_path,
+        source_sha=source_sha,
+    )
+    with pytest.raises(WorkerEntrypointError, match="namespace must not be a symlink"):
+        execute_from_environment(env, client_factory=client_factory)
+
+    assert calls == []
+    assert _git(checkout, "status", "--porcelain", "--untracked-files=all") == ""
