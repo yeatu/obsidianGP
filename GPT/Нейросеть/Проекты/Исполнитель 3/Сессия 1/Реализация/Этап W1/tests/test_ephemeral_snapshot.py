@@ -999,7 +999,7 @@ def test_github_rest_ports_compose_real_sfra_search_and_cross_runner_read(tmp_pa
     search_comment = str(search_comments[-1]["body"])
     assert "SFRA transport status v2" in search_comment
     assert '"transport_status":"COMPLETED"' in search_comment
-    assert f'"request_id":"{search_issue.body.split(chr(34) + "request_id" + chr(34) + ":" + chr(34))[1].split(chr(34))[0]}"' in search_comment
+    assert '"request_id":"a9d6d108-b1e0-4a77-9b1b-779a3c8c0c01"' in search_comment
     assert f'"worker_commit_sha":"{worker_sha}"' in search_comment
     search_projection = _source_projection_from_comment(search_comment)
     assert search_projection["snapshot_id"] == search_execution.snapshot_id
@@ -1050,6 +1050,7 @@ def test_github_rest_ports_compose_real_sfra_search_and_cross_runner_read(tmp_pa
     read_comment = str(read_comments[-1]["body"])
     assert "SFRA transport status v2" in read_comment
     assert '"transport_status":"COMPLETED"' in read_comment
+    assert '"request_id":"b7cbd31d-cd15-4a38-8c68-9be3b3188a3e"' in read_comment
     assert f'"worker_commit_sha":"{worker_sha}"' in read_comment
     read_projection = _source_projection_from_comment(read_comment)
     assert read_projection["snapshot_id"] == read_execution.snapshot_id
