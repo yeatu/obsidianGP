@@ -62,4 +62,4 @@ CLI строит verified search service graph до запуска stdio server.
 
 Текущая реализация bootstrap/schema восстановлена на свежей ветке от main в PR #421. Exact HEAD: `cf1910e99c6015c64f1e05adcb4f149817aa514c`; base main: `954b5377d25e9a6347c7e97c2073c7eeadad9b6e`; fixture-only CI [47827680244](https://github.com/yeatu/obsidianGP/actions/runs/47827680244) завершился success: SDK `mcp==2.3.0`, 40 tests passed. Независимая проверка запрошена в [#422](https://github.com/yeatu/obsidianGP/issues/422).
 
-PR #421 остаётся открытым и не слитым до независимого A review и отдельного C acceptance межмодульной composition/public security boundary. Обработчики #39 и #40 подготовлены отдельными PR #424 и #427; `read_source` остаётся fail-closed в runtime до отдельной C-интеграции после A review этих адаптеров.
+PR #421 остаётся открытым и не слитым до независимого A review и отдельного C acceptance межмодульной composition/public security boundary. Обработчики #39 и #40 подготовлены отдельными PR #424 и #425; `read_source` остаётся fail-closed в runtime до отдельной C-интеграции после A review этих адаптеров.
