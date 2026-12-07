@@ -176,7 +176,16 @@ def _build_web_worker(
         search_application=search_service,
         read_source_application=read_service,
     )
-    return worker, e1_api, search_service, read_service, status_store
+    return (
+        worker,
+        e1_api,
+        search_service,
+        read_service,
+        status_store,
+        reader,
+        search_adapter,
+        pipeline,
+    )
 
 
 def _run_web_issue(
@@ -271,7 +280,7 @@ def test_real_cloud_worker_round_trips_search_then_exact_read_through_w1_handler
         {"query": "immutable fixture bytes", "budget_tokens": 1200},
         number=44801,
     )
-    search_worker, search_api, search_service, _, search_store = _build_web_worker(
+    search_worker, search_api, search_service, _, search_store, search_reader, search_adapter, search_pipeline = _build_web_worker(
         context, search_issue, comments
     )
     assert _run_web_issue(search_issue, comments, search_worker, handle) == "COMPLETED"
@@ -286,6 +295,13 @@ def test_real_cloud_worker_round_trips_search_then_exact_read_through_w1_handler
     assert search_status.result["counts"]["included"] >= 1
     assert search_service.last_result is not None
     assert search_service.last_result.snapshot is handle
+    assert search_reader.pinned_snapshot is handle
+    assert search_adapter.pinned_snapshot is handle
+    assert search_adapter.source_reader is search_reader
+    assert search_pipeline._pinned is handle
+    assert search_pipeline._search is search_adapter
+    assert search_pipeline._source_reader is search_reader
+    assert search_service.service._pipeline is search_pipeline
     assert search_api.snapshot_ids
     assert set(search_api.snapshot_ids) == {handle.snapshot_id}
 
@@ -310,7 +326,7 @@ def test_real_cloud_worker_round_trips_search_then_exact_read_through_w1_handler
         },
         number=44802,
     )
-    read_worker, read_api, _, read_service, read_store = _build_web_worker(
+    read_worker, read_api, _, read_service, read_store, read_reader, read_search_adapter, read_pipeline = _build_web_worker(
         context, read_issue, comments
     )
     assert _run_web_issue(read_issue, comments, read_worker, handle) == "COMPLETED"
@@ -325,6 +341,14 @@ def test_real_cloud_worker_round_trips_search_then_exact_read_through_w1_handler
     assert read_service.last_result is not None
     assert read_service.last_result.status == "ok"
     assert read_service.last_result.snapshot is handle
+    assert read_service.service.pinned_snapshot is handle
+    assert read_service.service._source_reader is read_reader
+    assert read_reader.pinned_snapshot is handle
+    assert read_adapter.pinned_snapshot is handle
+    assert read_adapter.source_reader is read_reader
+    assert read_pipeline._pinned is handle
+    assert read_pipeline._search is read_adapter
+    assert read_pipeline._source_reader is read_reader
     assert read_service.last_result.fragments
     fragment = read_service.last_result.fragments[0]
     assert fragment.node_id == node_id
@@ -392,7 +416,7 @@ def test_w1_rejects_v3_request_bound_to_different_snapshot_before_e1_calls(tmp_p
         is_pull_request=False,
     )
     comments = SyntheticIssueComments()
-    worker, api, _, _, store = _build_web_worker(context, issue, comments)
+    worker, api, _, _, store, _, _, _ = _build_web_worker(context, issue, comments)
 
     assert _run_web_issue(issue, comments, worker, context.handle) == "REJECTED"
     status = store.get_status(issue.number)
@@ -418,7 +442,7 @@ def test_w1_rejects_materialized_source_or_index_tampering_before_e1_calls(tmp_p
             number=44804 if target == "source" else 44805,
         )
         comments = SyntheticIssueComments()
-        worker, api, _, _, store = _build_web_worker(context, issue, comments)
+        worker, api, _, _, store, _, _, _ = _build_web_worker(context, issue, comments)
 
         path = (
             context.materialized.source_root / "README.md"
@@ -454,7 +478,7 @@ def test_w1_rejects_retired_snapshot_before_any_e1_source_read(tmp_path):
         number=44806,
     )
     comments = SyntheticIssueComments()
-    worker, api, _, _, store = _build_web_worker(context, issue, comments)
+    worker, api, _, _, store, _, _, _ = _build_web_worker(context, issue, comments)
 
     _activate_b(context.catalogue, context.ref)
     assert _run_web_issue(issue, comments, worker, context.handle) == "REJECTED"
@@ -495,7 +519,7 @@ def test_w1_active_pointer_change_during_e1_read_never_publishes_partial_source(
         number=44808,
     )
     search_comments = SyntheticIssueComments()
-    search_worker, _, search_capture, _, _ = _build_web_worker(
+    search_worker, _, search_capture, _, _, _, _, _ = _build_web_worker(
         context, initial_search, search_comments
     )
     assert _run_web_issue(initial_search, search_comments, search_worker, context.handle) == "COMPLETED"
@@ -510,7 +534,7 @@ def test_w1_active_pointer_change_during_e1_read_never_publishes_partial_source(
         },
         number=44807,
     )
-    read_worker, read_api, _, read_capture, store = _build_web_worker(
+    read_worker, read_api, _, read_capture, store, read_reader, read_adapter, read_pipeline = _build_web_worker(
         context, read_issue, comments, api=api
     )
 
