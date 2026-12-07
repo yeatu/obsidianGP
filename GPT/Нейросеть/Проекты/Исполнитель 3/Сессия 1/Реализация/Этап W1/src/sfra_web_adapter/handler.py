@@ -256,7 +256,13 @@ def _render_status(status: Mapping[str, object], marker: str,
     return rendered
 
 
-def _expected_content_snapshot_id(status: Mapping[str, object], snapshot: object) -> str:
+def _expected_content_snapshot_id(
+    status: Mapping[str, object],
+    worker_snapshot: object,
+    *,
+    content_snapshot: object | None = None,
+) -> str:
+    from sfra_context_builder.models import SnapshotRef
     from sfra_context_integrations.cloud_snapshot_binding import (
         CloudQueryHandle,
         require_cloud_query_handle,
@@ -264,22 +270,38 @@ def _expected_content_snapshot_id(status: Mapping[str, object], snapshot: object
     from sfra_context_integrations.snapshot import PinnedSnapshot, require_pinned_snapshot
 
     if status.get("status_schema_version") == 3:
-        if type(snapshot) is not CloudQueryHandle:
+        if content_snapshot is not None and content_snapshot is not worker_snapshot:
+            raise ValueError("V3 worker and content capabilities must be the same CloudQueryHandle")
+        if type(worker_snapshot) is not CloudQueryHandle:
             raise ValueError("V3 content response requires the exact CloudQueryHandle")
-        handle = require_cloud_query_handle(snapshot, consumer="W1 content response")
+        handle = require_cloud_query_handle(worker_snapshot, consumer="W1 content response")
         if handle.snapshot_id != status.get("snapshot_id"):
             raise ValueError("Worker status and CloudQueryHandle snapshot IDs differ")
         return handle.snapshot_id
-    if type(snapshot) is not PinnedSnapshot:
-        raise ValueError("V2 content response requires a factory-created PinnedSnapshot")
-    pinned = require_pinned_snapshot(snapshot, consumer="W1 content response")
+
+    # V1 IssueWorkerCore accepts only the immutable SnapshotRef value, while
+    # W1 must recheck the originating factory-issued PinnedSnapshot immediately
+    # before publishing source text. These are deliberately separate arguments.
+    if isinstance(worker_snapshot, SnapshotRef):
+        if content_snapshot is None:
+            raise ValueError("V1 content response requires the originating PinnedSnapshot")
+        pinned = require_pinned_snapshot(content_snapshot, consumer="W1 content response")
+        if pinned.ref != worker_snapshot:
+            raise ValueError("V1 worker SnapshotRef differs from the content PinnedSnapshot")
+    else:
+        if content_snapshot is not None and content_snapshot is not worker_snapshot:
+            raise ValueError("V1 content capability differs from the worker snapshot")
+        if type(worker_snapshot) is not PinnedSnapshot:
+            raise ValueError("V1 content response requires a factory-created PinnedSnapshot")
+        pinned = require_pinned_snapshot(worker_snapshot, consumer="W1 content response")
     pinned.verify_current()
     return pinned.ref.snapshot_id
 
 def handle_opened_event(payload: Mapping[str, object], *, event_name: str, action: str,
                         comments: CommentPort, worker: WorkerPort, snapshot: object,
                         worker_commit_sha: str,
-                        response_projection: Callable[[str], object] | None = None) -> str:
+                        response_projection: Callable[[str], object] | None = None,
+                        content_snapshot: object | None = None) -> str:
     request: OpenedIssueRequest = parse_opened_issue_event(
         payload, event_name=event_name, action=action
     )
@@ -307,7 +329,11 @@ def handle_opened_event(payload: Mapping[str, object], *, event_name: str, actio
         candidate = response_projection(operation)
         if candidate is not None:
             if isinstance(candidate, Mapping) and candidate.get("schema_version") == CONTENT_RESPONSE_SCHEMA:
-                expected_snapshot_id = _expected_content_snapshot_id(mapping, snapshot)
+                expected_snapshot_id = _expected_content_snapshot_id(
+                    mapping,
+                    snapshot,
+                    content_snapshot=content_snapshot,
+                )
                 projection = validate_content_response_projection(
                     candidate,
                     operation=operation,

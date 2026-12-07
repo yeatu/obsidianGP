@@ -537,9 +537,10 @@ def test_ephemeral_composition_runs_full_w1_event_worker_and_comment_round_trip(
             action="opened",
             comments=comments,
             worker=search_composition.worker,
-            snapshot=search_composition.snapshot,
+            snapshot=search_composition.snapshot.ref,
             worker_commit_sha=worker_sha,
             response_projection=search_composition.project_response,
+            content_snapshot=search_composition.snapshot,
         )
     assert comments.by_issue == {}
     assert search_reader.calls == []
@@ -551,9 +552,10 @@ def test_ephemeral_composition_runs_full_w1_event_worker_and_comment_round_trip(
         action="opened",
         comments=comments,
         worker=search_composition.worker,
-        snapshot=search_composition.snapshot,
+        snapshot=search_composition.snapshot.ref,
         worker_commit_sha=worker_sha,
         response_projection=search_composition.project_response,
+        content_snapshot=search_composition.snapshot,
     )
     assert search_outcome == "COMPLETED"
     assert search_reader.calls == [601]
@@ -615,9 +617,10 @@ def test_ephemeral_composition_runs_full_w1_event_worker_and_comment_round_trip(
         action="opened",
         comments=comments,
         worker=read_composition.worker,
-        snapshot=read_composition.snapshot,
+        snapshot=read_composition.snapshot.ref,
         worker_commit_sha=worker_sha,
         response_projection=read_composition.project_response,
+        content_snapshot=read_composition.snapshot,
     )
     assert read_outcome == "COMPLETED"
     assert read_reader.calls == [602]
@@ -689,9 +692,10 @@ def test_w1_handler_rejects_changed_issue_body_before_ephemeral_worker_services(
         action="opened",
         comments=comments,
         worker=composition.worker,
-        snapshot=composition.snapshot,
+        snapshot=composition.snapshot.ref,
         worker_commit_sha=worker_sha,
         response_projection=composition.project_response,
+        content_snapshot=composition.snapshot,
     )
     assert outcome == "REJECTED"
     assert composition._search_capture.last_result is None

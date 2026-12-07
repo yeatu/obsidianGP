@@ -177,3 +177,15 @@ mutated body are rejected before either application service is invoked.
 
 No GitHub REST call, real Issue write, real Issues event or production worker
 activation occurs in this test.
+
+
+### Separate V1 worker identity and publication capability
+
+The V1 IssueWorkerCore consumes the immutable `SnapshotRef` value in the
+Issue/application contract. The W1 publisher separately receives the original
+factory-created E3 `PinnedSnapshot` through `content_snapshot`, verifies it
+is current immediately before serialization, and compares its exact
+`.ref` to the worker's SnapshotRef. V2/V3 continues to use the single
+factory-issued CloudQueryHandle for both. This keeps the worker contract
+transport-neutral while retaining an actual capability check at the content
+publication boundary.
