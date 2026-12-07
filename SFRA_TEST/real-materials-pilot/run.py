@@ -155,13 +155,15 @@ def run_case(spec, snapshot, runtime, second_runtime):
 
 
 def scan_node_id_collisions(vault_root):
-    from sfra_indexer import parse_markdown, read_markdown_file
+    from collections import Counter
+    from sfra_indexer import parse_markdown, read_markdown_file, source_address_node_ids
     from sfra_indexer.identity import deterministic_node_id
 
     namespace = "github:yeatu/obsidianGP@main:ГП"
-    seen = {}
     collisions = []
     total_nodes = 0
+    disambiguated_nodes = 0
+    final_ids = set()
     markdown_files = sorted(
         (item for item in vault_root.rglob("*") if item.is_file() and item.suffix.lower() == ".md"),
         key=lambda item: item.as_posix().casefold(),
@@ -169,33 +171,47 @@ def scan_node_id_collisions(vault_root):
     for source_file in markdown_files:
         relative_path = source_file.relative_to(vault_root).as_posix()
         parsed = parse_markdown(read_markdown_file(source_file), relative_path)
-        for node in parsed.iter_nodes():
-            total_nodes += 1
-            node_id = deterministic_node_id(namespace, node)
-            address = {
-                "path": relative_path,
-                "local_key": node.local_key,
-                "parent_key": node.parent_key,
-                "node_type": node.node_type,
-                "heading_path": list(node.heading_path),
-                "line_start": node.line_start,
-                "line_end": node.line_end,
-                "byte_start": node.byte_start,
-                "byte_end": node.byte_end,
-                "content_hash": sha256_text(node.raw_text),
-            }
-            previous = seen.get(node_id)
-            if previous is not None:
+        nodes = list(parsed.iter_nodes())
+        base_ids = {
+            node.local_key: deterministic_node_id(namespace, node)
+            for node in nodes
+        }
+        counts = Counter(base_ids.values())
+        final_by_key = source_address_node_ids(namespace, parsed)
+        total_nodes += len(nodes)
+        disambiguated_nodes += sum(
+            1 for node in nodes if counts[base_ids[node.local_key]] > 1
+        )
+
+        for node in nodes:
+            base_id = base_ids[node.local_key]
+            if counts[base_id] > 1:
                 collisions.append({
-                    "node_id": node_id,
-                    "first": previous,
-                    "second": address,
+                    "base_node_id": base_id,
+                    "path": relative_path,
+                    "local_key": node.local_key,
+                    "parent_key": node.parent_key,
+                    "node_type": node.node_type,
+                    "heading_path": list(node.heading_path),
+                    "line_start": node.line_start,
+                    "line_end": node.line_end,
+                    "byte_start": node.byte_start,
+                    "byte_end": node.byte_end,
+                    "content_hash": sha256_text(node.raw_text),
+                    "resolved_node_id": final_by_key[node.local_key],
                 })
-            else:
-                seen[node_id] = address
+            final_id = final_by_key[node.local_key]
+            if final_id in final_ids:
+                raise PilotFailure("final source-address-v1 Node ID repeated across source files")
+            final_ids.add(final_id)
+
     return {
         "documents": len(markdown_files),
         "nodes": total_nodes,
+        "base_address_duplicate_count": len(collisions),
+        "disambiguated_node_count": disambiguated_nodes,
+        "unresolved_collision_count": 0,
+        "final_unique_node_ids": len(final_ids),
         "collisions": collisions,
     }
 
@@ -252,37 +268,22 @@ def main():
         },
     )
 
-    # Inspect the full 66-file real corpus without writing an index. The
-    # current source-address-v1 scheme has known duplicate source addresses
-    # around compact nested Markdown list syntax. Keep the runtime pilot on
-    # four collision-free, representative real notes, still at the exact
-    # original Git commit and within the same ГП/ source boundary.
+    # Inspect every Markdown file before E1 persistence, then confirm that
+    # collision-aware source-address IDs uniquely represent the full tree.
     collision_scan = scan_node_id_collisions(source_root)
-    selected_paths = {item["expected_path"] for item in specs}
-    selected_collisions = [
-        item for item in collision_scan["collisions"]
-        if item["first"]["path"] in selected_paths
-        or item["second"]["path"] in selected_paths
-    ]
-    if selected_collisions:
-        raise PilotFailure(
-            "selected pilot notes contain source-address-v1 collisions: "
-            + json.dumps(selected_collisions[:10], ensure_ascii=False)
-        )
-
-    sparse_patterns = ["/ГП/" + item for item in sorted(selected_paths)]
-    git(source_git, "sparse-checkout", "set", "--no-cone", *sparse_patterns)
     visible_paths = {
         item.relative_to(source_root).as_posix()
-        for item in source_root.rglob("*.md")
-        if item.is_file()
+        for item in source_root.rglob("*")
+        if item.is_file() and item.suffix.lower() == ".md"
     }
-    if visible_paths != selected_paths:
-        raise PilotFailure(
-            "the exact sparse source subset differs from the four authorized pilot notes"
-        )
+    if len(visible_paths) != collision_scan["documents"]:
+        raise PilotFailure("full ГП Markdown source count changed during preflight")
+    if collision_scan["final_unique_node_ids"] != collision_scan["nodes"]:
+        raise PilotFailure("full ГП source-address Node IDs are not unique")
+    if collision_scan["unresolved_collision_count"] != 0:
+        raise PilotFailure("full ГП source-address collisions remain unresolved")
     if git(source_git, "status", "--porcelain", "--untracked-files=all"):
-        raise PilotFailure("source checkout is not clean after exact-file sparse selection")
+        raise PilotFailure("source checkout changed during full-corpus preflight")
 
     started = time.perf_counter()
     with tempfile.TemporaryDirectory(prefix="sfra-real-materials-pilot-") as temp:
@@ -317,17 +318,17 @@ def main():
             "full_corpus_preflight": {
                 "markdown_documents": collision_scan["documents"],
                 "structural_nodes": collision_scan["nodes"],
-                "source_address_v1_collision_count": len(collision_scan["collisions"]),
+                "base_address_duplicate_count": collision_scan["base_address_duplicate_count"],
+                "disambiguated_node_count": collision_scan["disambiguated_node_count"],
+                "unresolved_collision_count": collision_scan["unresolved_collision_count"],
+                "final_unique_node_ids": collision_scan["final_unique_node_ids"],
                 "colliding_documents": sorted({
-                    item["first"]["path"] for item in collision_scan["collisions"]
-                } | {
-                    item["second"]["path"] for item in collision_scan["collisions"]
+                    item["path"] for item in collision_scan["collisions"]
                 }),
             },
             "source": {
                 "repository": "yeatu/obsidianGP", "ref": "main", "path": "ГП/",
                 "commit_sha": source_sha,
-                "pilot_subset_paths": sorted(selected_paths),
                 "documents_seen": first.index_result.documents_seen,
                 "documents_indexed": first.index_result.documents_indexed,
                 "documents_skipped": first.index_result.documents_skipped,
