@@ -36,11 +36,19 @@ from sfra_search.runtime import search_structural_database
 from .event import parse_opened_issue_event, EventRejection
 from .github_api import GitHubREST
 from .handler import handle_opened_event
-from .content_response import project_search_result, SCHEMA_VERSION as CONTENT_RESPONSE_SCHEMA
+from .content_response import (
+    project_search_result,
+    project_read_source_result,
+    SCHEMA_VERSION as CONTENT_RESPONSE_SCHEMA,
+)
 from .ports import GitHubIssueReader, GitHubCommentStatusStore
 
 PROBE_TITLE_PREFIX = "[SFRA] [SYNTHETIC-TEST]"
 PROBE_QUERY = "dragon treaty"
+PROBE_READ_NODE_ID = "node_3d23649276a20f0f8b516fbffd50fc913a3de102e129c4b5c53441540eb74a4a"
+PROBE_READ_CONTENT_HASH = "sha256:6fba531d2819689d7ccdce123d216b86efe1ec27e4dc17aea576dbc99ee48fc3"
+PREVIOUS_PROBE_SOURCE_COMMIT_SHA = "dd9c6cbdc19073f9d12c9c5d08738e6f24672a2c"
+PREVIOUS_PROBE_SNAPSHOT_ID = "dd9c6cbdc19073f9d12c9c5d08738e6f24672a2c:768827fb41158227b0bce311a7dd1b6efe33e820:sha256:aefc927ca5afe53e1e3c6fa3fb7da36764fd76c16923da3ef0255d8282fcf0be"
 SYNTHETIC_REPOSITORY = "synthetic/sfra-issue-probe"
 SOURCE_IDENTITY = "synthetic:sfra-issue-probe:v1"
 SOURCE_PATH = "synthetic/dragon-treaty.md"
@@ -50,14 +58,17 @@ SOURCE_TEXT = (
     "The dragon treaty establishes an archive limit of twelve silver tokens per request.\n"
     "The training exception allows fourteen tokens during exercise.\n"
 )
-SUMMARY_HEADER = "SFRA synthetic Issue probe v1"
+SUMMARY_HEADER = "SFRA synthetic Issue probe v2"
 CONTENT_HEADER = "SFRA source content v1"
-SUMMARY_SCHEMA = "sfra.synthetic.issue-probe.v1"
+SUMMARY_SCHEMA = "sfra.synthetic.issue-probe.v2"
 SUMMARY_FIELDS = {
     "schema_version",
     "status",
     "issue_number",
     "request_id",
+    "operation",
+    "read_source_node_id",
+    "read_source_expected_hash",
     "request_body_sha256",
     "worker_commit_sha",
     "workflow_run_id",
@@ -190,13 +201,26 @@ def validate_probe_event(payload: Mapping[str, object], *, event_name: str, acti
     except IssueRequestError as exc:
         raise SyntheticProbeError("invalid_probe_request") from exc
 
-    if (
-        parsed.snapshot_schema_version is not None
-        or parsed.operation != "search_vault"
-        or dict(parsed.payload).keys() != {"query", "budget_tokens"}
-        or parsed.payload.get("query") != PROBE_QUERY
-        or parsed.payload.get("budget_tokens") != 1200
-    ):
+    if parsed.snapshot_schema_version is not None:
+        raise SyntheticProbeError("probe_request_not_allowlisted")
+    payload_fields = set(dict(parsed.payload))
+    if parsed.operation == "search_vault":
+        allowed = (
+            payload_fields == {"query", "budget_tokens"}
+            and parsed.payload.get("query") == PROBE_QUERY
+            and parsed.payload.get("budget_tokens") == 1200
+        )
+    elif parsed.operation == "read_source":
+        allowed = (
+            payload_fields == {"node_id", "expected_hash", "scope", "budget_tokens"}
+            and parsed.payload.get("node_id") == PROBE_READ_NODE_ID
+            and parsed.payload.get("expected_hash") == PROBE_READ_CONTENT_HASH
+            and parsed.payload.get("scope") == "node"
+            and parsed.payload.get("budget_tokens") == 1200
+        )
+    else:
+        allowed = False
+    if not allowed:
         raise SyntheticProbeError("probe_request_not_allowlisted")
     return event, parsed
 
@@ -332,8 +356,13 @@ def _validate_source_content_comment(
     *,
     expected_snapshot_id: str,
     expected_source_commit_sha: str,
+    expected_operation: str = "search_vault",
+    expected_node_id: str | None = None,
+    expected_content_hash: str | None = None,
 ) -> dict[str, object]:
-    """Validate one real W1 content projection from the originating bot comment."""
+    """Validate one authenticated, snapshot-bound W1 source-content block."""
+    if expected_operation not in {"search_vault", "read_source"}:
+        raise SyntheticProbeError("content_projection_operation_unsupported")
     user = comment.get("user")
     body = comment.get("body")
     if not isinstance(user, Mapping) or (
@@ -362,16 +391,17 @@ def _validate_source_content_comment(
         "schema_version", "operation", "snapshot_id", "source_revision",
         "business_status", "content_status", "counts", "items",
     }
+    expected_business_status = "complete" if expected_operation == "search_vault" else "ok"
     if not isinstance(projection, Mapping) or set(projection) != expected_fields:
         raise SyntheticProbeError("content_projection_envelope_invalid")
     if (
         projection.get("schema_version") != CONTENT_RESPONSE_SCHEMA
-        or projection.get("operation") != "search_vault"
+        or projection.get("operation") != expected_operation
         or projection.get("snapshot_id") != expected_snapshot_id
         or projection.get("source_revision") != {
             "kind": "git_commit", "commit_sha": expected_source_commit_sha
         }
-        or projection.get("business_status") != "complete"
+        or projection.get("business_status") != expected_business_status
         or projection.get("content_status") != "included"
     ):
         raise SyntheticProbeError("content_projection_snapshot_or_status_mismatch")
@@ -393,11 +423,17 @@ def _validate_source_content_comment(
     seen: set[str] = set()
     total_bytes = 0
     target_found = False
-    expected_item_fields = {
+    search_item_fields = {
         "node_id", "source_path", "heading_path", "line_start", "line_end",
         "content_hash", "document_hash", "index_generation", "role",
         "inclusion_reason", "is_required_dependency", "raw_text",
     }
+    read_item_fields = {
+        "node_id", "source_path", "heading_path", "line_start", "line_end",
+        "content_hash", "document_hash", "index_generation", "role", "raw_text",
+    }
+    expected_item_fields = search_item_fields if expected_operation == "search_vault" else read_item_fields
+    expected_role = "included" if expected_operation == "search_vault" else "target"
     for item in items:
         if not isinstance(item, Mapping) or set(item) != expected_item_fields:
             raise SyntheticProbeError("content_projection_item_invalid")
@@ -405,26 +441,54 @@ def _validate_source_content_comment(
         source_path = item.get("source_path")
         raw_text = item.get("raw_text")
         digest = item.get("content_hash")
+        line_start = item.get("line_start")
+        line_end = item.get("line_end")
         if (
             not isinstance(node_id, str)
             or not node_id
             or node_id in seen
             or source_path != SOURCE_PATH
-            or item.get("role") != "included"
+            or item.get("role") != expected_role
             or not isinstance(raw_text, str)
             or not isinstance(digest, str)
             or "sha256:" + hashlib.sha256(raw_text.encode("utf-8")).hexdigest() != digest
+            or type(line_start) is not int
+            or line_start < 1
+            or type(line_end) is not int
+            or line_end < line_start
         ):
             raise SyntheticProbeError("content_projection_item_provenance_invalid")
+        if expected_operation == "read_source" and (
+            node_id != expected_node_id or digest != expected_content_hash
+        ):
+            raise SyntheticProbeError("content_projection_read_target_mismatch")
+        if expected_operation == "read_source" and (
+            line_start != 5 or line_end != 6
+        ):
+            raise SyntheticProbeError("content_projection_read_span_mismatch")
+        if expected_operation == "search_vault":
+            required_dependency = item.get("is_required_dependency")
+            inclusion_reason = item.get("inclusion_reason")
+            if not isinstance(inclusion_reason, str) or not inclusion_reason:
+                raise SyntheticProbeError("content_projection_item_provenance_invalid")
+            if type(required_dependency) is not bool:
+                raise SyntheticProbeError("content_projection_item_provenance_invalid")
         size = len(raw_text.encode("utf-8"))
         if size > 24 * 1024:
             raise SyntheticProbeError("content_projection_item_exceeds_limit")
         seen.add(node_id)
         total_bytes += size
-        target_found = target_found or (
-            "dragon treaty" in raw_text.lower()
-            or SOURCE_TEXT == raw_text
-        )
+        if expected_operation == "search_vault":
+            target_found = target_found or (
+                "dragon treaty" in raw_text.lower()
+                or SOURCE_TEXT == raw_text
+            )
+        else:
+            target_found = target_found or (
+                node_id == expected_node_id
+                and digest == expected_content_hash
+                and "The dragon treaty establishes" in raw_text
+            )
 
     if (
         total_bytes > 36 * 1024
@@ -433,13 +497,15 @@ def _validate_source_content_comment(
         or not target_found
     ):
         raise SyntheticProbeError("content_projection_budget_or_target_invalid")
-    if SOURCE_TEXT in before:
+    if any(item["raw_text"] in before for item in items):
         raise SyntheticProbeError("source_text_leaked_outside_content_block")
     return {
+        "operation": expected_operation,
         "items": len(items),
         "content_bytes": total_bytes,
         "snapshot_id": expected_snapshot_id,
         "target_present": target_found,
+        "node_ids": sorted(seen),
     }
 
 
@@ -448,6 +514,9 @@ def _verified_source_content_comment(
     *,
     expected_snapshot_id: str,
     expected_source_commit_sha: str,
+    expected_operation: str = "search_vault",
+    expected_node_id: str | None = None,
+    expected_content_hash: str | None = None,
 ) -> dict[str, object]:
     matches = []
     for comment in comments:
@@ -460,6 +529,9 @@ def _verified_source_content_comment(
         matches[0],
         expected_snapshot_id=expected_snapshot_id,
         expected_source_commit_sha=expected_source_commit_sha,
+        expected_operation=expected_operation,
+        expected_node_id=expected_node_id,
+        expected_content_hash=expected_content_hash,
     )
 
 
@@ -527,6 +599,9 @@ def run_probe(environ: Mapping[str, str]) -> dict[str, object]:
                 and previous.get("request_body_sha256") == request_digest
                 and previous.get("issue_number") == issue_number
                 and previous.get("status") == "SUCCESS"
+                and previous.get("operation") == parsed.operation
+                and previous.get("read_source_node_id") == parsed.payload.get("node_id")
+                and previous.get("read_source_expected_hash") == parsed.payload.get("expected_hash")
                 and previous.get("source_content_published") is True
                 and type(previous.get("content_projection_items")) is int
                 and previous.get("content_projection_items", 0) >= 1
@@ -538,6 +613,9 @@ def run_probe(environ: Mapping[str, str]) -> dict[str, object]:
                         existing,
                         expected_snapshot_id=previous["synthetic_snapshot_id"],
                         expected_source_commit_sha=previous["synthetic_source_commit_sha"],
+                        expected_operation=parsed.operation,
+                        expected_node_id=parsed.payload.get("node_id"),
+                        expected_content_hash=parsed.payload.get("expected_hash"),
                     )
                 except SyntheticProbeError:
                     continue
@@ -553,6 +631,11 @@ def run_probe(environ: Mapping[str, str]) -> dict[str, object]:
         snapshot, source_git, source_root, sidecar_root, fixture_hash = _build_synthetic_snapshot(
             workspace, run_id
         )
+        if parsed.operation == "read_source" and (
+            snapshot.ref.vault_commit_sha == PREVIOUS_PROBE_SOURCE_COMMIT_SHA
+            or snapshot.ref.snapshot_id == PREVIOUS_PROBE_SNAPSHOT_ID
+        ):
+            raise SyntheticProbeError("read_source_snapshot_was_not_fresh")
         search_capture, read_capture = _build_pipeline(snapshot)
         issue_reader = GitHubIssueReader(client)
         status_store = GitHubCommentStatusStore(client)
@@ -564,9 +647,11 @@ def run_probe(environ: Mapping[str, str]) -> dict[str, object]:
         )
 
         def response_projection(operation: str):
-            if operation != "search_vault" or search_capture.last_result is None:
-                raise SyntheticProbeError("unsupported_content_projection_operation")
-            return project_search_result(search_capture.last_result)
+            if operation == "search_vault" and search_capture.last_result is not None:
+                return project_search_result(search_capture.last_result)
+            if operation == "read_source" and read_capture.last_result is not None:
+                return project_read_source_result(read_capture.last_result)
+            raise SyntheticProbeError("unsupported_content_projection_operation")
 
         outcome = handle_opened_event(
             payload,
@@ -582,39 +667,88 @@ def run_probe(environ: Mapping[str, str]) -> dict[str, object]:
         snapshot.verify_current()
         if outcome != "COMPLETED":
             raise SyntheticProbeError("w1_handler_did_not_complete")
-        if search_capture.calls != 1 or search_capture.last_result is None:
-            raise SyntheticProbeError("e2_search_not_executed")
-        if read_capture.calls != 0:
-            raise SyntheticProbeError("unexpected_read_source_call")
 
-        result = search_capture.last_result
-        if result.snapshot != snapshot.ref:
-            raise SyntheticProbeError("search_snapshot_mismatch")
-        candidates = tuple(result.search.batch.candidates)
-        if not candidates:
-            raise SyntheticProbeError("e2_returned_no_candidates")
-
-        for candidate in candidates:
+        candidates = ()
+        included_ids: set[str] = set()
+        e2_candidate_count = 0
+        b1_included_count = 0
+        read_source_node_id: str | None = None
+        read_source_expected_hash: str | None = None
+        published_source_texts: list[str] = []
+        if parsed.operation == "search_vault":
+            if search_capture.calls != 1 or search_capture.last_result is None:
+                raise SyntheticProbeError("e2_search_not_executed")
+            if read_capture.calls != 0:
+                raise SyntheticProbeError("unexpected_read_source_call")
+            result = search_capture.last_result
+            if result.snapshot != snapshot.ref:
+                raise SyntheticProbeError("search_snapshot_mismatch")
+            candidates = tuple(result.search.batch.candidates)
+            if not candidates:
+                raise SyntheticProbeError("e2_returned_no_candidates")
+            for candidate in candidates:
+                if (
+                    not candidate.source_path.startswith("synthetic/")
+                    or not isinstance(candidate.raw_text, str)
+                    or "sha256:" + hashlib.sha256(candidate.raw_text.encode("utf-8")).hexdigest()
+                    != candidate.content_hash
+                ):
+                    raise SyntheticProbeError("e1_provenance_verification_failed")
+            included = result.context_pack.get("Included", [])
+            included_ids = {
+                item.get("node_id")
+                for item in included
+                if isinstance(item, Mapping)
+            }
+            target_included = any(
+                item.source_path == SOURCE_PATH and item.node_id in included_ids
+                for item in candidates
+            )
+            if not target_included:
+                raise SyntheticProbeError("b1_did_not_include_synthetic_target")
+            e2_candidate_count = len(candidates)
+            b1_included_count = len(included_ids)
+            expected_content_items = len(included_ids)
+            published_source_texts = [
+                item.raw_text for item in candidates
+                if item.node_id in included_ids and isinstance(item.raw_text, str)
+            ]
+        else:
+            if search_capture.calls != 0:
+                raise SyntheticProbeError("unexpected_e2_search_call")
+            if read_capture.calls != 1 or read_capture.last_result is None:
+                raise SyntheticProbeError("e1_read_source_not_executed")
+            result = read_capture.last_result
             if (
-                not candidate.source_path.startswith("synthetic/")
-                or not isinstance(candidate.raw_text, str)
-                or "sha256:" + hashlib.sha256(candidate.raw_text.encode("utf-8")).hexdigest()
-                != candidate.content_hash
+                result.status != "ok"
+                or result.snapshot != snapshot.ref
+                or result.request.node_id != PROBE_READ_NODE_ID
+                or result.request.expected_hash != PROBE_READ_CONTENT_HASH
+                or result.request.scope != "node"
+                or len(result.fragments) != 1
             ):
-                raise SyntheticProbeError("e1_provenance_verification_failed")
+                raise SyntheticProbeError("e1_read_source_result_mismatch")
+            fragment = result.fragments[0]
+            if (
+                fragment.role != "target"
+                or fragment.node_id != PROBE_READ_NODE_ID
+                or fragment.source_path != SOURCE_PATH
+                or fragment.content_hash != PROBE_READ_CONTENT_HASH
+                or not isinstance(fragment.attributes, Mapping)
+                or fragment.attributes.get("line_start") != 5
+                or fragment.attributes.get("line_end") != 6
+                or not isinstance(fragment.raw_text, str)
+                or "sha256:" + hashlib.sha256(fragment.raw_text.encode("utf-8")).hexdigest()
+                != PROBE_READ_CONTENT_HASH
+                or "The dragon treaty establishes" not in fragment.raw_text
+            ):
+                raise SyntheticProbeError("e1_read_source_provenance_verification_failed")
+            read_source_node_id = PROBE_READ_NODE_ID
+            read_source_expected_hash = PROBE_READ_CONTENT_HASH
+            target_included = True
+            expected_content_items = 1
+            published_source_texts = [fragment.raw_text]
 
-        included = result.context_pack.get("Included", [])
-        included_ids = {
-            item.get("node_id")
-            for item in included
-            if isinstance(item, Mapping)
-        }
-        target_included = any(
-            item.source_path == SOURCE_PATH and item.node_id in included_ids
-            for item in candidates
-        )
-        if not target_included:
-            raise SyntheticProbeError("b1_did_not_include_synthetic_target")
         snapshot.verify_current()
         if _git(source_git, "status", "--porcelain", "--untracked-files=all"):
             raise SyntheticProbeError("synthetic_source_checkout_changed")
@@ -627,7 +761,7 @@ def run_probe(environ: Mapping[str, str]) -> dict[str, object]:
         status_mapping = status.to_mapping()
         if (
             status_mapping.get("transport_status") != "COMPLETED"
-            or status_mapping.get("operation") != "search_vault"
+            or status_mapping.get("operation") != parsed.operation
             or status_mapping.get("request_id") != parsed.request_id
             or status_mapping.get("request_body_sha256") != request_digest
             or status_mapping.get("worker_commit_sha") != worker_sha
@@ -635,13 +769,14 @@ def run_probe(environ: Mapping[str, str]) -> dict[str, object]:
             raise SyntheticProbeError("w1_transport_status_mismatch")
 
         # Source text may appear only inside the dedicated W1 content projection.
-        # Validate the single authenticated comment and snapshot before building
-        # the separate content-free aggregate summary.
         comments_before_summary = client.list_comments(issue_number)
         content_projection = _verified_source_content_comment(
             comments_before_summary,
             expected_snapshot_id=snapshot.ref.snapshot_id,
             expected_source_commit_sha=snapshot.ref.vault_commit_sha,
+            expected_operation=parsed.operation,
+            expected_node_id=read_source_node_id,
+            expected_content_hash=read_source_expected_hash,
         )
         for item in comments_before_summary:
             comment_body = item.get("body")
@@ -649,25 +784,36 @@ def run_probe(environ: Mapping[str, str]) -> dict[str, object]:
                 continue
             if str(source_root) in comment_body or str(sidecar_root) in comment_body:
                 raise SyntheticProbeError("temporary_path_leaked_to_issue_comment")
-            if SUMMARY_HEADER in comment_body and SOURCE_TEXT in comment_body:
+            if SUMMARY_HEADER in comment_body and any(
+                raw_text and raw_text in comment_body for raw_text in published_source_texts
+            ):
                 raise SyntheticProbeError("source_text_leaked_into_summary")
-        if content_projection.get("items") != len(included_ids):
+        if content_projection.get("items") != expected_content_items:
             raise SyntheticProbeError("content_projection_item_count_mismatch")
+        expected_projection_node_ids = (
+            [item.node_id for item in candidates if item.node_id in included_ids]
+            if parsed.operation == "search_vault" else [PROBE_READ_NODE_ID]
+        )
+        if content_projection.get("node_ids") != sorted(expected_projection_node_ids):
+            raise SyntheticProbeError("content_projection_node_inventory_mismatch")
 
         report = {
             "schema_version": SUMMARY_SCHEMA,
             "status": "SUCCESS",
             "issue_number": issue_number,
             "request_id": parsed.request_id,
+            "operation": parsed.operation,
+            "read_source_node_id": read_source_node_id,
+            "read_source_expected_hash": read_source_expected_hash,
             "request_body_sha256": request_digest,
             "worker_commit_sha": worker_sha,
             "workflow_run_id": run_id,
             "synthetic_source_commit_sha": snapshot.ref.vault_commit_sha,
             "synthetic_snapshot_id": snapshot.ref.snapshot_id,
             "synthetic_fixture_sha256": fixture_hash,
-            "e2_candidate_count": len(candidates),
-            "b1_included_count": len(included_ids),
-            "target_included": True,
+            "e2_candidate_count": e2_candidate_count,
+            "b1_included_count": b1_included_count,
+            "target_included": target_included,
             "e1_provenance_verified": True,
             "production_data_accessed": False,
             "content_projection_items": content_projection["items"],
@@ -683,6 +829,9 @@ def run_probe(environ: Mapping[str, str]) -> dict[str, object]:
             comments_after_summary,
             expected_snapshot_id=snapshot.ref.snapshot_id,
             expected_source_commit_sha=snapshot.ref.vault_commit_sha,
+            expected_operation=parsed.operation,
+            expected_node_id=read_source_node_id,
+            expected_content_hash=read_source_expected_hash,
         ) != content_projection:
             raise SyntheticProbeError("content_projection_readback_changed")
 
@@ -690,9 +839,11 @@ def run_probe(environ: Mapping[str, str]) -> dict[str, object]:
         final = dict(report)
         print("SFRA_SYNTHETIC_PROBE=SUCCESS")
         print("SFRA_SYNTHETIC_PROBE_ISSUE=" + str(issue_number))
+        print("SFRA_SYNTHETIC_PROBE_OPERATION=" + parsed.operation)
         print("SFRA_SYNTHETIC_PROBE_REQUEST_SHA256=" + request_digest)
-        print("SFRA_SYNTHETIC_PROBE_CANDIDATES=" + str(len(candidates)))
-        print("SFRA_SYNTHETIC_PROBE_INCLUDED=" + str(len(included_ids)))
+        print("SFRA_SYNTHETIC_PROBE_CANDIDATES=" + str(e2_candidate_count))
+        print("SFRA_SYNTHETIC_PROBE_INCLUDED=" + str(b1_included_count))
+        print("SFRA_SYNTHETIC_PROBE_CONTENT_ITEMS=" + str(content_projection["items"]))
         return final
 
 
