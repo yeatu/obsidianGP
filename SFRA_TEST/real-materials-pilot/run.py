@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import sqlite3
 import subprocess
 import tempfile
 import time
@@ -28,6 +29,37 @@ def git(root: Path, *args: str) -> str:
 
 def sha256_text(value: str) -> str:
     return "sha256:" + hashlib.sha256(value.encode("utf-8")).hexdigest()
+
+
+def load_node_identity_inventory(database_path):
+    """Read only the persisted source-path/Node-ID/Content-Hash tuples."""
+    connection = sqlite3.connect(database_path)
+    try:
+        connection.execute("PRAGMA query_only = ON")
+        rows = connection.execute(
+            """
+            SELECT documents.source_path, structural_nodes.node_id,
+                   structural_nodes.content_hash
+            FROM structural_nodes
+            JOIN documents USING (document_pk)
+            ORDER BY documents.source_path, structural_nodes.node_id
+            """
+        ).fetchall()
+    finally:
+        connection.close()
+
+    inventory = tuple(
+        (source_path, node_id, content_hash)
+        for source_path, node_id, content_hash in rows
+    )
+    if any(
+        not all(isinstance(value, str) and value for value in row)
+        for row in inventory
+    ):
+        raise PilotFailure("full-corpus E1 identity inventory contains malformed values")
+    if len({node_id for _, node_id, _ in inventory}) != len(inventory):
+        raise PilotFailure("persisted full-corpus E1 Node IDs are not unique")
+    return inventory
 
 
 def make_runtime(snapshot):
@@ -662,6 +694,20 @@ def main():
         snapshot.verify_current()
         snapshot2.verify_current()
 
+        first_inventory = load_node_identity_inventory(first.index_result.database_path)
+        second_inventory = load_node_identity_inventory(second.index_result.database_path)
+        if first_inventory != second_inventory:
+            raise PilotFailure(
+                "independent full-corpus E1 builds produced different "
+                "source-path/Node-ID/Content-Hash inventories"
+            )
+        full_corpus_identity_stability = {
+            "first_node_count": len(first_inventory),
+            "second_node_count": len(second_inventory),
+            "unique_node_ids": len({node_id for _, node_id, _ in first_inventory}),
+            "source_path_node_id_content_hash_inventory_matches": True,
+        }
+
         runtime, runtime2 = make_runtime(snapshot), make_runtime(snapshot2)
         counts = get_database_summary(first.index_result.database_path)
         w1_results = run_w1_offline_cases(
@@ -707,6 +753,7 @@ def main():
                 "node_id_strategy": snapshot.manifest.get("node_id_strategy"),
                 "node_id_source_identity": snapshot.manifest.get("node_id_source_identity"),
             },
+            "full_corpus_identity_stability": full_corpus_identity_stability,
             "snapshots": {
                 "first_id": snapshot.ref.snapshot_id,
                 "second_id": snapshot2.ref.snapshot_id,
@@ -745,6 +792,8 @@ def main():
             "Runtime code SHA: " + code_sha,
             "Markdown files indexed: " + str(report["source"]["documents_indexed"]),
             "Structural nodes: " + str(report["source"]["nodes_saved"]),
+            "Independent full-corpus identity inventories match: "
+                + str(report["full_corpus_identity_stability"]["source_path_node_id_content_hash_inventory_matches"]),
             "Base-address duplicate nodes disambiguated: "
                 + str(report["full_corpus_preflight"]["disambiguated_node_count"]),
             "Unresolved Node ID collisions: "
