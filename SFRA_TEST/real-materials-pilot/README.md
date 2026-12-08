@@ -36,7 +36,27 @@ The workflow checks that each expected note is retrieved, the exact node and ful
 - SQLite, manifest and temporary sidecar files live only under runner temporary directories and are removed on exit.
 - The source checkout is read-only and checked for an unchanged HEAD and clean worktree.
 - The workflow has only `contents: read`; it has no Issues or Actions write permission.
-- This harness does not invoke the W1 Issues event adapter and does not enable the dormant production worker.
+- This harness exercises W1 request parsing and handler logic with synthetic in-memory events, but does not trigger the GitHub Actions `issues.opened` production workflow or use the live GitHub REST API.
+- The dormant production worker is not enabled.
 - The workflow summary contains only counts, relative source paths, IDs/hashes, statuses and timings. W1 source-response bodies are inspected only in runner memory and never printed or uploaded.
 
 The workflow is pull-request-only and runs only for same-repository PRs targeting `main`. It is separate from the synthetic fixture workflow.
+
+
+## Successful pilot evidence (2026-12-08)
+
+Run [#47956949803](https://github.com/yeatu/obsidianGP/actions/runs/47956949803) passed on code commit `49afd9ed8943bf373f5ba00fe0221b23138470db`, pinned to source SHA `8afb6deb5b1879abda26698d59614f46e1e0b248`.
+
+- 66/66 Markdown files indexed; 9,080 structural nodes; 21 passages; 2 empty documents.
+- 44 repeated base addresses were deterministically disambiguated; all 9,080 final Node IDs were unique and no collision remained.
+- Two independent full-corpus snapshots produced stable Node IDs for all four selected query targets.
+- Four real search requests completed through W1; the expected target was present in every B1 Included set and W1 search projection.
+- Four exact W1 `read_source` operations completed with `status=ok`; projected node IDs, paths and hashes matched E1/E2 and the returned UTF-8 bytes passed SHA-256 verification.
+- All W1 comments were held in the in-memory client. Zero network requests and zero GitHub Issue comments were made. All generated comments remained below the 60 KiB limit.
+- Source checkout remained pinned and clean; no source text or source/index artifact was emitted; both temporary index/sidecar workspaces were removed on exit.
+
+The W1 v1/v2 safe-projection compatibility suite, W1 JSON-section parser fixture, E1 unit/contract suite, E1 cloud-index verifier, B1 unit tests, synthetic E2/E3/B1 benchmark and non-production Issue-core tests all passed on the same code commit.
+
+## Quality boundary
+
+This pilot verifies retrieval, source provenance, bounded W1 status/content projection and exact source reads. It does not measure a model's final natural-language answer quality. The 1944 reform query currently resolves to the expected document root (19,053 UTF-8 bytes), so finer-grained relevance/ranking remains a separate quality-tuning task.
