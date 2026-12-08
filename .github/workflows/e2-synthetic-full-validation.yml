@@ -1,3 +1,4 @@
+# Temporary current-main validation trigger r3 only; never merge this alias into main.
 name: E2 synthetic-only package and gold validation (C1 crisis alias)
 
 on:
