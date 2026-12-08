@@ -784,7 +784,7 @@ class SFRAIndex:
                 2% of active documents, with a one-document floor) preserves the legacy
                 candidate path. Without one, the candidate itself must match at least half
                 of the distinct informative query terms (minimum two), and the group must
-                still contain a moderately selective term (at most 10% of active documents).
+                still contain a selective term (at most 25% of active documents).
                 Groups are limited to the same source document and an explicit parent/child
                 or sibling relationship.
 
@@ -909,7 +909,7 @@ class SFRAIndex:
                     )
                     moderate_anchor_document_limit = max(
                         anchor_document_limit,
-                        int(active_document_count * 0.10),
+                        int(active_document_count * 0.25),
                     )
                     has_moderately_selective_anchor = any(
                         term_document_frequency[term] <= moderate_anchor_document_limit
