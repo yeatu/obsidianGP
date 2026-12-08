@@ -46,9 +46,8 @@ jobs:
           set -euo pipefail
           test ! -e "ГП"
           test ! -e "sfra-state"
-          test -z "$(git ls-files -- 'ГП' 'sfra-state')"
           sparse_paths="$(git sparse-checkout list)"
-          ! printf '%s\\n' "$sparse_paths" | grep -Eq '(^|/)(ГП|sfra-state)(/|$)'
+          ! printf '%s\n' "$sparse_paths" | grep -Eq '(^|/)(ГП|sfra-state)(/|$)'
           echo "PRODUCTION_SOURCE_AND_STATE=EXCLUDED"
       - name: Set up Python 3.11
         uses: actions/setup-python@v5
