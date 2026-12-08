@@ -24,7 +24,7 @@ from .models import (
 )
 from .parser import IssueRequestParser
 from .projector import SafeProjectionError, SafeResultProjector
-from .status import TransportStatusV2, TransportStatusV3
+from .status import TransportStatusV2, TransportStatusV3, _DIAGNOSTICS as _V2_DIAGNOSTIC_CODES
 
 _GIT_SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 
@@ -154,6 +154,15 @@ class IssueWorkerCore:
                 except Exception as exc:
                     raise _SnapshotIdentityMismatch from exc
             safe_result = self._projector.project(request.operation, business_result)
+            safe_result_mapping = safe_result.to_mapping()
+            if not is_v2:
+                # TransportStatusV2 has a deliberately frozen diagnostic
+                # allowlist. The shared projector also knows later V3 codes;
+                # omit only those newer codes when creating a legacy V2 status.
+                safe_result_mapping["diagnostic_codes"] = [
+                    code for code in safe_result_mapping["diagnostic_codes"]
+                    if code in _V2_DIAGNOSTIC_CODES
+                ]
             if is_v2:
                 status: TransportStatusV2 | TransportStatusV3 = TransportStatusV3(
                     status_schema_version=3,
@@ -165,7 +174,7 @@ class IssueWorkerCore:
                     worker_commit_sha=worker_commit_sha,
                     snapshot_schema_version=2,
                     snapshot_id=request.snapshot_id,
-                    result=MappingProxyType(safe_result.to_mapping()),
+                    result=MappingProxyType(safe_result_mapping),
                 )
             else:
                 status = TransportStatusV2(
