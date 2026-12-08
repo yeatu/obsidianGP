@@ -825,3 +825,52 @@ def test_mixed_numeric_query_keeps_document_root_with_one_local_lexical_anchor(i
 
     assert [item["node_id"] for item in found] == ["single_anchor_root"]
     assert "exact_number:1944" in found[0]["match_reasons"]
+
+
+
+def test_common_query_terms_allow_candidates_with_sufficient_local_evidence_in_parallel_same_basename_sources(index):
+    items = [
+        node(
+            "sector_a_overview",
+            "synthetic/archive/overview.md",
+            "В секторе А хранится резервный датчик «Кедр».\n",
+        ),
+        node(
+            "sector_b_overview",
+            "synthetic/field/overview.md",
+            "В секторе Б хранится основной датчик «Кедр».\n",
+        ),
+        node(
+            "sensor_decoy",
+            "synthetic/decoys/sensor.md",
+            "Запасной датчик ожидает проверки.",
+        ),
+        node(
+            "cedar_decoy",
+            "synthetic/decoys/cedar.md",
+            "Порода кедр используется для изготовления корпуса.",
+        ),
+    ]
+    items.extend(
+        node(
+            f"neutral_{i}",
+            f"synthetic/neutral/{i}.md",
+            f"Нейтральная запись номер {i} без сведений о секторах.",
+        )
+        for i in range(8)
+    )
+    index.import_nodes(items)
+
+    found = results(index, "датчик Кедр из сектора А и сектора Б")
+    by_id = {item["node_id"]: item for item in found}
+
+    assert {"sector_a_overview", "sector_b_overview"} <= set(by_id)
+    assert by_id["sector_a_overview"]["source_path"] == "synthetic/archive/overview.md"
+    assert by_id["sector_b_overview"]["source_path"] == "synthetic/field/overview.md"
+    assert (
+        Path(by_id["sector_a_overview"]["source_path"]).name
+        == Path(by_id["sector_b_overview"]["source_path"]).name
+    )
+    assert by_id["sector_a_overview"]["source_path"] != by_id["sector_b_overview"]["source_path"]
+    assert "sensor_decoy" not in by_id
+    assert "cedar_decoy" not in by_id
