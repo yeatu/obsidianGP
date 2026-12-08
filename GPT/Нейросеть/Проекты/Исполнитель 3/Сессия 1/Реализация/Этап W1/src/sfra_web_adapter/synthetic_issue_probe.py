@@ -462,6 +462,10 @@ def _validate_source_content_comment(
             node_id != expected_node_id or digest != expected_content_hash
         ):
             raise SyntheticProbeError("content_projection_read_target_mismatch")
+        if expected_operation == "read_source" and (
+            line_start != 5 or line_end != 6
+        ):
+            raise SyntheticProbeError("content_projection_read_span_mismatch")
         if expected_operation == "search_vault":
             required_dependency = item.get("is_required_dependency")
             inclusion_reason = item.get("inclusion_reason")
