@@ -3,6 +3,7 @@ name: E2 lexical search benchmark
 on:
   pull_request:
     paths:
+      - ".github/workflows/e2-lexical-search-benchmark.yml"
       - "GPT/Нейросеть/Проекты/Исполнитель 2/Сессия 2/Реализация/lexical_benchmark/**"
       - "GPT/Нейросеть/Проекты/Исполнитель 2/Сессия 2/Реализация/README.md"
       - "GPT/Нейросеть/Проекты/Исполнитель 2/Сессия 1/Реализация/source/src/sfra_search/**"
