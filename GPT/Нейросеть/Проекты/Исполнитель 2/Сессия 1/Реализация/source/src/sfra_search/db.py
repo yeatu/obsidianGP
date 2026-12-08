@@ -780,10 +780,12 @@ class SFRAIndex:
                 """Keep tier-6 candidates only when a local structural group carries query evidence.
 
                 Normally a multi-token fallback requires at least two distinct informative
-                query terms in one source-document group, plus an anchor term found in no
-                more than 2% of active documents (with a one-document floor). A candidate
-                must itself match a contributing term. Groups are limited to the same
-                source document and an explicit parent/child or sibling relationship.
+                query terms in one explicit source-document group. A rare anchor (at most
+                2% of active documents, with a one-document floor) preserves the legacy
+                one-term candidate path. Without a rare anchor, the candidate itself must
+                match at least half of the distinct informative query terms (minimum two).
+                Groups are limited to the same source document and an explicit parent/child
+                or sibling relationship.
 
                 The legacy exact partial-search case is retained only when exactly one
                 distinct query term has any hit in the active index; a lone morphology hit
@@ -900,7 +902,15 @@ class SFRAIndex:
                     }
                     if len(group_terms) < 2:
                         continue
-                    if not any(term_document_frequency[term] <= anchor_document_limit for term in group_terms):
+                    has_rare_anchor = any(
+                        term_document_frequency[term] <= anchor_document_limit
+                        for term in group_terms
+                    )
+                    minimum_local_terms_without_rare_anchor = max(2, (len(terms) + 1) // 2)
+                    if (
+                        not has_rare_anchor
+                        and len(own_terms) < minimum_local_terms_without_rare_anchor
+                    ):
                         continue
                     allowed.add(candidate_id)
                 return allowed
