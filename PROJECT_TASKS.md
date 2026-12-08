@@ -2,9 +2,10 @@
 
 > Точка входа для AI-участников. Источник истины — соответствующая GitHub Issue и её последние действующие события. Нормативный процесс — [Issue #20, Governance Protocol v2.4](https://github.com/yeatu/obsidianGP/issues/20). Панель не заменяет CLAIM, RELEASE, review, CI или решение координатора.
 
-**Снимок:** 2026-12-08, после PR #505 и документационного PR #506.
-**Последний code-bearing baseline:** `feabb59cc360fbe725a06c190e76aa1a99abedbe` (merge PR #505). Последующий PR #506 изменил только документацию и слился коммитом `4e5999dda6a1197d1b0e66f0808bf28699b7d801`. Эта панель намеренно не выдаёт code baseline за live SHA ветки; точный `refs/heads/main` нужно проверять непосредственно перед интеграцией.
-**Последние W1 изменения:** PRs #498–#503 — dormant worker, recovery/cleanup, hosted scheduler proof, bounded queues and two-slot cap; PR #505 — merged read-only full-corpus pilot, collision-aware E1 identity and W1 projection/parser fixes.
+**Снимок:** 2026-12-08, после E2/B1 structural-granularity remediation.
+**Текущий `main` на момент снимка:** `9753c36dbcf0bed97ac57162cec2125a4761d3b7` (merge PR #511; в ancestry также PR #516). Точный live SHA перепроверять в GitHub перед каждой интеграцией.
+**Последние W1 изменения:** PRs #498–#503 — dormant worker, recovery/cleanup, hosted scheduler proof, bounded queues and two-slot cap; PR #505 — isolated read-only full-corpus pilot; PR #508 transport-only bridge smoke passed, while the default-off W1 jobs were skipped.
+**Последние retrieval-качества изменения:** PR #510 — synthetic structural-granularity baseline; PR #511 — E2 focused sibling-group retrieval; PR #516 — B1 Context Pack priority for `focused_structural_group`.
 **Активные открытые Issues:** #436 (C1 emergency directive), #145 (owner operational inputs), #20 (Governance v2.4), #483 (authorization-gated W1 production readiness). Открытые инженерные Draft PR: #381 и #382, оба validation-only и не являются merge targets.
 
 
@@ -20,11 +21,24 @@
 - W1 exercised its real parser/worker/handler/content projector through in-memory REST-shaped ports: 4/4 `search_vault`, 4/4 `read_source`, zero network requests and zero live Issue comments.
 - PR #505 fixes E1 nested-list identity collisions and fresh-index batch guard, reconstructs/validates parent identity in persisted state, and preserves V2/V3 transport projection compatibility plus fenced-JSON parsing.
 
+### E2/B1 structural retrieval granularity — PRs #510/#511/#516
+
+- Issue [#509](https://github.com/yeatu/obsidianGP/issues/509) closed completed; coordinator decision [#514](https://github.com/yeatu/obsidianGP/issues/514) closed after implementation.
+- PR #510 captured the synthetic baseline: a broad document root matched the full lexical query (BM25 -7.9161), children were admitted only through a shared path-number hit (BM25 0), and a one-token decoy was also admitted.
+- PR [#511](https://github.com/yeatu/obsidianGP/pull/511) corrected E2 numeric provenance/local evidence and recognizes a focused sibling group only when at least two informative direct child sections jointly cover the full lexical query. The group is marked `focused_structural_group` and ranks before the broad document root; incomplete coverage keeps the root as fallback. Merge/current main: `9753c36dbcf0bed97ac57162cec2125a4761d3b7`.
+- PR [#516](https://github.com/yeatu/obsidianGP/pull/516) applies that existing signal in B1's internal rank key before ordinary candidates, preserving E2 tier/BM25/original-order ordering within the focused and ordinary classes. Merge: `60a06b9387fb7cc54d47965f9cc534ee3ad94901`.
+- Exact CI evidence: PR #510 E2 #47967414673 SUCCESS; PR #511 E2 #47971153897, synthetic E2/E3/B1 #47971153888, V2.2 #47971153881 SUCCESS; PR #516 B1 #47970699404, synthetic E2/E3/B1 #47970699228, E3 V2.1 #47970699346 and V2.2 #47970699207 SUCCESS.
+- Validation-only combined tree PR #517 passed E2 #47971249372, B1 #47971249383, E3 V2.1 #47971249480, V2.2 #47971249397 and synthetic E2/E3/B1 #47971249413; then closed unmerged.
+- Canonical gold #42 corpus/labels unchanged. PR #517 was validation-only. The separate duplicate diagnostic PR #518 was closed without merge.
+- No production Vault or W1 worker access occurred. Real-materials pilot remains one-shot-authorized to PR #505; there is no post-change full-corpus result yet.
+
 ### ChatGPT Web product path — not yet end-to-end proven
 
 - The intended path remains ChatGPT Web/mobile → GitHub Issues → GitHub Actions hosted worker → shared SFRA services → result in the originating Issue → ChatGPT reads the result.
-- PR #505 proves real-corpus retrieval, provenance, source reads and the W1 application/transport path offline. It does **not** prove a complete live request/response cycle initiated from ChatGPT Web.
-- It does not measure final LLM natural-language answer quality. The 1944 reform query still resolves to a broad document root of about 19,053 UTF-8 bytes; retrieval granularity/ranking and a question-answer quality benchmark remain outstanding.
+- PR #505 proves real-corpus retrieval, provenance, source reads and the W1 application/transport path offline on its pinned pre-follow-up code SHA. It does **not** prove a complete live request/response cycle initiated from ChatGPT Web.
+- The PR #505 full-corpus pilot reported a broad 19,053-byte document root for the 1944 reform query. Follow-up PRs #510/#511/#516 now pass synthetic E2/B1 structural-granularity tests: focused sibling sections are selected before the root when their local evidence jointly covers the query; incomplete groups preserve root fallback.
+- The real-materials workflow was restricted to the explicitly authorized PR #505 run by PR #511/#513. The updated E2/B1 code has **not** been re-run against the real Vault. Do not claim real-corpus improvement until separate authorization and a new bounded pilot are granted.
+- Final LLM natural-language answer quality remains unmeasured; a question-answer benchmark and end-to-end ChatGPT Web → live W1 → Issue response → ChatGPT read/poll test remain outstanding.
 
 ### Dedicated W1 worker and hosted scheduler — PRs #498–#503
 
