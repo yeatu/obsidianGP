@@ -736,7 +736,8 @@ class SFRAIndex:
                          FROM node_fts JOIN node_versions v ON v.version_id=node_fts.rowid
                          JOIN nodes n ON n.node_id=v.node_id AND n.current_version_id=v.version_id AND n.state='active'
                          WHERE node_fts MATCH ?"""
-            term_fts_sql = """SELECT v.version_id,v.node_id,v.source_path,v.parent_node_id
+            term_fts_sql = """SELECT v.version_id,v.node_id,v.source_path,v.parent_node_id,
+                                      v.heading_path_json,v.node_type
                               FROM node_fts JOIN node_versions v ON v.version_id=node_fts.rowid
                               JOIN nodes n ON n.node_id=v.node_id AND n.current_version_id=v.version_id AND n.state='active'
                               WHERE node_fts MATCH ?"""
@@ -784,9 +785,9 @@ class SFRAIndex:
                 2% of active documents, with a one-document floor) preserves the legacy
                 candidate path. Without one, the candidate itself must match at least half
                 of the distinct informative query terms (minimum two), and the group must
-                still contain a selective term (at most 25% of active documents).
-                Groups are limited to the same source document and an explicit parent/child
-                or sibling relationship.
+                still contain a selective term (at most 10% of active documents).
+                Groups are limited to the same source document and an explicit parent/child,
+                shared-parent sibling, or non-empty shared heading-path relationship.
 
                 The legacy exact partial-search case is retained only when exactly one
                 distinct query term has any hit in the active index; a lone morphology hit
@@ -880,9 +881,22 @@ class SFRAIndex:
                         return True
                     if right["node_id"] == left["parent_node_id"]:
                         return True
-                    return (
+                    if (
                         left["parent_node_id"] is not None
                         and left["parent_node_id"] == right["parent_node_id"]
+                    ):
+                        return True
+                    # E1 can emit several top-level structural sections under one
+                    # explicit Markdown heading without parent IDs. Treat only a
+                    # shared, non-empty heading path in the same source document
+                    # as an explicit group; empty headings and different sections
+                    # remain isolated.
+                    left_heading = left["heading_path_json"]
+                    right_heading = right["heading_path_json"]
+                    return (
+                        bool(left_heading)
+                        and left_heading != "[]"
+                        and left_heading == right_heading
                     )
 
                 allowed: set[int] = set()
