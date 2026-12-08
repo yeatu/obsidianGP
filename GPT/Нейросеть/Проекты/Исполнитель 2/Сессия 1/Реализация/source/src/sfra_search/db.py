@@ -782,8 +782,9 @@ class SFRAIndex:
                 Normally a multi-token fallback requires at least two distinct informative
                 query terms in one explicit source-document group. A rare anchor (at most
                 2% of active documents, with a one-document floor) preserves the legacy
-                one-term candidate path. Without a rare anchor, the candidate itself must
-                match at least half of the distinct informative query terms (minimum two).
+                candidate path. Without one, the candidate itself must match at least half
+                of the distinct informative query terms (minimum two), and the group must
+                still contain a moderately selective term (at most 10% of active documents).
                 Groups are limited to the same source document and an explicit parent/child
                 or sibling relationship.
 
@@ -906,10 +907,18 @@ class SFRAIndex:
                         term_document_frequency[term] <= anchor_document_limit
                         for term in group_terms
                     )
+                    moderate_anchor_document_limit = max(
+                        anchor_document_limit,
+                        int(active_document_count * 0.10),
+                    )
+                    has_moderately_selective_anchor = any(
+                        term_document_frequency[term] <= moderate_anchor_document_limit
+                        for term in group_terms
+                    )
                     minimum_local_terms_without_rare_anchor = max(2, (len(terms) + 1) // 2)
-                    if (
-                        not has_rare_anchor
-                        and len(own_terms) < minimum_local_terms_without_rare_anchor
+                    if not has_rare_anchor and (
+                        not has_moderately_selective_anchor
+                        or len(own_terms) < minimum_local_terms_without_rare_anchor
                     ):
                         continue
                     allowed.add(candidate_id)
