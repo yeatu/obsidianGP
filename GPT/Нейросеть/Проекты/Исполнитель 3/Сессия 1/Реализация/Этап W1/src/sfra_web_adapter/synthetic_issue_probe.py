@@ -354,8 +354,13 @@ def _validate_source_content_comment(
     *,
     expected_snapshot_id: str,
     expected_source_commit_sha: str,
+    expected_operation: str = "search_vault",
+    expected_node_id: str | None = None,
+    expected_content_hash: str | None = None,
 ) -> dict[str, object]:
-    """Validate one real W1 content projection from the originating bot comment."""
+    """Validate one authenticated, snapshot-bound W1 source-content block."""
+    if expected_operation not in {"search_vault", "read_source"}:
+        raise SyntheticProbeError("content_projection_operation_unsupported")
     user = comment.get("user")
     body = comment.get("body")
     if not isinstance(user, Mapping) or (
@@ -384,16 +389,17 @@ def _validate_source_content_comment(
         "schema_version", "operation", "snapshot_id", "source_revision",
         "business_status", "content_status", "counts", "items",
     }
+    expected_business_status = "complete" if expected_operation == "search_vault" else "ok"
     if not isinstance(projection, Mapping) or set(projection) != expected_fields:
         raise SyntheticProbeError("content_projection_envelope_invalid")
     if (
         projection.get("schema_version") != CONTENT_RESPONSE_SCHEMA
-        or projection.get("operation") != "search_vault"
+        or projection.get("operation") != expected_operation
         or projection.get("snapshot_id") != expected_snapshot_id
         or projection.get("source_revision") != {
             "kind": "git_commit", "commit_sha": expected_source_commit_sha
         }
-        or projection.get("business_status") != "complete"
+        or projection.get("business_status") != expected_business_status
         or projection.get("content_status") != "included"
     ):
         raise SyntheticProbeError("content_projection_snapshot_or_status_mismatch")
@@ -415,11 +421,17 @@ def _validate_source_content_comment(
     seen: set[str] = set()
     total_bytes = 0
     target_found = False
-    expected_item_fields = {
+    search_item_fields = {
         "node_id", "source_path", "heading_path", "line_start", "line_end",
         "content_hash", "document_hash", "index_generation", "role",
         "inclusion_reason", "is_required_dependency", "raw_text",
     }
+    read_item_fields = {
+        "node_id", "source_path", "heading_path", "line_start", "line_end",
+        "content_hash", "document_hash", "index_generation", "role", "raw_text",
+    }
+    expected_item_fields = search_item_fields if expected_operation == "search_vault" else read_item_fields
+    expected_role = "included" if expected_operation == "search_vault" else "target"
     for item in items:
         if not isinstance(item, Mapping) or set(item) != expected_item_fields:
             raise SyntheticProbeError("content_projection_item_invalid")
@@ -427,26 +439,50 @@ def _validate_source_content_comment(
         source_path = item.get("source_path")
         raw_text = item.get("raw_text")
         digest = item.get("content_hash")
+        line_start = item.get("line_start")
+        line_end = item.get("line_end")
         if (
             not isinstance(node_id, str)
             or not node_id
             or node_id in seen
             or source_path != SOURCE_PATH
-            or item.get("role") != "included"
+            or item.get("role") != expected_role
             or not isinstance(raw_text, str)
             or not isinstance(digest, str)
             or "sha256:" + hashlib.sha256(raw_text.encode("utf-8")).hexdigest() != digest
+            or type(line_start) is not int
+            or line_start < 1
+            or type(line_end) is not int
+            or line_end < line_start
         ):
             raise SyntheticProbeError("content_projection_item_provenance_invalid")
+        if expected_operation == "read_source" and (
+            node_id != expected_node_id or digest != expected_content_hash
+        ):
+            raise SyntheticProbeError("content_projection_read_target_mismatch")
+        if expected_operation == "search_vault":
+            required_dependency = item.get("is_required_dependency")
+            inclusion_reason = item.get("inclusion_reason")
+            if not isinstance(inclusion_reason, str) or not inclusion_reason:
+                raise SyntheticProbeError("content_projection_item_provenance_invalid")
+            if type(required_dependency) is not bool:
+                raise SyntheticProbeError("content_projection_item_provenance_invalid")
         size = len(raw_text.encode("utf-8"))
         if size > 24 * 1024:
             raise SyntheticProbeError("content_projection_item_exceeds_limit")
         seen.add(node_id)
         total_bytes += size
-        target_found = target_found or (
-            "dragon treaty" in raw_text.lower()
-            or SOURCE_TEXT == raw_text
-        )
+        if expected_operation == "search_vault":
+            target_found = target_found or (
+                "dragon treaty" in raw_text.lower()
+                or SOURCE_TEXT == raw_text
+            )
+        else:
+            target_found = target_found or (
+                node_id == expected_node_id
+                and digest == expected_content_hash
+                and "The dragon treaty establishes" in raw_text
+            )
 
     if (
         total_bytes > 36 * 1024
@@ -455,13 +491,15 @@ def _validate_source_content_comment(
         or not target_found
     ):
         raise SyntheticProbeError("content_projection_budget_or_target_invalid")
-    if SOURCE_TEXT in before:
+    if any(item["raw_text"] in before for item in items):
         raise SyntheticProbeError("source_text_leaked_outside_content_block")
     return {
+        "operation": expected_operation,
         "items": len(items),
         "content_bytes": total_bytes,
         "snapshot_id": expected_snapshot_id,
         "target_present": target_found,
+        "node_ids": sorted(seen),
     }
 
 
@@ -470,6 +508,9 @@ def _verified_source_content_comment(
     *,
     expected_snapshot_id: str,
     expected_source_commit_sha: str,
+    expected_operation: str = "search_vault",
+    expected_node_id: str | None = None,
+    expected_content_hash: str | None = None,
 ) -> dict[str, object]:
     matches = []
     for comment in comments:
@@ -482,6 +523,9 @@ def _verified_source_content_comment(
         matches[0],
         expected_snapshot_id=expected_snapshot_id,
         expected_source_commit_sha=expected_source_commit_sha,
+        expected_operation=expected_operation,
+        expected_node_id=expected_node_id,
+        expected_content_hash=expected_content_hash,
     )
 
 
