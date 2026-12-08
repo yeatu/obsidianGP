@@ -39,7 +39,18 @@ jobs:
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
-
+          sparse-checkout: |
+            GPT/Нейросеть/Проекты/Исполнитель 1/Сессия 1/Реализация
+          sparse-checkout-cone-mode: true
+      - name: Assert production Vault and state are excluded
+        shell: bash
+        run: |
+          set -euo pipefail
+          test ! -e "ГП"
+          test ! -e "sfra-state"
+          sparse_paths="$(git sparse-checkout list)"
+          ! printf '%s\n' "$sparse_paths" | grep -Eq '(^|/)(ГП|sfra-state)(/|$)'
+          echo "PRODUCTION_SOURCE_AND_STATE=EXCLUDED"
       - name: Set up Python 3.13
         uses: actions/setup-python@v5
         with:
