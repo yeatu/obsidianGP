@@ -332,6 +332,22 @@ def run_w1_offline_cases(specs, snapshot, runtime, second_runtime, worker_commit
         if status is None:
             raise PilotFailure("W1 in-memory " + operation + " did not store a typed transport status")
         if outcome != "COMPLETED" or status.transport_status != "COMPLETED":
+            projector_error_type = None
+            result_type = (
+                type(search_capture.last_result).__name__
+                if operation == "search_vault"
+                else type(read_capture.last_result).__name__
+            )
+            try:
+                from sfra_issue_core.projector import SafeResultProjector
+                SafeResultProjector().project(
+                    operation,
+                    search_capture.last_result
+                    if operation == "search_vault"
+                    else read_capture.last_result,
+                )
+            except Exception as exc:
+                projector_error_type = type(exc).__name__
             raise PilotFailure(
                 "W1 in-memory " + operation + " outcome was " + str(outcome)
                 + "; transport_status=" + str(status.transport_status)
@@ -353,6 +369,8 @@ def run_w1_offline_cases(specs, snapshot, runtime, second_runtime, worker_commit
                     search_capture.last_result_snapshot_matches
                     if operation == "search_vault" else read_capture.last_result_snapshot_matches
                 )
+                + "; result_type=" + result_type
+                + "; projector_error_type=" + str(projector_error_type)
             )
         expected_heading = "SFRA transport status v" + str(status.status_schema_version)
         if expected_heading not in final_comment:
