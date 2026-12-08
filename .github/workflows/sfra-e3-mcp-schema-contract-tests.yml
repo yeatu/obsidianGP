@@ -8,6 +8,12 @@ on:
       - "GPT/Нейросеть/Проекты/Исполнитель 3/Сессия 1/Реализация/Локальный MCP/**"
       - ".github/workflows/sfra-e3-mcp-schema-contract-tests.yml"
 
+
+  pull_request:
+    branches: ["main"]
+    paths:
+      - ".github/workflows/sfra-e3-mcp-schema-contract-tests.yml"
+
 permissions:
   contents: read
 
