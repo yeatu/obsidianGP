@@ -295,6 +295,80 @@ def test_e2_tier_and_bm25_sort_ascending(builder):
     assert [item["node_id"] for item in pack["Included"]] == ["tier2b", "tier2", "tier4"]
 
 
+
+
+def test_focused_structural_group_precedes_ordinary_candidates_under_budget(builder):
+    focused_a = make_candidate(
+        "focused_a",
+        "Роль короны оставалась церемониальной.",
+        relevance={"tier": 4, "bm25": 0.0},
+        match_reasons=["exact_number:1944", "focused_structural_group"],
+    )
+    focused_b = make_candidate(
+        "focused_b",
+        "Дамблдор получил исполнительные полномочия.",
+        relevance={"tier": 4, "bm25": 0.0},
+        match_reasons=["exact_number:1944", "focused_structural_group"],
+    )
+    broad_root = make_candidate(
+        "broad_root",
+        "Общий документ содержит реформу и распределение полномочий.",
+        relevance={"tier": 4, "bm25": -7.9},
+        match_reasons=["broad_document_fallback"],
+    )
+    stronger_ordinary = make_candidate(
+        "stronger_ordinary",
+        "Отдельная заметка имеет сильное лексическое совпадение.",
+        relevance={"tier": 2, "bm25": -100.0},
+        match_reasons=["fts_exact_tokens"],
+    )
+
+    focused_only = builder.build(
+        make_request(budget_tokens=100_000),
+        make_batch(focused_a, focused_b),
+    )
+    focused_budget = focused_only["Statistics"]["tokens_used"]
+    assert focused_budget > 0
+
+    pack = builder.build(
+        make_request(budget_tokens=focused_budget),
+        make_batch(broad_root, stronger_ordinary, focused_a, focused_b),
+    )
+
+    assert [item["node_id"] for item in pack["Included"]] == ["focused_a", "focused_b"]
+    assert {item["node_id"] for item in pack["Deferred"]} == {
+        "broad_root",
+        "stronger_ordinary",
+    }
+    assert pack["status"] == "budget_limited"
+
+
+def test_focused_structural_group_keeps_e2_order_within_group(builder):
+    first = make_candidate(
+        "focused_first",
+        "Первый структурный фрагмент.",
+        relevance={"tier": 4, "bm25": -2.0},
+        match_reasons=["focused_structural_group"],
+    )
+    second = make_candidate(
+        "focused_second",
+        "Второй структурный фрагмент.",
+        relevance={"tier": 4, "bm25": -1.0},
+        match_reasons=["focused_structural_group"],
+    )
+    ordinary = make_candidate(
+        "ordinary",
+        "Обычный результат.",
+        relevance={"tier": 2, "bm25": -100.0},
+    )
+
+    pack = builder.build(make_request(), make_batch(ordinary, second, first))
+
+    assert [item["node_id"] for item in pack["Included"]] == [
+        "focused_first", "focused_second", "ordinary"
+    ]
+
+
 def test_fallback_score_ranks_ascending_when_direction_is_asc(builder):
     low = make_candidate("score_low", "lower score")
     high = make_candidate("score_high", "higher score")
