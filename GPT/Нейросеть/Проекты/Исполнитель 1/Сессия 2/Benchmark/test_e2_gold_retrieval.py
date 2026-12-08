@@ -97,3 +97,15 @@ def test_full_gold_gq017_parallel_same_basename_sources_are_both_retrieved_and_s
         found["sector_a_overview"]["source_path"]
         != found["sector_b_overview"]["source_path"]
     )
+
+
+def test_full_gold_gq015_dependency_root_is_retrieved_before_b1_resolution(
+    full_gold_e2_index: SFRAIndex,
+):
+    found = _search_ids(
+        full_gold_e2_index,
+        "запуск Z-9 при недоступном датчике D-5",
+    )
+
+    assert "launch_z9" in found
+    assert found["launch_z9"]["source_path"] == "synthetic/dependencies/chain.md"

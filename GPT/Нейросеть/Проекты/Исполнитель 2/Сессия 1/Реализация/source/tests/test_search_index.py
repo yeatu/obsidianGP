@@ -874,3 +874,83 @@ def test_common_query_terms_allow_candidates_with_sufficient_local_evidence_in_p
     assert by_id["sector_a_overview"]["source_path"] != by_id["sector_b_overview"]["source_path"]
     assert "sensor_decoy" not in by_id
     assert "cedar_decoy" not in by_id
+
+
+def test_partial_fallback_groups_root_sections_with_the_same_explicit_heading_path(index):
+    launch = node(
+        "launch_z9",
+        "synthetic/dependencies/chain.md",
+        "Перед запуском узла Z-9 необходимо проверить клапан K-2.",
+        heading=["Цепочка допуска"],
+    )
+    valve = node(
+        "valve_k2",
+        "synthetic/dependencies/chain.md",
+        "Проверка клапана требует подтверждения датчика D-5.",
+        line=3,
+        heading=["Цепочка допуска"],
+    )
+    sensor = node(
+        "sensor_d5",
+        "synthetic/dependencies/chain.md",
+        "Датчик D-5 должен быть опломбирован.",
+        line=4,
+        heading=["Цепочка допуска"],
+    )
+    unrelated = node(
+        "unrelated_sensor",
+        "synthetic/dependencies/chain.md",
+        "Датчик D-5 проходит отдельную проверку.",
+        line=8,
+        heading=["Сервисные сведения"],
+    )
+    noise = [
+        node(
+            f"dependency_noise_{i}",
+            f"synthetic/dependency-noise/{i}.md",
+            f"Нейтральная заметка номер {i}.",
+        )
+        for i in range(20)
+    ]
+    index.import_nodes([launch, valve, sensor, unrelated, *noise])
+
+    launch_hits = {item["node_id"] for item in results(index, "запуск")}
+    sensor_hits = {item["node_id"] for item in results(index, "датчик")}
+    two_term_hits = {item["node_id"] for item in results(index, "запуск датчик")}
+    assert "launch_z9" in launch_hits, f"launch-only candidate ids: {sorted(launch_hits)}"
+    assert "valve_k2" in sensor_hits, f"sensor-only candidate ids: {sorted(sensor_hits)}"
+    assert "launch_z9" in two_term_hits, f"two-term candidate ids: {sorted(two_term_hits)}"
+
+    found = {item["node_id"] for item in results(
+        index, "запуск Z-9 при недоступном датчике D-5"
+    )}
+
+    assert {"launch_z9", "valve_k2", "sensor_d5"} <= found
+    assert "unrelated_sensor" not in found
+
+
+def test_partial_fallback_does_not_combine_root_nodes_with_different_heading_paths(index):
+    north = node(
+        "north_section",
+        "synthetic/sections/shared.md",
+        "Пост Север расположен у моря.",
+        heading=["Север"],
+    )
+    temperature = node(
+        "temperature_section",
+        "synthetic/sections/shared.md",
+        "Температура воздуха остаётся низкой.",
+        line=4,
+        heading=["Условия"],
+    )
+    noise = [
+        node(
+            f"section_noise_{i}",
+            f"synthetic/section-noise/{i}.md",
+            f"Нейтральная заметка номер {i}.",
+        )
+        for i in range(10)
+    ]
+    index.import_nodes([north, temperature, *noise])
+
+    assert results(index, "поста температура") == []

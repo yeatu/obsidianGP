@@ -736,7 +736,8 @@ class SFRAIndex:
                          FROM node_fts JOIN node_versions v ON v.version_id=node_fts.rowid
                          JOIN nodes n ON n.node_id=v.node_id AND n.current_version_id=v.version_id AND n.state='active'
                          WHERE node_fts MATCH ?"""
-            term_fts_sql = """SELECT v.version_id,v.node_id,v.source_path,v.parent_node_id
+            term_fts_sql = """SELECT v.version_id,v.node_id,v.source_path,v.parent_node_id,
+                                      v.heading_path_json,v.node_type
                               FROM node_fts JOIN node_versions v ON v.version_id=node_fts.rowid
                               JOIN nodes n ON n.node_id=v.node_id AND n.current_version_id=v.version_id AND n.state='active'
                               WHERE node_fts MATCH ?"""
@@ -784,9 +785,9 @@ class SFRAIndex:
                 2% of active documents, with a one-document floor) preserves the legacy
                 candidate path. Without one, the candidate itself must match at least half
                 of the distinct informative query terms (minimum two), and the group must
-                still contain a selective term (at most 25% of active documents).
-                Groups are limited to the same source document and an explicit parent/child
-                or sibling relationship.
+                still contain a selective term (at most 10% of active documents).
+                Groups are limited to the same source document and an explicit parent/child,
+                shared-parent sibling, or non-empty shared heading-path relationship.
 
                 The legacy exact partial-search case is retained only when exactly one
                 distinct query term has any hit in the active index; a lone morphology hit
@@ -880,9 +881,22 @@ class SFRAIndex:
                         return True
                     if right["node_id"] == left["parent_node_id"]:
                         return True
-                    return (
+                    if (
                         left["parent_node_id"] is not None
                         and left["parent_node_id"] == right["parent_node_id"]
+                    ):
+                        return True
+                    # E1 can emit several top-level structural sections under one
+                    # explicit Markdown heading without parent IDs. Treat only a
+                    # shared, non-empty heading path in the same source document
+                    # as an explicit group; empty headings and different sections
+                    # remain isolated.
+                    left_heading = left["heading_path_json"]
+                    right_heading = right["heading_path_json"]
+                    return (
+                        bool(left_heading)
+                        and left_heading != "[]"
+                        and left_heading == right_heading
                     )
 
                 allowed: set[int] = set()
@@ -1029,13 +1043,45 @@ class SFRAIndex:
 
             if required_number_keys:
                 required_number_set = set(required_number_keys)
+                local_lexical_terms_by_version: dict[int, set[str]] = {}
+                direct_number_keys_by_version: dict[int, set[str]] = {}
+                individually_valid: set[int] = set()
+
+                def same_numeric_group(left: sqlite3.Row, right: sqlite3.Row) -> bool:
+                    if left["source_path"] != right["source_path"]:
+                        return False
+                    if left["version_id"] == right["version_id"]:
+                        return True
+                    if left["node_id"] == right["parent_node_id"]:
+                        return True
+                    if right["node_id"] == left["parent_node_id"]:
+                        return True
+                    if (
+                        left["parent_node_id"] is not None
+                        and left["parent_node_id"] == right["parent_node_id"]
+                    ):
+                        return True
+                    left_heading = left["heading_path_json"]
+                    right_heading = right["heading_path_json"]
+                    return bool(left_heading) and left_heading != "[]" and left_heading == right_heading
+
                 for version_id in list(candidates):
                     number_fields = number_fields_by_version.get(version_id, {})
-                    if not required_number_set.issubset(number_fields):
-                        del candidates[version_id]
-                        continue
+                    own_number_keys = {
+                        key for key in required_number_keys
+                        if key in number_fields
+                    }
+                    direct_number_keys = {
+                        key for key in own_number_keys
+                        if number_fields[key].intersection({"raw_text", "heading_original"})
+                    }
+                    direct_number_keys_by_version[int(version_id)] = direct_number_keys
 
                     if not lexical_query_tokens:
+                        if not required_number_set.issubset(own_number_keys):
+                            del candidates[version_id]
+                        else:
+                            individually_valid.add(int(version_id))
                         continue
 
                     row = candidates[version_id]["row"]
@@ -1070,26 +1116,64 @@ class SFRAIndex:
                             local_terms.add(term_key)
                     local_lexical_terms_by_version[int(version_id)] = local_terms
 
-                    has_direct_number = all(
-                        bool(number_fields[number_key].intersection({"raw_text", "heading_original"}))
-                        for number_key in required_number_keys
-                    )
-                    if has_direct_number:
-                        # Preserve the existing mixed text+number contract, including
-                        # lexical evidence in a title/path when the exact number itself
-                        # is present in the source node.
-                        if not metadata_terms:
-                            del candidates[version_id]
-                    else:
-                        # Keep a document root as a broad fallback with one local
-                        # lexical anchor. Structural sections need stronger evidence
-                        # so a filename-level number cannot admit a one-token decoy.
-                        minimum_local_terms = (
-                            1 if row["node_type"] == "document"
-                            else min(2, max(1, len(query_term_keys)))
-                        )
-                        if len(local_terms) < minimum_local_terms:
-                            del candidates[version_id]
+                    if required_number_set.issubset(own_number_keys):
+                        has_direct_number = required_number_set.issubset(direct_number_keys)
+                        if has_direct_number:
+                            # Preserve the existing single-node path when every exact
+                            # number is present in this node's source text/heading.
+                            keep = bool(metadata_terms)
+                        else:
+                            # A number found only in path/title metadata is weaker:
+                            # require local lexical evidence in the candidate itself.
+                            minimum_local_terms = (
+                                1 if row["node_type"] == "document"
+                                else min(2, max(1, len(query_term_keys)))
+                            )
+                            keep = len(local_terms) >= minimum_local_terms
+                        if keep:
+                            individually_valid.add(int(version_id))
+
+                # Exact identifiers may be distributed across root sections in one
+                # explicit structural group. Aggregate only direct source-text number
+                # evidence and local lexical terms; never combine paths, documents,
+                # empty headings, or distinct heading paths.
+                group_valid: set[int] = set()
+                minimum_group_terms = max(2, (len(query_term_keys) + 1) // 2)
+                candidate_versions = list(candidates)
+                for version_id in candidate_versions:
+                    row = candidates[version_id]["row"]
+                    group_versions = [
+                        other_id for other_id in candidate_versions
+                        if same_numeric_group(row, candidates[other_id]["row"])
+                    ]
+                    group_numbers: set[str] = set()
+                    group_terms: set[str] = set()
+                    for other_id in group_versions:
+                        group_numbers.update(direct_number_keys_by_version.get(int(other_id), set()))
+                        group_terms.update(local_lexical_terms_by_version.get(int(other_id), set()))
+                    # Keep the established single-node numeric path unchanged.
+                    # Cross-node aggregation is only for a genuinely distributed
+                    # multi-identifier query; if any candidate in this group already
+                    # carries every required number, the existing focused-sibling
+                    # rules below remain the only way to add structural children.
+                    if len(required_number_set) < 2 or any(
+                        other_id in individually_valid for other_id in group_versions
+                    ):
+                        continue
+                    if not required_number_set.issubset(group_numbers):
+                        continue
+                    if len(group_terms) < minimum_group_terms:
+                        continue
+                    for other_id in group_versions:
+                        other_local_terms = local_lexical_terms_by_version.get(int(other_id), set())
+                        other_direct_numbers = direct_number_keys_by_version.get(int(other_id), set())
+                        if other_local_terms or other_direct_numbers:
+                            group_valid.add(int(other_id))
+
+                for version_id in list(candidates):
+                    numeric_group_valid = int(version_id) in group_valid
+                    if int(version_id) not in individually_valid and not numeric_group_valid:
+                        del candidates[version_id]
 
                 # A broad document root may satisfy the complete exact AND query and
                 # suppress the ordinary OR fallback. If its direct child sections
