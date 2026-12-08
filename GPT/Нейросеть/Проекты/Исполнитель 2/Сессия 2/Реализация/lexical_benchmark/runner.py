@@ -171,7 +171,7 @@ def render_markdown(report):
         "- Gated cases verify retrieval contracts, deterministic order, unique results and empty-query behavior.",
         "- Typo tolerance is diagnostic only; fuzzy matching is not part of the current contract.",
         "- Macro recall is averaged over gated cases with non-empty relevance sets. Empty/noise cases are checked separately.",
-        "- This is a baseline only. Ranking weights, FTS schema, normalization and public APIs are unchanged.", "",
+        "- E2 runtime mixed-number candidate qualification and structural ordering are under regression; rank weights, FTS schema, normalization and public APIs are unchanged.", "",
     ])
     return "\n".join(lines)
 
@@ -249,7 +249,7 @@ def run(corpus_path, repeats, expected_engine):
             "index_imported": imported["imported"],
             "repeat_count": repeats, "cases": results,
             "scope": {
-                "runtime_changed": False, "public_api_changed": False,
+                "runtime_changed": True, "public_api_changed": False,
                 "production_workflows_changed": False, "vault_content_used": False,
                 "e1_or_e3_changed": False, "fuzzy_matching_promised": False,
             },
