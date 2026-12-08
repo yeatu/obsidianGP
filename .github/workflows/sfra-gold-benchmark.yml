@@ -68,6 +68,11 @@ jobs:
           python -m pytest -q
           "GPT/Нейросеть/Проекты/Исполнитель 1/Сессия 2/Benchmark/test_runner.py"
 
+      - name: Run corpus-backed E2 retrieval regressions
+        run: >-
+          python -m pytest -q
+          "GPT/Нейросеть/Проекты/Исполнитель 1/Сессия 2/Benchmark/test_e2_gold_retrieval.py"
+
       - name: Run two independent synthetic end-to-end benchmark attempts
         env:
           PYTHONHASHSEED: "0"
