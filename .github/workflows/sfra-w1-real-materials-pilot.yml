@@ -80,6 +80,17 @@ jobs:
             "$W1_DIR/tests/test_handler.py" \
             "$W1_DIR/tests/test_worker_core_integration.py" -q
 
+      - name: Verify W1 v1/v2 safe projection compatibility
+        shell: bash
+        run: |
+          set -euo pipefail
+          V2_2_DIR="GPT/Нейросеть/Проекты/Исполнитель 3/Сессия 1/Реализация/Этап В2.2"
+          python -m pytest \
+            "$V2_2_DIR/tests/test_projector.py" \
+            "$V2_2_DIR/tests/test_worker.py" \
+            "$V2_2_DIR/tests/test_worker_v2.py" \
+            -q
+
       - name: Run real-materials pilot
         env:
           SFRA_SOURCE_SHA: ${{ github.event.pull_request.base.sha }}
