@@ -185,7 +185,7 @@ class IssueWorkerCore:
                     transport_status="COMPLETED",
                     request_body_sha256=request.request_body_sha256,
                     worker_commit_sha=worker_commit_sha,
-                    result=MappingProxyType(safe_result.to_mapping()),
+                    result=MappingProxyType(safe_result_mapping),
                 )
         except _SnapshotIdentityMismatch:
             if is_v2:
