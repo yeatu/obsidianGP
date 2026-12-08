@@ -45,14 +45,20 @@ class FakeSearchApplication:
             snapshot=self.snapshot,
             search=SimpleNamespace(
                 batch=SimpleNamespace(inspected_count=3, candidates=(object(), object())),
-                diagnostics=({"code": "retrieval_partial", "message": "source secret"},),
+                diagnostics=(
+                    {"code": "retrieval_partial", "message": "source secret"},
+                    {"code": "source_reader_error", "message": "newer V3-only diagnostic"},
+                ),
             ),
             context_pack={
                 "Status": "budget_limited",
                 "Included": [{"raw_text": "MUST_NOT_ESCAPE"}],
                 "Deferred": [{"title": "PRIVATE_TITLE"}],
                 "Coverage": {"covered": 1, "uncovered": 1},
-                "Diagnostics": [{"code": "budget_limited", "message": "MUST_NOT_ESCAPE"}],
+                "Diagnostics": [
+                    {"code": "budget_limited", "message": "MUST_NOT_ESCAPE"},
+                    {"code": "search_result_truncated", "message": "newer V3-only diagnostic"},
+                ],
             },
             source_reads=(),
         )
@@ -117,6 +123,7 @@ def test_worker_validates_then_calls_search_service_once_and_stores_safe_status(
     assert status.transport_status == "COMPLETED"
     assert mapping["status_schema_version"] == 2
     assert mapping["result"]["business_status"] == "budget_limited"
+    assert mapping["result"]["diagnostic_codes"] == ["budget_limited", "retrieval_partial"]
     assert search.calls[0].query == "Find a contract"
     assert search.calls[0].budget_tokens == 700
     assert search.calls[0].known[0].content_hash == CONTENT_HASH
