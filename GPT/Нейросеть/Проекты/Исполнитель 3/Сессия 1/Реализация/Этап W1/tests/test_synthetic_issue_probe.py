@@ -1,16 +1,22 @@
 from __future__ import annotations
 
+import hashlib
 import json
 
 import pytest
 
 from sfra_web_adapter.synthetic_issue_probe import (
+    CONTENT_HEADER,
     PROBE_QUERY,
+    SOURCE_PATH,
+    SOURCE_TEXT,
     SUMMARY_FIELDS,
     SUMMARY_HEADER,
     SUMMARY_SCHEMA,
     SyntheticProbeError,
     _render_summary,
+    _validate_source_content_comment,
+    _verified_source_content_comment,
     _verified_summary_comment,
     validate_probe_event,
 )
@@ -108,6 +114,9 @@ def _report() -> dict[str, object]:
         "target_included": True,
         "e1_provenance_verified": True,
         "production_data_accessed": False,
+        "content_projection_items": 1,
+        "content_projection_bytes": len(SOURCE_TEXT.encode("utf-8")),
+        "source_content_published": True,
     }
 
 
@@ -145,3 +154,124 @@ def test_summary_readback_requires_exact_github_actions_bot_identity():
         }}],
         comment,
     )
+
+
+
+def _content_comment(raw_text: str = SOURCE_TEXT, *, source_path: str = SOURCE_PATH,
+                     snapshot_id: str = "synthetic-snapshot-id",
+                     source_commit_sha: str = "c" * 40,
+                     author: dict[str, object] | None = None) -> dict[str, object]:
+    digest = "sha256:" + hashlib.sha256(raw_text.encode("utf-8")).hexdigest()
+    item = {
+        "node_id": "synthetic-node-1",
+        "source_path": source_path,
+        "heading_path": ["Dragon treaty"],
+        "line_start": 1,
+        "line_end": max(1, raw_text.count("\n") + 1),
+        "content_hash": digest,
+        "document_hash": digest,
+        "index_generation": 1,
+        "role": "included",
+        "inclusion_reason": "retrieval_candidate",
+        "is_required_dependency": False,
+        "raw_text": raw_text,
+    }
+    projection = {
+        "schema_version": "sfra.web.content-response.v1",
+        "operation": "search_vault",
+        "snapshot_id": snapshot_id,
+        "source_revision": {"kind": "git_commit", "commit_sha": source_commit_sha},
+        "business_status": "complete",
+        "content_status": "included",
+        "counts": {
+            "items": 1,
+            "deferred": 0,
+            "content_bytes": len(raw_text.encode("utf-8")),
+        },
+        "items": [item],
+    }
+    encoded = json.dumps(projection, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    fence = chr(96) * 3
+    body = (
+        "<!-- sfra-web-v1 issue=520 state=COMPLETED -->\n"
+        "SFRA transport status v2\n\n"
+        + fence + "json\n{\"transport_status\":\"COMPLETED\"}\n" + fence + "\n\n"
+        + CONTENT_HEADER + "\n\n" + fence + "json\n" + encoded + "\n" + fence
+    )
+    return {
+        "body": body,
+        "user": author or {"login": "github-actions[bot]", "id": 41898282, "type": "Bot"},
+    }
+
+
+def test_real_w1_content_projection_is_published_only_in_its_snapshot_bound_block():
+    comment = _content_comment()
+    result = _validate_source_content_comment(
+        comment,
+        expected_snapshot_id="synthetic-snapshot-id",
+        expected_source_commit_sha="c" * 40,
+    )
+    assert result["items"] == 1
+    assert result["content_bytes"] == len(SOURCE_TEXT.encode("utf-8"))
+    assert result["target_present"] is True
+    assert _verified_source_content_comment(
+        [comment],
+        expected_snapshot_id="synthetic-snapshot-id",
+        expected_source_commit_sha="c" * 40,
+    ) == result
+    before_projection = comment["body"].split(CONTENT_HEADER, 1)[0]
+    assert SOURCE_TEXT not in before_projection
+
+
+@pytest.mark.parametrize(
+    "comment, snapshot_id, commit_sha, code",
+    [
+        (_content_comment(snapshot_id="wrong-snapshot"), "synthetic-snapshot-id", "c" * 40,
+         "content_projection_snapshot_or_status_mismatch"),
+        (_content_comment(source_commit_sha="d" * 40), "synthetic-snapshot-id", "c" * 40,
+         "content_projection_snapshot_or_status_mismatch"),
+        (_content_comment(source_path="../private.md"), "synthetic-snapshot-id", "c" * 40,
+         "content_projection_item_provenance_invalid"),
+        (_content_comment(author={"login": "attacker", "id": 1, "type": "User"}),
+         "synthetic-snapshot-id", "c" * 40, "content_comment_bot_identity_mismatch"),
+        (_content_comment(raw_text="x" * (24 * 1024 + 1)),
+         "synthetic-snapshot-id", "c" * 40, "content_projection_item_exceeds_limit"),
+    ],
+)
+def test_content_projection_rejects_snapshot_path_author_and_budget_mismatch(
+    comment, snapshot_id, commit_sha, code
+):
+    with pytest.raises(SyntheticProbeError, match=code):
+        _validate_source_content_comment(
+            comment,
+            expected_snapshot_id=snapshot_id,
+            expected_source_commit_sha=commit_sha,
+        )
+
+
+def test_content_projection_rejects_tampered_source_hash_and_duplicate_node_ids():
+    comment = _content_comment()
+    marker = "\n\n" + CONTENT_HEADER + "\n\n" + chr(96) * 3 + "json\n"
+    before, after = comment["body"].split(marker, 1)
+    encoded, _ = after.split("\n" + chr(96) * 3, 1)
+    projection = json.loads(encoded)
+    projection["items"][0]["content_hash"] = "sha256:" + "0" * 64
+    tampered = dict(comment, body=before + marker + json.dumps(projection) + "\n" + chr(96) * 3)
+    with pytest.raises(SyntheticProbeError, match="content_projection_item_provenance_invalid"):
+        _validate_source_content_comment(
+            tampered,
+            expected_snapshot_id="synthetic-snapshot-id",
+            expected_source_commit_sha="c" * 40,
+        )
+
+    projection = json.loads(encoded)
+    projection["items"].append(dict(projection["items"][0]))
+    projection["counts"]["items"] = 2
+    projection["counts"]["content_bytes"] *= 2
+    duplicated = dict(comment, body=before + marker + json.dumps(projection) + "\n" + chr(96) * 3)
+    with pytest.raises(SyntheticProbeError, match="content_projection_item_provenance_invalid"):
+        _validate_source_content_comment(
+            duplicated,
+            expected_snapshot_id="synthetic-snapshot-id",
+            expected_source_commit_sha="c" * 40,
+        )
