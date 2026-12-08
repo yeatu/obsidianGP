@@ -185,22 +185,48 @@ class InMemoryIssueClient:
 
 
 class CapturingApplication:
-    def __init__(self, service, method):
+    def __init__(self, service, method, expected_snapshot=None):
         self.service = service
         self.method = method
+        self.expected_snapshot = expected_snapshot
         self.last_result = None
+        self.last_error_type = None
+        self.last_request_type = None
+        self.last_result_snapshot_type = None
+        self.last_result_snapshot_matches = None
+
+    def _capture(self, request, call):
+        self.last_result = None
+        self.last_error_type = None
+        self.last_request_type = type(request).__name__
+        self.last_result_snapshot_type = None
+        self.last_result_snapshot_matches = None
+        try:
+            result = call(request)
+        except Exception as exc:
+            self.last_error_type = type(exc).__name__
+            raise
+        self.last_result = result
+        result_snapshot = getattr(result, "snapshot", None)
+        if result_snapshot is None:
+            result_snapshot = getattr(
+                getattr(result, "request", None), "snapshot", None
+            )
+        if result_snapshot is not None:
+            self.last_result_snapshot_type = type(result_snapshot).__name__
+            if self.expected_snapshot is not None:
+                self.last_result_snapshot_matches = result_snapshot == self.expected_snapshot
+        return result
 
     def search(self, request):
         if self.method != "search":
             raise PilotFailure("capturing application is not a search service")
-        self.last_result = self.service.search(request)
-        return self.last_result
+        return self._capture(request, self.service.search)
 
     def read(self, request):
         if self.method != "read":
             raise PilotFailure("capturing application is not a read service")
-        self.last_result = self.service.read(request)
-        return self.last_result
+        return self._capture(request, self.service.read)
 
 
 def extract_json_section(comment, heading):
@@ -242,8 +268,8 @@ def run_w1_offline_cases(specs, snapshot, runtime, second_runtime, worker_commit
     reader, _, search_service, _ = runtime
     reader2 = second_runtime[0]
     read_service = ReadSourceService(reader)
-    search_capture = CapturingApplication(search_service, "search")
-    read_capture = CapturingApplication(read_service, "read")
+    search_capture = CapturingApplication(search_service, "search", snapshot.ref)
+    read_capture = CapturingApplication(read_service, "read", snapshot.ref)
     client = InMemoryIssueClient()
     status_store = GitHubCommentStatusStore(client)
     worker = IssueWorkerCore(
@@ -311,6 +337,22 @@ def run_w1_offline_cases(specs, snapshot, runtime, second_runtime, worker_commit
                 + "; transport_status=" + str(status.transport_status)
                 + "; error_code=" + str(status.error_code)
                 + "; status_operation=" + str(status.operation)
+                + "; application_error_type=" + str(
+                    search_capture.last_error_type
+                    if operation == "search_vault" else read_capture.last_error_type
+                )
+                + "; request_type=" + str(
+                    search_capture.last_request_type
+                    if operation == "search_vault" else read_capture.last_request_type
+                )
+                + "; result_snapshot_type=" + str(
+                    search_capture.last_result_snapshot_type
+                    if operation == "search_vault" else read_capture.last_result_snapshot_type
+                )
+                + "; result_snapshot_matches=" + str(
+                    search_capture.last_result_snapshot_matches
+                    if operation == "search_vault" else read_capture.last_result_snapshot_matches
+                )
             )
         expected_heading = "SFRA transport status v" + str(status.status_schema_version)
         if expected_heading not in final_comment:
