@@ -855,9 +855,9 @@ def test_common_query_terms_allow_candidates_with_sufficient_local_evidence_in_p
         node(
             f"neutral_{i}",
             f"synthetic/neutral/{i}.md",
-            f"Нейтральная запись номер {i} без сведений о секторах.",
+            f"Нейтральная запись номер {i} без дополнительных наблюдений.",
         )
-        for i in range(8)
+        for i in range(30)
     )
     index.import_nodes(items)
 
