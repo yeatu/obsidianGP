@@ -1,4 +1,5 @@
-name: E2 synthetic-only package and gold validation (C1 crisis alias)
+# Temporary current-main validation trigger only; never merge this alias into main.
+name: E2 synthetic-only package and gold validation (current-main C1 retry)
 
 on:
   pull_request:
