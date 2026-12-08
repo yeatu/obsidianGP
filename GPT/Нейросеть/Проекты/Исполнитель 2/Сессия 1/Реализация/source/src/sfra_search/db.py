@@ -909,7 +909,7 @@ class SFRAIndex:
                     )
                     moderate_anchor_document_limit = max(
                         anchor_document_limit,
-                        int(active_document_count * 0.25),
+                        int(active_document_count * 0.10),
                     )
                     has_moderately_selective_anchor = any(
                         term_document_frequency[term] <= moderate_anchor_document_limit
