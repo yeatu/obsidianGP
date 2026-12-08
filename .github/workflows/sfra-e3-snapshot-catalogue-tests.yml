@@ -10,6 +10,12 @@ on:
       - "GPT/Нейросеть/Проекты/Исполнитель 3/Сессия 1/Реализация/Этап В1/SNAPSHOT_CATALOGUE.md"
       - ".github/workflows/sfra-e3-snapshot-catalogue-tests.yml"
 
+
+  pull_request:
+    branches: ["main"]
+    paths:
+      - ".github/workflows/sfra-e3-snapshot-catalogue-tests.yml"
+
 permissions:
   contents: read
 
