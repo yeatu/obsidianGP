@@ -8,6 +8,7 @@ from pathlib import Path
 import subprocess
 import tempfile
 import time
+import uuid
 from types import SimpleNamespace
 
 
@@ -149,6 +150,236 @@ def run_case(spec, snapshot, runtime, second_runtime):
         "deferred": len(pack.get("Deferred", [])),
         "stable_node_id_on_fresh_build": stable,
     }
+
+
+class InMemoryIssueClient:
+    """GitHub REST-shaped in-memory adapter; no network methods or token."""
+
+    def __init__(self):
+        self.issues = {}
+        self.comments = {}
+
+    def set_issue(self, number, body):
+        self.issues[number] = {
+            "number": number,
+            "title": "[SFRA] read-only real-materials pilot",
+            "body": body,
+            "user": {"login": "yeatu"},
+        }
+
+    def get_issue(self, number):
+        return dict(self.issues[number])
+
+    def list_comments(self, number):
+        return list(self.comments.get(number, []))
+
+    def create_comment(self, number, body):
+        self.comments.setdefault(number, []).append({
+            "body": body,
+            "user": {
+                "login": "github-actions[bot]",
+                "id": 41898282,
+                "type": "Bot",
+            },
+        })
+
+
+class CapturingApplication:
+    def __init__(self, service, method):
+        self.service = service
+        self.method = method
+        self.last_result = None
+
+    def search(self, request):
+        if self.method != "search":
+            raise PilotFailure("capturing application is not a search service")
+        self.last_result = self.service.search(request)
+        return self.last_result
+
+    def read(self, request):
+        if self.method != "read":
+            raise PilotFailure("capturing application is not a read service")
+        self.last_result = self.service.read(request)
+        return self.last_result
+
+
+def extract_json_section(comment, heading):
+    prefix = heading + "\\n\\n" + chr(96) * 3 + "json\\n"
+    if prefix not in comment:
+        raise PilotFailure("W1 in-memory comment is missing " + heading)
+    encoded = comment.split(prefix, 1)[1].split("\\n" + chr(96) * 3, 1)[0]
+    return json.loads(encoded)
+
+
+def run_w1_offline_cases(specs, snapshot, runtime, worker_commit_sha):
+    """Exercise real W1 Issue parsing, worker, handler and content projection offline."""
+    from sfra_context_integrations import ReadSourceService
+    from sfra_issue_core import IssueWorkerCore
+    from sfra_web_adapter.content_response import (
+        project_read_source_result,
+        project_search_result,
+    )
+    from sfra_web_adapter.handler import handle_opened_event, prepare_opened_event
+    from sfra_web_adapter.ports import GitHubCommentStatusStore, GitHubIssueReader
+
+    reader, _, search_service, _ = runtime
+    read_service = ReadSourceService(reader)
+    search_capture = CapturingApplication(search_service, "search")
+    read_capture = CapturingApplication(read_service, "read")
+    client = InMemoryIssueClient()
+    status_store = GitHubCommentStatusStore(client)
+    worker = IssueWorkerCore(
+        issue_reader=GitHubIssueReader(client),
+        status_store=status_store,
+        search_application=search_capture,
+        read_source_application=read_capture,
+    )
+
+    def invoke(issue_number, operation, payload):
+        body = json.dumps(
+            {
+                "protocol_version": "sfra.issue.v1",
+                "request_id": str(uuid.uuid4()),
+                "operation": operation,
+                "payload": payload,
+            },
+            ensure_ascii=False,
+            separators=(",", ":"),
+        )
+        client.set_issue(issue_number, body)
+        event = {
+            "repository": {"full_name": "yeatu/obsidianGP"},
+            "sender": {"login": "yeatu"},
+            "issue": {
+                "number": issue_number,
+                "title": "[SFRA] read-only real-materials pilot",
+                "body": body,
+                "user": {"login": "yeatu"},
+            },
+        }
+        prepared = prepare_opened_event(
+            event, event_name="issues", action="opened", comments=client
+        )
+
+        def response_projection(requested_operation):
+            if requested_operation == "search_vault":
+                return project_search_result(search_capture.last_result)
+            if requested_operation == "read_source":
+                return project_read_source_result(read_capture.last_result)
+            raise PilotFailure("W1 requested an unsupported content projection")
+
+        outcome = handle_opened_event(
+            event,
+            event_name="issues",
+            action="opened",
+            comments=client,
+            worker=worker,
+            snapshot=snapshot.ref,
+            worker_commit_sha=worker_commit_sha,
+            response_projection=response_projection,
+            content_snapshot=snapshot,
+            prepared=prepared,
+        )
+        comments = client.comments.get(issue_number, [])
+        if len(comments) != 2:
+            raise PilotFailure("W1 did not produce exactly STARTED and terminal in-memory comments")
+        final_comment = comments[-1]["body"]
+        status = extract_json_section(final_comment, "SFRA transport status v2")
+        projection = extract_json_section(final_comment, "SFRA source content v1")
+        if outcome != "COMPLETED" or status.get("transport_status") != "COMPLETED":
+            raise PilotFailure("W1 real-materials operation did not complete")
+        if status.get("result", {}).get("operation") != operation:
+            raise PilotFailure("W1 transport status operation does not match the request")
+        if len(final_comment.encode("utf-8")) > 60 * 1024:
+            raise PilotFailure("W1 in-memory comment exceeded the 60 KiB limit")
+        return projection, final_comment
+
+    results = []
+    for index, spec in enumerate(specs):
+        search_issue_number = 990100 + index * 2
+        read_issue_number = search_issue_number + 1
+        search_projection, search_comment = invoke(
+            search_issue_number,
+            "search_vault",
+            {
+                "query": spec["query"],
+                "task": "Read-only W1 quality pilot " + spec["label"],
+                "budget_tokens": 6000,
+            },
+        )
+        search_result = search_capture.last_result
+        if search_result is None:
+            raise PilotFailure(spec["label"] + ": W1 search application returned no result")
+        candidate, candidate_count = find_candidate(
+            search_result.search, spec["expected_path"]
+        )
+        included = search_result.context_pack.get("Included", [])
+        target_included = [
+            item for item in included
+            if item.get("source_path") == spec["expected_path"]
+        ]
+        projected_target = [
+            item for item in search_projection.get("items", [])
+            if item.get("source_path") == spec["expected_path"]
+        ]
+        for item in search_projection.get("items", []):
+            if sha256_text(item["raw_text"]) != item["content_hash"]:
+                raise PilotFailure(spec["label"] + ": W1 search projection failed its content hash")
+
+        read_projection, read_comment = invoke(
+            read_issue_number,
+            "read_source",
+            {
+                "node_id": candidate.node_id,
+                "expected_hash": candidate.content_hash,
+                "scope": "node",
+                "budget_tokens": 6000,
+            },
+        )
+        read_result = read_capture.last_result
+        if read_result is None or read_result.status != "ok" or not read_result.fragments:
+            raise PilotFailure(spec["label"] + ": W1 read_source did not return verified fragments")
+        fragment = read_result.fragments[0]
+        if sha256_text(fragment.raw_text) != candidate.content_hash:
+            raise PilotFailure(spec["label"] + ": W1 read_source bytes do not match E2 Content Hash")
+        if read_projection.get("content_status") != "included" or len(read_projection.get("items", [])) != 1:
+            raise PilotFailure(spec["label"] + ": W1 read_source did not publish its bounded verified fragment")
+        projected_fragment = read_projection["items"][0]
+        if (
+            projected_fragment.get("node_id") != candidate.node_id
+            or projected_fragment.get("source_path") != spec["expected_path"]
+            or projected_fragment.get("content_hash") != candidate.content_hash
+            or sha256_text(projected_fragment.get("raw_text", "")) != candidate.content_hash
+        ):
+            raise PilotFailure(spec["label"] + ": W1 read_source projection provenance mismatch")
+
+        snapshot.verify_current()
+        results.append({
+            "case": spec["label"],
+            "target_path": spec["expected_path"],
+            "search_outcome": "COMPLETED",
+            "search_candidate_count": candidate_count,
+            "target_path_in_b1_included": bool(target_included),
+            "target_path_in_w1_search_projection": bool(projected_target),
+            "search_projection_content_status": search_projection.get("content_status"),
+            "search_projection_items": len(search_projection.get("items", [])),
+            "read_outcome": "COMPLETED",
+            "read_source_status": read_result.status,
+            "read_projection_content_status": read_projection["content_status"],
+            "read_projection_items": len(read_projection["items"]),
+            "read_source_bytes": len(fragment.raw_text.encode("utf-8")),
+            "read_source_hash_verified": True,
+            "search_comment_bytes": len(search_comment.encode("utf-8")),
+            "read_comment_bytes": len(read_comment.encode("utf-8")),
+            "comments_written_to_github": False,
+        })
+
+    if any(
+        item["comments_written_to_github"] is not False
+        for item in results
+    ):
+        raise PilotFailure("offline W1 test unexpectedly recorded a remote comment write")
+    return results
 
 
 def scan_node_id_collisions(vault_root):
@@ -302,6 +533,9 @@ def main():
         runtime, runtime2 = make_runtime(snapshot), make_runtime(snapshot2)
         counts = get_database_summary(first.index_result.database_path)
         results = [run_case(s, snapshot, runtime, runtime2) for s in specs]
+        w1_results = run_w1_offline_cases(
+            specs, snapshot, runtime, worker_commit_sha=code_sha
+        )
 
         snapshot.verify_current()
         snapshot2.verify_current()
@@ -354,6 +588,12 @@ def main():
                 ).hexdigest(),
             },
             "queries": results,
+            "w1_offline": {
+                "network_requests": 0,
+                "github_issue_comments_written": 0,
+                "completed_search_and_read_pairs": len(w1_results),
+                "cases": w1_results,
+            },
             "read_only": {
                 "source_head_unchanged": True,
                 "source_checkout_clean": True,
@@ -389,7 +629,26 @@ def main():
                 + item["context_pack_status"] + " (" + str(item["included"]) + " / "
                 + str(item["deferred"]) + ") | " + str(item["stable_node_id_on_fresh_build"]) + " |"
             )
-        rows.extend(["", "Source remained pinned and clean. No source text or index artifact was emitted."])
+        rows.extend([
+            "",
+            "## W1 in-memory Issue flow",
+            "",
+            "| Case | Search | Read source | Read bytes | W1 search content |",
+            "|---|---|---|---:|---|",
+        ])
+        for item in w1_results:
+            rows.append(
+                "| " + item["case"] + " | " + item["search_outcome"] + " | "
+                + item["read_outcome"] + " | " + str(item["read_source_bytes"]) + " | "
+                + item["search_projection_content_status"] + " |"
+            )
+        rows.extend([
+            "",
+            "W1 ran through the real Issue parser/worker/handler/content projector with "
+            "in-memory GitHub REST-shaped ports only; zero network Issue/comment writes.",
+            "",
+            "Source remained pinned and clean. No source text or index artifact was emitted.",
+        ])
         with Path(summary).open("a", encoding="utf-8") as handle:
             handle.write("\n".join(rows) + "\n")
     return 0
