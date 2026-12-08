@@ -23,7 +23,7 @@ concurrency:
 
 jobs:
   e2-package-and-gold:
-    if: github.event.pull_request.head.ref == 'c1/e2-validation-alias-2026-12-08'
+    if: github.event.pull_request.head.ref == 'c1/e2-validation-alias-2026-12-08-r3'
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
