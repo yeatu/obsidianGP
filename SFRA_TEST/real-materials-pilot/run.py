@@ -206,7 +206,14 @@ class CapturingApplication:
 def extract_json_section(comment, heading):
     prefix = heading + "\\n\\n" + chr(96) * 3 + "json\\n"
     if prefix not in comment:
-        raise PilotFailure("W1 in-memory comment is missing " + heading)
+        safe_headings = [
+            line[:120] for line in comment.splitlines()[:6]
+            if line.startswith("SFRA ") or line.startswith("<!-- SFRA")
+        ]
+        raise PilotFailure(
+            "W1 in-memory comment is missing " + heading
+            + "; safe headings=" + repr(safe_headings)
+        )
     encoded = comment.split(prefix, 1)[1].split("\\n" + chr(96) * 3, 1)[0]
     return json.loads(encoded)
 
@@ -284,6 +291,15 @@ def run_w1_offline_cases(specs, snapshot, runtime, worker_commit_sha):
         if len(comments) != 2:
             raise PilotFailure("W1 did not produce exactly STARTED and terminal in-memory comments")
         final_comment = comments[-1]["body"]
+        if outcome != "COMPLETED":
+            safe_headings = [
+                line[:120] for line in final_comment.splitlines()[:6]
+                if line.startswith("SFRA ") or line.startswith("<!-- SFRA")
+            ]
+            raise PilotFailure(
+                "W1 in-memory " + operation + " outcome was " + str(outcome)
+                + "; safe headings=" + repr(safe_headings)
+            )
         status = extract_json_section(final_comment, "SFRA transport status v2")
         projection = extract_json_section(final_comment, "SFRA source content v1")
         if outcome != "COMPLETED" or status.get("transport_status") != "COMPLETED":
