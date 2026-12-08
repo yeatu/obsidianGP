@@ -41,6 +41,7 @@ jobs:
           persist-credentials: false
           sparse-checkout: |
             GPT/Нейросеть/Проекты/Исполнитель 1/Сессия 1/Реализация
+            .github/workflows/sfra-stage-b-tests.yml
           sparse-checkout-cone-mode: true
       - name: Assert production Vault and state are excluded
         shell: bash
