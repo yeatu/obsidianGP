@@ -134,7 +134,6 @@ def _validate_database_node_id_strategy(
 
             base_ids: dict[int, str] = {}
             stored_ids: dict[int, str] = {}
-            parent_by_pk: dict[int, int | None] = {}
             children_by_parent: dict[int | None, list[int]] = defaultdict(list)
             node_count_by_base_id: dict[str, int] = defaultdict(int)
 
@@ -148,12 +147,20 @@ def _validate_database_node_id_strategy(
                 spans = row[6:12]
                 raw_text = row[12]
                 stored_hash = row[13]
-                if not all(isinstance(value, str) and value for value in (
-                    node_id, source_path, node_type, heading_json, raw_text, stored_hash
-                )):
+                if (
+                    not all(isinstance(value, str) for value in (
+                        node_id, source_path, node_type, heading_json, raw_text, stored_hash
+                    ))
+                    or not all(value for value in (
+                        node_id, source_path, node_type, heading_json, stored_hash
+                    ))
+                ):
                     raise StateError("SQLite structural node source-address fields are malformed")
                 if _SOURCE_ADDRESS_NODE_ID_RE.fullmatch(node_id) is None:
-                    raise StateError("SQLite structural node ID has an invalid source-address format")
+                    raise StateError(
+                        "SQLite structural_nodes.node_id does not match manifest Node ID strategy: "
+                        "invalid source-address format"
+                    )
                 try:
                     heading_path = json.loads(heading_json)
                 except (TypeError, json.JSONDecodeError) as exc:
@@ -179,7 +186,6 @@ def _validate_database_node_id_strategy(
                 base_id = deterministic_node_id(source_identity, node)
                 base_ids[node_pk] = base_id
                 stored_ids[node_pk] = node_id
-                parent_by_pk[node_pk] = parent_pk
                 children_by_parent[parent_pk].append(node_pk)
                 node_count_by_base_id[base_id] += 1
 
