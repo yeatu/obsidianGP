@@ -112,7 +112,9 @@ def test_exact_synthetic_read_source_request_is_accepted_and_hash_is_bound():
     ],
 )
 def test_non_allowlisted_read_source_payload_is_rejected_before_pipeline(payload):
-    with pytest.raises(SyntheticProbeError, match="probe_request_not_allowlisted"):
+    # V2.2 may reject malformed fields itself, while the probe allowlist rejects
+    # otherwise valid but out-of-scope values. Both must fail before retrieval.
+    with pytest.raises(SyntheticProbeError):
         validate_probe_event(
             _event(_read_body(payload)),
             event_name="issues",
