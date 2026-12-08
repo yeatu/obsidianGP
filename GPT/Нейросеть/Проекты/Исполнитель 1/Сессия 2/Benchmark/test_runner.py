@@ -457,3 +457,96 @@ def test_e2_hit_and_explicit_scope_reads_do_not_inflate_fallback_rate():
     assert reader.dependency_source_reads == 0
     assert runner._fallback_rate(reader.dependency_source_reads, 2) == 0.0
 
+
+
+def test_gq015_e1_derived_runtime_reaches_b1_dependency_resolver(tmp_path):
+    from sfra_context_builder import ContextBuilder, TiktokenCounter, parse_search_request
+    from sfra_context_integrations.pipeline import ContextIntegrationPipeline
+    from sfra_context_integrations.search_adapter import E2SearchAdapter
+    from sfra_context_integrations.snapshot import bind_pinned_snapshot
+    from sfra_context_integrations.source_reader import E1SourceReader
+    from sfra_search.runtime import search_structural_database
+
+    corpus, _ = runner.validate_corpus(
+        runner.CORPUS_DIR / "corpus.v1.json",
+        runner.CORPUS_DIR / "gold-case.schema.json",
+    )
+    case = next(item for item in corpus["cases"] if item["id"] == "gq-015-unresolved-dependency")
+    fixture = runner._create_disposable_repositories(corpus, tmp_path)
+    e1 = fixture["e1"]
+    pinned = bind_pinned_snapshot(
+        sidecar_root=fixture["sidecar_root"],
+        vault_git_root=fixture["vault_git"],
+        vault_root=fixture["vault_root"],
+        state_verifier=e1.verify_state_directory,
+        expected_repository="yeatu/obsidianGP",
+        expected_sidecar_branch="sfra-state",
+    )
+    launch_id = fixture["gold_to_e1"]["launch_z9"]
+    valve_id = fixture["gold_to_e1"]["valve_k2"]
+    sensor_id = fixture["gold_to_e1"]["sensor_d5"]
+
+    raw_runtime = search_structural_database(
+        fixture["database_path"],
+        case["query"],
+        entities=(),
+        limit=100,
+        entity_config=None,
+    )
+    raw_hit_ids = {
+        item["node_id"] for item in raw_runtime["search"]["results"]
+    }
+    assert launch_id in raw_hit_ids, (
+        "E1-derived E2 runtime omitted the mapped dependency root; "
+        f"raw_hit_ids={sorted(raw_hit_ids)}"
+    )
+
+    counter = TiktokenCounter("o200k_base")
+    counted_api = runner.CountingSourceAPI(e1)
+    source_reader = runner.CountingSourceReader(E1SourceReader(counted_api, pinned, counter))
+    adapter = E2SearchAdapter(
+        pinned,
+        source_reader,
+        search_call=search_structural_database,
+        search_limit=100,
+    )
+    resolver = runner.ScenarioResolver(source_reader, {sensor_id})
+    pipeline = ContextIntegrationPipeline(
+        pinned_snapshot=pinned,
+        search_adapter=adapter,
+        context_builder=ContextBuilder(counter),
+        source_reader=source_reader,
+        dependency_resolver=resolver,
+    )
+
+    counted_api.reset()
+    source_reader.reset()
+    result = pipeline.run(parse_search_request({
+        "query": case["query"],
+        "budget_tokens": 10000,
+    }))
+    accepted_ids = {item.node_id for item in result.search.batch.candidates}
+    diagnostic_codes = [
+        item.get("code") for item in result.search.diagnostics
+    ]
+
+    assert launch_id in accepted_ids, (
+        "E3 rejected the E1-derived E2 locator before B1; "
+        f"raw_hit_ids={sorted(raw_hit_ids)}, "
+        f"accepted_candidate_ids={sorted(accepted_ids)}, "
+        f"diagnostic_codes={diagnostic_codes}"
+    )
+    launch = next(item for item in result.search.batch.candidates if item.node_id == launch_id)
+    assert launch.required_with == (valve_id,)
+
+    assert source_reader.dependency_resolutions > 0
+    assert source_reader.dependency_source_reads > 0
+    assert result.context_pack["status"] == "partial"
+    assert any(
+        item.get("reason") == "unresolved_required_dependency"
+        for item in result.context_pack.get("Deferred", [])
+    )
+    assert any(
+        item.get("code") == "unresolved_required_dependency"
+        for item in result.context_pack.get("Diagnostics", [])
+    )
