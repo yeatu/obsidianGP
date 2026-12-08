@@ -205,3 +205,35 @@ def test_unknown_canonical_lowercase_status_fails_closed_even_with_legacy_key_ab
 
     assert projected.business_status == "unknown"
     assert SECRET_TITLE not in json.dumps(projected.to_mapping())
+
+
+def test_v2_projector_maps_v3_only_status_and_codes_to_frozen_allowlist() -> None:
+    result = ContextIntegrationResult(
+        snapshot=SNAPSHOT,
+        search=SimpleNamespace(
+            batch=SimpleNamespace(inspected_count=5, candidates=()),
+            diagnostics=(
+                {"code": "retrieval_partial", "message": SECRET_TEXT},
+                {"code": "source_reader_error", "message": SECRET_TEXT},
+            ),
+        ),
+        context_pack={
+            "status": "integrity_warning",
+            "Included": [],
+            "Deferred": [],
+            "Coverage": {"covered": 0, "uncovered": 1},
+            "Diagnostics": [
+                {"code": "budget_limited", "message": SECRET_TEXT},
+                {"code": "search_result_truncated", "message": SECRET_TEXT},
+            ],
+        },
+        source_reads=(),
+    )
+
+    projected = SafeResultProjector().project_v2("search_vault", result)
+    mapping = projected.to_mapping()
+
+    assert mapping["business_status"] == "unknown"
+    assert mapping["diagnostic_codes"] == ["budget_limited", "retrieval_partial"]
+    assert mapping["counts"]["inspected"] == 5
+    assert SECRET_TEXT not in json.dumps(mapping)
