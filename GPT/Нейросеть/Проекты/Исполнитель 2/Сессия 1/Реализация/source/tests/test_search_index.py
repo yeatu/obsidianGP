@@ -914,6 +914,11 @@ def test_partial_fallback_groups_root_sections_with_the_same_explicit_heading_pa
     ]
     index.import_nodes([launch, valve, sensor, unrelated, *noise])
 
+    launch_hits = {item["node_id"] for item in results(index, "запуск")}
+    sensor_hits = {item["node_id"] for item in results(index, "датчик")}
+    assert "launch_z9" in launch_hits, f"launch-only candidate ids: {sorted(launch_hits)}"
+    assert "valve_k2" in sensor_hits, f"sensor-only candidate ids: {sorted(sensor_hits)}"
+
     found = {item["node_id"] for item in results(
         index, "запуск Z-9 при недоступном датчике D-5"
     )}
