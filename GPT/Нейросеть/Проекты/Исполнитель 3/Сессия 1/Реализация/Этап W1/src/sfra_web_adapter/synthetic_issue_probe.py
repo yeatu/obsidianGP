@@ -786,10 +786,11 @@ def run_probe(environ: Mapping[str, str]) -> dict[str, object]:
                 raise SyntheticProbeError("source_text_leaked_into_summary")
         if content_projection.get("items") != expected_content_items:
             raise SyntheticProbeError("content_projection_item_count_mismatch")
-        if content_projection.get("node_ids") != sorted(
+        expected_projection_node_ids = (
             [item.node_id for item in candidates if item.node_id in included_ids]
             if parsed.operation == "search_vault" else [PROBE_READ_NODE_ID]
-        ):
+        )
+        if content_projection.get("node_ids") != sorted(expected_projection_node_ids):
             raise SyntheticProbeError("content_projection_node_inventory_mismatch")
 
         report = {
