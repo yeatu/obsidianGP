@@ -27,10 +27,27 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
-      - name: Check out repository source only
+      - name: Check out SFRA packages and synthetic fixtures only
         uses: actions/checkout@v4
         with:
           persist-credentials: false
+          sparse-checkout: |
+            .github/workflows
+            GPT/Нейросеть/Проекты/Исполнитель 1/Сессия 1/Реализация
+            GPT/Нейросеть/Проекты/Исполнитель 2/Сессия 1/Реализация/source
+            GPT/Нейросеть/Проекты/Исполнитель 3/Сессия 1/Реализация/Этап Б1
+            GPT/Нейросеть/Проекты/Исполнитель 3/Сессия 1/Реализация/Этап В1
+            GPT/Нейросеть/Проекты/Исполнитель 3/Сессия 1/Реализация/Этап В2.2
+          sparse-checkout-cone-mode: true
+      - name: Assert production Vault and state are excluded
+        shell: bash
+        run: |
+          set -euo pipefail
+          test ! -e "ГП"
+          test ! -e "sfra-state"
+          sparse_paths="$(git sparse-checkout list)"
+          ! printf '%s\n' "$sparse_paths" | grep -Eq '(^|/)(ГП|sfra-state)(/|$)'
+          echo "PRODUCTION_SOURCE_AND_STATE=EXCLUDED"
 
       - name: Set up Python 3.11
         uses: actions/setup-python@v5
