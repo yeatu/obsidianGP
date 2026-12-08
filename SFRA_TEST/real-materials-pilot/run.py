@@ -59,9 +59,12 @@ def make_runtime(snapshot):
     return reader, adapter, SearchVaultService(pipeline), SourceReadRequest
 
 
-def find_candidate(adapter, request, expected_path):
-    candidates = adapter.search(request).batch.candidates
-    match = next((item for item in candidates if item.source_path == expected_path), None)
+def find_candidate(search_result, expected_path):
+    candidates = search_result.batch.candidates
+    match = next(
+        (item for item in candidates if item.source_path == expected_path),
+        None,
+    )
     if match is None:
         observed = [item.source_path for item in candidates[:10]]
         raise PilotFailure(
@@ -73,14 +76,20 @@ def find_candidate(adapter, request, expected_path):
 def run_case(spec, snapshot, runtime, second_runtime):
     from sfra_context_builder import parse_search_request
 
-    reader, adapter, service, SourceReadRequest = runtime
-    _, adapter2, _, _ = second_runtime
+    reader, _, service, _ = runtime
+    reader2, _, _, _ = second_runtime
     request = parse_search_request({
         "query": spec["query"],
         "task": "SFRA real-materials pilot " + spec["label"],
         "budget_tokens": 6000,
     })
-    candidate, count = find_candidate(adapter, request, spec["expected_path"])
+
+    # One pipeline call supplies both E2 candidates and the B1 Context Pack.
+    # Exact E1 source reads below use the same pinned E3 reader directly, and
+    # the second fresh index verifies the same logical ID without a duplicate
+    # repeat search over the full corpus.
+    integrated = service.search(request)
+    candidate, count = find_candidate(integrated.search, spec["expected_path"])
 
     address = reader.resolve_current_node(candidate.node_id, snapshot.ref)
     if address.get("status") != "ok":
@@ -107,35 +116,24 @@ def run_case(spec, snapshot, runtime, second_runtime):
     if sha256_text(document["raw_text"]) != candidate.document_hash:
         raise PilotFailure(spec["label"] + ": document hash verification failed")
 
-    integrated = service.search(
-        request,
-        source_reads=(SourceReadRequest(
-            node_id=candidate.node_id,
-            expected_hash=candidate.content_hash,
-            scope="node",
-        ),),
+    second_address = reader2.resolve_current_node(candidate.node_id, second_runtime[0].pinned_snapshot.ref)
+    stable = (
+        second_address.get("status") == "ok"
+        and second_address.get("address", {}).get("content_hash") == candidate.content_hash
+        and second_address.get("address", {}).get("source_path") == candidate.source_path
     )
-    if not integrated.source_reads or integrated.source_reads[0].get("status") != "ok":
-        raise PilotFailure(spec["label"] + ": E3 pipeline source read failed")
+    if not stable:
+        raise PilotFailure(spec["label"] + ": Node ID changed across independent full-corpus builds")
+
     pack = integrated.context_pack
     if pack.get("status") not in {"ok", "budget_limited"}:
         raise PilotFailure(spec["label"] + ": unexpected B1 Context Pack status")
-
-    fresh, fresh_count = find_candidate(adapter2, request, spec["expected_path"])
-    stable = (
-        candidate.node_id == fresh.node_id
-        and candidate.content_hash == fresh.content_hash
-        and candidate.source_path == fresh.source_path
-    )
-    if not stable:
-        raise PilotFailure(spec["label"] + ": Node ID changed after a fresh index build")
 
     return {
         "case": spec["label"],
         "query": spec["query"],
         "matched_path": candidate.source_path,
         "candidate_count": count,
-        "fresh_candidate_count": fresh_count,
         "node_id": candidate.node_id,
         "content_hash": candidate.content_hash,
         "document_hash": candidate.document_hash,
@@ -146,7 +144,6 @@ def run_case(spec, snapshot, runtime, second_runtime):
         "document_bytes": len(document["raw_text"].encode("utf-8")),
         "node_hash_verified": True,
         "document_hash_verified": True,
-        "pipeline_read_status": integrated.source_reads[0]["status"],
         "context_pack_status": pack["status"],
         "included": len(pack.get("Included", [])),
         "deferred": len(pack.get("Deferred", [])),
