@@ -275,3 +275,14 @@ def test_content_projection_rejects_tampered_source_hash_and_duplicate_node_ids(
             expected_snapshot_id="synthetic-snapshot-id",
             expected_source_commit_sha="c" * 40,
         )
+
+
+def test_content_projection_rejects_text_outside_the_bounded_block():
+    comment = _content_comment()
+    altered = dict(comment, body=comment["body"] + "\nextra unverified text")
+    with pytest.raises(SyntheticProbeError, match="content_projection_trailing_text"):
+        _validate_source_content_comment(
+            altered,
+            expected_snapshot_id="synthetic-snapshot-id",
+            expected_source_commit_sha="c" * 40,
+        )
