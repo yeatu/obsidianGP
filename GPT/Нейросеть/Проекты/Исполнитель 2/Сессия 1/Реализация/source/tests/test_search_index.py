@@ -809,3 +809,19 @@ def test_mixed_numeric_query_keeps_root_first_without_complete_sibling_coverage(
     assert "incomplete_crown" in found_ids
     assert "incomplete_decoy" not in found_ids
     assert "broad_document_fallback" not in found[0]["match_reasons"]
+
+
+
+def test_mixed_numeric_query_keeps_document_root_with_one_local_lexical_anchor(index):
+    root = node(
+        "single_anchor_root",
+        "synthetic/retrieval/Магическая реформа 1944.md",
+        "Реформа описана в отдельном документе.",
+    )
+    root["node_type"] = "document"
+    index.import_nodes([root])
+
+    found = results(index, "реформа полномочия 1944")
+
+    assert [item["node_id"] for item in found] == ["single_anchor_root"]
+    assert "exact_number:1944" in found[0]["match_reasons"]
