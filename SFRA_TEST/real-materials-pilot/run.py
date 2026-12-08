@@ -416,6 +416,7 @@ def run_w1_offline_cases(specs, snapshot, runtime, second_runtime, worker_commit
         results.append({
             "case": spec["label"],
             "target_path": spec["expected_path"],
+            "matched_path": candidate.source_path,
             "search_outcome": "COMPLETED",
             "search_candidate_count": candidate_count,
             "target_path_in_b1_included": bool(target_included),
