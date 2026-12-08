@@ -523,6 +523,9 @@ def run_probe(environ: Mapping[str, str]) -> dict[str, object]:
                 and previous.get("request_body_sha256") == request_digest
                 and previous.get("issue_number") == issue_number
                 and previous.get("status") == "SUCCESS"
+                and previous.get("source_content_published") is True
+                and type(previous.get("content_projection_items")) is int
+                and previous.get("content_projection_items", 0) >= 1
             ):
                 print("SFRA_SYNTHETIC_PROBE=ALREADY_COMPLETED")
                 return dict(previous)
