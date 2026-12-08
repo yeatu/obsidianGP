@@ -223,10 +223,18 @@ SQLite, sidecars, manifests and provider data.
 
 The request body is parsed twice: the webhook metadata/body are bound by W1's
 event parser, then V2.2 `IssueRequestParser` validates the exact UTF-8 bytes
-and `sha256` digest. Only one `sfra.issue.v1` request is accepted:
-`search_vault`, exact query `dragon treaty`, `budget_tokens=1200`. Every
-other query, operation, protocol, budget or extra payload field is rejected
-before the synthetic retrieval pipeline is invoked.
+and `sha256` digest. Only two exact `sfra.issue.v1` request shapes are
+accepted:
+
+- `search_vault`: exact query `dragon treaty`, `budget_tokens=1200`.
+- `read_source`: exact synthetic Node ID
+  `node_3d23649276a20f0f8b516fbffd50fc913a3de102e129c4b5c53441540eb74a4a`,
+  expected Content Hash
+  `sha256:6fba531d2819689d7ccdce123d216b86efe1ec27e4dc17aea576dbc99ee48fc3`,
+  `scope=node`, `budget_tokens=1200`.
+
+Every other query, Node ID, hash, scope, operation, protocol, budget or extra
+payload field is rejected before the synthetic application path is invoked.
 
 For the accepted request the runner creates a disposable local Git source
 repository containing one synthetic Markdown note, builds E1 SQLite with
@@ -252,7 +260,7 @@ item, 36 KiB total source text, 48 KiB serialized projection, plus the
 source data. Over-budget content is omitted as a whole rather than truncated.
 
 The normal V2.2 status JSON and the separate aggregate
-`SFRA synthetic Issue probe v1` SUCCESS summary remain content-free. The
+`SFRA synthetic Issue probe v2` SUCCESS summary remain content-free. The
 summary contains only request/body digest, code/run/source snapshot identities,
 candidate/inclusion/content-projection counts and safety booleans. The runner
 reads the exact content block and summary back from the originating Issue,
@@ -270,7 +278,19 @@ must leave its admission/worker jobs skipped.
 This lane proves a connected GitHub Issue → Actions → strict W1 request
 validation → real E1/E2/E3/B1/V2.2 services over disposable synthetic data →
 a snapshot-bound, bounded source-content block and aggregate status in the
-originating Issue → authenticated readback. It does not process the
-production Vault, activate the production worker, or establish final LLM
-natural-language answer quality. The production HOLD in #483 remains
-unchanged.
+originating Issue → authenticated readback for both base operations.
+
+For `read_source`, a separate Issue/run rebuilds the same synthetic Git source
+and E1/E3 index under a new physical snapshot. It resolves the same logical
+Node ID and exact Content Hash as the earlier search Issue, then publishes
+one `role=target` fragment bound to the new Snapshot ID/source commit. The
+runner explicitly rejects reuse of the previous physical source commit or
+snapshot identity. This proves cross-run logical identity and exact-hash
+reading, not merely a repeat read from the previous SQLite database.
+
+The aggregate status uses `sfra.synthetic.issue-probe.v2` and records the
+operation, fixed read target (for `read_source`), body digest, worker/run and
+synthetic snapshot identities, and aggregate projection counts/bytes; it
+never contains source excerpts. It does not process the production Vault,
+activate the production worker, or establish final LLM natural-language
+answer quality. The production HOLD in #483 remains unchanged.
