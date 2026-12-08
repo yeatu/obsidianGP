@@ -355,6 +355,49 @@ def test_read_source_projection_requires_exact_target_identity_and_role(
         )
 
 
+
+def test_read_source_projection_rejects_wrong_hash_and_line_span():
+    raw = (
+        "The dragon treaty establishes an archive limit of twelve silver tokens per request.\n"
+        "The training exception allows fourteen tokens during exercise.\n"
+    )
+    wrong_hash = _content_comment(
+        raw_text=raw + " altered\n",
+        operation="read_source",
+        node_id=PROBE_READ_NODE_ID,
+        role="target",
+        line_start=5,
+        line_end=7,
+    )
+    with pytest.raises(SyntheticProbeError, match="content_projection_read_target_mismatch"):
+        _validate_source_content_comment(
+            wrong_hash,
+            expected_snapshot_id="synthetic-snapshot-id",
+            expected_source_commit_sha="c" * 40,
+            expected_operation="read_source",
+            expected_node_id=PROBE_READ_NODE_ID,
+            expected_content_hash=PROBE_READ_CONTENT_HASH,
+        )
+
+    wrong_span = _content_comment(
+        raw_text=raw,
+        operation="read_source",
+        node_id=PROBE_READ_NODE_ID,
+        role="target",
+        line_start=4,
+        line_end=5,
+    )
+    with pytest.raises(SyntheticProbeError, match="content_projection_read_span_mismatch"):
+        _validate_source_content_comment(
+            wrong_span,
+            expected_snapshot_id="synthetic-snapshot-id",
+            expected_source_commit_sha="c" * 40,
+            expected_operation="read_source",
+            expected_node_id=PROBE_READ_NODE_ID,
+            expected_content_hash=PROBE_READ_CONTENT_HASH,
+        )
+
+
 @pytest.mark.parametrize(
     "comment, snapshot_id, commit_sha, code",
     [
