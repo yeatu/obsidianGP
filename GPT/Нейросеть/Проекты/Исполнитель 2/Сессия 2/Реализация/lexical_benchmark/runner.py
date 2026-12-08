@@ -21,7 +21,7 @@ def build_nodes(documents):
             "node_id": doc["node_id"],
             "source_path": doc["source_path"],
             "node_type": doc.get("node_type", "section"),
-            "parent_node_id": None,
+            "parent_node_id": doc.get("parent_node_id"),
             "heading_path": doc.get("heading_path", []),
             "line_start": 1,
             "line_end": max(1, raw.count("\n") + 1),
@@ -146,6 +146,20 @@ def render_markdown(report):
             f"{'yes' if item['stable_order'] else 'no'} | {item['status']} |"
         )
     lines.extend([
+        "", "## Candidate evidence", "",
+        "| Case | Node ID | Source path | Node type | Heading | Match reasons | Tier | BM25 |",
+        "|---|---|---|---|---|---|---:|---:|",
+    ])
+    for item in report["cases"]:
+        for hit in item["hits"]:
+            heading = " / ".join(hit.get("heading_path", [])) or "(root)"
+            reasons = ", ".join(hit.get("match_reasons", []))
+            lines.append(
+                f"| {item['id']} | {hit['node_id']} | {hit.get('source_path', '')} | "
+                f"{hit.get('node_type', '')} | {heading} | {reasons} | "
+                f"{hit['tier']} | {hit['bm25']:.6f} |"
+            )
+    lines.extend([
         "", "## Interpretation and limitations", "",
         "- Corpus is synthetic; no real Vault excerpts, note names or source paths are included.",
         "- Gated cases verify retrieval contracts, deterministic order, unique results and empty-query behavior.",
@@ -183,6 +197,10 @@ def run(corpus_path, repeats, expected_engine):
                     response = index.search(case["query"], limit=int(case.get("limit", 20)))
                     hits = [{
                         "node_id": hit["node_id"],
+                        "source_path": hit["source_path"],
+                        "node_type": hit["node_type"],
+                        "heading_path": hit["heading_path"],
+                        "match_reasons": hit["match_reasons"],
                         "tier": hit["relevance"]["tier"],
                         "bm25": hit["relevance"]["bm25"],
                         "match_type": hit["match_type"],
