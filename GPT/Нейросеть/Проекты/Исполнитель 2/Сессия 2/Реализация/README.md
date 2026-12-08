@@ -37,6 +37,7 @@ The first successful baseline on Python 3.13.18, SQLite 3.46.1 and pymorphy3 2.0
 
 The phrase case also surfaced a known precision limitation: a near-miss document containing the same query words in a different order is returned after the exact phrase hit. The partial OR fallback also returns an additional lower-relevance candidate. These findings are retained as historical evidence.
 
-## Structural granularity diagnostic v1.1.0
-The new case deliberately places all query terms in a broad document root while splitting the more specific evidence across two sibling sections. It records the current candidate set and ranking; it is diagnostic-only until the expected selection behaviour is formally established. A separate root-only case ensures that the system still returns a full document when no focused descendants exist.
+## Structural granularity regression v1.2.0
+The mixed exact-number + lexical case now verifies that a complete sibling-section group is ranked ahead of a broad document root when the sibling sections collectively cover the lexical query. A one-token section admitted only by a shared path number is forbidden. The root-only case remains a control, and a separate unit test verifies that an incomplete sibling group does not demote the root.
+E2 now distinguishes number matches from path/title metadata versus number matches in the node text/heading. For path-only number matches, multi-token queries require at least two distinct local lexical terms. When two or more direct child sections each contain local evidence and their union covers the lexical query, they are marked as a focused structural group and sorted before the document root; the root remains as a later fallback. Existing direct text+number and number-only title/heading lookup contracts are preserved.
 The canonical E2→E3→B1 gold corpus #42 (v1.0.0) is not modified.
