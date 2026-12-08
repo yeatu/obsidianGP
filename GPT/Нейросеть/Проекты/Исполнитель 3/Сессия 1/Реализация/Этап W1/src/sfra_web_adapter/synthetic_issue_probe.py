@@ -47,6 +47,8 @@ PROBE_TITLE_PREFIX = "[SFRA] [SYNTHETIC-TEST]"
 PROBE_QUERY = "dragon treaty"
 PROBE_READ_NODE_ID = "node_3d23649276a20f0f8b516fbffd50fc913a3de102e129c4b5c53441540eb74a4a"
 PROBE_READ_CONTENT_HASH = "sha256:6fba531d2819689d7ccdce123d216b86efe1ec27e4dc17aea576dbc99ee48fc3"
+PREVIOUS_PROBE_SOURCE_COMMIT_SHA = "dd9c6cbdc19073f9d12c9c5d08738e6f24672a2c"
+PREVIOUS_PROBE_SNAPSHOT_ID = "dd9c6cbdc19073f9d12c9c5d08738e6f24672a2c:768827fb41158227b0bce311a7dd1b6efe33e820:sha256:aefc927ca5afe53e1e3c6fa3fb7da36764fd76c16923da3ef0255d8282fcf0be"
 SYNTHETIC_REPOSITORY = "synthetic/sfra-issue-probe"
 SOURCE_IDENTITY = "synthetic:sfra-issue-probe:v1"
 SOURCE_PATH = "synthetic/dragon-treaty.md"
@@ -625,6 +627,11 @@ def run_probe(environ: Mapping[str, str]) -> dict[str, object]:
         snapshot, source_git, source_root, sidecar_root, fixture_hash = _build_synthetic_snapshot(
             workspace, run_id
         )
+        if parsed.operation == "read_source" and (
+            snapshot.ref.vault_commit_sha == PREVIOUS_PROBE_SOURCE_COMMIT_SHA
+            or snapshot.ref.snapshot_id == PREVIOUS_PROBE_SNAPSHOT_ID
+        ):
+            raise SyntheticProbeError("read_source_snapshot_was_not_fresh")
         search_capture, read_capture = _build_pipeline(snapshot)
         issue_reader = GitHubIssueReader(client)
         status_store = GitHubCommentStatusStore(client)
@@ -723,6 +730,9 @@ def run_probe(environ: Mapping[str, str]) -> dict[str, object]:
                 or fragment.node_id != PROBE_READ_NODE_ID
                 or fragment.source_path != SOURCE_PATH
                 or fragment.content_hash != PROBE_READ_CONTENT_HASH
+                or not isinstance(fragment.attributes, Mapping)
+                or fragment.attributes.get("line_start") != 5
+                or fragment.attributes.get("line_end") != 6
                 or not isinstance(fragment.raw_text, str)
                 or "sha256:" + hashlib.sha256(fragment.raw_text.encode("utf-8")).hexdigest()
                 != PROBE_READ_CONTENT_HASH
