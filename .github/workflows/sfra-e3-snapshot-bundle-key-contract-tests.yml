@@ -10,7 +10,7 @@ on:
       - "GPT/Нейросеть/Проекты/Исполнитель 3/Сессия 1/Реализация/Этап В1/CLOUD_SNAPSHOT_BUNDLE.md"
       - ".github/workflows/sfra-e3-snapshot-bundle-key-contract-tests.yml"
   pull_request:
-    branches: ["executor-3/issue-119-snapshot-bundle"]
+    branches: ["executor-3/issue-119-snapshot-bundle", "main"]
     paths:
       - "GPT/Нейросеть/Проекты/Исполнитель 3/Сессия 1/Реализация/Этап В1/src/sfra_context_integrations/cloud_snapshot_bundle.py"
       - "GPT/Нейросеть/Проекты/Исполнитель 3/Сессия 1/Реализация/Этап В1/tests/test_cloud_snapshot_bundle.py"
