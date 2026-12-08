@@ -45,7 +45,7 @@ resolve_node(node_id: str, snapshot: SnapshotIdentity) -> Mapping | None
 
 ## Приоритет структурных групп
 
-Если E2 помечает кандидата причиной `focused_structural_group`, B1 ставит такие кандидаты перед обычными результатами до сравнения tier/BM25. Это уже рассчитанный E2 group-level сигнал: он означает, что набор sibling sections вместе покрывает лексическую часть запроса. Внутри focused и обычного классов сохраняется прежняя детерминированная сортировка по tier/BM25/original_order/node_id. Required-preservation groups, как и прежде, обрабатываются раньше всех normal candidates. Схема SearchBatch и публичные поля не меняются.
+Если E2 помечает кандидата причиной `focused_structural_group`, B1 ставит такие кандидаты перед обычными результатами до сравнения tier/BM25. Это уже рассчитанный E2 group-level сигнал: он означает, что набор sibling sections вместе покрывает лексическую часть запроса. Внутри focused и обычного классов сохраняется прежняя детерминированная сортировка по tier/BM25/original_order/node_id. Required-preservation groups, как и прежде, обрабатываются раньше всех normal candidates. Схема SearchBatch и публичные поля не меняются. Комбинированная валидация E2→B1 выполняется на синтетических кандидатах; real-materials workflow ограничен единственным owner-authorized PR #505.
 
 ## Границы Б1
 
