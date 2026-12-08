@@ -372,13 +372,14 @@ def run_w1_offline_cases(specs, snapshot, runtime, second_runtime, worker_commit
                 + "; result_type=" + result_type
                 + "; projector_error_type=" + str(projector_error_type)
             )
+        status_mapping = status.to_mapping()
         expected_heading = "SFRA transport status v" + str(status.status_schema_version)
         if expected_heading not in final_comment:
             raise PilotFailure("W1 terminal comment omitted its typed status heading")
         projection = extract_json_section(final_comment, "SFRA source content v1")
-        if outcome != "COMPLETED" or status.get("transport_status") != "COMPLETED":
+        if outcome != "COMPLETED" or status_mapping.get("transport_status") != "COMPLETED":
             raise PilotFailure("W1 real-materials operation did not complete")
-        if status.get("result", {}).get("operation") != operation:
+        if status_mapping.get("result", {}).get("operation") != operation:
             raise PilotFailure("W1 transport status operation does not match the request")
         if len(final_comment.encode("utf-8")) > 60 * 1024:
             raise PilotFailure("W1 in-memory comment exceeded the 60 KiB limit")
