@@ -24,7 +24,12 @@ from .models import (
 )
 from .parser import IssueRequestParser
 from .projector import SafeProjectionError, SafeResultProjector
-from .status import TransportStatusV2, TransportStatusV3
+from .status import (
+    TransportStatusV2,
+    TransportStatusV3,
+    _BUSINESS_STATUSES as _V2_BUSINESS_STATUSES,
+    _DIAGNOSTICS as _V2_DIAGNOSTIC_CODES,
+)
 
 _GIT_SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 
@@ -153,7 +158,28 @@ class IssueWorkerCore:
                     require_cloud_query_handle(snapshot, consumer="IssueWorkerCore result projection")
                 except Exception as exc:
                     raise _SnapshotIdentityMismatch from exc
-            safe_result = self._projector.project(request.operation, business_result)
+            if is_v2:
+                safe_result = self._projector.project(request.operation, business_result)
+            else:
+                legacy_projector = getattr(self._projector, "project_v2", None)
+                if callable(legacy_projector):
+                    safe_result = legacy_projector(request.operation, business_result)
+                else:
+                    # Preserve injected projectors implementing the original
+                    # two-argument protocol. The result is still bounded below.
+                    safe_result = self._projector.project(request.operation, business_result)
+            safe_result_mapping = safe_result.to_mapping()
+            if not is_v2:
+                # TransportStatusV2 has deliberately frozen business-status
+                # and diagnostic allowlists. Current B1 may report additive
+                # V3 values, so map unsupported statuses to "unknown" and
+                # omit V3-only diagnostics without changing search/read data.
+                if safe_result_mapping["business_status"] not in _V2_BUSINESS_STATUSES:
+                    safe_result_mapping["business_status"] = "unknown"
+                safe_result_mapping["diagnostic_codes"] = [
+                    code for code in safe_result_mapping["diagnostic_codes"]
+                    if code in _V2_DIAGNOSTIC_CODES
+                ]
             if is_v2:
                 status: TransportStatusV2 | TransportStatusV3 = TransportStatusV3(
                     status_schema_version=3,
@@ -165,7 +191,7 @@ class IssueWorkerCore:
                     worker_commit_sha=worker_commit_sha,
                     snapshot_schema_version=2,
                     snapshot_id=request.snapshot_id,
-                    result=MappingProxyType(safe_result.to_mapping()),
+                    result=MappingProxyType(safe_result_mapping),
                 )
             else:
                 status = TransportStatusV2(
@@ -176,7 +202,7 @@ class IssueWorkerCore:
                     transport_status="COMPLETED",
                     request_body_sha256=request.request_body_sha256,
                     worker_commit_sha=worker_commit_sha,
-                    result=MappingProxyType(safe_result.to_mapping()),
+                    result=MappingProxyType(safe_result_mapping),
                 )
         except _SnapshotIdentityMismatch:
             if is_v2:

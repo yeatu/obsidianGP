@@ -19,6 +19,7 @@ from .identity import (
     build_match_plan,
     content_hash,
     deterministic_node_id,
+    source_address_node_ids,
 )
 from .indexer import IndexResult, get_database_summary, index_vault, read_markdown_file
 from .lookup import (
@@ -86,6 +87,7 @@ __all__ = [
     "build_match_plan",
     "content_hash",
     "deterministic_node_id",
+    "source_address_node_ids",
     "get_database_summary",
     "ParsedDocument",
     "Passage",

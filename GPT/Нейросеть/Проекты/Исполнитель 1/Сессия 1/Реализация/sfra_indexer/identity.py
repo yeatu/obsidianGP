@@ -26,9 +26,10 @@ def deterministic_node_id(source_identity: str, node: StructuralNode) -> str:
 
     The namespace identifies the logical repository/ref/source root. The
     relative path, structural type/heading path, exact source span and content
-    hash distinguish nodes. The mutable Git commit and ancestor IDs are
-    deliberately excluded: edits elsewhere in the same document do not
-    renumber an unchanged source slice.
+    hash form the base address. The mutable Git commit and ancestor IDs are
+    deliberately excluded here. source_address_node_ids() retains this base
+    ID for unique addresses and adds a structural-path discriminator only
+    when multiple nodes share the same base address.
     """
     if (
         not isinstance(source_identity, str)
@@ -84,6 +85,125 @@ def deterministic_node_id(source_identity: str, node: StructuralNode) -> str:
         sort_keys=True,
     )
     return "node_" + hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+def source_address_collision_node_id(
+    source_identity: str,
+    base_node_id: str,
+    structural_path: tuple[tuple[str, int], ...],
+) -> str:
+    """Disambiguate one repeated base address using its structural tree path."""
+    if not isinstance(base_node_id, str) or not base_node_id.startswith("node_"):
+        raise ValueError("base_node_id must be a source-address Node ID")
+    if not isinstance(structural_path, tuple) or not structural_path:
+        raise ValueError("structural_path must be a non-empty tuple")
+    normalized_path: list[dict[str, Any]] = []
+    for item in structural_path:
+        if (
+            not isinstance(item, tuple)
+            or len(item) != 2
+            or not isinstance(item[0], str)
+            or not item[0].startswith("node_")
+            or isinstance(item[1], bool)
+            or not isinstance(item[1], int)
+            or item[1] < 0
+        ):
+            raise ValueError("structural_path entries must be (Node ID, non-negative ordinal)")
+        normalized_path.append({
+            "base_node_id": item[0],
+            "same_address_sibling": item[1],
+        })
+    collision_address = {
+        "strategy": "source-address-v1-collision-v1",
+        "source_identity": source_identity,
+        "base_node_id": base_node_id,
+        "structural_path": normalized_path,
+    }
+    canonical = json.dumps(
+        collision_address,
+        ensure_ascii=False,
+        separators=(",", ":"),
+        sort_keys=True,
+    )
+    return "node_" + hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def source_address_node_ids(
+    source_identity: str,
+    document: ParsedDocument,
+) -> dict[str, str]:
+    """Return deterministic Node IDs, disambiguating repeated structural addresses.
+
+    Most nodes retain the original source-address-v1 hash unchanged. If two
+    structural nodes have the same path/type/heading/span/content address,
+    only those colliding nodes receive a second-level hash that includes their
+    structural ancestry and their ordinal among siblings with the same base
+    address. Ancestor ordinals are included so identical nested wrappers under
+    distinct branches remain distinguishable. This avoids cascading identity
+    changes to ordinary descendants when a non-colliding ancestor changes.
+    """
+    if not isinstance(document, ParsedDocument):
+        raise TypeError("document must be a ParsedDocument")
+
+    nodes = list(document.iter_nodes())
+    base_ids: dict[str, str] = {}
+    base_counts: dict[str, int] = defaultdict(int)
+    for node in nodes:
+        if node.local_key in base_ids:
+            raise ValueError("ParsedDocument contains duplicate local structural keys")
+        base_id = deterministic_node_id(source_identity, node)
+        base_ids[node.local_key] = base_id
+        base_counts[base_id] += 1
+
+    # Keep a structural path for each node. The ordinal is scoped to siblings
+    # with an identical base source address, not to all siblings, so unrelated
+    # insertions do not renumber collision-free siblings.
+    structural_paths: dict[str, tuple[tuple[str, int], ...]] = {}
+    root = document.root
+    if root.local_key not in base_ids:
+        raise ValueError("ParsedDocument root is missing from its node traversal")
+    structural_paths[root.local_key] = ((base_ids[root.local_key], 0),)
+
+    stack: list[tuple[StructuralNode, tuple[tuple[str, int], ...]]] = [
+        (root, structural_paths[root.local_key])
+    ]
+    visited = {root.local_key}
+    while stack:
+        parent, parent_path = stack.pop()
+        occurrences: dict[str, int] = defaultdict(int)
+        child_entries: list[tuple[StructuralNode, tuple[tuple[str, int], ...]]] = []
+        for child in parent.children:
+            if child.local_key in visited:
+                raise ValueError("ParsedDocument structural tree contains a cycle or shared child")
+            visited.add(child.local_key)
+            base_id = base_ids.get(child.local_key)
+            if base_id is None:
+                raise ValueError("ParsedDocument child is missing from its node traversal")
+            ordinal = occurrences[base_id]
+            occurrences[base_id] += 1
+            child_path = parent_path + ((base_id, ordinal),)
+            structural_paths[child.local_key] = child_path
+            child_entries.append((child, child_path))
+        stack.extend(reversed(child_entries))
+
+    if len(visited) != len(nodes):
+        raise ValueError("ParsedDocument traversal contains detached structural nodes")
+
+    result: dict[str, str] = {}
+    for node in nodes:
+        base_id = base_ids[node.local_key]
+        if base_counts[base_id] == 1:
+            result[node.local_key] = base_id
+            continue
+        result[node.local_key] = source_address_collision_node_id(
+            source_identity,
+            base_id,
+            structural_paths[node.local_key],
+        )
+
+    if len(set(result.values())) != len(result):
+        raise ValueError("source-address-v1 collision disambiguation was not unique")
+    return result
+
 
 def _heading_key(node_type: str, metadata: dict[str, Any]) -> tuple | None:
     if node_type != "heading":
@@ -290,4 +410,4 @@ def build_match_plan(old_nodes: list[dict[str, Any]],
     return plan
 
 
-__all__ = ["DETERMINISTIC_NODE_ID_STRATEGY", "MatchPlan", "build_match_plan", "content_hash", "deterministic_node_id"]
+__all__ = ["DETERMINISTIC_NODE_ID_STRATEGY", "MatchPlan", "build_match_plan", "content_hash", "deterministic_node_id", "source_address_node_ids", "source_address_collision_node_id"]

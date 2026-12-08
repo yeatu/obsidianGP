@@ -9,7 +9,7 @@ import uuid
 from pathlib import Path
 from typing import Any
 
-from .identity import build_match_plan, content_hash, deterministic_node_id
+from .identity import build_match_plan, content_hash, source_address_node_ids
 from .models import ParsedDocument, StructuralNode
 
 SCHEMA_VERSION = 2
@@ -326,8 +326,14 @@ def save_parsed_document(
     *,
     node_id_strategy: str = "incremental-uuid4-v1",
     source_identity: str | None = None,
+    fresh_index: bool = False,
 ) -> int:
-    """Persist a parsed source version while retaining Node IDs and history."""
+    """Persist one parsed source version while retaining Node IDs and history.
+
+    fresh_index is an explicit assertion from the batch indexer that the
+    database was empty before this source-address-v1 indexing invocation.
+    Direct callers default to the conservative existing-database rejection.
+    """
     if node_id_strategy not in {"incremental-uuid4-v1", "source-address-v1"}:
         raise ValueError("Unsupported E1 Node ID strategy")
     if node_id_strategy == "source-address-v1":
@@ -337,9 +343,14 @@ def save_parsed_document(
         "sha256:" + hashlib.sha256(document.raw_text.encode("utf-8")).hexdigest()
     )
     source_size_bytes = len(document.raw_text.encode("utf-8"))
+    deterministic_ids = (
+        source_address_node_ids(source_identity, document)
+        if node_id_strategy == "source-address-v1"
+        else {}
+    )
 
     with connection:
-        if node_id_strategy == "source-address-v1":
+        if node_id_strategy == "source-address-v1" and not fresh_index:
             any_existing_document = connection.execute(
                 "SELECT 1 FROM documents LIMIT 1"
             ).fetchone()
@@ -452,7 +463,7 @@ def save_parsed_document(
                 node.content_hash = fields["content_hash"]
             else:
                 node_id = (
-                    deterministic_node_id(source_identity, node)
+                    deterministic_ids[node.local_key]
                     if node_id_strategy == "source-address-v1"
                     else "node_" + str(uuid.uuid4())
                 )

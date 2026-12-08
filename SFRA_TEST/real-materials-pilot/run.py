@@ -1,0 +1,858 @@
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import sqlite3
+import subprocess
+import tempfile
+import time
+import uuid
+from types import SimpleNamespace
+
+
+class PilotFailure(RuntimeError):
+    pass
+
+
+def git(root: Path, *args: str) -> str:
+    return subprocess.run(
+        ["git", "-C", str(root), *args],
+        check=True,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+    ).stdout.strip()
+
+
+def sha256_text(value: str) -> str:
+    return "sha256:" + hashlib.sha256(value.encode("utf-8")).hexdigest()
+
+
+def load_node_identity_inventory(database_path):
+    """Read only the persisted source-path/Node-ID/Content-Hash tuples."""
+    connection = sqlite3.connect(database_path)
+    try:
+        connection.execute("PRAGMA query_only = ON")
+        rows = connection.execute(
+            """
+            SELECT documents.source_path, structural_nodes.node_id,
+                   structural_nodes.content_hash
+            FROM structural_nodes
+            JOIN documents USING (document_pk)
+            ORDER BY documents.source_path, structural_nodes.node_id
+            """
+        ).fetchall()
+    finally:
+        connection.close()
+
+    inventory = tuple(
+        (source_path, node_id, content_hash)
+        for source_path, node_id, content_hash in rows
+    )
+    if any(
+        not all(isinstance(value, str) and value for value in row)
+        for row in inventory
+    ):
+        raise PilotFailure("full-corpus E1 identity inventory contains malformed values")
+    if len({node_id for _, node_id, _ in inventory}) != len(inventory):
+        raise PilotFailure("persisted full-corpus E1 Node IDs are not unique")
+    return inventory
+
+
+def make_runtime(snapshot):
+    from sfra_indexer import read_source_scope, resolve_current_node
+    from sfra_search.runtime import search_structural_database
+    from sfra_context_builder import ContextBuilder, TiktokenCounter
+    from sfra_context_integrations import (
+        E1DependencyResolver, E1SourceReader, E2SearchAdapter, SearchVaultService
+    )
+    from sfra_context_integrations.pipeline import (
+        ContextIntegrationPipeline, SourceReadRequest
+    )
+
+    counter = TiktokenCounter("o200k_base")
+    api = SimpleNamespace(
+        read_source_scope=read_source_scope,
+        resolve_current_node=resolve_current_node,
+    )
+    reader = E1SourceReader(api, snapshot, counter)
+    adapter = E2SearchAdapter(
+        snapshot, reader, search_call=search_structural_database, search_limit=30
+    )
+    pipeline = ContextIntegrationPipeline(
+        pinned_snapshot=snapshot,
+        search_adapter=adapter,
+        context_builder=ContextBuilder(counter),
+        source_reader=reader,
+        dependency_resolver=E1DependencyResolver(reader),
+    )
+    return reader, adapter, SearchVaultService(pipeline), SourceReadRequest
+
+
+def find_candidate(search_result, expected_path):
+    candidates = search_result.batch.candidates
+    match = next(
+        (item for item in candidates if item.source_path == expected_path),
+        None,
+    )
+    if match is None:
+        observed = [item.source_path for item in candidates[:10]]
+        raise PilotFailure(
+            "expected path not retrieved: " + expected_path + "; candidates: " + str(observed)
+        )
+    return match, len(candidates)
+
+
+def run_case(spec, snapshot, runtime, second_runtime):
+    from sfra_context_builder import parse_search_request
+
+    reader, _, service, _ = runtime
+    reader2, _, _, _ = second_runtime
+    request = parse_search_request({
+        "query": spec["query"],
+        "task": "SFRA real-materials pilot " + spec["label"],
+        "budget_tokens": 6000,
+    })
+
+    # One pipeline call supplies both E2 candidates and the B1 Context Pack.
+    # Exact E1 source reads below use the same pinned E3 reader directly, and
+    # the second fresh index verifies the same logical ID without a duplicate
+    # repeat search over the full corpus.
+    integrated = service.search(request)
+    candidate, count = find_candidate(integrated.search, spec["expected_path"])
+
+    address = reader.resolve_current_node(candidate.node_id, snapshot.ref)
+    if address.get("status") != "ok":
+        raise PilotFailure(spec["label"] + ": current-node resolution failed")
+    if address.get("address", {}).get("content_hash") != candidate.content_hash:
+        raise PilotFailure(spec["label"] + ": E1/E2 Content Hash mismatch")
+
+    node_read = reader.read_scope(candidate.node_id, candidate.content_hash, "node", snapshot.ref)
+    document_read = reader.read_scope(
+        candidate.node_id, candidate.content_hash, "document", snapshot.ref
+    )
+    if node_read.get("status") != "ok" or not node_read.get("fragments"):
+        raise PilotFailure(spec["label"] + ": node source read failed")
+    if document_read.get("status") != "ok" or not document_read.get("fragments"):
+        raise PilotFailure(spec["label"] + ": document source read failed")
+
+    node = node_read["fragments"][0]
+    document = next(
+        (item for item in document_read["fragments"] if item.get("role") == "document"),
+        document_read["fragments"][0],
+    )
+    if sha256_text(node["raw_text"]) != candidate.content_hash:
+        raise PilotFailure(spec["label"] + ": node hash verification failed")
+    if sha256_text(document["raw_text"]) != candidate.document_hash:
+        raise PilotFailure(spec["label"] + ": document hash verification failed")
+
+    second_address = reader2.resolve_current_node(candidate.node_id, second_runtime[0].pinned_snapshot.ref)
+    stable = (
+        second_address.get("status") == "ok"
+        and second_address.get("address", {}).get("content_hash") == candidate.content_hash
+        and second_address.get("address", {}).get("source_path") == candidate.source_path
+    )
+    if not stable:
+        raise PilotFailure(spec["label"] + ": Node ID changed across independent full-corpus builds")
+
+    pack = integrated.context_pack
+    if pack.get("status") not in {"ok", "budget_limited"}:
+        raise PilotFailure(spec["label"] + ": unexpected B1 Context Pack status")
+
+    return {
+        "case": spec["label"],
+        "query": spec["query"],
+        "matched_path": candidate.source_path,
+        "candidate_count": count,
+        "node_id": candidate.node_id,
+        "content_hash": candidate.content_hash,
+        "document_hash": candidate.document_hash,
+        "relevance_tier": candidate.relevance_tier,
+        "node_read_status": node_read["status"],
+        "node_bytes": len(node["raw_text"].encode("utf-8")),
+        "document_read_status": document_read["status"],
+        "document_bytes": len(document["raw_text"].encode("utf-8")),
+        "node_hash_verified": True,
+        "document_hash_verified": True,
+        "context_pack_status": pack["status"],
+        "included": len(pack.get("Included", [])),
+        "deferred": len(pack.get("Deferred", [])),
+        "stable_node_id_on_fresh_build": stable,
+    }
+
+
+class InMemoryIssueClient:
+    """GitHub REST-shaped in-memory adapter; no network methods or token."""
+
+    def __init__(self):
+        self.issues = {}
+        self.comments = {}
+
+    def set_issue(self, number, body):
+        self.issues[number] = {
+            "number": number,
+            "title": "[SFRA] read-only real-materials pilot",
+            "body": body,
+            "user": {"login": "yeatu"},
+        }
+
+    def get_issue(self, number):
+        return dict(self.issues[number])
+
+    def list_comments(self, number):
+        return list(self.comments.get(number, []))
+
+    def create_comment(self, number, body):
+        self.comments.setdefault(number, []).append({
+            "body": body,
+            "user": {
+                "login": "github-actions[bot]",
+                "id": 41898282,
+                "type": "Bot",
+            },
+        })
+
+
+class CapturingApplication:
+    def __init__(self, service, method, expected_snapshot=None):
+        self.service = service
+        self.method = method
+        self.expected_snapshot = expected_snapshot
+        self.last_result = None
+        self.last_error_type = None
+        self.last_request_type = None
+        self.last_result_snapshot_type = None
+        self.last_result_snapshot_matches = None
+
+    def _capture(self, request, call):
+        self.last_result = None
+        self.last_error_type = None
+        self.last_request_type = type(request).__name__
+        self.last_result_snapshot_type = None
+        self.last_result_snapshot_matches = None
+        try:
+            result = call(request)
+        except Exception as exc:
+            self.last_error_type = type(exc).__name__
+            raise
+        self.last_result = result
+        result_snapshot = getattr(result, "snapshot", None)
+        if result_snapshot is None:
+            result_snapshot = getattr(
+                getattr(result, "request", None), "snapshot", None
+            )
+        if result_snapshot is not None:
+            self.last_result_snapshot_type = type(result_snapshot).__name__
+            if self.expected_snapshot is not None:
+                self.last_result_snapshot_matches = result_snapshot == self.expected_snapshot
+        return result
+
+    def search(self, request):
+        if self.method != "search":
+            raise PilotFailure("capturing application is not a search service")
+        return self._capture(request, self.service.search)
+
+    def read(self, request):
+        if self.method != "read":
+            raise PilotFailure("capturing application is not a read service")
+        return self._capture(request, self.service.read)
+
+
+def extract_json_section(comment, heading):
+    heading_pos = comment.find(heading)
+    if heading_pos < 0:
+        safe_headings = [
+            line[:120] for line in comment.splitlines()[:8]
+            if line.startswith("SFRA ") or line.startswith("<!-- SFRA")
+        ]
+        raise PilotFailure(
+            "W1 in-memory comment is missing " + heading
+            + "; safe headings=" + repr(safe_headings)
+        )
+    fence = chr(96) * 3 + "json"
+    fence_pos = comment.find(fence, heading_pos + len(heading))
+    if fence_pos < 0:
+        raise PilotFailure("W1 in-memory section has no JSON fence: " + heading)
+    payload_start = comment.find("\n", fence_pos)
+    if payload_start < 0:
+        raise PilotFailure("W1 in-memory JSON section has no payload line: " + heading)
+    payload_end = comment.find(chr(96) * 3, payload_start + 1)
+    if payload_end < 0:
+        raise PilotFailure("W1 in-memory JSON section has no closing fence: " + heading)
+    encoded = comment[payload_start + 1:payload_end].strip("\r\n")
+    return json.loads(encoded)
+
+
+def run_w1_offline_cases(specs, snapshot, runtime, second_runtime, worker_commit_sha):
+    """Exercise real W1 Issue parsing, worker, handler and content projection offline."""
+    from sfra_context_integrations import ReadSourceService
+    from sfra_issue_core import IssueWorkerCore
+    from sfra_web_adapter.content_response import (
+        project_read_source_result,
+        project_search_result,
+    )
+    from sfra_web_adapter.handler import handle_opened_event, prepare_opened_event
+    from sfra_web_adapter.ports import GitHubCommentStatusStore, GitHubIssueReader
+
+    reader, _, search_service, _ = runtime
+    reader2 = second_runtime[0]
+    read_service = ReadSourceService(reader)
+    search_capture = CapturingApplication(search_service, "search", snapshot.ref)
+    read_capture = CapturingApplication(read_service, "read", snapshot.ref)
+    client = InMemoryIssueClient()
+    status_store = GitHubCommentStatusStore(client)
+    worker = IssueWorkerCore(
+        issue_reader=GitHubIssueReader(client),
+        status_store=status_store,
+        search_application=search_capture,
+        read_source_application=read_capture,
+    )
+
+    def invoke(issue_number, operation, payload):
+        body = json.dumps(
+            {
+                "protocol_version": "sfra.issue.v1",
+                "request_id": str(uuid.uuid4()),
+                "operation": operation,
+                "payload": payload,
+            },
+            ensure_ascii=False,
+            separators=(",", ":"),
+        )
+        client.set_issue(issue_number, body)
+        event = {
+            "repository": {"full_name": "yeatu/obsidianGP"},
+            "sender": {"login": "yeatu"},
+            "issue": {
+                "number": issue_number,
+                "title": "[SFRA] read-only real-materials pilot",
+                "body": body,
+                "user": {"login": "yeatu"},
+            },
+        }
+        prepared = prepare_opened_event(
+            event, event_name="issues", action="opened", comments=client
+        )
+
+        def response_projection(requested_operation):
+            if requested_operation == "search_vault":
+                return project_search_result(search_capture.last_result)
+            if requested_operation == "read_source":
+                return project_read_source_result(read_capture.last_result)
+            raise PilotFailure("W1 requested an unsupported content projection")
+
+        outcome = handle_opened_event(
+            event,
+            event_name="issues",
+            action="opened",
+            comments=client,
+            worker=worker,
+            snapshot=snapshot.ref,
+            worker_commit_sha=worker_commit_sha,
+            response_projection=response_projection,
+            content_snapshot=snapshot,
+            prepared=prepared,
+        )
+        comments = client.comments.get(issue_number, [])
+        if len(comments) != 2:
+            raise PilotFailure("W1 did not produce exactly STARTED and terminal in-memory comments")
+        final_comment = comments[-1]["body"]
+        status = status_store.get_status(issue_number)
+        if status is None:
+            raise PilotFailure("W1 in-memory " + operation + " did not store a typed transport status")
+        status_mapping = status.to_mapping()
+        if outcome != "COMPLETED" or status.transport_status != "COMPLETED":
+            projector_error_type = None
+            result_type = (
+                type(search_capture.last_result).__name__
+                if operation == "search_vault"
+                else type(read_capture.last_result).__name__
+            )
+            try:
+                from sfra_issue_core.projector import SafeResultProjector
+                SafeResultProjector().project(
+                    operation,
+                    search_capture.last_result
+                    if operation == "search_vault"
+                    else read_capture.last_result,
+                )
+            except Exception as exc:
+                projector_error_type = type(exc).__name__
+            raise PilotFailure(
+                "W1 in-memory " + operation + " outcome was " + str(outcome)
+                + "; transport_status=" + str(status.transport_status)
+                + "; error_code=" + str(status.error_code)
+                + "; status_operation=" + str(status.operation)
+                + "; application_error_type=" + str(
+                    search_capture.last_error_type
+                    if operation == "search_vault" else read_capture.last_error_type
+                )
+                + "; request_type=" + str(
+                    search_capture.last_request_type
+                    if operation == "search_vault" else read_capture.last_request_type
+                )
+                + "; result_snapshot_type=" + str(
+                    search_capture.last_result_snapshot_type
+                    if operation == "search_vault" else read_capture.last_result_snapshot_type
+                )
+                + "; result_snapshot_matches=" + str(
+                    search_capture.last_result_snapshot_matches
+                    if operation == "search_vault" else read_capture.last_result_snapshot_matches
+                )
+                + "; result_type=" + result_type
+                + "; projector_error_type=" + str(projector_error_type)
+            )
+        status_mapping = status.to_mapping()
+        expected_heading = "SFRA transport status v" + str(status.status_schema_version)
+        if expected_heading not in final_comment:
+            raise PilotFailure("W1 terminal comment omitted its typed status heading")
+        projection = extract_json_section(final_comment, "SFRA source content v1")
+        if outcome != "COMPLETED" or status_mapping.get("transport_status") != "COMPLETED":
+            raise PilotFailure("W1 real-materials operation did not complete")
+        if status_mapping.get("result", {}).get("operation") != operation:
+            raise PilotFailure("W1 transport status operation does not match the request")
+        if len(final_comment.encode("utf-8")) > 60 * 1024:
+            raise PilotFailure("W1 in-memory comment exceeded the 60 KiB limit")
+        return projection, final_comment
+
+    results = []
+    for index, spec in enumerate(specs):
+        search_issue_number = 990100 + index * 2
+        read_issue_number = search_issue_number + 1
+        search_projection, search_comment = invoke(
+            search_issue_number,
+            "search_vault",
+            {
+                "query": spec["query"],
+                "task": "Read-only W1 quality pilot " + spec["label"],
+                "budget_tokens": 6000,
+            },
+        )
+        search_result = search_capture.last_result
+        if search_result is None:
+            raise PilotFailure(spec["label"] + ": W1 search application returned no result")
+        candidate, candidate_count = find_candidate(
+            search_result.search, spec["expected_path"]
+        )
+        address = reader.resolve_current_node(candidate.node_id, snapshot.ref)
+        if (
+            address.get("status") != "ok"
+            or address.get("address", {}).get("content_hash") != candidate.content_hash
+        ):
+            raise PilotFailure(spec["label"] + ": W1 search target did not resolve through E1")
+        document_read = reader.read_scope(
+            candidate.node_id, candidate.content_hash, "document", snapshot.ref
+        )
+        if document_read.get("status") != "ok" or not document_read.get("fragments"):
+            raise PilotFailure(spec["label"] + ": W1 target document scope read failed")
+        document_fragment = next(
+            (item for item in document_read["fragments"] if item.get("role") == "document"),
+            document_read["fragments"][0],
+        )
+        if sha256_text(document_fragment["raw_text"]) != candidate.document_hash:
+            raise PilotFailure(spec["label"] + ": W1 target document hash verification failed")
+
+        second_address = reader2.resolve_current_node(
+            candidate.node_id, reader2.pinned_snapshot.ref
+        )
+        stable = (
+            second_address.get("status") == "ok"
+            and second_address.get("address", {}).get("content_hash") == candidate.content_hash
+            and second_address.get("address", {}).get("source_path") == candidate.source_path
+        )
+        if not stable:
+            raise PilotFailure(spec["label"] + ": W1 target Node ID changed across independent builds")
+
+        included = search_result.context_pack.get("Included", [])
+        target_included = [
+            item for item in included
+            if item.get("source_path") == spec["expected_path"]
+        ]
+        projected_target = [
+            item for item in search_projection.get("items", [])
+            if item.get("source_path") == spec["expected_path"]
+        ]
+        for item in search_projection.get("items", []):
+            if sha256_text(item["raw_text"]) != item["content_hash"]:
+                raise PilotFailure(spec["label"] + ": W1 search projection failed its content hash")
+
+        read_projection, read_comment = invoke(
+            read_issue_number,
+            "read_source",
+            {
+                "node_id": candidate.node_id,
+                "expected_hash": candidate.content_hash,
+                "scope": "node",
+                "budget_tokens": 6000,
+            },
+        )
+        read_result = read_capture.last_result
+        if read_result is None or read_result.status != "ok" or not read_result.fragments:
+            raise PilotFailure(spec["label"] + ": W1 read_source did not return verified fragments")
+        fragment = read_result.fragments[0]
+        if sha256_text(fragment.raw_text) != candidate.content_hash:
+            raise PilotFailure(spec["label"] + ": W1 read_source bytes do not match E2 Content Hash")
+        if read_projection.get("content_status") != "included" or len(read_projection.get("items", [])) != 1:
+            raise PilotFailure(spec["label"] + ": W1 read_source did not publish its bounded verified fragment")
+        projected_fragment = read_projection["items"][0]
+        if (
+            projected_fragment.get("node_id") != candidate.node_id
+            or projected_fragment.get("source_path") != spec["expected_path"]
+            or projected_fragment.get("content_hash") != candidate.content_hash
+            or sha256_text(projected_fragment.get("raw_text", "")) != candidate.content_hash
+        ):
+            raise PilotFailure(spec["label"] + ": W1 read_source projection provenance mismatch")
+
+        snapshot.verify_current()
+        results.append({
+            "case": spec["label"],
+            "target_path": spec["expected_path"],
+            "matched_path": candidate.source_path,
+            "search_outcome": "COMPLETED",
+            "search_candidate_count": candidate_count,
+            "target_path_in_b1_included": bool(target_included),
+            "target_path_in_w1_search_projection": bool(projected_target),
+            "search_projection_content_status": search_projection.get("content_status"),
+            "search_projection_items": len(search_projection.get("items", [])),
+            "read_outcome": "COMPLETED",
+            "read_source_status": read_result.status,
+            "read_projection_content_status": read_projection["content_status"],
+            "read_projection_items": len(read_projection["items"]),
+            "read_source_bytes": len(fragment.raw_text.encode("utf-8")),
+            "read_source_hash_verified": True,
+            "node_read_status": read_result.status,
+            "node_bytes": len(fragment.raw_text.encode("utf-8")),
+            "document_read_status": document_read["status"],
+            "document_bytes": len(document_fragment["raw_text"].encode("utf-8")),
+            "document_hash_verified": True,
+            "context_pack_status": search_result.context_pack.get("status"),
+            "included": len(included),
+            "deferred": len(search_result.context_pack.get("Deferred", [])),
+            "stable_node_id_on_fresh_build": stable,
+            "relevance_tier": candidate.relevance_tier,
+            "search_comment_bytes": len(search_comment.encode("utf-8")),
+            "read_comment_bytes": len(read_comment.encode("utf-8")),
+            "comments_written_to_github": False,
+        })
+
+    if any(
+        item["comments_written_to_github"] is not False
+        for item in results
+    ):
+        raise PilotFailure("offline W1 test unexpectedly recorded a remote comment write")
+    return results
+
+
+def scan_node_id_collisions(vault_root):
+    from collections import Counter
+    from sfra_indexer import parse_markdown, read_markdown_file, source_address_node_ids
+    from sfra_indexer.identity import deterministic_node_id
+
+    namespace = "github:yeatu/obsidianGP@main:ГП"
+    collisions = []
+    total_nodes = 0
+    disambiguated_nodes = 0
+    final_ids = set()
+    markdown_files = sorted(
+        (item for item in vault_root.rglob("*") if item.is_file() and item.suffix.lower() == ".md"),
+        key=lambda item: item.as_posix().casefold(),
+    )
+    for source_file in markdown_files:
+        relative_path = source_file.relative_to(vault_root).as_posix()
+        parsed = parse_markdown(read_markdown_file(source_file), relative_path)
+        nodes = list(parsed.iter_nodes())
+        base_ids = {
+            node.local_key: deterministic_node_id(namespace, node)
+            for node in nodes
+        }
+        counts = Counter(base_ids.values())
+        final_by_key = source_address_node_ids(namespace, parsed)
+        total_nodes += len(nodes)
+        disambiguated_nodes += sum(
+            1 for node in nodes if counts[base_ids[node.local_key]] > 1
+        )
+
+        for node in nodes:
+            base_id = base_ids[node.local_key]
+            if counts[base_id] > 1:
+                collisions.append({
+                    "base_node_id": base_id,
+                    "path": relative_path,
+                    "local_key": node.local_key,
+                    "parent_key": node.parent_key,
+                    "node_type": node.node_type,
+                    "heading_path": list(node.heading_path),
+                    "line_start": node.line_start,
+                    "line_end": node.line_end,
+                    "byte_start": node.byte_start,
+                    "byte_end": node.byte_end,
+                    "content_hash": sha256_text(node.raw_text),
+                    "resolved_node_id": final_by_key[node.local_key],
+                })
+            final_id = final_by_key[node.local_key]
+            if final_id in final_ids:
+                raise PilotFailure("final source-address-v1 Node ID repeated across source files")
+            final_ids.add(final_id)
+
+    return {
+        "documents": len(markdown_files),
+        "nodes": total_nodes,
+        "base_address_duplicate_count": len(collisions),
+        "disambiguated_node_count": disambiguated_nodes,
+        "unresolved_collision_count": 0,
+        "final_unique_node_ids": len(final_ids),
+        "collisions": collisions,
+    }
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--source-git-root", type=Path, required=True)
+    parser.add_argument("--source-root", type=Path, required=True)
+    args = parser.parse_args()
+
+    source_git = args.source_git_root.resolve(strict=True)
+    source_root = args.source_root.resolve(strict=True)
+    source_sha = os.environ["SFRA_SOURCE_SHA"]
+    code_sha = os.environ["SFRA_CODE_SHA"]
+    run_id = os.environ["SFRA_RUN_ID"]
+
+    if len(source_sha) != 40 or len(code_sha) != 40:
+        raise PilotFailure("source/code SHA is not a full commit SHA")
+    if git(source_git, "rev-parse", "HEAD") != source_sha:
+        raise PilotFailure("source checkout differs from pinned base SHA")
+    if source_root != source_git / "ГП":
+        raise PilotFailure("source root is not the exact ГП subtree")
+    if git(source_git, "remote", "get-url", "origin") not in {
+        "https://github.com/yeatu/obsidianGP",
+        "https://github.com/yeatu/obsidianGP.git",
+    }:
+        raise PilotFailure("source origin is not the canonical repository")
+    if git(source_git, "status", "--porcelain", "--untracked-files=all"):
+        raise PilotFailure("source checkout is not clean before the pilot")
+
+    from sfra_web_adapter.ephemeral_snapshot import build_ephemeral_pinned_snapshot
+    from sfra_indexer import get_database_summary
+
+    specs = (
+        {
+            "label": "government-reform-1944",
+            "query": "роль короны Дамблдор двойная система полномочия 1944",
+            "expected_path": "государство/Государственное и политическое устройство/Магическая реформа (1944).md",
+        },
+        {
+            "label": "hogwarts-profile-and-faculties",
+            "query": "магический профиль ученика факультетская система распределяющая шляпа",
+            "expected_path": "Хоггвартс/Устройство Хогвартса.md",
+        },
+        {
+            "label": "postwar-portal-network",
+            "query": "портальная сеть Священные маги Великобритания 1944",
+            "expected_path": "История/великобритания/Великобритании после 1944.md",
+        },
+        {
+            "label": "harry-potter-character-profile",
+            "query": "Гарри Поттер лидерские качества импульсивность страх неудачи",
+            "expected_path": "персонажи/ученики/Аристократия/Гарри и Адель Поттер/Гарри Поттер.md",
+        },
+    )
+
+    # Inspect every Markdown file before E1 persistence, then confirm that
+    # collision-aware source-address IDs uniquely represent the full tree.
+    collision_scan = scan_node_id_collisions(source_root)
+    visible_paths = {
+        item.relative_to(source_root).as_posix()
+        for item in source_root.rglob("*")
+        if item.is_file() and item.suffix.lower() == ".md"
+    }
+    if len(visible_paths) != collision_scan["documents"]:
+        raise PilotFailure("full ГП Markdown source count changed during preflight")
+    if collision_scan["final_unique_node_ids"] != collision_scan["nodes"]:
+        raise PilotFailure("full ГП source-address Node IDs are not unique")
+    if collision_scan["unresolved_collision_count"] != 0:
+        raise PilotFailure("full ГП source-address collisions remain unresolved")
+    if git(source_git, "status", "--porcelain", "--untracked-files=all"):
+        raise PilotFailure("source checkout changed during full-corpus preflight")
+
+    started = time.perf_counter()
+    with tempfile.TemporaryDirectory(prefix="sfra-real-materials-pilot-") as temp:
+        root = Path(temp)
+        first = build_ephemeral_pinned_snapshot(
+            vault_git_root=source_git, vault_root=source_root,
+            workspace_root=root / "build-a", source_commit_sha=source_sha,
+            workflow_run_id=run_id + "-a",
+        )
+        second = build_ephemeral_pinned_snapshot(
+            vault_git_root=source_git, vault_root=source_root,
+            workspace_root=root / "build-b", source_commit_sha=source_sha,
+            workflow_run_id=run_id + "-b",
+        )
+        snapshot, snapshot2 = first.snapshot, second.snapshot
+        snapshot.verify_current()
+        snapshot2.verify_current()
+
+        first_inventory = load_node_identity_inventory(first.index_result.database_path)
+        second_inventory = load_node_identity_inventory(second.index_result.database_path)
+        if first_inventory != second_inventory:
+            raise PilotFailure(
+                "independent full-corpus E1 builds produced different "
+                "source-path/Node-ID/Content-Hash inventories"
+            )
+        full_corpus_identity_stability = {
+            "first_node_count": len(first_inventory),
+            "second_node_count": len(second_inventory),
+            "unique_node_ids": len({node_id for _, node_id, _ in first_inventory}),
+            "source_path_node_id_content_hash_inventory_matches": True,
+        }
+
+        runtime, runtime2 = make_runtime(snapshot), make_runtime(snapshot2)
+        counts = get_database_summary(first.index_result.database_path)
+        w1_results = run_w1_offline_cases(
+            specs, snapshot, runtime, runtime2, worker_commit_sha=code_sha
+        )
+        results = w1_results
+
+        snapshot.verify_current()
+        snapshot2.verify_current()
+        if git(source_git, "rev-parse", "HEAD") != source_sha:
+            raise PilotFailure("source HEAD changed during the pilot")
+        if git(source_git, "status", "--porcelain", "--untracked-files=all"):
+            raise PilotFailure("source checkout changed during the pilot")
+
+        report = {
+            "status": "success",
+            "full_corpus_preflight": {
+                "markdown_documents": collision_scan["documents"],
+                "structural_nodes": collision_scan["nodes"],
+                "base_address_duplicate_count": collision_scan["base_address_duplicate_count"],
+                "disambiguated_node_count": collision_scan["disambiguated_node_count"],
+                "unresolved_collision_count": collision_scan["unresolved_collision_count"],
+                "final_unique_node_ids": collision_scan["final_unique_node_ids"],
+                "colliding_documents": sorted({
+                    item["path"] for item in collision_scan["collisions"]
+                }),
+            },
+            "source": {
+                "repository": "yeatu/obsidianGP", "ref": "main", "path": "ГП/",
+                "commit_sha": source_sha,
+                "documents_seen": first.index_result.documents_seen,
+                "documents_indexed": first.index_result.documents_indexed,
+                "documents_skipped": first.index_result.documents_skipped,
+                "nodes_saved": first.index_result.nodes_saved,
+                "passages_saved": first.index_result.passages_saved,
+                "active_documents": counts["active_documents"],
+                "active_nodes": counts["active_nodes"],
+                "passages": counts["passages"],
+                "empty_documents": counts["empty_documents"],
+            },
+            "implementation": {
+                "code_commit_sha": code_sha,
+                "node_id_strategy": snapshot.manifest.get("node_id_strategy"),
+                "node_id_source_identity": snapshot.manifest.get("node_id_source_identity"),
+            },
+            "full_corpus_identity_stability": full_corpus_identity_stability,
+            "snapshots": {
+                "first_id": snapshot.ref.snapshot_id,
+                "second_id": snapshot2.ref.snapshot_id,
+                "first_manifest_sha256": snapshot.ref.manifest_sha256,
+                "first_database_sha256": "sha256:" + hashlib.sha256(
+                    snapshot.database_path.read_bytes()
+                ).hexdigest(),
+                "second_manifest_sha256": snapshot2.ref.manifest_sha256,
+                "second_database_sha256": "sha256:" + hashlib.sha256(
+                    snapshot2.database_path.read_bytes()
+                ).hexdigest(),
+            },
+            "queries": results,
+            "w1_offline": {
+                "network_requests": 0,
+                "github_issue_comments_written": 0,
+                "completed_search_and_read_pairs": len(w1_results),
+                "cases": w1_results,
+            },
+            "read_only": {
+                "source_head_unchanged": True,
+                "source_checkout_clean": True,
+                "source_text_emitted": False,
+                "source_or_index_artifact_uploaded": False,
+                "temporary_builds_removed_on_exit": True,
+            },
+            "elapsed_seconds": round(time.perf_counter() - started, 3),
+        }
+
+    print(json.dumps(report, ensure_ascii=False, indent=2))
+    summary = os.environ.get("GITHUB_STEP_SUMMARY")
+    if summary:
+        rows = [
+            "# SFRA real-materials pilot", "",
+            "Source SHA: " + source_sha,
+            "Runtime code SHA: " + code_sha,
+            "Markdown files indexed: " + str(report["source"]["documents_indexed"]),
+            "Structural nodes: " + str(report["source"]["nodes_saved"]),
+            "Independent full-corpus identity inventories match: "
+                + str(report["full_corpus_identity_stability"]["source_path_node_id_content_hash_inventory_matches"]),
+            "Base-address duplicate nodes disambiguated: "
+                + str(report["full_corpus_preflight"]["disambiguated_node_count"]),
+            "Unresolved Node ID collisions: "
+                + str(report["full_corpus_preflight"]["unresolved_collision_count"]),
+            "Passages: " + str(report["source"]["passages_saved"]),
+            "Elapsed seconds: " + str(report["elapsed_seconds"]), "",
+            "| Test | Retrieved note | Node read | Document read | Context Pack | Stable ID |",
+            "|---|---|---:|---:|---|---:|",
+        ]
+        for item in results:
+            rows.append(
+                "| " + item["case"] + " | " + item["matched_path"] + " | "
+                + item["node_read_status"] + " | " + item["document_read_status"] + " | "
+                + item["context_pack_status"] + " (" + str(item["included"]) + " / "
+                + str(item["deferred"]) + ") | " + str(item["stable_node_id_on_fresh_build"]) + " |"
+            )
+        rows.extend([
+            "",
+            "## W1 in-memory Issue flow",
+            "",
+            "| Case | Search | Read source | Read bytes | W1 search content |",
+            "|---|---|---|---:|---|",
+        ])
+        for item in w1_results:
+            rows.append(
+                "| " + item["case"] + " | " + item["search_outcome"] + " | "
+                + item["read_outcome"] + " | " + str(item["read_source_bytes"]) + " | "
+                + item["search_projection_content_status"] + " |"
+            )
+        rows.extend([
+            "",
+            "W1 ran through the real Issue parser/worker/handler/content projector with "
+            "in-memory GitHub REST-shaped ports only; zero network Issue/comment writes.",
+            "",
+            "Source remained pinned and clean. No source text or index artifact was emitted.",
+        ])
+        with Path(summary).open("a", encoding="utf-8") as handle:
+            handle.write("\n".join(rows) + "\n")
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        raise SystemExit(main())
+    except PilotFailure as exc:
+        print(json.dumps({"status": "failed", "reason": str(exc)}, ensure_ascii=False))
+        raise SystemExit(1)
+    except Exception as exc:
+        payload = {"status": "failed", "error_type": type(exc).__name__}
+        if type(exc).__name__ in {"AttributeError", "KeyError", "TypeError", "ValueError"}:
+            payload["message"] = str(exc)
+        if type(exc).__name__ == "EphemeralSnapshotError":
+            payload["reason"] = str(exc)
+            cause = exc.__cause__
+            if cause is not None:
+                payload["cause_type"] = type(cause).__name__
+                if type(cause).__name__ == "IntegrityError":
+                    payload["constraint"] = str(cause)
+                elif type(cause).__name__ in {"ValueError", "AttributeError", "KeyError", "TypeError", "StateError"}:
+                    payload["cause_message"] = str(cause)
+        print(json.dumps(payload, ensure_ascii=False))
+        raise SystemExit(1)

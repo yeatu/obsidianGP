@@ -42,14 +42,15 @@ class FakeSearchApplication:
             snapshot=self.result_snapshot,
             search=SimpleNamespace(
                 batch=SimpleNamespace(inspected_count=1, candidates=()),
-                diagnostics=(),
+                diagnostics=({"code": "source_reader_error", "message": "V3 diagnostic"},),
             ),
             context_pack={
+                "status": "integrity_warning",
                 "Status": "complete",
                 "Included": [],
                 "Deferred": [],
                 "Coverage": {},
-                "Diagnostics": [],
+                "Diagnostics": [{"code": "search_result_truncated", "message": "V3 diagnostic"}],
             },
             source_reads=(),
         )
@@ -151,6 +152,11 @@ def test_v2_search_consumes_exact_bound_handle_and_emits_status_v3(factory_handl
     assert data["snapshot_schema_version"] == 2
     assert data["snapshot_id"] == SNAPSHOT_A
     assert data["worker_commit_sha"] == WORKER_SHA
+    assert data["result"]["business_status"] == "integrity_warning"
+    assert data["result"]["diagnostic_codes"] == [
+        "search_result_truncated",
+        "source_reader_error",
+    ]
     assert search.calls and read_source.calls == []
     assert store.get_status(15) is status
 

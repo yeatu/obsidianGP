@@ -4,7 +4,8 @@ import hashlib
 import json
 import sqlite3
 
-from sfra_indexer import connect_database, index_vault
+from sfra_indexer import connect_database, index_vault, parse_markdown, source_address_node_ids
+from sfra_indexer.identity import deterministic_node_id
 
 
 def open_db(index_result):
@@ -648,3 +649,167 @@ def test_source_address_ids_disambiguate_repeated_identical_fragments_by_span(tm
     assert rows[0]["line_start"] != rows[1]["line_start"]
     assert rows[0]["byte_start"] != rows[1]["byte_start"]
     assert all(len(row["node_id"]) == 69 for row in rows)
+
+
+def test_source_address_strategy_indexes_multiple_documents_in_one_fresh_index(tmp_path):
+    vault = tmp_path / "vault"
+    nested = vault / "nested"
+    nested.mkdir(parents=True)
+    (vault / "first.md").write_text(
+        "# First\n\nFirst source paragraph.\n", encoding="utf-8"
+    )
+    (nested / "second.md").write_text(
+        "# Second\n\nSecond source paragraph.\n", encoding="utf-8"
+    )
+    source_identity = "github:yeatu/obsidianGP@main:ГП"
+
+    first = index_vault(
+        vault,
+        tmp_path / "runner-one",
+        node_id_strategy="source-address-v1",
+        source_identity=source_identity,
+    )
+    second = index_vault(
+        vault,
+        tmp_path / "runner-two",
+        node_id_strategy="source-address-v1",
+        source_identity=source_identity,
+    )
+
+    assert first.documents_seen == 2
+    assert first.documents_indexed == 2
+    assert first.documents_skipped == 0
+    assert second.documents_indexed == 2
+    assert _node_address_rows(first) == _node_address_rows(second)
+
+    with open_db(first) as connection:
+        paths = [
+            row[0] for row in connection.execute(
+                "SELECT source_path FROM documents ORDER BY source_path"
+            ).fetchall()
+        ]
+        node_ids = [
+            row[0] for row in connection.execute(
+                "SELECT node_id FROM structural_nodes"
+            ).fetchall()
+        ]
+    assert paths == ["first.md", "nested/second.md"]
+    assert len(node_ids) == len(set(node_ids))
+
+
+
+def test_source_address_ids_disambiguate_compact_nested_list_nodes(tmp_path):
+    source = (
+        "# Судебная власть\n\n"
+        "- - **Высокий суд** рассматривает сложные гражданские дела\n"
+        "\t- Королевская скамья\n"
+        "\t- Канцлерское отделение\n"
+        "\t- Семейное отделение\n"
+        "- **Апелляционный суд** рассматривает апелляции\n"
+        "\t- Гражданское отделение\n"
+        "\t- Уголовное отделение\n"
+        "\t\t- - **Уголовные дела** возбуждаются от имени Короны\n"
+    )
+    source_identity = "github:yeatu/obsidianGP@main:ГП"
+
+    first_document = parse_markdown(source, "nested-lists.md")
+    second_document = parse_markdown(source, "nested-lists.md")
+    first_nodes = list(first_document.iter_nodes())
+    second_nodes = list(second_document.iter_nodes())
+    base_ids = [
+        deterministic_node_id(source_identity, node)
+        for node in first_nodes
+    ]
+    base_counts = {base_id: base_ids.count(base_id) for base_id in set(base_ids)}
+    assert any(count > 1 for count in base_counts.values()), (
+        "fixture must reproduce repeated source-address-v1 base addresses"
+    )
+
+    first_ids = source_address_node_ids(source_identity, first_document)
+    second_ids = source_address_node_ids(source_identity, second_document)
+    assert len(first_ids) == len(first_nodes)
+    assert len(set(first_ids.values())) == len(first_ids)
+    assert first_ids == second_ids
+
+    for node, base_id in zip(first_nodes, base_ids):
+        if base_counts[base_id] == 1:
+            assert first_ids[node.local_key] == base_id
+        else:
+            assert first_ids[node.local_key] != base_id
+
+
+def test_source_address_collision_resolution_does_not_renumber_unrelated_nodes(tmp_path):
+    source_identity = "github:yeatu/obsidianGP@main:ГП"
+    first_source = (
+        "# Header\n\n"
+        "Stable paragraph.\n\n"
+        "- - Nested item\n"
+        "\t- Child item\n"
+        "\t- Another child\n"
+        "\n"
+        "Tail paragraph.\n"
+    )
+    second_source = first_source.replace(
+        "Tail paragraph.", "An unrelated longer tail paragraph."
+    )
+    first_document = parse_markdown(first_source, "stable.md")
+    second_document = parse_markdown(second_source, "stable.md")
+    first_ids = source_address_node_ids(source_identity, first_document)
+    second_ids = source_address_node_ids(source_identity, second_document)
+
+    first_stable = next(
+        node for node in first_document.iter_nodes()
+        if node.node_type == "paragraph" and node.raw_text == "Stable paragraph.\n"
+    )
+    second_stable = next(
+        node for node in second_document.iter_nodes()
+        if node.node_type == "paragraph" and node.raw_text == "Stable paragraph.\n"
+    )
+    assert first_ids[first_stable.local_key] == second_ids[second_stable.local_key]
+
+    first_base_ids = [
+        deterministic_node_id(source_identity, node)
+        for node in first_document.iter_nodes()
+    ]
+    first_counts = {base_id: first_base_ids.count(base_id) for base_id in set(first_base_ids)}
+    first_by_key = {
+        node.local_key: deterministic_node_id(source_identity, node)
+        for node in first_document.iter_nodes()
+    }
+    for node in first_document.iter_nodes():
+        if first_counts[first_by_key[node.local_key]] == 1:
+            assert first_ids[node.local_key] == first_by_key[node.local_key]
+
+
+def test_source_address_state_verifier_reconstructs_collision_aware_tree(tmp_path):
+    from sfra_indexer.state import create_state_snapshot, verify_state_directory
+
+    vault = tmp_path / "vault"
+    vault.mkdir()
+    (vault / "nested.md").write_text(
+        "# Nested\n\n"
+        "- - **Outer item**\n"
+        "\t- First child\n"
+        "\t- Second child\n"
+        "\t\t- - **Nested compact item**\n",
+        encoding="utf-8",
+    )
+    identity = "github:yeatu/obsidianGP@main:ГП"
+    indexed = index_vault(
+        vault,
+        tmp_path / "index",
+        node_id_strategy="source-address-v1",
+        source_identity=identity,
+    )
+    state_dir = tmp_path / "state"
+    manifest = create_state_snapshot(
+        indexed.database_path,
+        state_dir,
+        source_repository="yeatu/obsidianGP",
+        vault_ref="main",
+        vault_commit_sha="8afb6deb5b1879abda26698d59614f46e1e0b248",
+        workflow_run_id="nested-list-state-test",
+        node_id_strategy="source-address-v1",
+        node_id_source_identity=identity,
+    )
+    assert verify_state_directory(state_dir) == manifest
