@@ -277,9 +277,12 @@
         "bench_granularity_crown",
         "bench_granularity_dumbledore"
       ],
-      "k": 4,
-      "gate": false,
-      "notes": "Diagnostic only. A broad document root contains all query terms while the focused child sections split the evidence."
+      "k": 2,
+      "gate": true,
+      "notes": "The focused child sections collectively cover the lexical request and must precede the broad root; a one-token path-number decoy is forbidden. The root may remain later as a fallback.",
+      "forbidden_node_ids": [
+        "bench_granularity_decoy"
+      ]
     },
     {
       "id": "root-only-document-fallback",

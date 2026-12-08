@@ -72,3 +72,29 @@ def test_case_evaluation_checks_expected_search_status():
     ])
     assert result["status"] == "failed"
     assert result["expected_status_match"] is False
+
+
+def test_case_evaluation_rejects_forbidden_candidates():
+    case = {
+        "id": "structural-granularity",
+        "category": "structural-granularity",
+        "query": "реформа 1944",
+        "expected_node_ids": ["focused_a", "focused_b"],
+        "expected_order": ["focused_a", "focused_b"],
+        "forbidden_node_ids": ["one-token-decoy"],
+        "k": 2,
+        "gate": True,
+    }
+    passed = evaluate_case(case, [
+        {"node_ids": ["focused_a", "focused_b", "root"], "hits": [], "exception": None},
+        {"node_ids": ["focused_a", "focused_b", "root"], "hits": [], "exception": None},
+    ])
+    assert passed["status"] == "passed"
+    assert passed["forbidden_results_absent"] is True
+
+    failed = evaluate_case(case, [
+        {"node_ids": ["focused_a", "one-token-decoy", "focused_b"], "hits": [], "exception": None},
+        {"node_ids": ["focused_a", "one-token-decoy", "focused_b"], "hits": [], "exception": None},
+    ])
+    assert failed["status"] == "failed"
+    assert failed["forbidden_results_absent"] is False
