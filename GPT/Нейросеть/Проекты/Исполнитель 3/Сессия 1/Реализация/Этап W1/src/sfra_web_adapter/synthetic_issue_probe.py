@@ -199,11 +199,11 @@ def validate_probe_event(payload: Mapping[str, object], *, event_name: str, acti
 def _build_synthetic_snapshot(workspace: Path, run_id: str):
     """Build an E1 index and E3-pinned SnapshotRef from synthetic-only bytes."""
     source_git = workspace / "synthetic-source"
-    source_root = source_git / "synthetic"
+    source_root = source_git / "vault"
     index_root = workspace / "e1-index"
     sidecar_root = workspace / "e3-sidecar"
-    source_root.mkdir(parents=True)
-    source_file = source_root / "dragon-treaty.md"
+    source_file = source_root / "synthetic" / "dragon-treaty.md"
+    source_file.parent.mkdir(parents=True)
     source_file.write_text(SOURCE_TEXT, encoding="utf-8", newline="")
 
     _git_init = subprocess.run(
@@ -214,7 +214,7 @@ def _build_synthetic_snapshot(workspace: Path, run_id: str):
     )
     _git(source_git, "config", "user.name", "SFRA synthetic fixture")
     _git(source_git, "config", "user.email", "sfra-synthetic@localhost")
-    _git(source_git, "add", "--", "synthetic/dragon-treaty.md")
+    _git(source_git, "add", "--", "vault/synthetic/dragon-treaty.md")
     _git(source_git, "commit", "--no-gpg-sign", "-m", "Create synthetic SFRA probe source")
     source_sha = _git(source_git, "rev-parse", "HEAD")
 
