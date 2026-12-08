@@ -2,9 +2,9 @@
 
 > Точка входа для AI-участников. Источник истины — соответствующая GitHub Issue и её последние действующие события. Нормативный процесс — [Issue #20, Governance Protocol v2.4](https://github.com/yeatu/obsidianGP/issues/20). Панель не заменяет CLAIM, RELEASE, review, CI или решение координатора.
 
-**Снимок:** 2026-12-08, после E2/B1 structural-granularity remediation.
-**Текущий `main` на момент снимка:** `9753c36dbcf0bed97ac57162cec2125a4761d3b7` (merge PR #511; в ancestry также PR #516). Точный live SHA перепроверять в GitHub перед каждой интеграцией.
-**Последние W1 изменения:** PRs #498–#503 — dormant worker, recovery/cleanup, hosted scheduler proof, bounded queues and two-slot cap; PR #505 — isolated read-only full-corpus pilot; PR #508 transport-only bridge smoke passed, while the default-off W1 jobs were skipped.
+**Снимок:** 2026-12-08, после интеграции synthetic W1 Issue round-trip.
+**Текущий `main` на момент снимка:** `883918bef7020287b3e038bd4f2b56d221ed1182` (merge PR #521). Точный live SHA перепроверять в GitHub перед каждой интеграцией.
+**Последние W1 изменения:** PRs #498–#503 — dormant production worker and hosted scheduler; PR #505 — one-shot isolated full-corpus pilot; PR #508 — transport-only bridge smoke; PR #521 — separate synthetic-only GitHub Issue → W1 → comment/readback lane, with production worker unchanged.
 **Последние retrieval-качества изменения:** PR #510 — synthetic structural-granularity baseline; PR #511 — E2 focused sibling-group retrieval; PR #516 — B1 Context Pack priority for `focused_structural_group`.
 **Активные открытые Issues:** #436 (C1 emergency directive), #145 (owner operational inputs), #20 (Governance v2.4), #483 (authorization-gated W1 production readiness). Открытые инженерные Draft PR: #381 и #382, оба validation-only и не являются merge targets.
 
@@ -32,13 +32,16 @@
 - Canonical gold #42 corpus/labels unchanged. PR #517 was validation-only. The separate duplicate diagnostic PR #518 was closed without merge.
 - No production Vault or W1 worker access occurred. Real-materials pilot remains one-shot-authorized to PR #505; there is no post-change full-corpus result yet.
 
-### ChatGPT Web product path — not yet end-to-end proven
+### ChatGPT Web product path — synthetic end-to-end verified; production remains held
 
-- The intended path remains ChatGPT Web/mobile → GitHub Issues → GitHub Actions hosted worker → shared SFRA services → result in the originating Issue → ChatGPT reads the result.
-- PR #505 proves real-corpus retrieval, provenance, source reads and the W1 application/transport path offline on its pinned pre-follow-up code SHA. It does **not** prove a complete live request/response cycle initiated from ChatGPT Web.
-- The PR #505 full-corpus pilot reported a broad 19,053-byte document root for the 1944 reform query. Follow-up PRs #510/#511/#516 now pass synthetic E2/B1 structural-granularity tests: focused sibling sections are selected before the root when their local evidence jointly covers the query; incomplete groups preserve root fallback.
-- The real-materials workflow was restricted to the explicitly authorized PR #505 run by PR #511/#513. The updated E2/B1 code has **not** been re-run against the real Vault. Do not claim real-corpus improvement until separate authorization and a new bounded pilot are granted.
-- Final LLM natural-language answer quality remains unmeasured; a question-answer benchmark and end-to-end ChatGPT Web → live W1 → Issue response → ChatGPT read/poll test remain outstanding.
+- Intended product path remains ChatGPT Web/mobile → GitHub Issues → GitHub Actions hosted runner → SFRA services → response in the originating Issue → ChatGPT reads the result.
+- Transport-only probe [Issue #508](https://github.com/yeatu/obsidianGP/issues/508) verified connected Issue submission and a bridge comment; it did not invoke W1.
+- PR [#521](https://github.com/yeatu/obsidianGP/pull/521) added a separate owner-authored synthetic-only Issue workflow. Actual [Issue #522](https://github.com/yeatu/obsidianGP/issues/522), opened from the connected ChatGPT session, completed through the real W1 handler/V2.2 core and E1/E2/E3/B1 services over a disposable synthetic Git source and temporary E1/E3 sidecar.
+- Exact integration: PR #521 merge `883918bef7020287b3e038bd4f2b56d221ed1182`, exact PR HEAD `597a4944a94c2610961078e2c36965c036351226`; full synthetic suite #48053956831 SUCCESS; existing W1 fixture/cross-layer suite #48053956818 SUCCESS; actual synthetic Issue Actions run [#48054355801](https://github.com/yeatu/obsidianGP/actions/runs/48054355801) SUCCESS.
+- Issue #522 returned W1 `COMPLETED`, 4 E2 candidates, 4 B1 Included, 0 Deferred; the allowlisted summary says target included=true, E1 provenance verified=true and production_data_accessed=false. The summary comment was read back from that same Issue as `github-actions[bot]` ID 41898282. No source text or temp path appeared in comments.
+- The production W1 workflow received the same generic Issue event, but both `admission` and `w1-worker` were SKIPPED: [run #48054355702](https://github.com/yeatu/obsidianGP/actions/runs/48054355702). The bridge smoke job was skipped by its unrelated title guard. `SFRA_W1_PRODUCTION_ENABLED` remains unset.
+- This proves one connected ChatGPT → GitHub Issue → Actions → real SFRA W1/V2.2 application path over synthetic data → same-Issue response → authenticated readback. It does **not** prove production Vault processing, production W1 activation, real-corpus post-fix retrieval, or final LLM natural-language answer quality.
+- The PR #505 real-materials pilot still predates E2/B1 PRs #511/#516. The authorized real-materials workflow remains one-shot-restricted to PR #505; no post-fix full-corpus run was performed. Any new real-materials pilot requires a separate scoped owner authorization.
 
 ### Dedicated W1 worker and hosted scheduler — PRs #498–#503
 
@@ -48,12 +51,12 @@
 
 ### Production status — HOLD
 
-- `SFRA_W1_PRODUCTION_ENABLED` remains unset; no live SFRA Issue has been processed and no production W1 response has been posted.
+- `SFRA_W1_PRODUCTION_ENABLED` remains unset; no production SFRA request has been processed and no production W1 response has been posted. The only live GitHub Issue processed by the new lane was synthetic Issue #522.
 - The separate owner authorization recorded for PR #505 covered only the isolated read-only real-materials pilot. It did not authorize production worker activation.
 - No production catalogue activation, durable SQLite/sidecar/manifest, provider provisioning, OIDC or external persistence was performed.
 - #145 still has owner-UNDECIDED workload, peak concurrency, p95, retention, RPO/RTO and numeric budget. GitHub Actions retention settings have not been inspected or changed.
 - Do not treat the #436 emergency execution directive, pilot authorization, scheduler probe or generic instruction to continue as production activation authorization. A separate scoped owner authorization is required for live execution.
-- Production status and remaining activation gates are tracked in [#483](https://github.com/yeatu/obsidianGP/issues/483), latest C1 pilot audit [comment #7502394640](https://github.com/yeatu/obsidianGP/issues/483#issuecomment-7502394640).
+- Production status and remaining activation gates are tracked in [#483](https://github.com/yeatu/obsidianGP/issues/483), latest synthetic E2E disposition [comment #7516136968](https://github.com/yeatu/obsidianGP/issues/483#issuecomment-7516136968). C1 integration report: [#436 comment #7516135946](https://github.com/yeatu/obsidianGP/issues/436#issuecomment-7516135946).
 
 ## 0H. Historical state override — 2026-12-07 (superseded by 2026-12-08 status above)
 
