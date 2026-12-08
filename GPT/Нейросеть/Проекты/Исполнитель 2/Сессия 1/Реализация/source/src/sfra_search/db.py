@@ -1151,6 +1151,15 @@ class SFRAIndex:
                     for other_id in group_versions:
                         group_numbers.update(direct_number_keys_by_version.get(int(other_id), set()))
                         group_terms.update(local_lexical_terms_by_version.get(int(other_id), set()))
+                    # Keep the established single-node numeric path unchanged.
+                    # Cross-node aggregation is only for a genuinely distributed
+                    # multi-identifier query; if any candidate in this group already
+                    # carries every required number, the existing focused-sibling
+                    # rules below remain the only way to add structural children.
+                    if len(required_number_set) < 2 or any(
+                        other_id in individually_valid for other_id in group_versions
+                    ):
+                        continue
                     if not required_number_set.issubset(group_numbers):
                         continue
                     if len(group_terms) < minimum_group_terms:
