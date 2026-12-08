@@ -23,7 +23,19 @@ jobs:
         with:
           ref: main
           fetch-depth: 1
-
+          sparse-checkout: |
+            session-log-inbox
+            Оценка системы магии
+          sparse-checkout-cone-mode: true
+      - name: Assert production Vault and state are excluded
+        shell: bash
+        run: |
+          set -euo pipefail
+          test ! -e "ГП"
+          test ! -e "sfra-state"
+          sparse_paths="$(git sparse-checkout list)"
+          ! printf '%s\n' "$sparse_paths" | grep -Eq '(^|/)(ГП|sfra-state)(/|$)'
+          echo "PRODUCTION_SOURCE_AND_STATE=EXCLUDED"
       - name: Append incoming entries
         shell: bash
         run: |
