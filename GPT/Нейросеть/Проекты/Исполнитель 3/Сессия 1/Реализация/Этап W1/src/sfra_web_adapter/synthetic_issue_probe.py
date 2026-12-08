@@ -36,11 +36,17 @@ from sfra_search.runtime import search_structural_database
 from .event import parse_opened_issue_event, EventRejection
 from .github_api import GitHubREST
 from .handler import handle_opened_event
-from .content_response import project_search_result, SCHEMA_VERSION as CONTENT_RESPONSE_SCHEMA
+from .content_response import (
+    project_search_result,
+    project_read_source_result,
+    SCHEMA_VERSION as CONTENT_RESPONSE_SCHEMA,
+)
 from .ports import GitHubIssueReader, GitHubCommentStatusStore
 
 PROBE_TITLE_PREFIX = "[SFRA] [SYNTHETIC-TEST]"
 PROBE_QUERY = "dragon treaty"
+PROBE_READ_NODE_ID = "node_3d23649276a20f0f8b516fbffd50fc913a3de102e129c4b5c53441540eb74a4a"
+PROBE_READ_CONTENT_HASH = "sha256:6fba531d2819689d7ccdce123d216b86efe1ec27e4dc17aea576dbc99ee48fc3"
 SYNTHETIC_REPOSITORY = "synthetic/sfra-issue-probe"
 SOURCE_IDENTITY = "synthetic:sfra-issue-probe:v1"
 SOURCE_PATH = "synthetic/dragon-treaty.md"
@@ -50,14 +56,17 @@ SOURCE_TEXT = (
     "The dragon treaty establishes an archive limit of twelve silver tokens per request.\n"
     "The training exception allows fourteen tokens during exercise.\n"
 )
-SUMMARY_HEADER = "SFRA synthetic Issue probe v1"
+SUMMARY_HEADER = "SFRA synthetic Issue probe v2"
 CONTENT_HEADER = "SFRA source content v1"
-SUMMARY_SCHEMA = "sfra.synthetic.issue-probe.v1"
+SUMMARY_SCHEMA = "sfra.synthetic.issue-probe.v2"
 SUMMARY_FIELDS = {
     "schema_version",
     "status",
     "issue_number",
     "request_id",
+    "operation",
+    "read_source_node_id",
+    "read_source_expected_hash",
     "request_body_sha256",
     "worker_commit_sha",
     "workflow_run_id",
@@ -190,13 +199,26 @@ def validate_probe_event(payload: Mapping[str, object], *, event_name: str, acti
     except IssueRequestError as exc:
         raise SyntheticProbeError("invalid_probe_request") from exc
 
-    if (
-        parsed.snapshot_schema_version is not None
-        or parsed.operation != "search_vault"
-        or dict(parsed.payload).keys() != {"query", "budget_tokens"}
-        or parsed.payload.get("query") != PROBE_QUERY
-        or parsed.payload.get("budget_tokens") != 1200
-    ):
+    if parsed.snapshot_schema_version is not None:
+        raise SyntheticProbeError("probe_request_not_allowlisted")
+    payload_fields = set(dict(parsed.payload))
+    if parsed.operation == "search_vault":
+        allowed = (
+            payload_fields == {"query", "budget_tokens"}
+            and parsed.payload.get("query") == PROBE_QUERY
+            and parsed.payload.get("budget_tokens") == 1200
+        )
+    elif parsed.operation == "read_source":
+        allowed = (
+            payload_fields == {"node_id", "expected_hash", "scope", "budget_tokens"}
+            and parsed.payload.get("node_id") == PROBE_READ_NODE_ID
+            and parsed.payload.get("expected_hash") == PROBE_READ_CONTENT_HASH
+            and parsed.payload.get("scope") == "node"
+            and parsed.payload.get("budget_tokens") == 1200
+        )
+    else:
+        allowed = False
+    if not allowed:
         raise SyntheticProbeError("probe_request_not_allowlisted")
     return event, parsed
 
