@@ -546,11 +546,47 @@ def test_gq015_e1_derived_runtime_reaches_b1_dependency_resolver(tmp_path):
             for item in envelope["search"]["results"]
         )
 
+    from sfra_search.normalize import extract_numbers
+    chain_heading = ["Цепочка допуска"]
+    chain_node_summaries = []
+    for item in current_nodes:
+        if item["source_path"] != "synthetic/dependencies/chain.md":
+            continue
+        numbers = sorted({
+            key for key, _, _, _ in extract_numbers(item["raw_text"])
+            if key in {"9", "5"}
+        })
+        if item["heading_path"] == chain_heading or numbers:
+            chain_node_summaries.append({
+                "gold_id": reverse_map.get(item["node_id"], "unmapped"),
+                "node_type": item["node_type"],
+                "parent_present": item["parent_node_id"] is not None,
+                "heading_path": item["heading_path"],
+                "number_keys": numbers,
+                "has_launch_term": "запуск" in item["raw_text"].casefold(),
+                "has_sensor_term": "датчик" in item["raw_text"].casefold(),
+            })
+    raw_hit_summaries = [
+        {
+            "gold_id": reverse_map.get(node_id, "unmapped"),
+            "node_type": current_by_id[node_id]["node_type"],
+            "heading_path": current_by_id[node_id]["heading_path"],
+            "parent_present": current_by_id[node_id]["parent_node_id"] is not None,
+            "number_keys": sorted({
+                key for key, _, _, _ in extract_numbers(current_by_id[node_id]["raw_text"])
+                if key in {"9", "5"}
+            }),
+        }
+        for node_id in sorted(raw_hit_ids)
+        if node_id in current_by_id
+    ]
     assert launch_id in raw_hit_ids, (
         "E1-derived E2 runtime omitted the mapped dependency root; "
         f"raw_hit_gold_ids={raw_hit_gold_ids}, "
         f"dependency_node_state={dependency_node_state}, "
-        f"single_term_hits={single_term_hits}"
+        f"single_term_hits={single_term_hits}, "
+        f"chain_node_summaries={chain_node_summaries}, "
+        f"raw_hit_summaries={raw_hit_summaries}"
     )
 
     counter = TiktokenCounter("o200k_base")
