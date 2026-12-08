@@ -91,6 +91,9 @@ jobs:
             "$V2_2_DIR/tests/test_worker_v2.py" \
             -q
 
+      - name: Verify W1 in-memory JSON section parser
+        run: python -m pytest "SFRA_TEST/real-materials-pilot/test_run.py" -q
+
       - name: Run real-materials pilot
         env:
           SFRA_SOURCE_SHA: ${{ github.event.pull_request.base.sha }}
