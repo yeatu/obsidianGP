@@ -35,8 +35,14 @@ class FakeIssueReader:
 
 
 class FakeSearchApplication:
-    def __init__(self, snapshot: SnapshotRef = SNAPSHOT) -> None:
+    def __init__(
+        self,
+        snapshot: SnapshotRef = SNAPSHOT,
+        *,
+        business_status: str = "budget_limited",
+    ) -> None:
         self.snapshot = snapshot
+        self.business_status = business_status
         self.calls = []
 
     def search(self, request):
@@ -51,7 +57,8 @@ class FakeSearchApplication:
                 ),
             ),
             context_pack={
-                "Status": "budget_limited",
+                "status": self.business_status,
+                "Status": self.business_status,
                 "Included": [{"raw_text": "MUST_NOT_ESCAPE"}],
                 "Deferred": [{"title": "PRIVATE_TITLE"}],
                 "Coverage": {"covered": 1, "uncovered": 1},
@@ -264,3 +271,27 @@ def test_worker_sanitizes_application_exception_without_serializing_its_message(
     assert status.error_code == "application_service_failed"
     assert "PRIVATE_RAW_TEXT" not in str(status.to_mapping())
     assert "PRIVATE_PATH" not in str(status.to_mapping())
+
+
+def test_v1_worker_maps_v3_only_b1_status_and_diagnostics_to_v2() -> None:
+    issue = issue_record(body_for())
+    reader = FakeIssueReader(issue)
+    store = InMemoryTransportStatusStore()
+    search = FakeSearchApplication(business_status="integrity_warning")
+    read_source = FakeReadSourceApplication()
+    worker = IssueWorkerCore(
+        issue_reader=reader,
+        status_store=store,
+        search_application=search,
+        read_source_application=read_source,
+    )
+
+    status = worker.run(15, snapshot=SNAPSHOT, worker_commit_sha=WORKER_SHA)
+    mapping = status.to_mapping()
+
+    assert status.transport_status == "COMPLETED"
+    assert mapping["status_schema_version"] == 2
+    assert mapping["result"]["business_status"] == "unknown"
+    assert mapping["result"]["diagnostic_codes"] == ["budget_limited", "retrieval_partial"]
+    assert "source_reader_error" not in str(mapping)
+    assert "search_result_truncated" not in str(mapping)
