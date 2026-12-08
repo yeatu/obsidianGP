@@ -23,7 +23,7 @@ concurrency:
 
 jobs:
   e2-package-and-gold:
-    if: github.event.pull_request.head.ref == 'c1/e2-validation-alias-2026-12-08-r4'
+    if: github.event.pull_request.head.ref == 'c1/e2-validation-alias-2026-12-08-r5'
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
@@ -79,6 +79,17 @@ jobs:
           set -euo pipefail
           source_dir="GPT/Нейросеть/Проекты/Исполнитель 2/Сессия 1/Реализация/source"
           python -m pytest -p no:cacheprovider -q "$source_dir/tests" --junitxml "$RUNNER_TEMP/e2-source-tests.xml"
+      - name: Run corpus-backed E2 retrieval regressions
+        id: e2_gold_retrieval
+        if: steps.install.outcome == 'success'
+        continue-on-error: true
+        env:
+          PYTHONDONTWRITEBYTECODE: "1"
+        shell: bash
+        run: |
+          set -euo pipefail
+          benchmark_dir="GPT/Нейросеть/Проекты/Исполнитель 1/Сессия 2/Benchmark"
+          python -m pytest -p no:cacheprovider -q "$benchmark_dir/test_e2_gold_retrieval.py" --junitxml "$RUNNER_TEMP/e2-gold-retrieval-tests.xml"
       - name: Run the gold benchmark schema and fixture preflight tests
         id: gold_preflight
         if: steps.install.outcome == 'success'
@@ -186,6 +197,7 @@ jobs:
         env:
           INSTALL_OUTCOME: ${{ steps.install.outcome }}
           E2_TESTS_OUTCOME: ${{ steps.e2_tests.outcome }}
+          E2_GOLD_RETRIEVAL_OUTCOME: ${{ steps.e2_gold_retrieval.outcome }}
           GOLD_PREFLIGHT_OUTCOME: ${{ steps.gold_preflight.outcome }}
           GOLD_RUNS_OUTCOME: ${{ steps.gold_runs.outcome }}
           WORKSPACE_CLEAN_OUTCOME: ${{ steps.workspace_clean.outcome }}
@@ -193,11 +205,13 @@ jobs:
           set -euo pipefail
           echo "install=$INSTALL_OUTCOME"
           echo "E2-tests=$E2_TESTS_OUTCOME"
+          echo "E2-gold-retrieval=$E2_GOLD_RETRIEVAL_OUTCOME"
           echo "gold-preflight=$GOLD_PREFLIGHT_OUTCOME"
           echo "gold-runs=$GOLD_RUNS_OUTCOME"
           echo "workspace-clean=$WORKSPACE_CLEAN_OUTCOME"
           test "$INSTALL_OUTCOME" = success
           test "$E2_TESTS_OUTCOME" = success
+          test "$E2_GOLD_RETRIEVAL_OUTCOME" = success
           test "$GOLD_PREFLIGHT_OUTCOME" = success
           test "$GOLD_RUNS_OUTCOME" = success
           test "$WORKSPACE_CLEAN_OUTCOME" = success
@@ -208,6 +222,7 @@ jobs:
           name: e2-synthetic-full-validation-${{ github.run_id }}-attempt-${{ github.run_attempt }}
           path: |
             ${{ runner.temp }}/e2-source-tests.xml
+            ${{ runner.temp }}/e2-gold-retrieval-tests.xml
             ${{ runner.temp }}/gold-preflight-tests.xml
             ${{ runner.temp }}/e2-full-validation/
           if-no-files-found: warn
