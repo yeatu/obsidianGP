@@ -6,9 +6,11 @@ from .models import RetrievalCandidate
 
 
 def rank_key(candidate: RetrievalCandidate) -> tuple[float | int, ...]:
-    """E2 tier/BM25 are authoritative; fallback scores need explicit direction."""
+    """Honor E2's explicit focused-group signal, then retain the established rank."""
+    focused_priority = 0 if "focused_structural_group" in candidate.match_reasons else 1
     if candidate.relevance_tier is not None:
         return (
+            focused_priority,
             0,
             candidate.relevance_tier,
             candidate.relevance_bm25 if candidate.relevance_bm25 is not None else float("inf"),
@@ -37,4 +39,4 @@ def rank_key(candidate: RetrievalCandidate) -> tuple[float | int, ...]:
             if candidate.score_direction == "asc"
             else -candidate.score
         )
-    return (1, signal_tier, score_key, candidate.original_order, candidate.node_id)
+    return (focused_priority, 1, signal_tier, score_key, candidate.original_order, candidate.node_id)

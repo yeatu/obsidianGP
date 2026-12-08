@@ -43,6 +43,10 @@ resolve_node(node_id: str, snapshot: SnapshotIdentity) -> Mapping | None
 
 `SnapshotIdentity` — минимальный B1 Protocol с единственным полем `snapshot_id: str`. Существующий `SnapshotRef` v1 соответствует ему без изменения своих полей и правил проверки; v2-shaped identity может передаваться структурно без импорта E3-типа. Protocol нужен только для точной передачи идентичности: он не подтверждает проверку snapshot и не даёт права читать источник.
 
+## Приоритет структурных групп
+
+Если E2 помечает кандидата причиной `focused_structural_group`, B1 ставит такие кандидаты перед обычными результатами до сравнения tier/BM25. Это уже рассчитанный E2 group-level сигнал: он означает, что набор sibling sections вместе покрывает лексическую часть запроса. Внутри focused и обычного классов сохраняется прежняя детерминированная сортировка по tier/BM25/original_order/node_id. Required-preservation groups, как и прежде, обрабатываются раньше всех normal candidates. Схема SearchBatch и публичные поля не меняются.
+
 ## Границы Б1
 
 В этом этапе нет SearchAdapter к E2, SourceReader/read_source, GitHub Issue worker, recovery workflow и end-to-end. Эти компоненты подключаются отдельно после приёмки ядра.
