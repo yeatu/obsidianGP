@@ -348,7 +348,11 @@ def _validate_source_content_comment(
     if body.count(marker) != 1:
         raise SyntheticProbeError("content_projection_block_missing_or_ambiguous")
     before, after = body.split(marker, 1)
-    encoded = after.split("\n\x60\x60\x60", 1)[0]
+    closing = "\n" + chr(96) * 3
+    projection_parts = after.split(closing, 1)
+    if len(projection_parts) != 2 or projection_parts[1]:
+        raise SyntheticProbeError("content_projection_trailing_text")
+    encoded = projection_parts[0]
     try:
         projection = json.loads(encoded)
     except json.JSONDecodeError as exc:
@@ -526,9 +530,20 @@ def run_probe(environ: Mapping[str, str]) -> dict[str, object]:
                 and previous.get("source_content_published") is True
                 and type(previous.get("content_projection_items")) is int
                 and previous.get("content_projection_items", 0) >= 1
+                and isinstance(previous.get("synthetic_snapshot_id"), str)
+                and isinstance(previous.get("synthetic_source_commit_sha"), str)
             ):
-                print("SFRA_SYNTHETIC_PROBE=ALREADY_COMPLETED")
-                return dict(previous)
+                try:
+                    existing_projection = _verified_source_content_comment(
+                        existing,
+                        expected_snapshot_id=previous["synthetic_snapshot_id"],
+                        expected_source_commit_sha=previous["synthetic_source_commit_sha"],
+                    )
+                except SyntheticProbeError:
+                    continue
+                if existing_projection.get("items") == previous.get("content_projection_items"):
+                    print("SFRA_SYNTHETIC_PROBE=ALREADY_COMPLETED")
+                    return dict(previous)
 
     with tempfile.TemporaryDirectory(
         prefix="sfra-synthetic-issue-probe-",
@@ -619,6 +634,26 @@ def run_probe(environ: Mapping[str, str]) -> dict[str, object]:
         ):
             raise SyntheticProbeError("w1_transport_status_mismatch")
 
+        # Source text may appear only inside the dedicated W1 content projection.
+        # Validate the single authenticated comment and snapshot before building
+        # the separate content-free aggregate summary.
+        comments_before_summary = client.list_comments(issue_number)
+        content_projection = _verified_source_content_comment(
+            comments_before_summary,
+            expected_snapshot_id=snapshot.ref.snapshot_id,
+            expected_source_commit_sha=snapshot.ref.vault_commit_sha,
+        )
+        for item in comments_before_summary:
+            comment_body = item.get("body")
+            if not isinstance(comment_body, str):
+                continue
+            if str(source_root) in comment_body or str(sidecar_root) in comment_body:
+                raise SyntheticProbeError("temporary_path_leaked_to_issue_comment")
+            if SUMMARY_HEADER in comment_body and SOURCE_TEXT in comment_body:
+                raise SyntheticProbeError("source_text_leaked_into_summary")
+        if content_projection.get("items") != len(included_ids):
+            raise SyntheticProbeError("content_projection_item_count_mismatch")
+
         report = {
             "schema_version": SUMMARY_SCHEMA,
             "status": "SUCCESS",
@@ -640,25 +675,6 @@ def run_probe(environ: Mapping[str, str]) -> dict[str, object]:
             "source_content_published": True,
         }
         summary = _render_summary(report)
-
-        # Source text may appear only inside the dedicated W1 content projection.
-        # The status JSON and aggregate completion summary remain content-free.
-        comments_before_summary = client.list_comments(issue_number)
-        content_projection = _verified_source_content_comment(
-            comments_before_summary,
-            expected_snapshot_id=snapshot.ref.snapshot_id,
-            expected_source_commit_sha=snapshot.ref.vault_commit_sha,
-        )
-        for item in comments_before_summary:
-            comment_body = item.get("body")
-            if not isinstance(comment_body, str):
-                continue
-            if str(source_root) in comment_body or str(sidecar_root) in comment_body:
-                raise SyntheticProbeError("temporary_path_leaked_to_issue_comment")
-            if SUMMARY_HEADER in comment_body and SOURCE_TEXT in comment_body:
-                raise SyntheticProbeError("source_text_leaked_into_summary")
-        if content_projection.get("items") != len(included_ids):
-            raise SyntheticProbeError("content_projection_item_count_mismatch")
         client.create_comment(issue_number, summary)
         comments_after_summary = client.list_comments(issue_number)
         if not _verified_summary_comment(comments_after_summary, summary):
