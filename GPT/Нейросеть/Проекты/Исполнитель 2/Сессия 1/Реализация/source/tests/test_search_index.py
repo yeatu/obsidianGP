@@ -725,3 +725,87 @@ def test_partial_morphology_does_not_count_inflection_variants_as_distinct_terms
     # Both original forms normalize to the same lemma. They must not become
     # two independent morphology terms that admit a one-lemma OR fallback.
     assert results(index, "датчика датчиком неизвестная") == []
+
+
+def test_mixed_numeric_query_prefers_complete_focused_sibling_group(index):
+    root = node(
+        "reform_root",
+        "synthetic/retrieval/Государственная реформа 1944.md",
+        "В 1944 году была принята государственная реформа. Роль короны оставалась церемониальной. "
+        "Дамблдор получил особые полномочия; двойная система управления распределяла ответственность.",
+    )
+    root["node_type"] = "document"
+    crown = node(
+        "reform_crown",
+        root["source_path"],
+        "Роль короны в переходный период оставалась церемониальной; её полномочия были ограничены.",
+        line=2,
+        heading=["Государственное устройство", "Роль короны"],
+    )
+    crown["parent_node_id"] = "reform_root"
+    dumbledore = node(
+        "reform_dumbledore",
+        root["source_path"],
+        "Дамблдор получил исполнительные полномочия в рамках двойной системы управления.",
+        line=3,
+        heading=["Исполнительная власть", "Полномочия Дамблдора"],
+    )
+    dumbledore["parent_node_id"] = "reform_root"
+    decoy = node(
+        "reform_decoy",
+        root["source_path"],
+        "Некоторые полномочия отдельных ведомств описаны отдельно.",
+        line=4,
+        heading=["Неполный контекст"],
+    )
+    decoy["parent_node_id"] = "reform_root"
+    index.import_nodes([root, crown, dumbledore, decoy])
+
+    found = results(index, "роль короны Дамблдор двойная система полномочия 1944")
+    found_ids = [item["node_id"] for item in found]
+
+    assert "reform_root" in found_ids
+    assert "reform_decoy" not in found_ids
+    assert found_ids.index("reform_crown") < found_ids.index("reform_root")
+    assert found_ids.index("reform_dumbledore") < found_ids.index("reform_root")
+    assert "focused_structural_group" in next(
+        item for item in found if item["node_id"] == "reform_crown"
+    )["match_reasons"]
+    assert "broad_document_fallback" in next(
+        item for item in found if item["node_id"] == "reform_root"
+    )["match_reasons"]
+
+
+def test_mixed_numeric_query_keeps_root_first_without_complete_sibling_coverage(index):
+    root = node(
+        "incomplete_root",
+        "synthetic/retrieval/Incomplete 1944.md",
+        "В 1944 году была принята реформа. Роль короны оставалась церемониальной. "
+        "Дамблдор получил особые полномочия; двойная система управления распределяла ответственность.",
+    )
+    root["node_type"] = "document"
+    crown = node(
+        "incomplete_crown",
+        root["source_path"],
+        "Роль короны в переходный период оставалась церемониальной.",
+        line=2,
+        heading=["Государственное устройство", "Роль короны"],
+    )
+    crown["parent_node_id"] = "incomplete_root"
+    decoy = node(
+        "incomplete_decoy",
+        root["source_path"],
+        "Некоторые полномочия описаны отдельно.",
+        line=3,
+        heading=["Частичное совпадение"],
+    )
+    decoy["parent_node_id"] = "incomplete_root"
+    index.import_nodes([root, crown, decoy])
+
+    found = results(index, "роль короны Дамблдор двойная система полномочия 1944")
+    found_ids = [item["node_id"] for item in found]
+
+    assert found_ids[0] == "incomplete_root"
+    assert "incomplete_crown" in found_ids
+    assert "incomplete_decoy" not in found_ids
+    assert "broad_document_fallback" not in found[0]["match_reasons"]
