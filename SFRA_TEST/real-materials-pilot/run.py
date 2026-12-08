@@ -244,13 +244,13 @@ def extract_json_section(comment, heading):
     fence_pos = comment.find(fence, heading_pos + len(heading))
     if fence_pos < 0:
         raise PilotFailure("W1 in-memory section has no JSON fence: " + heading)
-    payload_start = comment.find("\\n", fence_pos)
+    payload_start = comment.find("\n", fence_pos)
     if payload_start < 0:
         raise PilotFailure("W1 in-memory JSON section has no payload line: " + heading)
     payload_end = comment.find(chr(96) * 3, payload_start + 1)
     if payload_end < 0:
         raise PilotFailure("W1 in-memory JSON section has no closing fence: " + heading)
-    encoded = comment[payload_start + 1:payload_end].strip("\\r\\n")
+    encoded = comment[payload_start + 1:payload_end].strip("\r\n")
     return json.loads(encoded)
 
 
