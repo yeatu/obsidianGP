@@ -932,7 +932,25 @@ class SFRAIndex:
                 with_or_fallback(morph_q, "fts_morphology", 5, "morphology")
 
             # Numeric lookup uses exact canonical equality, not FTS token or substring matching.
+            # Keep the matched field so a number found only in a filename/path is not
+            # mistaken for numeric evidence inside the structural node itself.
+            number_fields_by_version: dict[int, dict[str, set[str]]] = {}
             for number_key, surface, _, _ in extract_numbers(query):
+                field_rows = conn.execute(
+                    """SELECT DISTINCT x.version_id,x.field_name
+                       FROM node_numbers x
+                       JOIN node_versions v ON v.version_id=x.version_id
+                       JOIN nodes n ON n.node_id=v.node_id
+                         AND n.current_version_id=v.version_id AND n.state='active'
+                       WHERE x.value_key=?""",
+                    (number_key,),
+                ).fetchall()
+                for field_row in field_rows:
+                    version_id = int(field_row["version_id"])
+                    number_fields_by_version.setdefault(version_id, {}).setdefault(
+                        number_key, set()
+                    ).add(field_row["field_name"])
+
                 number_rows = conn.execute(
                     """SELECT DISTINCT v.* FROM node_numbers x JOIN node_versions v ON v.version_id=x.version_id
                        JOIN nodes n ON n.node_id=v.node_id AND n.current_version_id=v.version_id AND n.state='active'
@@ -974,27 +992,126 @@ class SFRAIndex:
 
             # A mixed query containing numbers requires every exact numeric value.
             # Numeric hits alone must also not satisfy a non-numeric part of the query.
-            required_number_keys = [key for key, _, _, _ in extract_numbers(query)]
+            # For a number found only in path/title metadata, require at least two
+            # distinct lexical terms in the node's own text/heading. This prevents a
+            # shared filename number from admitting one-token sibling decoys.
+            required_number_keys = list(dict.fromkeys(
+                key for key, _, _, _ in extract_numbers(query)
+            ))
             lexical_query_tokens = _non_numeric_query_tokens(query)
+            query_term_keys = list(dict.fromkeys(
+                self.morphology.normalize_word(term) or term
+                for term in lexical_query_tokens
+                if len(self.morphology.normalize_word(term) or term) >= 3
+            ))
+            local_lexical_terms_by_version: dict[int, set[str]] = {}
+            focused_group_members: set[int] = set()
+            focused_group_parents: set[int] = set()
+
             if required_number_keys:
+                required_number_set = set(required_number_keys)
                 for version_id in list(candidates):
-                    present_numbers = {r["value_key"] for r in conn.execute(
-                        "SELECT value_key FROM node_numbers WHERE version_id=?", (version_id,)
-                    ).fetchall()}
-                    if not set(required_number_keys).issubset(present_numbers):
+                    number_fields = number_fields_by_version.get(version_id, {})
+                    if not required_number_set.issubset(number_fields):
                         del candidates[version_id]
                         continue
-                    if lexical_query_tokens:
-                        row = candidates[version_id]["row"]
-                        searchable_exact = set(tokenize(" ".join([
-                            row["title_original"], row["path_original"], row["heading_original"], row["raw_text"]
-                        ])))
-                        searchable_morph = set(tokenize(" ".join([
-                            row["title_lemmas"], row["heading_lemmas"], row["raw_lemmas"]
-                        ])))
-                        query_lemmas = set(self.morphology.normalize_text(" ".join(lexical_query_tokens)).split())
-                        if not (set(lexical_query_tokens) & searchable_exact or query_lemmas & searchable_morph):
+
+                    if not lexical_query_tokens:
+                        continue
+
+                    row = candidates[version_id]["row"]
+                    metadata_exact = set(tokenize(" ".join([
+                        row["title_original"], row["path_original"],
+                        row["heading_original"], row["raw_text"],
+                    ])))
+                    metadata_morph = set(tokenize(" ".join([
+                        row["title_lemmas"], row["heading_lemmas"], row["raw_lemmas"],
+                    ])))
+                    local_exact_text = " ".join([
+                        row["heading_original"], row["raw_text"],
+                    ])
+                    local_morph_text = " ".join([
+                        row["heading_lemmas"], row["raw_lemmas"],
+                    ])
+                    if row["node_type"] == "document":
+                        # A document title is local to its root. A path is not:
+                        # path metadata is shared by every structural child.
+                        local_exact_text += " " + row["title_original"]
+                        local_morph_text += " " + row["title_lemmas"]
+                    local_exact = set(tokenize(local_exact_text))
+                    local_morph = set(tokenize(local_morph_text))
+
+                    metadata_terms: set[str] = set()
+                    local_terms: set[str] = set()
+                    for raw_term in lexical_query_tokens:
+                        term_key = self.morphology.normalize_word(raw_term) or raw_term
+                        if raw_term in metadata_exact or term_key in metadata_morph:
+                            metadata_terms.add(term_key)
+                        if raw_term in local_exact or term_key in local_morph:
+                            local_terms.add(term_key)
+                    local_lexical_terms_by_version[int(version_id)] = local_terms
+
+                    has_direct_number = all(
+                        bool(number_fields[number_key].intersection({"raw_text", "heading_original"}))
+                        for number_key in required_number_keys
+                    )
+                    if has_direct_number:
+                        # Preserve the existing mixed text+number contract, including
+                        # lexical evidence in a title/path when the exact number itself
+                        # is present in the source node.
+                        if not metadata_terms:
                             del candidates[version_id]
+                    else:
+                        minimum_local_terms = min(2, len(query_term_keys))
+                        if len(local_terms) < minimum_local_terms:
+                            del candidates[version_id]
+
+                # A broad document root may satisfy the complete exact AND query and
+                # suppress the ordinary OR fallback. If its direct child sections
+                # collectively cover the lexical query, return those focused sections
+                # before the broad root. Require at least two independently informative
+                # siblings and an indexed document parent; isolated hits are not enough.
+                if len(query_term_keys) >= 2:
+                    siblings_by_parent: dict[tuple[str, str], list[int]] = {}
+                    for version_id, item in candidates.items():
+                        row = item["row"]
+                        parent_id = row["parent_node_id"]
+                        local_terms = local_lexical_terms_by_version.get(int(version_id), set())
+                        if parent_id and row["node_type"] != "document" and len(local_terms) >= 2:
+                            siblings_by_parent.setdefault(
+                                (row["source_path"], parent_id), []
+                            ).append(int(version_id))
+
+                    version_by_node_id = {
+                        item["row"]["node_id"]: int(version_id)
+                        for version_id, item in candidates.items()
+                    }
+                    required_terms = set(query_term_keys)
+                    for (source_path, parent_id), sibling_versions in siblings_by_parent.items():
+                        if len(sibling_versions) < 2:
+                            continue
+                        parent_version = version_by_node_id.get(parent_id)
+                        if parent_version is None:
+                            continue
+                        parent_row = candidates[parent_version]["row"]
+                        if (
+                            parent_row["source_path"] != source_path
+                            or parent_row["node_type"] != "document"
+                        ):
+                            continue
+                        covered_terms: set[str] = set()
+                        for sibling_version in sibling_versions:
+                            covered_terms.update(
+                                local_lexical_terms_by_version.get(sibling_version, set())
+                            )
+                        if required_terms.issubset(covered_terms):
+                            focused_group_members.update(sibling_versions)
+                            focused_group_parents.add(parent_version)
+
+                for version_id in focused_group_members:
+                    candidates[version_id]["reasons"].add("focused_structural_group")
+                for version_id in focused_group_parents:
+                    candidates[version_id]["reasons"].add("broad_document_fallback")
 
             # Add human-readable tier evidence, while keeping zones/notes neutral.
             query_tokens = tokenize(query)
@@ -1028,10 +1145,21 @@ class SFRAIndex:
                 result["relevance"] = {"tier": tier, "bm25": float(item["bm25"]) if item["bm25"] is not None else 0.0}
                 result["entities"] = sorted(item["entities"])
                 result["matched_aliases"] = sorted(item["aliases"])
+                # Focused sibling sections precede their broad document root only
+                # when the siblings collectively cover the complete mixed query.
+                result["_structural_priority"] = (
+                    1 if item["row"]["node_id"] in {
+                        candidates[version_id]["row"]["node_id"]
+                        for version_id in focused_group_parents
+                    } else 0
+                )
                 results.append(result)
-            results.sort(key=lambda r: (r["relevance"]["tier"],
+            results.sort(key=lambda r: (r["_structural_priority"],
+                                        r["relevance"]["tier"],
                                         r["relevance"]["bm25"],
                                         r["source_path"], r["line_start"], r["node_id"]))
+            for result in results:
+                result.pop("_structural_priority", None)
             results = results[:limit]
             return {"query": query, "entity_resolution": resolutions, "status": "ok" if results else "not_found_in_retrieval",
                     "results": results, "morphology_engine": self.morphology.engine}
