@@ -291,16 +291,14 @@ def run_w1_offline_cases(specs, snapshot, runtime, worker_commit_sha):
         if len(comments) != 2:
             raise PilotFailure("W1 did not produce exactly STARTED and terminal in-memory comments")
         final_comment = comments[-1]["body"]
-        if outcome != "COMPLETED":
-            safe_headings = [
-                line[:120] for line in final_comment.splitlines()[:6]
-                if line.startswith("SFRA ") or line.startswith("<!-- SFRA")
-            ]
+        status = extract_json_section(final_comment, "SFRA transport status v2")
+        if outcome != "COMPLETED" or status.get("transport_status") != "COMPLETED":
             raise PilotFailure(
                 "W1 in-memory " + operation + " outcome was " + str(outcome)
-                + "; safe headings=" + repr(safe_headings)
+                + "; transport_status=" + str(status.get("transport_status"))
+                + "; error_code=" + str(status.get("error_code"))
+                + "; status_operation=" + str(status.get("operation"))
             )
-        status = extract_json_section(final_comment, "SFRA transport status v2")
         projection = extract_json_section(final_comment, "SFRA source content v1")
         if outcome != "COMPLETED" or status.get("transport_status") != "COMPLETED":
             raise PilotFailure("W1 real-materials operation did not complete")
