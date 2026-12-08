@@ -204,21 +204,31 @@ class CapturingApplication:
 
 
 def extract_json_section(comment, heading):
-    prefix = heading + "\\n\\n" + chr(96) * 3 + "json\\n"
-    if prefix not in comment:
+    heading_pos = comment.find(heading)
+    if heading_pos < 0:
         safe_headings = [
-            line[:120] for line in comment.splitlines()[:6]
+            line[:120] for line in comment.splitlines()[:8]
             if line.startswith("SFRA ") or line.startswith("<!-- SFRA")
         ]
         raise PilotFailure(
             "W1 in-memory comment is missing " + heading
             + "; safe headings=" + repr(safe_headings)
         )
-    encoded = comment.split(prefix, 1)[1].split("\\n" + chr(96) * 3, 1)[0]
+    fence = chr(96) * 3 + "json"
+    fence_pos = comment.find(fence, heading_pos + len(heading))
+    if fence_pos < 0:
+        raise PilotFailure("W1 in-memory section has no JSON fence: " + heading)
+    payload_start = comment.find("\\n", fence_pos)
+    if payload_start < 0:
+        raise PilotFailure("W1 in-memory JSON section has no payload line: " + heading)
+    payload_end = comment.find(chr(96) * 3, payload_start + 1)
+    if payload_end < 0:
+        raise PilotFailure("W1 in-memory JSON section has no closing fence: " + heading)
+    encoded = comment[payload_start + 1:payload_end].strip("\\r\\n")
     return json.loads(encoded)
 
 
-def run_w1_offline_cases(specs, snapshot, runtime, worker_commit_sha):
+def run_w1_offline_cases(specs, snapshot, runtime, second_runtime, worker_commit_sha):
     """Exercise real W1 Issue parsing, worker, handler and content projection offline."""
     from sfra_context_integrations import ReadSourceService
     from sfra_issue_core import IssueWorkerCore
@@ -230,6 +240,7 @@ def run_w1_offline_cases(specs, snapshot, runtime, worker_commit_sha):
     from sfra_web_adapter.ports import GitHubCommentStatusStore, GitHubIssueReader
 
     reader, _, search_service, _ = runtime
+    reader2 = second_runtime[0]
     read_service = ReadSourceService(reader)
     search_capture = CapturingApplication(search_service, "search")
     read_capture = CapturingApplication(read_service, "read")
@@ -291,14 +302,19 @@ def run_w1_offline_cases(specs, snapshot, runtime, worker_commit_sha):
         if len(comments) != 2:
             raise PilotFailure("W1 did not produce exactly STARTED and terminal in-memory comments")
         final_comment = comments[-1]["body"]
-        status = extract_json_section(final_comment, "SFRA transport status v2")
-        if outcome != "COMPLETED" or status.get("transport_status") != "COMPLETED":
+        status = status_store.get_status(issue_number)
+        if status is None:
+            raise PilotFailure("W1 in-memory " + operation + " did not store a typed transport status")
+        if outcome != "COMPLETED" or status.transport_status != "COMPLETED":
             raise PilotFailure(
                 "W1 in-memory " + operation + " outcome was " + str(outcome)
-                + "; transport_status=" + str(status.get("transport_status"))
-                + "; error_code=" + str(status.get("error_code"))
-                + "; status_operation=" + str(status.get("operation"))
+                + "; transport_status=" + str(status.transport_status)
+                + "; error_code=" + str(status.error_code)
+                + "; status_operation=" + str(status.operation)
             )
+        expected_heading = "SFRA transport status v" + str(status.status_schema_version)
+        if expected_heading not in final_comment:
+            raise PilotFailure("W1 terminal comment omitted its typed status heading")
         projection = extract_json_section(final_comment, "SFRA source content v1")
         if outcome != "COMPLETED" or status.get("transport_status") != "COMPLETED":
             raise PilotFailure("W1 real-materials operation did not complete")
@@ -327,6 +343,35 @@ def run_w1_offline_cases(specs, snapshot, runtime, worker_commit_sha):
         candidate, candidate_count = find_candidate(
             search_result.search, spec["expected_path"]
         )
+        address = reader.resolve_current_node(candidate.node_id, snapshot.ref)
+        if (
+            address.get("status") != "ok"
+            or address.get("address", {}).get("content_hash") != candidate.content_hash
+        ):
+            raise PilotFailure(spec["label"] + ": W1 search target did not resolve through E1")
+        document_read = reader.read_scope(
+            candidate.node_id, candidate.content_hash, "document", snapshot.ref
+        )
+        if document_read.get("status") != "ok" or not document_read.get("fragments"):
+            raise PilotFailure(spec["label"] + ": W1 target document scope read failed")
+        document_fragment = next(
+            (item for item in document_read["fragments"] if item.get("role") == "document"),
+            document_read["fragments"][0],
+        )
+        if sha256_text(document_fragment["raw_text"]) != candidate.document_hash:
+            raise PilotFailure(spec["label"] + ": W1 target document hash verification failed")
+
+        second_address = reader2.resolve_current_node(
+            candidate.node_id, reader2.pinned_snapshot.ref
+        )
+        stable = (
+            second_address.get("status") == "ok"
+            and second_address.get("address", {}).get("content_hash") == candidate.content_hash
+            and second_address.get("address", {}).get("source_path") == candidate.source_path
+        )
+        if not stable:
+            raise PilotFailure(spec["label"] + ": W1 target Node ID changed across independent builds")
+
         included = search_result.context_pack.get("Included", [])
         target_included = [
             item for item in included
@@ -383,6 +428,16 @@ def run_w1_offline_cases(specs, snapshot, runtime, worker_commit_sha):
             "read_projection_items": len(read_projection["items"]),
             "read_source_bytes": len(fragment.raw_text.encode("utf-8")),
             "read_source_hash_verified": True,
+            "node_read_status": read_result.status,
+            "node_bytes": len(fragment.raw_text.encode("utf-8")),
+            "document_read_status": document_read["status"],
+            "document_bytes": len(document_fragment["raw_text"].encode("utf-8")),
+            "document_hash_verified": True,
+            "context_pack_status": search_result.context_pack.get("status"),
+            "included": len(included),
+            "deferred": len(search_result.context_pack.get("Deferred", [])),
+            "stable_node_id_on_fresh_build": stable,
+            "relevance_tier": candidate.relevance_tier,
             "search_comment_bytes": len(search_comment.encode("utf-8")),
             "read_comment_bytes": len(read_comment.encode("utf-8")),
             "comments_written_to_github": False,
@@ -546,10 +601,10 @@ def main():
 
         runtime, runtime2 = make_runtime(snapshot), make_runtime(snapshot2)
         counts = get_database_summary(first.index_result.database_path)
-        results = [run_case(s, snapshot, runtime, runtime2) for s in specs]
         w1_results = run_w1_offline_cases(
-            specs, snapshot, runtime, worker_commit_sha=code_sha
+            specs, snapshot, runtime, runtime2, worker_commit_sha=code_sha
         )
+        results = w1_results
 
         snapshot.verify_current()
         snapshot2.verify_current()
