@@ -26,6 +26,23 @@ _SAFE_BUSINESS_STATUSES = frozenset({
 })
 _SCOPES = frozenset({"node", "parent", "neighbors", "document"})
 
+# Frozen transport-status-v2 allowlists. Keep these aligned with
+# sfra_issue_core.status._BUSINESS_STATUSES and _DIAGNOSTICS. V3 extends them
+# additively; V1 Issue requests must never leak V3-only values into V2.
+_V2_BUSINESS_STATUSES = frozenset({
+    "ok", "stale", "stale_source", "ambiguous", "deleted", "not_found",
+    "invalid_request", "source_unavailable", "integrity_error", "budget_exceeded",
+    "snapshot_mismatch", "complete", "partial", "empty", "error", "unknown",
+    "budget_limited", "failed",
+})
+_V2_DIAGNOSTIC_CODES = frozenset({
+    "retrieval_partial", "budget_limited", "budget_exceeded", "source_checked",
+    "invalid_request", "stale_source", "ambiguous", "deleted", "not_found",
+    "snapshot_mismatch", "document_hash_mismatch", "snapshot_generation_mismatch",
+    "source_unavailable", "integrity_error", "dependency_missing",
+    "dependency_unresolved", "search_incomplete", "retrieval_error",
+})
+
 
 class SafeProjectionError(ValueError):
     """A V2.1 application result cannot be projected safely."""
@@ -86,6 +103,34 @@ class SafeResultProjector:
         if operation == "read_source":
             return self._project_read_source(result)
         raise SafeProjectionError("Unsupported operation")
+
+    def project_v2(self, operation: Operation, result: object) -> SafeResultProjection:
+        """Project into the frozen Transport Status v2 allowlists.
+
+        The underlying E2/B1 services may emit additive v3 diagnostics and
+        business statuses. Legacy sfra.issue.v1 requests keep their exact v2
+        wire contract by dropping unsupported diagnostic codes and mapping
+        newer business statuses to the existing neutral "unknown" value.
+        This changes only the bounded metadata projection, never search results,
+        Context Pack contents, or source-read bytes.
+        """
+        projected = self.project(operation, result)
+        business_status = (
+            projected.business_status
+            if projected.business_status in _V2_BUSINESS_STATUSES
+            else "unknown"
+        )
+        diagnostic_codes = tuple(
+            code for code in projected.diagnostic_codes
+            if code in _V2_DIAGNOSTIC_CODES
+        )
+        return SafeResultProjection(
+            operation=projected.operation,
+            business_status=business_status,
+            scope=projected.scope,
+            counts=projected.counts,
+            diagnostic_codes=diagnostic_codes,
+        )
 
     def _project_search(self, result: object) -> SafeResultProjection:
         if not isinstance(result, ContextIntegrationResult):
