@@ -60,6 +60,8 @@ def evaluate_case(case, repetitions):
     stable = all(order == first for order in orders)
     duplicate_counts = [len(order) - len(set(order)) for order in orders]
     no_duplicates = all(count == 0 for count in duplicate_counts)
+    forbidden = set(case.get("forbidden_node_ids", []))
+    forbidden_absent = all(not forbidden.intersection(order) for order in orders)
     expected_exception = case.get("expected_exception")
     exceptions = [item.get("exception") for item in repetitions]
     exception_ok = (
@@ -86,6 +88,7 @@ def evaluate_case(case, repetitions):
         "expected_status": status_ok,
         "expected_empty": empty_ok,
         "recall_at_k": recallk == 1.0 if expected else True,
+        "forbidden_results_absent": forbidden_absent,
     }
     passed = all(checks.values()) if gate else None
     return {
@@ -97,6 +100,8 @@ def evaluate_case(case, repetitions):
         "precision_at_k": precisionk, "reciprocal_rank": mrr,
         "stable_order": stable, "no_duplicates": no_duplicates,
         "max_duplicate_count": max(duplicate_counts, default=0),
+        "forbidden_node_ids": sorted(forbidden),
+        "forbidden_results_absent": forbidden_absent,
         "expected_order_match": order_ok, "expected_status_match": status_ok,
         "expected_empty_match": empty_ok,
         "expected_status": expected_status,
@@ -131,8 +136,8 @@ def render_markdown(report):
         f"| Stable gated order | {report['stable_gate_cases']} / {report['gate_cases']} |",
         f"| Gated cases with duplicates | {report['duplicate_gate_cases']} |",
         "", "## Per-query results", "",
-        "| Case | Category | Query | Expected | Results | Recall@k | Precision@k | Stable | Gate |",
-        "|---|---|---|---|---|---:|---:|---:|---|",
+        "| Case | Category | Query | Expected | Results | Recall@k | Precision@k | Forbidden absent | Stable | Gate |",
+        "|---|---|---|---|---|---:|---:|---|---:|---|",
     ]
     for item in report["cases"]:
         value = item["recall_at_k"]
@@ -143,6 +148,7 @@ def render_markdown(report):
             f"| {item['id']} | {item['category']} | {item['query']} | "
             f"{', '.join(item['expected_node_ids']) or 'empty'} | "
             f"{', '.join(item['result_node_ids']) or 'empty'} | {recall} | {precision_text} | "
+            f"{'yes' if item['forbidden_results_absent'] else 'no'} | "
             f"{'yes' if item['stable_order'] else 'no'} | {item['status']} |"
         )
     lines.extend([
