@@ -1062,7 +1062,13 @@ class SFRAIndex:
                         if not metadata_terms:
                             del candidates[version_id]
                     else:
-                        minimum_local_terms = min(2, max(1, len(query_term_keys)))
+                        # Keep a document root as a broad fallback with one local
+                        # lexical anchor. Structural sections need stronger evidence
+                        # so a filename-level number cannot admit a one-token decoy.
+                        minimum_local_terms = (
+                            1 if row["node_type"] == "document"
+                            else min(2, max(1, len(query_term_keys)))
+                        )
                         if len(local_terms) < minimum_local_terms:
                             del candidates[version_id]
 
