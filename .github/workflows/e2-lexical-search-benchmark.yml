@@ -6,6 +6,7 @@ on:
       - "GPT/Нейросеть/Проекты/Исполнитель 2/Сессия 2/Реализация/lexical_benchmark/**"
       - "GPT/Нейросеть/Проекты/Исполнитель 2/Сессия 2/Реализация/README.md"
       - "GPT/Нейросеть/Проекты/Исполнитель 2/Сессия 1/Реализация/source/src/sfra_search/**"
+      - "GPT/Нейросеть/Проекты/Исполнитель 2/Сессия 1/Реализация/source/tests/**"
       - "GPT/Нейросеть/Проекты/Исполнитель 2/Сессия 1/Реализация/source/pyproject.toml"
   workflow_dispatch:
 
@@ -37,7 +38,9 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          source_dir="GPT/Нейросеть/Проекты/Исполнитель 2/Сессия 1/Реализация/source"
           benchmark_dir="GPT/Нейросеть/Проекты/Исполнитель 2/Сессия 2/Реализация/lexical_benchmark"
+          python -m pytest -q "$source_dir/tests"
           python -m pytest -q "$benchmark_dir/test_runner.py"
 
       - name: Run synthetic-only lexical search baseline
