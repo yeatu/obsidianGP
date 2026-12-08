@@ -1,0 +1,213 @@
+name: E2 synthetic-only package and gold validation (C1 crisis alias)
+
+on:
+  pull_request:
+    branches:
+      - c1/e2-validation-base-2026-12-08
+    paths:
+      - ".github/workflows/e2-synthetic-full-validation.yml"
+      - "GPT/Нейросеть/Проекты/Исполнитель 2/Сессия 1/Реализация/source/**"
+      - "GPT/Нейросеть/Проекты/Исполнитель 1/Сессия 1/Реализация/**"
+      - "GPT/Нейросеть/Проекты/Исполнитель 1/Сессия 2/Benchmark/**"
+      - "GPT/Нейросеть/Проекты/Аналитик 1/Сессия 4/Issue 41/**"
+      - "GPT/Нейросеть/Проекты/Исполнитель 3/Сессия 1/Реализация/Этап Б1/**"
+      - "GPT/Нейросеть/Проекты/Исполнитель 3/Сессия 1/Реализация/Этап В1/**"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: c1-e2-synthetic-validation-${{ github.event.pull_request.number }}
+  cancel-in-progress: false
+
+jobs:
+  e2-package-and-gold:
+    if: github.event.pull_request.head.ref == 'c1/e2-validation-alias-2026-12-08'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Check out only E1/E2/B1/E3 and synthetic gold fixtures
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          sparse-checkout: |
+            .github/workflows
+            GPT/Нейросеть/Проекты/Исполнитель 1/Сессия 1/Реализация
+            GPT/Нейросеть/Проекты/Исполнитель 1/Сессия 2/Benchmark
+            GPT/Нейросеть/Проекты/Исполнитель 2/Сессия 1/Реализация/source
+            GPT/Нейросеть/Проекты/Аналитик 1/Сессия 4/Issue 41
+            GPT/Нейросеть/Проекты/Исполнитель 3/Сессия 1/Реализация/Этап Б1
+            GPT/Нейросеть/Проекты/Исполнитель 3/Сессия 1/Реализация/Этап В1
+          sparse-checkout-cone-mode: true
+      - name: Assert production Vault and state are not checked out
+        shell: bash
+        run: |
+          set -euo pipefail
+          test ! -e "ГП"
+          test ! -e "sfra-state"
+          test -z "$(git ls-files -- 'ГП' 'sfra-state')"
+          sparse_paths="$(git sparse-checkout list)"
+          ! printf '%s\\n' "$sparse_paths" | grep -Eq '(^|/)(ГП|sfra-state)(/|$)'
+          echo "PRODUCTION_SOURCE_AND_STATE=EXCLUDED"
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install local SFRA packages and test dependencies
+        id: install
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -m pip install --upgrade pip
+          python -m pip install "jsonschema[format]==4.25.1"
+          python -m pip install \
+            "GPT/Нейросеть/Проекты/Исполнитель 1/Сессия 1/Реализация" \
+            "GPT/Нейросеть/Проекты/Исполнитель 2/Сессия 1/Реализация/source" \
+            "GPT/Нейросеть/Проекты/Исполнитель 3/Сессия 1/Реализация/Этап Б1" \
+            "GPT/Нейросеть/Проекты/Исполнитель 3/Сессия 1/Реализация/Этап В1"
+          python -m pip install "pytest==8.4.2"
+      - name: Run the complete E2 source package test suite on synthetic fixtures
+        id: e2_tests
+        if: steps.install.outcome == 'success'
+        continue-on-error: true
+        env:
+          PYTHONDONTWRITEBYTECODE: "1"
+        shell: bash
+        run: |
+          set -euo pipefail
+          source_dir="GPT/Нейросеть/Проекты/Исполнитель 2/Сессия 1/Реализация/source"
+          python -m pytest -p no:cacheprovider -q "$source_dir/tests" --junitxml "$RUNNER_TEMP/e2-source-tests.xml"
+      - name: Run the gold benchmark schema and fixture preflight tests
+        id: gold_preflight
+        if: steps.install.outcome == 'success'
+        continue-on-error: true
+        env:
+          PYTHONDONTWRITEBYTECODE: "1"
+        shell: bash
+        run: |
+          set -euo pipefail
+          benchmark_dir="GPT/Нейросеть/Проекты/Исполнитель 1/Сессия 2/Benchmark"
+          python -m pytest -p no:cacheprovider -q "$benchmark_dir/test_runner.py" --junitxml "$RUNNER_TEMP/gold-preflight-tests.xml"
+      - name: Run two complete 42-case synthetic gold attempts and compare report bytes
+        id: gold_runs
+        if: steps.install.outcome == 'success'
+        continue-on-error: true
+        shell: bash
+        env:
+          PYTHONHASHSEED: "0"
+          PYTHONDONTWRITEBYTECODE: "1"
+          BENCHMARK_PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          BENCHMARK_PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          BENCHMARK_CHECKOUT_SHA: ${{ github.sha }}
+          BENCHMARK_PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          set -euo pipefail
+          benchmark_dir="GPT/Нейросеть/Проекты/Исполнитель 1/Сессия 2/Benchmark"
+          output_root="$RUNNER_TEMP/e2-full-validation"
+          mkdir -p "$output_root"
+          set +e
+          python "$benchmark_dir/runner.py" --output-dir "$output_root/attempt-1"
+          attempt_1_rc=$?
+          python "$benchmark_dir/runner.py" --output-dir "$output_root/attempt-2"
+          attempt_2_rc=$?
+          set -e
+          echo "Attempt 1 exit code: $attempt_1_rc"
+          echo "Attempt 2 exit code: $attempt_2_rc"
+          test -s "$output_root/attempt-1/benchmark.json"
+          test -s "$output_root/attempt-1/benchmark.md"
+          test -s "$output_root/attempt-2/benchmark.json"
+          test -s "$output_root/attempt-2/benchmark.md"
+          cmp "$output_root/attempt-1/benchmark.json" "$output_root/attempt-2/benchmark.json"
+          cmp "$output_root/attempt-1/benchmark.md" "$output_root/attempt-2/benchmark.md"
+          sha256sum "$output_root/attempt-1/benchmark.json" "$output_root/attempt-1/benchmark.md"
+          sha256sum "$output_root/attempt-2/benchmark.json" "$output_root/attempt-2/benchmark.md"
+          if [ "$attempt_1_rc" -ne 0 ] || [ "$attempt_2_rc" -ne 0 ]; then
+            echo "At least one full gold benchmark attempt failed a quality or invariant gate." >&2
+            exit 1
+          fi
+      - name: Print sanitized aggregate metrics and status mismatches
+        if: steps.gold_runs.outcome == 'success'
+        shell: bash
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import json
+          from pathlib import Path
+
+          report_path = Path(__import__("os").environ["RUNNER_TEMP"]) / "e2-full-validation/attempt-1/benchmark.json"
+          report = json.loads(report_path.read_text(encoding="utf-8"))
+          mismatches = [
+              {
+                  "case_id": item["case_id"],
+                  "expected_status": item["expected_status"],
+                  "actual_status": item["actual_status"],
+                  "diagnostic": item["context_status_diagnostic"],
+                  "retrieval_recall": item["retrieval_recall"],
+                  "context_precision": item["context_precision"],
+                  "token_efficiency": item["token_efficiency"],
+                  "facet_coverage": item["facet_coverage"],
+                  "gate_passed": item["gate_passed"],
+              }
+              for item in report["cases"]
+              if not item["status_match"]
+          ]
+          summary = {
+              "implementation_ref": report["implementation_ref"],
+              "corpus_version": report["corpus_version"],
+              "corpus_digest": report["corpus_digest"],
+              "gate_summary": report["gate_summary"],
+              "aggregate": report["aggregate"],
+              "status_mismatches": mismatches,
+          }
+          print(json.dumps(summary, ensure_ascii=False, sort_keys=True, indent=2))
+          PY
+      - name: Verify validation run made no repository writes
+        id: workspace_clean
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          git diff --exit-code
+          for package_dir in \
+            "GPT/Нейросеть/Проекты/Исполнитель 1/Сессия 1/Реализация" \
+            "GPT/Нейросеть/Проекты/Исполнитель 2/Сессия 1/Реализация/source" \
+            "GPT/Нейросеть/Проекты/Исполнитель 3/Сессия 1/Реализация/Этап Б1" \
+            "GPT/Нейросеть/Проекты/Исполнитель 3/Сессия 1/Реализация/Этап В1"; do
+            find "$package_dir" -type d \( -name .pytest_cache -o -name __pycache__ -o -name '*.egg-info' -o -name build -o -name dist \) -prune -exec rm -rf {} +
+          done
+          status="$(git -c core.quotePath=false status --porcelain)"
+          echo "$status"
+          test -z "$status"
+      - name: Enforce aggregate validation gate
+        if: always()
+        shell: bash
+        env:
+          INSTALL_OUTCOME: ${{ steps.install.outcome }}
+          E2_TESTS_OUTCOME: ${{ steps.e2_tests.outcome }}
+          GOLD_PREFLIGHT_OUTCOME: ${{ steps.gold_preflight.outcome }}
+          GOLD_RUNS_OUTCOME: ${{ steps.gold_runs.outcome }}
+          WORKSPACE_CLEAN_OUTCOME: ${{ steps.workspace_clean.outcome }}
+        run: |
+          set -euo pipefail
+          echo "install=$INSTALL_OUTCOME"
+          echo "E2-tests=$E2_TESTS_OUTCOME"
+          echo "gold-preflight=$GOLD_PREFLIGHT_OUTCOME"
+          echo "gold-runs=$GOLD_RUNS_OUTCOME"
+          echo "workspace-clean=$WORKSPACE_CLEAN_OUTCOME"
+          test "$INSTALL_OUTCOME" = success
+          test "$E2_TESTS_OUTCOME" = success
+          test "$GOLD_PREFLIGHT_OUTCOME" = success
+          test "$GOLD_RUNS_OUTCOME" = success
+          test "$WORKSPACE_CLEAN_OUTCOME" = success
+      - name: Upload synthetic-only test and benchmark evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: e2-synthetic-full-validation-${{ github.run_id }}-attempt-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/e2-source-tests.xml
+            ${{ runner.temp }}/gold-preflight-tests.xml
+            ${{ runner.temp }}/e2-full-validation/
+          if-no-files-found: warn
+          retention-days: 30
