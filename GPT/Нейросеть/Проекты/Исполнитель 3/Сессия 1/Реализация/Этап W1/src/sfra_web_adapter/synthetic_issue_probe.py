@@ -36,6 +36,7 @@ from sfra_search.runtime import search_structural_database
 from .event import parse_opened_issue_event, EventRejection
 from .github_api import GitHubREST
 from .handler import handle_opened_event
+from .content_response import project_search_result, SCHEMA_VERSION as CONTENT_RESPONSE_SCHEMA
 from .ports import GitHubIssueReader, GitHubCommentStatusStore
 
 PROBE_TITLE_PREFIX = "[SFRA] [SYNTHETIC-TEST]"
@@ -50,6 +51,7 @@ SOURCE_TEXT = (
     "The training exception allows fourteen tokens during exercise.\n"
 )
 SUMMARY_HEADER = "SFRA synthetic Issue probe v1"
+CONTENT_HEADER = "SFRA source content v1"
 SUMMARY_SCHEMA = "sfra.synthetic.issue-probe.v1"
 SUMMARY_FIELDS = {
     "schema_version",
@@ -67,6 +69,9 @@ SUMMARY_FIELDS = {
     "target_included",
     "e1_provenance_verified",
     "production_data_accessed",
+    "content_projection_items",
+    "content_projection_bytes",
+    "source_content_published",
 }
 
 
@@ -321,6 +326,139 @@ def _verified_summary_comment(comments: list[dict[str, object]], expected_body: 
     return False
 
 
+
+def _validate_source_content_comment(
+    comment: Mapping[str, object],
+    *,
+    expected_snapshot_id: str,
+    expected_source_commit_sha: str,
+) -> dict[str, object]:
+    """Validate one real W1 content projection from the originating bot comment."""
+    user = comment.get("user")
+    body = comment.get("body")
+    if not isinstance(user, Mapping) or (
+        user.get("login") != "github-actions[bot]"
+        or user.get("type") != "Bot"
+        or user.get("id") != 41898282
+    ):
+        raise SyntheticProbeError("content_comment_bot_identity_mismatch")
+    if not isinstance(body, str):
+        raise SyntheticProbeError("content_comment_body_invalid")
+    marker = "\n\n" + CONTENT_HEADER + "\n\n\x60\x60\x60json\n"
+    if body.count(marker) != 1:
+        raise SyntheticProbeError("content_projection_block_missing_or_ambiguous")
+    before, after = body.split(marker, 1)
+    encoded = after.split("\n\x60\x60\x60", 1)[0]
+    try:
+        projection = json.loads(encoded)
+    except json.JSONDecodeError as exc:
+        raise SyntheticProbeError("content_projection_json_invalid") from exc
+
+    expected_fields = {
+        "schema_version", "operation", "snapshot_id", "source_revision",
+        "business_status", "content_status", "counts", "items",
+    }
+    if not isinstance(projection, Mapping) or set(projection) != expected_fields:
+        raise SyntheticProbeError("content_projection_envelope_invalid")
+    if (
+        projection.get("schema_version") != CONTENT_RESPONSE_SCHEMA
+        or projection.get("operation") != "search_vault"
+        or projection.get("snapshot_id") != expected_snapshot_id
+        or projection.get("source_revision") != {
+            "kind": "git_commit", "commit_sha": expected_source_commit_sha
+        }
+        or projection.get("business_status") != "complete"
+        or projection.get("content_status") != "included"
+    ):
+        raise SyntheticProbeError("content_projection_snapshot_or_status_mismatch")
+
+    counts = projection.get("counts")
+    items = projection.get("items")
+    if (
+        not isinstance(counts, Mapping)
+        or set(counts) != {"items", "deferred", "content_bytes"}
+        or not isinstance(items, list)
+        or counts.get("items") != len(items)
+        or not 1 <= len(items) <= 12
+        or type(counts.get("deferred")) is not int
+        or counts["deferred"] < 0
+        or type(counts.get("content_bytes")) is not int
+    ):
+        raise SyntheticProbeError("content_projection_counts_invalid")
+
+    seen: set[str] = set()
+    total_bytes = 0
+    target_found = False
+    expected_item_fields = {
+        "node_id", "source_path", "heading_path", "line_start", "line_end",
+        "content_hash", "document_hash", "index_generation", "role",
+        "inclusion_reason", "is_required_dependency", "raw_text",
+    }
+    for item in items:
+        if not isinstance(item, Mapping) or set(item) != expected_item_fields:
+            raise SyntheticProbeError("content_projection_item_invalid")
+        node_id = item.get("node_id")
+        source_path = item.get("source_path")
+        raw_text = item.get("raw_text")
+        digest = item.get("content_hash")
+        if (
+            not isinstance(node_id, str)
+            or not node_id
+            or node_id in seen
+            or source_path != SOURCE_PATH
+            or item.get("role") != "included"
+            or not isinstance(raw_text, str)
+            or not isinstance(digest, str)
+            or "sha256:" + hashlib.sha256(raw_text.encode("utf-8")).hexdigest() != digest
+        ):
+            raise SyntheticProbeError("content_projection_item_provenance_invalid")
+        size = len(raw_text.encode("utf-8"))
+        if size > 24 * 1024:
+            raise SyntheticProbeError("content_projection_item_exceeds_limit")
+        seen.add(node_id)
+        total_bytes += size
+        target_found = target_found or (
+            "dragon treaty" in raw_text.lower()
+            or SOURCE_TEXT == raw_text
+        )
+
+    if (
+        total_bytes > 36 * 1024
+        or total_bytes != counts.get("content_bytes")
+        or len(encoded.encode("utf-8")) > 48 * 1024
+        or not target_found
+    ):
+        raise SyntheticProbeError("content_projection_budget_or_target_invalid")
+    if SOURCE_TEXT in before:
+        raise SyntheticProbeError("source_text_leaked_outside_content_block")
+    return {
+        "items": len(items),
+        "content_bytes": total_bytes,
+        "snapshot_id": expected_snapshot_id,
+        "target_present": target_found,
+    }
+
+
+def _verified_source_content_comment(
+    comments: list[dict[str, object]],
+    *,
+    expected_snapshot_id: str,
+    expected_source_commit_sha: str,
+) -> dict[str, object]:
+    matches = []
+    for comment in comments:
+        body = comment.get("body")
+        if isinstance(body, str) and ("\n\n" + CONTENT_HEADER + "\n\n") in body:
+            matches.append(comment)
+    if len(matches) != 1:
+        raise SyntheticProbeError("content_comment_count_mismatch")
+    return _validate_source_content_comment(
+        matches[0],
+        expected_snapshot_id=expected_snapshot_id,
+        expected_source_commit_sha=expected_source_commit_sha,
+    )
+
+
 def run_probe(environ: Mapping[str, str]) -> dict[str, object]:
     required = (
         "GITHUB_TOKEN",
@@ -407,6 +545,11 @@ def run_probe(environ: Mapping[str, str]) -> dict[str, object]:
             read_source_application=read_capture,
         )
 
+        def response_projection(operation: str):
+            if operation != "search_vault" or search_capture.last_result is None:
+                raise SyntheticProbeError("unsupported_content_projection_operation")
+            return project_search_result(search_capture.last_result)
+
         outcome = handle_opened_event(
             payload,
             event_name="issues",
@@ -415,6 +558,8 @@ def run_probe(environ: Mapping[str, str]) -> dict[str, object]:
             worker=worker,
             snapshot=snapshot.ref,
             worker_commit_sha=worker_sha,
+            response_projection=response_projection,
+            content_snapshot=snapshot,
         )
         snapshot.verify_current()
         if outcome != "COMPLETED":
@@ -487,24 +632,40 @@ def run_probe(environ: Mapping[str, str]) -> dict[str, object]:
             "target_included": True,
             "e1_provenance_verified": True,
             "production_data_accessed": False,
+            "content_projection_items": content_projection["items"],
+            "content_projection_bytes": content_projection["content_bytes"],
+            "source_content_published": True,
         }
         summary = _render_summary(report)
 
-        # Ensure no source excerpt or fixture path is present in the W1 transport
-        # comments before adding the aggregate-only completion marker.
+        # Source text may appear only inside the dedicated W1 content projection.
+        # The status JSON and aggregate completion summary remain content-free.
         comments_before_summary = client.list_comments(issue_number)
+        content_projection = _verified_source_content_comment(
+            comments_before_summary,
+            expected_snapshot_id=snapshot.ref.snapshot_id,
+            expected_source_commit_sha=snapshot.ref.vault_commit_sha,
+        )
         for item in comments_before_summary:
             comment_body = item.get("body")
-            if isinstance(comment_body, str) and (
-                SOURCE_TEXT in comment_body
-                or str(source_root) in comment_body
-                or str(sidecar_root) in comment_body
-            ):
-                raise SyntheticProbeError("source_text_or_temp_path_leaked")
+            if not isinstance(comment_body, str):
+                continue
+            if str(source_root) in comment_body or str(sidecar_root) in comment_body:
+                raise SyntheticProbeError("temporary_path_leaked_to_issue_comment")
+            if SUMMARY_HEADER in comment_body and SOURCE_TEXT in comment_body:
+                raise SyntheticProbeError("source_text_leaked_into_summary")
+        if content_projection.get("items") != len(included_ids):
+            raise SyntheticProbeError("content_projection_item_count_mismatch")
         client.create_comment(issue_number, summary)
         comments_after_summary = client.list_comments(issue_number)
         if not _verified_summary_comment(comments_after_summary, summary):
             raise SyntheticProbeError("summary_comment_readback_failed")
+        if _verified_source_content_comment(
+            comments_after_summary,
+            expected_snapshot_id=snapshot.ref.snapshot_id,
+            expected_source_commit_sha=snapshot.ref.vault_commit_sha,
+        ) != content_projection:
+            raise SyntheticProbeError("content_projection_readback_changed")
 
         snapshot.verify_current()
         final = dict(report)
