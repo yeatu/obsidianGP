@@ -210,3 +210,51 @@ transport-neutral worker contract.
 
 No GitHub REST call, real Issue write, real Issues event or production worker
 activation occurs in these tests.
+
+
+## GitHub Issues synthetic-only end-to-end probe
+
+The additive `.github/workflows/sfra-w1-synthetic-issue-probe.yml` is a separate
+non-production lane. It accepts only an owner-authored
+`[SFRA] [SYNTHETIC-TEST]` Issue opened in `yeatu/obsidianGP`. Its job receives
+`contents: read` and `issues: write`; the workflow-level permission set is
+empty. Checkout is sparse and excludes `ГП/`, `sfra-state/`, production
+SQLite, sidecars, manifests and provider data.
+
+The request body is parsed twice: the webhook metadata/body are bound by W1's
+event parser, then V2.2 `IssueRequestParser` validates the exact UTF-8 bytes
+and `sha256` digest. Only one `sfra.issue.v1` request is accepted:
+`search_vault`, exact query `dragon treaty`, `budget_tokens=1200`. Every
+other query, operation, protocol, budget or extra payload field is rejected
+before the synthetic retrieval pipeline is invoked.
+
+For the accepted request the runner creates a disposable local Git source
+repository containing one synthetic Markdown note, builds E1 SQLite with
+`source-address-v1`, creates and locally commits an E1 state sidecar, then
+binds the pair with E3 `bind_pinned_snapshot()`. The manifest explicitly
+identifies the source as `synthetic/sfra-issue-probe`; neither the repository
+nor the snapshot claims to be `yeatu/obsidianGP@main:ГП`.
+
+The existing W1 `handle_opened_event()` and V2.2 `IssueWorkerCore` execute
+against the actual GitHub IssueReader/comment ports. E2 uses
+`search_structural_database`, E3 reads the exact E1 source node, and B1 must
+include the synthetic target in the Context Pack. W1 writes its normal
+body-digest marker and content-free transport status to the originating Issue.
+A second, aggregate-only machine-readable completion comment records the
+request digest, code/run/source snapshot identities and candidate/inclusion
+counts. The synthetic excerpt and local temporary paths are forbidden from
+both comments and logs. The script reads the exact summary comment back and
+requires the authenticated `github-actions[bot]` identity.
+
+The workflow's pull-request job runs the E1, E2, B1, E3, V2.2 and W1 synthetic
+test suites. The Issue job runs only for the exact owner/title/event guard.
+The normal production worker may receive the generic `issues.opened` webhook,
+but its independent `SFRA_W1_PRODUCTION_ENABLED` guard remains unchanged and
+must leave its admission/worker jobs skipped.
+
+This lane proves a connected GitHub Issue → Actions → strict W1 request
+validation → real E1/E2/E3/B1/V2.2 services over disposable synthetic data →
+originating Issue comment → authenticated comment readback. It does not
+process the production Vault, activate the production worker, or measure
+final LLM natural-language answer quality. The production HOLD in #483 remains
+unchanged.
