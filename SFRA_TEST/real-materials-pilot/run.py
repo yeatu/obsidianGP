@@ -331,6 +331,7 @@ def run_w1_offline_cases(specs, snapshot, runtime, second_runtime, worker_commit
         status = status_store.get_status(issue_number)
         if status is None:
             raise PilotFailure("W1 in-memory " + operation + " did not store a typed transport status")
+        status_mapping = status.to_mapping()
         if outcome != "COMPLETED" or status.transport_status != "COMPLETED":
             projector_error_type = None
             result_type = (
