@@ -1,6 +1,6 @@
 {
-  "benchmark_version": "1.0",
-  "description": "Synthetic-only Russian lexical search corpus. No Vault excerpts, private document names or real source paths.",
+  "benchmark_version": "1.1.0",
+  "description": "Synthetic-only Russian lexical search corpus. No Vault excerpts, private document names or real source paths. Version 1.1 adds a synthetic hierarchical retrieval-granularity diagnostic; the canonical E2→E3→B1 gold corpus is separate and unchanged.",
   "documents": [
     {
       "node_id": "bench_morph_target",
@@ -109,6 +109,54 @@
         "Шум"
       ],
       "raw_text": "Символы !!! --- ??? не образуют содержательного поискового термина."
+    },
+    {
+      "node_id": "bench_granularity_root",
+      "source_path": "synthetic/retrieval/Государственная реформа 1944.md",
+      "node_type": "document",
+      "parent_node_id": null,
+      "heading_path": [],
+      "raw_text": "В 1944 году была принята государственная реформа. Роль короны оставалась церемониальной, а Дамблдор получил особые полномочия в рамках двойной системы управления. Общее описание охватывало дипломатические, судебные и исполнительные функции."
+    },
+    {
+      "node_id": "bench_granularity_crown",
+      "source_path": "synthetic/retrieval/Государственная реформа 1944.md",
+      "node_type": "section",
+      "parent_node_id": "bench_granularity_root",
+      "heading_path": [
+        "Государственное устройство",
+        "Роль короны"
+      ],
+      "raw_text": "Роль короны в переходный период оставалась церемониальной; её полномочия были ограничены."
+    },
+    {
+      "node_id": "bench_granularity_dumbledore",
+      "source_path": "synthetic/retrieval/Государственная реформа 1944.md",
+      "node_type": "section",
+      "parent_node_id": "bench_granularity_root",
+      "heading_path": [
+        "Исполнительная власть",
+        "Полномочия Дамблдора"
+      ],
+      "raw_text": "Дамблдор получил исполнительные полномочия в рамках двойной системы управления."
+    },
+    {
+      "node_id": "bench_granularity_decoy",
+      "source_path": "synthetic/retrieval/Государственная реформа 1944.md",
+      "node_type": "section",
+      "parent_node_id": "bench_granularity_root",
+      "heading_path": [
+        "Неполный контекст"
+      ],
+      "raw_text": "Некоторые полномочия отдельных ведомств описаны отдельно."
+    },
+    {
+      "node_id": "bench_root_only",
+      "source_path": "synthetic/retrieval/Изолированный документ.md",
+      "node_type": "document",
+      "parent_node_id": null,
+      "heading_path": [],
+      "raw_text": "Изолированная система полномочий описана в единой самостоятельной записи."
     }
   ],
   "cases": [
@@ -216,6 +264,36 @@
       "k": 3,
       "gate": true,
       "notes": "Empty query without entity filters is rejected explicitly."
+    },
+    {
+      "id": "document-root-vs-focused-child-sections",
+      "category": "structural-granularity",
+      "query": "роль короны Дамблдор двойная система полномочия 1944",
+      "expected_node_ids": [
+        "bench_granularity_crown",
+        "bench_granularity_dumbledore"
+      ],
+      "expected_order": [
+        "bench_granularity_crown",
+        "bench_granularity_dumbledore"
+      ],
+      "k": 4,
+      "gate": false,
+      "notes": "Diagnostic only. A broad document root contains all query terms while the focused child sections split the evidence."
+    },
+    {
+      "id": "root-only-document-fallback",
+      "category": "structural-granularity",
+      "query": "изолированная система полномочий",
+      "expected_node_ids": [
+        "bench_root_only"
+      ],
+      "expected_order": [
+        "bench_root_only"
+      ],
+      "k": 1,
+      "gate": true,
+      "notes": "A single self-contained document remains a valid result when no focused child nodes exist."
     }
   ]
 }
