@@ -17,7 +17,10 @@ permissions: {}
 
 jobs:
   real-materials-pilot:
+    # One-shot owner authorization was granted only for PR #505. Keep this
+    # explicit allowlist so ordinary E1/E2/B1/W1 PRs cannot re-read the Vault.
     if: >-
+      github.event.pull_request.number == 505 &&
       github.repository == 'yeatu/obsidianGP' &&
       github.event.pull_request.base.ref == 'main' &&
       github.event.pull_request.head.repo.full_name == 'yeatu/obsidianGP'
