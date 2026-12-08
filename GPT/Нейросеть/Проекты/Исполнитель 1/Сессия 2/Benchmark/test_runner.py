@@ -496,9 +496,61 @@ def test_gq015_e1_derived_runtime_reaches_b1_dependency_resolver(tmp_path):
     raw_hit_ids = {
         item["node_id"] for item in raw_runtime["search"]["results"]
     }
+    reverse_map = {
+        e1_id: gold_id for gold_id, e1_id in fixture["gold_to_e1"].items()
+    }
+    raw_hit_gold_ids = sorted(reverse_map.get(item, "unmapped") for item in raw_hit_ids)
+
+    from sfra_search.structural import load_current_nodes
+    current_nodes, _ = load_current_nodes(fixture["database_path"])
+    current_by_id = {item["node_id"]: item for item in current_nodes}
+    dependency_node_state = {
+        gold_id: (
+            {
+                "present": True,
+                "node_type": current_by_id[e1_id]["node_type"],
+                "parent_node_id": current_by_id[e1_id]["parent_node_id"],
+                "heading_path": current_by_id[e1_id]["heading_path"],
+                "content_hash_matches": current_by_id[e1_id]["content_hash"] == next(
+                    item["content_hash"]
+                    for document in corpus["documents"]
+                    for item in document["nodes"]
+                    if item["node_id"] == gold_id
+                ),
+            }
+            if e1_id in current_by_id
+            else {"present": False}
+        )
+        for gold_id, e1_id in (
+            ("launch_z9", launch_id),
+            ("valve_k2", valve_id),
+            ("sensor_d5", sensor_id),
+        )
+    }
+    single_term_hits = {}
+    for label, single_term_query in (
+        ("launch_lexical", "запуск"),
+        ("sensor_lexical", "датчик"),
+        ("z9_numeric", "Z-9"),
+        ("d5_numeric", "D-5"),
+    ):
+        envelope = search_structural_database(
+            fixture["database_path"],
+            single_term_query,
+            entities=(),
+            limit=100,
+            entity_config=None,
+        )
+        single_term_hits[label] = sorted(
+            reverse_map.get(item["node_id"], "unmapped")
+            for item in envelope["search"]["results"]
+        )
+
     assert launch_id in raw_hit_ids, (
         "E1-derived E2 runtime omitted the mapped dependency root; "
-        f"raw_hit_ids={sorted(raw_hit_ids)}"
+        f"raw_hit_gold_ids={raw_hit_gold_ids}, "
+        f"dependency_node_state={dependency_node_state}, "
+        f"single_term_hits={single_term_hits}"
     )
 
     counter = TiktokenCounter("o200k_base")
