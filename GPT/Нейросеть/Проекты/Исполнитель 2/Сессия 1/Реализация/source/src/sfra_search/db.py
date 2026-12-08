@@ -1062,7 +1062,7 @@ class SFRAIndex:
                         if not metadata_terms:
                             del candidates[version_id]
                     else:
-                        minimum_local_terms = min(2, len(query_term_keys))
+                        minimum_local_terms = min(2, max(1, len(query_term_keys)))
                         if len(local_terms) < minimum_local_terms:
                             del candidates[version_id]
 
