@@ -237,14 +237,29 @@ nor the snapshot claims to be `yeatu/obsidianGP@main:ГП`.
 
 The existing W1 `handle_opened_event()` and V2.2 `IssueWorkerCore` execute
 against the actual GitHub IssueReader/comment ports. E2 uses
-`search_structural_database`, E3 reads the exact E1 source node, and B1 must
-include the synthetic target in the Context Pack. W1 writes its normal
-body-digest marker and content-free transport status to the originating Issue.
-A second, aggregate-only machine-readable completion comment records the
-request digest, code/run/source snapshot identities and candidate/inclusion
-counts. The synthetic excerpt and local temporary paths are forbidden from
-both comments and logs. The script reads the exact summary comment back and
-requires the authenticated `github-actions[bot]` identity.
+`search_structural_database`, E3 verifies the exact E1 source node and pinned
+snapshot, and B1 must include the synthetic target in the Context Pack.
+
+On a successful `search_vault`, the runner supplies the exact
+factory-issued E3 `PinnedSnapshot` separately from the immutable V1
+`SnapshotRef` passed to the worker. The existing
+`project_search_result()` then emits a `SFRA source content v1` block with
+only B1 `Included` entries. The W1 content-response validator binds the block
+to the same snapshot ID and source commit, validates each Node ID/path/line
+span/Content Hash, and enforces its item and byte limits (12 items, 24 KiB per
+item, 36 KiB total source text, 48 KiB serialized projection, plus the
+60 KiB hard Issue-comment limit). Every item remains labelled as untrusted
+source data. Over-budget content is omitted as a whole rather than truncated.
+
+The normal V2.2 status JSON and the separate aggregate
+`SFRA synthetic Issue probe v1` SUCCESS summary remain content-free. The
+summary contains only request/body digest, code/run/source snapshot identities,
+candidate/inclusion/content-projection counts and safety booleans. The runner
+reads the exact content block and summary back from the originating Issue,
+requires the authenticated `github-actions[bot]` identity, rechecks every
+published UTF-8 SHA-256 and snapshot identity, and rejects temporary paths or
+source text outside the dedicated content block. The workflow stdout contains
+only fixed success/failure codes and aggregate counts, never source text.
 
 The workflow's pull-request job runs the E1, E2, B1, E3, V2.2 and W1 synthetic
 test suites. The Issue job runs only for the exact owner/title/event guard.
@@ -254,7 +269,8 @@ must leave its admission/worker jobs skipped.
 
 This lane proves a connected GitHub Issue → Actions → strict W1 request
 validation → real E1/E2/E3/B1/V2.2 services over disposable synthetic data →
-originating Issue comment → authenticated comment readback. It does not
-process the production Vault, activate the production worker, or measure
-final LLM natural-language answer quality. The production HOLD in #483 remains
+a snapshot-bound, bounded source-content block and aggregate status in the
+originating Issue → authenticated readback. It does not process the
+production Vault, activate the production worker, or establish final LLM
+natural-language answer quality. The production HOLD in #483 remains
 unchanged.
