@@ -10,6 +10,7 @@ This folder contains a read-only integration harness for the complete real Markd
 - A read-only preflight parses all Markdown files and calculates collision-aware source-address-v1 Node IDs before any index is written.
 - E1 then builds the full SQLite index for all Markdown documents. E3 creates a local temporary sidecar and binds a PinnedSnapshot.
 - The pilot runs E2 retrieval, E1 current-node and exact source-scope reads, E3 verification and B1 Context Pack assembly.
+- It also exercises the real W1 Issue parser, worker core, handler and content-response projector using GitHub REST-shaped in-memory ports only. Four search requests are followed by four exact `read_source` requests; no token, GitHub API call or remote Issue/comment write is used.
 - The full corpus is indexed a second time from the same exact Git SHA in a separate temporary workspace to verify stable Node IDs and Content Hashes.
 
 ## Identity collision handling
@@ -36,6 +37,6 @@ The workflow checks that each expected note is retrieved, the exact node and ful
 - The source checkout is read-only and checked for an unchanged HEAD and clean worktree.
 - The workflow has only `contents: read`; it has no Issues or Actions write permission.
 - This harness does not invoke the W1 Issues event adapter and does not enable the dormant production worker.
-- The workflow summary contains only counts, relative source paths, IDs/hashes, statuses and timings.
+- The workflow summary contains only counts, relative source paths, IDs/hashes, statuses and timings. W1 source-response bodies are inspected only in runner memory and never printed or uploaded.
 
 The workflow is pull-request-only and runs only for same-repository PRs targeting `main`. It is separate from the synthetic fixture workflow.
