@@ -825,3 +825,71 @@ def test_mixed_numeric_query_keeps_document_root_with_one_local_lexical_anchor(i
 
     assert [item["node_id"] for item in found] == ["single_anchor_root"]
     assert "exact_number:1944" in found[0]["match_reasons"]
+
+
+
+def test_nested_list_query_with_two_local_terms_survives_common_term_fallback(index):
+    target_text = (
+        "  - При вибрации выше 3 единиц остановить насос.\n"
+        "    - Повторный запуск разрешён после осмотра.\n"
+    )
+    items = [
+        node("nested_vibration_rule", "synthetic/notes/flat-brief.md", target_text, line=4),
+        node("pump_only", "synthetic/hierarchy/maintenance.md",
+             "Насос P-4 обслуживается только после сброса давления."),
+        node("vibration_only", "synthetic/no-heading/field-log.md",
+             "На платформе Вега обнаружена вибрация 2,4 единицы."),
+    ]
+    items.extend(
+        node(f"neutral_{i}", f"synthetic/neutral/{i}.md",
+             f"Нейтральная запись номер {i} без эксплуатационных терминов.")
+        for i in range(8)
+    )
+    index.import_nodes(items)
+
+    found = results(index, "правило остановки насоса при вибрации")
+
+    assert [item["node_id"] for item in found] == ["nested_vibration_rule"]
+    assert found[0]["source_path"] == "synthetic/notes/flat-brief.md"
+    assert found[0]["content_hash"] == calculate_content_hash(target_text)
+
+
+def test_parallel_same_basename_sources_with_independent_local_evidence_remain_distinct(index):
+    items = [
+        node(
+            "sector_a_overview",
+            "synthetic/archive/overview.md",
+            "В секторе А хранится резервный датчик «Кедр».\n",
+        ),
+        node(
+            "sector_b_overview",
+            "synthetic/field/overview.md",
+            "В секторе Б хранится основной датчик «Кедр».\n",
+        ),
+        node(
+            "sensor_decoy",
+            "synthetic/decoys/sensor.md",
+            "Запасной датчик ожидает проверки.",
+        ),
+        node(
+            "cedar_decoy",
+            "synthetic/decoys/cedar.md",
+            "Порода кедр используется для изготовления корпуса.",
+        ),
+    ]
+    items.extend(
+        node(f"neutral_{i}", f"synthetic/neutral/{i}.md",
+             f"Нейтральная запись номер {i} без сведений о секторах.")
+        for i in range(8)
+    )
+    index.import_nodes(items)
+
+    found = results(index, "датчик Кедр из сектора А и сектора Б")
+
+    by_id = {item["node_id"]: item for item in found}
+    assert set(by_id) >= {"sector_a_overview", "sector_b_overview"}
+    assert by_id["sector_a_overview"]["source_path"] == "synthetic/archive/overview.md"
+    assert by_id["sector_b_overview"]["source_path"] == "synthetic/field/overview.md"
+    assert by_id["sector_a_overview"]["node_id"] != by_id["sector_b_overview"]["node_id"]
+    assert "sensor_decoy" not in by_id
+    assert "cedar_decoy" not in by_id
