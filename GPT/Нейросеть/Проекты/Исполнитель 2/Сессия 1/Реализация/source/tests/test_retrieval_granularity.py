@@ -82,11 +82,19 @@ def test_characterize_broad_root_when_only_it_matches_all_query_terms(tmp_path):
             }
             for item in result["results"]
         ]
-        # Baseline characterization only. Issue #509 will replace this with
-        # the desired focused-section acceptance once diagnosis is complete.
-        assert [item["node_id"] for item in observed] == ["document_root"], observed
-        assert observed[0]["tier"] == 4, observed
-        assert "fts_exact_tokens" in observed[0]["match_reasons"], observed
+        # Baseline: the broad root wins on full-query lexical evidence. The
+        # focused child is returned only because 1944 is present in the shared
+        # source path; its own lexical contribution is not recorded.
+        assert [item["node_id"] for item in observed] == [
+            "document_root", "focused_section"
+        ], observed
+        root, focused = observed
+        assert root["tier"] == 4, observed
+        assert "fts_exact_tokens" in root["match_reasons"], observed
+        assert focused["tier"] == 4, observed
+        assert focused["match_reasons"] == ["exact_number:1944"], observed
+        assert root["bm25"] < focused["bm25"], observed
+        assert "decoy_section" not in [item["node_id"] for item in observed]
         assert index.check()["ok"]
     finally:
         index.close()
