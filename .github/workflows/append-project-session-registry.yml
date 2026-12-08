@@ -91,6 +91,15 @@ jobs:
           sparse-checkout-cone-mode: true
           fetch-depth: 1
 
+      - name: Assert production Vault and state are excluded
+        shell: bash
+        run: |
+          set -euo pipefail
+          test ! -e "ГП"
+          test ! -e "sfra-state"
+          sparse_paths="$(git sparse-checkout list)"
+          ! printf '%s\n' "$sparse_paths" | grep -Eq '(^|/)(ГП|sfra-state)(/|$)'
+          echo "PRODUCTION_SOURCE_AND_STATE=EXCLUDED"
       - name: Append queued fragments and commit
         shell: bash
         env:
