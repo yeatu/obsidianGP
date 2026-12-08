@@ -42,7 +42,7 @@ def test_characterize_broad_root_when_only_it_matches_all_query_terms(tmp_path):
         "Общий обзор содержит также сведения о других реформах."
     )
     focused_text = (
-        "Двойная система распределяла полномочия между короной и Дамблдором. "
+        "Двойная система распределяла полномочия между короной. "
         "В этом разделе объясняется разграничение их функций."
     )
     decoy_text = (
@@ -55,7 +55,7 @@ def test_characterize_broad_root_when_only_it_matches_all_query_terms(tmp_path):
             node_type="section",
             text=focused_text,
             parent="document_root",
-            heading=["Двойная система полномочий короны и Дамблдора"],
+            heading=["Двойная система полномочий"],
             line=2,
         ),
         make_node(
