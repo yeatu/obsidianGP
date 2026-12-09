@@ -251,7 +251,7 @@ jobs:
               if not isinstance(payload_ref, dict):
                   raise SystemExit("Computation request has no payload_ref during read-back")
               payload_path = payload_ref.get("path")
-              if not isinstance(payload_path, str) or not re.fullmatch(r"payloads/[0-9a-f]{64}\\.bin", payload_path):
+              if not isinstance(payload_path, str) or not re.fullmatch(r"payloads/[0-9a-f]{64}\.bin", payload_path):
                   raise SystemExit("Computation payload path is invalid during read-back")
               file_path = inbox / payload_path
               if file_path.is_symlink() or not file_path.is_file():
