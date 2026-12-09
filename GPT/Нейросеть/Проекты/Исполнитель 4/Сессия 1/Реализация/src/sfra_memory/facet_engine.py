@@ -189,7 +189,7 @@ def validate_facet_assignment(
                 raise FacetValidationError("single-cardinality facet already has a different active value")
 
 
-def validate_facet_assignment_review_transition(
+def validate_assignment_review_transition(
     assignment: Mapping[str, Any],
     existing_assignments: Iterable[Mapping[str, Any]],
     *,
