@@ -1,11 +1,41 @@
 """One-shot runtime for GitHub Actions and other short-lived Python jobs."""
 from __future__ import annotations
 
+import os
 from pathlib import Path
 from typing import Iterable
 
 from .db import SFRAIndex, load_entity_config
 from .structural import load_current_nodes
+
+
+def _write_snapshot_output(path: str | Path, payload: bytes) -> None:
+    """Write a one-shot index snapshot once, without overwriting an existing file."""
+    destination = Path(path).expanduser()
+    if destination.exists() or destination.is_symlink():
+        raise FileExistsError(f"snapshot output already exists: {destination}")
+    parent = destination.parent
+    if not parent.is_dir():
+        raise FileNotFoundError(f"snapshot output directory does not exist: {parent}")
+    absolute = destination.absolute()
+    for component in (absolute, *absolute.parents):
+        if component.exists() and component.is_symlink():
+            raise ValueError("snapshot output path must not traverse symlinks")
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    descriptor = os.open(destination, flags, 0o600)
+    try:
+        with os.fdopen(descriptor, "wb") as handle:
+            handle.write(payload)
+            handle.flush()
+            os.fsync(handle.fileno())
+    except Exception:
+        try:
+            destination.unlink()
+        except OSError:
+            pass
+        raise
 
 
 def search_structural_database(
@@ -15,6 +45,7 @@ def search_structural_database(
     entities: Iterable[str] | None = None,
     limit: int = 20,
     entity_config: str | Path | None = None,
+    snapshot_output: str | Path | None = None,
 ) -> dict:
     """Build a disposable in-memory FTS index, search once, and return JSON data.
 
@@ -45,8 +76,9 @@ def search_structural_database(
         if not integrity["ok"]:
             raise RuntimeError(f"Temporary search index failed integrity check: {integrity}")
         search_result = index.search(query, entities=entities_to_search, limit=limit)
-        # Include only operational metadata. The search DB itself is never written
-        # to disk or returned as an artifact.
+        if snapshot_output is not None:
+            _write_snapshot_output(snapshot_output, index.snapshot_bytes())
+        # The disposable search DB remains in memory unless snapshot_output is explicit.
         return {
             "runtime": "one-shot-memory",
             "source_index": {

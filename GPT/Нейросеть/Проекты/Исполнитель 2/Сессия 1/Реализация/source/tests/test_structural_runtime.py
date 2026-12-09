@@ -424,3 +424,68 @@ def test_active_child_does_not_expose_ambiguous_parent_address(tmp_path):
     source = get_source_node(db_path, node_id, content_hash)
     assert source is not None
     assert source["parent_node_id"] is None
+
+
+def test_run_once_can_export_an_integrity_checked_sqlite_snapshot(tmp_path):
+    source_db = tmp_path / "structure.sqlite3"
+    node_id, content_hash, _ = create_executor1_database(source_db)
+    snapshot_path = tmp_path / "e2-snapshot.sqlite3"
+    before = sha256_file(source_db)
+
+    report = search_structural_database(
+        source_db,
+        "остановка кровообращения",
+        snapshot_output=snapshot_path,
+    )
+
+    assert report["search"]["status"] == "ok"
+    assert snapshot_path.is_file()
+    assert snapshot_path.read_bytes().startswith(b"SQLite format 3\x00")
+    with sqlite3.connect(snapshot_path) as connection:
+        assert connection.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+        row = connection.execute(
+            "SELECT content_hash, raw_text FROM node_versions WHERE node_id=?",
+            (node_id,),
+        ).fetchone()
+        assert row == (
+            content_hash,
+            "Остановка кровообращения произошла в больнице.",
+        )
+    assert sha256_file(source_db) == before
+
+
+def test_run_once_snapshot_output_is_write_once(tmp_path):
+    source_db = tmp_path / "structure.sqlite3"
+    create_executor1_database(source_db)
+    snapshot_path = tmp_path / "existing.sqlite3"
+    snapshot_path.write_bytes(b"preserve existing file")
+
+    with pytest.raises(FileExistsError, match="already exists"):
+        search_structural_database(
+            source_db,
+            "остановка кровообращения",
+            snapshot_output=snapshot_path,
+        )
+
+    assert snapshot_path.read_bytes() == b"preserve existing file"
+
+
+def test_run_once_cli_accepts_explicit_snapshot_output(tmp_path, capsys):
+    source_db = tmp_path / "structure.sqlite3"
+    create_executor1_database(source_db)
+    snapshot_path = tmp_path / "cli-snapshot.sqlite3"
+    persistent_db = tmp_path / "must-not-exist.sqlite3"
+
+    exit_code = cli_main([
+        "--db", str(persistent_db), "run-once",
+        "--source-db", str(source_db), "--query", "остановка кровообращения",
+        "--snapshot-output", str(snapshot_path),
+    ])
+
+    output = capsys.readouterr()
+    assert exit_code == 0
+    report = json.loads(output.out)
+    assert report["search"]["status"] == "ok"
+    assert snapshot_path.is_file()
+    assert str(snapshot_path) not in output.out
+    assert not persistent_db.exists()
