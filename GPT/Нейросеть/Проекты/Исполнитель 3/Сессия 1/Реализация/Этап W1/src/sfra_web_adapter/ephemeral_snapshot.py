@@ -325,12 +325,27 @@ def build_ephemeral_pinned_snapshot(
             diagnostic_code="EPHEMERAL_SIDECAR_BUILD_ERROR",
         ) from exc
 
+    def pinned_git_status_reader(root: str | Path) -> str:
+        candidate = Path(root).expanduser().resolve(strict=True)
+        checkout_root = checkout.resolve(strict=True)
+        if candidate == checkout_root:
+            return _git(
+                candidate,
+                "status",
+                "--porcelain",
+                "--untracked-files=all",
+                "--",
+                _SOURCE_DIRECTORY,
+            )
+        return _git(candidate, "status", "--porcelain", "--untracked-files=all")
+
     try:
         snapshot = bind_pinned_snapshot(
             sidecar_root=sidecar_root,
             vault_git_root=checkout,
             vault_root=source,
             state_verifier=verify_state_directory,
+            git_status_reader=pinned_git_status_reader,
             expected_repository=_REPOSITORY,
             expected_sidecar_branch="sfra-state",
         )
