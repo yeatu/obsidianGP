@@ -1,0 +1,80 @@
+{
+  "format": "sfra.memory.write-request.v1",
+  "schema_version": 1,
+  "request_id": "interaction-pilot-2026-12-09-001",
+  "record_kind": "interaction_record",
+  "actor_type": "user",
+  "actor_id": "yeatu",
+  "created_at": "2026-12-09T14:53:32.674Z",
+  "target_type": "interaction",
+  "record": {
+    "format": "sfra.interaction-record.v1",
+    "schema_version": 1,
+    "session_id": "sfra-interaction-memory-pilot-2026-12-09",
+    "sequence": 1,
+    "capture_mode": "summary",
+    "created_at": "2026-12-09T14:53:32.674Z",
+    "participants": [
+      {
+        "participant_id": "owner",
+        "role": "user",
+        "label": "repository owner"
+      },
+      {
+        "participant_id": "assistant",
+        "role": "assistant",
+        "label": "ChatGPT"
+      }
+    ],
+    "entries": [
+      {
+        "entry_id": "summary-001",
+        "entry_type": "summary",
+        "created_at": "2026-12-09T14:53:32.674Z",
+        "speaker_id": "assistant",
+        "content": "Пилот Interaction Memory для SFRA.\n\nАрхитектура хранения: main содержит исходный код и Vault; sfra-memory предназначена для долговременных записей в memory/v1; sfra-memory-inbox принимает append-only запросы.\n\nСуществующая схема v1 поддерживает полные транскрипты с чанками, структурированные события и сводки. Первый объект этого пилота является структурированной сводкой текущего этапа, а не полным транскриптом.\n\n9 декабря 2026 года writer активирован через PR #580: удалён default-off gate, сохранены проверки репозитория yeatu/obsidianGP, ветки sfra-memory-inbox, push-события и автора yeatu. PR прошёл SFRA memory foundation tests и слит в main.\n\nПользователь дал указание продолжать работу и снять технические ограничения, необходимые для выполнения. W1 остаётся read-only. Сохранение выполняется штатным inbox writer и ограничено веткой sfra-memory и префиксом memory/v1/.\n\nИсторические переписки ChatGPT и содержимое Vault не импортированы. Эта интеграция не имеет автоматического доступа к прошлым чатам; исторический импорт потребует предоставленного пользователем экспорта или иного явного источника.",
+        "content_format": "markdown",
+        "tags": [
+          "sfra",
+          "interaction-memory",
+          "pilot"
+        ]
+      },
+      {
+        "entry_id": "decision-001",
+        "entry_type": "decision",
+        "created_at": "2026-12-09T14:53:32.674Z",
+        "speaker_id": "owner",
+        "content": "Пользователь поручил продолжить выполнение и разрешил снять технические ограничения, которые необходимы для выполнения задачи.",
+        "content_format": "plain_text",
+        "tags": [
+          "authorization",
+          "implementation"
+        ]
+      },
+      {
+        "entry_id": "constraint-001",
+        "entry_type": "constraint",
+        "created_at": "2026-12-09T14:53:32.674Z",
+        "speaker_id": "assistant",
+        "content": "Не импортировать прошлые переписки или Vault без доступного источника. W1 не изменять и не расширять его права. Любой writer использует отдельный inbox и фиксированную целевую ветку sfra-memory.",
+        "content_format": "plain_text",
+        "tags": [
+          "scope",
+          "security",
+          "source-provenance"
+        ]
+      }
+    ],
+    "summary": "Пилот Interaction Memory для SFRA.\n\nАрхитектура хранения: main содержит исходный код и Vault; sfra-memory предназначена для долговременных записей в memory/v1; sfra-memory-inbox принимает append-only запросы.\n\nСуществующая схема v1 поддерживает полные транскрипты с чанками, структурированные события и сводки. Первый объект этого пилота является структурированной сводкой текущего этапа, а не полным транскриптом.\n\n9 декабря 2026 года writer активирован через PR #580: удалён default-off gate, сохранены проверки репозитория yeatu/obsidianGP, ветки sfra-memory-inbox, push-события и автора yeatu. PR прошёл SFRA memory foundation tests и слит в main.\n\nПользователь дал указание продолжать работу и снять технические ограничения, необходимые для выполнения. W1 остаётся read-only. Сохранение выполняется штатным inbox writer и ограничено веткой sfra-memory и префиксом memory/v1/.\n\nИсторические переписки ChatGPT и содержимое Vault не импортированы. Эта интеграция не имеет автоматического доступа к прошлым чатам; исторический импорт потребует предоставленного пользователем экспорта или иного явного источника.",
+    "open_questions": [
+      "Какой экспорт или источник будет использоваться для импорта исторических диалогов ChatGPT?"
+    ],
+    "intents": [
+      "Продолжить пилот Interaction Memory и проверить восстановление сохранённой сессии через MemoryReader.",
+      "Затем перейти к вычислительной памяти E1/E2 и B1 Context Packs."
+    ],
+    "state": "open",
+    "source_commit_sha": "a131eafeb72ad4b90ad342c977142c8ed7c41f94"
+  }
+}
