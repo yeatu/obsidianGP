@@ -13,6 +13,7 @@ from sfra_memory.capture import (
     CaptureError,
     build_b1_context_pack_request,
     build_computation_artifact_request,
+    preview_computation_artifact_batch,
     build_e1_index_snapshot_request,
     build_e2_index_snapshot_request,
     build_e2_retrieval_result_request,
@@ -330,3 +331,91 @@ def test_preview_rejects_high_confidence_secret_material():
     )
     with pytest.raises(CaptureError, match="validation"):
         preview_computation_artifact(request, payload)
+
+
+def test_batch_preview_is_deterministic_and_redacts_all_payloads():
+    payload1 = b'{"raw_text":"synthetic first source"}'
+    payload2 = b'{"raw_text":"synthetic second source"}'
+    request1 = build_computation_artifact_request(
+        request_id="batch-preview-1",
+        artifact_kind="e2_search_index",
+        source_binding=_source_binding(),
+        producer={"component": "E2", "version": "0.1.0"},
+        payload_bytes=payload1,
+        media_type="application/json",
+        created_at="2026-12-09T17:45:00Z",
+    )
+    request2 = build_computation_artifact_request(
+        request_id="batch-preview-2",
+        artifact_kind="b1_context_pack",
+        source_binding=_source_binding(),
+        producer={"component": "B1", "version": "1.0.0"},
+        payload_bytes=payload2,
+        media_type="application/json",
+        created_at="2026-12-09T17:45:00Z",
+    )
+
+    report = preview_computation_artifact_batch([
+        (request1, payload1),
+        (request2, payload2),
+    ])
+    repeated = preview_computation_artifact_batch([
+        (request1, payload1),
+        (request2, payload2),
+    ])
+
+    assert report["batch_sha256"] == repeated["batch_sha256"]
+    assert report["artifact_count"] == 2
+    assert report["total_payload_bytes"] == len(payload1) + len(payload2)
+    assert report["artifact_kind_counts"] == {
+        "b1_context_pack": 1,
+        "e2_search_index": 1,
+    }
+    assert report["write_performed"] is False
+    encoded = json.dumps(report)
+    assert "synthetic first source" not in encoded
+    assert "synthetic second source" not in encoded
+    assert "__synthetic__" not in encoded
+
+
+def test_batch_preview_rejects_duplicate_request_ids():
+    payload = b"same payload"
+    request = build_computation_artifact_request(
+        request_id="batch-duplicate",
+        artifact_kind="other",
+        source_binding=_source_binding(),
+        producer={"component": "fixture", "version": "1"},
+        payload_bytes=payload,
+        media_type="application/octet-stream",
+    )
+    with pytest.raises(CaptureError, match="duplicate request IDs"):
+        preview_computation_artifact_batch([
+            (request, payload),
+            (request, payload),
+        ])
+
+
+def test_batch_preview_rejects_an_invalid_member_without_emitting_a_report():
+    valid_payload = b"valid"
+    valid_request = build_computation_artifact_request(
+        request_id="batch-valid",
+        artifact_kind="other",
+        source_binding=_source_binding(),
+        producer={"component": "fixture", "version": "1"},
+        payload_bytes=valid_payload,
+        media_type="application/octet-stream",
+    )
+    invalid_payload = b"original"
+    invalid_request = build_computation_artifact_request(
+        request_id="batch-invalid",
+        artifact_kind="other",
+        source_binding=_source_binding(),
+        producer={"component": "fixture", "version": "1"},
+        payload_bytes=invalid_payload,
+        media_type="application/octet-stream",
+    )
+    with pytest.raises(CaptureError, match="payload bytes"):
+        preview_computation_artifact_batch([
+            (valid_request, valid_payload),
+            (invalid_request, b"tampered"),
+        ])
