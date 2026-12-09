@@ -1,0 +1,20 @@
+{
+  "format": "sfra.memory.catalogue.v1",
+  "schema_version": 1,
+  "generation": 0,
+  "branch": "sfra-memory",
+  "root": "memory/v1",
+  "taxonomy": {
+    "taxonomy_id": "sfra.core",
+    "version": 1,
+    "path": "memory/v1/taxonomy/core-v1.json",
+    "sha256": null,
+    "status": "draft"
+  },
+  "source_snapshots": [],
+  "computation_artifacts": [],
+  "knowledge_records": [],
+  "interaction_records": [],
+  "event_head": null,
+  "updated_at": null
+}

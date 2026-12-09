@@ -1,0 +1,21 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/yeatu/obsidianGP/blob/sfra-memory/memory/v1/schemas/event.schema.json",
+  "title": "SFRA Memory Event v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["format","schema_version","event_id","sequence","event_type","created_at","actor","target","payload_sha256","previous_event_sha256"],
+  "properties": {
+    "format":{"const":"sfra.memory.event.v1"},
+    "schema_version":{"const":1},
+    "event_id":{"type":"string","minLength":1},
+    "sequence":{"type":"integer","minimum":1},
+    "event_type":{"enum":["knowledge_record_added","interaction_record_added","computation_artifact_added","facet_taxonomy_proposed","facet_taxonomy_activated","facet_assignment_proposed","facet_assignment_reviewed","decision_recorded","question_opened","question_resolved","object_superseded","catalogue_updated"]},
+    "created_at":{"type":"string","format":"date-time"},
+    "actor":{"type":"object","additionalProperties":false,"required":["actor_type","actor_id"],"properties":{"actor_type":{"enum":["user","assistant","system","tool"]},"actor_id":{"type":"string"}}},
+    "target":{"type":"object","additionalProperties":false,"required":["target_type","target_id"],"properties":{"target_type":{"type":"string"},"target_id":{"type":"string"}}},
+    "payload_sha256":{"type":"string","pattern":"^sha256:[0-9a-f]{64}$"},
+    "previous_event_sha256":{"type":["string","null"],"pattern":"^sha256:[0-9a-f]{64}$"},
+    "metadata":{"type":"object","additionalProperties":true}
+  }
+}

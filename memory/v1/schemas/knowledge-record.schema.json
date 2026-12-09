@@ -1,0 +1,20 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/yeatu/obsidianGP/blob/sfra-memory/memory/v1/schemas/knowledge-record.schema.json",
+  "title": "SFRA Knowledge Record v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["format","schema_version","record_id","record_kind","created_at","source","body","facet_assignments"],
+  "properties": {
+    "format":{"const":"sfra.knowledge-record.v1"},
+    "schema_version":{"const":1},
+    "record_id":{"type":"string","pattern":"^sha256:[0-9a-f]{64}$"},
+    "record_kind":{"enum":["document_identity","node_identity","entity","claim","relation","knowledge_note","source_observation"]},
+    "created_at":{"type":"string","format":"date-time"},
+    "source":{"type":["object","null"],"additionalProperties":false,"required":["repository","branch","commit_sha","scope"],"properties":{"repository":{"type":"string"},"branch":{"type":"string"},"commit_sha":{"type":"string","pattern":"^[0-9a-f]{40}$"},"scope":{"type":"string"},"path":{"type":["string","null"]},"document_hash":{"type":["string","null"],"pattern":"^sha256:[0-9a-f]{64}$"},"node_id":{"type":["string","null"]},"content_hash":{"type":["string","null"],"pattern":"^sha256:[0-9a-f]{64}$"},"line_start":{"type":["integer","null"],"minimum":1},"line_end":{"type":["integer","null"],"minimum":1},"heading_path":{"type":"array","items":{"type":"string"}}}},
+    "body":{"type":"object","additionalProperties":true,"required":["label","content"],"properties":{"label":{"type":"string"},"content":{"type":"string"},"normalized_content":{"type":["string","null"]},"language":{"type":["string","null"]},"entities":{"type":"array","items":{"type":"string"}},"relations":{"type":"array","items":{"type":"object","additionalProperties":true}}}},
+    "facet_assignments":{"type":"array","items":{"type":"string","pattern":"^sha256:[0-9a-f]{64}$"}},
+    "provenance":{"type":"array","items":{"type":"object","additionalProperties":true}},
+    "supersedes":{"type":["string","null"],"pattern":"^sha256:[0-9a-f]{64}$"}
+  }
+}

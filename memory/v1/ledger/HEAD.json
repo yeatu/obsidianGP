@@ -1,0 +1,8 @@
+{
+  "format": "sfra.memory.event-head.v1",
+  "schema_version": 1,
+  "sequence": 0,
+  "event_id": null,
+  "event_sha256": null,
+  "previous_event_sha256": null
+}
