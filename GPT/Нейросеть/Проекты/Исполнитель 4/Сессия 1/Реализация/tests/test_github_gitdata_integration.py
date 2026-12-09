@@ -6,7 +6,7 @@ from urllib.parse import urlparse
 
 import pytest
 
-from sfra_memory.github_gitdata import BranchConflict, GitHubGitDataPort
+from sfra_memory.github_gitdata import BranchConflict, GitDataError, GitHubGitDataPort
 
 
 class FakeResponse:
@@ -243,3 +243,33 @@ def test_gitdata_list_paths_is_exact_prefix_scoped_and_sorted(monkeypatch):
         port.list_paths(fake.branch_head, "main/")
     with pytest.raises(ValueError):
         port.list_paths(fake.branch_head, "memory/v1/../")
+
+
+
+def test_gitdata_list_paths_skips_directory_entries(monkeypatch):
+    fake = FakeGitHubApi()
+    port = make_port(monkeypatch, fake)
+    index = {
+        "memory/v1/events": {"type": "tree", "mode": "040000"},
+        "memory/v1/events/event-1.json": {"type": "blob", "mode": "100644"},
+        "memory/v1/taxonomy": {"type": "tree", "mode": "040000"},
+        "README.md": {"type": "blob", "mode": "100644"},
+    }
+    monkeypatch.setattr(port, "_tree_index", lambda _sha: index)
+
+    assert port.list_paths(fake.branch_head, "memory/v1/") == (
+        "memory/v1/events/event-1.json",
+    )
+
+
+def test_gitdata_list_paths_still_rejects_symlink_entries(monkeypatch):
+    fake = FakeGitHubApi()
+    port = make_port(monkeypatch, fake)
+    index = {
+        "memory/v1/events": {"type": "tree", "mode": "040000"},
+        "memory/v1/events/escape": {"type": "blob", "mode": "120000"},
+    }
+    monkeypatch.setattr(port, "_tree_index", lambda _sha: index)
+
+    with pytest.raises(GitDataError, match="non-regular file entry"):
+        port.list_paths(fake.branch_head, "memory/v1/")
