@@ -63,11 +63,15 @@ def assignment(state="confirmed", facet_id="subject", value="person"):
         "valid_until": None,
         "supersedes": None,
         "evidence": [{"evidence_type": "human_review", "reference": "decision-1"}],
-        "review": {
-            "reviewer": "owner",
-            "reviewed_at": "2026-12-09T10:00:00Z",
-            "outcome": "confirmed",
-        },
+        "review": (
+            {
+                "reviewer": "owner",
+                "reviewed_at": "2026-12-09T10:00:00Z",
+                "outcome": state,
+            }
+            if state in {"confirmed", "rejected", "disputed"}
+            else None
+        ),
     }
 
 
@@ -105,25 +109,25 @@ def test_filter_uses_confirmed_assignments_and_supports_hierarchy_and_exclusion(
         {
             "id": "confirmed-child",
             "facet_assignments": [
-                {"facet_id": "subject.person", "value": "wizard", "state": "confirmed"}
+                {"facet_id": "subject.person", "value": "wizard", "state": "confirmed", "taxonomy": {"taxonomy_id": "demo", "version": 1}}
             ],
         },
         {
             "id": "proposed-root",
             "facet_assignments": [
-                {"facet_id": "subject", "value": "person", "state": "proposed"}
+                {"facet_id": "subject", "value": "person", "state": "proposed", "taxonomy": {"taxonomy_id": "demo", "version": 1}}
             ],
         },
         {
             "id": "confirmed-root",
             "facet_assignments": [
-                {"facet_id": "subject", "value": "person", "state": "confirmed"}
+                {"facet_id": "subject", "value": "person", "state": "confirmed", "taxonomy": {"taxonomy_id": "demo", "version": 1}}
             ],
         },
     ]
     selected = filter_candidates_by_facets(
         candidates,
-        [{"facet_id": "subject", "value": "person"}],
+        [{"facet_id": "subject"}],
         taxonomy=taxonomy(),
         include_descendants=True,
     )
@@ -136,3 +140,30 @@ def test_filter_uses_confirmed_assignments_and_supports_hierarchy_and_exclusion(
         include_descendants=True,
     )
     assert [item["id"] for item in without_child] == ["confirmed-root"]
+
+
+
+def test_model_cannot_confirm_without_review():
+    value = taxonomy()
+    candidate = assignment()
+    candidate["origin"] = "model"
+    with pytest.raises(FacetValidationError):
+        validate_facet_assignment(candidate, value)
+
+
+def test_filter_rejects_assignment_from_another_taxonomy_version():
+    candidates = [{
+        "id": "stale",
+        "facet_assignments": [{
+            "facet_id": "subject",
+            "value": "person",
+            "state": "confirmed",
+            "taxonomy": {"taxonomy_id": "demo", "version": 0},
+        }],
+    }]
+    selected = filter_candidates_by_facets(
+        candidates,
+        [{"facet_id": "subject"}],
+        taxonomy=taxonomy(),
+    )
+    assert selected == []

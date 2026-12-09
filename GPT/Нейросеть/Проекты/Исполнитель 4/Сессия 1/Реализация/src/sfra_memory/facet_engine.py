@@ -29,8 +29,8 @@ def validate_taxonomy(taxonomy: Mapping[str, Any]) -> None:
         raise FacetValidationError("taxonomy status is invalid")
 
     raw_facets = taxonomy.get("facets")
-    if not isinstance(raw_facets, list):
-        raise FacetValidationError("taxonomy facets must be an array")
+    if not isinstance(raw_facets, list) or not raw_facets:
+        raise FacetValidationError("taxonomy facets must be a non-empty array")
     facets: dict[str, Mapping[str, Any]] = {}
     global_values: set[str] = set()
     for index, raw in enumerate(raw_facets):
@@ -43,6 +43,10 @@ def validate_taxonomy(taxonomy: Mapping[str, Any]) -> None:
             raise FacetValidationError(f"facet {facet_id} has no label")
         if not isinstance(facet.get("definition"), str) or not facet["definition"].strip():
             raise FacetValidationError(f"facet {facet_id} has no definition")
+        if facet.get("kind") not in {"classification", "attribute", "relation", "lifecycle"}:
+            raise FacetValidationError(f"facet {facet_id} has invalid kind")
+        if facet.get("value_type") not in {"controlled", "string", "number", "boolean", "date", "datetime", "interval", "entity_ref"}:
+            raise FacetValidationError(f"facet {facet_id} has invalid value_type")
         if facet.get("cardinality") not in {"one", "many"}:
             raise FacetValidationError(f"facet {facet_id} has invalid cardinality")
         if not isinstance(facet.get("applies_to"), list) or not facet["applies_to"]:
@@ -60,6 +64,8 @@ def validate_taxonomy(taxonomy: Mapping[str, Any]) -> None:
                 raise FacetValidationError("value IDs must be globally unique")
             global_values.add(value_id)
             local_values[value_id] = item
+        if facet.get("value_type") == "controlled" and not local_values:
+            raise FacetValidationError(f"controlled facet {facet_id} has no values")
         for value_id, item in local_values.items():
             parent_value = item.get("parent_value_id")
             if parent_value is not None and parent_value not in local_values:
@@ -129,8 +135,24 @@ def validate_facet_assignment(
     state = assignment.get("state")
     if state not in {"proposed", "confirmed", "rejected", "disputed", "superseded"}:
         raise FacetValidationError("assignment state is invalid")
-    if state == "confirmed" and taxonomy.get("status") != "active":
-        raise FacetValidationError("only an active taxonomy can have confirmed assignments")
+    origin = assignment.get("origin")
+    review = assignment.get("review")
+    if state == "confirmed":
+        if taxonomy.get("status") != "active":
+            raise FacetValidationError("only an active taxonomy can have confirmed assignments")
+        if origin not in {"user", "reviewer", "rule"}:
+            raise FacetValidationError("confirmed assignments require a user, reviewer or rule origin")
+        if not isinstance(review, Mapping) or review.get("outcome") != "confirmed":
+            raise FacetValidationError("confirmed assignments require an explicit matching review")
+    elif state in {"rejected", "disputed"}:
+        if origin not in {"user", "reviewer", "rule"}:
+            raise FacetValidationError("review outcomes require a user, reviewer or rule origin")
+        if not isinstance(review, Mapping) or review.get("outcome") != state:
+            raise FacetValidationError("review outcome must match the assignment state")
+    elif state == "proposed" and review is not None:
+        raise FacetValidationError("proposed assignments must not carry a review decision")
+    elif state == "superseded" and not assignment.get("supersedes"):
+        raise FacetValidationError("superseded assignments must reference the prior assignment")
 
     value_type = facet.get("value_type")
     value = assignment.get("value")
@@ -211,15 +233,25 @@ def filter_candidates_by_facets(
         query_facet = query.get("facet_id")
         if not isinstance(query_facet, str) or not query_facet:
             raise ValueError("each facet filter requires facet_id")
+        if include_descendants and taxonomy is None:
+            raise ValueError("taxonomy is required when include_descendants is enabled")
         accepted_facets = (
             facet_descendants(taxonomy, query_facet)
-            if include_descendants and taxonomy is not None
+            if include_descendants
             else frozenset({query_facet})
         )
         wanted_value = query.get("value")
         return any(
             item.get("facet_id") in accepted_facets
             and item.get("state") in allowed_states
+            and (
+                taxonomy is None
+                or (
+                    isinstance(item.get("taxonomy"), Mapping)
+                    and item["taxonomy"].get("taxonomy_id") == taxonomy.get("taxonomy_id")
+                    and item["taxonomy"].get("version") == taxonomy.get("version")
+                )
+            )
             and ("value" not in query or item.get("value") == wanted_value)
             for item in assignments
         )
