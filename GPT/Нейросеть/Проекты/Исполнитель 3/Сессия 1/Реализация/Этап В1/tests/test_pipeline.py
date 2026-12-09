@@ -164,6 +164,41 @@ def test_end_to_end_search_context_pack_and_all_scope_reads_share_one_snapshot(t
 
 
 
+def test_standalone_non_ok_source_reads_do_not_retroactively_change_context_pack(tmp_path):
+    pipeline, api, pinned, _ = _pipeline(tmp_path)
+    baseline = pipeline.run(_request())
+
+    deleted_node_id = "node_deleted_standalone"
+    api.status_overrides[deleted_node_id] = "deleted"
+    result = pipeline.run(
+        _request(),
+        source_reads=(
+            SourceReadRequest(
+                node_id="node_target",
+                expected_hash=sha("previous target version.\\n"),
+                scope="node",
+            ),
+            SourceReadRequest(
+                node_id=deleted_node_id,
+                expected_hash=sha("deleted source version.\\n"),
+                scope="node",
+            ),
+        ),
+    )
+
+    # Standalone reads run after B1 has built the Pack. Their fail-closed
+    # outcomes are returned separately and cannot change Pack selection/status.
+    assert result.context_pack == baseline.context_pack
+    assert result.context_pack["status"] == "complete"
+    included = result.context_pack["Included"][0]
+    assert included["node_id"] == "node_target"
+    assert included["content_hash"] == api.records["node_target"]["content_hash"]
+
+    assert [item["status"] for item in result.source_reads] == ["stale_source", "deleted"]
+    assert all(item["fragments"] == [] for item in result.source_reads)
+    assert all(item["snapshot_id"] == pinned.ref.snapshot_id for item in result.source_reads)
+
+
 def test_unsupported_facets_make_e2_to_e3_to_b1_pipeline_incomplete(tmp_path):
     pipeline, _, _, _ = _pipeline(tmp_path)
     request = SearchRequest(

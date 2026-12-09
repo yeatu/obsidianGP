@@ -22,6 +22,8 @@ from .source_reader import E1SourceReader, SourceReaderContractError, SCOPES
 
 @dataclass(frozen=True, slots=True)
 class SourceReadRequest:
+    """Optional standalone read, separate from Pack-level search and dependencies."""
+
     node_id: str
     expected_hash: str
     scope: str
@@ -121,6 +123,10 @@ class ContextIntegrationPipeline:
         if dependency_diagnostics:
             pack["Diagnostics"].extend(dict(item) for item in dependency_diagnostics)
 
+        # B1 has already finalized the Pack above. These optional explicit reads
+        # are a separate result channel: their failures are returned in source_reads
+        # and must not retroactively rewrite Pack status. Required dependency reads
+        # happen through DependencyResolver during builder.build() and remain Pack inputs.
         read_results: list[Mapping[str, Any]] = []
         for index, read_request in enumerate(source_reads):
             if not isinstance(read_request, SourceReadRequest):

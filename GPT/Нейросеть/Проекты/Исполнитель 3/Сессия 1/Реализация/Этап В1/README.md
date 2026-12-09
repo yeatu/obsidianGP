@@ -30,6 +30,14 @@ SourceReader проверяет snapshot/scope echo, exact target identity, pare
 
 DependencyResolver выполняет resolve_current_node → exact current Content Hash → read_source_scope(node). Fuzzy/historical fallback нет. Diagnostics сбрасываются между pipeline runs.
 
+### Изоляция явных SourceReadRequest и Context Pack
+
+Порядок pipeline фиксирован: E2 SearchAdapter → B1 ContextBuilder (включая DependencyResolver) → необязательные явные `SourceReadRequest`. Результаты последнего шага возвращаются отдельно в `ContextIntegrationResult.source_reads` и не переписывают уже собранные `context_pack.status`, `Included`, `Deferred` или `Diagnostics`.
+
+Это не ослабляет обработку обязательных зависимостей: чтения, запрошенные через DependencyResolver во время `ContextBuilder.build()`, являются входами сборки Pack; неразрешённая обязательная зависимость остаётся в `Deferred` и `Diagnostics` и влияет на статус Pack. Изоляция относится только к отдельным необязательным чтениям, явно переданным через аргумент `source_reads`.
+
+Для любого non-ok явного чтения E1/E3 возвращает `fragments=[]`. В частности, `stale_source` и `deleted` сообщаются в `source_reads`, не превращая уже собранный Pack автоматически в `integrity_warning` или `partial`. Это закреплено pipeline regression test.
+
 ## 3. Snapshot binding и token budget
 
 E3 проверяет:
