@@ -91,8 +91,8 @@ jobs:
           test ! -L "ГП"
           test ! -e "sfra-state"
           sparse_paths="$(git -c core.quotePath=false sparse-checkout list | sed 's:/*$::')"
-          printf '%s\\n' "$sparse_paths" | grep -Fxq "ГП"
-          ! printf '%s\\n' "$sparse_paths" | grep -Eq '(^|/)(sfra-state)(/|$)'
+          printf '%s\n' "$sparse_paths" | grep -Fxq "ГП"
+          ! printf '%s\n' "$sparse_paths" | grep -Eq '(^|/)(sfra-state)(/|$)'
           test -z "$(git -c core.quotePath=false status --porcelain)"
           echo "W1_SOURCE_SHA_AND_STATE_GUARDS=PASSED"
 
