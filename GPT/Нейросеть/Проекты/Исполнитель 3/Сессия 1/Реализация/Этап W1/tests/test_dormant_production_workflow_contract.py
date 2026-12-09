@@ -72,3 +72,22 @@ def test_only_the_dedicated_worker_workflow_invokes_the_production_entrypoint():
     # pull-request, or manually dispatched test workflow.
     assert callers == ["sfra-w1-issue-worker.yml"]
 
+
+
+def test_worker_checkout_pins_event_sha_and_excludes_persisted_state():
+    workflow = (
+        _repo_root()
+        / ".github"
+        / "workflows"
+        / "sfra-w1-issue-worker.yml"
+    ).read_text(encoding="utf-8")
+    worker_job = workflow.split("  w1-worker:", maxsplit=1)[1]
+
+    assert "name: Assert exact event checkout and production-state exclusion" in worker_job
+    assert 'EXPECTED_SHA: ${{ github.sha }}' in worker_job
+    assert 'test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"' in worker_job
+    assert 'test -d "ГП"' in worker_job
+    assert 'test ! -e "sfra-state"' in worker_job
+    assert "git -c core.quotePath=false sparse-checkout list" in worker_job
+    assert 'grep -Fxq "ГП"' in worker_job
+    assert "W1_SOURCE_SHA_AND_STATE_GUARDS=PASSED" in worker_job
