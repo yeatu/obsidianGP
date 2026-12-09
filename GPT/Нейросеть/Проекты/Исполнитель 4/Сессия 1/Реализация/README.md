@@ -321,11 +321,11 @@ Before confirming a proposed classification, inspect the current taxonomy and as
 GITHUB_TOKEN=... python -m sfra_memory.cli facet-review-queue
 ```
 
-The default view contains only `proposed` assignments. Repeat `--state` to inspect other lifecycle states; `--facet-id` and `--target-type` can narrow the view. The command pins one exact `sfra-memory` commit and reports taxonomy ID/version/status and counts by assignment state.
+The default view contains only `proposed` assignments. Repeat `--state` to inspect other lifecycle states; `--facet-id` and `--target-type` can narrow the view. The command pins one exact `sfra-memory` commit and reports taxonomy ID/version/status and counts by assignment state. Pass `--commit-sha <40-character-commit>` to inspect a caller-pinned historical snapshot rather than resolving the current branch head again.
 
 Each queue row contains assignment/object identities, facet and controlled value, state, origin, confidence, creation time, taxonomy identity, target type and evidence count. Stable entity/relation/content-addressed target IDs may be shown; opaque Node IDs and source paths are redacted. Evidence content, reviewer identity/comments and knowledge/transcript/payload content are never emitted.
 
-This is a **read-only review aid**. It cannot confirm, reject, dispute or supersede an assignment and cannot activate a taxonomy. Those transitions remain explicit owner-reviewed writes through the separate memory writer. The queue does not change the 29 current assignments from `proposed`.
+This is a **read-only review aid**. It cannot confirm, reject, dispute or supersede an assignment and cannot activate a taxonomy. Those transitions remain explicit owner-reviewed writes through the separate memory writer. The queue does not change assignment states or make review decisions; current counts are read from the pinned snapshot rather than hard-coded.
 
 
 ### Authenticated append-only facet review transitions
@@ -341,3 +341,16 @@ A `confirmed`, `rejected` or `disputed` assignment is an owner review event, not
 The proposal itself is never rewritten. A review appends a new immutable assignment and a `facet_assignment_reviewed` event. A failed review validation does not advance the memory branch. Rejected/disputed decisions can be recorded while a taxonomy is in review; a `confirmed` assignment still requires an active taxonomy under the existing taxonomy rules.
 
 The `facet-review-queue` command is read-only. Creating any review decision remains an explicit, owner-authenticated writer operation. No current live assignment has been reviewed or changed by this implementation.
+
+
+### Reproducible exact-snapshot queries
+
+All read-only query commands accept the optional `--commit-sha` argument:
+
+- `query-artifacts`
+- `query-knowledge`
+- `query-memory`
+- `list-entities`, `resolve-entity`, `query-relations`
+- `facet-review-queue`
+
+Without the option, a command resolves the current `sfra-memory` branch head once. With it, the supplied lowercase 40-character Git commit SHA is validated and used for the entire operation. This lets integrity workflows pin one SHA at job start and pass it to every subsequent CLI query, even while another writer advances the branch. It avoids a mixed-snapshot report and makes audit results reproducible.

@@ -324,6 +324,8 @@ jobs:
               "-m",
               "sfra_memory.cli",
               "query-knowledge",
+              "--commit-sha",
+              memory_sha,
               "--facet",
               '{"facet_id":"knowledge.kind","value":"knowledge.observation"}',
               "--state",
@@ -367,10 +369,12 @@ jobs:
               or source.get("branch") != "main"
               or source.get("commit_sha") != expected_source_sha
               or source.get("content_hash") != "sha256:67e5973ae7b5c5a62fc4c0c87b36da9565b480245e6053b8110fa4a11b04b143"
-              or len(assignments) != 1
-              or assignments[0].get("facet_id") != "knowledge.kind"
-              or assignments[0].get("value") != "knowledge.observation"
-              or assignments[0].get("state") != "proposed"
+              or len([
+                  item for item in assignments
+                  if item.get("facet_id") == "knowledge.kind"
+                  and item.get("value") == "knowledge.observation"
+                  and item.get("state") == "proposed"
+              ]) != 1
           ):
               raise SystemExit("Knowledge Memory CLI did not return the expected synthetic record metadata")
 
@@ -415,8 +419,11 @@ jobs:
           relation_id = "rel:821960b9b9b6b706f84c7ab64c239605774b0f98fdf06426e307d74b6b3653f0"
 
           def run_cli(*arguments):
+              command = [sys.executable, "-m", "sfra_memory.cli", *arguments]
+              if "--commit-sha" not in command:
+                  command.extend(["--commit-sha", memory_sha])
               completed = subprocess.run(
-                  [sys.executable, "-m", "sfra_memory.cli", *arguments],
+                  command,
                   check=False,
                   capture_output=True,
                   text=True,
@@ -539,6 +546,8 @@ jobs:
               "-m",
               "sfra_memory.cli",
               "query-memory",
+              "--commit-sha",
+              memory_sha,
               "--facet",
               '{"facet_id":"knowledge.kind","value":"knowledge.observation"}',
               "--facet",
@@ -646,6 +655,136 @@ jobs:
           }, ensure_ascii=False, sort_keys=True))
           PY
 
+      - name: Verify live unified proposed lifecycle facet across all memory families
+        working-directory: source/GPT/Нейросеть/Проекты/Исполнитель 4/Сессия 1/Реализация
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          MEMORY_SHA: ${{ steps.memory.outputs.sha }}
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import json
+          import os
+          import subprocess
+          import sys
+
+          memory_sha = os.environ["MEMORY_SHA"]
+          command = [
+              sys.executable,
+              "-m",
+              "sfra_memory.cli",
+              "query-memory",
+              "--commit-sha",
+              memory_sha,
+              "--facet",
+              '{"facet_id":"lifecycle","value":"lifecycle.under_review"}',
+              "--state",
+              "proposed",
+              "--family",
+              "knowledge",
+              "--family",
+              "interactions",
+              "--family",
+              "artifacts",
+              "--limit",
+              "10",
+          ]
+          completed = subprocess.run(command, check=False, capture_output=True, text=True)
+          if completed.returncode != 0:
+              raise SystemExit("Unified lifecycle cross-family query CLI failed")
+          try:
+              report = json.loads(completed.stdout)
+          except json.JSONDecodeError:
+              raise SystemExit("Unified lifecycle query did not emit valid JSON") from None
+
+          expected_counts = {"knowledge": 1, "interactions": 1, "artifacts": 1}
+          if (
+              report.get("memory_commit_sha") != memory_sha
+              or report.get("taxonomy") != {"taxonomy_id": "sfra.core", "version": 2}
+              or report.get("families") != ["knowledge", "interactions", "artifacts"]
+              or report.get("assignment_states") != ["proposed"]
+              or report.get("family_match_counts") != expected_counts
+              or report.get("match_count") != 3
+              or report.get("total_matches") != 3
+              or report.get("total_matches_lower_bound") is not None
+              or report.get("candidate_window_full") is not False
+          ):
+              raise SystemExit("Unified lifecycle query failed exact-head, taxonomy or family-count checks")
+
+          results = report.get("results", [])
+          by_family = {item.get("family"): item for item in results}
+          if len(results) != 3 or set(by_family) != set(expected_counts):
+              raise SystemExit("Unified lifecycle query did not return one record from each memory family")
+
+          knowledge = by_family["knowledge"]
+          interaction = by_family["interactions"]
+          artifact = by_family["artifacts"]
+          knowledge_assignments = knowledge.get("facet_assignments", [])
+          interaction_assignments = interaction.get("facet_assignments", [])
+          artifact_assignments = artifact.get("facet_assignments", [])
+
+          def has_proposed_lifecycle(assignments):
+              return any(
+                  item.get("facet_id") == "lifecycle"
+                  and item.get("value") == "lifecycle.under_review"
+                  and item.get("state") == "proposed"
+                  for item in assignments
+              )
+
+          if (
+              knowledge.get("record_kind") != "knowledge_note"
+              or knowledge.get("body_metadata", {}).get("label") != "Synthetic Knowledge Memory Fixture"
+              or not has_proposed_lifecycle(knowledge_assignments)
+              or interaction.get("capture_mode") != "structured"
+              or not has_proposed_lifecycle(interaction_assignments)
+              or artifact.get("artifact_kind") != "snapshot_manifest"
+              or not has_proposed_lifecycle(artifact_assignments)
+          ):
+              raise SystemExit("Unified lifecycle query returned unexpected family records or facet assignments")
+
+          redactions = (
+              "record_contents_included",
+              "transcript_contents_included",
+              "source_paths_included",
+              "node_ids_included",
+              "facet_evidence_included",
+              "entity_details_included",
+              "relation_details_included",
+          )
+          if any(report.get(field) is not False for field in redactions):
+              raise SystemExit("Unified lifecycle query redaction metadata is incomplete")
+
+          forbidden = (
+              "node_sfra_synthetic_knowledge_fixture_20261209",
+              "SFRA_TEST/knowledge-memory/synthetic-observation.md",
+              "sfra-unified-facet-query-e2e-2026-12-09",
+              "Synthetic-only interaction fixture for cross-family facet query acceptance.",
+              "Synthetic observation:",
+              '"entries"',
+              '"participants"',
+              '"path"',
+              '"node_id"',
+              '"evidence"',
+              '"review"',
+              '"qualifiers":',
+          )
+          if any(token in completed.stdout for token in forbidden):
+              raise SystemExit("Unified lifecycle query exposed source, transcript or review evidence")
+
+          print(json.dumps({
+              "status": "VERIFIED",
+              "memory_commit_sha": memory_sha,
+              "taxonomy": "sfra.core v2",
+              "families": report["families"],
+              "family_match_counts": report["family_match_counts"],
+              "facet": "lifecycle",
+              "value": "lifecycle.under_review",
+              "state": "proposed",
+              "records": 3,
+              "metadata_only": True,
+          }, ensure_ascii=False, sort_keys=True))
+          PY
+
       - name: Verify live proposed facet review queue (metadata only)
         working-directory: source/GPT/Нейросеть/Проекты/Исполнитель 4/Сессия 1/Реализация
         env:
@@ -665,6 +804,8 @@ jobs:
               "-m",
               "sfra_memory.cli",
               "facet-review-queue",
+              "--commit-sha",
+              memory_sha,
               "--state",
               "proposed",
               "--limit",
@@ -686,21 +827,35 @@ jobs:
                   "status": "review",
               }
               or report.get("state_filter") != ["proposed"]
-              or report.get("total_assignment_count") != 29
-              or report.get("state_counts") != {"proposed": 29}
-              or report.get("match_count") != 29
-              or report.get("total_matches") != 29
+              or not isinstance(report.get("total_assignment_count"), int)
+              or not isinstance(report.get("state_counts"), dict)
+              or sum(report.get("state_counts", {}).values()) != report.get("total_assignment_count")
+              or report.get("match_count") != report.get("total_matches")
+              or report.get("total_matches") != report.get("state_counts", {}).get("proposed", 0)
               or report.get("results_truncated") is not False
           ):
               raise SystemExit("Facet review queue failed exact-head/taxonomy/state/count validation")
 
           assignments = report.get("assignments", [])
           if (
-              len(assignments) != 29
+              len(assignments) != report.get("total_matches")
               or any(item.get("state") != "proposed" for item in assignments)
               or any(item.get("taxonomy") != {"taxonomy_id": "sfra.core", "version": 2} for item in assignments)
           ):
               raise SystemExit("Facet review queue returned an unexpected proposed assignment")
+
+          lifecycle_markers = [
+              item for item in assignments
+              if item.get("facet_id") == "lifecycle"
+              and item.get("value") == "lifecycle.under_review"
+          ]
+          if (
+              len(lifecycle_markers) != 3
+              or {item.get("target", {}).get("target_type") for item in lifecycle_markers}
+                 != {"node", "interaction", "artifact"}
+              or any(item.get("review_decision_present") is not False for item in lifecycle_markers)
+          ):
+              raise SystemExit("Facet review queue did not surface the three proposed synthetic lifecycle markers")
 
           redactions = (
               "assignment_evidence_included",

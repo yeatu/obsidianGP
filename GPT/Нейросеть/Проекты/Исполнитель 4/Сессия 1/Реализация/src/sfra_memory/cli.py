@@ -87,6 +87,7 @@ def _parser() -> argparse.ArgumentParser:
         help="read-only metadata query pinned to one exact sfra-memory commit",
     )
     query.add_argument("--repository", default="yeatu/obsidianGP")
+    query.add_argument("--commit-sha", help="optional exact sfra-memory commit SHA; defaults to the observed branch head")
     query.add_argument("--artifact-kind")
     query.add_argument("--source-commit-sha")
     query.add_argument("--source-repository")
@@ -121,6 +122,7 @@ def _parser() -> argparse.ArgumentParser:
         help="read-only metadata query for knowledge records pinned to one exact sfra-memory commit",
     )
     knowledge_query.add_argument("--repository", default="yeatu/obsidianGP")
+    knowledge_query.add_argument("--commit-sha", help="optional exact sfra-memory commit SHA; defaults to the observed branch head")
     knowledge_query.add_argument(
         "--facet", dest="facets", action="append", default=[],
         help='required facet as JSON: {"facet_id":"...","value":"..."}; repeatable',
@@ -143,6 +145,7 @@ def _parser() -> argparse.ArgumentParser:
         help="list latest entity identities from one exact sfra-memory commit",
     )
     list_entities.add_argument("--repository", default="yeatu/obsidianGP")
+    list_entities.add_argument("--commit-sha", help="optional exact sfra-memory commit SHA; defaults to the observed branch head")
     list_entities.add_argument("--entity-type")
     list_entities.add_argument("--namespace")
     list_entities.add_argument("--limit", type=int, default=100)
@@ -152,6 +155,7 @@ def _parser() -> argparse.ArgumentParser:
         help="resolve an exact entity ID or alias without guessing across collisions",
     )
     resolve_entity.add_argument("--repository", default="yeatu/obsidianGP")
+    resolve_entity.add_argument("--commit-sha", help="optional exact sfra-memory commit SHA; defaults to the observed branch head")
     resolve_entity.add_argument("--identifier", required=True)
     resolve_entity.add_argument("--entity-type")
     resolve_entity.add_argument("--namespace")
@@ -163,6 +167,7 @@ def _parser() -> argparse.ArgumentParser:
         help="list one-hop entity relation edges from one exact sfra-memory commit",
     )
     query_relations.add_argument("--repository", default="yeatu/obsidianGP")
+    query_relations.add_argument("--commit-sha", help="optional exact sfra-memory commit SHA; defaults to the observed branch head")
     query_relations.add_argument("--entity-id")
     query_relations.add_argument("--relation-type")
     query_relations.add_argument("--direction", choices=("both", "outgoing", "incoming"), default="both")
@@ -172,6 +177,7 @@ def _parser() -> argparse.ArgumentParser:
         help="search knowledge, interaction and computation records in one exact pinned facet view",
     )
     memory_query.add_argument("--repository", default="yeatu/obsidianGP")
+    memory_query.add_argument("--commit-sha", help="optional exact sfra-memory commit SHA; defaults to the observed branch head")
     memory_query.add_argument(
         "--facet", dest="facets", action="append", default=[],
         help='required facet as JSON: {"facet_id":"...","value":"..."}; repeatable',
@@ -199,6 +205,7 @@ def _parser() -> argparse.ArgumentParser:
         help="inspect facet assignments for owner review without exposing evidence or source identifiers",
     )
     review_queue.add_argument("--repository", default="yeatu/obsidianGP")
+    review_queue.add_argument("--commit-sha", help="optional exact sfra-memory commit SHA; defaults to the observed branch head")
     review_queue.add_argument(
         "--state", dest="states", action="append",
         choices=("confirmed", "proposed", "rejected", "disputed", "superseded"),
@@ -418,6 +425,18 @@ def _artifact_query_metadata(item: dict) -> dict:
     }
 
 
+def _resolve_memory_commit(port: GitHubGitDataPort, requested_sha: str | None) -> str:
+    """Validate a caller-pinned commit or resolve one branch head exactly once."""
+    memory_commit_sha = requested_sha if requested_sha is not None else port.branch_head("sfra-memory")
+    if (
+        not isinstance(memory_commit_sha, str)
+        or len(memory_commit_sha) != 40
+        or any(ch not in "0123456789abcdef" for ch in memory_commit_sha)
+    ):
+        raise MemoryReadError("sfra-memory commit SHA must be 40 lowercase hexadecimal characters")
+    return memory_commit_sha
+
+
 def _query_artifacts(args: argparse.Namespace) -> int:
     try:
         required_facets = _parse_query_facets(args.facets)
@@ -444,13 +463,7 @@ def _query_artifacts(args: argparse.Namespace) -> int:
 
     try:
         port = GitHubGitDataPort(args.repository, token)
-        memory_commit_sha = port.branch_head("sfra-memory")
-        if (
-            not isinstance(memory_commit_sha, str)
-            or len(memory_commit_sha) != 40
-            or any(ch not in "0123456789abcdef" for ch in memory_commit_sha)
-        ):
-            raise MemoryReadError("sfra-memory branch has no valid commit head")
+        memory_commit_sha = _resolve_memory_commit(port, args.commit_sha)
         reader = MemoryReader(port)
         matches = reader.query_artifacts(
             artifact_kind=args.artifact_kind,
@@ -594,13 +607,7 @@ def _query_knowledge(args: argparse.Namespace) -> int:
 
     try:
         port = GitHubGitDataPort(args.repository, token)
-        memory_commit_sha = port.branch_head("sfra-memory")
-        if (
-            not isinstance(memory_commit_sha, str)
-            or len(memory_commit_sha) != 40
-            or any(ch not in "0123456789abcdef" for ch in memory_commit_sha)
-        ):
-            raise MemoryReadError("sfra-memory branch has no valid commit head")
+        memory_commit_sha = _resolve_memory_commit(port, args.commit_sha)
         reader = MemoryReader(port)
         result = reader.query_knowledge_records(
             required_facets=required_facets,
@@ -803,13 +810,7 @@ def _pinned_memory_reader(args: argparse.Namespace):
         return None, None, 2
     try:
         port = GitHubGitDataPort(args.repository, token)
-        memory_commit_sha = port.branch_head("sfra-memory")
-        if (
-            not isinstance(memory_commit_sha, str)
-            or len(memory_commit_sha) != 40
-            or any(ch not in "0123456789abcdef" for ch in memory_commit_sha)
-        ):
-            raise MemoryReadError("sfra-memory branch has no valid commit head")
+        memory_commit_sha = _resolve_memory_commit(port, getattr(args, "commit_sha", None))
         return MemoryReader(port), memory_commit_sha, None
     except Exception:
         print("SFRA_MEMORY_READ_FAILED", file=sys.stderr)
