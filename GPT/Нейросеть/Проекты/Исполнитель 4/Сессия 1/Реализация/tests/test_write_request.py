@@ -22,6 +22,14 @@ class FakeStore:
         self.calls.append(("artifact", record, payload, kwargs))
         return {"kind": "artifact"}
 
+    def propose_taxonomy(self, record, **kwargs):
+        self.calls.append(("taxonomy_propose", record, kwargs))
+        return {"kind": "taxonomy_proposed"}
+
+    def activate_taxonomy(self, **kwargs):
+        self.calls.append(("taxonomy_activate", kwargs))
+        return {"kind": "taxonomy_activated"}
+
 
 def make_request(tmp_path, request):
     root = tmp_path / "inbox" / "v1"
@@ -346,4 +354,118 @@ def test_github_token_pattern_in_opaque_artifact_payload_is_rejected(tmp_path):
     }
     path.write_text(json.dumps(request), encoding="utf-8")
     with pytest.raises(MemoryWriteRequestError, match="high-confidence"):
+        process_write_request(path, inbox_root=root, store=FakeStore(), authenticated_actor="yeatu")
+
+
+
+def test_taxonomy_proposal_request_is_dispatched_through_immutable_store_method(tmp_path):
+    created_at = "2026-12-09T15:00:00Z"
+    request = {
+        "format": "sfra.memory.write-request.v1",
+        "schema_version": 1,
+        "request_id": "taxonomy-proposal-v2",
+        "record_kind": "facet_taxonomy",
+        "taxonomy_action": "propose",
+        "actor_type": "user",
+        "actor_id": "yeatu",
+        "created_at": created_at,
+        "target_type": "facet_taxonomy",
+        "record": {
+            "format": "sfra.facet-taxonomy.v1",
+            "schema_version": 1,
+            "taxonomy_id": "sfra.core",
+            "version": 2,
+            "status": "review",
+            "created_at": created_at,
+            "parent_taxonomy": {
+                "taxonomy_id": "sfra.core",
+                "version": 1,
+                "sha256": "sha256:" + "a" * 64,
+            },
+            "facets": [],
+        },
+    }
+    root, path = make_request(tmp_path, request)
+    store = FakeStore()
+    result = process_write_request(path, inbox_root=root, store=store, authenticated_actor="yeatu")
+    assert result == {"kind": "taxonomy_proposed"}
+    assert store.calls[0][0] == "taxonomy_propose"
+    assert store.calls[0][2]["event_id"] == "taxonomy-proposal-v2"
+
+
+def test_taxonomy_activation_request_uses_only_current_snapshot_command_fields(tmp_path):
+    reviewed_at = "2026-12-09T15:15:00Z"
+    request = {
+        "format": "sfra.memory.write-request.v1",
+        "schema_version": 1,
+        "request_id": "taxonomy-activate-v2",
+        "record_kind": "facet_taxonomy",
+        "taxonomy_action": "activate",
+        "actor_type": "user",
+        "actor_id": "yeatu",
+        "created_at": reviewed_at,
+        "target_type": "facet_taxonomy",
+        "record": {
+            "taxonomy_id": "sfra.core",
+            "version": 2,
+            "reviewer": "yeatu",
+            "reviewed_at": reviewed_at,
+            "created_at": reviewed_at,
+        },
+    }
+    root, path = make_request(tmp_path, request)
+    store = FakeStore()
+    result = process_write_request(path, inbox_root=root, store=store, authenticated_actor="yeatu")
+    assert result == {"kind": "taxonomy_activated"}
+    assert store.calls[0][0] == "taxonomy_activate"
+    assert store.calls[0][1]["taxonomy_id"] == "sfra.core"
+    assert store.calls[0][1]["reviewer"] == "yeatu"
+
+
+def test_taxonomy_activation_rejects_reviewer_spoof_and_extra_snapshot_fields(tmp_path):
+    reviewed_at = "2026-12-09T15:15:00Z"
+    request = {
+        "format": "sfra.memory.write-request.v1",
+        "schema_version": 1,
+        "request_id": "taxonomy-activate-spoof",
+        "record_kind": "facet_taxonomy",
+        "taxonomy_action": "activate",
+        "actor_type": "user",
+        "actor_id": "yeatu",
+        "created_at": reviewed_at,
+        "target_type": "facet_taxonomy",
+        "record": {
+            "taxonomy_id": "sfra.core",
+            "version": 2,
+            "reviewer": "another-user",
+            "reviewed_at": reviewed_at,
+            "created_at": reviewed_at,
+        },
+    }
+    root, path = make_request(tmp_path, request)
+    with pytest.raises(MemoryWriteRequestError, match="reviewer"):
+        process_write_request(path, inbox_root=root, store=FakeStore(), authenticated_actor="yeatu")
+
+    request["record"]["reviewer"] = "yeatu"
+    request["record"]["facets"] = []
+    path.write_text(json.dumps(request), encoding="utf-8")
+    with pytest.raises(MemoryWriteRequestError, match="only the review command"):
+        process_write_request(path, inbox_root=root, store=FakeStore(), authenticated_actor="yeatu")
+
+
+def test_taxonomy_action_cannot_be_smuggled_into_other_record_kinds(tmp_path):
+    request = {
+        "format": "sfra.memory.write-request.v1",
+        "schema_version": 1,
+        "request_id": "knowledge-taxonomy-action",
+        "record_kind": "knowledge_record",
+        "taxonomy_action": "activate",
+        "actor_type": "user",
+        "actor_id": "yeatu",
+        "created_at": "2026-12-09T12:00:00Z",
+        "target_type": "knowledge_note",
+        "record": {"created_at": "2026-12-09T12:00:00Z"},
+    }
+    root, path = make_request(tmp_path, request)
+    with pytest.raises(MemoryWriteRequestError, match="only supported"):
         process_write_request(path, inbox_root=root, store=FakeStore(), authenticated_actor="yeatu")

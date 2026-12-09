@@ -200,6 +200,57 @@ def process_write_request(
     payload_ref = request.get("payload_ref")
     payload = _load_payload(payload_ref, root) if payload_ref is not None else None
     record_kind = request["record_kind"]
+    taxonomy_action = request.get("taxonomy_action")
+
+    if record_kind == "facet_taxonomy":
+        if payload is not None:
+            raise MemoryWriteRequestError("taxonomy transitions do not accept payload references")
+        if actor_type != "user" or actor_id != authenticated_actor:
+            raise MemoryWriteRequestError("taxonomy transitions require the authenticated owner as user actor")
+        if request["target_type"] != "facet_taxonomy":
+            raise MemoryWriteRequestError("taxonomy transitions require target_type=facet_taxonomy")
+        if taxonomy_action == "propose":
+            if record.get("status") != "review" or record.get("review") is not None:
+                raise MemoryWriteRequestError("taxonomy proposal must contain a review-state snapshot without a review decision")
+            return store.propose_taxonomy(
+                record,
+                event_id=request_id,
+                actor_type=actor_type,
+                actor_id=actor_id,
+                created_at=request["created_at"],
+            )
+        if taxonomy_action == "activate":
+            expected_fields = {
+                "taxonomy_id",
+                "version",
+                "reviewer",
+                "reviewed_at",
+                "created_at",
+            }
+            if set(record) != expected_fields:
+                raise MemoryWriteRequestError("taxonomy activation record must contain only the review command fields")
+            if (
+                not isinstance(record.get("taxonomy_id"), str)
+                or type(record.get("version")) is not int
+                or record["version"] < 1
+                or record.get("reviewer") != authenticated_actor
+                or record.get("reviewed_at") != request["created_at"]
+            ):
+                raise MemoryWriteRequestError("taxonomy activation reviewer, version or timestamp is invalid")
+            return store.activate_taxonomy(
+                taxonomy_id=record["taxonomy_id"],
+                version=record["version"],
+                reviewer=record["reviewer"],
+                reviewed_at=record["reviewed_at"],
+                event_id=request_id,
+                actor_type=actor_type,
+                actor_id=actor_id,
+                created_at=request["created_at"],
+            )
+        raise MemoryWriteRequestError("taxonomy_action must be propose or activate")
+
+    if taxonomy_action is not None:
+        raise MemoryWriteRequestError("taxonomy_action is only supported for facet_taxonomy requests")
 
     if record_kind == "interaction_record":
         if payload is not None:
