@@ -12,6 +12,7 @@ from jsonschema import Draft202012Validator, FormatChecker, SchemaError, Validat
 from .canonical import canonical_json_bytes, content_digest, logical_record_id
 from .facet_engine import FacetValidationError, validate_facet_assignment, validate_taxonomy
 from .github_gitdata import MEMORY_BRANCH, MEMORY_ROOT, MAX_BLOB_BYTES
+from .entity_registry import EntityRegistryValidationError, build_entity_registry
 
 _GIT_SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 _SHA256_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
@@ -422,6 +423,7 @@ class MemoryAuditor:
         }
         verified_objects = 0
         verified_chunks = 0
+        knowledge_records: list[dict[str, Any]] = []
 
         for _event_sequence, _event_id, event, _event_raw in events:
             event_type = event["event_type"]
@@ -531,6 +533,9 @@ class MemoryAuditor:
             )
             verified_objects += 1
 
+            if record_kind == "knowledge_record":
+                knowledge_records.append(record)
+
             if record_kind == "facet_assignment":
                 taxonomy_ref_for_assignment = record.get("taxonomy")
                 if (
@@ -579,6 +584,13 @@ class MemoryAuditor:
                     namespace="artifacts",
                 )
                 expected_chunk_paths["artifacts"].update(chunk_paths)
+
+        try:
+            build_entity_registry(knowledge_records)
+        except EntityRegistryValidationError:
+            raise MemoryAuditError(
+                "knowledge entity identities, revision chains or relation endpoints are invalid"
+            ) from None
 
         taxonomy_directory_paths = {
             path for path in paths if path.startswith(f"{MEMORY_ROOT}taxonomy/")
