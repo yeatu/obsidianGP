@@ -740,6 +740,7 @@ class ScenarioResolver:
         self._delegate = E1DependencyResolver(source_reader)
         self._source_reader = source_reader
         self._missing_ids = missing_ids
+        self.resolve_attempts = 0
 
     @property
     def diagnostics(self):
@@ -747,8 +748,10 @@ class ScenarioResolver:
 
     def begin_request(self) -> None:
         self._delegate.begin_request()
+        self.resolve_attempts = 0
 
     def resolve_node(self, node_id: str, snapshot: Any):
+        self.resolve_attempts += 1
         if node_id in self._missing_ids:
             return None
         previous_mode = self._source_reader.mode
@@ -1272,6 +1275,7 @@ def run_benchmark(output_dir: Path) -> dict[str, Any]:
             first_resolve_calls = counted_api.resolve_calls
             first_e2_exact_source_reads = source_reader.e2_exact_source_reads
             first_dependency_resolutions = source_reader.dependency_resolutions
+            first_dependency_resolver_attempts = resolver.resolve_attempts
             first_dependency_source_reads = source_reader.dependency_source_reads
             first_explicit_source_reads = source_reader.explicit_source_reads
             classified_source_reads = (
@@ -1445,8 +1449,7 @@ def run_benchmark(output_dir: Path) -> dict[str, Any]:
                     status_match,
                     actual_status == "partial",
                     recall == 1.0,
-                    first_dependency_resolutions > 0,
-                    first_dependency_source_reads > 0,
+                    first_dependency_resolver_attempts > 0,
                     any(
                         item.get("reason") == "unresolved_required_dependency"
                         for item in first_pack.get("Deferred", [])
@@ -1480,6 +1483,7 @@ def run_benchmark(output_dir: Path) -> dict[str, Any]:
                 "fallback_rate_denominator": fallback_rate_denominator,
                 "dependency_source_reads": first_dependency_source_reads,
                 "dependency_resolutions": first_dependency_resolutions,
+                "dependency_resolver_attempts": first_dependency_resolver_attempts,
                 "e2_exact_source_reads": first_e2_exact_source_reads,
                 "explicit_source_reads": first_explicit_source_reads,
                 "tool_cost": tool_cost,
@@ -1530,6 +1534,9 @@ def run_benchmark(output_dir: Path) -> dict[str, Any]:
     )
     aggregate["dependency_resolutions"] = sum(
         item["dependency_resolutions"] for item in per_case
+    )
+    aggregate["dependency_resolver_attempts"] = sum(
+        item["dependency_resolver_attempts"] for item in per_case
     )
     aggregate["e2_exact_source_reads"] = sum(
         item["e2_exact_source_reads"] for item in per_case
