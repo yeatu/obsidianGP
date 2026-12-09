@@ -8,7 +8,7 @@ The owner has approved the following operating decisions (recorded in [Issue #14
 
 | Parameter | Approved value |
 |---|---|
-| Manual daily request cap | None |
+| Initial monitored pilot intake | No manual 10-requests/day cap |\n| Expected steady-state daily demand | Not numerically specified |
 | Active indexing workers | Maximum 2 |
 | Pending queue | `queue: max`; up to 100 pending per concurrency group |
 | Latency objective | p95 ≤5 minutes after worker admission; not yet a measured SLA |
@@ -18,13 +18,13 @@ The owner has approved the following operating decisions (recorded in [Issue #14
 | Source recovery | Rebuild from the exact pinned event commit SHA |
 | Additional infrastructure | None without measured need and separate approval |
 
-No daily cap is not the same as unlimited throughput. GitHub cancels/rejects runs added after the 100-pending limit of a concurrency group is full. The two deterministic worker-slot groups remain the active indexing cap. Overflowed/canceled requests must be identified from Actions and manually recovered within the approved 14-day window: preserve the original Issue and its history, then open a linked owner-authored `[SFRA]` Issue with a new request ID and unchanged request intent. Do not edit or delete the original Issue or markers. The behavior and limit are documented by [GitHub Actions limits](https://docs.github.com/en/actions/reference/limits).
+The owner removed C1's proposed manual 10-requests/day cap for the initial monitored pilot. Expected steady-state daily demand and peak arrival rate remain unquantified; this is not a guarantee of unlimited throughput. GitHub cancels/rejects runs added after the 100-pending limit of a concurrency group is full. The two deterministic worker-slot groups remain the active indexing cap. If a run is canceled before W1 admission/marker creation, preserve the original Issue and its history, then open a linked owner-authored `[SFRA]` Issue with a new request ID and unchanged request intent. Do not edit or delete the original Issue or markers. The behavior and limit are documented by [GitHub Actions limits](https://docs.github.com/en/actions/reference/limits).
 
 ## Current readiness — 2026-12-09
 
 - The bounded read-only real-materials pilot passed on [Actions run #48275558891](https://github.com/yeatu/obsidianGP/actions/runs/48275558891): 66/66 Markdown files, 9,080 structural nodes, 21 passages, no unresolved Node ID collisions, two identical full-corpus identity inventories, four retrieval/exact-read cases passed and eight in-memory W1 operations passed.
 - The pilot was read-only and did not post live Issue comments or change the Vault. Its one-off PR #553 was closed unmerged; evidence is retained in [#483](https://github.com/yeatu/obsidianGP/issues/483#issuecomment-7547338626).
-- The production workflow remains default-off. Owner-scoped authorization for the existing worker is recorded in [#483](https://github.com/yeatu/obsidianGP/issues/483#issuecomment-7547761388).
+- The production workflow remains default-off. Owner-scoped authorization for the existing worker is recorded in [#483](https://github.com/yeatu/obsidianGP/issues/483#issuecomment-7547761388). PR #555 added exact event-SHA, source-directory and persisted-state exclusion checks to the production worker; both synthetic workflow jobs also assert source/state absence.
 - Before production activation, verify the repository-level 14-day Actions retention setting, confirm current exact-head safety checks, document/verify recovery, then enable only `SFRA_W1_PRODUCTION_ENABLED=1` and complete one monitored live acceptance request. Until that is done, Production HOLD remains in force.
 - The approved production scope remains: `issues.opened` only; owner-authored `[SFRA]` Issues; worker permissions `contents: read` and `issues: write`; source `yeatu/obsidianGP@main:ГП/` pinned to exact event `GITHUB_SHA`; bounded status/content comments only on the originating Issue; no source writes, persistent index, artifacts, cache, PAT, OIDC or provider.
 
@@ -60,16 +60,16 @@ The owner authorization for the dormant workflow definition is recorded in Issue
 
 The body must contain the exact sfra.issue.v1 request envelope accepted by V2.2. The handler binds the immutable event body digest, then the worker rereads the Issue through the GitHub API and compares its current body with the first-seen digest before invoking either application port. A response is written as a comment on that same synthetic request Issue.
 
-## Delivery and recovery
-
 Delivery is at-least-once for service execution, not exactly-once. Per-Issue concurrency serializes active runs; a deterministic two-slot admission map caps active indexing workers at two. The worker opts into `queue: max`, allowing up to 100 pending runs in each Issue group and each slot group; once a group bound is reached, additional queued runs are rejected by GitHub. This is a bounded Actions queue, not durable application storage. A crash after a read-only application call but before the terminal comment can cause the application call to repeat. A bot-authored terminal marker suppresses later duplicate deliveries as best-effort deduplication.
 
-- STARTED with no terminal marker is retryable after a runner interruption.
-- COMPLETED, REJECTED and FAILED are terminal for that Issue/body digest.
-- A changed body under the same Issue is rejected and never rebound.
-- A FAILED marker is terminal. Recovery requires preserving the original Issue and all markers, then opening a new owner-authored [SFRA] Issue with a new request ID and unchanged payload intent, linking it to the failed Issue. Do not edit or delete the original Issue/comments.
+- STARTED with no terminal marker is retryable after a runner interruption. Use the original Actions run's **Re-run failed jobs** action; do not edit the Issue body or replace its first-seen digest.
+- COMPLETED, REJECTED and FAILED are terminal for that Issue/body digest. A terminal marker is never cleared or rebound.
+- A FAILED or REJECTED marker is terminal. Preserve the original Issue and all markers, then open a new owner-authored [SFRA] Issue with a new request ID and unchanged payload intent, linking it to the failed Issue. Do not edit or delete the original Issue/comments.
+- A queue-overflow or pre-admission cancellation may occur before W1 creates a STARTED marker. Confirm the run is cancelled/rejected in Actions. Preserve the original Issue and create a linked new owner-authored [SFRA] Issue with a new request ID; do not alter the original body. A cancellation is not a completed or rejected application response.
 - Only bot-authored markers count. Human comments containing marker-shaped text are ignored.
 - Comment history is bounded to fewer than 1000 entries (10 pages × 100). At 1000 or more comments the worker fails closed rather than silently dropping the first-seen marker. Recovery from the history cap is to preserve the original Issue and comments, open a new owner-authored `[SFRA]` Issue with a new request ID, and link it to the history-capped Issue. Do not delete/edit old markers or bypass the cap.
+
+Manual recovery window is up to 14 calendar days. The 14-day Actions log/check retention setting must be verified at repository level; Issue bodies and comments remain the durable request history.
 
 ## Safety
 
