@@ -121,6 +121,25 @@ def test_rejects_dirty_source_checkout_before_indexing(tmp_path: Path):
     assert captured.value.diagnostic_code == "EPHEMERAL_SOURCE_DIRTY_ERROR"
 
 
+def test_runtime_artifacts_outside_source_tree_do_not_fail_pinned_source_validation(tmp_path: Path):
+    checkout, source, source_sha = _source_checkout(tmp_path)
+    generated = checkout / "GPT" / "runtime-package.egg-info"
+    generated.mkdir(parents=True)
+    (generated / "PKG-INFO").write_text("synthetic editable install metadata\n", encoding="utf-8")
+
+    built = build_ephemeral_pinned_snapshot(
+        vault_git_root=checkout,
+        vault_root=source,
+        workspace_root=tmp_path / "runner-temp",
+        source_commit_sha=source_sha,
+        workflow_run_id="synthetic-runtime-artifact",
+    )
+
+    assert built.snapshot.ref.vault_commit_sha == source_sha
+    assert generated.is_dir()
+    assert _git(checkout, "status", "--porcelain", "--untracked-files=all", "--", "ГП") == ""
+
+
 def test_rejects_source_symlinks_before_e1_traversal(tmp_path: Path):
     checkout, source, source_sha = _source_checkout(tmp_path)
     target = tmp_path / "outside.md"
@@ -1515,7 +1534,13 @@ def test_final_integrity_failure_has_a_safe_stage_code(tmp_path: Path, monkeypat
         nonlocal checkout_status_checks
         if (
             Path(root).resolve() == checkout.resolve()
-            and arguments == ("status", "--porcelain", "--untracked-files=all")
+            and arguments == (
+                "status",
+                "--porcelain",
+                "--untracked-files=all",
+                "--",
+                "ГП",
+            )
         ):
             checkout_status_checks += 1
             if checkout_status_checks == 2:
