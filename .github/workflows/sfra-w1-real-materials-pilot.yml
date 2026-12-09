@@ -17,8 +17,8 @@ permissions: {}
 
 jobs:
   real-materials-pilot:
-    # One-shot owner authorization for the read-only real-materials pilot:
-    # PR #553 only. No issue trigger, dispatch, or production W1 activation.
+    # Owner-authorized iterative read-only pilot, restricted to PR #553.
+    # No issue trigger, dispatch, or production W1 activation.
     if: >-
       github.event.pull_request.number == 553 &&
       github.repository == 'yeatu/obsidianGP' &&
@@ -70,7 +70,7 @@ jobs:
           set -euo pipefail
           test -d "source-checkout/ГП"
           test ! -e "source-checkout/sfra-state"
-          source_paths="$(git -C source-checkout sparse-checkout list | sed 's:/*$::')"
+          source_paths="$(git -c core.quotePath=false -C source-checkout sparse-checkout list | sed 's:/*$::')"
           test "$source_paths" = "ГП"
 
       - name: Set up Python
