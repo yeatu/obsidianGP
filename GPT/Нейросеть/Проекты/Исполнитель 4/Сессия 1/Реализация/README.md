@@ -98,6 +98,14 @@ The batch is bounded to 1–100 items. It rejects duplicate request IDs and unsa
 
 **Data-handling warning:** E1 and E2 SQLite snapshots can contain indexed source text. The repository is public, so storing real source-bearing payloads under `sfra-memory` would make them publicly readable. Real Vault/E1 capture remains disabled pending a separate storage/access decision. W1 stays read-only. The adapters and preview path are tested with synthetic fixtures only.
 
+The dedicated `.github/workflows/sfra-memory-producer-integration.yml` workflow installs the actual E1, E2, B1 and memory packages and runs one synthetic producer path:
+1. E1 indexes a temporary Markdown tree and verifies its temporary SQLite state manifest.
+2. E2 searches only that E1 snapshot, performs an exact Node ID + Content Hash source lookup, and exports its disposable SQLite index.
+3. B1 builds and validates a Context Pack from the exact E2 source result.
+4. The E1/E2/B1 requests are combined into one metadata-only batch preview and then staged only under the runner's temporary directory.
+
+The workflow grants `contents: read`, uses sparse checkout, and asserts that `ГП/` and `sfra-state` are absent. It does not push a memory record or contact GitHub from the test process.
+
 ## Boundaries
 
 - Fixed target branch: `sfra-memory`.
