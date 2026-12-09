@@ -58,7 +58,7 @@ jobs:
           python -m pip install --upgrade pip
           python -m pip install -e .
 
-      - name: Identify new immutable request files
+      - name: Validate append-only delta and enumerate pending inbox requests
         id: requests
         working-directory: .memory-inbox
         shell: bash
@@ -71,6 +71,7 @@ jobs:
           import os
           import re
           import subprocess
+          from pathlib import Path
 
           before = os.environ["BEFORE_SHA"]
           after = os.environ["AFTER_SHA"]
@@ -81,22 +82,49 @@ jobs:
               ["git", "diff", "--name-status", before, after, "--", "inbox/v1"],
               check=True, capture_output=True, text=True,
           ).stdout.splitlines()
-          requests = []
           for line in changed:
               fields = line.split("\t")
               if len(fields) != 2 or fields[0] != "A":
                   raise SystemExit("Inbox requests and payloads must be append-only")
               path = fields[1]
-              if re.fullmatch(r"inbox/v1/requests/[A-Za-z0-9][A-Za-z0-9._-]{0,127}\.json", path):
-                  requests.append(path)
-              elif re.fullmatch(r"inbox/v1/payloads/[0-9a-f]{64}\.bin", path):
+              if not (
+                  re.fullmatch(r"inbox/v1/requests/[A-Za-z0-9][A-Za-z0-9._-]{0,127}\.json", path)
+                  or re.fullmatch(r"inbox/v1/payloads/[0-9a-f]{64}\.bin", path)
+              ):
+                  raise SystemExit("Inbox push contains a path outside the v1 request/payload allowlist")
+
+          root = Path("inbox/v1")
+          if not root.is_dir() or root.is_symlink():
+              raise SystemExit("Inbox v1 root is missing or unsafe")
+
+          request_pattern = re.compile(r"requests/[A-Za-z0-9][A-Za-z0-9._-]{0,127}\.json")
+          payload_pattern = re.compile(r"payloads/[0-9a-f]{64}\.bin")
+          requests = []
+          for path in sorted(root.rglob("*")):
+              relative = path.relative_to(root).as_posix()
+              if path.is_symlink():
+                  raise SystemExit("Inbox tree contains a symlink")
+              if path.is_dir():
+                  if relative not in {"requests", "payloads"}:
+                      raise SystemExit("Inbox tree contains an unexpected directory")
+                  continue
+              if not path.is_file():
+                  raise SystemExit("Inbox tree contains a non-regular entry")
+              if relative == "README.md":
+                  continue
+              if request_pattern.fullmatch(relative):
+                  requests.append(path.as_posix())
+              elif payload_pattern.fullmatch(relative):
                   continue
               else:
-                  raise SystemExit("Inbox push contains a path outside the v1 request/payload allowlist")
+                  raise SystemExit("Inbox tree contains a file outside the v1 allowlist")
+
+          if len(requests) > 500:
+              raise SystemExit("Inbox request count exceeds the bounded per-run limit of 500")
 
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
               output.write("files<<SFRA_MEMORY_REQUESTS\n")
-              output.write("\n".join(sorted(requests)) + "\n")
+              output.write("\n".join(requests) + "\n")
               output.write("SFRA_MEMORY_REQUESTS\n")
           PY
 
