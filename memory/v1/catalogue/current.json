@@ -15,6 +15,7 @@
   "computation_artifacts": [],
   "knowledge_records": [],
   "interaction_records": [],
+  "facet_assignments": [],
   "event_head": null,
   "updated_at": null
 }
