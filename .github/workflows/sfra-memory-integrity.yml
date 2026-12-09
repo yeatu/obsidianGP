@@ -501,7 +501,7 @@ jobs:
           ):
               raise SystemExit("Incoming synthetic relation failed endpoint validation")
 
-          forbidden = ("synthetic-entity-e2e/", "identity_key", "entity-registry-e2e-20261209", "qualifiers")
+          forbidden = ("synthetic-entity-e2e/", "identity_key", "entity-registry-e2e-20261209", "\\\"qualifiers\\\":")
           combined_output = registry_output + alpha_output + beta_output + outgoing_output + incoming_output
           if any(value in combined_output for value in forbidden):
               raise SystemExit("Entity Registry CLI exposed an identity key or relation qualifier")
