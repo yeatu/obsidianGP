@@ -9,10 +9,9 @@ on:
       - 'inbox/v1/payloads/**'
   pull_request:
     branches:
-      - sfra-memory-inbox
+      - main
     paths:
-      - 'inbox/v1/requests/**'
-      - 'inbox/v1/payloads/**'
+      - '.github/sfra-memory-dispatch/**'
     types: [opened, synchronize, reopened]
 
 permissions: {}
@@ -31,17 +30,17 @@ jobs:
         (github.event_name == 'push' && github.ref == 'refs/heads/sfra-memory-inbox') ||
         (
           github.event_name == 'pull_request' &&
-          github.base_ref == 'sfra-memory-inbox' &&
+          github.base_ref == 'main' &&
           github.event.pull_request.head.repo.full_name == 'yeatu/obsidianGP' &&
           github.event.pull_request.user.login == 'yeatu'
         )
       )
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 15
     permissions:
       contents: write
     steps:
-      - name: Check out the runtime from main
+      - name: Check out the memory runtime from main
         uses: actions/checkout@v4
         with:
           ref: main
@@ -50,15 +49,27 @@ jobs:
             GPT/Нейросеть/Проекты/Исполнитель 4/Сессия 1/Реализация/
           sparse-checkout-cone-mode: true
 
-      - name: Check out the immutable inbox event
+      - name: Check out the exact inbox snapshot
         uses: actions/checkout@v4
         with:
-          ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
+          ref: ${{ github.event_name == 'pull_request' && 'sfra-memory-inbox' || github.sha }}
           path: .memory-inbox
           persist-credentials: false
           fetch-depth: 0
           sparse-checkout: |
             inbox/v1/
+          sparse-checkout-cone-mode: true
+
+      - name: Check out the owner dispatch marker
+        if: github.event_name == 'pull_request'
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          path: .dispatch-trigger
+          persist-credentials: false
+          fetch-depth: 0
+          sparse-checkout: |
+            .github/sfra-memory-dispatch/
           sparse-checkout-cone-mode: true
 
       - name: Set up Python
@@ -72,39 +83,93 @@ jobs:
           python -m pip install --upgrade pip
           python -m pip install -e .
 
-      - name: Validate append-only delta and enumerate pending inbox requests
+      - name: Validate trigger and enumerate pending inbox requests
         id: requests
         working-directory: .memory-inbox
         shell: bash
         env:
-          BEFORE_SHA: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event.before }}
-          AFTER_SHA: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
+          EVENT_NAME: ${{ github.event_name }}
+          BEFORE_SHA: ${{ github.event.before }}
+          AFTER_SHA: ${{ github.sha }}
+          DISPATCH_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          DISPATCH_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
           set -euo pipefail
           python - <<'PY'
+          import json
           import os
           import re
           import subprocess
           from pathlib import Path
 
-          before = os.environ["BEFORE_SHA"]
-          after = os.environ["AFTER_SHA"]
-          if not re.fullmatch(r"[0-9a-f]{40}", before) or not re.fullmatch(r"[0-9a-f]{40}", after):
-              raise SystemExit("Invalid inbox revision")
-          changed = subprocess.run(
-              ["git", "diff", "--name-status", before, after, "--", "inbox/v1"],
-              check=True, capture_output=True, text=True,
-          ).stdout.splitlines()
-          for line in changed:
-              fields = line.split("\t")
+          event = os.environ["EVENT_NAME"]
+          if event == "push":
+              before = os.environ["BEFORE_SHA"]
+              after = os.environ["AFTER_SHA"]
+              if not re.fullmatch(r"[0-9a-f]{40}", before) or not re.fullmatch(r"[0-9a-f]{40}", after):
+                  raise SystemExit("Invalid inbox push revision")
+              changed = subprocess.run(
+                  ["git", "diff", "--name-status", before, after, "--", "inbox/v1"],
+                  check=True, capture_output=True, text=True,
+              ).stdout.splitlines()
+              for line in changed:
+                  fields = line.split("\t")
+                  if len(fields) != 2 or fields[0] != "A":
+                      raise SystemExit("Inbox requests and payloads must be append-only")
+                  path = fields[1]
+                  if not (
+                      re.fullmatch(r"inbox/v1/requests/[A-Za-z0-9][A-Za-z0-9._-]{0,127}\.json", path)
+                      or re.fullmatch(r"inbox/v1/payloads/[0-9a-f]{64}\.bin", path)
+                  ):
+                      raise SystemExit("Inbox push contains a path outside the v1 allowlist")
+          elif event == "pull_request":
+              base = os.environ["DISPATCH_BASE_SHA"]
+              head = os.environ["DISPATCH_HEAD_SHA"]
+              if not re.fullmatch(r"[0-9a-f]{40}", base) or not re.fullmatch(r"[0-9a-f]{40}", head):
+                  raise SystemExit("Invalid owner dispatch PR revision")
+              changed = subprocess.run(
+                  ["git", "-C", "../.dispatch-trigger", "diff", "--name-status", base, head,
+                   "--", ".github/sfra-memory-dispatch"],
+                  check=True, capture_output=True, text=True,
+              ).stdout.splitlines()
+              if len(changed) != 1:
+                  raise SystemExit("Dispatch PR must add exactly one marker file")
+              fields = changed[0].split("\t")
               if len(fields) != 2 or fields[0] != "A":
-                  raise SystemExit("Inbox requests and payloads must be append-only")
-              path = fields[1]
-              if not (
-                  re.fullmatch(r"inbox/v1/requests/[A-Za-z0-9][A-Za-z0-9._-]{0,127}\.json", path)
-                  or re.fullmatch(r"inbox/v1/payloads/[0-9a-f]{64}\.bin", path)
+                  raise SystemExit("Dispatch marker must be a new immutable file")
+              marker_path = fields[1]
+              match = re.fullmatch(
+                  r"\.github/sfra-memory-dispatch/([A-Za-z0-9][A-Za-z0-9._-]{0,127})\.json",
+                  marker_path,
+              )
+              if not match:
+                  raise SystemExit("Dispatch marker path is outside the allowlist")
+              marker_file = Path("../.dispatch-trigger") / marker_path
+              if marker_file.is_symlink() or not marker_file.is_file() or marker_file.stat().st_size > 4096:
+                  raise SystemExit("Dispatch marker is missing, unsafe or oversized")
+
+              def reject_duplicate_keys(pairs):
+                  result = {}
+                  for key, value in pairs:
+                      if key in result:
+                          raise ValueError("duplicate dispatch marker key")
+                      result[key] = value
+                  return result
+
+              try:
+                  marker = json.loads(marker_file.read_text(encoding="utf-8"), object_pairs_hook=reject_duplicate_keys)
+              except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError):
+                  raise SystemExit("Dispatch marker is not valid unique-key JSON")
+              if (
+                  not isinstance(marker, dict)
+                  or set(marker) != {"format", "schema_version", "request_id"}
+                  or marker.get("format") != "sfra.memory.dispatch.v1"
+                  or marker.get("schema_version") != 1
+                  or marker.get("request_id") != match.group(1)
               ):
-                  raise SystemExit("Inbox push contains a path outside the v1 request/payload allowlist")
+                  raise SystemExit("Dispatch marker does not match the v1 contract")
+          else:
+              raise SystemExit("Unsupported memory writer trigger event")
 
           root = Path("inbox/v1")
           if not root.is_dir() or root.is_symlink():
@@ -158,3 +223,53 @@ jobs:
               --repository "$GITHUB_REPOSITORY" \
               --authenticated-actor "$GITHUB_ACTOR"
           done <<< "$REQUEST_FILES"
+
+      - name: Audit the exact resulting memory snapshot
+        working-directory: 'GPT/Нейросеть/Проекты/Исполнитель 4/Сессия 1/Реализация'
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          python -m sfra_memory.cli audit --repository "${GITHUB_REPOSITORY}"
+
+      - name: Restore every submitted interaction session
+        working-directory: 'GPT/Нейросеть/Проекты/Исполнитель 4/Сессия 1/Реализация'
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          INBOX_ROOT: ${{ github.workspace }}/.memory-inbox/inbox/v1
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+          from sfra_memory.github_gitdata import GitHubGitDataPort
+          from sfra_memory.reader import MemoryReader
+
+          inbox = Path(os.environ["INBOX_ROOT"])
+          sessions = set()
+          for path in sorted((inbox / "requests").glob("*.json")):
+              request = json.loads(path.read_text(encoding="utf-8"))
+              if request.get("record_kind") == "interaction_record":
+                  session_id = request.get("record", {}).get("session_id")
+                  if not isinstance(session_id, str) or not session_id:
+                      raise SystemExit("Interaction request has no session_id")
+                  sessions.add(session_id)
+
+          port = GitHubGitDataPort(os.environ["GITHUB_REPOSITORY"], os.environ["GITHUB_TOKEN"])
+          reader = MemoryReader(port)
+          results = []
+          for session_id in sorted(sessions):
+              restored = reader.restore_session(session_id, include_transcript=True)
+              if not restored["records"] or not restored["include_transcript"]:
+                  raise SystemExit(f"Interaction session was not restored: {session_id}")
+              entry_count = sum(len(item.get("entries", [])) for item in restored["records"])
+              results.append({
+                  "session_id": session_id,
+                  "records": len(restored["records"]),
+                  "transcript_entries": entry_count,
+                  "memory_commit_sha": restored["memory_commit_sha"],
+              })
+          print(json.dumps({"status": "RESTORED", "sessions": results}, ensure_ascii=False, sort_keys=True))
+          PY
