@@ -320,8 +320,13 @@ class MemoryStore:
                 raise ValueError("additional objects are restricted to content-addressed memory chunks")
             if not isinstance(extra_payload, bytes) or not extra_payload or len(extra_payload) > MAX_BLOB_BYTES:
                 raise ValueError("artifact chunks must be non-empty bounded byte strings")
+            chunk_namespace = (
+                "interactions"
+                if extra_path.startswith("memory/v1/interactions/chunks/")
+                else "artifacts"
+            )
             expected_chunk_path = (
-                f"memory/v1/artifacts/chunks/{content_digest(extra_payload).split(':', 1)[1]}.bin"
+                f"memory/v1/{chunk_namespace}/chunks/{content_digest(extra_payload).split(':', 1)[1]}.bin"
             )
             if extra_path != expected_chunk_path:
                 raise ValueError("artifact chunk path does not match its SHA-256 content identity")
