@@ -1,8 +1,12 @@
-"""Disabled-by-default GitHub Actions entrypoint for the W1 SFRA worker.
+"""Default-off GitHub Actions entrypoint for the production W1 worker.
 
-The entrypoint performs no work unless an explicit environment kill-switch is
-set. No existing workflow calls it. GitHub clients and event readers are
-injectable so every test can run without credentials or network access.
+The dedicated sfra-w1-issue-worker.yml workflow is the only production
+caller. Its admission and worker jobs require the repository variable
+SFRA_W1_PRODUCTION_ENABLED == 1; the entrypoint also requires the independent
+SFRA_GITHUB_WORKER_ENABLED runtime kill-switch before it reads the event,
+constructs a GitHub client or inspects the source checkout. Synthetic tests
+inject GitHub clients and event readers, so they need no credentials or
+network access.
 """
 from __future__ import annotations
 
