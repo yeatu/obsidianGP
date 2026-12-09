@@ -184,8 +184,9 @@ def validate_facet_assignment(
                 and old_target.get("target_id") == target.get("target_id")
                 and previous.get("state") in {"proposed", "confirmed", "disputed"}
                 and previous.get("assignment_id") != assignment.get("assignment_id")
+                and previous.get("value") != value
             ):
-                raise FacetValidationError("single-cardinality facet already has an active assignment")
+                raise FacetValidationError("single-cardinality facet already has a different active value")
 
 
 def facet_descendants(
