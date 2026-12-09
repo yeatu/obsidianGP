@@ -44,7 +44,6 @@ jobs:
           EXPECTED_SHA: ${{ github.sha }}
           EXPECTED_REF: ${{ github.ref }}
           EVENT_REPOSITORY: ${{ github.repository }}
-          EVENT_ACTOR: ${{ github.actor }}
         run: |
           set -euo pipefail
           test "$EVENT_REPOSITORY" = "yeatu/obsidianGP"
@@ -60,7 +59,15 @@ jobs:
               metadata, path_bytes = entry.split(b"\t", 1)
               mode, kind, _sha = metadata.decode("ascii").split(" ", 2)
               path = path_bytes.decode("utf-8", "strict")
-              allowed = path == "README.md" or path.startswith("memory/v1/")
+              parts = PurePosixPath(path).parts
+              allowed = (
+                  path == "README.md"
+                  or (
+                      len(parts) >= 3
+                      and parts[:2] == ("memory", "v1")
+                      and all(part not in {"", ".", ".."} for part in parts)
+                  )
+              )
               if not allowed or mode != "100644" or kind != "blob":
                   raise SystemExit("sfra-memory tree contains an entry outside its fixed allowlist")
           PY
