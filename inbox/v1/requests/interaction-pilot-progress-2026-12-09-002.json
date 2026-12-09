@@ -1,0 +1,82 @@
+{
+  "format": "sfra.memory.write-request.v1",
+  "schema_version": 1,
+  "request_id": "interaction-pilot-progress-2026-12-09-002",
+  "record_kind": "interaction_record",
+  "actor_type": "assistant",
+  "actor_id": "assistant",
+  "created_at": "2026-12-09T15:29:01.082Z",
+  "target_type": "interaction",
+  "record": {
+    "format": "sfra.interaction-record.v1",
+    "schema_version": 1,
+    "session_id": "sfra-interaction-memory-pilot-2026-12-09",
+    "sequence": 2,
+    "capture_mode": "structured",
+    "created_at": "2026-12-09T15:29:01.082Z",
+    "participants": [
+      {
+        "participant_id": "owner",
+        "role": "user",
+        "label": "repository owner"
+      },
+      {
+        "participant_id": "assistant",
+        "role": "assistant",
+        "label": "ChatGPT"
+      }
+    ],
+    "entries": [
+      {
+        "entry_id": "summary-002",
+        "entry_type": "summary",
+        "created_at": "2026-12-09T15:29:01.082Z",
+        "speaker_id": "assistant",
+        "content": "Пилот Interaction Memory SFRA продолжен.\n\n9 декабря 2026 года PR #580 включил owner-gated inbox writer: допускается только push от yeatu в yeatu/obsidianGP на sfra-memory-inbox; запись идёт только в sfra-memory/memory/v1/**. W1 остаётся read-only.\n\nPR #587 добавил синтетический end-to-end тест inbox → MemoryStore → MemoryReader, проверяющий восстановление transcript, извлечение decision и идемпотентный повтор запроса. PR слит в main commit b290d2d16544f807d7f80cb3e30999e64783d69c; CI run #47 завершился успешно: 66 passed.\n\nТекущий sfra-memory head: 053d53afe54804bac5333986c6a87bed9d01c80d. Каталог generation 2, ledger sequence 2, две Interaction Records. Текущая таксономия sfra.core v1 остаётся draft.\n\nСохранена только структурированная сводка проекта. Полный transcript этой беседы, исторические чаты ChatGPT и содержимое Vault не импортированы.",
+        "content_format": "markdown",
+        "tags": [
+          "sfra",
+          "interaction-memory",
+          "progress",
+          "writer",
+          "e2e"
+        ]
+      },
+      {
+        "entry_id": "decision-002",
+        "entry_type": "decision",
+        "created_at": "2026-12-09T15:29:01.082Z",
+        "speaker_id": "owner",
+        "content": "Продолжить пилот Interaction Memory, разрешив снять технический default-off gate; при этом сохранять только структурированное состояние проекта, не импортируя исторические чаты или Vault.",
+        "content_format": "plain_text",
+        "tags": [
+          "authorization",
+          "capture-policy"
+        ]
+      },
+      {
+        "entry_id": "constraint-002",
+        "entry_type": "constraint",
+        "created_at": "2026-12-09T15:29:01.082Z",
+        "speaker_id": "assistant",
+        "content": "Репозиторий yeatu/obsidianGP публичный. Записи в sfra-memory и файлы inbox доступны публично. Полные личные transcripts не отправлять в публичную ветку; W1 сохранять read-only; писать только в memory/v1 через owner-gated inbox.",
+        "content_format": "plain_text",
+        "tags": [
+          "security",
+          "public-repository",
+          "scope"
+        ]
+      }
+    ],
+    "summary": "Пилот Interaction Memory SFRA продолжен.\n\n9 декабря 2026 года PR #580 включил owner-gated inbox writer: допускается только push от yeatu в yeatu/obsidianGP на sfra-memory-inbox; запись идёт только в sfra-memory/memory/v1/**. W1 остаётся read-only.\n\nPR #587 добавил синтетический end-to-end тест inbox → MemoryStore → MemoryReader, проверяющий восстановление transcript, извлечение decision и идемпотентный повтор запроса. PR слит в main commit b290d2d16544f807d7f80cb3e30999e64783d69c; CI run #47 завершился успешно: 66 passed.\n\nТекущий sfra-memory head: 053d53afe54804bac5333986c6a87bed9d01c80d. Каталог generation 2, ledger sequence 2, две Interaction Records. Текущая таксономия sfra.core v1 остаётся draft.\n\nСохранена только структурированная сводка проекта. Полный transcript этой беседы, исторические чаты ChatGPT и содержимое Vault не импортированы.",
+    "open_questions": [
+      "Какой экспорт или источник использовать для контролируемого импорта исторических диалогов ChatGPT?"
+    ],
+    "intents": [
+      "Проверить, что live writer принял эту запись, MemoryAuditor проверил получившийся snapshot, а MemoryReader восстановил session.",
+      "Перейти к вычислительной памяти E1/E2 и B1 Context Packs после подтверждения live round-trip."
+    ],
+    "state": "open",
+    "source_commit_sha": "b290d2d16544f807d7f80cb3e30999e64783d69c"
+  }
+}
