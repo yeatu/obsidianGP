@@ -1,0 +1,190 @@
+import base64
+import io
+import json
+from urllib.error import HTTPError
+from urllib.parse import urlparse
+
+import pytest
+
+from sfra_memory.github_gitdata import BranchConflict, GitHubGitDataPort
+
+
+class FakeResponse:
+    def __init__(self, value):
+        self.raw = json.dumps(value, separators=(",", ":")).encode("utf-8")
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_args):
+        return False
+
+    def read(self, size=-1):
+        return self.raw if size is None or size < 0 else self.raw[:size]
+
+
+class FakeGitHubApi:
+    def __init__(self):
+        self.branch_head = "1" * 40
+        self.initial_tree = "2" * 40
+        self.trees = {self.initial_tree: {}}
+        self.commits = {self.branch_head: {"tree": self.initial_tree, "parent": None}}
+        self.blobs = {}
+        self.counter = 10
+        self.conflict_on_patch = False
+        self.calls = []
+
+    def _sha(self):
+        self.counter += 1
+        return f"{self.counter:040x}"
+
+    def urlopen(self, request, timeout):
+        parsed = urlparse(request.full_url)
+        route = parsed.path
+        method = request.get_method()
+        self.calls.append((method, route, parsed.query, request.data, request.headers))
+        assert timeout > 0
+        assert request.headers.get("Authorization") == "Bearer test-token"
+
+        if method == "GET" and route.endswith("/git/ref/heads/sfra-memory"):
+            return FakeResponse({"object": {"sha": self.branch_head}})
+
+        if method == "GET" and "/git/commits/" in route:
+            commit_sha = route.rsplit("/", 1)[1]
+            commit = self.commits[commit_sha]
+            return FakeResponse({"tree": {"sha": commit["tree"]}})
+
+        if method == "GET" and "/git/trees/" in route:
+            tree_sha = route.rsplit("/", 1)[1]
+            items = [
+                {"path": path, "mode": "100644", "type": "blob", "sha": blob_sha}
+                for path, blob_sha in sorted(self.trees[tree_sha].items())
+            ]
+            return FakeResponse({"truncated": False, "tree": items})
+
+        if method == "GET" and "/git/blobs/" in route:
+            blob_sha = route.rsplit("/", 1)[1]
+            return FakeResponse({
+                "encoding": "base64",
+                "content": base64.b64encode(self.blobs[blob_sha]).decode("ascii"),
+            })
+
+        if method == "POST" and route.endswith("/git/blobs"):
+            payload = json.loads(request.data)
+            assert payload["encoding"] == "base64"
+            blob_sha = self._sha()
+            self.blobs[blob_sha] = base64.b64decode(payload["content"], validate=True)
+            return FakeResponse({"sha": blob_sha})
+
+        if method == "POST" and route.endswith("/git/trees"):
+            payload = json.loads(request.data)
+            merged = dict(self.trees[payload["base_tree"]])
+            for item in payload["tree"]:
+                merged[item["path"]] = item["sha"]
+            tree_sha = self._sha()
+            self.trees[tree_sha] = merged
+            return FakeResponse({"sha": tree_sha})
+
+        if method == "POST" and route.endswith("/git/commits"):
+            payload = json.loads(request.data)
+            assert len(payload["parents"]) == 1
+            parent = payload["parents"][0]
+            commit_sha = self._sha()
+            self.commits[commit_sha] = {"tree": payload["tree"], "parent": parent}
+            return FakeResponse({"sha": commit_sha})
+
+        if method == "PATCH" and route.endswith("/git/refs/heads/sfra-memory"):
+            payload = json.loads(request.data)
+            assert payload["force"] is False
+            next_commit = self.commits[payload["sha"]]
+            if self.conflict_on_patch:
+                self.conflict_on_patch = False
+                competitor_sha = "9" * 40
+                self.commits[competitor_sha] = {
+                    "tree": self.initial_tree,
+                    "parent": self.branch_head,
+                }
+                self.branch_head = competitor_sha
+            if next_commit["parent"] != self.branch_head:
+                raise HTTPError(
+                    request.full_url,
+                    422,
+                    "non-fast-forward",
+                    hdrs=None,
+                    fp=io.BytesIO(b""),
+                )
+            self.branch_head = payload["sha"]
+            return FakeResponse({"ref": "refs/heads/sfra-memory"})
+
+        raise AssertionError(f"unexpected fake GitHub request: {method} {route}")
+
+
+def make_port(monkeypatch, fake):
+    import sfra_memory.github_gitdata as module
+
+    monkeypatch.setattr(module, "urlopen", fake.urlopen)
+    return GitHubGitDataPort(
+        "yeatu/obsidianGP",
+        "test-token",
+        api_url="https://api.github.com",
+        timeout=1.0,
+    )
+
+
+def test_gitdata_commit_is_atomic_fast_forwarded_and_read_back(monkeypatch):
+    fake = FakeGitHubApi()
+    port = make_port(monkeypatch, fake)
+    original_head = fake.branch_head
+    first = b'{"format":"sfra.memory.object.v1","value":"one"}'
+    second = b'{"sequence":1}'
+
+    commit_sha = port.commit_files(
+        {
+            "memory/v1/objects/sha256/" + "a" * 64 + ".json": first,
+            "memory/v1/ledger/HEAD.json": second,
+        },
+        expected_head=original_head,
+        message="SFRA integration test write",
+    )
+
+    assert fake.branch_head == commit_sha
+    assert commit_sha != original_head
+    assert port.read_file(commit_sha, "memory/v1/objects/sha256/" + "a" * 64 + ".json") == first
+    assert port.read_file(commit_sha, "memory/v1/ledger/HEAD.json") == second
+    assert all(call[3] is None for call in fake.calls if call[0] == "GET")
+    ref_updates = [call for call in fake.calls if call[0] == "PATCH"]
+    assert len(ref_updates) == 1
+    assert json.loads(ref_updates[0][3])["force"] is False
+
+
+def test_gitdata_adapter_rejects_branch_and_path_escape(monkeypatch):
+    fake = FakeGitHubApi()
+    port = make_port(monkeypatch, fake)
+
+    with pytest.raises(ValueError):
+        port.branch_head("main")
+    with pytest.raises(ValueError):
+        port.read_file(fake.branch_head, "../main/secret.md")
+    with pytest.raises(ValueError):
+        port.commit_files(
+            {"main/README.md": b"not allowed"},
+            expected_head=fake.branch_head,
+            message="invalid path",
+        )
+
+
+def test_gitdata_adapter_turns_non_fast_forward_into_branch_conflict(monkeypatch):
+    fake = FakeGitHubApi()
+    fake.conflict_on_patch = True
+    port = make_port(monkeypatch, fake)
+    original_head = fake.branch_head
+
+    with pytest.raises(BranchConflict):
+        port.commit_files(
+            {"memory/v1/ledger/HEAD.json": b'{"sequence":1}'},
+            expected_head=original_head,
+            message="concurrent writer test",
+        )
+
+    assert fake.branch_head == "9" * 40
+    assert len([call for call in fake.calls if call[0] == "PATCH"]) == 1
