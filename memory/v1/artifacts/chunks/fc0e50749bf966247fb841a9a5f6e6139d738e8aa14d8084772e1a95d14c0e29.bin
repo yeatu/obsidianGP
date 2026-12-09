@@ -1,0 +1,1 @@
+{"fixture_only":true,"integrity":{"ok":true},"runtime":"one-shot-memory","search":{"query":"synthetic capture","results":[{"content_hash":"sha256:f0cf5f710f5f867be7567f0df24da1fcaa0b715010ea58077851061f42ad442b","excerpt":"Synthetic SFRA live round-trip. No Vault data.","node_id":"node_sfra_synthetic_live","source_path":"__synthetic__/live-roundtrip.md"}],"status":"ok"}}
