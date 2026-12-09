@@ -116,6 +116,28 @@ def _parser() -> argparse.ArgumentParser:
     query.add_argument("--include-descendants", action="store_true")
     query.add_argument("--limit", type=int, default=100)
 
+    knowledge_query = commands.add_parser(
+        "query-knowledge",
+        help="read-only metadata query for knowledge records pinned to one exact sfra-memory commit",
+    )
+    knowledge_query.add_argument("--repository", default="yeatu/obsidianGP")
+    knowledge_query.add_argument(
+        "--facet", dest="facets", action="append", default=[],
+        help='required facet as JSON: {"facet_id":"...","value":"..."}; repeatable',
+    )
+    knowledge_query.add_argument(
+        "--exclude-facet", dest="exclude_facets", action="append", default=[],
+        help='excluded facet as JSON: {"facet_id":"...","value":"..."}; repeatable',
+    )
+    knowledge_query.add_argument("--mode", choices=("all", "any"), default="all")
+    knowledge_query.add_argument(
+        "--state", dest="states", action="append",
+        choices=("confirmed", "proposed", "rejected", "disputed", "superseded"),
+        help="facet state to include; repeatable; defaults to confirmed",
+    )
+    knowledge_query.add_argument("--include-descendants", action="store_true")
+    knowledge_query.add_argument("--limit", type=int, default=100)
+
     return parser
 
 
@@ -392,8 +414,166 @@ def _query_artifacts(args: argparse.Namespace) -> int:
     return 0
 
 
+def _knowledge_query_metadata(item: dict) -> dict:
+    record = item.get("record")
+    if not isinstance(record, dict):
+        raise ValueError("knowledge query result has no record")
+    source = record.get("source")
+    body = record.get("body")
+    assignments = item.get("facet_assignments", [])
+    if (
+        source is not None and not isinstance(source, dict)
+    ) or not isinstance(body, dict) or not isinstance(assignments, list):
+        raise ValueError("knowledge query result metadata is malformed")
+
+    def project(mapping: dict, fields: tuple[str, ...]) -> dict:
+        return {
+            field: mapping[field]
+            for field in fields
+            if isinstance(mapping.get(field), str) and mapping[field]
+        }
+
+    entities = body.get("entities", [])
+    relations = body.get("relations", [])
+    if not isinstance(entities, list) or not isinstance(relations, list):
+        raise ValueError("knowledge body metadata is malformed")
+
+    safe_assignments = []
+    for assignment in assignments:
+        if not isinstance(assignment, dict):
+            raise ValueError("knowledge facet assignment is malformed")
+        projected = project(
+            assignment,
+            ("assignment_id", "facet_id", "state", "origin"),
+        )
+        if len(projected) != 4:
+            raise ValueError("knowledge facet assignment is incomplete")
+        value = assignment.get("value")
+        if isinstance(value, (str, int, float, bool)) or value is None:
+            projected["value"] = value
+        confidence = assignment.get("confidence")
+        if isinstance(confidence, (int, float)) and not isinstance(confidence, bool):
+            projected["confidence"] = confidence
+        taxonomy = assignment.get("taxonomy")
+        if isinstance(taxonomy, dict):
+            projected["taxonomy"] = {
+                **project(taxonomy, ("taxonomy_id",)),
+                **({"version": taxonomy["version"]} if type(taxonomy.get("version")) is int else {}),
+            }
+        safe_assignments.append(projected)
+
+    metadata = {
+        "label": body.get("label") if isinstance(body.get("label"), str) else None,
+        "language": body.get("language") if isinstance(body.get("language"), str) else None,
+        "entity_count": len(entities),
+        "relation_count": len(relations),
+    }
+    source_metadata = project(
+        source or {},
+        ("repository", "branch", "commit_sha", "document_hash", "content_hash"),
+    )
+    record_kind = record.get("record_kind")
+    record_id = record.get("record_id")
+    created_at = record.get("created_at")
+    object_sha256 = item.get("object_sha256")
+    if not all(isinstance(value, str) and value for value in (
+        record_kind, record_id, created_at, object_sha256
+    )):
+        raise ValueError("knowledge record identity metadata is incomplete")
+
+    return {
+        "object_sha256": object_sha256,
+        "record_id": record_id,
+        "record_kind": record_kind,
+        "created_at": created_at,
+        "source": source_metadata,
+        "body_metadata": metadata,
+        "facet_assignments": safe_assignments,
+    }
+
+
+def _query_knowledge(args: argparse.Namespace) -> int:
+    try:
+        required_facets = _parse_query_facets(args.facets)
+        excluded_facets = _parse_query_facets(args.exclude_facets)
+    except (MemoryWriteRequestError, ValueError, UnicodeError):
+        print("SFRA_MEMORY_KNOWLEDGE_QUERY_FAILED", file=sys.stderr)
+        return 1
+
+    states = tuple(args.states or ("confirmed",))
+    has_facet_filter = bool(required_facets or excluded_facets)
+    if ("proposed" in states and not has_facet_filter) or (
+        args.include_descendants and not has_facet_filter
+    ):
+        print("SFRA_MEMORY_KNOWLEDGE_QUERY_FAILED", file=sys.stderr)
+        return 1
+
+    token = os.environ.get("GITHUB_TOKEN", "")
+    if not token:
+        print("SFRA_MEMORY_CONFIGURATION_ERROR", file=sys.stderr)
+        return 2
+    if args.repository != "yeatu/obsidianGP":
+        print("SFRA_MEMORY_REPOSITORY_REJECTED", file=sys.stderr)
+        return 2
+
+    try:
+        port = GitHubGitDataPort(args.repository, token)
+        memory_commit_sha = port.branch_head("sfra-memory")
+        if (
+            not isinstance(memory_commit_sha, str)
+            or len(memory_commit_sha) != 40
+            or any(ch not in "0123456789abcdef" for ch in memory_commit_sha)
+        ):
+            raise MemoryReadError("sfra-memory branch has no valid commit head")
+        reader = MemoryReader(port)
+        result = reader.query_knowledge_records(
+            required_facets=required_facets,
+            mode=args.mode,
+            exclude=excluded_facets,
+            states=states,
+            include_descendants=args.include_descendants,
+            limit=args.limit,
+            commit_sha=memory_commit_sha,
+        )
+        if not isinstance(result, dict) or result.get("memory_commit_sha") != memory_commit_sha:
+            raise MemoryReadError("knowledge query did not retain the pinned memory commit")
+        if (
+            not isinstance(result.get("results"), list)
+            or type(result.get("total_matches")) is not int
+            or not isinstance(result.get("taxonomy_id"), str)
+            or type(result.get("taxonomy_version")) is not int
+        ):
+            raise MemoryReadError("knowledge query result metadata is malformed")
+        records = [_knowledge_query_metadata(item) for item in result["results"]]
+    except Exception:
+        print("SFRA_MEMORY_KNOWLEDGE_QUERY_FAILED", file=sys.stderr)
+        return 1
+
+    report = {
+        "memory_commit_sha": memory_commit_sha,
+        "taxonomy": {
+            "taxonomy_id": result["taxonomy_id"],
+            "version": result["taxonomy_version"],
+        },
+        "match_mode": args.mode,
+        "assignment_states": list(states),
+        "match_count": len(records),
+        "total_matches": result["total_matches"],
+        "record_contents_included": False,
+        "source_paths_included": False,
+        "node_ids_included": False,
+        "facet_evidence_included": False,
+        "entity_details_included": False,
+        "records": records,
+    }
+    print(json.dumps(report, ensure_ascii=False, sort_keys=True))
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     args = _parser().parse_args(argv)
+    if args.command == "query-knowledge":
+        return _query_knowledge(args)
     if args.command == "query-artifacts":
         return _query_artifacts(args)
     if args.command == "preview-artifact":
