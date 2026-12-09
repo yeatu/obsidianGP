@@ -266,3 +266,23 @@ edges = reader.list_entity_relations(
 `list_entity_registry()` returns latest entity revisions and counts of resolved relation records. `resolve_entity()` accepts an exact entity ID or a preferred label/alias. `list_entity_relations()` returns flat edges with endpoint IDs and labels; it does not recursively inline the registry or relation graph. Orphaned endpoints and invalid revision histories fail closed.
 
 The entity registry implementation reuses the existing append-only `knowledge_records` catalogue and `knowledge-record.schema.json`. It does not add a second mutable catalogue or require a new memory-branch migration. The GitHub writer remains scoped to `sfra-memory` and `memory/v1/**`; W1 remains read-only.
+
+
+The same read-only operations are available as CLI commands. All resolve the branch head once and pass that exact SHA to the Reader:
+
+```bash
+GITHUB_TOKEN=... python -m sfra_memory.cli list-entities \
+  --entity-type person \
+  --limit 100
+
+GITHUB_TOKEN=... python -m sfra_memory.cli resolve-entity \
+  --identifier "Example Person" \
+  --entity-type person \
+  --namespace sfra
+
+GITHUB_TOKEN=... python -m sfra_memory.cli query-relations \
+  --entity-id ent:<64-hex-id> \
+  --direction outgoing
+```
+
+`resolve-entity` preserves `ambiguous` results and emits all candidates; it never selects one by rank or insertion order. `query-relations` returns flat edges and deliberately omits arbitrary qualifier payloads. `list-entities` emits identity metadata and alias counts, not alias strings, source paths or entity content. All three commands require read access only.
