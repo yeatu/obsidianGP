@@ -1185,6 +1185,7 @@ def run_benchmark(output_dir: Path) -> dict[str, Any]:
                     "fallback_rate_denominator": 0,
                     "dependency_source_reads": 0,
                     "dependency_resolutions": 0,
+                    "dependency_resolver_attempts": 0,
                     "e2_exact_source_reads": 0,
                     "explicit_source_reads": 0,
                     "tool_cost": 0,
@@ -1202,6 +1203,7 @@ def run_benchmark(output_dir: Path) -> dict[str, Any]:
                     "source_read_non_ok_empty": True,
                     "source_read_contract_valid": True,
                     "conflict_probe": None,
+                    "required_dependency_honesty": None,
                     "gate_passed": invalid_request_rejected,
                 })
                 continue
