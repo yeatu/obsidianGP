@@ -101,7 +101,7 @@ def test_rejects_a_source_checkout_that_does_not_match_the_supplied_commit(tmp_p
             workflow_run_id="synthetic-run-2",
         )
 
-    assert captured.value.diagnostic_code == "EPHEMERAL_SOURCE_CHECKOUT_ERROR"
+    assert captured.value.diagnostic_code == "EPHEMERAL_SOURCE_COMMIT_ERROR"
     assert not (tmp_path / "runner-temp").exists()
 
 
@@ -118,7 +118,7 @@ def test_rejects_dirty_source_checkout_before_indexing(tmp_path: Path):
             workflow_run_id="synthetic-run-3",
         )
 
-    assert captured.value.diagnostic_code == "EPHEMERAL_SOURCE_CHECKOUT_ERROR"
+    assert captured.value.diagnostic_code == "EPHEMERAL_SOURCE_DIRTY_ERROR"
 
 
 def test_rejects_source_symlinks_before_e1_traversal(tmp_path: Path):
@@ -139,7 +139,7 @@ def test_rejects_source_symlinks_before_e1_traversal(tmp_path: Path):
             workflow_run_id="synthetic-run-4",
         )
 
-    assert captured.value.diagnostic_code == "EPHEMERAL_SOURCE_CHECKOUT_ERROR"
+    assert captured.value.diagnostic_code == "EPHEMERAL_SOURCE_SYMLINK_ERROR"
 
 
 def test_pinned_snapshot_detects_temporary_sqlite_tampering(tmp_path: Path):
@@ -1535,3 +1535,69 @@ def test_final_integrity_failure_has_a_safe_stage_code(tmp_path: Path, monkeypat
 
     assert captured.value.diagnostic_code == "EPHEMERAL_FINAL_VERIFY_ERROR"
     assert "private final integrity details" not in str(captured.value)
+
+
+
+def test_rejects_non_allowlisted_source_origin_with_safe_code(tmp_path: Path):
+    checkout, source, source_sha = _source_checkout(tmp_path)
+    _git(checkout, "remote", "set-url", "origin", "https://github.com/example/not-the-source")
+
+    with pytest.raises(EphemeralSnapshotError) as captured:
+        build_ephemeral_pinned_snapshot(
+            vault_git_root=checkout,
+            vault_root=source,
+            workspace_root=tmp_path / "runner-temp",
+            source_commit_sha=source_sha,
+            workflow_run_id="synthetic-origin-failure",
+        )
+
+    assert captured.value.diagnostic_code == "EPHEMERAL_SOURCE_ORIGIN_ERROR"
+    assert "example/not-the-source" not in str(captured.value)
+
+
+def test_rejects_wrong_source_subtree_with_safe_code(tmp_path: Path):
+    checkout, _, source_sha = _source_checkout(tmp_path)
+    other = tmp_path / "other"
+    other.mkdir()
+
+    with pytest.raises(EphemeralSnapshotError) as captured:
+        build_ephemeral_pinned_snapshot(
+            vault_git_root=checkout,
+            vault_root=other,
+            workspace_root=tmp_path / "runner-temp",
+            source_commit_sha=source_sha,
+            workflow_run_id="synthetic-source-path-failure",
+        )
+
+    assert captured.value.diagnostic_code == "EPHEMERAL_SOURCE_PATH_ERROR"
+
+
+def test_source_root_symlink_has_a_safe_code(tmp_path: Path):
+    checkout, source, source_sha = _source_checkout(tmp_path)
+    source_link = checkout / "ГП-link"
+    source_link.symlink_to(source, target_is_directory=True)
+
+    with pytest.raises(EphemeralSnapshotError) as captured:
+        build_ephemeral_pinned_snapshot(
+            vault_git_root=checkout,
+            vault_root=source_link,
+            workspace_root=tmp_path / "runner-temp",
+            source_commit_sha=source_sha,
+            workflow_run_id="synthetic-source-root-symlink",
+        )
+
+    assert captured.value.diagnostic_code == "EPHEMERAL_SOURCE_ROOT_ERROR"
+
+
+def test_source_special_file_has_a_safe_code(tmp_path: Path):
+    import os
+    from sfra_web_adapter.ephemeral_snapshot import _validate_source_tree
+
+    source = tmp_path / "synthetic-source"
+    source.mkdir()
+    os.mkfifo(source / "synthetic.fifo")
+
+    with pytest.raises(EphemeralSnapshotError) as captured:
+        _validate_source_tree(source)
+
+    assert captured.value.diagnostic_code == "EPHEMERAL_SOURCE_SPECIAL_FILE_ERROR"
