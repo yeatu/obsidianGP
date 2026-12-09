@@ -128,7 +128,7 @@ jobs:
               if not re.fullmatch(r"[0-9a-f]{40}", base) or not re.fullmatch(r"[0-9a-f]{40}", head):
                   raise SystemExit("Invalid owner dispatch PR revision")
               changed = subprocess.run(
-                  ["git", "-C", ".dispatch-trigger", "diff", "--name-status", base, head,
+                  ["git", "-C", "../.dispatch-trigger", "diff", "--name-status", base, head,
                    "--", ".github/sfra-memory-dispatch"],
                   check=True, capture_output=True, text=True,
               ).stdout.splitlines()
@@ -144,7 +144,7 @@ jobs:
               )
               if not match:
                   raise SystemExit("Dispatch marker path is outside the allowlist")
-              marker_file = Path(".dispatch-trigger") / marker_path
+              marker_file = Path("../.dispatch-trigger") / marker_path
               if marker_file.is_symlink() or not marker_file.is_file() or marker_file.stat().st_size > 4096:
                   raise SystemExit("Dispatch marker is missing, unsafe or oversized")
 
