@@ -319,6 +319,7 @@ jobs:
           import subprocess
           import sys
 
+          memory_sha = os.environ["MEMORY_SHA"]
           command = [
               sys.executable,
               "-m",
