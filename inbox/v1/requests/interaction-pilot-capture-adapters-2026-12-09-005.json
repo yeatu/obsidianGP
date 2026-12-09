@@ -1,0 +1,114 @@
+{
+  "format": "sfra.memory.write-request.v1",
+  "schema_version": 1,
+  "request_id": "interaction-pilot-capture-adapters-2026-12-09-005",
+  "record_kind": "interaction_record",
+  "actor_type": "assistant",
+  "actor_id": "assistant",
+  "created_at": "2026-12-09T16:34:00Z",
+  "target_type": "interaction",
+  "record": {
+    "format": "sfra.interaction-record.v1",
+    "schema_version": 1,
+    "session_id": "sfra-interaction-memory-pilot-2026-12-09",
+    "sequence": 5,
+    "capture_mode": "structured",
+    "created_at": "2026-12-09T16:34:00Z",
+    "updated_at": "2026-12-09T16:34:00Z",
+    "participants": [
+      {
+        "participant_id": "owner",
+        "role": "user",
+        "label": "repository owner"
+      },
+      {
+        "participant_id": "assistant",
+        "role": "assistant",
+        "label": "ChatGPT"
+      }
+    ],
+    "entries": [
+      {
+        "entry_id": "summary-005",
+        "entry_type": "summary",
+        "created_at": "2026-12-09T16:34:00Z",
+        "speaker_id": "assistant",
+        "content": "Пилот SFRA продолжен: добавлены source-pinned адаптеры захвата вычислительных артефактов E1/E2/B1 и проверен полный синтетический путь до долговременной памяти.\n\nPR #596 добавил построение computation-artifact write requests, append-only запись в локальный inbox, E1 snapshot adapter с независимыми осями provenance (E1 vault_ref/vault_commit_sha и SFRA main:ГП source binding), E2 SQLite index snapshot validation, E2 retrieval-result capture и B1 Context Pack capture с обязательным producer validator. E2 run-once получил opt-in --snapshot-output; SQLite содержит индексированный source text и создаётся только при явном указании пути.\n\nPR #597 добавил synthetic end-to-end round-trip для E1 snapshot, E2 index, E2 retrieval и B1 Context Pack через inbox -> process_write_request -> MemoryStore -> MemoryReader. Для всех четырёх типов Reader восстановил исходные payload bytes. CI: 87 passed.\n\nPR #596 CI: 86 memory tests passed; E2 lexical benchmark 10/10 gates; B1/E3/W1 synthetic suites прошли; общий gold benchmark дважды дал одинаковые результаты 42/42, zero failed gates. Шесть документированных legacy status diagnostics остались видимыми и не засчитаны как провалы.\n\nmain head: e16241f0675c28cb16313292ef73cd927b655645.\nsfra-memory head: ef9b3fa79c726b079f6a66b5a868b9ca4a397206, generation 6 / ledger sequence 6.\nНикакой новый computation artifact не записывался в sfra-memory в ходе PR #596/#597. Не импортировались реальные Vault/E1 данные, production E2 index или исторические ChatGPT transcripts. W1 остаётся read-only; real-E1 workflow остаётся disabled.\n",
+        "content_format": "markdown",
+        "tags": [
+          "sfra",
+          "computation-memory",
+          "e1",
+          "e2",
+          "b1",
+          "capture-adapters",
+          "progress"
+        ]
+      },
+      {
+        "entry_id": "decision-005",
+        "entry_type": "decision",
+        "created_at": "2026-12-09T16:34:00Z",
+        "speaker_id": "assistant",
+        "content": "Оси provenance E1 не смешиваются: source_binding привязывает computation artifact к SFRA main:ГП source revision, а E1 vault_ref/vault_commit_sha остаются внутри исходного E1 manifest как отдельная provenance ось.",
+        "content_format": "plain_text",
+        "tags": [
+          "provenance",
+          "e1",
+          "decision"
+        ]
+      },
+      {
+        "entry_id": "constraint-005",
+        "entry_type": "constraint",
+        "created_at": "2026-12-09T16:34:00Z",
+        "speaker_id": "assistant",
+        "content": "E1 и E2 SQLite snapshots могут содержать исходный текст. Никакие реальные Vault/E1/E2 payloads не писать в публичный репозиторий по умолчанию. Сохранять W1 read-only; реальный E1 workflow оставлять disabled; producer adapters пока тестировать только на синтетических данных.",
+        "content_format": "plain_text",
+        "tags": [
+          "security",
+          "public-repository",
+          "vault",
+          "read-only"
+        ]
+      },
+      {
+        "entry_id": "question-005",
+        "entry_type": "open_question",
+        "created_at": "2026-12-09T16:34:00Z",
+        "speaker_id": "assistant",
+        "content": "Какое отдельное защищённое хранилище или режим доступа должен использоваться для source-bearing E1/E2 snapshots до того, как появится разрешение на real-corpus capture?",
+        "content_format": "plain_text",
+        "tags": [
+          "privacy",
+          "e1",
+          "e2",
+          "storage-policy"
+        ]
+      },
+      {
+        "entry_id": "intent-005",
+        "entry_type": "intent",
+        "created_at": "2026-12-09T16:34:00Z",
+        "speaker_id": "assistant",
+        "content": "Следующий шаг: реализовать dry-run capture orchestration, который показывает артефактный digest, размер, producer и provenance без записи payload. Подключать E1/E2/B1 producer callbacks сначала только к синтетическим fixtures.",
+        "content_format": "plain_text",
+        "tags": [
+          "next-step",
+          "dry-run",
+          "synthetic-only"
+        ]
+      }
+    ],
+    "summary": "Пилот SFRA продолжен: добавлены source-pinned адаптеры захвата вычислительных артефактов E1/E2/B1 и проверен полный синтетический путь до долговременной памяти.\n\nPR #596 добавил построение computation-artifact write requests, append-only запись в локальный inbox, E1 snapshot adapter с независимыми осями provenance (E1 vault_ref/vault_commit_sha и SFRA main:ГП source binding), E2 SQLite index snapshot validation, E2 retrieval-result capture и B1 Context Pack capture с обязательным producer validator. E2 run-once получил opt-in --snapshot-output; SQLite содержит индексированный source text и создаётся только при явном указании пути.\n\nPR #597 добавил synthetic end-to-end round-trip для E1 snapshot, E2 index, E2 retrieval и B1 Context Pack через inbox -> process_write_request -> MemoryStore -> MemoryReader. Для всех четырёх типов Reader восстановил исходные payload bytes. CI: 87 passed.\n\nPR #596 CI: 86 memory tests passed; E2 lexical benchmark 10/10 gates; B1/E3/W1 synthetic suites прошли; общий gold benchmark дважды дал одинаковые результаты 42/42, zero failed gates. Шесть документированных legacy status diagnostics остались видимыми и не засчитаны как провалы.\n\nmain head: e16241f0675c28cb16313292ef73cd927b655645.\nsfra-memory head: ef9b3fa79c726b079f6a66b5a868b9ca4a397206, generation 6 / ledger sequence 6.\nНикакой новый computation artifact не записывался в sfra-memory в ходе PR #596/#597. Не импортировались реальные Vault/E1 данные, production E2 index или исторические ChatGPT transcripts. W1 остаётся read-only; real-E1 workflow остаётся disabled.\n",
+    "decisions": [],
+    "open_questions": [
+      "Какое отдельное защищённое хранилище или режим доступа должен использоваться для source-bearing E1/E2 snapshots до real-corpus capture?"
+    ],
+    "intents": [
+      "Реализовать dry-run capture orchestration с preview digest, size, producer и provenance без записи payload."
+    ],
+    "state": "open",
+    "source_commit_sha": "e16241f0675c28cb16313292ef73cd927b655645"
+  }
+}
