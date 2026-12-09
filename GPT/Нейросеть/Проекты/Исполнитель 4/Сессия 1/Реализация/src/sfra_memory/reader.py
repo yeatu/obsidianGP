@@ -311,8 +311,6 @@ class MemoryReader:
             record_id = record.get("record_id")
             if not isinstance(record_id, str) or not _SHA256_RE.fullmatch(record_id):
                 raise MemoryReadError("knowledge record logical identity is invalid")
-            if logical_record_id(record, "record_id") != record_id:
-                raise MemoryReadError("knowledge record logical identity does not match its content")
             raw_refs = record.get("facet_assignments", [])
             if (
                 not isinstance(raw_refs, list)
