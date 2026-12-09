@@ -204,3 +204,19 @@ GITHUB_TOKEN=... python -m sfra_memory.cli query-artifacts \\
 ```
 
 Repeat `--facet` and `--exclude-facet` to combine required and excluded labels. Repeat `--state` to select facet states; the default is `confirmed`. Reading `proposed` assignments requires an explicit facet filter. The output is a metadata-only projection containing artifact identities, source repository/branch/revision, producer, payload digest/size, reference counts and facet labels. It omits payload content, source paths, Node IDs, interaction references and assignment evidence. The command requires a GitHub token with read access and has no write path.
+
+
+### Read-only Knowledge Memory query CLI
+
+Use `query-knowledge` to search hydrated knowledge records with the exact taxonomy snapshot attached to the current `sfra-memory` branch head:
+
+```bash
+GITHUB_TOKEN=... python -m sfra_memory.cli query-knowledge \\
+  --facet '{"facet_id":"knowledge.kind","value":"knowledge.observation"}' \\
+  --mode all \\
+  --limit 100
+```
+
+Repeat `--facet` and `--exclude-facet` to combine required and excluded classifications. Repeat `--state` to select assignment states; the default is `confirmed`. Proposed assignments require an explicit facet filter and an explicit `--state proposed` opt-in. The command pins one observed `sfra-memory` commit and passes that SHA to `MemoryReader.query_knowledge_records()`.
+
+Output is a metadata-only projection: record/object identities, record kind and timestamp, repository/branch/source revision and content hashes, body label/language and entity/relation counts, plus safe facet labels and states. It omits knowledge text, normalized content, source paths, heading paths, line ranges, Node IDs, entity names, relation details, assignment evidence and review details. The command requires a GitHub token with read access and has no write path.
