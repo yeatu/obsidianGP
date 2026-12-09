@@ -138,6 +138,35 @@ def _parser() -> argparse.ArgumentParser:
     knowledge_query.add_argument("--include-descendants", action="store_true")
     knowledge_query.add_argument("--limit", type=int, default=100)
 
+    list_entities = commands.add_parser(
+        "list-entities",
+        help="list latest entity identities from one exact sfra-memory commit",
+    )
+    list_entities.add_argument("--repository", default="yeatu/obsidianGP")
+    list_entities.add_argument("--entity-type")
+    list_entities.add_argument("--namespace")
+    list_entities.add_argument("--limit", type=int, default=100)
+
+    resolve_entity = commands.add_parser(
+        "resolve-entity",
+        help="resolve an exact entity ID or alias without guessing across collisions",
+    )
+    resolve_entity.add_argument("--repository", default="yeatu/obsidianGP")
+    resolve_entity.add_argument("--identifier", required=True)
+    resolve_entity.add_argument("--entity-type")
+    resolve_entity.add_argument("--namespace")
+    resolve_entity.add_argument("--language")
+    resolve_entity.add_argument("--scope")
+
+    query_relations = commands.add_parser(
+        "query-relations",
+        help="list one-hop entity relation edges from one exact sfra-memory commit",
+    )
+    query_relations.add_argument("--repository", default="yeatu/obsidianGP")
+    query_relations.add_argument("--entity-id")
+    query_relations.add_argument("--relation-type")
+    query_relations.add_argument("--direction", choices=("both", "outgoing", "incoming"), default="both")
+
     return parser
 
 
@@ -570,8 +599,164 @@ def _query_knowledge(args: argparse.Namespace) -> int:
     return 0
 
 
+def _pinned_memory_reader(args: argparse.Namespace):
+    token = os.environ.get("GITHUB_TOKEN", "")
+    if not token:
+        print("SFRA_MEMORY_CONFIGURATION_ERROR", file=sys.stderr)
+        return None, None, 2
+    if args.repository != "yeatu/obsidianGP":
+        print("SFRA_MEMORY_REPOSITORY_REJECTED", file=sys.stderr)
+        return None, None, 2
+    try:
+        port = GitHubGitDataPort(args.repository, token)
+        memory_commit_sha = port.branch_head("sfra-memory")
+        if (
+            not isinstance(memory_commit_sha, str)
+            or len(memory_commit_sha) != 40
+            or any(ch not in "0123456789abcdef" for ch in memory_commit_sha)
+        ):
+            raise MemoryReadError("sfra-memory branch has no valid commit head")
+        return MemoryReader(port), memory_commit_sha, None
+    except Exception:
+        print("SFRA_MEMORY_READ_FAILED", file=sys.stderr)
+        return None, None, 1
+
+
+def _list_entities(args: argparse.Namespace) -> int:
+    if type(args.limit) is not int or not 1 <= args.limit <= 1000:
+        print("SFRA_MEMORY_ENTITY_QUERY_FAILED", file=sys.stderr)
+        return 1
+    reader, memory_commit_sha, error = _pinned_memory_reader(args)
+    if error is not None:
+        return error
+    try:
+        result = reader.list_entity_registry(commit_sha=memory_commit_sha)
+        if result.get("memory_commit_sha") != memory_commit_sha or not isinstance(result.get("entities"), list):
+            raise MemoryReadError("entity registry result is not pinned to the observed commit")
+        entities = []
+        for item in result["entities"]:
+            descriptor = item.get("entity")
+            if not isinstance(descriptor, dict):
+                raise MemoryReadError("entity registry projection is malformed")
+            entities.append({
+                "entity_id": item.get("entity_id"),
+                "record_id": item.get("record_id"),
+                "object_sha256": item.get("object_sha256"),
+                "namespace": descriptor.get("namespace"),
+                "entity_type": descriptor.get("entity_type"),
+                "preferred_label": descriptor.get("preferred_label"),
+                "alias_count": len(descriptor.get("aliases", [])),
+            })
+        if args.entity_type:
+            entities = [item for item in entities if item["entity_type"] == args.entity_type]
+        if args.namespace:
+            entities = [item for item in entities if item["namespace"] == args.namespace]
+    except Exception:
+        print("SFRA_MEMORY_ENTITY_QUERY_FAILED", file=sys.stderr)
+        return 1
+    report = {
+        "memory_commit_sha": memory_commit_sha,
+        "entity_count": len(entities),
+        "total_entity_count": result["entity_count"],
+        "relation_count": result["relation_count"],
+        "entities": entities[:args.limit],
+        "entity_content_included": False,
+        "source_paths_included": False,
+        "aliases_included": False,
+        "relation_details_included": False,
+    }
+    print(json.dumps(report, ensure_ascii=False, sort_keys=True))
+    return 0
+
+
+def _resolve_entity(args: argparse.Namespace) -> int:
+    reader, memory_commit_sha, error = _pinned_memory_reader(args)
+    if error is not None:
+        return error
+    try:
+        result = reader.resolve_entity(
+            args.identifier,
+            entity_type=args.entity_type,
+            namespace=args.namespace,
+            language=args.language,
+            scope=args.scope,
+            commit_sha=memory_commit_sha,
+        )
+        if result.get("memory_commit_sha") != memory_commit_sha or not isinstance(result.get("candidates"), list):
+            raise MemoryReadError("entity resolution result is not pinned to the observed commit")
+        candidates = []
+        for item in result["candidates"]:
+            candidates.append({
+                field: item[field]
+                for field in ("entity_id", "entity_type", "namespace", "preferred_label", "record_id", "object_sha256")
+                if isinstance(item.get(field), str) and item[field]
+            })
+    except Exception:
+        print("SFRA_MEMORY_ENTITY_RESOLUTION_FAILED", file=sys.stderr)
+        return 1
+    report = {
+        "memory_commit_sha": memory_commit_sha,
+        "query": args.identifier,
+        "status": result.get("status"),
+        "match_count": len(candidates),
+        "candidates": candidates,
+        "entity_content_included": False,
+        "source_paths_included": False,
+        "aliases_included": False,
+    }
+    print(json.dumps(report, ensure_ascii=False, sort_keys=True))
+    return 0
+
+
+def _query_relations(args: argparse.Namespace) -> int:
+    reader, memory_commit_sha, error = _pinned_memory_reader(args)
+    if error is not None:
+        return error
+    try:
+        result = reader.list_entity_relations(
+            args.entity_id,
+            relation_type=args.relation_type,
+            direction=args.direction,
+            commit_sha=memory_commit_sha,
+        )
+        if result.get("memory_commit_sha") != memory_commit_sha or not isinstance(result.get("relations"), list):
+            raise MemoryReadError("relation query result is not pinned to the observed commit")
+        relations = []
+        for edge in result["relations"]:
+            relations.append({
+                "relation_id": edge.get("relation_id"),
+                "record_id": edge.get("record_id"),
+                "object_sha256": edge.get("object_sha256"),
+                "relation_type": edge.get("relation_type"),
+                "source": edge.get("source"),
+                "target": edge.get("target"),
+            })
+    except Exception:
+        print("SFRA_MEMORY_RELATION_QUERY_FAILED", file=sys.stderr)
+        return 1
+    report = {
+        "memory_commit_sha": memory_commit_sha,
+        "entity_id": args.entity_id,
+        "relation_type": args.relation_type,
+        "direction": args.direction,
+        "match_count": len(relations),
+        "relations": relations,
+        "relation_qualifiers_included": False,
+        "source_paths_included": False,
+        "entity_content_included": False,
+    }
+    print(json.dumps(report, ensure_ascii=False, sort_keys=True))
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     args = _parser().parse_args(argv)
+    if args.command == "list-entities":
+        return _list_entities(args)
+    if args.command == "resolve-entity":
+        return _resolve_entity(args)
+    if args.command == "query-relations":
+        return _query_relations(args)
     if args.command == "query-knowledge":
         return _query_knowledge(args)
     if args.command == "query-artifacts":
