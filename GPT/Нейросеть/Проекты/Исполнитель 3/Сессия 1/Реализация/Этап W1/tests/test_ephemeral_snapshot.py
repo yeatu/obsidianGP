@@ -1574,7 +1574,7 @@ def test_rejects_wrong_source_subtree_with_safe_code(tmp_path: Path):
 
 def test_source_root_symlink_has_a_safe_code(tmp_path: Path):
     checkout, source, source_sha = _source_checkout(tmp_path)
-    source_link = checkout / "ГП-link"
+    source_link = tmp_path / "ГП-link"
     source_link.symlink_to(source, target_is_directory=True)
 
     with pytest.raises(EphemeralSnapshotError) as captured:
