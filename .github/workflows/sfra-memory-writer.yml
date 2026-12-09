@@ -1,121 +1,117 @@
-name: SFRA memory inbox writer
+name: SFRA memory writer (default off)
 
 on:
   push:
-    branches:
-      - sfra-memory-inbox
+    branches: [sfra-memory-inbox]
     paths:
-      - 'inbox/v1/requests/**'
-      - 'inbox/v1/payloads/**'
+      - 'memory-inbox/v1/requests/**'
 
+# No token permissions are granted unless the guarded writer job is admitted.
 permissions: {}
 
 concurrency:
-  group: sfra-memory-writer
+  group: sfra-memory-writer-${{ github.event.after }}
   cancel-in-progress: false
   queue: max
 
 jobs:
-  writer:
+  write-memory:
     if: >-
       github.repository == 'yeatu/obsidianGP' &&
       github.ref == 'refs/heads/sfra-memory-inbox' &&
       github.event_name == 'push' &&
-      github.actor == 'yeatu'
+      github.actor == 'yeatu' &&
+      vars.SFRA_MEMORY_WRITER_ENABLED == '1'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
       contents: write
     steps:
-      - name: Check out the runtime from main
+      - name: Check out writer implementation from main
         uses: actions/checkout@v4
         with:
-          ref: main
+          ref: refs/heads/main
+          path: source
           persist-credentials: false
-          sparse-checkout: |
-            GPT/Нейросеть/Проекты/Исполнитель 4/Сессия 1/Реализация/
-          sparse-checkout-cone-mode: true
 
-      - name: Check out the immutable inbox event
+      - name: Check out the exact inbox push commit
         uses: actions/checkout@v4
         with:
           ref: ${{ github.sha }}
-          path: .memory-inbox
-          persist-credentials: false
+          path: inbox
           fetch-depth: 0
-          sparse-checkout: |
-            inbox/v1/
-          sparse-checkout-cone-mode: true
+          persist-credentials: false
+
+      - name: Assert repository, actor, exact inbox commit and inbox-only tree
+        shell: bash
+        env:
+          EXPECTED_SHA: ${{ github.sha }}
+          EXPECTED_REF: ${{ github.ref }}
+          EVENT_REPOSITORY: ${{ github.repository }}
+          EVENT_ACTOR: ${{ github.actor }}
+        run: |
+          set -euo pipefail
+          test "$EVENT_REPOSITORY" = "yeatu/obsidianGP"
+          test "$EVENT_ACTOR" = "yeatu"
+          test "$EXPECTED_REF" = "refs/heads/sfra-memory-inbox"
+          test "$(git -C inbox rev-parse HEAD)" = "$EXPECTED_SHA"
+          git -C inbox ls-tree -r -z --full-tree "$EXPECTED_SHA" > "$RUNNER_TEMP/inbox-tree.bin"
+          python - <<'PY'
+          from pathlib import PurePosixPath
+          from pathlib import Path
+          import os
+          raw = Path(os.environ["RUNNER_TEMP"] + "/inbox-tree.bin").read_bytes()
+          for entry in filter(None, raw.split(b"\x00")):
+              metadata, path_bytes = entry.split(b"\t", 1)
+              mode, kind, _sha = metadata.decode("ascii").split(" ", 2)
+              path = path_bytes.decode("utf-8", "strict")
+              allowed = (
+                  path == "README.md"
+                  or path == "memory-inbox/v1/README.md"
+                  or (
+                      len(PurePosixPath(path).parts) == 4
+                      and path.startswith("memory-inbox/v1/requests/")
+                      and path.endswith(".json")
+                  )
+              )
+              if not allowed or mode != "100644" or kind != "blob":
+                  raise SystemExit("inbox tree contains a path/type outside the fixed allowlist")
+          PY
+          echo "SFRA_MEMORY_INBOX_GUARDS=PASSED"
+
+      - name: Collect changed request paths from this exact push
+        shell: bash
+        env:
+          BEFORE_SHA: ${{ github.event.before }}
+          AFTER_SHA: ${{ github.event.after }}
+        run: |
+          set -euo pipefail
+          test "$AFTER_SHA" = "${{ github.sha }}"
+          git -C inbox diff --no-renames --diff-filter=AM --name-only -z             "$BEFORE_SHA" "$AFTER_SHA" -- 'memory-inbox/v1/requests/**'             > "$RUNNER_TEMP/sfra-memory-changed-files.bin"
+          test -s "$RUNNER_TEMP/sfra-memory-changed-files.bin"
 
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
           python-version: '3.11'
 
-      - name: Install the pinned memory runtime
-        working-directory: 'GPT/Нейросеть/Проекты/Исполнитель 4/Сессия 1/Реализация'
+      - name: Install memory writer
+        working-directory: source/GPT/Нейросеть/Проекты/Исполнитель 4/Сессия 1/Реализация
+        shell: bash
         run: |
+          set -euo pipefail
           python -m pip install --upgrade pip
           python -m pip install -e .
 
-      - name: Identify new immutable request files
-        id: requests
-        working-directory: .memory-inbox
-        shell: bash
+      - name: Process immutable inbox requests into sfra-memory
+        working-directory: source/GPT/Нейросеть/Проекты/Исполнитель 4/Сессия 1/Реализация
         env:
-          BEFORE_SHA: ${{ github.event.before }}
-          AFTER_SHA: ${{ github.sha }}
-        run: |
-          set -euo pipefail
-          python - <<'PY'
-          import os
-          import re
-          import subprocess
-
-          before = os.environ["BEFORE_SHA"]
-          after = os.environ["AFTER_SHA"]
-          if not re.fullmatch(r"[0-9a-f]{40}", before) or not re.fullmatch(r"[0-9a-f]{40}", after):
-              raise SystemExit("Invalid inbox push revision")
-
-          changed = subprocess.run(
-              ["git", "diff", "--name-status", before, after, "--", "inbox/v1"],
-              check=True, capture_output=True, text=True,
-          ).stdout.splitlines()
-          requests = []
-          for line in changed:
-              fields = line.split("\t")
-              if len(fields) != 2 or fields[0] != "A":
-                  raise SystemExit("Inbox requests and payloads must be append-only")
-              path = fields[1]
-              if re.fullmatch(r"inbox/v1/requests/[A-Za-z0-9][A-Za-z0-9._-]{0,127}\.json", path):
-                  requests.append(path)
-              elif re.fullmatch(r"inbox/v1/payloads/[0-9a-f]{64}\.bin", path):
-                  continue
-              else:
-                  raise SystemExit("Inbox push contains a path outside the v1 request/payload allowlist")
-
-          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
-              output.write("files<<SFRA_MEMORY_REQUESTS\n")
-              output.write("\n".join(sorted(requests)) + "\n")
-              output.write("SFRA_MEMORY_REQUESTS\n")
-          PY
-
-      - name: Persist requests to the dedicated memory branch
-        if: steps.requests.outputs.files != ''
-        working-directory: .memory-inbox
-        shell: bash
-        env:
-          REQUEST_FILES: ${{ steps.requests.outputs.files }}
-          GITHUB_TOKEN: ${{ github.token }}
           GITHUB_REPOSITORY: ${{ github.repository }}
           GITHUB_ACTOR: ${{ github.actor }}
+          GITHUB_REF: ${{ github.ref }}
+          GITHUB_EVENT_AFTER: ${{ github.event.after }}
+          GITHUB_TOKEN: ${{ github.token }}
+          SFRA_MEMORY_WRITER_ENABLED: ${{ vars.SFRA_MEMORY_WRITER_ENABLED }}
         run: |
           set -euo pipefail
-          while IFS= read -r request_file; do
-            [[ -n "$request_file" ]] || continue
-            python -m sfra_memory.cli consume \
-              --request-file "$request_file" \
-              --inbox-root "inbox/v1" \
-              --repository "$GITHUB_REPOSITORY" \
-              --authenticated-actor "$GITHUB_ACTOR"
-          done <<< "$REQUEST_FILES"
+          python -m sfra_memory.writer             --inbox-root "$GITHUB_WORKSPACE/inbox"             --changed-files "$RUNNER_TEMP/sfra-memory-changed-files.bin"
