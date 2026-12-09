@@ -109,7 +109,7 @@ jobs:
           GITHUB_REPOSITORY: ${{ github.repository }}
           GITHUB_ACTOR: ${{ github.actor }}
           GITHUB_REF: ${{ github.ref }}
-          GITHUB_EVENT_AFTER: ${{ github.event.after }}
+          SFRA_EVENT_AFTER: ${{ github.event.after }}
           GITHUB_TOKEN: ${{ github.token }}
           SFRA_MEMORY_WRITER_ENABLED: ${{ vars.SFRA_MEMORY_WRITER_ENABLED }}
         run: |

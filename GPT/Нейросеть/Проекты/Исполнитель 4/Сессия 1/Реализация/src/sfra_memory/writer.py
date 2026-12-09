@@ -325,7 +325,7 @@ def main(argv: list[str] | None = None) -> int:
     actor = os.environ.get("GITHUB_ACTOR", "")
     ref = os.environ.get("GITHUB_REF", "")
     enabled = os.environ.get("SFRA_MEMORY_WRITER_ENABLED", "")
-    expected_sha = os.environ.get("GITHUB_EVENT_AFTER", "")
+    expected_sha = os.environ.get("SFRA_EVENT_AFTER", "")
     token = os.environ.get("GITHUB_TOKEN", "")
 
     if repository != REPOSITORY or actor != "yeatu" or ref != f"refs/heads/{INBOX_BRANCH}" or enabled != "1":

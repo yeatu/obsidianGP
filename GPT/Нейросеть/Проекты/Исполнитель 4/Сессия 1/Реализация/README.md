@@ -12,6 +12,7 @@ This package is the first GitHub Git-data adapter for the repository-backed memo
 - Non-force branch advancement. A racing writer cannot overwrite another writer's commit.
 - Hierarchical taxonomy/assignment validation and explicit facet filtering that defaults to confirmed assignments only.
 - Cross-session interaction restoration and immutable, chunked computation artifacts.
+- A separate default-off, owner-gated inbox writer; the W1 retrieval worker remains read-only.
 - Fixed branch/path allowlists and a bounded JSON object size.
 
 ## Store protocol
@@ -42,7 +43,7 @@ A dedicated GitHub Actions writer consumes immutable requests from the `sfra-mem
 - No writes to `main`, `ГП/`, workflow files, code or the legacy `sfra-state` branch.
 - This package does not activate the W1 production worker, perform a real-corpus import, or capture conversations automatically.
 - The package supports full interaction payloads through the interaction schema; caller capture policy is explicit and is not altered by repository visibility.
-- Credentials and private keys are never accepted as memory payload fields by the future request envelope.
+- The inbox writer rejects credential-like field names and high-confidence private-key/token patterns; credentials are never valid memory content irrespective of repository visibility.
 
 ## Run tests
 

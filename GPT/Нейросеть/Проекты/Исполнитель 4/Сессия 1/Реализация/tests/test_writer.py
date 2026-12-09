@@ -9,6 +9,7 @@ from sfra_memory.writer import (
     parse_changed_paths,
     process_request,
     validate_request,
+    _read_request_file,
 )
 
 
@@ -100,3 +101,30 @@ def test_artifact_payload_is_strictly_decoded_and_routed():
     invalid["payload_base64"] = "not base64!"
     with pytest.raises(WriterRequestError):
         validate_request(invalid, expected_request_id="session-1")
+
+
+
+def test_request_file_is_read_from_only_fixed_inbox_path(tmp_path):
+    relative = "memory-inbox/v1/requests/session-1.json"
+    path = tmp_path / relative
+    path.parent.mkdir(parents=True)
+    path.write_text(json.dumps(request()), encoding="utf-8")
+    assert _read_request_file(tmp_path, relative)["request_id"] == "session-1"
+
+
+def test_request_file_symlink_is_rejected(tmp_path):
+    relative = "memory-inbox/v1/requests/session-1.json"
+    path = tmp_path / relative
+    path.parent.mkdir(parents=True)
+    target = tmp_path / "outside.json"
+    target.write_text(json.dumps(request()), encoding="utf-8")
+    path.symlink_to(target)
+    with pytest.raises(WriterRequestError):
+        _read_request_file(tmp_path, relative)
+
+
+def test_request_envelope_rejects_unknown_top_level_fields():
+    value = request()
+    value["branch"] = "main"
+    with pytest.raises(WriterRequestError):
+        validate_request(value, expected_request_id="session-1")
