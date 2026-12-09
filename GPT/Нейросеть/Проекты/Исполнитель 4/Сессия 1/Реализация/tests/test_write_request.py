@@ -286,3 +286,64 @@ def test_record_and_request_timestamps_must_match(tmp_path):
     root, path = make_request(tmp_path, request)
     with pytest.raises(MemoryWriteRequestError, match="timestamps"):
         process_write_request(path, inbox_root=root, store=FakeStore(), authenticated_actor="yeatu")
+
+
+
+def test_github_token_pattern_in_text_is_rejected(tmp_path):
+    request = {
+        "format": "sfra.memory.write-request.v1",
+        "schema_version": 1,
+        "request_id": "github-token-text",
+        "record_kind": "knowledge_record",
+        "actor_type": "user",
+        "actor_id": "yeatu",
+        "created_at": "2026-12-09T12:00:00Z",
+        "target_type": "knowledge_note",
+        "record": {
+            "created_at": "2026-12-09T12:00:00Z",
+            "content": "credential: ghp_" + ("x" * 30),
+        },
+    }
+    root, path = make_request(tmp_path, request)
+    with pytest.raises(MemoryWriteRequestError, match="high-confidence"):
+        process_write_request(path, inbox_root=root, store=FakeStore(), authenticated_actor="yeatu")
+
+
+def test_github_token_pattern_in_opaque_artifact_payload_is_rejected(tmp_path):
+    request = {
+        "format": "sfra.memory.write-request.v1",
+        "schema_version": 1,
+        "request_id": "github-token-binary",
+        "record_kind": "computation_artifact",
+        "actor_type": "assistant",
+        "actor_id": "assistant",
+        "created_at": "2026-12-09T12:00:00Z",
+        "target_type": "artifact",
+        "record": {
+            "created_at": "2026-12-09T12:00:00Z",
+            "source_binding": {
+                "repository": "yeatu/obsidianGP",
+                "branch": "main",
+                "commit_sha": "a" * 40,
+                "scope": "ГП/",
+            },
+            "producer": {"component": "E2", "version": "1.0"},
+            "artifact_kind": "e2_search_index",
+            "payload": {"media_type": "application/octet-stream"},
+        },
+    }
+    root, path = make_request(tmp_path, request)
+    payload = b"index-data:" + b"ghp_" + (b"x" * 30)
+    digest = content_digest(payload)
+    payload_file = root / "payloads" / f"{digest.split(':', 1)[1]}.bin"
+    payload_file.parent.mkdir()
+    payload_file.write_bytes(payload)
+    request["payload_ref"] = {
+        "path": f"payloads/{digest.split(':', 1)[1]}.bin",
+        "sha256": digest,
+        "byte_size": len(payload),
+        "media_type": "application/octet-stream",
+    }
+    path.write_text(json.dumps(request), encoding="utf-8")
+    with pytest.raises(MemoryWriteRequestError, match="high-confidence"):
+        process_write_request(path, inbox_root=root, store=FakeStore(), authenticated_actor="yeatu")
