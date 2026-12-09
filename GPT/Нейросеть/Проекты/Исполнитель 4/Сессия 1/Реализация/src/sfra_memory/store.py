@@ -158,7 +158,7 @@ class MemoryStore:
             if (
                 existing.get("format") != "sfra.facet-assignment.v1"
                 or existing.get("assignment_id") != logical_record_id(existing, "assignment_id")
-                or existing.get("assignment_id") != digest
+                or content_digest(raw_assignment) != digest
             ):
                 raise MemorySchemaError("catalogue facet assignment identity is inconsistent")
             existing_assignments.append(existing)

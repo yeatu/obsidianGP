@@ -3,7 +3,7 @@ import sqlite3
 
 import pytest
 
-from sfra_memory.canonical import canonical_json_bytes, content_digest
+from sfra_memory.canonical import canonical_json_bytes, content_digest, logical_record_id
 from sfra_memory.capture import (
     build_b1_context_pack_request,
     build_e1_index_snapshot_request,
@@ -13,7 +13,7 @@ from sfra_memory.capture import (
 )
 from sfra_memory.github_gitdata import BranchConflict
 from sfra_memory.reader import MemoryReader
-from sfra_memory.store import IdempotencyConflict, MemoryStore
+from sfra_memory.store import IdempotencyConflict, MemorySchemaError, MemoryStore
 from sfra_memory.write_request import process_write_request
 
 
@@ -864,3 +864,96 @@ def test_e1_e2_b1_capture_adapters_round_trip_through_store_and_reader(tmp_path)
     catalogue = json.loads(port.snapshots[port.head][CATALOGUE])
     assert len(catalogue["computation_artifacts"]) == 4
     assert catalogue["generation"] == 4
+
+
+
+def test_store_uses_object_digest_separately_from_logical_assignment_id():
+    port = FakeGitDataPort()
+    taxonomy = {
+        "format": "sfra.facet-taxonomy.v1",
+        "schema_version": 1,
+        "taxonomy_id": "sfra.core",
+        "version": 1,
+        "status": "review",
+        "facets": [{
+            "facet_id": "artifact.kind",
+            "parent_id": None,
+            "label": "Artifact kind",
+            "definition": "The kind of a computation artifact.",
+            "kind": "classification",
+            "value_type": "controlled",
+            "values": [
+                {"value_id": "artifact.kind.one", "label": "One"},
+                {"value_id": "artifact.kind.two", "label": "Two"},
+            ],
+            "applies_to": ["artifact"],
+            "cardinality": "one",
+        }],
+    }
+    taxonomy_raw = canonical_json_bytes(taxonomy)
+    taxonomy_digest = content_digest(taxonomy_raw)
+    taxonomy_path = "memory/v1/taxonomy/core-v1.json"
+    snapshot = port.snapshots[port.head]
+    snapshot[taxonomy_path] = taxonomy_raw
+
+    catalogue = json.loads(snapshot[CATALOGUE])
+    catalogue["taxonomy"] = {
+        "taxonomy_id": "sfra.core",
+        "version": 1,
+        "path": taxonomy_path,
+        "sha256": taxonomy_digest,
+        "status": "review",
+    }
+
+    def make_assignment(value, origin):
+        record = {
+            "format": "sfra.facet-assignment.v1",
+            "schema_version": 1,
+            "target": {
+                "target_type": "artifact",
+                "target_id": "artifact-1",
+                "content_hash": "sha256:" + "e" * 64,
+                "source_commit_sha": "a" * 40,
+            },
+            "taxonomy": {
+                "taxonomy_id": "sfra.core",
+                "version": 1,
+                "taxonomy_sha256": taxonomy_digest,
+            },
+            "facet_id": "artifact.kind",
+            "value": value,
+            "state": "proposed",
+            "origin": origin,
+            "confidence": 0.99,
+            "created_at": "2026-12-09T12:00:00Z",
+            "valid_from": None,
+            "valid_until": None,
+            "supersedes": None,
+            "evidence": [{
+                "evidence_type": "rule",
+                "reference": "synthetic-fixture",
+            }],
+            "review": None,
+        }
+        record["assignment_id"] = logical_record_id(record, "assignment_id")
+        return record
+
+    existing = make_assignment("artifact.kind.one", "rule")
+    existing_raw = canonical_json_bytes(existing)
+    object_digest = content_digest(existing_raw)
+    object_path = (
+        "memory/v1/objects/sha256/"
+        + object_digest.split(":", 1)[1]
+        + ".json"
+    )
+    snapshot[object_path] = existing_raw
+    catalogue["facet_assignments"] = [object_digest]
+    snapshot[CATALOGUE] = canonical_json_bytes(catalogue)
+
+    store = MemoryStore(port)
+    same_value = make_assignment("artifact.kind.one", "model")
+    store._validate_facet_assignment(port.head, same_value)
+
+    different_value = make_assignment("artifact.kind.two", "model")
+    with pytest.raises(MemorySchemaError, match="current taxonomy"):
+        store._validate_facet_assignment(port.head, different_value)
