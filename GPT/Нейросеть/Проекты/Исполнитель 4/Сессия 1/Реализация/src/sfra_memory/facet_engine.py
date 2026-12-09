@@ -189,6 +189,73 @@ def validate_facet_assignment(
                 raise FacetValidationError("single-cardinality facet already has a different active value")
 
 
+def validate_assignment_review_transition(
+    assignment: Mapping[str, Any],
+    existing_assignments: Iterable[Mapping[str, Any]],
+    *,
+    actor_type: str,
+    actor_id: str,
+    event_created_at: str,
+) -> None:
+    """Require reviewed states to be an authenticated, single-child transition from a proposal.
+
+    Review decisions are append-only records. They must point to the exact current
+    proposed assignment for the same target, taxonomy, facet and value. A proposal
+    cannot be reviewed twice or forked into competing outcomes.
+    """
+    assignment = _mapping(assignment, "reviewed assignment")
+    state = assignment.get("state")
+    if state not in {"confirmed", "rejected", "disputed"}:
+        return
+
+    review = _mapping(assignment.get("review"), "assignment review")
+    predecessor_id = assignment.get("supersedes")
+    reviewer = review.get("reviewer")
+    reviewed_at = review.get("reviewed_at")
+    if (
+        not isinstance(predecessor_id, str)
+        or not predecessor_id.startswith("sha256:")
+        or len(predecessor_id) != 71
+        or any(ch not in "0123456789abcdef" for ch in predecessor_id[7:])
+        or actor_type != "user"
+        or not isinstance(actor_id, str)
+        or not actor_id
+        or reviewer != actor_id
+        or reviewed_at != event_created_at
+        or assignment.get("created_at") != event_created_at
+        or assignment.get("origin") != "reviewer"
+        or review.get("outcome") != state
+    ):
+        raise FacetValidationError("facet review must be an authenticated owner decision with matching provenance")
+
+    prior = [
+        item for item in existing_assignments
+        if isinstance(item, Mapping)
+    ]
+    parent = next(
+        (item for item in prior if item.get("assignment_id") == predecessor_id),
+        None,
+    )
+    if parent is None:
+        raise FacetValidationError("facet review must supersede an existing proposed assignment")
+    parent_target = parent.get("target")
+    current_target = assignment.get("target")
+    if (
+        parent.get("state") != "proposed"
+        or parent.get("review") is not None
+        or not isinstance(parent_target, Mapping)
+        or not isinstance(current_target, Mapping)
+        or dict(parent_target) != dict(current_target)
+        or parent.get("taxonomy") != assignment.get("taxonomy")
+        or parent.get("facet_id") != assignment.get("facet_id")
+        or parent.get("value") != assignment.get("value")
+    ):
+        raise FacetValidationError("facet review must preserve the exact proposed target, taxonomy, facet and value")
+
+    if any(item.get("supersedes") == predecessor_id for item in prior):
+        raise FacetValidationError("a proposed assignment can have only one reviewed successor")
+
+
 def facet_descendants(
     taxonomy: Mapping[str, Any], facet_id: str, *, include_self: bool = True
 ) -> frozenset[str]:

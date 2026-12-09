@@ -326,3 +326,18 @@ The default view contains only `proposed` assignments. Repeat `--state` to inspe
 Each queue row contains assignment/object identities, facet and controlled value, state, origin, confidence, creation time, taxonomy identity, target type and evidence count. Stable entity/relation/content-addressed target IDs may be shown; opaque Node IDs and source paths are redacted. Evidence content, reviewer identity/comments and knowledge/transcript/payload content are never emitted.
 
 This is a **read-only review aid**. It cannot confirm, reject, dispute or supersede an assignment and cannot activate a taxonomy. Those transitions remain explicit owner-reviewed writes through the separate memory writer. The queue does not change the 29 current assignments from `proposed`.
+
+
+### Authenticated append-only facet review transitions
+
+A `confirmed`, `rejected` or `disputed` assignment is an owner review event, not just a record with a matching `review.outcome` string. The write path and integrity auditor require:
+
+- The event actor is `user`, and `review.reviewer` exactly matches the event's actor ID.
+- `review.reviewed_at`, assignment `created_at` and event `created_at` are identical.
+- `origin=reviewer` and `review.outcome` exactly matches the new assignment state.
+- `supersedes` points to an existing `proposed` assignment with the exact same target, taxonomy, facet and value.
+- That proposal has no prior reviewed successor. Competing decisions/forks are rejected.
+
+The proposal itself is never rewritten. A review appends a new immutable assignment and a `facet_assignment_reviewed` event. A failed review validation does not advance the memory branch. Rejected/disputed decisions can be recorded while a taxonomy is in review; a `confirmed` assignment still requires an active taxonomy under the existing taxonomy rules.
+
+The `facet-review-queue` command is read-only. Creating any review decision remains an explicit, owner-authenticated writer operation. No current live assignment has been reviewed or changed by this implementation.
