@@ -1395,3 +1395,27 @@ def test_w1_actions_entrypoint_cleans_partial_workspace_after_failure(
     assert len(client.by_issue[913]) == 1
     assert "state=STARTED" in str(client.by_issue[913][0]["body"])
     assert _git(checkout, "status", "--porcelain", "--untracked-files=all") == ""
+
+
+def test_e1_index_failure_exposes_only_a_safe_stage_code(tmp_path: Path, monkeypatch):
+    import sfra_indexer
+
+    checkout, source, source_sha = _source_checkout(tmp_path)
+
+    def fail_index(*args, **kwargs):
+        raise RuntimeError("private source fragment and local path")
+
+    monkeypatch.setattr(sfra_indexer, "index_vault", fail_index)
+
+    with pytest.raises(EphemeralSnapshotError) as captured:
+        build_ephemeral_pinned_snapshot(
+            vault_git_root=checkout,
+            vault_root=source,
+            workspace_root=tmp_path / "runner-temp",
+            source_commit_sha=source_sha,
+            workflow_run_id="synthetic-stage-diagnostic",
+        )
+
+    assert captured.value.diagnostic_code == "EPHEMERAL_E1_INDEX_ERROR"
+    assert "private source fragment" not in str(captured.value)
+    assert str(tmp_path) not in str(captured.value)
