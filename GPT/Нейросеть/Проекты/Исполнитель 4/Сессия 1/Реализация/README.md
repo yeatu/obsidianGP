@@ -65,6 +65,20 @@ matches = reader.query_artifacts(
 
 Facet assignments are read from the same pinned catalogue and validated against the exact taxonomy version. Only `confirmed` assignments participate by default. Include proposed model labels only with an explicit opt-in such as `states=("proposed",)`; rejected, disputed and superseded states must likewise be named explicitly. Orphaned artifact assignments and target mismatches fail closed. Use `load_artifact_payload(object_sha256, commit_sha=...)` to reassemble and verify the payload from the same pinned memory commit.
 
+The CLI exposes the same read-only search and pins one exact memory commit:
+
+```bash
+GITHUB_TOKEN=... python -m sfra_memory.cli query-artifacts \
+  --artifact-kind b1_context_pack \
+  --source-commit-sha <source-commit-sha> \
+  --producer-component B1 \
+  --facet '{"facet_id":"artifact.kind","value":"artifact.kind.b1_context_pack"}' \
+  --mode all \
+  --include-descendants
+```
+
+Repeat `--facet` and `--exclude-facet` for combined conditions. Confirmed assignments are the default; pass `--state proposed` only when a facet filter is present and proposed labels are intentionally being inspected. The command emits artifact IDs, source provenance, producer, payload hash/size and facet-state labels only; it does not print payload content, source paths or node IDs. The command is read-only and does not require write permissions.
+
 ## Separate write path
 
 A dedicated GitHub Actions writer consumes immutable requests from the `sfra-memory-inbox` branch and appends validated records to `sfra-memory`. The writer is restricted to pushes made by the repository owner (`github.actor == 'yeatu'`) on the exact `sfra-memory-inbox` branch, is serialized, and has a separate `contents: write` job permission. It no longer depends on a repository variable to be manually enabled. W1 remains read-only. Inbox requests use `inbox/v1/requests/<request-id>.json` with optional SHA-256-addressed payloads under `inbox/v1/payloads/`. The consumer validates exact request schema, actor identity, path, byte size and content hash before invoking the memory store. Duplicate JSON keys and high-confidence credential material are rejected.
