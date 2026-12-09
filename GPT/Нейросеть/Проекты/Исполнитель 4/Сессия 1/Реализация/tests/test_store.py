@@ -11,6 +11,7 @@ BRANCH = "sfra-memory"
 CATALOGUE = "memory/v1/catalogue/current.json"
 LEDGER = "memory/v1/ledger/HEAD.json"
 SCHEMA = "memory/v1/schemas/interaction-record.schema.json"
+ARTIFACT_SCHEMA = "memory/v1/schemas/computation-artifact.schema.json"
 HEAD_1 = "0" * 40
 
 
@@ -48,6 +49,7 @@ class FakeGitDataPort:
                     "event_sha256": None,
                     "previous_event_sha256": None,
                 }),
+                ARTIFACT_SCHEMA: canonical_json_bytes({"$schema":"https://json-schema.org/draft/2020-12/schema","$id":"https://github.com/yeatu/obsidianGP/blob/sfra-memory/memory/v1/schemas/computation-artifact.schema.json","title":"SFRA Computation Artifact v1","type":"object","additionalProperties":false,"required":["format","schema_version","artifact_id","artifact_kind","created_at","source_binding","producer","payload"],"properties":{"format":{"const":"sfra.computation-artifact.v1"},"schema_version":{"const":1},"artifact_id":{"type":"string","pattern":"^sha256:[0-9a-f]{64}$"},"artifact_kind":{"enum":["e1_index_snapshot","e2_search_index","entity_registry","intermediate_result","retrieval_result","b1_context_pack","snapshot_bundle","diagnostics","other"]},"created_at":{"type":"string","format":"date-time"},"source_binding":{"type":"object","additionalProperties":false,"required":["repository","branch","commit_sha","scope"],"properties":{"repository":{"type":"string"},"branch":{"type":"string"},"commit_sha":{"type":"string","pattern":"^[0-9a-f]{40}$"},"scope":{"type":"string"},"source_inventory_sha256":{"type":["string","null"],"pattern":"^sha256:[0-9a-f]{64}$"},"snapshot_id":{"type":["string","null"],"pattern":"^sha256:[0-9a-f]{64}$"}}},"producer":{"type":"object","additionalProperties":false,"required":["component","version"],"properties":{"component":{"type":"string"},"version":{"type":"string"},"schema_version":{"type":["string","integer"]},"configuration_sha256":{"type":["string","null"],"pattern":"^sha256:[0-9a-f]{64}$"}}},"payload":{"type":"object","additionalProperties":false,"required":["media_type","sha256","byte_size","parts"],"properties":{"media_type":{"type":"string"},"sha256":{"type":"string","pattern":"^sha256:[0-9a-f]{64}$"},"byte_size":{"type":"integer","minimum":1},"parts":{"type":"array","minItems":1,"items":{"type":"object","additionalProperties":false,"required":["path","sha256","byte_size"],"properties":{"path":{"type":"string"},"sha256":{"type":"string","pattern":"^sha256:[0-9a-f]{64}$"},"byte_size":{"type":"integer","minimum":1}}}}}},"node_refs":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["node_id","content_hash"],"properties":{"node_id":{"type":"string"},"content_hash":{"type":"string","pattern":"^sha256:[0-9a-f]{64}$"},"role":{"type":"string"}}}},"interaction_refs":{"type":"array","items":{"type":"string","pattern":"^sha256:[0-9a-f]{64}$"}},"facet_assignments":{"type":"array","items":{"type":"string","pattern":"^sha256:[0-9a-f]{64}$"}}}}),
                 SCHEMA: canonical_json_bytes({
                     "$schema": "https://json-schema.org/draft/2020-12/schema",
                     "type": "object",
@@ -191,3 +193,81 @@ def test_record_rejects_invalid_schema_without_mutating_branch():
         )
     assert port.head == before
     assert port.commits == 0
+
+
+
+def test_computation_artifact_payload_is_chunked_and_verified():
+    from sfra_memory.reader import MemoryReader
+
+    port = FakeGitDataPort()
+    store = MemoryStore(port)
+    payload = b"sfra-artifact-" * 90000
+    artifact = {
+        "format": "sfra.computation-artifact.v1",
+        "schema_version": 1,
+        "artifact_kind": "b1_context_pack",
+        "created_at": "2026-12-09T12:00:00Z",
+        "source_binding": {
+            "repository": "yeatu/obsidianGP",
+            "branch": "main",
+            "commit_sha": "a" * 40,
+            "scope": "ГП/",
+        },
+        "producer": {"component": "B1", "version": "1.0", "schema_version": 1},
+        "payload": {"media_type": "application/octet-stream"},
+    }
+    result = store.append_artifact_payload(
+        artifact,
+        payload,
+        event_id="artifact-context-pack-1",
+        actor_type="system",
+        actor_id="test",
+        created_at="2026-12-09T12:00:00Z",
+    )
+    snapshot = port.snapshots[result.commit_sha]
+    artifact_record = json.loads(snapshot[result.object_path])
+    parts = artifact_record["payload"]["parts"]
+    assert len(parts) > 1
+    assert all(part["path"] in snapshot for part in parts)
+    restored = MemoryReader(port).load_artifact_payload(
+        result.object_sha256,
+        commit_sha=result.commit_sha,
+    )
+    assert restored == payload
+
+
+def test_reader_restores_saved_session_and_builds_compact_context():
+    from sfra_memory.reader import MemoryReader
+
+    port = FakeGitDataPort()
+    store = MemoryStore(port)
+    record = sample_interaction()
+    record["summary"] = "Saved session summary."
+    record["open_questions"] = ["How should this be restored?"]
+    record["intents"] = ["Continue memory implementation"]
+    record["entries"].append({
+        "entry_id": "turn-2",
+        "entry_type": "decision",
+        "created_at": "2026-12-09T12:01:00Z",
+        "speaker_id": "owner",
+        "content": "Use GitHub as the durable store.",
+        "content_format": "plain_text",
+    })
+    store.append_record(
+        record,
+        record_kind="interaction_record",
+        event_id="session-27-turn-1",
+        actor_type="user",
+        actor_id="owner",
+        created_at="2026-12-09T12:00:00Z",
+        target_type="interaction",
+    )
+    reader = MemoryReader(port)
+    restored = reader.restore_session("session-27")
+    assert restored["include_transcript"] is True
+    assert restored["records"][0]["entries"][0]["content"] == record["entries"][0]["content"]
+    assert restored["records"][0]["decisions"][0]["content"] == "Use GitHub as the durable store."
+
+    compact = reader.build_recent_context(limit=5, include_transcripts=False)
+    assert compact["sessions"][0]["entries"] == []
+    assert compact["open_questions"][0]["question"] == "How should this be restored?"

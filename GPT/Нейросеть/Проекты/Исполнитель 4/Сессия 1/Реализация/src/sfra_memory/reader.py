@@ -1,0 +1,257 @@
+"""Read-only restoration of durable SFRA interaction and computation memory."""
+
+from __future__ import annotations
+
+import json
+import re
+from collections.abc import Mapping
+from typing import Any
+
+from .canonical import content_digest
+from .github_gitdata import MEMORY_BRANCH, MEMORY_ROOT, MAX_BLOB_BYTES
+from .store import GitDataPort
+
+_SHA256_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
+_GIT_SHA_RE = re.compile(r"^[0-9a-f]{40}$")
+_MAX_INTERACTION_RECORDS = 1000
+
+
+class MemoryReadError(RuntimeError):
+    """A durable memory object is missing or fails integrity checks."""
+
+
+class MemoryReader:
+    """Read immutable memory records from one exact sfra-memory commit."""
+
+    def __init__(self, port: GitDataPort) -> None:
+        self.port = port
+
+    @staticmethod
+    def _json_object(raw: bytes, label: str) -> dict[str, Any]:
+        try:
+            value = json.loads(raw.decode("utf-8", errors="strict"))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            raise MemoryReadError(f"{label} is not valid UTF-8 JSON") from None
+        if not isinstance(value, dict):
+            raise MemoryReadError(f"{label} must be a JSON object")
+        return value
+
+    def _snapshot(self, commit_sha: str | None = None) -> tuple[str, dict[str, Any]]:
+        head = commit_sha or self.port.branch_head(MEMORY_BRANCH)
+        if not isinstance(head, str) or not _GIT_SHA_RE.fullmatch(head):
+            raise MemoryReadError("memory commit identity is invalid")
+        raw = self.port.read_file(head, f"{MEMORY_ROOT}catalogue/current.json")
+        if raw is None:
+            raise MemoryReadError("memory catalogue is missing at the requested commit")
+        catalogue = self._json_object(raw, "memory catalogue")
+        if catalogue.get("branch") != MEMORY_BRANCH or catalogue.get("root") != "memory/v1":
+            raise MemoryReadError("memory catalogue branch/root identity mismatch")
+        return head, catalogue
+
+    def _load_object(self, head: str, object_sha256: str) -> dict[str, Any]:
+        if not isinstance(object_sha256, str) or not _SHA256_RE.fullmatch(object_sha256):
+            raise MemoryReadError("object reference is not an exact SHA-256 identity")
+        path = f"{MEMORY_ROOT}objects/sha256/{object_sha256.split(':', 1)[1]}.json"
+        raw = self.port.read_file(head, path)
+        if raw is None:
+            raise MemoryReadError("referenced immutable memory object is missing")
+        if content_digest(raw) != object_sha256:
+            raise MemoryReadError("memory object digest verification failed")
+        return self._json_object(raw, "memory object")
+
+    def list_interactions(
+        self,
+        *,
+        session_id: str | None = None,
+        states: tuple[str, ...] | None = None,
+        limit: int | None = None,
+        commit_sha: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """List persisted interactions in a pinned memory snapshot."""
+        if limit is not None and (type(limit) is not int or not 1 <= limit <= _MAX_INTERACTION_RECORDS):
+            raise ValueError("limit must be between 1 and 1000")
+        head, catalogue = self._snapshot(commit_sha)
+        digests = catalogue.get("interaction_records", [])
+        if not isinstance(digests, list):
+            raise MemoryReadError("catalogue interaction_records is invalid")
+        if len(digests) > _MAX_INTERACTION_RECORDS:
+            raise MemoryReadError("interaction catalogue exceeds the bounded read limit")
+
+        records: list[dict[str, Any]] = []
+        for digest in digests:
+            record = self._load_object(head, digest)
+            if record.get("format") != "sfra.interaction-record.v1":
+                raise MemoryReadError("interaction catalogue points to a different record type")
+            if session_id is not None and record.get("session_id") != session_id:
+                continue
+            if states is not None and record.get("state") not in states:
+                continue
+            records.append({"object_sha256": digest, "record": record})
+        records.sort(
+            key=lambda item: (
+                item["record"].get("session_id", ""),
+                item["record"].get("sequence", 0),
+                item["record"].get("created_at", ""),
+            )
+        )
+        return records[-limit:] if limit is not None else records
+
+    def restore_session(
+        self,
+        session_id: str,
+        *,
+        include_transcript: bool = True,
+        commit_sha: str | None = None,
+    ) -> dict[str, Any]:
+        """Restore session records, optionally including complete persisted entries."""
+        if not isinstance(session_id, str) or not session_id:
+            raise ValueError("session_id is required")
+        head, _ = self._snapshot(commit_sha)
+        found = self.list_interactions(session_id=session_id, commit_sha=head)
+        if not found:
+            raise MemoryReadError("requested session does not exist in durable memory")
+
+        restored: list[dict[str, Any]] = []
+        for item in found:
+            record = item["record"]
+            entries = record.get("entries", [])
+            if not isinstance(entries, list):
+                raise MemoryReadError("interaction record entries are invalid")
+            selected_entries = entries if include_transcript else []
+            decisions = [
+                {"entry_id": entry.get("entry_id"), "content": entry.get("content")}
+                for entry in entries
+                if isinstance(entry, Mapping) and entry.get("entry_type") == "decision"
+            ]
+            restored.append({
+                "interaction_id": record.get("interaction_id"),
+                "object_sha256": item["object_sha256"],
+                "sequence": record.get("sequence"),
+                "capture_mode": record.get("capture_mode"),
+                "created_at": record.get("created_at"),
+                "summary": record.get("summary"),
+                "state": record.get("state"),
+                "decisions": decisions,
+                "open_questions": list(record.get("open_questions", [])),
+                "intents": list(record.get("intents", [])),
+                "entries": selected_entries,
+                "source_commit_sha": record.get("source_commit_sha"),
+            })
+        return {
+            "format": "sfra.interaction-context.v1",
+            "memory_branch": MEMORY_BRANCH,
+            "memory_commit_sha": head,
+            "session_id": session_id,
+            "records": restored,
+            "include_transcript": include_transcript,
+        }
+
+    def build_recent_context(
+        self,
+        *,
+        limit: int = 20,
+        include_transcripts: bool = False,
+        states: tuple[str, ...] | None = ("open",),
+        commit_sha: str | None = None,
+    ) -> dict[str, Any]:
+        """Build a compact context block from recent durable interaction records."""
+        head, _ = self._snapshot(commit_sha)
+        records = self.list_interactions(states=states, limit=limit, commit_sha=head)
+        sessions: list[dict[str, Any]] = []
+        decisions: list[dict[str, Any]] = []
+        open_questions: list[dict[str, Any]] = []
+        for item in records:
+            record = item["record"]
+            record_ref = item["object_sha256"]
+            entries = record.get("entries", [])
+            if not isinstance(entries, list):
+                raise MemoryReadError("interaction record entries are invalid")
+            for question in record.get("open_questions", []):
+                open_questions.append({
+                    "session_id": record.get("session_id"),
+                    "interaction_ref": record_ref,
+                    "question": question,
+                })
+            for entry in entries:
+                if isinstance(entry, Mapping) and entry.get("entry_type") == "decision":
+                    decisions.append({
+                        "session_id": record.get("session_id"),
+                        "interaction_ref": record_ref,
+                        "entry_id": entry.get("entry_id"),
+                        "decision": entry.get("content"),
+                    })
+            sessions.append({
+                "session_id": record.get("session_id"),
+                "sequence": record.get("sequence"),
+                "interaction_ref": record_ref,
+                "summary": record.get("summary"),
+                "intents": list(record.get("intents", [])),
+                "state": record.get("state"),
+                "entries": entries if include_transcripts else [],
+            })
+        return {
+            "format": "sfra.interaction-context.v1",
+            "memory_branch": MEMORY_BRANCH,
+            "memory_commit_sha": head,
+            "sessions": sessions,
+            "decisions": decisions,
+            "open_questions": open_questions,
+            "includes_transcripts": include_transcripts,
+        }
+
+    def list_artifacts(self, *, commit_sha: str | None = None) -> list[dict[str, Any]]:
+        head, catalogue = self._snapshot(commit_sha)
+        digests = catalogue.get("computation_artifacts", [])
+        if not isinstance(digests, list):
+            raise MemoryReadError("catalogue computation_artifacts is invalid")
+        result: list[dict[str, Any]] = []
+        for digest in digests:
+            record = self._load_object(head, digest)
+            if record.get("format") != "sfra.computation-artifact.v1":
+                raise MemoryReadError("artifact catalogue points to a different record type")
+            result.append({"object_sha256": digest, "record": record})
+        return result
+
+    def load_artifact_payload(
+        self,
+        artifact_sha256: str,
+        *,
+        commit_sha: str | None = None,
+    ) -> bytes:
+        """Read and verify every chunk of one exact computation artifact."""
+        head, _ = self._snapshot(commit_sha)
+        artifact = self._load_object(head, artifact_sha256)
+        payload = artifact.get("payload")
+        if not isinstance(payload, Mapping):
+            raise MemoryReadError("artifact payload manifest is invalid")
+        parts = payload.get("parts")
+        if not isinstance(parts, list) or not parts:
+            raise MemoryReadError("artifact has no payload parts")
+
+        chunks: list[bytes] = []
+        for part in parts:
+            if not isinstance(part, Mapping):
+                raise MemoryReadError("artifact part descriptor is invalid")
+            path = part.get("path")
+            digest = part.get("sha256")
+            byte_size = part.get("byte_size")
+            prefix = f"{MEMORY_ROOT}artifacts/chunks/"
+            if (
+                not isinstance(path, str)
+                or not path.startswith(prefix)
+                or "/" in path[len(prefix):]
+                or path != f"{prefix}{digest.split(':', 1)[1]}.bin"
+                if isinstance(digest, str) and _SHA256_RE.fullmatch(digest)
+                else True
+            ):
+                raise MemoryReadError("artifact part path or digest identity is invalid")
+            if type(byte_size) is not int or not 1 <= byte_size <= MAX_BLOB_BYTES:
+                raise MemoryReadError("artifact part byte size is invalid")
+            chunk = self.port.read_file(head, path)
+            if chunk is None or len(chunk) != byte_size or content_digest(chunk) != digest:
+                raise MemoryReadError("artifact chunk integrity verification failed")
+            chunks.append(chunk)
+        combined = b"".join(chunks)
+        if len(combined) != payload.get("byte_size") or content_digest(combined) != payload.get("sha256"):
+            raise MemoryReadError("complete artifact payload integrity verification failed")
+        return combined

@@ -10,6 +10,7 @@ from .facet_engine import (
     validate_taxonomy,
 )
 from .store import AppendResult, IdempotencyConflict, MemoryStore, MemoryStoreError
+from .reader import MemoryReadError, MemoryReader
 
 __all__ = [
     "AppendResult",
@@ -24,6 +25,8 @@ __all__ = [
     "IdempotencyConflict",
     "MemoryStore",
     "MemoryStoreError",
+    "MemoryReader",
+    "MemoryReadError",
     "canonical_json_bytes",
     "content_digest",
     "logical_record_id",
