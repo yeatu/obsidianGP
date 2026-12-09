@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import json
 import re
+from collections import OrderedDict
 from typing import Any, Mapping
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote
@@ -48,6 +49,10 @@ class GitHubGitDataPort:
         self.api_url = api_url.rstrip("/")
         self.timeout = timeout
         self._repo_api = f"/repos/{repository}"
+        # Git trees are immutable by commit SHA. Keep a tiny process-local cache so
+        # a batch of reads from one snapshot does not refetch the same full tree.
+        self._tree_cache: OrderedDict[str, dict[str, dict[str, Any]]] = OrderedDict()
+        self._tree_cache_limit = 4
 
     def _request(self, method: str, route: str, payload: Mapping[str, Any] | None = None) -> dict[str, Any]:
         body = None if payload is None else json.dumps(payload, separators=(",", ":")).encode("utf-8")
@@ -110,8 +115,12 @@ class GitHubGitDataPort:
             raise GitDataError("GitHub commit has no valid tree identity")
         return tree_sha
 
-    def read_file(self, commit_sha: str, path: str) -> bytes | None:
-        self._validate_memory_path(path)
+    def _tree_index(self, commit_sha: str) -> dict[str, dict[str, Any]]:
+        cached = self._tree_cache.get(commit_sha)
+        if cached is not None:
+            self._tree_cache.move_to_end(commit_sha)
+            return cached
+
         tree_sha = self._commit_tree_sha(commit_sha)
         tree = self._request("GET", f"{self._repo_api}/git/trees/{tree_sha}?recursive=1")
         if tree.get("truncated") is True:
@@ -119,11 +128,31 @@ class GitHubGitDataPort:
         entries = tree.get("tree")
         if not isinstance(entries, list):
             raise GitDataError("GitHub returned an invalid tree")
-        entry = next((item for item in entries if item.get("path") == path), None)
+
+        index: dict[str, dict[str, Any]] = {}
+        for item in entries:
+            if not isinstance(item, dict) or not isinstance(item.get("path"), str):
+                raise GitDataError("GitHub returned an invalid tree entry")
+            entry_path = item["path"]
+            if entry_path in index:
+                raise GitDataError("GitHub returned duplicate paths in a memory tree")
+            index[entry_path] = item
+
+        self._tree_cache[commit_sha] = index
+        self._tree_cache.move_to_end(commit_sha)
+        while len(self._tree_cache) > self._tree_cache_limit:
+            self._tree_cache.popitem(last=False)
+        return index
+
+    def read_file(self, commit_sha: str, path: str) -> bytes | None:
+        self._validate_memory_path(path)
+        entry = self._tree_index(commit_sha).get(path)
         if entry is None:
             return None
-        if entry.get("type") != "blob":
-            raise GitDataError("requested memory path is not a blob")
+        # Memory files are ordinary non-executable blobs; reject symlinks and
+        # unusual modes instead of following them as content.
+        if entry.get("type") != "blob" or entry.get("mode") != "100644":
+            raise GitDataError("requested memory path is not a regular file blob")
         blob_sha = entry.get("sha")
         if not isinstance(blob_sha, str) or not _SHA_RE.fullmatch(blob_sha):
             raise GitDataError("GitHub returned an invalid blob identity")

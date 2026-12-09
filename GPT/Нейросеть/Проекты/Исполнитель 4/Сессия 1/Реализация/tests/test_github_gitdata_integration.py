@@ -30,6 +30,7 @@ class FakeGitHubApi:
         self.trees = {self.initial_tree: {}}
         self.commits = {self.branch_head: {"tree": self.initial_tree, "parent": None}}
         self.blobs = {}
+        self.modes = {}
         self.counter = 10
         self.conflict_on_patch = False
         self.calls = []
@@ -57,7 +58,7 @@ class FakeGitHubApi:
         if method == "GET" and "/git/trees/" in route:
             tree_sha = route.rsplit("/", 1)[1]
             items = [
-                {"path": path, "mode": "100644", "type": "blob", "sha": blob_sha}
+                {"path": path, "mode": self.modes.get(path, "100644"), "type": "blob", "sha": blob_sha}
                 for path, blob_sha in sorted(self.trees[tree_sha].items())
             ]
             return FakeResponse({"truncated": False, "tree": items})
@@ -155,6 +156,11 @@ def test_gitdata_commit_is_atomic_fast_forwarded_and_read_back(monkeypatch):
     ref_updates = [call for call in fake.calls if call[0] == "PATCH"]
     assert len(ref_updates) == 1
     assert json.loads(ref_updates[0][3])["force"] is False
+    tree_reads = [
+        call for call in fake.calls
+        if call[0] == "GET" and "/git/trees/" in call[1]
+    ]
+    assert len(tree_reads) == 1
 
 
 def test_gitdata_adapter_rejects_branch_and_path_escape(monkeypatch):
@@ -188,3 +194,29 @@ def test_gitdata_adapter_turns_non_fast_forward_into_branch_conflict(monkeypatch
 
     assert fake.branch_head == "9" * 40
     assert len([call for call in fake.calls if call[0] == "PATCH"]) == 1
+
+
+
+def test_gitdata_adapter_rejects_symlink_mode_in_memory_tree(monkeypatch):
+    fake = FakeGitHubApi()
+    path = "memory/v1/objects/sha256/" + "c" * 64 + ".json"
+    blob_sha = "7" * 40
+    fake.blobs[blob_sha] = b"external-target"
+    fake.trees[fake.initial_tree][path] = blob_sha
+    fake.modes[path] = "120000"
+    port = make_port(monkeypatch, fake)
+    with pytest.raises(Exception, match="regular file blob"):
+        port.read_file(fake.branch_head, path)
+
+
+def test_gitdata_tree_cache_is_bounded_to_four_exact_commits(monkeypatch):
+    fake = FakeGitHubApi()
+    port = make_port(monkeypatch, fake)
+    for index in range(5):
+        commit_sha = f"{index + 20:040x}"
+        tree_sha = f"{index + 30:040x}"
+        fake.commits[commit_sha] = {"tree": tree_sha, "parent": None}
+        fake.trees[tree_sha] = {}
+        assert port.read_file(commit_sha, "memory/v1/absent.json") is None
+    assert len(port._tree_cache) == 4
+    assert f"{20:040x}" not in port._tree_cache
