@@ -1439,6 +1439,24 @@ def run_benchmark(output_dir: Path) -> dict[str, Any]:
                 fallback_rate_denominator,
             )
             tool_cost = 1 + first_read_calls + first_resolve_calls
+            required_dependency_honesty = None
+            if case_id == "gq-015-unresolved-dependency":
+                required_dependency_honesty = all([
+                    status_match,
+                    actual_status == "partial",
+                    recall == 1.0,
+                    first_dependency_resolutions > 0,
+                    first_dependency_source_reads > 0,
+                    any(
+                        item.get("reason") == "unresolved_required_dependency"
+                        for item in first_pack.get("Deferred", [])
+                    ),
+                    any(
+                        item.get("code") == "unresolved_required_dependency"
+                        for item in first_pack.get("Diagnostics", [])
+                    ),
+                ])
+
             gate_passed = all([
                 deterministic,
                 no_forbidden,
@@ -1447,6 +1465,7 @@ def run_benchmark(output_dir: Path) -> dict[str, Any]:
                 source_fidelity in (None, 1.0),
                 source_read_contract_valid,
                 conflict_probe is not False,
+                required_dependency_honesty is not False,
             ])
 
             per_case.append({
@@ -1478,6 +1497,7 @@ def run_benchmark(output_dir: Path) -> dict[str, Any]:
                 "source_read_non_ok_empty": source_read_non_ok_empty,
                 "source_read_contract_valid": source_read_contract_valid,
                 "conflict_probe": conflict_probe,
+                "required_dependency_honesty": required_dependency_honesty,
                 "gate_passed": gate_passed,
             })
 
