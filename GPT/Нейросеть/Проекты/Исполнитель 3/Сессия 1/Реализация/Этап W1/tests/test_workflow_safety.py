@@ -27,3 +27,18 @@ def test_live_w1_workflow_is_fixture_only_after_consumed_one_time_probe() -> Non
     assert "issues: write" not in workflow
     assert "GITHUB_TOKEN:" not in workflow
     assert "sfra_web_adapter.runner" not in workflow
+
+
+def test_synthetic_issue_workflow_asserts_source_and_state_exclusion_for_both_jobs():
+    workflow = (
+        _repo_root()
+        / ".github"
+        / "workflows"
+        / "sfra-w1-synthetic-issue-probe.yml"
+    ).read_text(encoding="utf-8")
+
+    assert workflow.count("name: Assert synthetic checkout excludes production source and state") == 2
+    assert workflow.count('test ! -e "ГП"') == 2
+    assert workflow.count('test ! -e "sfra-state"') == 2
+    assert workflow.count("SYNTHETIC_SOURCE_AND_STATE_EXCLUDED=PASSED") == 2
+    assert workflow.count("persist-credentials: false") == 2
