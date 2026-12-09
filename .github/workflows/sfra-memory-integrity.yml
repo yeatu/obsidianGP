@@ -121,3 +121,81 @@ jobs:
           python -m sfra_memory.cli audit \
             --repository yeatu/obsidianGP \
             --commit-sha "$MEMORY_SHA"
+ 
+      - name: Verify live synthetic E1 E2 B1 artifact queries
+        working-directory: source/GPT/Нейросеть/Проекты/Исполнитель 4/Сессия 1/Реализация
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          MEMORY_SHA: ${{ steps.memory.outputs.sha }}
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import hashlib
+          import json
+          import os
+
+          from sfra_memory.github_gitdata import GitHubGitDataPort
+          from sfra_memory.reader import MemoryReader
+
+          repository = "yeatu/obsidianGP"
+          memory_sha = os.environ["MEMORY_SHA"]
+          source_sha = "1ec7feaa31195a9bddc355d7214c97786714259b"
+          node_id = "node_sfra_synthetic_live"
+          node_hash = "sha256:f0cf5f710f5f867be7567f0df24da1fcaa0b715010ea58077851061f42ad442b"
+
+          reader = MemoryReader(GitHubGitDataPort(repository, os.environ["GITHUB_TOKEN"]))
+          common = {
+              "source_repository": repository,
+              "source_branch": "main",
+              "source_scope": "ГП/",
+              "source_commit_sha": source_sha,
+              "limit": 10,
+              "commit_sha": memory_sha,
+          }
+          cases = (
+              ("snapshot_manifest", "E1", None, None, None),
+              ("retrieval_result", "E2", node_id, node_hash, "retrieved"),
+              ("b1_context_pack", "B1", node_id, node_hash, "included"),
+          )
+          verified = []
+          for artifact_kind, producer, expected_node, expected_hash, expected_role in cases:
+              query = {
+                  **common,
+                  "artifact_kind": artifact_kind,
+                  "producer_component": producer,
+              }
+              if expected_node is not None:
+                  query.update({
+                      "node_id": expected_node,
+                      "node_content_hash": expected_hash,
+                      "node_role": expected_role,
+                  })
+              matches = reader.query_artifacts(**query)
+              if len(matches) != 1:
+                  raise SystemExit(
+                      f"Expected exactly one live synthetic {artifact_kind} artifact; got {len(matches)}"
+                  )
+              match = matches[0]
+              record = match["record"]
+              payload = reader.load_artifact_payload(
+                  match["object_sha256"], commit_sha=memory_sha
+              )
+              expected_digest = record["payload"]["sha256"].split(":", 1)[1]
+              actual_digest = hashlib.sha256(payload).hexdigest()
+              if actual_digest != expected_digest or len(payload) != record["payload"]["byte_size"]:
+                  raise SystemExit(f"Payload read-back failed for {artifact_kind}")
+              verified.append({
+                  "artifact_kind": artifact_kind,
+                  "producer": producer,
+                  "object_sha256": match["object_sha256"],
+                  "payload_sha256": "sha256:" + actual_digest,
+                  "payload_bytes": len(payload),
+              })
+
+          print(json.dumps({
+              "status": "VERIFIED",
+              "memory_commit_sha": memory_sha,
+              "artifacts": verified,
+              "raw_payloads_emitted": False,
+          }, ensure_ascii=False, sort_keys=True))
+          PY
