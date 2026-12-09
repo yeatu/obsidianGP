@@ -314,7 +314,7 @@ def test_preview_rejects_payload_digest_mismatch():
         payload_bytes=payload,
         media_type="application/octet-stream",
     )
-    with pytest.raises(CaptureError, match="validation"):
+    with pytest.raises(CaptureError, match="payload bytes"):
         preview_computation_artifact(request, b"tampered bytes")
 
 
