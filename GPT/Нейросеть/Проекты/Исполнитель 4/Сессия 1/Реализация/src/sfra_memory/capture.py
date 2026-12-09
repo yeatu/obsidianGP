@@ -331,6 +331,7 @@ def write_computation_artifact_to_inbox(
     report = preview_computation_artifact(request, payload_bytes)
     request_id = report["request_id"]
     digest = report["payload"]["sha256"]
+    payload_ref = request["payload_ref"]
     root = Path(inbox_root).expanduser()
     _check_no_symlink_components(root)
     root.mkdir(parents=True, exist_ok=True)
