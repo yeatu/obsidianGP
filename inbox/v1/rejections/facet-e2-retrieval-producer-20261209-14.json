@@ -1,0 +1,8 @@
+{
+  "format": "sfra.memory.inbox-rejection.v1",
+  "schema_version": 1,
+  "request_id": "facet-e2-retrieval-producer-20261209-14",
+  "rejected_at": "2026-12-09T17:36:52Z",
+  "reason_code": "request_validation_failed",
+  "replacement_request_id": "facet-e2-retrieval-producer-fixed-20261209-08"
+}
