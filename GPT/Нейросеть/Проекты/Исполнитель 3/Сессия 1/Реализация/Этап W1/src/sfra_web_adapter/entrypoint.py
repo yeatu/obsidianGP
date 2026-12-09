@@ -175,11 +175,13 @@ def run_enabled_worker(
 
 def safe_failure_code(exc: Exception) -> str:
     """Map exceptions to fixed diagnostic labels; never expose messages or type names."""
+    if isinstance(exc, EphemeralSnapshotError):
+        return exc.diagnostic_code
+
     known_codes = (
         (WorkerEntrypointConfigurationError, "ENTRYPOINT_CONFIGURATION_ERROR"),
         (EventRejection, "EVENT_REJECTED"),
         (GitHubAPIError, "GITHUB_API_ERROR"),
-        (EphemeralSnapshotError, "EPHEMERAL_SNAPSHOT_ERROR"),
         (SafeProjectionError, "SAFE_PROJECTION_ERROR"),
         (IssueRequestError, "ISSUE_REQUEST_ERROR"),
         (IssueWorkerError, "ISSUE_WORKER_ERROR"),
