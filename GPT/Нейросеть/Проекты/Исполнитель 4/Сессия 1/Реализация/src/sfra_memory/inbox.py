@@ -10,9 +10,9 @@ import re
 from typing import Any
 
 
-_REQUEST_RE = re.compile(r"^requests/([A-Za-z0-9][A-Za-z0-9._-]{0,127})\\.json$")
-_PAYLOAD_RE = re.compile(r"^payloads/[0-9a-f]{64}\\.bin$")
-_REJECTION_RE = re.compile(r"^rejections/([A-Za-z0-9][A-Za-z0-9._-]{0,127})\\.json$")
+_REQUEST_RE = re.compile(r"^requests/([A-Za-z0-9][A-Za-z0-9._-]{0,127})\.json$")
+_PAYLOAD_RE = re.compile(r"^payloads/[0-9a-f]{64}\.bin$")
+_REJECTION_RE = re.compile(r"^rejections/([A-Za-z0-9][A-Za-z0-9._-]{0,127})\.json$")
 _REQUEST_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 _ALLOWED_REASON_CODES = frozenset({
     "payload_digest_mismatch",
