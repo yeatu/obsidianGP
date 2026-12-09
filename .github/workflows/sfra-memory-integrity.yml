@@ -645,3 +645,98 @@ jobs:
               "metadata_only": True,
           }, ensure_ascii=False, sort_keys=True))
           PY
+
+      - name: Verify live proposed facet review queue (metadata only)
+        working-directory: source/GPT/Нейросеть/Проекты/Исполнитель 4/Сессия 1/Реализация
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          MEMORY_SHA: ${{ steps.memory.outputs.sha }}
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import json
+          import os
+          import subprocess
+          import sys
+
+          memory_sha = os.environ["MEMORY_SHA"]
+          command = [
+              sys.executable,
+              "-m",
+              "sfra_memory.cli",
+              "facet-review-queue",
+              "--state",
+              "proposed",
+              "--limit",
+              "1000",
+          ]
+          completed = subprocess.run(command, check=False, capture_output=True, text=True)
+          if completed.returncode != 0:
+              raise SystemExit("Facet review queue read-only CLI failed")
+          try:
+              report = json.loads(completed.stdout)
+          except json.JSONDecodeError:
+              raise SystemExit("Facet review queue did not emit valid JSON") from None
+
+          if (
+              report.get("memory_commit_sha") != memory_sha
+              or report.get("taxonomy") != {
+                  "taxonomy_id": "sfra.core",
+                  "version": 2,
+                  "status": "review",
+              }
+              or report.get("state_filter") != ["proposed"]
+              or report.get("total_assignment_count") != 29
+              or report.get("state_counts") != {"proposed": 29}
+              or report.get("match_count") != 29
+              or report.get("total_matches") != 29
+              or report.get("results_truncated") is not False
+          ):
+              raise SystemExit("Facet review queue failed exact-head/taxonomy/state/count validation")
+
+          assignments = report.get("assignments", [])
+          if (
+              len(assignments) != 29
+              or any(item.get("state") != "proposed" for item in assignments)
+              or any(item.get("taxonomy") != {"taxonomy_id": "sfra.core", "version": 2} for item in assignments)
+          ):
+              raise SystemExit("Facet review queue returned an unexpected proposed assignment")
+
+          redactions = (
+              "assignment_evidence_included",
+              "source_paths_included",
+              "node_ids_included",
+              "raw_target_ids_included",
+              "reviewer_details_included",
+          )
+          if any(report.get(field) is not False for field in redactions):
+              raise SystemExit("Facet review queue redaction metadata is incomplete")
+          for item in assignments:
+              target = item.get("target", {})
+              if target.get("target_id_kind") in {"node_id_redacted", "path_redacted"} and target.get("target_id") is not None:
+                  raise SystemExit("Facet review queue emitted an opaque node/path target ID")
+
+          forbidden = (
+              "node_sfra_synthetic_knowledge_fixture_20261209",
+              "node_sfra_synthetic_live",
+              "SFRA_TEST/knowledge-memory/synthetic-observation.md",
+              "synthetic-entity-e2e/",
+              '"evidence":',
+              '"reviewer"',
+              '"comment"',
+              "Synthetic observation:",
+          )
+          if any(token in completed.stdout for token in forbidden):
+              raise SystemExit("Facet review queue exposed source identifiers, evidence or review details")
+
+          print(json.dumps({
+              "status": "VERIFIED",
+              "memory_commit_sha": memory_sha,
+              "taxonomy": "sfra.core v2",
+              "taxonomy_status": "review",
+              "proposed_assignments": 29,
+              "assignment_evidence_emitted": False,
+              "node_ids_and_paths_emitted": False,
+              "review_decisions_created": False,
+          }, ensure_ascii=False, sort_keys=True))
+          PY
