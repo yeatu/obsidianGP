@@ -140,7 +140,7 @@ def test_preview_validates_one_rejection_without_creating_a_decision(
     assert report["safety"]["review_decision_created"] is False
     assert report["safety"]["bulk_decisions_supported"] is False
 
-    assert observed["branch"] == "sfra-memory"
+    assert "branch" not in observed  # an explicit SHA must not resolve the branch head again
     assert observed["taxonomy_commit"] == MEMORY_SHA
     assert observed["assignments_commit"] == MEMORY_SHA
     assert TARGET_ID not in output.out
