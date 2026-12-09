@@ -1,0 +1,598 @@
+import json
+
+import pytest
+
+from sfra_memory.auditor import MemoryAuditError, MemoryAuditor
+from sfra_memory.canonical import canonical_json_bytes, content_digest, logical_record_id
+from sfra_memory.store import MemoryStore
+
+
+BRANCH = "sfra-memory"
+INITIAL_HEAD = "0" * 40
+CATALOGUE_PATH = "memory/v1/catalogue/current.json"
+LEDGER_PATH = "memory/v1/ledger/HEAD.json"
+TAXONOMY_PATH = "memory/v1/taxonomy/core-v1.json"
+EVENT_SCHEMA_PATH = "memory/v1/schemas/event.schema.json"
+CATALOGUE_SCHEMA_PATH = "memory/v1/schemas/catalogue.schema.json"
+TAXONOMY_SCHEMA_PATH = "memory/v1/schemas/facet-taxonomy.schema.json"
+INTERACTION_SCHEMA_PATH = "memory/v1/schemas/interaction-record.schema.json"
+KNOWLEDGE_SCHEMA_PATH = "memory/v1/schemas/knowledge-record.schema.json"
+ARTIFACT_SCHEMA_PATH = "memory/v1/schemas/computation-artifact.schema.json"
+
+
+def _schema_bundle():
+    return {
+        CATALOGUE_SCHEMA_PATH: {
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "type": "object",
+            "required": [
+                "format", "schema_version", "generation", "branch", "root", "taxonomy",
+                "source_snapshots", "computation_artifacts", "knowledge_records",
+                "interaction_records", "facet_assignments", "event_head", "updated_at",
+            ],
+            "properties": {
+                "format": {"const": "sfra.memory.catalogue.v1"},
+                "schema_version": {"const": 1},
+                "generation": {"type": "integer", "minimum": 0},
+                "branch": {"const": BRANCH},
+                "root": {"const": "memory/v1"},
+                "taxonomy": {"type": "object"},
+                "source_snapshots": {"type": "array"},
+                "computation_artifacts": {"type": "array"},
+                "knowledge_records": {"type": "array"},
+                "interaction_records": {"type": "array"},
+                "facet_assignments": {"type": "array"},
+                "event_head": {"type": ["object", "null"]},
+                "updated_at": {"type": ["string", "null"]},
+            },
+        },
+        EVENT_SCHEMA_PATH: {
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "type": "object",
+            "required": [
+                "format", "schema_version", "event_id", "sequence", "event_type",
+                "created_at", "actor", "target", "payload_sha256", "previous_event_sha256",
+            ],
+            "properties": {
+                "format": {"const": "sfra.memory.event.v1"},
+                "schema_version": {"const": 1},
+                "event_id": {"type": "string", "minLength": 1},
+                "sequence": {"type": "integer", "minimum": 1},
+                "event_type": {
+                    "enum": [
+                        "knowledge_record_added", "interaction_record_added",
+                        "computation_artifact_added", "facet_taxonomy_proposed",
+                        "facet_taxonomy_activated", "facet_assignment_proposed",
+                        "facet_assignment_reviewed", "decision_recorded",
+                        "question_opened", "question_resolved", "object_superseded",
+                        "catalogue_updated",
+                    ]
+                },
+                "created_at": {"type": "string", "format": "date-time"},
+                "actor": {"type": "object"},
+                "target": {"type": "object"},
+                "payload_sha256": {"type": "string", "pattern": "^sha256:[0-9a-f]{64}$"},
+                "previous_event_sha256": {
+                    "type": ["string", "null"],
+                    "pattern": "^sha256:[0-9a-f]{64}$",
+                },
+                "metadata": {"type": "object"},
+            },
+        },
+        TAXONOMY_SCHEMA_PATH: {
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "type": "object",
+            "required": ["format", "schema_version", "taxonomy_id", "version", "status", "facets"],
+            "properties": {
+                "format": {"const": "sfra.facet-taxonomy.v1"},
+                "schema_version": {"const": 1},
+                "taxonomy_id": {"type": "string"},
+                "version": {"type": "integer", "minimum": 1},
+                "status": {"enum": ["draft", "review", "active", "retired"]},
+                "created_at": {"type": "string", "format": "date-time"},
+                "parent_taxonomy": {"type": ["object", "null"]},
+                "description": {"type": "string"},
+                "review": {"type": "object"},
+                "facets": {"type": "array"},
+            },
+        },
+        KNOWLEDGE_SCHEMA_PATH: {
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "type": "object",
+            "required": [
+                "format", "schema_version", "record_id", "record_kind", "created_at",
+                "source", "body", "facet_assignments",
+            ],
+            "properties": {
+                "format": {"const": "sfra.knowledge-record.v1"},
+                "schema_version": {"const": 1},
+                "record_id": {"type": "string", "pattern": "^sha256:[0-9a-f]{64}$"},
+                "record_kind": {"type": "string"},
+                "created_at": {"type": "string", "format": "date-time"},
+                "source": {"type": ["object", "null"]},
+                "body": {"type": "object"},
+                "facet_assignments": {"type": "array"},
+            },
+        },
+        INTERACTION_SCHEMA_PATH: {
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "type": "object",
+            "required": [
+                "format", "schema_version", "interaction_id", "session_id", "sequence",
+                "capture_mode", "created_at", "participants", "entries", "state",
+            ],
+            "properties": {
+                "format": {"const": "sfra.interaction-record.v1"},
+                "schema_version": {"const": 1},
+                "interaction_id": {"type": "string", "pattern": "^sha256:[0-9a-f]{64}$"},
+                "session_id": {"type": "string"},
+                "sequence": {"type": "integer", "minimum": 1},
+                "capture_mode": {"enum": ["full_transcript", "structured", "summary", "decision_log", "mixed"]},
+                "created_at": {"type": "string", "format": "date-time"},
+                "participants": {"type": "array", "minItems": 1},
+                "entries": {"type": "array"},
+                "state": {"enum": ["open", "closed", "superseded", "archived"]},
+                "transcript_payload": {"type": "object"},
+            },
+        },
+        "memory/v1/schemas/facet-assignment.schema.json": {
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "type": "object",
+            "required": [
+                "format", "schema_version", "assignment_id", "target", "taxonomy",
+                "facet_id", "value", "state", "origin", "created_at", "evidence",
+            ],
+            "properties": {
+                "format": {"const": "sfra.facet-assignment.v1"},
+                "schema_version": {"const": 1},
+                "assignment_id": {"type": "string", "pattern": "^sha256:[0-9a-f]{64}$"},
+                "target": {"type": "object"},
+                "taxonomy": {"type": "object"},
+                "facet_id": {"type": "string"},
+                "value": {},
+                "state": {"enum": ["proposed", "confirmed", "rejected", "disputed", "superseded"]},
+                "origin": {"enum": ["user", "model", "rule", "importer", "reviewer"]},
+                "created_at": {"type": "string", "format": "date-time"},
+                "evidence": {"type": "array"},
+                "review": {"type": ["object", "null"]},
+                "supersedes": {"type": ["string", "null"]},
+            },
+        },
+        ARTIFACT_SCHEMA_PATH: {
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "type": "object",
+            "required": [
+                "format", "schema_version", "artifact_id", "artifact_kind", "created_at",
+                "source_binding", "producer", "payload",
+            ],
+            "properties": {
+                "format": {"const": "sfra.computation-artifact.v1"},
+                "schema_version": {"const": 1},
+                "artifact_id": {"type": "string", "pattern": "^sha256:[0-9a-f]{64}$"},
+                "artifact_kind": {"type": "string"},
+                "created_at": {"type": "string", "format": "date-time"},
+                "source_binding": {"type": "object"},
+                "producer": {"type": "object"},
+                "payload": {"type": "object"},
+            },
+        },
+    }
+
+
+def _core_taxonomy():
+    return {
+        "format": "sfra.facet-taxonomy.v1",
+        "schema_version": 1,
+        "taxonomy_id": "sfra.core",
+        "version": 1,
+        "status": "draft",
+        "created_at": "2026-12-09T00:00:00Z",
+        "parent_taxonomy": None,
+        "description": "Domain-neutral draft taxonomy.",
+        "facets": [
+            {
+                "facet_id": "subject",
+                "parent_id": None,
+                "label": "Subject",
+                "definition": "The subject of a record.",
+                "kind": "classification",
+                "value_type": "controlled",
+                "values": [{"value_id": "subject.person", "label": "Person"}],
+                "applies_to": ["interaction"],
+                "cardinality": "many",
+            }
+        ],
+    }
+
+
+class AuditPort:
+    def __init__(self):
+        taxonomy = _core_taxonomy()
+        taxonomy_raw = canonical_json_bytes(taxonomy)
+        self.head = INITIAL_HEAD
+        files = {
+            path: (json.dumps(schema, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+            for path, schema in _schema_bundle().items()
+        }
+        taxonomy_raw = (json.dumps(taxonomy, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+        files[TAXONOMY_PATH] = taxonomy_raw
+        files[CATALOGUE_PATH] = (json.dumps({
+            "format": "sfra.memory.catalogue.v1",
+            "schema_version": 1,
+            "generation": 0,
+            "branch": BRANCH,
+            "root": "memory/v1",
+            "taxonomy": {
+                "taxonomy_id": "sfra.core",
+                "version": 1,
+                "path": TAXONOMY_PATH,
+                "sha256": None,
+                "status": "draft",
+            },
+            "source_snapshots": [],
+            "computation_artifacts": [],
+            "knowledge_records": [],
+            "interaction_records": [],
+            "facet_assignments": [],
+            "event_head": None,
+            "updated_at": None,
+        }, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+        files[LEDGER_PATH] = (json.dumps({
+            "format": "sfra.memory.event-head.v1",
+            "schema_version": 1,
+            "sequence": 0,
+            "event_id": None,
+            "event_sha256": None,
+            "previous_event_sha256": None,
+        }, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+        self.snapshots = {self.head: files}
+        self.commit_count = 0
+
+    def branch_head(self, branch=BRANCH):
+        assert branch == BRANCH
+        return self.head
+
+    def read_file(self, commit_sha, path):
+        return self.snapshots[commit_sha].get(path)
+
+    def list_paths(self, commit_sha, prefix="memory/v1/"):
+        assert commit_sha in self.snapshots
+        assert prefix == "memory/v1/"
+        return tuple(sorted(path for path in self.snapshots[commit_sha] if path.startswith(prefix)))
+
+    def commit_files(self, updates, *, expected_head, message, branch=BRANCH):
+        assert branch == BRANCH
+        if expected_head != self.head:
+            from sfra_memory.github_gitdata import BranchConflict
+            raise BranchConflict("stale audit test writer")
+        self.commit_count += 1
+        next_head = f"{self.commit_count:040x}"
+        files = dict(self.snapshots[self.head])
+        files.update(updates)
+        self.snapshots[next_head] = files
+        self.head = next_head
+        return next_head
+
+
+def _sample_interaction(content, *, sequence=1):
+    return {
+        "format": "sfra.interaction-record.v1",
+        "schema_version": 1,
+        "session_id": "audit-session",
+        "sequence": sequence,
+        "capture_mode": "full_transcript",
+        "created_at": "2026-12-09T12:00:00Z",
+        "participants": [{"participant_id": "owner", "role": "user"}],
+        "entries": [{
+            "entry_id": f"turn-{sequence}",
+            "entry_type": "message",
+            "created_at": "2026-12-09T12:00:00Z",
+            "speaker_id": "owner",
+            "content": content,
+            "content_format": "plain_text",
+        }],
+        "state": "open",
+    }
+
+
+def test_auditor_accepts_exact_empty_bootstrap_snapshot():
+    port = AuditPort()
+    report = MemoryAuditor(port).audit()
+    assert report["empty_bootstrap"] is True
+    assert report["generation"] == 0
+    assert report["events_verified"] == 0
+    assert report["objects_verified"] == 0
+    assert report["current_taxonomy"]["status"] == "draft"
+
+
+def test_auditor_verifies_event_chain_and_catalogue_after_multiple_writes():
+    port = AuditPort()
+    store = MemoryStore(port)
+    store.append_record(
+        _sample_interaction("first saved message"),
+        record_kind="interaction_record",
+        event_id="audit-turn-1",
+        actor_type="user",
+        actor_id="yeatu",
+        created_at="2026-12-09T12:00:00Z",
+        target_type="interaction",
+    )
+    store.append_record(
+        _sample_interaction("second saved message", sequence=2),
+        record_kind="interaction_record",
+        event_id="audit-turn-2",
+        actor_type="user",
+        actor_id="yeatu",
+        created_at="2026-12-09T12:00:00Z",
+        target_type="interaction",
+    )
+    report = MemoryAuditor(port).audit()
+    assert report["generation"] == 2
+    assert report["events_verified"] == 2
+    assert report["objects_verified"] == 2
+    assert report["empty_bootstrap"] is False
+
+
+def test_auditor_detects_a_broken_previous_event_hash():
+    port = AuditPort()
+    store = MemoryStore(port)
+    store.append_record(
+        _sample_interaction("first saved message"),
+        record_kind="interaction_record",
+        event_id="audit-turn-1",
+        actor_type="user",
+        actor_id="yeatu",
+        created_at="2026-12-09T12:00:00Z",
+        target_type="interaction",
+    )
+    store.append_record(
+        _sample_interaction("second saved message", sequence=2),
+        record_kind="interaction_record",
+        event_id="audit-turn-2",
+        actor_type="user",
+        actor_id="yeatu",
+        created_at="2026-12-09T12:00:00Z",
+        target_type="interaction",
+    )
+    files = port.snapshots[port.head]
+    event_path = "memory/v1/events/audit-turn-2.json"
+    event = json.loads(files[event_path])
+    event["previous_event_sha256"] = "sha256:" + "f" * 64
+    files[event_path] = canonical_json_bytes(event)
+    with pytest.raises(MemoryAuditError, match="hash chain"):
+        MemoryAuditor(port).audit()
+
+
+def test_auditor_detects_an_object_digest_mismatch():
+    port = AuditPort()
+    store = MemoryStore(port)
+    result = store.append_record(
+        _sample_interaction("saved message"),
+        record_kind="interaction_record",
+        event_id="audit-tampered-object",
+        actor_type="user",
+        actor_id="yeatu",
+        created_at="2026-12-09T12:00:00Z",
+        target_type="interaction",
+    )
+    files = port.snapshots[port.head]
+    files[result.object_path] = canonical_json_bytes({"tampered": True})
+    with pytest.raises(MemoryAuditError, match="digest verification"):
+        MemoryAuditor(port).audit()
+
+
+def test_auditor_verifies_large_interaction_payload_chunks():
+    port = AuditPort()
+    store = MemoryStore(port)
+    record = _sample_interaction("large transcript content")
+    record["entries"] = [
+        {
+            "entry_id": "turn-large",
+            "entry_type": "message",
+            "created_at": "2026-12-09T12:00:00Z",
+            "speaker_id": "owner",
+            "content": "x" * 260_000,
+            "content_format": "plain_text",
+        }
+    ]
+    store.append_interaction_record(
+        record,
+        event_id="audit-large-transcript",
+        actor_type="user",
+        actor_id="yeatu",
+        created_at="2026-12-09T12:00:00Z",
+    )
+    report = MemoryAuditor(port).audit()
+    assert report["events_verified"] == 1
+    assert report["payload_chunks_verified"] == 1
+
+
+
+def test_auditor_checks_taxonomy_proposal_activation_and_assignment_lineage():
+    port = AuditPort()
+    store = MemoryStore(port)
+    initial_raw = port.read_file(port.head, TAXONOMY_PATH)
+    initial_digest = content_digest(initial_raw)
+    created_at = "2026-12-09T14:00:00Z"
+    proposed = _core_taxonomy()
+    proposed.update({
+        "version": 2,
+        "status": "review",
+        "created_at": created_at,
+        "parent_taxonomy": {
+            "taxonomy_id": "sfra.core",
+            "version": 1,
+            "sha256": initial_digest,
+        },
+        "description": "Review taxonomy v2.",
+    })
+    proposal_result = store.propose_taxonomy(
+        proposed,
+        event_id="audit-taxonomy-proposal",
+        actor_type="user",
+        actor_id="yeatu",
+        created_at=created_at,
+    )
+    activation_time = "2026-12-09T14:15:00Z"
+    activation_result = store.activate_taxonomy(
+        taxonomy_id="sfra.core",
+        version=2,
+        reviewer="yeatu",
+        reviewed_at=activation_time,
+        event_id="audit-taxonomy-activation",
+        actor_type="user",
+        actor_id="yeatu",
+        created_at=activation_time,
+    )
+    active_catalogue = json.loads(port.read_file(port.head, CATALOGUE_PATH))
+    active_digest = active_catalogue["taxonomy"]["sha256"]
+    assignment = {
+        "format": "sfra.facet-assignment.v1",
+        "schema_version": 1,
+        "target": {
+            "target_type": "interaction",
+            "target_id": "audit-session",
+            "content_hash": None,
+            "source_commit_sha": None,
+        },
+        "taxonomy": {
+            "taxonomy_id": "sfra.core",
+            "version": 2,
+            "taxonomy_sha256": active_digest,
+        },
+        "facet_id": "subject",
+        "value": "subject.person",
+        "state": "confirmed",
+        "origin": "user",
+        "confidence": 1.0,
+        "created_at": activation_time,
+        "valid_from": None,
+        "valid_until": None,
+        "supersedes": None,
+        "evidence": [{"evidence_type": "human_review", "reference": "auditor-e2e"}],
+        "review": {
+            "reviewer": "yeatu",
+            "reviewed_at": activation_time,
+            "outcome": "confirmed",
+        },
+    }
+    store.append_record(
+        assignment,
+        record_kind="facet_assignment",
+        event_id="audit-facet-confirmed",
+        actor_type="user",
+        actor_id="yeatu",
+        created_at=activation_time,
+        target_type="interaction",
+    )
+
+    report = MemoryAuditor(port).audit()
+    assert proposal_result.sequence == 1
+    assert activation_result.sequence == 2
+    assert report["events_verified"] == 3
+    assert report["taxonomy_snapshots_verified"] == 3
+    assert report["generation"] == 3
+    assert report["current_taxonomy"]["status"] == "active"
+
+
+def test_auditor_rejects_assignment_to_a_future_taxonomy_version():
+    port = AuditPort()
+    created_at = "2026-12-09T12:00:00Z"
+    assignment = {
+        "format": "sfra.facet-assignment.v1",
+        "schema_version": 1,
+        "target": {
+            "target_type": "interaction",
+            "target_id": "future-taxonomy-record",
+        },
+        "taxonomy": {
+            "taxonomy_id": "sfra.core",
+            "version": 2,
+        },
+        "facet_id": "subject",
+        "value": "subject.person",
+        "state": "proposed",
+        "origin": "model",
+        "created_at": created_at,
+        "evidence": [],
+    }
+    assignment["assignment_id"] = logical_record_id(assignment, "assignment_id")
+    object_bytes = canonical_json_bytes(assignment)
+    object_digest = content_digest(object_bytes)
+    event = {
+        "format": "sfra.memory.event.v1",
+        "schema_version": 1,
+        "event_id": "future-taxonomy-assignment",
+        "sequence": 1,
+        "event_type": "facet_assignment_proposed",
+        "created_at": created_at,
+        "actor": {"actor_type": "system", "actor_id": "auditor-fixture"},
+        "target": {
+            "target_type": "interaction",
+            "target_id": assignment["assignment_id"],
+        },
+        "payload_sha256": object_digest,
+        "previous_event_sha256": None,
+        "metadata": {"record_kind": "facet_assignment"},
+    }
+    event_bytes = canonical_json_bytes(event)
+    event_digest = content_digest(event_bytes)
+    files = port.snapshots[port.head]
+    files[
+        f"memory/v1/objects/sha256/{object_digest.split(':', 1)[1]}.json"
+    ] = object_bytes
+    files["memory/v1/events/future-taxonomy-assignment.json"] = event_bytes
+    catalogue = json.loads(files[CATALOGUE_PATH])
+    catalogue["generation"] = 1
+    catalogue["facet_assignments"] = [object_digest]
+    catalogue["event_head"] = {
+        "sequence": 1,
+        "event_id": "future-taxonomy-assignment",
+        "event_sha256": event_digest,
+    }
+    catalogue["updated_at"] = created_at
+    files[CATALOGUE_PATH] = canonical_json_bytes(catalogue)
+    files[LEDGER_PATH] = canonical_json_bytes({
+        "format": "sfra.memory.event-head.v1",
+        "schema_version": 1,
+        "sequence": 1,
+        "event_id": "future-taxonomy-assignment",
+        "event_sha256": event_digest,
+        "previous_event_sha256": None,
+    })
+
+    with pytest.raises(MemoryAuditError, match="current at its event sequence"):
+        MemoryAuditor(port).audit()
+
+
+
+def test_auditor_verifies_chunked_computation_artifact_payload():
+    port = AuditPort()
+    store = MemoryStore(port)
+    payload = b"artifact-payload-" * 16_000
+    record = {
+        "format": "sfra.computation-artifact.v1",
+        "schema_version": 1,
+        "artifact_kind": "b1_context_pack",
+        "created_at": "2026-12-09T12:00:00Z",
+        "source_binding": {
+            "repository": "yeatu/obsidianGP",
+            "branch": "main",
+            "commit_sha": "a" * 40,
+            "scope": "ГП/",
+        },
+        "producer": {"component": "B1", "version": "1.0"},
+        "payload": {"media_type": "application/vnd.sfra.context-pack+json"},
+    }
+    store.append_artifact_payload(
+        record,
+        payload,
+        event_id="audit-context-pack",
+        actor_type="assistant",
+        actor_id="assistant",
+        created_at="2026-12-09T12:00:00Z",
+    )
+    report = MemoryAuditor(port).audit()
+    assert report["events_verified"] == 1
+    assert report["objects_verified"] == 1
+    assert report["payload_chunks_verified"] == 1

@@ -144,6 +144,29 @@ class GitHubGitDataPort:
             self._tree_cache.popitem(last=False)
         return index
 
+    def list_paths(self, commit_sha: str, prefix: str = MEMORY_ROOT) -> tuple[str, ...]:
+        """List regular files below a fixed memory/v1 prefix at an exact commit."""
+        if (
+            not isinstance(prefix, str)
+            or not prefix.startswith(MEMORY_ROOT)
+            or prefix.startswith("/")
+            or "\\" in prefix
+            or "\x00" in prefix
+            or any(part in {"", ".", ".."} for part in prefix.rstrip("/").split("/"))
+        ):
+            raise ValueError("path listing is restricted to a safe memory/v1 prefix")
+        normalized_prefix = prefix if prefix.endswith("/") else prefix + "/"
+        index = self._tree_index(commit_sha)
+        paths: list[str] = []
+        for path, entry in index.items():
+            if not path.startswith(normalized_prefix):
+                continue
+            if entry.get("type") != "blob" or entry.get("mode") != "100644":
+                raise GitDataError("memory tree contains a non-regular file entry")
+            paths.append(path)
+        return tuple(sorted(paths))
+
+
     def read_file(self, commit_sha: str, path: str) -> bytes | None:
         self._validate_memory_path(path)
         entry = self._tree_index(commit_sha).get(path)

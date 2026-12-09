@@ -1,0 +1,645 @@
+"""Read-only integrity auditor for one exact SFRA memory snapshot."""
+
+from __future__ import annotations
+
+import json
+import re
+from collections.abc import Mapping
+from typing import Any, Protocol
+
+from jsonschema import Draft202012Validator, FormatChecker, SchemaError, ValidationError
+
+from .canonical import canonical_json_bytes, content_digest, logical_record_id
+from .facet_engine import FacetValidationError, validate_facet_assignment, validate_taxonomy
+from .github_gitdata import MEMORY_BRANCH, MEMORY_ROOT, MAX_BLOB_BYTES
+
+_GIT_SHA_RE = re.compile(r"^[0-9a-f]{40}$")
+_SHA256_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
+_EVENT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+_OBJECT_PATH_RE = re.compile(r"^memory/v1/objects/sha256/([0-9a-f]{64})\.json$")
+_TAXONOMY_SNAPSHOT_RE = re.compile(
+    r"^memory/v1/taxonomy/([a-z0-9][a-z0-9._-]*)-v([1-9][0-9]*)-(review|active)-([0-9a-f]{64})\.json$"
+)
+_RECORD_SPECS: dict[str, tuple[str, str, str]] = {
+    "knowledge_record": (
+        "knowledge_records",
+        "knowledge-record.schema.json",
+        "record_id",
+    ),
+    "interaction_record": (
+        "interaction_records",
+        "interaction-record.schema.json",
+        "interaction_id",
+    ),
+    "computation_artifact": (
+        "computation_artifacts",
+        "computation-artifact.schema.json",
+        "artifact_id",
+    ),
+    "facet_assignment": (
+        "facet_assignments",
+        "facet-assignment.schema.json",
+        "assignment_id",
+    ),
+}
+_EVENT_TYPES_BY_KIND = {
+    "knowledge_record": {"knowledge_record_added"},
+    "interaction_record": {"interaction_record_added", "decision_recorded"},
+    "computation_artifact": {"computation_artifact_added"},
+    "facet_assignment": {"facet_assignment_proposed", "facet_assignment_reviewed"},
+}
+_MAX_EVENTS = 20_000
+_MAX_OBJECTS = 50_000
+_MAX_CHUNKS = 50_000
+_MAX_TOTAL_PAYLOAD_BYTES = 20 * 1024 * 1024
+
+
+class MemoryAuditPort(Protocol):
+    def branch_head(self, branch: str = MEMORY_BRANCH) -> str: ...
+    def read_file(self, commit_sha: str, path: str) -> bytes | None: ...
+    def list_paths(self, commit_sha: str, prefix: str = MEMORY_ROOT) -> tuple[str, ...]: ...
+
+
+class MemoryAuditError(RuntimeError):
+    """A memory snapshot failed one or more integrity invariants."""
+
+
+class MemoryAuditor:
+    """Verify catalogue, ledger, events, immutable objects, taxonomy and payload chunks."""
+
+    def __init__(self, port: MemoryAuditPort) -> None:
+        self.port = port
+
+    @staticmethod
+    def _reject_duplicate_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        result: dict[str, Any] = {}
+        for key, value in pairs:
+            if key in result:
+                raise MemoryAuditError("stored JSON contains duplicate object keys")
+            result[key] = value
+        return result
+
+    @classmethod
+    def _json_object(
+        cls,
+        raw: bytes,
+        label: str,
+        *,
+        require_canonical: bool = False,
+    ) -> dict[str, Any]:
+        try:
+            value = json.loads(
+                raw.decode("utf-8", errors="strict"),
+                object_pairs_hook=cls._reject_duplicate_pairs,
+            )
+        except MemoryAuditError:
+            raise
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            raise MemoryAuditError(f"{label} is not valid UTF-8 JSON") from None
+        if not isinstance(value, dict):
+            raise MemoryAuditError(f"{label} must be a JSON object")
+        if require_canonical:
+            try:
+                if canonical_json_bytes(value) != raw:
+                    raise MemoryAuditError(f"{label} is not stored in canonical JSON form")
+            except (TypeError, ValueError):
+                raise MemoryAuditError(f"{label} cannot be represented as canonical JSON") from None
+        return value
+
+    def _read(self, head: str, path: str, label: str) -> bytes:
+        raw = self.port.read_file(head, path)
+        if raw is None:
+            raise MemoryAuditError(f"required {label} is missing")
+        if not isinstance(raw, bytes) or not raw or len(raw) > MAX_BLOB_BYTES:
+            raise MemoryAuditError(f"{label} is empty or exceeds the configured size limit")
+        return raw
+
+    def _read_object(self, head: str, digest: str) -> tuple[dict[str, Any], bytes]:
+        if not isinstance(digest, str) or not _SHA256_RE.fullmatch(digest):
+            raise MemoryAuditError("catalogue or event contains an invalid object digest")
+        path = f"{MEMORY_ROOT}objects/sha256/{digest.split(':', 1)[1]}.json"
+        raw = self._read(head, path, "immutable memory object")
+        if content_digest(raw) != digest:
+            raise MemoryAuditError("immutable memory object digest verification failed")
+        return self._json_object(raw, "immutable memory object", require_canonical=True), raw
+
+    def _load_schema(self, head: str, schema_name: str) -> Draft202012Validator:
+        raw = self._read(head, f"{MEMORY_ROOT}schemas/{schema_name}", "memory schema")
+        schema = self._json_object(raw, f"{schema_name} schema")
+        try:
+            Draft202012Validator.check_schema(schema)
+            return Draft202012Validator(schema, format_checker=FormatChecker())
+        except (SchemaError, TypeError, ValueError):
+            raise MemoryAuditError(f"{schema_name} is not a valid JSON Schema") from None
+
+    @staticmethod
+    def _validate(validator: Draft202012Validator, value: Mapping[str, Any], label: str) -> None:
+        try:
+            validator.validate(value)
+        except (ValidationError, TypeError, ValueError):
+            raise MemoryAuditError(f"{label} failed its versioned schema") from None
+
+    @staticmethod
+    def _taxonomy_path_is_safe(path: Any) -> bool:
+        return (
+            isinstance(path, str)
+            and path.startswith(f"{MEMORY_ROOT}taxonomy/")
+            and not path.startswith("/")
+            and "\\" not in path
+            and "\x00" not in path
+            and all(part not in {"", ".", ".."} for part in path.split("/"))
+        )
+
+    def _load_taxonomy(
+        self,
+        head: str,
+        path: str,
+        expected_digest: str | None,
+        expected_identity: Mapping[str, Any] | None,
+        taxonomy_validator: Draft202012Validator,
+    ) -> tuple[dict[str, Any], str]:
+        if not self._taxonomy_path_is_safe(path):
+            raise MemoryAuditError("taxonomy path escapes the fixed taxonomy root")
+        raw = self._read(head, path, "taxonomy snapshot")
+        digest = content_digest(raw)
+        if expected_digest is not None and digest != expected_digest:
+            raise MemoryAuditError("taxonomy snapshot digest differs from its reference")
+        taxonomy = self._json_object(raw, "taxonomy snapshot")
+        self._validate(taxonomy_validator, taxonomy, "taxonomy snapshot")
+        try:
+            validate_taxonomy(taxonomy)
+        except FacetValidationError:
+            raise MemoryAuditError("taxonomy snapshot failed hierarchy validation") from None
+        if expected_identity is not None and (
+            taxonomy.get("taxonomy_id") != expected_identity.get("taxonomy_id")
+            or taxonomy.get("version") != expected_identity.get("version")
+            or taxonomy.get("status") != expected_identity.get("status")
+        ):
+            raise MemoryAuditError("taxonomy snapshot identity differs from its reference")
+        return taxonomy, digest
+
+    @staticmethod
+    def _check_payload_manifest(
+        record: Mapping[str, Any],
+        *,
+        head: str,
+        port: MemoryAuditPort,
+        namespace: str,
+        expected_media_type: str | None = None,
+    ) -> set[str]:
+        manifest_key = "transcript_payload" if namespace == "interactions" else "payload"
+        manifest = record.get(manifest_key)
+        if not isinstance(manifest, Mapping):
+            if namespace == "interactions":
+                entries = record.get("entries")
+                if not isinstance(entries, list):
+                    raise MemoryAuditError("inline interaction entries are invalid")
+                return set()
+            raise MemoryAuditError("computation artifact payload manifest is missing")
+
+        media_type = manifest.get("media_type")
+        if not isinstance(media_type, str) or not media_type:
+            raise MemoryAuditError("payload media type is invalid")
+        if expected_media_type is not None and media_type != expected_media_type:
+            raise MemoryAuditError("payload media type does not match its record kind")
+        parts = manifest.get("parts")
+        total_size = manifest.get("byte_size")
+        expected_total_digest = manifest.get("sha256")
+        if (
+            not isinstance(parts, list)
+            or not parts
+            or type(total_size) is not int
+            or not 1 <= total_size <= _MAX_TOTAL_PAYLOAD_BYTES
+            or not isinstance(expected_total_digest, str)
+            or not _SHA256_RE.fullmatch(expected_total_digest)
+        ):
+            raise MemoryAuditError("payload manifest is invalid or outside configured bounds")
+
+        expected_prefix = f"{MEMORY_ROOT}{namespace}/chunks/"
+        chunks: list[bytes] = []
+        paths: set[str] = set()
+        for part in parts:
+            if not isinstance(part, Mapping):
+                raise MemoryAuditError("payload chunk descriptor is invalid")
+            digest = part.get("sha256")
+            path = part.get("path")
+            byte_size = part.get("byte_size")
+            if not isinstance(digest, str) or not _SHA256_RE.fullmatch(digest):
+                raise MemoryAuditError("payload chunk digest is invalid")
+            expected_path = f"{expected_prefix}{digest.split(':', 1)[1]}.bin"
+            if path != expected_path or type(byte_size) is not int or not 1 <= byte_size <= MAX_BLOB_BYTES:
+                raise MemoryAuditError("payload chunk path or size is invalid")
+            chunk = port.read_file(head, expected_path)
+            if chunk is None or len(chunk) != byte_size or content_digest(chunk) != digest:
+                raise MemoryAuditError("payload chunk integrity verification failed")
+            chunks.append(chunk)
+            paths.add(expected_path)
+        combined_size = sum(len(chunk) for chunk in chunks)
+        combined = b"".join(chunks)
+        if (
+            combined_size != total_size
+            or len(combined) != total_size
+            or content_digest(combined) != expected_total_digest
+        ):
+            raise MemoryAuditError("complete payload digest or size verification failed")
+        if namespace == "interactions":
+            try:
+                entries = json.loads(
+                    combined.decode("utf-8", errors="strict"),
+                    object_pairs_hook=MemoryAuditor._reject_duplicate_pairs,
+                )
+            except MemoryAuditError:
+                raise
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                raise MemoryAuditError("chunked interaction transcript is not valid UTF-8 JSON") from None
+            if (
+                not isinstance(entries, list)
+                or any(not isinstance(item, dict) for item in entries)
+                or canonical_json_bytes(entries) != combined
+            ):
+                raise MemoryAuditError("chunked interaction transcript is not a canonical array of entry objects")
+        return paths
+
+    def audit(self, commit_sha: str | None = None) -> dict[str, Any]:
+        """Audit one immutable memory commit and return a deterministic summary."""
+        head = commit_sha or self.port.branch_head(MEMORY_BRANCH)
+        if not isinstance(head, str) or not _GIT_SHA_RE.fullmatch(head):
+            raise MemoryAuditError("memory commit SHA is invalid")
+
+        try:
+            paths = tuple(self.port.list_paths(head, MEMORY_ROOT))
+        except (AttributeError, TypeError, ValueError):
+            raise MemoryAuditError("Git-data port cannot enumerate the exact memory snapshot") from None
+        if len(paths) != len(set(paths)):
+            raise MemoryAuditError("memory tree contains duplicate paths")
+        if any(not isinstance(path, str) or not path.startswith(MEMORY_ROOT) for path in paths):
+            raise MemoryAuditError("memory tree returned a path outside memory/v1")
+        path_set = set(paths)
+
+        catalogue_path = f"{MEMORY_ROOT}catalogue/current.json"
+        ledger_path = f"{MEMORY_ROOT}ledger/HEAD.json"
+        catalogue_raw = self._read(head, catalogue_path, "memory catalogue")
+        ledger_raw = self._read(head, ledger_path, "event ledger head")
+        catalogue = self._json_object(catalogue_raw, "memory catalogue")
+        ledger = self._json_object(ledger_raw, "event ledger head")
+
+        catalogue_validator = self._load_schema(head, "catalogue.schema.json")
+        event_validator = self._load_schema(head, "event.schema.json")
+        taxonomy_validator = self._load_schema(head, "facet-taxonomy.schema.json")
+        record_validators = {
+            kind: self._load_schema(head, spec[1])
+            for kind, spec in _RECORD_SPECS.items()
+        }
+        self._validate(catalogue_validator, catalogue, "memory catalogue")
+
+        if catalogue.get("branch") != MEMORY_BRANCH or catalogue.get("root") != "memory/v1":
+            raise MemoryAuditError("catalogue branch/root identity mismatch")
+        if ledger.get("format") != "sfra.memory.event-head.v1" or ledger.get("schema_version") != 1:
+            raise MemoryAuditError("event ledger head format/version is invalid")
+        source_snapshots = catalogue.get("source_snapshots")
+        if not isinstance(source_snapshots, list):
+            raise MemoryAuditError("catalogue source_snapshots must be an array")
+        for source in source_snapshots:
+            if not isinstance(source, Mapping) or (
+                source.get("repository") != "yeatu/obsidianGP"
+                or source.get("branch") != "main"
+                or source.get("scope") != "ГП/"
+                or not isinstance(source.get("commit_sha"), str)
+                or not _GIT_SHA_RE.fullmatch(source["commit_sha"])
+            ):
+                raise MemoryAuditError("catalogue source snapshot is outside the approved main:ГП scope")
+        generation = catalogue.get("generation")
+        sequence = ledger.get("sequence")
+        if type(generation) is not int or type(sequence) is not int or generation != sequence or sequence < 0:
+            raise MemoryAuditError("catalogue generation and event sequence diverged")
+
+        taxonomy_ref = catalogue.get("taxonomy")
+        if not isinstance(taxonomy_ref, Mapping):
+            raise MemoryAuditError("catalogue taxonomy pointer is invalid")
+        taxonomy_path = taxonomy_ref.get("path")
+        if not self._taxonomy_path_is_safe(taxonomy_path):
+            raise MemoryAuditError("catalogue taxonomy pointer leaves the taxonomy root")
+        current_taxonomy, current_taxonomy_digest = self._load_taxonomy(
+            head,
+            taxonomy_path,
+            taxonomy_ref.get("sha256"),
+            taxonomy_ref,
+            taxonomy_validator,
+        )
+        initial_taxonomy_path = f"{MEMORY_ROOT}taxonomy/core-v1.json"
+        initial_taxonomy, initial_taxonomy_digest = self._load_taxonomy(
+            head,
+            initial_taxonomy_path,
+            None,
+            {"taxonomy_id": "sfra.core", "version": 1, "status": "draft"},
+            taxonomy_validator,
+        )
+        timeline_taxonomy = initial_taxonomy
+        timeline_taxonomy_digest = initial_taxonomy_digest
+        timeline_taxonomy_path = initial_taxonomy_path
+        prior_facet_assignments: list[Mapping[str, Any]] = []
+
+        event_prefix = f"{MEMORY_ROOT}events/"
+        event_paths = sorted(path for path in paths if path.startswith(event_prefix))
+        if len(event_paths) > _MAX_EVENTS:
+            raise MemoryAuditError("event ledger exceeds the bounded audit limit")
+        object_prefix = f"{MEMORY_ROOT}objects/sha256/"
+        object_paths = sorted(path for path in paths if path.startswith(object_prefix))
+        if len(object_paths) > _MAX_OBJECTS:
+            raise MemoryAuditError("immutable object catalogue exceeds the bounded audit limit")
+
+        events: list[tuple[int, str, dict[str, Any], bytes]] = []
+        event_ids: set[str] = set()
+        event_digests: dict[str, dict[str, Any]] = {}
+        for path in event_paths:
+            relative_name = path[len(event_prefix):]
+            if "/" in relative_name or not relative_name.endswith(".json"):
+                raise MemoryAuditError("event path is outside the fixed event namespace")
+            event_id = relative_name[:-5]
+            if not _EVENT_ID_RE.fullmatch(event_id):
+                raise MemoryAuditError("event filename contains an invalid event ID")
+            if event_id in event_ids:
+                raise MemoryAuditError("event IDs are not unique")
+            event_ids.add(event_id)
+            raw = self._read(head, path, "memory event")
+            event = self._json_object(raw, "memory event", require_canonical=True)
+            self._validate(event_validator, event, "memory event")
+            if event.get("event_id") != event_id:
+                raise MemoryAuditError("event ID differs from its immutable filename")
+            event_sha = content_digest(raw)
+            event_sequence = event.get("sequence")
+            if type(event_sequence) is not int or event_sequence < 1:
+                raise MemoryAuditError("event sequence number is invalid")
+            if event_sha in event_digests:
+                raise MemoryAuditError("two event files have the same physical digest")
+            event_digests[event_sha] = event
+            events.append((event_sequence, event_id, event, raw))
+
+        events.sort(key=lambda item: item[0])
+        if len(events) != sequence:
+            raise MemoryAuditError("event file count does not equal the committed ledger sequence")
+        if sequence == 0:
+            if event_paths:
+                raise MemoryAuditError("empty ledger contains uncommitted event files")
+            if any(ledger.get(key) is not None for key in ("event_id", "event_sha256", "previous_event_sha256")):
+                raise MemoryAuditError("empty event ledger has non-empty head fields")
+            if catalogue.get("event_head") is not None or catalogue.get("updated_at") is not None:
+                raise MemoryAuditError("empty catalogue has a non-empty event head or timestamp")
+        else:
+            previous_digest: str | None = None
+            for expected_sequence, (observed_sequence, event_id, event, _raw) in enumerate(events, start=1):
+                if observed_sequence != expected_sequence:
+                    raise MemoryAuditError("event sequence contains a gap or duplicate")
+                if event.get("previous_event_sha256") != previous_digest:
+                    raise MemoryAuditError("event hash chain has a broken previous-event reference")
+                previous_digest = content_digest(_raw)
+            last_sequence, last_event_id, last_event, last_raw = events[-1]
+            last_digest = content_digest(last_raw)
+            if (
+                ledger.get("event_id") != last_event_id
+                or ledger.get("event_sha256") != last_digest
+                or ledger.get("previous_event_sha256") != last_event.get("previous_event_sha256")
+            ):
+                raise MemoryAuditError("ledger HEAD does not match the final event")
+            catalogue_head = catalogue.get("event_head")
+            expected_head = {
+                "sequence": last_sequence,
+                "event_id": last_event_id,
+                "event_sha256": last_digest,
+            }
+            if catalogue_head != expected_head:
+                raise MemoryAuditError("catalogue event head does not match ledger HEAD")
+            if catalogue.get("updated_at") != last_event.get("created_at"):
+                raise MemoryAuditError("catalogue updated_at does not match the final event timestamp")
+
+        taxonomy_snapshot_paths = {initial_taxonomy_path}
+        taxonomy_history_count = 1
+        expected_by_kind: dict[str, set[str]] = {kind: set() for kind in _RECORD_SPECS}
+        expected_object_paths: set[str] = set()
+        expected_chunk_paths: dict[str, set[str]] = {
+            "interactions": set(),
+            "artifacts": set(),
+        }
+        verified_objects = 0
+        verified_chunks = 0
+
+        for _event_sequence, _event_id, event, _event_raw in events:
+            event_type = event["event_type"]
+            payload_digest = event["payload_sha256"]
+            target = event.get("target")
+            metadata = event.get("metadata", {})
+            if not isinstance(target, Mapping) or not isinstance(metadata, Mapping):
+                raise MemoryAuditError("event target or metadata is invalid")
+
+            if event_type in {"facet_taxonomy_proposed", "facet_taxonomy_activated"}:
+                taxonomy_id = metadata.get("taxonomy_id")
+                version = metadata.get("version")
+                status = "review" if event_type == "facet_taxonomy_proposed" else "active"
+                snapshot_path = metadata.get("taxonomy_path")
+                match = _TAXONOMY_SNAPSHOT_RE.fullmatch(snapshot_path) if isinstance(snapshot_path, str) else None
+                if (
+                    not isinstance(taxonomy_id, str)
+                    or type(version) is not int
+                    or version < 1
+                    or match is None
+                    or match.group(1) != taxonomy_id
+                    or int(match.group(2)) != version
+                    or match.group(3) != status
+                    or match.group(4) != payload_digest.split(":", 1)[1]
+                ):
+                    raise MemoryAuditError("taxonomy event metadata does not bind its canonical snapshot path")
+                snapshot, snapshot_digest = self._load_taxonomy(
+                    head,
+                    snapshot_path,
+                    payload_digest,
+                    {"taxonomy_id": taxonomy_id, "version": version, "status": status},
+                    taxonomy_validator,
+                )
+                if snapshot_digest != payload_digest:
+                    raise MemoryAuditError("taxonomy event payload digest mismatch")
+                if target.get("target_type") != "facet_taxonomy" or target.get("target_id") != f"{taxonomy_id}@v{version}":
+                    raise MemoryAuditError("taxonomy event target does not match its version")
+                if event_type == "facet_taxonomy_proposed":
+                    parent = snapshot.get("parent_taxonomy")
+                    actor = event.get("actor")
+                    if (
+                        not isinstance(actor, Mapping)
+                        or actor.get("actor_type") != "user"
+                        or not isinstance(actor.get("actor_id"), str)
+                        or not actor.get("actor_id")
+                        or snapshot.get("created_at") != event.get("created_at")
+                        or snapshot.get("review") is not None
+                        or not isinstance(parent, Mapping)
+                        or timeline_taxonomy.get("status") not in {"draft", "active"}
+                        or taxonomy_id != timeline_taxonomy.get("taxonomy_id")
+                        or version != timeline_taxonomy.get("version") + 1
+                        or parent.get("taxonomy_id") != timeline_taxonomy.get("taxonomy_id")
+                        or parent.get("version") != timeline_taxonomy.get("version")
+                        or parent.get("sha256") != timeline_taxonomy_digest
+                    ):
+                        raise MemoryAuditError("taxonomy proposal does not extend the exact preceding taxonomy snapshot")
+                else:
+                    prior_parent = timeline_taxonomy.get("parent_taxonomy")
+                    new_parent = snapshot.get("parent_taxonomy")
+                    review = snapshot.get("review")
+                    actor = event.get("actor")
+                    if (
+                        not isinstance(actor, Mapping)
+                        or actor.get("actor_type") != "user"
+                        or actor.get("actor_id") != metadata.get("reviewer")
+                        or review.get("reviewed_at") != event.get("created_at")
+                        or timeline_taxonomy.get("status") != "review"
+                        or taxonomy_id != timeline_taxonomy.get("taxonomy_id")
+                        or version != timeline_taxonomy.get("version")
+                        or not isinstance(review, Mapping)
+                        or not isinstance(prior_parent, Mapping)
+                        or not isinstance(new_parent, Mapping)
+                        or dict(prior_parent) != dict(new_parent)
+                        or review.get("reviewer") != metadata.get("reviewer")
+                        or review.get("reviewed_at") != metadata.get("reviewed_at")
+                        or review.get("outcome") != "approved"
+                    ):
+                        raise MemoryAuditError("taxonomy activation does not review the exact preceding review snapshot")
+                timeline_taxonomy = snapshot
+                timeline_taxonomy_digest = snapshot_digest
+                timeline_taxonomy_path = snapshot_path
+                taxonomy_snapshot_paths.add(snapshot_path)
+                taxonomy_history_count += 1
+                continue
+
+            record_kind = metadata.get("record_kind")
+            if record_kind not in _RECORD_SPECS:
+                raise MemoryAuditError("event record_kind is missing or unsupported")
+            if event_type not in _EVENT_TYPES_BY_KIND[record_kind]:
+                raise MemoryAuditError("event type is inconsistent with its record kind")
+            catalogue_key, _schema_name, id_field = _RECORD_SPECS[record_kind]
+            record, raw_record = self._read_object(head, payload_digest)
+            self._validate(record_validators[record_kind], record, record_kind)
+            if record.get("format") != {
+                "knowledge_record": "sfra.knowledge-record.v1",
+                "interaction_record": "sfra.interaction-record.v1",
+                "computation_artifact": "sfra.computation-artifact.v1",
+                "facet_assignment": "sfra.facet-assignment.v1",
+            }[record_kind]:
+                raise MemoryAuditError("event payload record format differs from its record kind")
+            logical_id = logical_record_id(record, id_field)
+            if record.get(id_field) != logical_id or target.get("target_id") != logical_id:
+                raise MemoryAuditError("record logical identity does not match its event target")
+            expected_by_kind[record_kind].add(payload_digest)
+            expected_object_paths.add(
+                f"{object_prefix}{payload_digest.split(':', 1)[1]}.json"
+            )
+            verified_objects += 1
+
+            if record_kind == "facet_assignment":
+                taxonomy_ref_for_assignment = record.get("taxonomy")
+                if (
+                    not isinstance(taxonomy_ref_for_assignment, Mapping)
+                    or taxonomy_ref_for_assignment.get("taxonomy_id") != timeline_taxonomy.get("taxonomy_id")
+                    or taxonomy_ref_for_assignment.get("version") != timeline_taxonomy.get("version")
+                    or (
+                        taxonomy_ref_for_assignment.get("taxonomy_sha256") is not None
+                        and taxonomy_ref_for_assignment.get("taxonomy_sha256") != timeline_taxonomy_digest
+                    )
+                ):
+                    raise MemoryAuditError("facet assignment does not reference the taxonomy current at its event sequence")
+                try:
+                    validate_facet_assignment(
+                        record,
+                        timeline_taxonomy,
+                        existing_assignments=prior_facet_assignments,
+                    )
+                except FacetValidationError:
+                    raise MemoryAuditError("facet assignment failed exact-version taxonomy validation") from None
+                prior_facet_assignments.append(record)
+
+            if record_kind == "interaction_record":
+                chunk_paths = self._check_payload_manifest(
+                    record,
+                    head=head,
+                    port=self.port,
+                    namespace="interactions",
+                    expected_media_type="application/vnd.sfra.interaction-entries+json",
+                )
+                expected_chunk_paths["interactions"].update(chunk_paths)
+            elif record_kind == "computation_artifact":
+                source_binding = record.get("source_binding")
+                if not isinstance(source_binding, Mapping) or (
+                    source_binding.get("repository") != "yeatu/obsidianGP"
+                    or source_binding.get("branch") != "main"
+                    or source_binding.get("scope") != "ГП/"
+                    or not isinstance(source_binding.get("commit_sha"), str)
+                    or not _GIT_SHA_RE.fullmatch(source_binding["commit_sha"])
+                ):
+                    raise MemoryAuditError("computation artifact source binding is outside the approved main:ГП scope")
+                chunk_paths = self._check_payload_manifest(
+                    record,
+                    head=head,
+                    port=self.port,
+                    namespace="artifacts",
+                )
+                expected_chunk_paths["artifacts"].update(chunk_paths)
+
+        taxonomy_directory_paths = {
+            path for path in paths if path.startswith(f"{MEMORY_ROOT}taxonomy/")
+        }
+        if taxonomy_directory_paths != taxonomy_snapshot_paths:
+            raise MemoryAuditError("taxonomy directory contains an orphan or unreferenced snapshot")
+        expected_object_paths_from_catalogue: set[str] = set()
+        for kind, (catalogue_key, _schema_name, _id_field) in _RECORD_SPECS.items():
+            refs = catalogue.get(catalogue_key)
+            if not isinstance(refs, list) or len(refs) != len(set(refs)):
+                raise MemoryAuditError(f"catalogue {catalogue_key} is invalid or contains duplicates")
+            if set(refs) != expected_by_kind[kind]:
+                raise MemoryAuditError(f"catalogue {catalogue_key} differs from the append-only event ledger")
+            for digest in refs:
+                if not isinstance(digest, str) or not _SHA256_RE.fullmatch(digest):
+                    raise MemoryAuditError(f"catalogue {catalogue_key} contains an invalid digest")
+                expected_object_paths_from_catalogue.add(
+                    f"{object_prefix}{digest.split(':', 1)[1]}.json"
+                )
+        if expected_object_paths_from_catalogue != set(object_paths):
+            raise MemoryAuditError("object directory contains an orphan or unreferenced immutable object")
+        if expected_object_paths != expected_object_paths_from_catalogue:
+            raise MemoryAuditError("event payload references and catalogue object references differ")
+
+        for namespace, expected_paths in expected_chunk_paths.items():
+            prefix = f"{MEMORY_ROOT}{namespace}/chunks/"
+            actual_paths = {path for path in paths if path.startswith(prefix)}
+            if actual_paths != expected_paths:
+                raise MemoryAuditError(f"{namespace} chunk directory contains orphan or missing chunks")
+            if len(actual_paths) > _MAX_CHUNKS:
+                raise MemoryAuditError("memory payload chunk count exceeds the bounded audit limit")
+            verified_chunks += len(actual_paths)
+
+        taxonomy_pointer = catalogue["taxonomy"]
+        if (
+            taxonomy_pointer.get("taxonomy_id") != timeline_taxonomy.get("taxonomy_id")
+            or taxonomy_pointer.get("version") != timeline_taxonomy.get("version")
+            or taxonomy_pointer.get("status") != timeline_taxonomy.get("status")
+            or taxonomy_pointer.get("path") != timeline_taxonomy_path
+            or (
+                taxonomy_pointer.get("sha256") is not None
+                and taxonomy_pointer.get("sha256") != timeline_taxonomy_digest
+            )
+            or current_taxonomy_digest != timeline_taxonomy_digest
+        ):
+            raise MemoryAuditError("catalogue taxonomy pointer does not match the final taxonomy event state")
+
+        return {
+            "format": "sfra.memory.audit-report.v1",
+            "branch": MEMORY_BRANCH,
+            "commit_sha": head,
+            "generation": generation,
+            "events_verified": len(events),
+            "objects_verified": len(expected_object_paths_from_catalogue),
+            "payload_chunks_verified": verified_chunks,
+            "taxonomy_snapshots_verified": taxonomy_history_count,
+            "current_taxonomy": {
+                "taxonomy_id": current_taxonomy["taxonomy_id"],
+                "version": current_taxonomy["version"],
+                "status": current_taxonomy["status"],
+                "sha256": current_taxonomy_digest,
+            },
+            "empty_bootstrap": generation == 0 and not expected_object_paths_from_catalogue,
+        }

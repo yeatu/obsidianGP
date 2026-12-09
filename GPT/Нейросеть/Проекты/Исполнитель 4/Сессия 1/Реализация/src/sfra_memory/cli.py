@@ -9,6 +9,7 @@ import sys
 
 from .github_gitdata import GitDataError, GitHubGitDataPort
 from .store import MemoryStore, MemoryStoreError
+from .auditor import MemoryAuditError, MemoryAuditor
 from .write_request import MemoryWriteRequestError, process_write_request
 
 
@@ -20,6 +21,10 @@ def _parser() -> argparse.ArgumentParser:
     consume.add_argument("--inbox-root", required=True)
     consume.add_argument("--repository", required=True)
     consume.add_argument("--authenticated-actor", required=True)
+
+    audit = commands.add_parser("audit", help="verify one exact sfra-memory snapshot")
+    audit.add_argument("--repository", required=True)
+    audit.add_argument("--commit-sha")
     return parser
 
 
@@ -27,8 +32,22 @@ def main(argv: list[str] | None = None) -> int:
     args = _parser().parse_args(argv)
     token = os.environ.get("GITHUB_TOKEN", "")
     if not token:
-        print("SFRA_MEMORY_WRITE_CONFIGURATION_ERROR", file=sys.stderr)
+        print("SFRA_MEMORY_CONFIGURATION_ERROR", file=sys.stderr)
         return 2
+    if args.repository != "yeatu/obsidianGP":
+        print("SFRA_MEMORY_REPOSITORY_REJECTED", file=sys.stderr)
+        return 2
+
+    if args.command == "audit":
+        try:
+            port = GitHubGitDataPort(args.repository, token)
+            report = MemoryAuditor(port).audit(args.commit_sha)
+        except (MemoryAuditError, GitDataError, OSError, ValueError):
+            print("SFRA_MEMORY_AUDIT_FAILED", file=sys.stderr)
+            return 1
+        print(json.dumps(report, sort_keys=True))
+        return 0
+
     try:
         port = GitHubGitDataPort(args.repository, token)
         store = MemoryStore(port)

@@ -220,3 +220,26 @@ def test_gitdata_tree_cache_is_bounded_to_four_exact_commits(monkeypatch):
         assert port.read_file(commit_sha, "memory/v1/absent.json") is None
     assert len(port._tree_cache) == 4
     assert f"{20:040x}" not in port._tree_cache
+
+
+
+def test_gitdata_list_paths_is_exact_prefix_scoped_and_sorted(monkeypatch):
+    fake = FakeGitHubApi()
+    port = make_port(monkeypatch, fake)
+    fake.trees[fake.initial_tree].update({
+        "memory/v1/z.json": "5" * 40,
+        "memory/v1/a.json": "6" * 40,
+        "README.md": "7" * 40,
+    })
+    fake.blobs["5" * 40] = b"z"
+    fake.blobs["6" * 40] = b"a"
+    fake.blobs["7" * 40] = b"readme"
+
+    assert port.list_paths(fake.branch_head, "memory/v1/") == (
+        "memory/v1/a.json",
+        "memory/v1/z.json",
+    )
+    with pytest.raises(ValueError):
+        port.list_paths(fake.branch_head, "main/")
+    with pytest.raises(ValueError):
+        port.list_paths(fake.branch_head, "memory/v1/../")
