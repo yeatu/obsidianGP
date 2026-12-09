@@ -1,3 +1,5 @@
+import pytest
+
 from sfra_memory.facet_engine import (
     FacetValidationError,
     facet_descendants,
