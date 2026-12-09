@@ -13,6 +13,7 @@ This package is the first GitHub Git-data adapter for the repository-backed memo
 - Hierarchical taxonomy/assignment validation and explicit facet filtering that defaults to confirmed assignments only.
 - Immutable taxonomy proposal and reviewed activation snapshots, with exact parent digests and an append-only transition event history.
 - Cross-session interaction restoration and immutable, chunked computation artifacts.
+- Public E1/E3 snapshot bundle and B1 Context Pack bridges with exact `main:ГП/` and CloudSnapshotRef v2 binding.
 - Fixed branch/path allowlists and a bounded JSON object size.
 
 ## Store protocol
@@ -37,6 +38,12 @@ Taxonomy structure is checked for duplicate IDs, unresolved parents, cycles and 
 ## Separate write path
 
 A dedicated GitHub Actions writer consumes immutable requests from the `sfra-memory-inbox` branch and appends validated records to `sfra-memory`. The writer is owner-push gated, serialized, default-off behind `SFRA_MEMORY_WRITER_ENABLED=1`, and has a separate `contents: write` job permission. The W1 retrieval worker remains read-only. Inbox requests use `inbox/v1/requests/<request-id>.json` with optional SHA-256-addressed payloads under `inbox/v1/payloads/`. The consumer validates exact request schema, actor identity, path, byte size and content hash before invoking the memory store. Duplicate JSON keys and high-confidence credential material are rejected. Inbox items are append-only and request IDs are idempotency keys.
+
+## E1/E3 and B1 integration bridge
+
+The optional bridge imports the public E3 `verify_prepared_cloud_snapshot_bundle()` and public B1 `validate_context_pack()` only when those adapter methods are called. A prepared E1 bundle is persisted as two immutable GitHub memory objects (source ZIP and index ZIP); only after both idempotent writes succeed is the public E3 `CloudSnapshotRefV2` built with exact memory object paths and immutable artifact-manifest IDs. B1 Context Packs are accepted only when they pass the public B1 validator and their supplied E3 v2 snapshot ref pins the same exact Git source commit. The complete Context Pack payload is preserved, and Included, Deferred, Known, Version Changes and Parallel Sources contribute exact Node ID + Content Hash pairs to the artifact manifest.
+
+The bridge is optional and does not install, invoke or dispatch the W1 worker. It does not read the real Vault itself; the E1 bundle must already have been prepared and verified by the public E3 contract from a source snapshot pinned to `main` and scope `ГП/`.
 
 ## Boundaries
 

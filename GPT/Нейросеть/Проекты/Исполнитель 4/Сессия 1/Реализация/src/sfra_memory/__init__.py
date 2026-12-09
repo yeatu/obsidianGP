@@ -11,6 +11,12 @@ from .facet_engine import (
 )
 from .store import AppendResult, IdempotencyConflict, MemoryStore, MemoryStoreError
 from .reader import MemoryReadError, MemoryReader
+from .artifact_bridge import (
+    ArtifactBridgeError,
+    PersistedE1SnapshotBundle,
+    persist_b1_context_pack,
+    persist_prepared_e1_snapshot_bundle,
+)
 from .write_request import MemoryWriteRequestError, process_write_request
 
 __all__ = [
@@ -28,6 +34,10 @@ __all__ = [
     "MemoryStoreError",
     "MemoryReader",
     "MemoryReadError",
+    "ArtifactBridgeError",
+    "PersistedE1SnapshotBundle",
+    "persist_b1_context_pack",
+    "persist_prepared_e1_snapshot_bundle",
     "MemoryWriteRequestError",
     "process_write_request",
     "canonical_json_bytes",
