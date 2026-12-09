@@ -15,6 +15,9 @@ from .facet_engine import FacetValidationError, validate_facet_assignment
 from .github_gitdata import BranchConflict, MEMORY_BRANCH, MEMORY_ROOT, MAX_BLOB_BYTES
 
 _MAX_RETRIES = 4
+_ARTIFACT_CHUNK_BYTES = 480 * 1024
+_MAX_ARTIFACT_BYTES = 20 * 1024 * 1024
+_MAX_INLINE_INTERACTION_BYTES = 240 * 1024
 _EVENT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 _ID_FIELDS = {
     "knowledge_record": ("record_id", "knowledge-record.schema.json", "knowledge_records", "knowledge_record_added"),
@@ -133,6 +136,116 @@ class MemoryStore:
         except FacetValidationError:
             raise MemorySchemaError("facet assignment does not match the current taxonomy") from None
 
+
+
+    def append_interaction_record(
+        self,
+        record: Mapping[str, Any],
+        *,
+        event_id: str,
+        actor_type: str,
+        actor_id: str,
+        created_at: str,
+    ) -> AppendResult:
+        """Persist an interaction, externalizing large full transcripts into immutable chunks."""
+        interaction = dict(record)
+        entries = interaction.get("entries")
+        if not isinstance(entries, list):
+            raise ValueError("interaction entries must be a list")
+        entries_bytes = canonical_json_bytes(entries)
+        if len(entries_bytes) > _MAX_ARTIFACT_BYTES:
+            raise MemoryStoreError("interaction transcript exceeds the configured total size limit")
+
+        extra_objects: dict[str, bytes] = {}
+        if len(entries_bytes) > _MAX_INLINE_INTERACTION_BYTES:
+            parts: list[dict[str, Any]] = []
+            for offset in range(0, len(entries_bytes), _ARTIFACT_CHUNK_BYTES):
+                chunk = entries_bytes[offset : offset + _ARTIFACT_CHUNK_BYTES]
+                chunk_digest = content_digest(chunk)
+                chunk_path = (
+                    f"{MEMORY_ROOT}interactions/chunks/{chunk_digest.split(':', 1)[1]}.bin"
+                )
+                extra_objects[chunk_path] = chunk
+                parts.append({
+                    "path": chunk_path,
+                    "sha256": chunk_digest,
+                    "byte_size": len(chunk),
+                })
+            interaction["entries"] = []
+            interaction["transcript_payload"] = {
+                "media_type": "application/vnd.sfra.interaction-entries+json",
+                "sha256": content_digest(entries_bytes),
+                "byte_size": len(entries_bytes),
+                "parts": parts,
+            }
+
+        return self.append_record(
+            interaction,
+            record_kind="interaction_record",
+            event_id=event_id,
+            actor_type=actor_type,
+            actor_id=actor_id,
+            created_at=created_at,
+            target_type="interaction",
+            additional_objects=extra_objects,
+        )
+
+    def append_artifact_payload(
+        self,
+        record: Mapping[str, Any],
+        payload: bytes,
+        *,
+        event_id: str,
+        actor_type: str,
+        actor_id: str,
+        created_at: str,
+    ) -> AppendResult:
+        """Persist an artifact manifest and immutable payload chunks atomically."""
+        if not isinstance(payload, bytes) or not payload:
+            raise ValueError("artifact payload must be non-empty bytes")
+        if len(payload) > _MAX_ARTIFACT_BYTES:
+            raise MemoryStoreError("artifact payload exceeds the configured total size limit")
+
+        artifact = dict(record)
+        payload_meta = artifact.get("payload")
+        if not isinstance(payload_meta, Mapping):
+            raise ValueError("artifact payload metadata must be an object")
+        media_type = payload_meta.get("media_type")
+        if not isinstance(media_type, str) or not media_type:
+            raise ValueError("artifact media_type is required")
+
+        parts: list[dict[str, Any]] = []
+        extra_objects: dict[str, bytes] = {}
+        for offset in range(0, len(payload), _ARTIFACT_CHUNK_BYTES):
+            chunk = payload[offset : offset + _ARTIFACT_CHUNK_BYTES]
+            chunk_digest = content_digest(chunk)
+            chunk_path = (
+                f"{MEMORY_ROOT}artifacts/chunks/{chunk_digest.split(':', 1)[1]}.bin"
+            )
+            extra_objects[chunk_path] = chunk
+            parts.append({
+                "path": chunk_path,
+                "sha256": chunk_digest,
+                "byte_size": len(chunk),
+            })
+
+        artifact["payload"] = {
+            "media_type": media_type,
+            "sha256": content_digest(payload),
+            "byte_size": len(payload),
+            "parts": parts,
+        }
+        return self.append_record(
+            artifact,
+            record_kind="computation_artifact",
+            event_id=event_id,
+            actor_type=actor_type,
+            actor_id=actor_id,
+            created_at=created_at,
+            target_type="artifact",
+            additional_objects=extra_objects,
+        )
+
     @staticmethod
     def _parse_time(value: Any) -> datetime:
         if not isinstance(value, str):
@@ -155,6 +268,7 @@ class MemoryStore:
         actor_id: str,
         created_at: str,
         target_type: str,
+        additional_objects: Mapping[str, bytes] | None = None,
     ) -> AppendResult:
         if record_kind not in _ID_FIELDS:
             raise ValueError("unsupported record_kind")
@@ -172,10 +286,13 @@ class MemoryStore:
                 if record.get("state") == "proposed"
                 else "facet_assignment_reviewed"
             )
-        elif record_kind == "interaction_record" and any(
-            item.get("entry_type") == "decision"
-            for item in (record.get("entries") or [])
-            if isinstance(item, dict)
+        elif record_kind == "interaction_record" and (
+            bool(record.get("decisions"))
+            or any(
+                item.get("entry_type") == "decision"
+                for item in (record.get("entries") or [])
+                if isinstance(item, dict)
+            )
         ):
             event_type = "decision_recorded"
         else:
@@ -195,10 +312,32 @@ class MemoryStore:
         object_sha = content_digest(object_bytes)
         object_path = f"{MEMORY_ROOT}objects/sha256/{object_sha.split(':', 1)[1]}.json"
         event_path = f"{MEMORY_ROOT}events/{event_id}.json"
+        extra_objects = dict(additional_objects or {})
+        for extra_path, extra_payload in extra_objects.items():
+            if not isinstance(extra_path, str) or not re.fullmatch(
+                r"memory/v1/(?:artifacts|interactions)/chunks/[0-9a-f]{64}\.bin", extra_path
+            ):
+                raise ValueError("additional objects are restricted to content-addressed memory chunks")
+            if not isinstance(extra_payload, bytes) or not extra_payload or len(extra_payload) > MAX_BLOB_BYTES:
+                raise ValueError("artifact chunks must be non-empty bounded byte strings")
+            chunk_namespace = (
+                "interactions"
+                if extra_path.startswith("memory/v1/interactions/chunks/")
+                else "artifacts"
+            )
+            expected_chunk_path = (
+                f"memory/v1/{chunk_namespace}/chunks/{content_digest(extra_payload).split(':', 1)[1]}.bin"
+            )
+            if extra_path != expected_chunk_path:
+                raise ValueError("artifact chunk path does not match its SHA-256 content identity")
 
         for _attempt in range(self.max_retries):
             head = self.port.branch_head(MEMORY_BRANCH)
             self._schema_validate(head, schema_name, supplied)
+            for extra_path, extra_payload in extra_objects.items():
+                observed_extra = self.port.read_file(head, extra_path)
+                if observed_extra is not None and observed_extra != extra_payload:
+                    raise MemoryStoreError("content-addressed artifact chunk collision")
 
             prior_event = self.port.read_file(head, event_path)
             if prior_event is not None:
@@ -208,6 +347,9 @@ class MemoryStore:
                 observed_object = self.port.read_file(head, object_path)
                 if observed_object != object_bytes:
                     raise MemoryStoreError("idempotent event points to a missing or inconsistent object")
+                for extra_path, extra_payload in extra_objects.items():
+                    if self.port.read_file(head, extra_path) != extra_payload:
+                        raise MemoryStoreError("idempotent artifact event points to a missing or inconsistent chunk")
                 return AppendResult(
                     branch=MEMORY_BRANCH,
                     commit_sha=head,
@@ -275,12 +417,13 @@ class MemoryStore:
             }
             catalogue["updated_at"] = created_at
 
-            updates = {
+            updates = dict(extra_objects)
+            updates.update({
                 object_path: object_bytes,
                 event_path: event_bytes,
                 ledger_path: canonical_json_bytes(head_data),
                 catalogue_path: canonical_json_bytes(catalogue),
-            }
+            })
             try:
                 commit_sha = self.port.commit_files(
                     updates,

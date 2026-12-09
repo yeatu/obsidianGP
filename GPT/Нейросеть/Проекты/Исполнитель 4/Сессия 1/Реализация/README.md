@@ -11,6 +11,7 @@ This package is the first GitHub Git-data adapter for the repository-backed memo
 - Exact-commit read-back verification.
 - Non-force branch advancement. A racing writer cannot overwrite another writer's commit.
 - Hierarchical taxonomy/assignment validation and explicit facet filtering that defaults to confirmed assignments only.
+- Cross-session interaction restoration and immutable, chunked computation artifacts.
 - Fixed branch/path allowlists and a bounded JSON object size.
 
 ## Store protocol
@@ -24,6 +25,10 @@ The commit is created with the exact observed `sfra-memory` head as its parent. 
 ## Facet semantics
 
 Taxonomy structure is checked for duplicate IDs, unresolved parents, cycles and invalid value hierarchies. An assignment must resolve against the exact taxonomy ID/version, use a facet that applies to its target type, and use a valid controlled value where required. A taxonomy in draft/review state accepts proposals but cannot yield confirmed assignments. Query filtering supports all/any facet conditions, exclusions and optional descendant matching; proposed labels are excluded unless the caller explicitly opts in.
+
+## Cross-session restoration and artifacts
+
+`MemoryReader` restores persisted records for one session in sequence order, including complete saved transcript entries when requested. It can also build a compact recent-interaction context with summaries, decisions, open questions and intentions. Returned context is pinned to an exact memory commit SHA. Computation artifacts are stored as a canonical manifest plus SHA-256-addressed binary chunks; each chunk and the complete payload are verified before bytes are returned.
 
 ## Boundaries
 
