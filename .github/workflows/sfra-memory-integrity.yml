@@ -395,3 +395,127 @@ jobs:
               "node_ids_emitted": False,
           }, ensure_ascii=False, sort_keys=True))
           PY
+
+      - name: Verify live synthetic Entity Registry query and relation resolution
+        working-directory: source/GPT/Нейросеть/Проекты/Исполнитель 4/Сессия 1/Реализация
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          MEMORY_SHA: ${{ steps.memory.outputs.sha }}
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import json
+          import os
+          import subprocess
+          import sys
+
+          memory_sha = os.environ["MEMORY_SHA"]
+          alpha_id = "ent:a9bf3af57d0ae8c0decca6a930d1c211d73e11b46bfcb577b277e846bd113667"
+          beta_id = "ent:4591d06653153fc769663399a2006414cb82431a8d6cc9b77163129e72cd2ed7"
+          relation_id = "rel:821960b9b9b6b706f84c7ab64c239605774b0f98fdf06426e307d74b6b3653f0"
+
+          def run_cli(*arguments):
+              completed = subprocess.run(
+                  [sys.executable, "-m", "sfra_memory.cli", *arguments],
+                  check=False,
+                  capture_output=True,
+                  text=True,
+              )
+              if completed.returncode != 0:
+                  raise SystemExit("Entity Registry read-only CLI command failed")
+              try:
+                  result = json.loads(completed.stdout)
+              except json.JSONDecodeError:
+                  raise SystemExit("Entity Registry CLI did not emit valid JSON") from None
+              if result.get("memory_commit_sha") != memory_sha:
+                  raise SystemExit("Entity Registry CLI did not use the exact pinned memory commit")
+              return result, completed.stdout
+
+          registry, registry_output = run_cli("list-entities", "--limit", "100")
+          if (
+              registry.get("entity_count") != 2
+              or registry.get("total_entity_count") != 2
+              or registry.get("relation_count") != 1
+              or registry.get("aliases_included") is not False
+              or registry.get("entity_content_included") is not False
+          ):
+              raise SystemExit("Synthetic Entity Registry summary failed exact-count or redaction checks")
+
+          entities = {item.get("entity_id"): item for item in registry.get("entities", [])}
+          if (
+              set(entities) != {alpha_id, beta_id}
+              or entities[alpha_id].get("preferred_label") != "SFRA Fixture Alpha"
+              or entities[alpha_id].get("entity_type") != "person"
+              or entities[beta_id].get("preferred_label") != "SFRA Fixture Beta Group"
+              or entities[beta_id].get("entity_type") != "organization"
+          ):
+              raise SystemExit("Synthetic stable entity identities or preferred labels do not match")
+
+          alpha, alpha_output = run_cli(
+              "resolve-entity", "--identifier", "Synthetic Alpha", "--language", "en"
+          )
+          if (
+              alpha.get("status") != "resolved"
+              or alpha.get("match_count") != 1
+              or alpha.get("candidates", [{}])[0].get("entity_id") != alpha_id
+              or alpha.get("candidates", [{}])[0].get("preferred_label") != "SFRA Fixture Alpha"
+          ):
+              raise SystemExit("Entity alias did not resolve to the exact synthetic Alpha identity")
+
+          beta, beta_output = run_cli(
+              "resolve-entity", "--identifier", "Synthetic Beta", "--language", "en"
+          )
+          if (
+              beta.get("status") != "resolved"
+              or beta.get("match_count") != 1
+              or beta.get("candidates", [{}])[0].get("entity_id") != beta_id
+          ):
+              raise SystemExit("Entity alias did not resolve to the exact synthetic Beta identity")
+
+          outgoing, outgoing_output = run_cli(
+              "query-relations",
+              "--entity-id", alpha_id,
+              "--relation-type", "member_of",
+              "--direction", "outgoing",
+          )
+          if (
+              outgoing.get("match_count") != 1
+              or outgoing.get("relation_qualifiers_included") is not False
+              or outgoing.get("relations", [{}])[0].get("relation_id") != relation_id
+              or outgoing.get("relations", [{}])[0].get("source", {}).get("entity_id") != alpha_id
+              or outgoing.get("relations", [{}])[0].get("target", {}).get("entity_id") != beta_id
+          ):
+              raise SystemExit("Outgoing synthetic relation failed endpoint or relation-ID validation")
+
+          incoming, incoming_output = run_cli(
+              "query-relations",
+              "--entity-id", beta_id,
+              "--relation-type", "member_of",
+              "--direction", "incoming",
+          )
+          if (
+              incoming.get("match_count") != 1
+              or incoming.get("relations", [{}])[0].get("relation_id") != relation_id
+              or incoming.get("relations", [{}])[0].get("source", {}).get("entity_id") != alpha_id
+              or incoming.get("relations", [{}])[0].get("target", {}).get("entity_id") != beta_id
+          ):
+              raise SystemExit("Incoming synthetic relation failed endpoint validation")
+
+          forbidden = ("synthetic-entity-e2e/", "identity_key", "entity-registry-e2e-20261209", "qualifiers")
+          combined_output = registry_output + alpha_output + beta_output + outgoing_output + incoming_output
+          if any(value in combined_output for value in forbidden):
+              raise SystemExit("Entity Registry CLI exposed an identity key or relation qualifier")
+
+          print(json.dumps({
+              "status": "VERIFIED",
+              "memory_commit_sha": memory_sha,
+              "entity_count": 2,
+              "entity_ids": [alpha_id, beta_id],
+              "alias_resolution": "2 exact unique aliases resolved",
+              "relation_count": 1,
+              "relation_id": relation_id,
+              "outgoing_and_incoming_edges": "verified",
+              "identity_keys_emitted": False,
+              "relation_qualifiers_emitted": False,
+          }, ensure_ascii=False, sort_keys=True))
+          PY
