@@ -168,16 +168,26 @@ def build_ephemeral_pinned_snapshot(
     try:
         _validate_checkout(checkout, source, source_commit_sha)
     except Exception as exc:
+        message = (
+            str(exc)
+            if isinstance(exc, EphemeralSnapshotError)
+            else "The pinned source checkout failed validation"
+        )
         raise EphemeralSnapshotError(
-            "The pinned source checkout failed validation",
+            message,
             diagnostic_code="EPHEMERAL_SOURCE_CHECKOUT_ERROR",
         ) from exc
 
     try:
         workspace = _prepare_workspace(workspace_input, checkout)
     except Exception as exc:
+        message = (
+            str(exc)
+            if isinstance(exc, EphemeralSnapshotError)
+            else "The temporary workspace could not be prepared"
+        )
         raise EphemeralSnapshotError(
-            "The temporary workspace could not be prepared",
+            message,
             diagnostic_code="EPHEMERAL_WORKSPACE_ERROR",
         ) from exc
 
