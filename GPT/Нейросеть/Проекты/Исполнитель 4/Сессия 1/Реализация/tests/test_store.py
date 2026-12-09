@@ -318,3 +318,48 @@ def test_reader_restores_saved_session_and_builds_compact_context():
     compact = reader.build_recent_context(limit=5, include_transcripts=False)
     assert compact["sessions"][0]["entries"] == []
     assert compact["open_questions"][0]["question"] == "How should this be restored?"
+
+
+def test_large_interaction_transcript_is_chunked_and_restored_losslessly():
+    from sfra_memory.reader import MemoryReader
+
+    port = FakeGitDataPort()
+    store = MemoryStore(port)
+    entries = [{
+        "entry_id": f"turn-{index}",
+        "entry_type": "message",
+        "created_at": "2026-12-09T12:00:00Z",
+        "speaker_id": "owner",
+        "content": f"message-{index}-" + ("x" * 12000),
+        "content_format": "plain_text",
+    } for index in range(30)]
+    record = {
+        "format": "sfra.interaction-record.v1",
+        "schema_version": 1,
+        "session_id": "session-large",
+        "sequence": 1,
+        "capture_mode": "full_transcript",
+        "created_at": "2026-12-09T12:00:00Z",
+        "participants": [{"participant_id": "owner", "role": "user"}],
+        "entries": entries,
+        "summary": "Large transcript fixture",
+        "decisions": [],
+        "open_questions": [],
+        "intents": [],
+        "state": "open",
+    }
+    result = store.append_interaction_record(
+        record,
+        event_id="session-large-transcript-1",
+        actor_type="user",
+        actor_id="owner",
+        created_at="2026-12-09T12:00:00Z",
+    )
+    snapshot = port.snapshots[result.commit_sha]
+    stored = json.loads(snapshot[result.object_path])
+    assert stored["entries"] == []
+    assert stored["transcript_payload"]["parts"]
+    assert all(part["path"] in snapshot for part in stored["transcript_payload"]["parts"])
+
+    restored = MemoryReader(port).restore_session("session-large", commit_sha=result.commit_sha)
+    assert restored["records"][0]["entries"] == entries

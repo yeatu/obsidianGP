@@ -96,6 +96,65 @@ class MemoryReader:
         )
         return records[-limit:] if limit is not None else records
 
+
+    def _load_interaction_entries(
+        self,
+        head: str,
+        record: Mapping[str, Any],
+    ) -> list[dict[str, Any]]:
+        """Load inline or chunked transcript entries with exact digest verification."""
+        entries = record.get("entries", [])
+        manifest = record.get("transcript_payload")
+        if manifest is None:
+            if not isinstance(entries, list) or any(not isinstance(item, dict) for item in entries):
+                raise MemoryReadError("interaction record entries are invalid")
+            return entries
+        if not isinstance(manifest, Mapping):
+            raise MemoryReadError("interaction transcript manifest is invalid")
+        if manifest.get("media_type") != "application/vnd.sfra.interaction-entries+json":
+            raise MemoryReadError("interaction transcript media type is unsupported")
+        parts = manifest.get("parts")
+        total_size = manifest.get("byte_size")
+        total_sha = manifest.get("sha256")
+        if (
+            not isinstance(parts, list)
+            or not parts
+            or type(total_size) is not int
+            or not 1 <= total_size <= 20 * 1024 * 1024
+            or not isinstance(total_sha, str)
+            or not _SHA256_RE.fullmatch(total_sha)
+        ):
+            raise MemoryReadError("interaction transcript manifest bounds or digest are invalid")
+        prefix = f"{MEMORY_ROOT}interactions/chunks/"
+        chunks: list[bytes] = []
+        for part in parts:
+            if not isinstance(part, Mapping):
+                raise MemoryReadError("interaction transcript chunk descriptor is invalid")
+            digest = part.get("sha256")
+            path = part.get("path")
+            byte_size = part.get("byte_size")
+            if not isinstance(digest, str) or not _SHA256_RE.fullmatch(digest):
+                raise MemoryReadError("interaction transcript chunk digest is invalid")
+            expected_path = f"{prefix}{digest.split(':', 1)[1]}.bin"
+            if not isinstance(path, str) or path != expected_path:
+                raise MemoryReadError("interaction transcript path does not match its digest")
+            if type(byte_size) is not int or not 1 <= byte_size <= MAX_BLOB_BYTES:
+                raise MemoryReadError("interaction transcript chunk size is invalid")
+            chunk = self.port.read_file(head, path)
+            if chunk is None or len(chunk) != byte_size or content_digest(chunk) != digest:
+                raise MemoryReadError("interaction transcript chunk integrity verification failed")
+            chunks.append(chunk)
+        combined = b"".join(chunks)
+        if len(combined) != total_size or content_digest(combined) != total_sha:
+            raise MemoryReadError("complete interaction transcript integrity verification failed")
+        try:
+            decoded = json.loads(combined.decode("utf-8", errors="strict"))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            raise MemoryReadError("interaction transcript payload is not valid UTF-8 JSON") from None
+        if not isinstance(decoded, list) or any(not isinstance(item, dict) for item in decoded):
+            raise MemoryReadError("interaction transcript payload must be an array of entry objects")
+        return decoded
+
     def restore_session(
         self,
         session_id: str,
@@ -114,9 +173,11 @@ class MemoryReader:
         restored: list[dict[str, Any]] = []
         for item in found:
             record = item["record"]
-            entries = record.get("entries", [])
-            if not isinstance(entries, list):
-                raise MemoryReadError("interaction record entries are invalid")
+            entries = (
+                self._load_interaction_entries(head, record)
+                if include_transcript
+                else []
+            )
             selected_entries = entries if include_transcript else []
             decisions = [
                 {"entry_id": entry.get("entry_id"), "content": entry.get("content")}
@@ -163,9 +224,7 @@ class MemoryReader:
         for item in records:
             record = item["record"]
             record_ref = item["object_sha256"]
-            entries = record.get("entries", [])
-            if not isinstance(entries, list):
-                raise MemoryReadError("interaction record entries are invalid")
+            entries = self._load_interaction_entries(head, record)
             for question in record.get("open_questions", []):
                 open_questions.append({
                     "session_id": record.get("session_id"),
