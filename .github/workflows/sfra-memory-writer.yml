@@ -7,6 +7,13 @@ on:
     paths:
       - 'inbox/v1/requests/**'
       - 'inbox/v1/payloads/**'
+  pull_request:
+    branches:
+      - sfra-memory-inbox
+    paths:
+      - 'inbox/v1/requests/**'
+      - 'inbox/v1/payloads/**'
+    types: [opened, synchronize, reopened]
 
 permissions: {}
 
@@ -19,9 +26,16 @@ jobs:
   writer:
     if: >-
       github.repository == 'yeatu/obsidianGP' &&
-      github.ref == 'refs/heads/sfra-memory-inbox' &&
-      github.event_name == 'push' &&
-      github.actor == 'yeatu'
+      github.actor == 'yeatu' &&
+      (
+        (github.event_name == 'push' && github.ref == 'refs/heads/sfra-memory-inbox') ||
+        (
+          github.event_name == 'pull_request' &&
+          github.base_ref == 'sfra-memory-inbox' &&
+          github.event.pull_request.head.repo.full_name == 'yeatu/obsidianGP' &&
+          github.event.pull_request.user.login == 'yeatu'
+        )
+      )
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -39,7 +53,7 @@ jobs:
       - name: Check out the immutable inbox event
         uses: actions/checkout@v4
         with:
-          ref: ${{ github.sha }}
+          ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
           path: .memory-inbox
           persist-credentials: false
           fetch-depth: 0
@@ -63,8 +77,8 @@ jobs:
         working-directory: .memory-inbox
         shell: bash
         env:
-          BEFORE_SHA: ${{ github.event.before }}
-          AFTER_SHA: ${{ github.sha }}
+          BEFORE_SHA: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event.before }}
+          AFTER_SHA: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
         run: |
           set -euo pipefail
           python - <<'PY'
@@ -76,8 +90,7 @@ jobs:
           before = os.environ["BEFORE_SHA"]
           after = os.environ["AFTER_SHA"]
           if not re.fullmatch(r"[0-9a-f]{40}", before) or not re.fullmatch(r"[0-9a-f]{40}", after):
-              raise SystemExit("Invalid inbox push revision")
-
+              raise SystemExit("Invalid inbox revision")
           changed = subprocess.run(
               ["git", "diff", "--name-status", before, after, "--", "inbox/v1"],
               check=True, capture_output=True, text=True,
@@ -96,7 +109,6 @@ jobs:
           root = Path("inbox/v1")
           if not root.is_dir() or root.is_symlink():
               raise SystemExit("Inbox v1 root is missing or unsafe")
-
           request_pattern = re.compile(r"requests/[A-Za-z0-9][A-Za-z0-9._-]{0,127}\.json")
           payload_pattern = re.compile(r"payloads/[0-9a-f]{64}\.bin")
           requests = []
@@ -121,7 +133,6 @@ jobs:
 
           if len(requests) > 500:
               raise SystemExit("Inbox request count exceeds the bounded per-run limit of 500")
-
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
               output.write("files<<SFRA_MEMORY_REQUESTS\n")
               output.write("\n".join(requests) + "\n")
