@@ -1,24 +1,20 @@
 name: SFRA memory integrity audit (read-only)
 
 on:
-  push:
-    branches: [sfra-memory]
-    paths:
-      - 'memory/v1/**'
   workflow_dispatch:
 
 permissions: {}
 
 concurrency:
-  group: sfra-memory-integrity-${{ github.sha }}
+  group: sfra-memory-integrity-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
   audit-memory:
     if: >-
       github.repository == 'yeatu/obsidianGP' &&
-      github.ref == 'refs/heads/sfra-memory' &&
-      (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+      github.ref == 'refs/heads/main' &&
+      github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -27,36 +23,58 @@ jobs:
       - name: Check out the exact main runtime
         uses: actions/checkout@v4
         with:
-          ref: refs/heads/main
+          ref: ${{ github.sha }}
           path: source
           persist-credentials: false
 
-      - name: Check out the exact memory push/dispatch commit
+      - name: Resolve exact sfra-memory branch head
+        id: memory
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          MEMORY_SHA="$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/heads/sfra-memory" --jq '.object.sha')"
+          if [[ ! "$MEMORY_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "Could not resolve a full commit SHA for refs/heads/sfra-memory" >&2
+            exit 1
+          fi
+          echo "sha=$MEMORY_SHA" >> "$GITHUB_OUTPUT"
+          echo "Resolved sfra-memory HEAD: $MEMORY_SHA"
+
+      - name: Check out the exact memory snapshot
         uses: actions/checkout@v4
         with:
-          ref: ${{ github.sha }}
+          ref: ${{ steps.memory.outputs.sha }}
           path: memory
           fetch-depth: 0
           persist-credentials: false
 
-      - name: Assert exact branch, trigger SHA and memory-only tree
+      - name: Assert exact commits and memory-only tree
         shell: bash
         env:
-          EXPECTED_SHA: ${{ github.sha }}
+          EXPECTED_RUNTIME_SHA: ${{ github.sha }}
+          EXPECTED_MEMORY_SHA: ${{ steps.memory.outputs.sha }}
           EXPECTED_REF: ${{ github.ref }}
           EVENT_REPOSITORY: ${{ github.repository }}
         run: |
           set -euo pipefail
           test "$EVENT_REPOSITORY" = "yeatu/obsidianGP"
-          test "$EXPECTED_REF" = "refs/heads/sfra-memory"
-          test "$(git -C memory rev-parse HEAD)" = "$EXPECTED_SHA"
-          git -C memory ls-tree -r -z --full-tree "$EXPECTED_SHA" > "$RUNNER_TEMP/sfra-memory-tree.bin"
+          test "$EXPECTED_REF" = "refs/heads/main"
+          test "$(git -C source rev-parse HEAD)" = "$EXPECTED_RUNTIME_SHA"
+          test "$(git -C memory rev-parse HEAD)" = "$EXPECTED_MEMORY_SHA"
+          git -C memory ls-tree -r -z --full-tree "$EXPECTED_MEMORY_SHA" > "$RUNNER_TEMP/sfra-memory-tree.bin"
           python - <<'PY'
           from pathlib import PurePosixPath
           from pathlib import Path
           import os
+
           raw = Path(os.environ["RUNNER_TEMP"] + "/sfra-memory-tree.bin").read_bytes()
-          for entry in filter(None, raw.split(b"\x00")):
+          entries = list(filter(None, raw.split(b"\x00")))
+          if not entries:
+              raise SystemExit("sfra-memory tree is empty")
+
+          for entry in entries:
               metadata, path_bytes = entry.split(b"\t", 1)
               mode, kind, _sha = metadata.decode("ascii").split(" ", 2)
               path = path_bytes.decode("utf-8", "strict")
@@ -73,6 +91,7 @@ jobs:
                   raise SystemExit("sfra-memory tree contains an entry outside its fixed allowlist")
           PY
           echo "SFRA_MEMORY_TREE_GUARD=PASSED"
+          echo "SFRA_MEMORY_COMMIT=$EXPECTED_MEMORY_SHA"
 
       - name: Set up Python
         uses: actions/setup-python@v5
@@ -91,8 +110,9 @@ jobs:
         working-directory: source/GPT/Нейросеть/Проекты/Исполнитель 4/Сессия 1/Реализация
         env:
           GITHUB_TOKEN: ${{ github.token }}
+          MEMORY_SHA: ${{ steps.memory.outputs.sha }}
         run: |
           set -euo pipefail
           python -m sfra_memory.cli audit \
             --repository yeatu/obsidianGP \
-            --commit-sha "${{ github.sha }}"
+            --commit-sha "$MEMORY_SHA"
