@@ -51,6 +51,10 @@ Git is the durable, versioned persistence medium and the first storage adapter f
 
 Repository visibility is an access-control setting, not a data-model switch. It does not reduce supported record types, classification depth, retention semantics, transcript capability or payload shape. Credentials, tokens, passwords and private keys are never valid memory payloads for technical security reasons, regardless of repository visibility.
 
+## Separate write intake
+
+The owner-gated append-only request intake lives on the separate `sfra-memory-inbox` branch under `inbox/v1/requests/` and optional content-addressed payloads under `inbox/v1/payloads/`. The versioned write-request schema is `schemas/write-request-v1.schema.json`. A separate GitHub Actions writer validates and persists new requests here. The W1 retrieval worker remains read-only and does not call this writer.
+
 ## Bootstrap status
 
 The initial catalogue is empty and the taxonomy is draft. No source corpus, prior conversations, SQLite indexes or Context Packs have been imported yet.
