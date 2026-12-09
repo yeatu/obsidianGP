@@ -1,0 +1,115 @@
+{
+  "format": "sfra.memory.write-request.v1",
+  "schema_version": 1,
+  "request_id": "interaction-pilot-local-capture-cli-2026-12-09-007",
+  "record_kind": "interaction_record",
+  "actor_type": "assistant",
+  "actor_id": "assistant",
+  "created_at": "2026-12-09T17:05:00Z",
+  "target_type": "interaction",
+  "record": {
+    "format": "sfra.interaction-record.v1",
+    "schema_version": 1,
+    "session_id": "sfra-interaction-memory-pilot-2026-12-09",
+    "sequence": 7,
+    "capture_mode": "structured",
+    "created_at": "2026-12-09T17:05:00Z",
+    "updated_at": "2026-12-09T17:05:00Z",
+    "participants": [
+      {
+        "participant_id": "owner",
+        "role": "user",
+        "label": "repository owner"
+      },
+      {
+        "participant_id": "assistant",
+        "role": "assistant",
+        "label": "ChatGPT"
+      }
+    ],
+    "entries": [
+      {
+        "entry_id": "summary-007",
+        "entry_type": "summary",
+        "created_at": "2026-12-09T17:05:00Z",
+        "speaker_id": "assistant",
+        "content": "PR #608 добавил локальную оркестрацию capture E1/E2/B1. `capture-producers` вызывает реальные producer APIs: E1 state verification, E2 bounded one-shot search + exact Node ID/Content Hash source lookup + temporary SQLite snapshot export, B1 ContextBuilder + validator. Default mode формирует четыре requests в памяти и отдаёт только metadata/digests. CI после финального README update: 106 memory tests passed, 2 producer integration tests passed.\n\n`--stage-dir` явно создаёт новый атомарный local bundle с immutable request files, content-addressed payloads, capture-manifest.json и metadata-only preview.json. `submit-bundle` отдельно appends bundle в local inbox, предварительно проверяет все request ID и payload conflicts, поддерживает exact idempotent replay. Он не вызывает GitHub и не push'ит branch; owner-authenticated публикация в sfra-memory-inbox остаётся отдельным шагом.\n\nmain head: 682a42097f88db2a649c9afc068f32850ea54a4f. sfra-memory head: 874f7c1a852c4c85a6f7d998af71a02ee6a5e459, generation 11 / ledger sequence 11. Read-only audit после merge прошёл: 11 events, 11 objects, 5 payload chunks, 1 taxonomy snapshot.\n\nРеальные Vault/E1 данные и production E2 SQLite не импортировались. Репозиторий публичный; production capture source-bearing данных остаётся закрытым до решения по безопасному хранилищу и контролю доступа.",
+        "content_format": "markdown",
+        "tags": [
+          "sfra",
+          "capture-producers",
+          "e1",
+          "e2",
+          "b1",
+          "local-bundle",
+          "progress"
+        ]
+      },
+      {
+        "entry_id": "decision-007",
+        "entry_type": "decision",
+        "created_at": "2026-12-09T17:05:00Z",
+        "speaker_id": "assistant",
+        "content": "Разделить локальный capture процесс на три операции: default preview-only `capture-producers`; явная staging операция через `--stage-dir`; отдельный `submit-bundle`, который только append'ит bundle в local inbox. Git push и запись в sfra-memory остаются внешними owner-authenticated шагами.",
+        "content_format": "plain_text",
+        "tags": [
+          "capture-policy",
+          "preview-only",
+          "append-only",
+          "decision"
+        ]
+      },
+      {
+        "entry_id": "constraint-007",
+        "entry_type": "constraint",
+        "created_at": "2026-12-09T17:05:00Z",
+        "speaker_id": "assistant",
+        "content": "Не импортировать реальные Vault/E1 данные или production E2 SQLite в публичный репозиторий. Синтетические live artifacts допустимы для smoke tests; W1 remains read-only. No automatic GitHub push from capture-producers or submit-bundle.",
+        "content_format": "plain_text",
+        "tags": [
+          "public-repository",
+          "synthetic-only",
+          "read-only",
+          "security"
+        ]
+      },
+      {
+        "entry_id": "question-007",
+        "entry_type": "open_question",
+        "created_at": "2026-12-09T17:05:00Z",
+        "speaker_id": "assistant",
+        "content": "Какое защищённое хранилище и модель контроля доступа использовать для real source-bearing E1/E2 snapshots перед production capture?",
+        "content_format": "plain_text",
+        "tags": [
+          "privacy",
+          "storage-access",
+          "e1",
+          "e2"
+        ]
+      },
+      {
+        "entry_id": "intent-007",
+        "entry_type": "intent",
+        "created_at": "2026-12-09T17:05:00Z",
+        "speaker_id": "assistant",
+        "content": "Следующий шаг: определить target private storage / access boundary для реальных E1/E2 artifacts и описать его в capture policy; до этого сохранять real-corpus pipeline в preview-only режиме.",
+        "content_format": "plain_text",
+        "tags": [
+          "next-step",
+          "real-corpus-policy",
+          "storage"
+        ]
+      }
+    ],
+    "summary": "Локальный capture CLI E1/E2/B1 готов: default preview-only, явный immutable bundle staging, отдельный local inbox submit без GitHub push. CI зелёный: 106 memory tests + 2 producer integration tests. Production real-corpus capture остаётся заблокирован политикой публичного хранилища.",
+    "decisions": [],
+    "open_questions": [
+      "Какое защищённое хранилище и модель контроля доступа использовать для real source-bearing E1/E2 snapshots перед production capture?"
+    ],
+    "intents": [
+      "Определить target private storage/access boundary для реальных E1/E2 artifacts и задокументировать capture policy."
+    ],
+    "state": "open",
+    "source_commit_sha": "682a42097f88db2a649c9afc068f32850ea54a4f"
+  }
+}
