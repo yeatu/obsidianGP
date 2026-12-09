@@ -7,6 +7,7 @@ on:
     paths:
       - 'inbox/v1/requests/**'
       - 'inbox/v1/payloads/**'
+      - 'inbox/v1/rejections/**'
   pull_request:
     branches:
       - main
@@ -120,6 +121,7 @@ jobs:
                   if not (
                       re.fullmatch(r"inbox/v1/requests/[A-Za-z0-9][A-Za-z0-9._-]{0,127}\.json", path)
                       or re.fullmatch(r"inbox/v1/payloads/[0-9a-f]{64}\.bin", path)
+                      or re.fullmatch(r"inbox/v1/rejections/[A-Za-z0-9][A-Za-z0-9._-]{0,127}\.json", path)
                   ):
                       raise SystemExit("Inbox push contains a path outside the v1 allowlist")
           elif event == "pull_request":
@@ -174,34 +176,18 @@ jobs:
           root = Path("inbox/v1")
           if not root.is_dir() or root.is_symlink():
               raise SystemExit("Inbox v1 root is missing or unsafe")
-          request_pattern = re.compile(r"requests/[A-Za-z0-9][A-Za-z0-9._-]{0,127}\.json")
-          payload_pattern = re.compile(r"payloads/[0-9a-f]{64}\.bin")
-          requests = []
-          for path in sorted(root.rglob("*")):
-              relative = path.relative_to(root).as_posix()
-              if path.is_symlink():
-                  raise SystemExit("Inbox tree contains a symlink")
-              if path.is_dir():
-                  if relative not in {"requests", "payloads"}:
-                      raise SystemExit("Inbox tree contains an unexpected directory")
-                  continue
-              if not path.is_file():
-                  raise SystemExit("Inbox tree contains a non-regular entry")
-              if relative == "README.md":
-                  continue
-              if request_pattern.fullmatch(relative):
-                  requests.append(path.as_posix())
-              elif payload_pattern.fullmatch(relative):
-                  continue
-              else:
-                  raise SystemExit("Inbox tree contains a file outside the v1 allowlist")
-
-          if len(requests) > 500:
-              raise SystemExit("Inbox request count exceeds the bounded per-run limit of 500")
+          from sfra_memory.inbox import build_inbox_plan
+          plan = build_inbox_plan(root)
+          requests = [f"inbox/v1/{relative}" for relative in plan.pending_requests]
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
               output.write("files<<SFRA_MEMORY_REQUESTS\n")
               output.write("\n".join(requests) + "\n")
               output.write("SFRA_MEMORY_REQUESTS\n")
+              output.write(f"rejected_count={len(plan.rejected_request_ids)}\n")
+          print(json.dumps({
+              "pending_request_count": len(requests),
+              "rejected_request_count": len(plan.rejected_request_ids),
+          }, sort_keys=True))
           PY
 
       - name: Persist requests to the dedicated memory branch
@@ -232,6 +218,79 @@ jobs:
           set -euo pipefail
           python -m sfra_memory.cli audit --repository "${GITHUB_REPOSITORY}"
 
+
+      - name: Verify submitted computation artifact payloads through MemoryReader
+        working-directory: 'GPT/Нейросеть/Проекты/Исполнитель 4/Сессия 1/Реализация'
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          INBOX_ROOT: ${{ github.workspace }}/.memory-inbox/inbox/v1
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import hashlib
+          import json
+          import os
+          import re
+          from pathlib import Path
+          from sfra_memory.github_gitdata import GitHubGitDataPort
+          from sfra_memory.inbox import build_inbox_plan
+          from sfra_memory.reader import MemoryReader
+
+          inbox = Path(os.environ["INBOX_ROOT"])
+          plan = build_inbox_plan(inbox)
+          port = GitHubGitDataPort(os.environ["GITHUB_REPOSITORY"], os.environ["GITHUB_TOKEN"])
+          reader = MemoryReader(port)
+          verified = 0
+          total_bytes = 0
+          for relative in plan.pending_requests:
+              request = json.loads((inbox / relative).read_text(encoding="utf-8"))
+              if request.get("record_kind") != "computation_artifact":
+                  continue
+              payload_ref = request.get("payload_ref")
+              if not isinstance(payload_ref, dict):
+                  raise SystemExit("Computation request has no payload_ref during read-back")
+              payload_path = payload_ref.get("path")
+              if not isinstance(payload_path, str) or not re.fullmatch(r"payloads/[0-9a-f]{64}\\.bin", payload_path):
+                  raise SystemExit("Computation payload path is invalid during read-back")
+              file_path = inbox / payload_path
+              if file_path.is_symlink() or not file_path.is_file():
+                  raise SystemExit("Computation payload is missing or unsafe during read-back")
+              expected = payload_ref.get("sha256")
+              expected_size = payload_ref.get("byte_size")
+              original = file_path.read_bytes()
+              actual = "sha256:" + hashlib.sha256(original).hexdigest()
+              if actual != expected or len(original) != expected_size:
+                  raise SystemExit("Inbox computation payload failed digest/size verification")
+
+              record = request.get("record", {})
+              source = record.get("source_binding", {})
+              producer = record.get("producer", {})
+              matches = reader.query_artifacts(
+                  artifact_kind=record.get("artifact_kind"),
+                  source_commit_sha=source.get("commit_sha"),
+                  snapshot_id=source.get("snapshot_id"),
+                  producer_component=producer.get("component"),
+              )
+              matches = [
+                  item for item in matches
+                  if item["record"].get("payload", {}).get("sha256") == expected
+              ]
+              if len(matches) != 1:
+                  raise SystemExit("Computation artifact is not uniquely discoverable by provenance and payload hash")
+              restored = reader.load_artifact_payload(matches[0]["object_sha256"])
+              if restored != original or hashlib.sha256(restored).hexdigest() != expected.split(":", 1)[1]:
+                  raise SystemExit("Stored computation payload did not round-trip byte-for-byte")
+              verified += 1
+              total_bytes += len(restored)
+
+          print(json.dumps({
+              "status": "VERIFIED",
+              "computation_artifacts": verified,
+              "payload_bytes": total_bytes,
+          }, sort_keys=True))
+          PY
+
       - name: Restore every submitted interaction session
         working-directory: 'GPT/Нейросеть/Проекты/Исполнитель 4/Сессия 1/Реализация'
         env:
@@ -245,12 +304,14 @@ jobs:
           import os
           from pathlib import Path
           from sfra_memory.github_gitdata import GitHubGitDataPort
+          from sfra_memory.inbox import build_inbox_plan
           from sfra_memory.reader import MemoryReader
 
           inbox = Path(os.environ["INBOX_ROOT"])
+          plan = build_inbox_plan(inbox)
           sessions = set()
-          for path in sorted((inbox / "requests").glob("*.json")):
-              request = json.loads(path.read_text(encoding="utf-8"))
+          for relative in plan.pending_requests:
+              request = json.loads((inbox / relative).read_text(encoding="utf-8"))
               if request.get("record_kind") == "interaction_record":
                   session_id = request.get("record", {}).get("session_id")
                   if not isinstance(session_id, str) or not session_id:
