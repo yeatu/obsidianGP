@@ -1,0 +1,43 @@
+{
+  "format": "sfra.memory.write-request.v1",
+  "schema_version": 1,
+  "request_id": "entity-registry-e2e-alpha-20261209",
+  "record_kind": "knowledge_record",
+  "actor_type": "system",
+  "actor_id": "system",
+  "created_at": "2026-12-09T19:20:00Z",
+  "target_type": "entity",
+  "record": {
+    "format": "sfra.knowledge-record.v1",
+    "schema_version": 1,
+    "record_kind": "entity",
+    "created_at": "2026-12-09T19:20:00Z",
+    "source": null,
+    "body": {
+      "label": "SFRA Fixture Alpha",
+      "content": "Synthetic-only entity identity fixture. No external source is attached.",
+      "language": "en",
+      "entity": {
+        "entity_id": "ent:a9bf3af57d0ae8c0decca6a930d1c211d73e11b46bfcb577b277e846bd113667",
+        "namespace": "sfra",
+        "entity_type": "person",
+        "identity_key": "synthetic-entity-e2e/person-alpha",
+        "preferred_label": "SFRA Fixture Alpha",
+        "aliases": [
+          {
+            "value": "Synthetic Alpha",
+            "kind": "alternate",
+            "language": "en"
+          }
+        ]
+      }
+    },
+    "facet_assignments": [],
+    "provenance": [
+      {
+        "origin": "synthetic_fixture",
+        "fixture_id": "sfra-entity-registry-e2e-20261209"
+      }
+    ]
+  }
+}

@@ -1,0 +1,43 @@
+{
+  "format": "sfra.memory.write-request.v1",
+  "schema_version": 1,
+  "request_id": "entity-registry-e2e-beta-20261209",
+  "record_kind": "knowledge_record",
+  "actor_type": "system",
+  "actor_id": "system",
+  "created_at": "2026-12-09T19:20:00Z",
+  "target_type": "entity",
+  "record": {
+    "format": "sfra.knowledge-record.v1",
+    "schema_version": 1,
+    "record_kind": "entity",
+    "created_at": "2026-12-09T19:20:00Z",
+    "source": null,
+    "body": {
+      "label": "SFRA Fixture Beta Group",
+      "content": "Synthetic-only entity identity fixture. No external source is attached.",
+      "language": "en",
+      "entity": {
+        "entity_id": "ent:4591d06653153fc769663399a2006414cb82431a8d6cc9b77163129e72cd2ed7",
+        "namespace": "sfra",
+        "entity_type": "organization",
+        "identity_key": "synthetic-entity-e2e/group-beta",
+        "preferred_label": "SFRA Fixture Beta Group",
+        "aliases": [
+          {
+            "value": "Synthetic Beta",
+            "kind": "alternate",
+            "language": "en"
+          }
+        ]
+      }
+    },
+    "facet_assignments": [],
+    "provenance": [
+      {
+        "origin": "synthetic_fixture",
+        "fixture_id": "sfra-entity-registry-e2e-20261209"
+      }
+    ]
+  }
+}

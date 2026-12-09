@@ -1,0 +1,37 @@
+{
+  "format": "sfra.memory.write-request.v1",
+  "schema_version": 1,
+  "request_id": "entity-registry-e2e-relation-alpha-beta-20261209",
+  "record_kind": "knowledge_record",
+  "actor_type": "system",
+  "actor_id": "system",
+  "created_at": "2026-12-09T19:20:00Z",
+  "target_type": "relation",
+  "record": {
+    "format": "sfra.knowledge-record.v1",
+    "schema_version": 1,
+    "record_kind": "relation",
+    "created_at": "2026-12-09T19:20:00Z",
+    "source": null,
+    "body": {
+      "label": "SFRA Synthetic Alpha is a member of Beta",
+      "content": "Synthetic-only relation fixture. No external source is attached.",
+      "relation": {
+        "relation_id": "rel:821960b9b9b6b706f84c7ab64c239605774b0f98fdf06426e307d74b6b3653f0",
+        "relation_type": "member_of",
+        "source_entity_id": "ent:a9bf3af57d0ae8c0decca6a930d1c211d73e11b46bfcb577b277e846bd113667",
+        "target_entity_id": "ent:4591d06653153fc769663399a2006414cb82431a8d6cc9b77163129e72cd2ed7",
+        "qualifiers": {
+          "fixture": "entity-registry-e2e-20261209"
+        }
+      }
+    },
+    "facet_assignments": [],
+    "provenance": [
+      {
+        "origin": "synthetic_fixture",
+        "fixture_id": "sfra-entity-registry-e2e-20261209"
+      }
+    ]
+  }
+}
