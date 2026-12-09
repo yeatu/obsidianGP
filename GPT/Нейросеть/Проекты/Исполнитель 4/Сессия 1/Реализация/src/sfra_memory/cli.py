@@ -8,6 +8,11 @@ import os
 from pathlib import Path
 import sys
 
+from .capture_pipeline import (
+    build_capture_from_producers,
+    stage_capture_bundle,
+    submit_capture_bundle,
+)
 from .github_gitdata import GitDataError, GitHubGitDataPort
 from .store import MemoryStore, MemoryStoreError
 from .auditor import MemoryAuditError, MemoryAuditor
@@ -53,6 +58,28 @@ def _parser() -> argparse.ArgumentParser:
     )
     preview_batch.add_argument("--input-root", required=True)
     preview_batch.add_argument("--manifest-file", required=True, help="relative to --input-root")
+
+    capture = commands.add_parser(
+        "capture-producers",
+        help="build an E1/E2/B1 batch; default is preview-only, --stage-dir is explicit",
+    )
+    capture.add_argument("--e1-state-dir", required=True)
+    capture.add_argument("--e2-source-db", help="defaults to <e1-state-dir>/state/structure.sqlite3")
+    capture.add_argument("--query", required=True)
+    capture.add_argument("--source-commit", required=True, help="pinned 40-character main commit SHA")
+    capture.add_argument("--request-prefix", required=True)
+    capture.add_argument("--budget-tokens", type=int, default=8192)
+    capture.add_argument("--limit", type=int, default=20)
+    capture.add_argument("--entity-config")
+    capture.add_argument("--created-at")
+    capture.add_argument("--stage-dir", help="explicitly write a local, immutable capture bundle")
+
+    submit = commands.add_parser(
+        "submit-bundle",
+        help="append a staged bundle to a local inbox; does not push or contact GitHub",
+    )
+    submit.add_argument("--bundle-root", required=True)
+    submit.add_argument("--inbox-root", required=True)
     return parser
 
 
@@ -124,12 +151,63 @@ def _preview_batch(args: argparse.Namespace) -> int:
     return 0
 
 
+def _capture_producers(args: argparse.Namespace) -> int:
+    e2_database = args.e2_source_db or str(
+        Path(args.e1_state_dir).expanduser() / "state" / "structure.sqlite3"
+    )
+    try:
+        artifacts, preview = build_capture_from_producers(
+            e1_state_dir=args.e1_state_dir,
+            e2_source_database=e2_database,
+            query=args.query,
+            source_commit_sha=args.source_commit,
+            request_prefix=args.request_prefix,
+            budget_tokens=args.budget_tokens,
+            result_limit=args.limit,
+            entity_config=args.entity_config,
+            created_at=args.created_at,
+        )
+        result = {
+            **preview,
+            "bundle_staged": False,
+            "stage_files_written": False,
+            "github_push_performed": False,
+        }
+        if args.stage_dir:
+            staged = stage_capture_bundle(args.stage_dir, artifacts, preview)
+            result.update({
+                "bundle_staged": True,
+                "stage_files_written": True,
+                "bundle_manifest_sha256": staged["manifest_sha256"],
+                "staged_artifact_count": staged["artifact_count"],
+            })
+    except Exception:
+        print("SFRA_MEMORY_PRODUCER_CAPTURE_FAILED", file=sys.stderr)
+        return 1
+    print(json.dumps(result, ensure_ascii=False, sort_keys=True))
+    return 0
+
+
+def _submit_bundle(args: argparse.Namespace) -> int:
+    try:
+        result = submit_capture_bundle(args.bundle_root, args.inbox_root)
+    except Exception:
+        print("SFRA_MEMORY_LOCAL_BUNDLE_SUBMIT_FAILED", file=sys.stderr)
+        return 1
+    print(json.dumps(result, ensure_ascii=False, sort_keys=True))
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     args = _parser().parse_args(argv)
     if args.command == "preview-artifact":
         return _preview_artifact(args)
     if args.command == "preview-batch":
         return _preview_batch(args)
+    if args.command == "capture-producers":
+        return _capture_producers(args)
+    if args.command == "submit-bundle":
+        return _submit_bundle(args)
     token = os.environ.get("GITHUB_TOKEN", "")
     if not token:
         print("SFRA_MEMORY_CONFIGURATION_ERROR", file=sys.stderr)
