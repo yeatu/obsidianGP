@@ -17,10 +17,10 @@ permissions: {}
 
 jobs:
   real-materials-pilot:
-    # One-shot owner authorization was granted only for PR #505. Keep this
-    # explicit allowlist so ordinary E1/E2/B1/W1 PRs cannot re-read the Vault.
+    # One-shot owner authorization for the read-only real-materials pilot:
+    # PR #553 only. No issue trigger, dispatch, or production W1 activation.
     if: >-
-      github.event.pull_request.number == 505 &&
+      github.event.pull_request.number == 553 &&
       github.repository == 'yeatu/obsidianGP' &&
       github.event.pull_request.base.ref == 'main' &&
       github.event.pull_request.head.repo.full_name == 'yeatu/obsidianGP'
@@ -29,11 +29,29 @@ jobs:
     permissions:
       contents: read
     steps:
-      - name: Check out the pilot harness
+      - name: Check out only the pilot harness and SFRA packages
         uses: actions/checkout@v4
         with:
           ref: ${{ github.event.pull_request.head.sha }}
           persist-credentials: false
+          sparse-checkout: |
+            SFRA_TEST/real-materials-pilot
+            GPT/Нейросеть/Проекты/Исполнитель 1/Сессия 1/Реализация
+            GPT/Нейросеть/Проекты/Исполнитель 2/Сессия 1/Реализация/source
+            GPT/Нейросеть/Проекты/Исполнитель 3/Сессия 1/Реализация/Этап Б1
+            GPT/Нейросеть/Проекты/Исполнитель 3/Сессия 1/Реализация/Этап В1
+            GPT/Нейросеть/Проекты/Исполнитель 3/Сессия 1/Реализация/Этап В2.2
+            GPT/Нейросеть/Проекты/Исполнитель 3/Сессия 1/Реализация/Этап W1
+          sparse-checkout-cone-mode: true
+
+      - name: Assert the pilot harness checkout excludes real source and state
+        shell: bash
+        run: |
+          set -euo pipefail
+          test ! -e "ГП"
+          test ! -e "sfra-state"
+          sparse_paths="$(git sparse-checkout list)"
+          ! printf '%s\\n' "$sparse_paths" | grep -Eq '^(ГП|sfra-state)(/|$)'
 
       - name: Check out canonical source at the exact PR base SHA
         uses: actions/checkout@v4
@@ -45,6 +63,15 @@ jobs:
           sparse-checkout: |
             ГП/
           sparse-checkout-cone-mode: true
+
+      - name: Assert the source checkout contains only ГП
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -d "source-checkout/ГП"
+          test ! -e "source-checkout/sfra-state"
+          source_paths="$(git -C source-checkout sparse-checkout list)"
+          test "$source_paths" = "ГП"
 
       - name: Set up Python
         uses: actions/setup-python@v5
