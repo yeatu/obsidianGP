@@ -889,7 +889,7 @@ jobs:
               "memory_commit_sha": memory_sha,
               "taxonomy": "sfra.core v2",
               "taxonomy_status": "review",
-              "proposed_assignments": 29,
+              "proposed_assignments": report["match_count"],
               "assignment_evidence_emitted": False,
               "node_ids_and_paths_emitted": False,
               "review_decisions_created": False,
