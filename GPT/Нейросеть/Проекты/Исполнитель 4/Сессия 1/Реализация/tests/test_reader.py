@@ -1,3 +1,5 @@
+import json
+
 import pytest
 
 from sfra_memory.canonical import canonical_json_bytes, content_digest, logical_record_id
@@ -244,13 +246,16 @@ def _facet_reader_port():
     })
 
     class Port:
+        def __init__(self):
+            self.files = files
+
         def branch_head(self, branch="sfra-memory"):
             assert branch == "sfra-memory"
             return head
 
         def read_file(self, commit_sha, path):
             assert commit_sha == head
-            return files.get(path)
+            return self.files.get(path)
 
     return Port()
 
@@ -328,22 +333,38 @@ def test_knowledge_facet_query_supports_descendant_facets():
 
 
 def test_knowledge_reader_fails_closed_on_assignment_target_mismatch():
+    from sfra_memory.canonical import canonical_json_bytes, content_digest
+
     port = _facet_reader_port()
-    # Replace the fake read method only for the assignment object to simulate a
-    # validly hashed assignment attached to the wrong knowledge-record target.
-    original = port.read_file
+    catalogue = json.loads(port.files[CATALOGUE])
+    record_digest = catalogue["knowledge_records"][0]
+    record_path = f"memory/v1/objects/sha256/{record_digest.split(':', 1)[1]}.json"
+    record = json.loads(port.files[record_path])
 
-    def mismatched(commit_sha, path):
-        raw = original(commit_sha, path)
-        if raw and b"sfra.facet-assignment.v1" in raw:
-            from sfra_memory.canonical import canonical_json_bytes, content_digest
-            value = json.loads(raw)
-            value["target"]["target_id"] = "another-record"
-            raw = canonical_json_bytes(value)
-            # Keep the catalogue's object digest stale. The loader must reject it.
-            return raw
-        return raw
+    assignment_digest = record["facet_assignments"][0]
+    assignment_path = f"memory/v1/objects/sha256/{assignment_digest.split(':', 1)[1]}.json"
+    assignment = json.loads(port.files[assignment_path])
+    assignment["target"]["target_id"] = "another-record"
+    assignment_bytes = canonical_json_bytes(assignment)
+    replacement_assignment_digest = content_digest(assignment_bytes)
+    replacement_assignment_path = (
+        f"memory/v1/objects/sha256/{replacement_assignment_digest.split(':', 1)[1]}.json"
+    )
+    del port.files[assignment_path]
+    port.files[replacement_assignment_path] = assignment_bytes
 
-    port.read_file = mismatched
-    with pytest.raises(MemoryReadError):
+    record["facet_assignments"] = [replacement_assignment_digest]
+    record_bytes = canonical_json_bytes(record)
+    replacement_record_digest = content_digest(record_bytes)
+    replacement_record_path = (
+        f"memory/v1/objects/sha256/{replacement_record_digest.split(':', 1)[1]}.json"
+    )
+    del port.files[record_path]
+    port.files[replacement_record_path] = record_bytes
+
+    catalogue["knowledge_records"][0] = replacement_record_digest
+    catalogue["facet_assignments"][0] = replacement_assignment_digest
+    port.files[CATALOGUE] = canonical_json_bytes(catalogue)
+
+    with pytest.raises(MemoryReadError, match="target does not match"):
         MemoryReader(port).list_knowledge_records()
