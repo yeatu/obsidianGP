@@ -169,7 +169,13 @@ def test_metric_average_ignores_undefined_cases():
     assert runner._metric_average([None, None]) is None
 
 def test_standalone_source_read_failures_do_not_change_pack_completeness():
-    for status in ("budget_exceeded", "ambiguous", "not_found"):
+    for status, expected_status in (
+        ("budget_exceeded", "budget_exceeded"),
+        ("ambiguous", "ambiguous"),
+        ("not_found", "not_found"),
+        ("stale_source", "stale"),
+        ("deleted", "deleted"),
+    ):
         assert runner._completeness_honesty(
             search_complete=True,
             context_status="complete",
@@ -177,7 +183,7 @@ def test_standalone_source_read_failures_do_not_change_pack_completeness():
         )
         status_match, non_ok_empty = runner._source_read_contract(
             actual_status=status,
-            expected_status=status,
+            expected_status=expected_status,
             fragments=[],
         )
         assert status_match is True
@@ -241,6 +247,8 @@ def test_explicit_source_read_status_is_checked_independently():
 def test_legacy_context_status_mismatches_remain_classified_and_visible():
     for case_id in (
         "gq-025-source-budget-exceeded",
+        "gq-026-stale-hash",
+        "gq-027-deleted-source",
         "gq-028-ambiguous-source",
         "gq-029-not-found-source",
     ):
@@ -250,6 +258,10 @@ def test_legacy_context_status_mismatches_remain_classified_and_visible():
     assert runner._context_status_diagnostic("gq-010-number-plus-condition", False) == (
         "unexpected_context_status_mismatch"
     )
+    assert runner._context_status_diagnostic("gq-030-document-scope", False) == (
+        "unexpected_context_status_mismatch"
+    )
+    assert runner._context_status_diagnostic("gq-026-stale-hash", True) == "matched"
     assert runner._context_status_diagnostic("gq-025-source-budget-exceeded", True) == "matched"
 
 
