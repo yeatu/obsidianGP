@@ -1,8 +1,1 @@
-{
-  "format": "sfra.memory.event-head.v1",
-  "schema_version": 1,
-  "sequence": 0,
-  "event_id": null,
-  "event_sha256": null,
-  "previous_event_sha256": null
-}
+{"event_id":"interaction-pilot-2026-12-09-001","event_sha256":"sha256:abbab75da6fed4501aa385614a0ef7dd7013b4995410f4bf2d1f6030cf1eb55e","format":"sfra.memory.event-head.v1","previous_event_sha256":null,"schema_version":1,"sequence":1}
