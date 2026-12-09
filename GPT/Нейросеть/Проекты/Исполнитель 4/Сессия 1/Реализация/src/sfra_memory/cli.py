@@ -22,6 +22,12 @@ from .capture import (
     preview_computation_artifact,
     preview_computation_artifact_batch,
 )
+from .canonical import logical_record_id
+from .facet_engine import (
+    FacetValidationError,
+    validate_assignment_review_transition,
+    validate_facet_assignment,
+)
 from .write_request import (
     MAX_PAYLOAD_BYTES,
     MAX_REQUEST_BYTES,
@@ -220,6 +226,20 @@ def _parser() -> argparse.ArgumentParser:
         help="limit the queue to one or more target types; repeatable",
     )
     review_queue.add_argument("--limit", type=int, default=1000)
+
+    review_preview = commands.add_parser(
+        "facet-review-preview",
+        help="preview one exact owner review transition without creating a request or decision",
+    )
+    review_preview.add_argument("--repository", default="yeatu/obsidianGP")
+    review_preview.add_argument("--commit-sha", help="optional exact sfra-memory commit SHA; defaults to the observed branch head")
+    review_preview.add_argument("--assignment-id", required=True, help="exact sha256 logical ID of one proposed assignment")
+    review_preview.add_argument(
+        "--outcome",
+        required=True,
+        choices=("confirmed", "rejected", "disputed"),
+        help="one hypothetical outcome to validate; this command never writes it",
+    )
 
     return parser
 
@@ -1135,10 +1155,196 @@ def _facet_review_queue(args: argparse.Namespace) -> int:
     return 0
 
 
+
+def _is_sha256_identity(value: object) -> bool:
+    return (
+        isinstance(value, str)
+        and len(value) == 71
+        and value.startswith("sha256:")
+        and all(char in "0123456789abcdef" for char in value[7:])
+    )
+
+
+def _facet_review_preview(args: argparse.Namespace) -> int:
+    if not _is_sha256_identity(args.assignment_id):
+        print("SFRA_MEMORY_FACET_REVIEW_PREVIEW_FAILED", file=sys.stderr)
+        return 1
+
+    reader, memory_commit_sha, error = _pinned_memory_reader(args)
+    if error is not None:
+        return error
+
+    try:
+        taxonomy_result = reader.get_taxonomy_snapshot(commit_sha=memory_commit_sha)
+        if taxonomy_result.get("memory_commit_sha") != memory_commit_sha:
+            raise MemoryReadError("facet review preview taxonomy is not pinned")
+        taxonomy = taxonomy_result.get("taxonomy")
+        if not isinstance(taxonomy, dict):
+            raise MemoryReadError("facet review preview taxonomy is malformed")
+
+        all_items = reader.list_facet_assignments(commit_sha=memory_commit_sha)
+        if not isinstance(all_items, list):
+            raise MemoryReadError("facet assignment catalogue is malformed")
+        matches = [
+            item for item in all_items
+            if isinstance(item, dict)
+            and isinstance(item.get("record"), dict)
+            and item["record"].get("assignment_id") == args.assignment_id
+        ]
+        if len(matches) != 1:
+            raise MemoryReadError("requested assignment identity is missing or ambiguous")
+        proposal_item = matches[0]
+        proposal = proposal_item["record"]
+        if proposal.get("state") != "proposed" or proposal.get("review") is not None:
+            raise MemoryReadError("only an unresolved proposed assignment can be previewed")
+
+        target = proposal.get("target")
+        facet_id = proposal.get("facet_id")
+        taxonomy_ref = proposal.get("taxonomy")
+        if not isinstance(target, dict) or not isinstance(facet_id, str) or not isinstance(taxonomy_ref, dict):
+            raise MemoryReadError("proposed assignment identity is malformed")
+
+        related_items = [
+            item for item in all_items
+            if isinstance(item, dict)
+            and isinstance(item.get("record"), dict)
+            and item["record"].get("target") == target
+            and item["record"].get("facet_id") == facet_id
+            and item["record"].get("taxonomy") == taxonomy_ref
+        ]
+        related_metadata = []
+        for item in related_items:
+            record = item["record"]
+            metadata = _facet_assignment_review_metadata(item, taxonomy)
+            predecessor = record.get("supersedes")
+            metadata["supersedes"] = predecessor if _is_sha256_identity(predecessor) else None
+            related_metadata.append(metadata)
+
+        proposal_successors = [
+            item for item in all_items
+            if isinstance(item, dict)
+            and isinstance(item.get("record"), dict)
+            and item["record"].get("supersedes") == args.assignment_id
+        ]
+
+        # These placeholders exist only in memory for contract validation. They
+        # are deliberately not emitted and can never authenticate an owner.
+        preview_time = "__preview_timestamp_set_by_owner_at_submission__"
+        preview_actor = "__authenticated_owner_set_by_writer_at_submission__"
+        candidate = {
+            key: value for key, value in proposal.items()
+            if key != "assignment_id"
+        }
+        candidate.update({
+            "state": args.outcome,
+            "origin": "reviewer",
+            "created_at": preview_time,
+            "supersedes": args.assignment_id,
+            "evidence": [{
+                "evidence_type": "human_review",
+                "reference": "__preview_only_not_a_persisted_reference__",
+            }],
+            "review": {
+                "reviewer": preview_actor,
+                "reviewed_at": preview_time,
+                "outcome": args.outcome,
+            },
+        })
+        candidate["assignment_id"] = logical_record_id(candidate, "assignment_id")
+
+        blockers = []
+        if proposal_successors:
+            blockers.append("proposal_already_has_reviewed_successor")
+        try:
+            validate_facet_assignment(
+                candidate,
+                taxonomy,
+                existing_assignments=[
+                    item["record"] for item in all_items
+                    if isinstance(item, dict) and isinstance(item.get("record"), dict)
+                ],
+            )
+        except FacetValidationError:
+            if args.outcome == "confirmed" and taxonomy.get("status") != "active":
+                blockers.append("taxonomy_not_active")
+            else:
+                blockers.append("candidate_assignment_validation_failed")
+        try:
+            validate_assignment_review_transition(
+                candidate,
+                [
+                    item["record"] for item in all_items
+                    if isinstance(item, dict) and isinstance(item.get("record"), dict)
+                ],
+                actor_type="user",
+                actor_id=preview_actor,
+                event_created_at=preview_time,
+            )
+        except FacetValidationError:
+            blockers.append("owner_predecessor_validation_failed")
+    except Exception:
+        print("SFRA_MEMORY_FACET_REVIEW_PREVIEW_FAILED", file=sys.stderr)
+        return 1
+
+    proposal_metadata = _facet_assignment_review_metadata(proposal_item, taxonomy)
+    related_metadata.sort(key=lambda item: (item.get("created_at") or "", item.get("assignment_id") or ""))
+    blockers = list(dict.fromkeys(blockers))
+    ready = not blockers
+    report = {
+        "status": "READY_FOR_EXPLICIT_OWNER_SUBMISSION" if ready else "BLOCKED",
+        "mode": "read_only_preview",
+        "memory_commit_sha": memory_commit_sha,
+        "taxonomy": {
+            "taxonomy_id": taxonomy.get("taxonomy_id"),
+            "version": taxonomy.get("version"),
+            "status": taxonomy.get("status"),
+        },
+        "proposal": proposal_metadata,
+        "related_assignments": related_metadata[:100],
+        "related_assignment_count": len(related_metadata),
+        "related_assignments_truncated": len(related_metadata) > 100,
+        "diff": {
+            "from_state": "proposed",
+            "to_state": args.outcome,
+            "changed_fields": [
+                "state", "origin", "created_at", "supersedes", "review", "assignment_id"
+            ],
+            "preserved_fields": [
+                "target", "taxonomy", "facet_id", "value", "confidence"
+            ],
+            "supersedes": args.assignment_id,
+            "reviewer_binding": "authenticated_owner_at_submission_time",
+            "review_timestamp_binding": "one_timestamp_shared_by_record_review_and_event",
+        },
+        "validation": {
+            "ready_for_explicit_owner_submission": ready,
+            "blockers": blockers,
+            "writer_revalidation_required": True,
+            "exact_snapshot_must_still_be_current": True,
+        },
+        "safety": {
+            "write_performed": False,
+            "inbox_request_created": False,
+            "review_decision_created": False,
+            "assignment_evidence_included": False,
+            "reviewer_identity_included": False,
+            "source_paths_included": False,
+            "node_ids_included": False,
+            "opaque_target_ids_included": False,
+            "payload_content_included": False,
+            "bulk_decisions_supported": False,
+        },
+    }
+    print(json.dumps(report, ensure_ascii=False, sort_keys=True))
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     args = _parser().parse_args(argv)
     if args.command == "facet-review-queue":
         return _facet_review_queue(args)
+    if args.command == "facet-review-preview":
+        return _facet_review_preview(args)
     if args.command == "query-memory":
         return _query_memory(args)
     if args.command == "list-entities":
