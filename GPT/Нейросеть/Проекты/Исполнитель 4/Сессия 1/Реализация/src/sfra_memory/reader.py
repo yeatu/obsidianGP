@@ -225,8 +225,11 @@ class MemoryReader:
         if not isinstance(payload, Mapping):
             raise MemoryReadError("artifact payload manifest is invalid")
         parts = payload.get("parts")
+        total_size = payload.get("byte_size")
         if not isinstance(parts, list) or not parts:
             raise MemoryReadError("artifact has no payload parts")
+        if type(total_size) is not int or not 1 <= total_size <= 20 * 1024 * 1024:
+            raise MemoryReadError("artifact total byte size is outside the configured limit")
 
         chunks: list[bytes] = []
         for part in parts:
@@ -236,15 +239,11 @@ class MemoryReader:
             digest = part.get("sha256")
             byte_size = part.get("byte_size")
             prefix = f"{MEMORY_ROOT}artifacts/chunks/"
-            if (
-                not isinstance(path, str)
-                or not path.startswith(prefix)
-                or "/" in path[len(prefix):]
-                or path != f"{prefix}{digest.split(':', 1)[1]}.bin"
-                if isinstance(digest, str) and _SHA256_RE.fullmatch(digest)
-                else True
-            ):
-                raise MemoryReadError("artifact part path or digest identity is invalid")
+            if not isinstance(digest, str) or not _SHA256_RE.fullmatch(digest):
+                raise MemoryReadError("artifact part digest identity is invalid")
+            expected_path = f"{prefix}{digest.split(':', 1)[1]}.bin"
+            if not isinstance(path, str) or path != expected_path:
+                raise MemoryReadError("artifact part path does not match its digest identity")
             if type(byte_size) is not int or not 1 <= byte_size <= MAX_BLOB_BYTES:
                 raise MemoryReadError("artifact part byte size is invalid")
             chunk = self.port.read_file(head, path)
