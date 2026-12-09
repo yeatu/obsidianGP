@@ -1,0 +1,8 @@
+{
+  "format": "sfra.memory.inbox-rejection.v1",
+  "schema_version": 1,
+  "request_id": "b-knowledge-record-synthetic-20261209",
+  "rejected_at": "2026-12-09T18:17:00Z",
+  "reason_code": "request_validation_failed",
+  "replacement_request_id": "b-knowledge-record-synthetic-fix-20261209"
+}
