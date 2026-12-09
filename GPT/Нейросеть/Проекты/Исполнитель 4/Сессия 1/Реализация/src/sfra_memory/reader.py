@@ -16,6 +16,11 @@ from .facet_engine import (
 )
 from .github_gitdata import MEMORY_BRANCH, MEMORY_ROOT, MAX_BLOB_BYTES
 from .store import GitDataPort
+from .entity_registry import (
+    EntityRegistryValidationError,
+    alias_candidates,
+    build_entity_registry,
+)
 
 _SHA256_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
 _GIT_SHA_RE = re.compile(r"^[0-9a-f]{40}$")
@@ -165,6 +170,14 @@ class MemoryReader:
             )
         target_id = target.get("target_id")
         candidates = {record.get("record_id")}
+        body = record.get("body")
+        if isinstance(body, Mapping):
+            entity = body.get("entity")
+            relation = body.get("relation")
+            if isinstance(entity, Mapping) and isinstance(entity.get("entity_id"), str):
+                candidates.add(entity["entity_id"])
+            if isinstance(relation, Mapping) and isinstance(relation.get("relation_id"), str):
+                candidates.add(relation["relation_id"])
         source = record.get("source")
         if isinstance(source, Mapping):
             candidates.update({
@@ -253,7 +266,172 @@ class MemoryReader:
                 "record": record,
                 "facet_assignments": assignments,
             })
+        try:
+            build_entity_registry([item["record"] for item in result])
+        except EntityRegistryValidationError:
+            raise MemoryReadError("knowledge records contain an invalid entity registry or relation link") from None
         return result[-limit:] if limit is not None else result
+
+    def _entity_registry_snapshot(self, commit_sha: str | None = None) -> dict[str, Any]:
+        head, _catalogue = self._snapshot(commit_sha)
+        knowledge_items = self.list_knowledge_records(commit_sha=head)
+        records = [item["record"] for item in knowledge_items]
+        try:
+            registry = build_entity_registry(records)
+        except EntityRegistryValidationError:
+            raise MemoryReadError("entity registry failed identity, revision or relation validation") from None
+        item_by_record_id = {
+            item["record"]["record_id"]: item for item in knowledge_items
+        }
+        return {
+            "memory_commit_sha": head,
+            "registry": registry,
+            "item_by_record_id": item_by_record_id,
+        }
+
+    def list_entity_registry(self, *, commit_sha: str | None = None) -> dict[str, Any]:
+        """Return the latest entity revisions and link counts from one exact memory snapshot."""
+        snapshot = self._entity_registry_snapshot(commit_sha)
+        registry = snapshot["registry"]
+        item_by_record_id = snapshot["item_by_record_id"]
+        entities = []
+        for entity_id, record in sorted(registry["entities"].items()):
+            item = item_by_record_id[record["record_id"]]
+            entities.append({
+                "entity_id": entity_id,
+                "record_id": record["record_id"],
+                "object_sha256": item["object_sha256"],
+                "entity": record["body"]["entity"],
+                "facet_assignments": item["facet_assignments"],
+            })
+        return {
+            "format": "sfra.entity-registry-result.v1",
+            "memory_branch": MEMORY_BRANCH,
+            "memory_commit_sha": snapshot["memory_commit_sha"],
+            "entity_count": len(entities),
+            "relation_count": len(registry["relations"]),
+            "entities": entities,
+        }
+
+    def resolve_entity(
+        self,
+        identifier: str,
+        *,
+        entity_type: str | None = None,
+        namespace: str | None = None,
+        language: str | None = None,
+        scope: str | None = None,
+        commit_sha: str | None = None,
+    ) -> dict[str, Any]:
+        """Resolve an exact entity ID or label/alias without guessing across collisions."""
+        if not isinstance(identifier, str) or not identifier.strip():
+            raise ValueError("entity identifier is required")
+        snapshot = self._entity_registry_snapshot(commit_sha)
+        entities = snapshot["registry"]["entities"]
+        if identifier.startswith("ent:"):
+            exact = entities.get(identifier)
+            matches = []
+            if exact is not None:
+                descriptor = exact["body"]["entity"]
+                if (entity_type is None or descriptor["entity_type"] == entity_type) and (
+                    namespace is None or descriptor["namespace"] == namespace
+                ):
+                    matches = [exact]
+        else:
+            try:
+                matches = alias_candidates(
+                    entities,
+                    identifier,
+                    entity_type=entity_type,
+                    namespace=namespace,
+                    language=language,
+                    scope=scope,
+                )
+            except EntityRegistryValidationError:
+                raise ValueError("entity alias query is invalid") from None
+        item_by_record_id = snapshot["item_by_record_id"]
+        candidates = []
+        for record in matches:
+            descriptor = record["body"]["entity"]
+            item = item_by_record_id[record["record_id"]]
+            candidates.append({
+                "entity_id": descriptor["entity_id"],
+                "entity_type": descriptor["entity_type"],
+                "namespace": descriptor["namespace"],
+                "preferred_label": descriptor["preferred_label"],
+                "record_id": record["record_id"],
+                "object_sha256": item["object_sha256"],
+            })
+        status = "not_found" if not candidates else "resolved" if len(candidates) == 1 else "ambiguous"
+        return {
+            "format": "sfra.entity-resolution.v1",
+            "memory_branch": MEMORY_BRANCH,
+            "memory_commit_sha": snapshot["memory_commit_sha"],
+            "query": identifier,
+            "status": status,
+            "match_count": len(candidates),
+            "candidates": candidates,
+        }
+
+    def list_entity_relations(
+        self,
+        entity_id: str | None = None,
+        *,
+        relation_type: str | None = None,
+        direction: str = "both",
+        commit_sha: str | None = None,
+    ) -> dict[str, Any]:
+        """List one-hop relation edges without recursively embedding related objects."""
+        if entity_id is not None and (
+            not isinstance(entity_id, str) or not re.fullmatch(r"ent:[0-9a-f]{64}", entity_id)
+        ):
+            raise ValueError("entity_id must be an exact stable entity ID")
+        if direction not in {"both", "outgoing", "incoming"}:
+            raise ValueError("direction must be both, outgoing or incoming")
+        snapshot = self._entity_registry_snapshot(commit_sha)
+        registry = snapshot["registry"]
+        item_by_record_id = snapshot["item_by_record_id"]
+        if entity_id is not None and entity_id not in registry["entities"]:
+            raise ValueError("entity_id does not exist in the pinned registry")
+        edges = []
+        for relation_id, record in sorted(registry["relations"].items()):
+            relation = record["body"]["relation"]
+            if relation_type is not None and relation["relation_type"] != relation_type:
+                continue
+            source_id = relation["source_entity_id"]
+            target_id = relation["target_entity_id"]
+            if entity_id is not None:
+                if direction == "outgoing" and source_id != entity_id:
+                    continue
+                if direction == "incoming" and target_id != entity_id:
+                    continue
+                if direction == "both" and entity_id not in {source_id, target_id}:
+                    continue
+            source = registry["entities"][source_id]["body"]["entity"]
+            target = registry["entities"][target_id]["body"]["entity"]
+            item = item_by_record_id[record["record_id"]]
+            edges.append({
+                "relation_id": relation_id,
+                "record_id": record["record_id"],
+                "object_sha256": item["object_sha256"],
+                "relation_type": relation["relation_type"],
+                "source": {
+                    "entity_id": source_id,
+                    "preferred_label": source["preferred_label"],
+                },
+                "target": {
+                    "entity_id": target_id,
+                    "preferred_label": target["preferred_label"],
+                },
+                "qualifiers": relation["qualifiers"],
+            })
+        return {
+            "format": "sfra.entity-relations-result.v1",
+            "memory_branch": MEMORY_BRANCH,
+            "memory_commit_sha": snapshot["memory_commit_sha"],
+            "match_count": len(edges),
+            "relations": edges,
+        }
 
     def query_knowledge_records(
         self,
