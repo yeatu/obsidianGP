@@ -297,6 +297,50 @@ def preview_computation_artifact(
     return report
 
 
+def preview_computation_artifact_batch(
+    artifacts: Sequence[tuple[Mapping[str, Any], bytes]],
+) -> dict[str, Any]:
+    """Validate a bounded set of computation artifacts without writing or networking."""
+    if isinstance(artifacts, (str, bytes)) or not isinstance(artifacts, Sequence):
+        raise CaptureError("artifacts must be a sequence")
+    if not 1 <= len(artifacts) <= 100:
+        raise CaptureError("artifact batch must contain between 1 and 100 items")
+
+    reports: list[dict[str, Any]] = []
+    request_ids: set[str] = set()
+    total_payload_bytes = 0
+    counts: dict[str, int] = {}
+    for index, item in enumerate(artifacts):
+        if (
+            not isinstance(item, (tuple, list))
+            or len(item) != 2
+        ):
+            raise CaptureError(f"artifact batch item {index} must contain a request and payload")
+        request, payload = item
+        report = preview_computation_artifact(request, payload)
+        request_id = report["request_id"]
+        if request_id in request_ids:
+            raise CaptureError("artifact batch contains duplicate request IDs")
+        request_ids.add(request_id)
+        reports.append(report)
+        total_payload_bytes += report["payload"]["byte_size"]
+        artifact_kind = report["artifact_kind"]
+        counts[artifact_kind] = counts.get(artifact_kind, 0) + 1
+
+    canonical_items = canonical_json_bytes(reports)
+    return {
+        "format": "sfra.memory.capture-preview-batch.v1",
+        "artifact_count": len(reports),
+        "total_payload_bytes": total_payload_bytes,
+        "artifact_kind_counts": dict(sorted(counts.items())),
+        "batch_sha256": content_digest(canonical_items),
+        "artifacts": reports,
+        "write_performed": False,
+        "inbox_modified": False,
+        "network_accessed": False,
+    }
+
+
 def _check_no_symlink_components(path: Path) -> None:
     absolute = path.absolute()
     for parent in (absolute, *absolute.parents):
