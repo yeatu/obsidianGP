@@ -1,8 +1,16 @@
 import json
+import sqlite3
 
 import pytest
 
 from sfra_memory.canonical import canonical_json_bytes, content_digest
+from sfra_memory.capture import (
+    build_b1_context_pack_request,
+    build_e1_index_snapshot_request,
+    build_e2_index_snapshot_request,
+    build_e2_retrieval_result_request,
+    write_computation_artifact_to_inbox,
+)
 from sfra_memory.github_gitdata import BranchConflict
 from sfra_memory.reader import MemoryReader
 from sfra_memory.store import IdempotencyConflict, MemoryStore
@@ -59,7 +67,7 @@ class FakeGitDataPort:
                         "format": {"const": "sfra.computation-artifact.v1"},
                         "schema_version": {"const": 1},
                         "artifact_id": {"type": "string", "pattern": "^sha256:[0-9a-f]{64}$"},
-                        "artifact_kind": {"enum": ["b1_context_pack", "e1_index_snapshot", "other"]},
+                        "artifact_kind": {"enum": ["b1_context_pack", "e1_index_snapshot", "e2_search_index", "retrieval_result", "other"]},
                         "created_at": {"type": "string", "format": "date-time"},
                         "source_binding": {
                             "type": "object",
@@ -677,3 +685,182 @@ def test_computation_artifact_inbox_round_trips_to_provenance_query(tmp_path):
         result.object_sha256,
         commit_sha=result.commit_sha,
     ) == payload
+
+
+def _capture_source_binding():
+    return {
+        "repository": "yeatu/obsidianGP",
+        "branch": "main",
+        "commit_sha": "a" * 40,
+        "scope": "ГП/",
+    }
+
+
+def _persist_capture_request(tmp_path, store, request, payload):
+    root = tmp_path / "inbox" / "v1"
+    request_path, _ = write_computation_artifact_to_inbox(root, request, payload)
+    process_write_request(
+        request_path,
+        inbox_root=root,
+        store=store,
+        authenticated_actor="yeatu",
+    )
+    return request["record"]["artifact_kind"], request["record"]["producer"]["component"], payload
+
+
+def test_e1_e2_b1_capture_adapters_round_trip_through_store_and_reader(tmp_path):
+    created_at = "2026-12-09T17:00:00Z"
+    source_binding = _capture_source_binding()
+    port = FakeGitDataPort()
+    store = MemoryStore(port)
+    expected = []
+
+    # E1: a verifier-approved fixture preserves the E1 input-vault provenance
+    # independently of the SFRA main:ГП source binding.
+    state = tmp_path / "e1-state"
+    state_root = state / "state"
+    state_root.mkdir(parents=True)
+    e1_database = b"synthetic-e1-sqlite-snapshot"
+    e1_manifest = {
+        "format_version": 1,
+        "database": "state/structure.sqlite3",
+        "database_sha256": content_digest(e1_database),
+        "sqlite_schema_version": 2,
+        "source_repository": "yeatu/obsidianGP",
+        "vault_ref": "executor-1/synthetic-vault",
+        "vault_commit_sha": "b" * 40,
+        "indexer_version": "0.2.0",
+        "workflow_run_id": "synthetic",
+        "updated_at": created_at,
+    }
+    (state_root / "manifest.json").write_text(
+        json.dumps(e1_manifest, sort_keys=True), encoding="utf-8"
+    )
+    (state_root / "structure.sqlite3").write_bytes(e1_database)
+    e1_request, e1_payload = build_e1_index_snapshot_request(
+        request_id="capture-e2e-e1",
+        state_dir=state,
+        source_binding=source_binding,
+        verify_state=lambda root: e1_manifest,
+        created_at=created_at,
+    )
+    expected.append(_persist_capture_request(tmp_path, store, e1_request, e1_payload))
+
+    # E2 index snapshot: validate a real SQLite/FTS5 schema-v2 database before
+    # handing its exact bytes to the content-addressed memory writer.
+    e2_path = tmp_path / "e2-index.sqlite3"
+    connection = sqlite3.connect(e2_path)
+    connection.executescript("""
+        CREATE TABLE index_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+        INSERT INTO index_meta VALUES ('schema_version', '2');
+        CREATE TABLE documents (source_path TEXT PRIMARY KEY);
+        CREATE TABLE nodes (node_id TEXT PRIMARY KEY);
+        CREATE TABLE node_versions (
+            version_id INTEGER PRIMARY KEY,
+            node_id TEXT NOT NULL,
+            raw_text TEXT NOT NULL
+        );
+        CREATE VIRTUAL TABLE node_fts USING fts5(raw_text);
+        INSERT INTO documents VALUES ('__synthetic__/e2.md');
+        INSERT INTO nodes VALUES ('node-e2-synthetic');
+        INSERT INTO node_versions VALUES (1, 'node-e2-synthetic', 'synthetic only');
+        INSERT INTO node_fts(rowid, raw_text) VALUES (1, 'synthetic only');
+    """)
+    connection.commit()
+    connection.close()
+    e2_index_payload = e2_path.read_bytes()
+    e2_index_request = build_e2_index_snapshot_request(
+        request_id="capture-e2e-e2-index",
+        snapshot_bytes=e2_index_payload,
+        source_binding=source_binding,
+        producer_version="0.1.0",
+        created_at=created_at,
+    )
+    expected.append(_persist_capture_request(tmp_path, store, e2_index_request, e2_index_payload))
+
+    # E2 retrieval output: retain the exact node version addresses returned by
+    # the one-shot engine, alongside the full (synthetic) retrieval report.
+    e2_report = {
+        "runtime": "one-shot-memory",
+        "source_index": {"documents_active": 1, "documents_total": 1, "nodes_current": 1},
+        "search_index": {"inserted": 1},
+        "entities_loaded": 0,
+        "integrity": {"ok": True},
+        "search": {
+            "query": "synthetic query",
+            "status": "ok",
+            "results": [{
+                "node_id": "node-e2-synthetic",
+                "content_hash": "sha256:" + "c" * 64,
+                "source_path": "__synthetic__/e2.md",
+                "excerpt": "synthetic only",
+            }],
+        },
+    }
+    e2_result_request = build_e2_retrieval_result_request(
+        request_id="capture-e2e-e2-result",
+        search_report=e2_report,
+        source_binding=source_binding,
+        producer_version="0.1.0",
+        created_at=created_at,
+    )
+    e2_result_payload = canonical_json_bytes(e2_report)
+    expected.append(_persist_capture_request(tmp_path, store, e2_result_request, e2_result_payload))
+
+    # B1: the adapter refuses an unvalidated pack and links every selected
+    # node version. The no-op callback here stands in for B1's real validator;
+    # its schema behavior is separately covered by the B1 package's tests.
+    pack = {
+        "schema_version": "sfra.context_pack.v1",
+        "status": "complete",
+        "query": "synthetic query",
+        "Included": [{
+            "node_id": "node-e2-synthetic",
+            "content_hash": "sha256:" + "c" * 64,
+            "raw_text": "synthetic only",
+            "trust_label": "untrusted_source_data",
+            "inclusion_reason": "retrieval_candidate",
+        }],
+        "Coverage": [],
+        "Deferred": [],
+        "Parallel Sources": [],
+        "Known": [],
+        "Version Changes": [],
+        "Statistics": {
+            "retrieved_count": 1, "included_count": 1, "deferred_count": 0,
+            "known_count": 0, "not_found_aspect_count": 0, "focus_count": 0,
+            "coverage_available_ratio": None, "coverage_included_ratio": None,
+            "budget_tokens": 100, "tokens_used": 4, "response_tokens_estimated": 0,
+            "token_counter": {
+                "name": "synthetic", "version": "1", "encoding": "utf-8",
+                "exact_for_encoding": False, "exact_for_client_model": False,
+            },
+            "rejected_count": 0,
+        },
+        "Diagnostics": [],
+    }
+    b1_request = build_b1_context_pack_request(
+        request_id="capture-e2e-b1",
+        context_pack=pack,
+        source_binding=source_binding,
+        producer_version="1.0.0",
+        validate_context_pack=lambda value: None,
+        created_at=created_at,
+    )
+    b1_payload = canonical_json_bytes(pack)
+    expected.append(_persist_capture_request(tmp_path, store, b1_request, b1_payload))
+
+    reader = MemoryReader(port)
+    for artifact_kind, component, payload in expected:
+        matches = reader.query_artifacts(
+            artifact_kind=artifact_kind,
+            source_commit_sha="a" * 40,
+            producer_component=component,
+        )
+        assert len(matches) == 1
+        restored = reader.load_artifact_payload(matches[0]["object_sha256"])
+        assert restored == payload
+
+    catalogue = json.loads(port.snapshots[port.head][CATALOGUE])
+    assert len(catalogue["computation_artifacts"]) == 4
+    assert catalogue["generation"] == 4
