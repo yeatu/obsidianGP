@@ -220,3 +220,49 @@ GITHUB_TOKEN=... python -m sfra_memory.cli query-knowledge \\
 Repeat `--facet` and `--exclude-facet` to combine required and excluded classifications. Repeat `--state` to select assignment states; the default is `confirmed`. Proposed assignments require an explicit facet filter and an explicit `--state proposed` opt-in. The command pins one observed `sfra-memory` commit and passes that SHA to `MemoryReader.query_knowledge_records()`.
 
 Output is a metadata-only projection: record/object identities, record kind and timestamp, repository/branch/source revision and content hashes, body label/language and entity/relation counts, plus safe facet labels and states. It omits knowledge text, normalized content, source paths, heading paths, line ranges, Node IDs, entity names, relation details, assignment evidence and review details. The command requires a GitHub token with read access and has no write path.
+
+
+## Stable entity registry and relation links
+
+Knowledge records with `record_kind="entity"` form the entity registry. An entity has a stable opaque identity derived from an explicit tuple:
+
+```python
+from sfra_memory.entity_registry import entity_id_for
+
+entity_id = entity_id_for(
+    namespace="sfra",
+    entity_type="person",
+    identity_key="people/example-001",
+)
+# ent:<64 lowercase hex characters>
+```
+
+The `identity_key` is an owner/source-defined stable key, not a display name. It is case-sensitive and Unicode-normalized to NFC. Labels and aliases may change without changing the entity ID. This avoids treating spelling changes, transliterations or homonyms as automatic identity changes.
+
+An entity knowledge record stores the `entity_id`, namespace, entity type, immutable identity key, preferred label and bounded aliases in `body.entity`. Alias lookup normalizes Unicode compatibility forms, case and whitespace. Alias collisions across entities are preserved. `MemoryReader.resolve_entity()` returns `ambiguous` with all candidates instead of guessing.
+
+Entity revisions are immutable knowledge records. A new revision must set `supersedes` to the exact current prior `record_id`; forks, missing predecessors, disconnected histories and duplicate stable IDs are rejected. The stable entity ID remains the same across all revisions. Facet assignments may target that stable ID with `target_type="entity"`, so a label update does not detach classification from the entity.
+
+Relations use knowledge records with `record_kind="relation"`. The relation identity is derived from predicate, source entity ID, target entity ID and scalar qualifiers. Each relation record stores stable endpoint IDs only. The writer rejects a relation unless both endpoints already exist in the same observed `sfra-memory` snapshot. Relation revisions use the same exact-predecessor rule as entities.
+
+**Content-addressing boundary:** entity IDs (`ent:...`) and relation IDs (`rel:...`) are identity keys, not record/object digests. Relation records never point at entity object hashes, and entity records do not embed relation object hashes. This removes recursive content-address dependencies. The semantic relation graph may still contain cycles; it is stored as a flat edge set and queried one hop at a time, without recursively embedding related entities.
+
+Read-only APIs pin the same exact memory commit throughout each operation:
+
+```python
+registry = reader.list_entity_registry(commit_sha=memory_sha)
+resolution = reader.resolve_entity(
+    "Example Person",
+    entity_type="person",
+    commit_sha=memory_sha,
+)
+edges = reader.list_entity_relations(
+    resolution["candidates"][0]["entity_id"],
+    direction="outgoing",
+    commit_sha=memory_sha,
+)
+```
+
+`list_entity_registry()` returns latest entity revisions and counts of resolved relation records. `resolve_entity()` accepts an exact entity ID or a preferred label/alias. `list_entity_relations()` returns flat edges with endpoint IDs and labels; it does not recursively inline the registry or relation graph. Orphaned endpoints and invalid revision histories fail closed.
+
+The entity registry implementation reuses the existing append-only `knowledge_records` catalogue and `knowledge-record.schema.json`. It does not add a second mutable catalogue or require a new memory-branch migration. The GitHub writer remains scoped to `sfra-memory` and `memory/v1/**`; W1 remains read-only.
