@@ -1,12 +1,58 @@
 # SFRA — оперативная панель проекта
 
+
+
+## 0. Current state override — 2026-12-09 (owner operating decisions and real-materials pilot)
+
+**Snapshot:** 2026-12-09, after the owner-approved read-only real-materials pilot and closure of the source/workload decision.
+**Main at the start of this documentation update:** `a69ed0c226dac69546f91b2b29e47621f4aa45fa`. Re-read the live branch SHA before every merge.
+**Current owner decisions:** #145 comment [#7547713811](https://github.com/yeatu/obsidianGP/issues/145#issuecomment-7547713811); C1 disposition [#7547790115](https://github.com/yeatu/obsidianGP/issues/145#issuecomment-7547790115). Issue #145 is now closed completed.
+**Scoped owner authorization:** #483 comment [#7547761388](https://github.com/yeatu/obsidianGP/issues/483#issuecomment-7547761388). This authorizes the existing W1 worker scope and one monitored live acceptance after readiness checks; it does not authorize broader permissions, source writes, external providers or unrelated triggers.
+**Real-materials pilot:** [Actions run #48275558891](https://github.com/yeatu/obsidianGP/actions/runs/48275558891) SUCCESS. PR [#553](https://github.com/yeatu/obsidianGP/pull/553) was closed unmerged because it was a one-off pilot workflow, not product runtime. Evidence remains in #483 comment [#7547338626](https://github.com/yeatu/obsidianGP/issues/483#issuecomment-7547338626).
+
+### Owner-approved operating envelope
+
+| Parameter | Decision |
+|---|---|
+| Manual daily request cap | None |
+| Active indexing workers | Maximum 2 |
+| Pending queue | GitHub Actions `queue: max`, up to 100 pending runs per concurrency group |
+| Latency objective | p95 ≤5 minutes after worker admission; target, not measured SLA |
+| Derived index | Request-local only; remove after invocation |
+| Logs/checks retention | 14 days; repository setting must be verified/applied |
+| Manual recovery window | Up to 14 calendar days |
+| Source/RPO | Rebuild from exact pinned `main` commit SHA |
+| Extra infrastructure | None without measured need and separate approval |
+| Numeric budget ceiling | Not set; current design avoids extra provider/storage spend |
+
+**Capacity warning:** no daily quota does not mean unbounded throughput. GitHub documents a maximum of 100 pending jobs/workflow runs per concurrency group with `queue: max`; runs beyond that are canceled/rejected. The existing two worker-slot groups therefore remain bounded by GitHub's queue and account-level runner limits. A canceled or overflowed run must be visible in Actions and recovered by preserving the original Issue, then creating a linked owner-authored `[SFRA]` Issue with a new request ID and the same intended payload. Do not edit the original request or fabricate a terminal marker. See [GitHub Actions concurrency limits](https://docs.github.com/en/actions/reference/limits).
+
+### Current completion state
+
+- E1/E2/E3/B1/W1 integration and the synthetic ChatGPT/GitHub round-trip remain accepted.
+- A read-only full-corpus pilot has now passed against the real `ГП/` subtree: 66 Markdown files, 9,080 structural nodes, 21 passages, 9,080 unique final Node IDs, zero unresolved collisions, and identical inventories from two independent builds.
+- Four real-corpus retrieval/exact-read cases and eight in-memory W1 search/read operations passed. All four Context Packs were `budget_limited`, with their requested target included; this remains a budget/coverage observation, not a retrieval failure.
+- Production W1 is still default-off. The dedicated workflow remains limited to `issues.opened`, owner-authored `[SFRA]` Issues, `contents: read` + `issues: write` in the worker job, exact event-SHA source binding, and bounded comments on the originating Issue only.
+- #483 remains the controlling production-readiness gate. Before activation: re-run/read back the relevant exact-head checks, verify and set repository-level 14-day Actions retention, document queue overflow/recovery, then enable `SFRA_W1_PRODUCTION_ENABLED=1` and perform one monitored live acceptance run. No production variable has been enabled by this update.
+- #436 remains open as the controlling C1 emergency execution directive; #20 remains the normative governance protocol. PR #540 and PRs #381/#382 remain validation-only drafts and are not merge targets.
+
+### Next required actions
+
+1. Complete an exact-main W1/checkout/workflow safety audit and verify recovery behavior under the owner's 14-day recovery window.
+2. Verify the repository/organization Actions log/check retention setting is 14 days. The workflow YAML cannot set this repository-level control.
+3. Confirm the current main SHA and exact-head synthetic checks immediately before activation.
+4. Enable only the already-authorized `SFRA_W1_PRODUCTION_ENABLED` repository variable, then run one owner-authored monitored `[SFRA]` request through the existing workflow. Capture the exact Issue, Actions run, source SHA, bounded response, cleanup and measured latency in #483.
+5. Do not claim completion until the live request is read back from its originating Issue and all source/provenance/cleanup checks pass.
+
+---
+
 > Точка входа для AI-участников. Источник истины — соответствующая GitHub Issue и её последние действующие события. Нормативный процесс — [Issue #20, Governance Protocol v2.4](https://github.com/yeatu/obsidianGP/issues/20). Панель не заменяет CLAIM, RELEASE, review, CI или решение координатора.
 
 **Снимок:** 2026-12-08, после интеграции synthetic W1 search_vault и read_source cross-snapshot round-trips.
 **Текущий `main` на момент снимка:** `6c3e5051679c3e87ba10e33e4fe389ecff9b2797` (merge PR #529). Точный live SHA перепроверять в GitHub перед каждой интеграцией.
 **Последние W1 изменения:** PRs #498–#503 — dormant production worker and hosted scheduler; PR #505 — one-shot isolated full-corpus pilot; PR #508 — transport-only bridge smoke; PR #521/#525 — synthetic-only GitHub Issue search/content projection; PR #529 — fixed synthetic `read_source` operation against a fresh physical E3 snapshot, preserving the logical Node ID and Content Hash.
 **Последние retrieval-качества изменения:** PR #510 — synthetic structural-granularity baseline; PR #511 — E2 focused sibling-group retrieval; PR #516 — B1 Context Pack priority for `focused_structural_group`.
-**Активные открытые Issues:** #436 (C1 emergency directive), #145 (owner operational inputs), #20 (Governance v2.4), #483 (authorization-gated W1 production readiness). Открытые инженерные Draft PR: #381 и #382, оба validation-only и не являются merge targets.
+**Актуальные открытые Issues:** #436 (C1 emergency directive), #20 (Governance v2.4), #483 (production W1 readiness). Issue #145 закрыта после получения owner operating decisions. PR #553 закрыт unmerged после одноразового read-only pilot. Draft/validation-only PR #540, #381 и #382 не являются merge targets.
 
 
 ## 0. Current state override — 2026-12-08 (controlling current status)
