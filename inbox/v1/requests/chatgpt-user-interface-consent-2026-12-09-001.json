@@ -1,0 +1,104 @@
+{
+  "format": "sfra.memory.write-request.v1",
+  "schema_version": 1,
+  "request_id": "chatgpt-user-interface-consent-2026-12-09-001",
+  "record_kind": "interaction_record",
+  "actor_type": "user",
+  "actor_id": "yeatu",
+  "created_at": "2026-12-09T20:40:00Z",
+  "target_type": "interaction",
+  "record": {
+    "format": "sfra.interaction-record.v1",
+    "schema_version": 1,
+    "session_id": "chatgpt-user-interface-2026-12-09",
+    "sequence": 1,
+    "capture_mode": "structured",
+    "created_at": "2026-12-09T20:40:00Z",
+    "updated_at": "2026-12-09T20:40:00Z",
+    "participants": [
+      {
+        "participant_id": "owner",
+        "role": "user",
+        "label": "repository owner"
+      },
+      {
+        "participant_id": "assistant",
+        "role": "assistant",
+        "label": "ChatGPT"
+      }
+    ],
+    "entries": [
+      {
+        "entry_id": "message-user-interface-001",
+        "entry_type": "message",
+        "created_at": "2026-12-09T20:40:00Z",
+        "speaker_id": "owner",
+        "content": "В идеале я бы вообще хотел взаимодействовать исключительно через чат GPT, без какого-то отвлечения.",
+        "content_format": "plain_text",
+        "tags": [
+          "user-preference",
+          "chatgpt-only-interface"
+        ]
+      },
+      {
+        "entry_id": "message-public-personal-data-consent-001",
+        "entry_type": "message",
+        "created_at": "2026-12-09T20:40:00Z",
+        "speaker_id": "owner",
+        "content": "Мне всё равно на личные данные.",
+        "content_format": "plain_text",
+        "tags": [
+          "consent",
+          "personal-data-storage"
+        ]
+      },
+      {
+        "entry_id": "decision-chatgpt-interface-001",
+        "entry_type": "decision",
+        "created_at": "2026-12-09T20:40:00Z",
+        "speaker_id": "assistant",
+        "content": "ChatGPT является единственным пользовательским интерфейсом проекта. GitHub, Git, CLI, Actions, тестирование и сохранение состояния используются ассистентом за кулисами. Пользователю сообщаются понятные результаты, а не рутинные технические операции.",
+        "content_format": "plain_text",
+        "tags": [
+          "operating-mode",
+          "user-interface"
+        ]
+      },
+      {
+        "entry_id": "decision-personal-data-consent-001",
+        "entry_type": "decision",
+        "created_at": "2026-12-09T20:40:00Z",
+        "speaker_id": "owner",
+        "content": "После уведомления, что репозиторий публичный и сохранённые записи доступны другим людям, пользователь подтвердил, что не возражает против хранения относящихся к нему личных сведений в памяти проекта.",
+        "content_format": "plain_text",
+        "tags": [
+          "owner-consent",
+          "public-memory",
+          "personal-data"
+        ]
+      },
+      {
+        "entry_id": "constraint-sensitive-materials-001",
+        "entry_type": "constraint",
+        "created_at": "2026-12-09T20:40:00Z",
+        "speaker_id": "assistant",
+        "content": "Согласие на хранение личных сведений пользователя не распространяется на пароли, токены, приватные ключи, иные credentials или чужие закрытые данные. Такие материалы не включаются в память.",
+        "content_format": "plain_text",
+        "tags": [
+          "security",
+          "credentials",
+          "third-party-data"
+        ]
+      }
+    ],
+    "summary": "Пользователь хочет взаимодействовать с проектом исключительно через чат ChatGPT. Ассистент самостоятельно выполняет технические операции и сообщает понятные итоги. После явного уведомления о публичности репозитория пользователь подтвердил, что не возражает против хранения относящихся к нему личных сведений в памяти проекта. Секреты доступа и чужие закрытые данные по-прежнему исключены.",
+    "decisions": [],
+    "open_questions": [],
+    "intents": [
+      "Сохранять полезные договорённости и контекст взаимодействия в долговременной памяти проекта без ручной работы пользователя.",
+      "Оставить ChatGPT единственным пользовательским интерфейсом, а проектные инструменты использовать за кулисами."
+    ],
+    "state": "open",
+    "source_commit_sha": "b4572680266b88936b202294ea531380242e3f83"
+  }
+}
