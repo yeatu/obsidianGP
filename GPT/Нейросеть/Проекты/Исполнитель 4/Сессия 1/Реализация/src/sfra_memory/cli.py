@@ -1,0 +1,59 @@
+"""Command line entry point for the isolated SFRA memory writer."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+
+from .github_gitdata import GitDataError, GitHubGitDataPort
+from .store import MemoryStore, MemoryStoreError
+from .write_request import MemoryWriteRequestError, process_write_request
+
+
+def _parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="sfra-memory")
+    commands = parser.add_subparsers(dest="command", required=True)
+    consume = commands.add_parser("consume", help="validate and persist one inbox request")
+    consume.add_argument("--request-file", required=True)
+    consume.add_argument("--inbox-root", required=True)
+    consume.add_argument("--repository", required=True)
+    consume.add_argument("--authenticated-actor", required=True)
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = _parser().parse_args(argv)
+    token = os.environ.get("GITHUB_TOKEN", "")
+    if not token:
+        print("SFRA_MEMORY_WRITE_CONFIGURATION_ERROR", file=sys.stderr)
+        return 2
+    try:
+        port = GitHubGitDataPort(args.repository, token)
+        store = MemoryStore(port)
+        result = process_write_request(
+            args.request_file,
+            inbox_root=args.inbox_root,
+            store=store,
+            authenticated_actor=args.authenticated_actor,
+        )
+    except (MemoryWriteRequestError, MemoryStoreError, GitDataError, OSError, ValueError):
+        print("SFRA_MEMORY_WRITE_FAILED", file=sys.stderr)
+        return 1
+
+    print(json.dumps({
+        "status": "STORED",
+        "branch": result.branch,
+        "commit_sha": result.commit_sha,
+        "record_id": result.logical_id,
+        "object_sha256": result.object_sha256,
+        "event_id": result.event_id,
+        "sequence": result.sequence,
+        "idempotent_replay": result.idempotent_replay,
+    }, sort_keys=True))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
