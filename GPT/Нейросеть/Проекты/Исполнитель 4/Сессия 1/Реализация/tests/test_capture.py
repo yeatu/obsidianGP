@@ -1,0 +1,257 @@
+from __future__ import annotations
+
+import hashlib
+import io
+import json
+import sqlite3
+from pathlib import Path
+from zipfile import ZipFile
+
+import pytest
+
+from sfra_memory.capture import (
+    CaptureError,
+    build_b1_context_pack_request,
+    build_computation_artifact_request,
+    build_e1_index_snapshot_request,
+    build_e2_index_snapshot_request,
+    build_e2_retrieval_result_request,
+    write_computation_artifact_to_inbox,
+)
+from sfra_memory.canonical import canonical_json_bytes, content_digest
+
+
+def _source_binding(**extra):
+    return {
+        "repository": "yeatu/obsidianGP",
+        "branch": "main",
+        "commit_sha": "a" * 40,
+        "scope": "ГП/",
+        **extra,
+    }
+
+
+def test_build_request_pins_provenance_and_content_addressed_payload():
+    payload = b'{"synthetic":true}'
+    request = build_computation_artifact_request(
+        request_id="capture-test-001",
+        artifact_kind="other",
+        source_binding=_source_binding(),
+        producer={"component": "fixture", "version": "1.0.0", "schema_version": 1},
+        payload_bytes=payload,
+        media_type="application/json",
+        created_at="2026-12-09T16:30:00Z",
+    )
+    assert request["record_kind"] == "computation_artifact"
+    assert request["record"]["source_binding"]["commit_sha"] == "a" * 40
+    assert request["payload_ref"]["sha256"] == content_digest(payload)
+    assert request["payload_ref"]["path"] == f"payloads/{hashlib.sha256(payload).hexdigest()}.bin"
+
+
+def test_build_request_rejects_unpinned_source_and_invalid_artifact_kind():
+    with pytest.raises(CaptureError, match="main:ГП"):
+        build_computation_artifact_request(
+            request_id="bad-source", artifact_kind="other",
+            source_binding={**_source_binding(), "branch": "feature"},
+            producer={"component": "fixture", "version": "1"},
+            payload_bytes=b"safe", media_type="application/octet-stream",
+        )
+    with pytest.raises(CaptureError, match="artifact_kind"):
+        build_computation_artifact_request(
+            request_id="bad-kind", artifact_kind="not-real",
+            source_binding=_source_binding(),
+            producer={"component": "fixture", "version": "1"},
+            payload_bytes=b"safe", media_type="application/octet-stream",
+        )
+
+
+def test_write_to_inbox_is_append_only_and_reuses_exact_payload(tmp_path):
+    payload = b"same payload"
+    root = tmp_path / "inbox" / "v1"
+    request = build_computation_artifact_request(
+        request_id="capture-write-001", artifact_kind="other",
+        source_binding=_source_binding(),
+        producer={"component": "fixture", "version": "1"},
+        payload_bytes=payload, media_type="application/octet-stream",
+    )
+    request_path, payload_path = write_computation_artifact_to_inbox(root, request, payload)
+    assert request_path.read_bytes().endswith(b"\n")
+    assert payload_path.read_bytes() == payload
+
+    second = build_computation_artifact_request(
+        request_id="capture-write-002", artifact_kind="other",
+        source_binding=_source_binding(),
+        producer={"component": "fixture", "version": "1"},
+        payload_bytes=payload, media_type="application/octet-stream",
+    )
+    second_request, second_payload = write_computation_artifact_to_inbox(root, second, payload)
+    assert second_request.exists()
+    assert second_payload == payload_path
+
+    with pytest.raises(CaptureError, match="append-only"):
+        write_computation_artifact_to_inbox(root, request, payload)
+    assert payload_path.read_bytes() == payload
+
+
+def test_e1_snapshot_adapter_bundles_verified_manifest_and_database(tmp_path):
+    state = tmp_path / "state"
+    state.mkdir()
+    database = b"synthetic-sqlite-snapshot-bytes"
+    manifest = {
+        "format_version": 1,
+        "database": "state/structure.sqlite3",
+        "database_sha256": content_digest(database),
+        "sqlite_schema_version": 2,
+        "source_repository": "yeatu/obsidianGP",
+        "vault_ref": "executor-1/sfra-indexer-session-1",
+        "vault_commit_sha": "b" * 40,
+        "indexer_version": "0.2.0",
+        "workflow_run_id": "synthetic",
+        "updated_at": "2026-12-09T16:30:00Z",
+    }
+    (state / "manifest.json").write_text(json.dumps(manifest, sort_keys=True), encoding="utf-8")
+    (state / "structure.sqlite3").write_bytes(database)
+
+    request, payload = build_e1_index_snapshot_request(
+        request_id="capture-e1-001",
+        state_dir=tmp_path,
+        source_binding=_source_binding(),
+        verify_state=lambda root: manifest,
+        created_at="2026-12-09T16:30:00Z",
+    )
+    with ZipFile(io.BytesIO(payload)) as archive:
+        assert set(archive.namelist()) == {"state/manifest.json", "state/structure.sqlite3"}
+        assert archive.read("state/manifest.json") == (state / "manifest.json").read_bytes()
+        assert archive.read("state/structure.sqlite3") == database
+        bundled_manifest = json.loads(archive.read("state/manifest.json"))
+    assert request["record"]["artifact_kind"] == "e1_index_snapshot"
+    assert request["record"]["source_binding"]["snapshot_id"] == content_digest(database)
+    assert bundled_manifest["vault_ref"].startswith("executor-1/")
+
+
+def test_e1_snapshot_adapter_rejects_manifest_database_hash_mismatch(tmp_path):
+    state = tmp_path / "state"
+    state.mkdir()
+    database = b"changed-database"
+    manifest = {
+        "format_version": 1, "database": "state/structure.sqlite3",
+        "database_sha256": "sha256:" + "0" * 64, "sqlite_schema_version": 2,
+        "source_repository": "yeatu/obsidianGP", "vault_ref": "executor-1/session",
+        "vault_commit_sha": "b" * 40, "indexer_version": "0.2.0",
+    }
+    (state / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+    (state / "structure.sqlite3").write_bytes(database)
+    with pytest.raises(CaptureError, match="database bytes"):
+        build_e1_index_snapshot_request(
+            request_id="capture-e1-bad", state_dir=tmp_path,
+            source_binding=_source_binding(), verify_state=lambda root: manifest,
+        )
+
+
+def _make_e2_sqlite_snapshot(path: Path) -> bytes:
+    connection = sqlite3.connect(path)
+    connection.executescript("""
+        CREATE TABLE index_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+        INSERT INTO index_meta VALUES ('schema_version', '2');
+        CREATE TABLE documents (source_path TEXT PRIMARY KEY);
+        CREATE TABLE nodes (node_id TEXT PRIMARY KEY);
+        CREATE TABLE node_versions (version_id INTEGER PRIMARY KEY, node_id TEXT, raw_text TEXT);
+        CREATE VIRTUAL TABLE node_fts USING fts5(raw_text);
+    """)
+    connection.execute(
+        "INSERT INTO node_versions(node_id, raw_text) VALUES ('node-synthetic', 'synthetic only')"
+    )
+    connection.commit()
+    connection.close()
+    return path.read_bytes()
+
+
+def test_e2_index_snapshot_adapter_checks_integrity_and_schema(tmp_path):
+    payload = _make_e2_sqlite_snapshot(tmp_path / "e2.sqlite3")
+    request = build_e2_index_snapshot_request(
+        request_id="capture-e2-index-001", snapshot_bytes=payload,
+        source_binding=_source_binding(), producer_version="0.1.0",
+    )
+    assert request["record"]["artifact_kind"] == "e2_search_index"
+    assert request["payload_ref"]["sha256"] == content_digest(payload)
+
+
+def test_e2_index_snapshot_rejects_non_sqlite_payload():
+    with pytest.raises(CaptureError, match="header"):
+        build_e2_index_snapshot_request(
+            request_id="bad-e2-header", snapshot_bytes=b"not sqlite",
+            source_binding=_source_binding(), producer_version="0.1.0",
+        )
+
+
+def test_e2_retrieval_result_adapter_preserves_exact_node_provenance():
+    report = {
+        "runtime": "one-shot-memory",
+        "source_index": {"documents_active": 1, "documents_total": 1, "nodes_current": 1},
+        "search_index": {"inserted": 1}, "entities_loaded": 0,
+        "integrity": {"ok": True},
+        "search": {
+            "query": "synthetic query", "status": "ok",
+            "results": [{
+                "node_id": "node-synthetic", "content_hash": "sha256:" + "b" * 64,
+                "source_path": "__synthetic__/fixture.md", "excerpt": "synthetic only",
+            }],
+        },
+    }
+    request = build_e2_retrieval_result_request(
+        request_id="capture-e2-result-001", search_report=report,
+        source_binding=_source_binding(), producer_version="0.1.0",
+    )
+    assert request["record"]["artifact_kind"] == "retrieval_result"
+    assert request["record"]["node_refs"] == [{
+        "node_id": "node-synthetic", "content_hash": "sha256:" + "b" * 64, "role": "retrieved",
+    }]
+    assert request["payload_ref"]["sha256"] == content_digest(canonical_json_bytes(report))
+
+
+def test_e2_retrieval_result_rejects_failed_integrity():
+    report = {"runtime": "one-shot-memory", "integrity": {"ok": False}, "search": {"results": []}}
+    with pytest.raises(CaptureError, match="integrity"):
+        build_e2_retrieval_result_request(
+            request_id="capture-e2-result-bad", search_report=report,
+            source_binding=_source_binding(), producer_version="0.1.0",
+        )
+
+
+def test_b1_context_pack_adapter_requires_validation_and_emits_node_refs():
+    pack = {
+        "schema_version": "sfra.context_pack.v1", "status": "complete", "query": "synthetic query",
+        "Included": [{"node_id": "node-included", "content_hash": "sha256:" + "1" * 64}],
+        "Deferred": [{"node_id": "node-deferred", "content_hash": "sha256:" + "2" * 64}],
+        "Known": [{"node_id": "node-known", "content_hash": "sha256:" + "3" * 64}],
+        "Version Changes": [{
+            "node_id": "node-version", "known_hash": "sha256:" + "4" * 64,
+            "current_hash": "sha256:" + "5" * 64,
+        }],
+    }
+    validated = []
+
+    def validator(value):
+        validated.append(value)
+        assert value["schema_version"] == "sfra.context_pack.v1"
+
+    request = build_b1_context_pack_request(
+        request_id="capture-b1-001", context_pack=pack,
+        source_binding=_source_binding(), producer_version="1.0.0",
+        validate_context_pack=validator,
+    )
+    assert validated == [pack]
+    assert request["record"]["artifact_kind"] == "b1_context_pack"
+    assert {item["role"] for item in request["record"]["node_refs"]} == {
+        "included", "deferred", "known", "version_known", "version_current",
+    }
+
+
+def test_b1_context_pack_adapter_rejects_missing_validator():
+    with pytest.raises(CaptureError, match="validator"):
+        build_b1_context_pack_request(
+            request_id="capture-b1-no-validator",
+            context_pack={"schema_version": "sfra.context_pack.v1"},
+            source_binding=_source_binding(), producer_version="1.0.0",
+            validate_context_pack=None,
+        )
