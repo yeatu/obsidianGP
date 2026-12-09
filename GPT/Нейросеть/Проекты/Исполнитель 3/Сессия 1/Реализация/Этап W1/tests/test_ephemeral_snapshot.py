@@ -1543,7 +1543,7 @@ def test_final_integrity_failure_has_a_safe_stage_code(tmp_path: Path, monkeypat
             )
         ):
             checkout_status_checks += 1
-            if checkout_status_checks == 2:
+            if checkout_status_checks == 5:
                 raise RuntimeError("private final integrity details")
         return original_git(root, *arguments)
 
