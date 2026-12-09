@@ -36,6 +36,35 @@ Taxonomy structure is checked for duplicate IDs, unresolved parents, cycles and 
 
 `MemoryReader` restores persisted records for one session in sequence order, including complete saved transcript entries when requested. It can also build a compact recent-interaction context with summaries, decisions, open questions and intentions. Returned context is pinned to an exact memory commit SHA. Computation artifacts are stored as a canonical manifest plus SHA-256-addressed binary chunks; each chunk and the complete payload are verified before bytes are returned.
 
+### Faceted computation artifact queries
+
+`MemoryReader.query_artifacts()` combines immutable source provenance, producer version, Node ID / Content Hash / role links, interaction references and taxonomy facets in one query. The query is evaluated against one exact memory commit and its exact taxonomy snapshot.
+
+```python
+matches = reader.query_artifacts(
+    artifact_kind="b1_context_pack",
+    source_repository="yeatu/obsidianGP",
+    source_branch="main",
+    source_scope="ГП/",
+    source_commit_sha="<40-character-source-commit>",
+    producer_component="B1",
+    producer_version="1.0.0",
+    node_id="<exact-node-id>",
+    node_content_hash="sha256:<64-hex-digest>",
+    required_facets=[
+        {"facet_id": "artifact.domain", "value": "artifact.domain.context"}
+    ],
+    mode="all",
+    exclude=[
+        {"facet_id": "artifact.review", "value": "review.pending"}
+    ],
+    include_descendants=True,
+    limit=100,
+)
+```
+
+Facet assignments are read from the same pinned catalogue and validated against the exact taxonomy version. Only `confirmed` assignments participate by default. Include proposed model labels only with an explicit opt-in such as `states=("proposed",)`; rejected, disputed and superseded states must likewise be named explicitly. Orphaned artifact assignments and target mismatches fail closed. Use `load_artifact_payload(object_sha256, commit_sha=...)` to reassemble and verify the payload from the same pinned memory commit.
+
 ## Separate write path
 
 A dedicated GitHub Actions writer consumes immutable requests from the `sfra-memory-inbox` branch and appends validated records to `sfra-memory`. The writer is restricted to pushes made by the repository owner (`github.actor == 'yeatu'`) on the exact `sfra-memory-inbox` branch, is serialized, and has a separate `contents: write` job permission. It no longer depends on a repository variable to be manually enabled. W1 remains read-only. Inbox requests use `inbox/v1/requests/<request-id>.json` with optional SHA-256-addressed payloads under `inbox/v1/payloads/`. The consumer validates exact request schema, actor identity, path, byte size and content hash before invoking the memory store. Duplicate JSON keys and high-confidence credential material are rejected.
