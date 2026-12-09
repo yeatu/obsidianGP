@@ -105,8 +105,8 @@ def process_write_request(
     """Validate one immutable inbox request and persist it through MemoryStore."""
     root = Path(inbox_root)
     file_path = Path(request_file)
-    if not isinstance(authenticated_actor, str) or not authenticated_actor:
-        raise MemoryWriteRequestError("authenticated actor is required")
+    if authenticated_actor != "yeatu":
+        raise MemoryWriteRequestError("memory inbox writer accepts only the repository owner")
     raw = _read_regular_file(file_path, root, max_bytes=MAX_REQUEST_BYTES)
     request = _parse_json_object(raw, "write request")
     try:
