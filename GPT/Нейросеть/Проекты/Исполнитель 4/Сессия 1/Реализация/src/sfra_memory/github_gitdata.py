@@ -161,6 +161,10 @@ class GitHubGitDataPort:
         for path, entry in index.items():
             if not path.startswith(normalized_prefix):
                 continue
+            # Recursive Git tree responses include directory entries as well as
+            # blobs. Directories are structural nodes, not memory files.
+            if entry.get("type") == "tree" and entry.get("mode") == "040000":
+                continue
             if entry.get("type") != "blob" or entry.get("mode") != "100644":
                 raise GitDataError("memory tree contains a non-regular file entry")
             paths.append(path)
