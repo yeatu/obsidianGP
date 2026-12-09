@@ -18,6 +18,56 @@ _REQUEST_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 _PAYLOAD_PATH_RE = re.compile(r"^payloads/[0-9a-f]{64}\.bin$")
 
 
+_DUPLICATE_KEY_ERROR = "JSON object contains duplicate keys"
+_CREDENTIAL_KEY_RE = re.compile(
+    r"(?:password|passwd|secret|client[_-]?secret|api[_-]?key|access[_-]?token|"
+    r"refresh[_-]?token|private[_-]?key|credentials?|authorization)",
+    re.IGNORECASE,
+)
+_SECRET_TEXT_RE = re.compile(
+    r"-----BEGIN (?:OPENSSH |RSA |EC |ENCRYPTED )?PRIVATE KEY-----|"
+    r"\b(?:gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,})\b|"
+    r"\bAKIA[0-9A-Z]{16}\b|\bxox[baprs]-[0-9A-Za-z-]{10,}\b|"
+    r"\bsk-[A-Za-z0-9]{24,}\b",
+    re.IGNORECASE,
+)
+_SECRET_BYTES_RE = re.compile(
+    rb"-----BEGIN (?:OPENSSH |RSA |EC |ENCRYPTED )?PRIVATE KEY-----|"
+    rb"\b(?:gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,})\b|"
+    rb"\bAKIA[0-9A-Z]{16}\b|\bxox[baprs]-[0-9A-Za-z-]{10,}\b|"
+    rb"\bsk-[A-Za-z0-9]{24,}\b",
+    re.IGNORECASE,
+)
+
+
+def _reject_duplicate_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    result: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in result:
+            raise MemoryWriteRequestError(_DUPLICATE_KEY_ERROR)
+        result[key] = value
+    return result
+
+
+def _scan_sensitive_value(value: Any) -> None:
+    """Reject credential fields and high-confidence credential material."""
+    if isinstance(value, Mapping):
+        for key, child in value.items():
+            if isinstance(key, str) and _CREDENTIAL_KEY_RE.search(key):
+                raise MemoryWriteRequestError("record contains a credential-like field")
+            _scan_sensitive_value(child)
+    elif isinstance(value, list):
+        for child in value:
+            _scan_sensitive_value(child)
+    elif isinstance(value, str) and _SECRET_TEXT_RE.search(value):
+        raise MemoryWriteRequestError("record contains high-confidence credential material")
+
+
+def _scan_sensitive_bytes(payload: bytes) -> None:
+    if _SECRET_BYTES_RE.search(payload):
+        raise MemoryWriteRequestError("payload contains high-confidence credential material")
+
+
 class MemoryWriteRequestError(ValueError):
     """An inbox write request is malformed, unauthenticated or unsafe."""
 
@@ -65,7 +115,12 @@ def _schema() -> dict[str, Any]:
 
 def _parse_json_object(raw: bytes, label: str) -> dict[str, Any]:
     try:
-        value = json.loads(raw.decode("utf-8", errors="strict"))
+        value = json.loads(
+            raw.decode("utf-8", errors="strict"),
+            object_pairs_hook=_reject_duplicate_pairs,
+        )
+    except MemoryWriteRequestError:
+        raise
     except (UnicodeDecodeError, json.JSONDecodeError):
         raise MemoryWriteRequestError(f"{label} is not valid UTF-8 JSON") from None
     if not isinstance(value, dict):
@@ -85,6 +140,7 @@ def _load_payload(payload_ref: Mapping[str, Any], inbox_root: Path) -> bytes:
         inbox_root,
         max_bytes=MAX_PAYLOAD_BYTES,
     )
+    _scan_sensitive_bytes(payload)
     if len(payload) != payload_ref.get("byte_size"):
         raise MemoryWriteRequestError("payload byte size does not match the request manifest")
     digest = content_digest(payload)
@@ -138,6 +194,9 @@ def process_write_request(
     record = request["record"]
     if not isinstance(record, dict):
         raise MemoryWriteRequestError("record must be an object")
+    _scan_sensitive_value(record)
+    if record.get("created_at") != request["created_at"]:
+        raise MemoryWriteRequestError("record and request timestamps must match exactly")
     payload_ref = request.get("payload_ref")
     payload = _load_payload(payload_ref, root) if payload_ref is not None else None
     record_kind = request["record_kind"]
@@ -153,6 +212,7 @@ def process_write_request(
                 raise MemoryWriteRequestError("interaction transcript payload is not valid JSON") from None
             if not isinstance(entries, list) or any(not isinstance(item, dict) for item in entries):
                 raise MemoryWriteRequestError("interaction transcript payload must be an array of entry objects")
+            _scan_sensitive_value(entries)
             if record.get("entries") not in (None, []):
                 raise MemoryWriteRequestError("record entries and transcript payload cannot both be populated")
             record = dict(record)
