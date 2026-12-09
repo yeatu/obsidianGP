@@ -1,0 +1,42 @@
+{
+  "format": "sfra.memory.write-request.v1",
+  "schema_version": 1,
+  "request_id": "facet-proposal-synth-e2-kind-20261209-001",
+  "record_kind": "facet_assignment",
+  "actor_type": "assistant",
+  "actor_id": "assistant",
+  "created_at": "2026-12-09T17:20:00Z",
+  "target_type": "artifact",
+  "record": {
+    "format": "sfra.facet-assignment.v1",
+    "schema_version": 1,
+    "target": {
+      "target_type": "artifact",
+      "target_id": "sha256:1280ff0afbe244ef4f3ce701c7d1239dd000e8eab784f0e1c7996c9323b6d552",
+      "content_hash": "sha256:fc0e50749bf966247fb841a9a5f6e6139d738e8aa14d8084772e1a95d14c0e29",
+      "source_commit_sha": "1ec7feaa31195a9bddc355d7214c97786714259b"
+    },
+    "taxonomy": {
+      "taxonomy_id": "sfra.core",
+      "version": 2,
+      "taxonomy_sha256": "sha256:f275014260a651a6e36b2ce3e08ddb23fcef41191114c9b7f992cc1aabf85ac4"
+    },
+    "facet_id": "artifact.kind",
+    "value": "artifact.kind.retrieval_result",
+    "state": "proposed",
+    "origin": "model",
+    "confidence": 0.98,
+    "created_at": "2026-12-09T17:20:00Z",
+    "valid_from": null,
+    "valid_until": null,
+    "supersedes": null,
+    "evidence": [
+      {
+        "evidence_type": "rule",
+        "reference": "sfra.synthetic-producer-capture-v1",
+        "note": "Proposed classification derived from synthetic producer metadata and payload shape; pending human review."
+      }
+    ],
+    "review": null
+  }
+}
