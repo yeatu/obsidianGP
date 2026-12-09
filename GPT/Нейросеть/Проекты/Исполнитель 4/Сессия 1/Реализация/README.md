@@ -11,6 +11,7 @@ This package is the first GitHub Git-data adapter for the repository-backed memo
 - Exact-commit read-back verification.
 - Non-force branch advancement. A racing writer cannot overwrite another writer's commit.
 - Hierarchical taxonomy/assignment validation and explicit facet filtering that defaults to confirmed assignments only.
+- Immutable taxonomy proposal and reviewed activation snapshots, with exact parent digests and an append-only transition event history.
 - Cross-session interaction restoration and immutable, chunked computation artifacts.
 - Fixed branch/path allowlists and a bounded JSON object size.
 
@@ -23,6 +24,9 @@ Each accepted write emits an event at `memory/v1/events/<event-id>.json`. Events
 The commit is created with the exact observed `sfra-memory` head as its parent. The Git ref update is non-force. The store retries from a freshly read head after a concurrency conflict, but never force-pushes. Exact output bytes are read back from the resulting commit before success is returned.
 
 ## Facet semantics
+
+Taxonomy changes are versioned immutable snapshots. A proposal advances exactly one semantic version and pins the exact digest of the previous snapshot. A reviewer activates only the current review-state version; activation writes a new active snapshot with reviewer and timestamp provenance rather than overwriting the proposal. Every transition atomically advances the taxonomy pointer, ledger head and catalogue. Historical snapshots and transition events remain in Git history.
+
 
 Taxonomy structure is checked for duplicate IDs, unresolved parents, cycles and invalid value hierarchies. An assignment must resolve against the exact taxonomy ID/version, use a facet that applies to its target type, and use a valid controlled value where required. A taxonomy in draft/review state accepts proposals but cannot yield confirmed assignments. Query filtering supports all/any facet conditions, exclusions and optional descendant matching; proposed labels are excluded unless the caller explicitly opts in.
 
