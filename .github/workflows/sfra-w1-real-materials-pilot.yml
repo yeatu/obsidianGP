@@ -51,7 +51,7 @@ jobs:
           test ! -e "ГП"
           test ! -e "sfra-state"
           sparse_paths="$(git sparse-checkout list)"
-          ! printf '%s\\n' "$sparse_paths" | grep -Eq '^(ГП|sfra-state)(/|$)'
+          ! printf '%s\n' "$sparse_paths" | grep -Eq '^(ГП|sfra-state)(/|$)'
 
       - name: Check out canonical source at the exact PR base SHA
         uses: actions/checkout@v4
