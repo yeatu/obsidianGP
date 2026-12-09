@@ -333,3 +333,114 @@ def test_gitdata_does_not_retry_transient_failures_for_write_requests(monkeypatc
     with pytest.raises(GitDataError, match="HTTP 503"):
         port._request("POST", "/repos/yeatu/obsidianGP/git/blobs", {"content": "eA==", "encoding": "base64"})
     assert attempts["count"] == 1
+
+
+
+def test_gitdata_tree_index_falls_back_to_bounded_non_recursive_walk_when_truncated(monkeypatch):
+    fake = FakeGitHubApi()
+    port = make_port(monkeypatch, fake)
+    root_sha = "a" * 40
+    memory_sha = "b" * 40
+    v1_sha = "c" * 40
+    events_sha = "d" * 40
+    blob_sha = "e" * 40
+    monkeypatch.setattr(port, "_commit_tree_sha", lambda _commit: root_sha)
+
+    responses = {
+        root_sha: {
+            "truncated": False,
+            "tree": [
+                {"path": "README.md", "mode": "100644", "type": "blob", "sha": "1" * 40},
+                {"path": "memory", "mode": "040000", "type": "tree", "sha": memory_sha},
+            ],
+        },
+        memory_sha: {
+            "truncated": False,
+            "tree": [{"path": "v1", "mode": "040000", "type": "tree", "sha": v1_sha}],
+        },
+        v1_sha: {
+            "truncated": False,
+            "tree": [{"path": "events", "mode": "040000", "type": "tree", "sha": events_sha}],
+        },
+        events_sha: {
+            "truncated": False,
+            "tree": [{"path": "event-1.json", "mode": "100644", "type": "blob", "sha": blob_sha}],
+        },
+    }
+    calls = []
+
+    def request(method, route, payload=None):
+        assert method == "GET"
+        assert payload is None
+        calls.append(route)
+        if route.endswith("?recursive=1"):
+            return {"truncated": True, "tree": []}
+        tree_sha = route.rsplit("/", 1)[1]
+        return responses[tree_sha]
+
+    monkeypatch.setattr(port, "_request", request)
+
+    assert port.list_paths(fake.branch_head, "memory/v1/") == (
+        "memory/v1/events/event-1.json",
+    )
+    assert calls[0].endswith(f"/git/trees/{root_sha}?recursive=1")
+    assert {
+        route.rsplit("/", 1)[1]
+        for route in calls[1:]
+    } == {root_sha, memory_sha, v1_sha, events_sha}
+    assert fake.branch_head in port._tree_cache
+
+
+def test_gitdata_tree_fallback_fails_closed_when_a_child_tree_is_truncated(monkeypatch):
+    fake = FakeGitHubApi()
+    port = make_port(monkeypatch, fake)
+    root_sha = "a" * 40
+    memory_sha = "b" * 40
+    events_sha = "c" * 40
+    monkeypatch.setattr(port, "_commit_tree_sha", lambda _commit: root_sha)
+
+    def request(method, route, payload=None):
+        assert method == "GET"
+        assert payload is None
+        if route.endswith("?recursive=1"):
+            return {"truncated": True, "tree": []}
+        tree_sha = route.rsplit("/", 1)[1]
+        if tree_sha == root_sha:
+            return {
+                "truncated": False,
+                "tree": [{"path": "memory", "mode": "040000", "type": "tree", "sha": memory_sha}],
+            }
+        if tree_sha == memory_sha:
+            return {
+                "truncated": False,
+                "tree": [{"path": "events", "mode": "040000", "type": "tree", "sha": events_sha}],
+            }
+        return {"truncated": True, "tree": []}
+
+    monkeypatch.setattr(port, "_request", request)
+
+    with pytest.raises(GitDataError, match="memory subtree response was truncated"):
+        port.list_paths(fake.branch_head, "memory/v1/")
+    assert fake.branch_head not in port._tree_cache
+
+
+def test_gitdata_tree_fallback_rejects_unsafe_child_names(monkeypatch):
+    fake = FakeGitHubApi()
+    port = make_port(monkeypatch, fake)
+    root_sha = "a" * 40
+    monkeypatch.setattr(port, "_commit_tree_sha", lambda _commit: root_sha)
+
+    def request(method, route, payload=None):
+        assert method == "GET"
+        if route.endswith("?recursive=1"):
+            return {"truncated": True, "tree": []}
+        return {
+            "truncated": False,
+            "tree": [{"path": "../escape", "mode": "100644", "type": "blob", "sha": "b" * 40}],
+        }
+
+    monkeypatch.setattr(port, "_request", request)
+
+    with pytest.raises(GitDataError, match="unsafe memory tree entry path"):
+        port.list_paths(fake.branch_head, "memory/v1/")
+    assert fake.branch_head not in port._tree_cache
