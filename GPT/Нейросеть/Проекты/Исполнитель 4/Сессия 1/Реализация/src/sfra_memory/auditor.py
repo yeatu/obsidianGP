@@ -289,10 +289,18 @@ class MemoryAuditor:
             taxonomy_ref,
             taxonomy_validator,
         )
-        taxonomy_by_version: dict[tuple[str, int], list[dict[str, Any]]] = {}
-        taxonomy_by_version.setdefault(
-            (current_taxonomy["taxonomy_id"], current_taxonomy["version"]), []
-        ).append(current_taxonomy)
+        initial_taxonomy_path = f"{MEMORY_ROOT}taxonomy/core-v1.json"
+        initial_taxonomy, initial_taxonomy_digest = self._load_taxonomy(
+            head,
+            initial_taxonomy_path,
+            None,
+            {"taxonomy_id": "sfra.core", "version": 1, "status": "draft"},
+            taxonomy_validator,
+        )
+        timeline_taxonomy = initial_taxonomy
+        timeline_taxonomy_digest = initial_taxonomy_digest
+        timeline_taxonomy_path = initial_taxonomy_path
+        prior_facet_assignments: list[Mapping[str, Any]] = []
 
         event_prefix = f"{MEMORY_ROOT}events/"
         event_paths = sorted(path for path in paths if path.startswith(event_prefix))
@@ -365,7 +373,7 @@ class MemoryAuditor:
             if catalogue_head != expected_head:
                 raise MemoryAuditError("catalogue event head does not match ledger HEAD")
 
-        taxonomy_snapshot_paths = {taxonomy_path}
+        taxonomy_snapshot_paths = {initial_taxonomy_path}
         taxonomy_history_count = 1
         expected_by_kind: dict[str, set[str]] = {kind: set() for kind in _RECORD_SPECS}
         expected_object_paths: set[str] = set()
@@ -410,18 +418,41 @@ class MemoryAuditor:
                 )
                 if snapshot_digest != payload_digest:
                     raise MemoryAuditError("taxonomy event payload digest mismatch")
+                if target.get("target_type") != "facet_taxonomy" or target.get("target_id") != f"{taxonomy_id}@v{version}":
+                    raise MemoryAuditError("taxonomy event target does not match its version")
                 if event_type == "facet_taxonomy_proposed":
-                    if snapshot.get("review") is not None:
-                        raise MemoryAuditError("proposed taxonomy contains an unexpected review outcome")
+                    parent = snapshot.get("parent_taxonomy")
+                    if (
+                        snapshot.get("review") is not None
+                        or not isinstance(parent, Mapping)
+                        or timeline_taxonomy.get("status") not in {"draft", "active"}
+                        or taxonomy_id != timeline_taxonomy.get("taxonomy_id")
+                        or version != timeline_taxonomy.get("version") + 1
+                        or parent.get("taxonomy_id") != timeline_taxonomy.get("taxonomy_id")
+                        or parent.get("version") != timeline_taxonomy.get("version")
+                        or parent.get("sha256") != timeline_taxonomy_digest
+                    ):
+                        raise MemoryAuditError("taxonomy proposal does not extend the exact preceding taxonomy snapshot")
                 else:
+                    prior_parent = timeline_taxonomy.get("parent_taxonomy")
+                    new_parent = snapshot.get("parent_taxonomy")
                     review = snapshot.get("review")
-                    if not isinstance(review, Mapping) or (
-                        review.get("reviewer") != metadata.get("reviewer")
+                    if (
+                        timeline_taxonomy.get("status") != "review"
+                        or taxonomy_id != timeline_taxonomy.get("taxonomy_id")
+                        or version != timeline_taxonomy.get("version")
+                        or not isinstance(review, Mapping)
+                        or not isinstance(prior_parent, Mapping)
+                        or not isinstance(new_parent, Mapping)
+                        or dict(prior_parent) != dict(new_parent)
+                        or review.get("reviewer") != metadata.get("reviewer")
                         or review.get("reviewed_at") != metadata.get("reviewed_at")
                         or review.get("outcome") != "approved"
                     ):
-                        raise MemoryAuditError("activated taxonomy review metadata is inconsistent")
-                taxonomy_by_version.setdefault((taxonomy_id, version), []).append(snapshot)
+                        raise MemoryAuditError("taxonomy activation does not review the exact preceding review snapshot")
+                timeline_taxonomy = snapshot
+                timeline_taxonomy_digest = snapshot_digest
+                timeline_taxonomy_path = snapshot_path
                 taxonomy_snapshot_paths.add(snapshot_path)
                 taxonomy_history_count += 1
                 continue
@@ -449,6 +480,28 @@ class MemoryAuditor:
                 f"{object_prefix}{payload_digest.split(':', 1)[1]}.json"
             )
             verified_objects += 1
+
+            if record_kind == "facet_assignment":
+                taxonomy_ref_for_assignment = record.get("taxonomy")
+                if (
+                    not isinstance(taxonomy_ref_for_assignment, Mapping)
+                    or taxonomy_ref_for_assignment.get("taxonomy_id") != timeline_taxonomy.get("taxonomy_id")
+                    or taxonomy_ref_for_assignment.get("version") != timeline_taxonomy.get("version")
+                    or (
+                        taxonomy_ref_for_assignment.get("taxonomy_sha256") is not None
+                        and taxonomy_ref_for_assignment.get("taxonomy_sha256") != timeline_taxonomy_digest
+                    )
+                ):
+                    raise MemoryAuditError("facet assignment does not reference the taxonomy current at its event sequence")
+                try:
+                    validate_facet_assignment(
+                        record,
+                        timeline_taxonomy,
+                        existing_assignments=prior_facet_assignments,
+                    )
+                except FacetValidationError:
+                    raise MemoryAuditError("facet assignment failed exact-version taxonomy validation") from None
+                prior_facet_assignments.append(record)
 
             if record_kind == "interaction_record":
                 chunk_paths = self._check_payload_manifest(
@@ -511,11 +564,17 @@ class MemoryAuditor:
 
         taxonomy_pointer = catalogue["taxonomy"]
         if (
-            taxonomy_pointer.get("taxonomy_id") != current_taxonomy.get("taxonomy_id")
-            or taxonomy_pointer.get("version") != current_taxonomy.get("version")
-            or taxonomy_pointer.get("status") != current_taxonomy.get("status")
+            taxonomy_pointer.get("taxonomy_id") != timeline_taxonomy.get("taxonomy_id")
+            or taxonomy_pointer.get("version") != timeline_taxonomy.get("version")
+            or taxonomy_pointer.get("status") != timeline_taxonomy.get("status")
+            or taxonomy_pointer.get("path") != timeline_taxonomy_path
+            or (
+                taxonomy_pointer.get("sha256") is not None
+                and taxonomy_pointer.get("sha256") != timeline_taxonomy_digest
+            )
+            or current_taxonomy_digest != timeline_taxonomy_digest
         ):
-            raise MemoryAuditError("catalogue taxonomy pointer does not match its current snapshot")
+            raise MemoryAuditError("catalogue taxonomy pointer does not match the final taxonomy event state")
 
         return {
             "format": "sfra.memory.audit-report.v1",
