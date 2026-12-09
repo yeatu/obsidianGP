@@ -342,6 +342,23 @@ The proposal itself is never rewritten. A review appends a new immutable assignm
 
 The `facet-review-queue` command is read-only. Creating any review decision remains an explicit, owner-authenticated writer operation. No current live assignment has been reviewed or changed by this implementation.
 
+### Single-assignment owner preview and transaction boundary
+
+Before preparing any owner decision, preview one exact proposed assignment and one possible outcome:
+
+```bash
+GITHUB_TOKEN=... python -m sfra_memory.cli facet-review-preview \\
+  --assignment-id sha256:<64-hex-assignment-id> \\
+  --outcome rejected \\
+  --commit-sha <40-character-memory-commit>
+```
+
+The required outcome is exactly one of `confirmed`, `rejected` or `disputed`. The command pins the requested memory snapshot, verifies that the selected assignment is still an unresolved proposal, checks that no reviewed successor already exists, and runs the same facet and owner-predecessor validators used by the writer. Its diff shows the current `proposed` state, the hypothetical next state, the exact proposal ID that would be named by `supersedes`, fields that must remain identical, and other assignments for the same target/facet. It does not print evidence references, reviewer identity, source paths, Node IDs or payload content.
+
+A preview marked `READY_FOR_EXPLICIT_OWNER_SUBMISSION` is not an approval and is not a durable review request. It means only that the hypothetical transition passed checks against the pinned snapshot. The authenticated actor, human-review evidence and one shared review/event timestamp are bound when the owner deliberately prepares and submits the actual immutable write request. The writer repeats validation against its then-current memory head; a changed head, a competing successor or a different actor causes rejection.
+
+Each decision is a separate owner transaction for one assignment. There is no batch-apply or auto-confirm path. The preview command has no write capability: it never creates an inbox request, appends an assignment, or changes taxonomy state. While `sfra.core v2` is `review`, `confirmed` previews are blocked with `taxonomy_not_active`; this command does not activate the taxonomy. Rejected/disputed previews may be structurally ready, but still require a deliberate owner-authenticated write.
+
 
 ### Reproducible exact-snapshot queries
 
@@ -351,6 +368,6 @@ All read-only query commands accept the optional `--commit-sha` argument:
 - `query-knowledge`
 - `query-memory`
 - `list-entities`, `resolve-entity`, `query-relations`
-- `facet-review-queue`
+- `facet-review-queue`, `facet-review-preview`
 
 Without the option, a command resolves the current `sfra-memory` branch head once. With it, the supplied lowercase 40-character Git commit SHA is validated and used for the entire operation. This lets integrity workflows pin one SHA at job start and pass it to every subsequent CLI query, even while another writer advances the branch. It avoids a mixed-snapshot report and makes audit results reproducible.
