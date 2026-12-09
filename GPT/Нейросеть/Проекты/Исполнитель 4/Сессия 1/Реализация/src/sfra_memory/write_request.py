@@ -23,10 +23,22 @@ class MemoryWriteRequestError(ValueError):
 
 
 def _read_regular_file(path: Path, root: Path, *, max_bytes: int) -> bytes:
+    root_abs = root.absolute()
     root_resolved = root.resolve(strict=True)
-    if path.is_symlink():
-        raise MemoryWriteRequestError("inbox input must not be a symlink")
-    resolved = path.resolve(strict=True)
+    for parent in (root_abs, *root_abs.parents):
+        if parent.exists() and parent.is_symlink():
+            raise MemoryWriteRequestError("inbox root path must not contain symlinks")
+    candidate = path if path.is_absolute() else Path.cwd() / path
+    try:
+        relative = candidate.absolute().relative_to(root_abs)
+    except ValueError:
+        raise MemoryWriteRequestError("inbox input is outside the configured root") from None
+    current = root_abs
+    for part in relative.parts:
+        current = current / part
+        if current.is_symlink():
+            raise MemoryWriteRequestError("inbox input must not traverse symlinks")
+    resolved = current.resolve(strict=True)
     try:
         resolved.relative_to(root_resolved)
     except ValueError:
@@ -156,6 +168,21 @@ def process_write_request(
     if record_kind == "computation_artifact":
         if payload is None:
             raise MemoryWriteRequestError("computation artifacts require a payload reference")
+        source_binding = record.get("source_binding")
+        expected_repository = getattr(
+            getattr(store, "port", None),
+            "repository",
+            "yeatu/obsidianGP",
+        )
+        if (
+            not isinstance(source_binding, dict)
+            or source_binding.get("repository") != expected_repository
+            or source_binding.get("branch") != "main"
+            or source_binding.get("scope") != "ГП/"
+            or not isinstance(source_binding.get("commit_sha"), str)
+            or not re.fullmatch(r"[0-9a-f]{40}", source_binding["commit_sha"])
+        ):
+            raise MemoryWriteRequestError("computation artifact must pin the approved main:ГП source revision")
         payload_meta = record.get("payload")
         if not isinstance(payload_meta, dict) or payload_meta.get("media_type") != payload_ref.get("media_type"):
             raise MemoryWriteRequestError("artifact record and payload media types differ")
