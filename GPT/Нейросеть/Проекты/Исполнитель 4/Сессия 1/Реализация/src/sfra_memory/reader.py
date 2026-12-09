@@ -22,6 +22,18 @@ _GIT_SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 _MAX_INTERACTION_RECORDS = 1000
 _MAX_KNOWLEDGE_RECORDS = 1000
 _MAX_FACET_ASSIGNMENTS = 5000
+_ARTIFACT_KINDS = frozenset({
+    "e1_index_snapshot",
+    "e2_search_index",
+    "entity_registry",
+    "intermediate_result",
+    "retrieval_result",
+    "b1_context_pack",
+    "snapshot_bundle",
+    "diagnostics",
+    "other",
+    "snapshot_manifest",
+})
 
 
 class MemoryReadError(RuntimeError):
@@ -460,6 +472,102 @@ class MemoryReader:
             if record.get("format") != "sfra.computation-artifact.v1":
                 raise MemoryReadError("artifact catalogue points to a different record type")
             result.append({"object_sha256": digest, "record": record})
+        return result
+
+    def query_artifacts(
+        self,
+        *,
+        artifact_kind: str | None = None,
+        source_commit_sha: str | None = None,
+        snapshot_id: str | None = None,
+        producer_component: str | None = None,
+        node_id: str | None = None,
+        interaction_ref: str | None = None,
+        limit: int = 100,
+        commit_sha: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """Find exact artifact records by provenance and links, newest entry first.
+
+        The memory commit pins the snapshot being queried. Source commit and
+        snapshot ID filter the source revision captured by each artifact.
+        Payload bytes remain separate and must be loaded with load_artifact_payload().
+        """
+        if artifact_kind is not None and artifact_kind not in _ARTIFACT_KINDS:
+            raise ValueError("artifact_kind is not a supported computation artifact kind")
+        if source_commit_sha is not None and (
+            not isinstance(source_commit_sha, str)
+            or not _GIT_SHA_RE.fullmatch(source_commit_sha)
+        ):
+            raise ValueError("source_commit_sha must be a lowercase 40-character Git SHA")
+        if snapshot_id is not None and (
+            not isinstance(snapshot_id, str) or not _SHA256_RE.fullmatch(snapshot_id)
+        ):
+            raise ValueError("snapshot_id must be sha256:<64 lowercase hex>")
+        if interaction_ref is not None and (
+            not isinstance(interaction_ref, str) or not _SHA256_RE.fullmatch(interaction_ref)
+        ):
+            raise ValueError("interaction_ref must be sha256:<64 lowercase hex>")
+        for value, name in (
+            (producer_component, "producer_component"),
+            (node_id, "node_id"),
+        ):
+            if value is not None and (
+                not isinstance(value, str) or not value or value != value.strip()
+            ):
+                raise ValueError(f"{name} must be a non-empty trimmed string")
+        if type(limit) is not int or not 1 <= limit <= 500:
+            raise ValueError("limit must be an integer between 1 and 500")
+
+        # Catalogue entries are append-only; reverse them to return the newest
+        # matching immutable artifacts first without consulting mutable timestamps.
+        head, catalogue = self._snapshot(commit_sha)
+        digests = catalogue.get("computation_artifacts", [])
+        if not isinstance(digests, list):
+            raise MemoryReadError("catalogue computation_artifacts is invalid")
+
+        result: list[dict[str, Any]] = []
+        for digest in reversed(digests):
+            record = self._load_object(head, digest)
+            if record.get("format") != "sfra.computation-artifact.v1":
+                raise MemoryReadError("artifact catalogue points to a different record type")
+            kind = record.get("artifact_kind")
+            source = record.get("source_binding")
+            producer = record.get("producer")
+            if kind not in _ARTIFACT_KINDS or not isinstance(source, Mapping) or not isinstance(producer, Mapping):
+                raise MemoryReadError("computation artifact metadata is malformed")
+
+            if artifact_kind is not None and kind != artifact_kind:
+                continue
+            if source_commit_sha is not None and source.get("commit_sha") != source_commit_sha:
+                continue
+            if snapshot_id is not None and source.get("snapshot_id") != snapshot_id:
+                continue
+            if producer_component is not None and producer.get("component") != producer_component:
+                continue
+
+            if node_id is not None:
+                refs = record.get("node_refs", [])
+                if not isinstance(refs, list) or any(
+                    not isinstance(item, Mapping) or not isinstance(item.get("node_id"), str)
+                    for item in refs
+                ):
+                    raise MemoryReadError("computation artifact node_refs are malformed")
+                if not any(item.get("node_id") == node_id for item in refs):
+                    continue
+
+            if interaction_ref is not None:
+                refs = record.get("interaction_refs", [])
+                if not isinstance(refs, list) or any(
+                    not isinstance(item, str) or not _SHA256_RE.fullmatch(item)
+                    for item in refs
+                ):
+                    raise MemoryReadError("computation artifact interaction_refs are malformed")
+                if interaction_ref not in refs:
+                    continue
+
+            result.append({"object_sha256": digest, "record": record})
+            if len(result) >= limit:
+                break
         return result
 
     def load_artifact_payload(
