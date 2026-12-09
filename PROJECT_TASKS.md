@@ -14,7 +14,8 @@
 
 | Parameter | Decision |
 |---|---|
-| Manual daily request cap | None |
+| Initial monitored pilot intake | No manual 10-requests/day cap |
+| Expected steady-state daily demand | Not numerically specified |
 | Active indexing workers | Maximum 2 |
 | Pending queue | GitHub Actions `queue: max`, up to 100 pending runs per concurrency group |
 | Latency objective | p95 ≤5 minutes after worker admission; target, not measured SLA |
@@ -25,23 +26,24 @@
 | Extra infrastructure | None without measured need and separate approval |
 | Numeric budget ceiling | Not set; current design avoids extra provider/storage spend |
 
-**Capacity warning:** no daily quota does not mean unbounded throughput. GitHub documents a maximum of 100 pending jobs/workflow runs per concurrency group with `queue: max`; runs beyond that are canceled/rejected. The existing two worker-slot groups therefore remain bounded by GitHub's queue and account-level runner limits. A canceled or overflowed run must be visible in Actions and recovered by preserving the original Issue, then creating a linked owner-authored `[SFRA]` Issue with a new request ID and the same intended payload. Do not edit the original request or fabricate a terminal marker. See [GitHub Actions concurrency limits](https://docs.github.com/en/actions/reference/limits).
+**Capacity warning:** the owner removed C1's proposed manual 10-requests/day cap for the initial monitored pilot. This does not quantify steady-state daily demand or promise unlimited throughput. GitHub documents a maximum of 100 pending jobs/workflow runs per concurrency group with `queue: max`; runs beyond that are canceled/rejected. The two worker-slot groups and account-level runner limits still bound execution. If an Actions run is cancelled before W1 admission/marker creation, preserve the original Issue and open a linked owner-authored `[SFRA]` Issue with a new request ID and unchanged intent. Do not edit the original request or fabricate a terminal marker. See [GitHub Actions concurrency limits](https://docs.github.com/en/actions/reference/limits).
 
 ### Current completion state
 
 - E1/E2/E3/B1/W1 integration and the synthetic ChatGPT/GitHub round-trip remain accepted.
 - A read-only full-corpus pilot has now passed against the real `ГП/` subtree: 66 Markdown files, 9,080 structural nodes, 21 passages, 9,080 unique final Node IDs, zero unresolved collisions, and identical inventories from two independent builds.
 - Four real-corpus retrieval/exact-read cases and eight in-memory W1 search/read operations passed. All four Context Packs were `budget_limited`, with their requested target included; this remains a budget/coverage observation, not a retrieval failure.
-- Production W1 is still default-off. The dedicated workflow remains limited to `issues.opened`, owner-authored `[SFRA]` Issues, `contents: read` + `issues: write` in the worker job, exact event-SHA source binding, and bounded comments on the originating Issue only.
+- PR #554 (owner operating envelope/session 25 documentation) and PR #555 (exact event-SHA and production/synthetic checkout guards) are merged to `main`; current main at this update is `1b79a48773c647eb09866d32be2bd3a3c42162dc`.
+- Production W1 is still default-off. The dedicated workflow remains limited to `issues.opened`, owner-authored `[SFRA]` Issues, `contents: read` + `issues: write` in the worker job, exact event-SHA source binding, explicit `ГП/`/`sfra-state/` worktree guards, and bounded comments on the originating Issue only.
 - #483 remains the controlling production-readiness gate. Before activation: re-run/read back the relevant exact-head checks, verify and set repository-level 14-day Actions retention, document queue overflow/recovery, then enable `SFRA_W1_PRODUCTION_ENABLED=1` and perform one monitored live acceptance run. No production variable has been enabled by this update.
 - #436 remains open as the controlling C1 emergency execution directive; #20 remains the normative governance protocol. PR #540 and PRs #381/#382 remain validation-only drafts and are not merge targets.
 
 ### Next required actions
 
-1. Complete an exact-main W1/checkout/workflow safety audit and verify recovery behavior under the owner's 14-day recovery window.
+1. The production worker's exact-SHA/source/state guards and both synthetic checkout guards are merged in PR #555. Continue reviewing any future workflow checkout changes against the same boundary.
 2. Verify the repository/organization Actions log/check retention setting is 14 days. The workflow YAML cannot set this repository-level control.
 3. Confirm the current main SHA and exact-head synthetic checks immediately before activation.
-4. Enable only the already-authorized `SFRA_W1_PRODUCTION_ENABLED` repository variable, then run one owner-authored monitored `[SFRA]` request through the existing workflow. Capture the exact Issue, Actions run, source SHA, bounded response, cleanup and measured latency in #483.
+4. After the repository-level settings and recovery gates are satisfied, enable only the already-authorized `SFRA_W1_PRODUCTION_ENABLED` repository variable, then run one owner-authored monitored `[SFRA]` request through the existing workflow. Capture the exact Issue, Actions run, source SHA, bounded response, cleanup and measured latency in #483.
 5. Do not claim completion until the live request is read back from its originating Issue and all source/provenance/cleanup checks pass.
 
 ---

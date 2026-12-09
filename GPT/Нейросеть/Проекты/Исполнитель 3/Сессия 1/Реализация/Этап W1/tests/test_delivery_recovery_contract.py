@@ -267,3 +267,70 @@ def test_different_issue_deliveries_can_build_independent_compositions_concurren
             (issue_number, "STARTED"),
             (issue_number, "COMPLETED"),
         ]
+
+
+def test_failed_terminal_marker_is_not_retried_or_rebuilt(monkeypatch):
+    digest = hashlib.sha256(BODY.encode("utf-8")).hexdigest()
+    client = _Client(34)
+    client.comments.append(_marker(34, digest, "FAILED"))
+
+    def forbidden_build(**kwargs):
+        raise AssertionError("a terminal FAILED marker must not rebuild E1/E3")
+
+    monkeypatch.setattr(
+        github_worker, "build_ephemeral_w1_composition", forbidden_build
+    )
+
+    result = _run(client, 34, workspace="/synthetic/runner-temp/34-failed")
+
+    assert result.outcome == "terminal_state"
+    assert result.snapshot_id is None
+    assert client.issue_reads == 0
+    assert client.comment_writes == 0
+    assert [marker.state for marker in authenticated_markers(34, client.comments)] == [
+        "FAILED"
+    ]
+
+
+def test_rejected_terminal_marker_is_not_retried_or_rebuilt(monkeypatch):
+    digest = hashlib.sha256(BODY.encode("utf-8")).hexdigest()
+    client = _Client(35)
+    client.comments.append(_marker(35, digest, "REJECTED"))
+
+    def forbidden_build(**kwargs):
+        raise AssertionError("a terminal REJECTED marker must not rebuild E1/E3")
+
+    monkeypatch.setattr(
+        github_worker, "build_ephemeral_w1_composition", forbidden_build
+    )
+
+    result = _run(client, 35, workspace="/synthetic/runner-temp/35-rejected")
+
+    assert result.outcome == "terminal_state"
+    assert result.snapshot_id is None
+    assert client.issue_reads == 0
+    assert client.comment_writes == 0
+    assert [marker.state for marker in authenticated_markers(35, client.comments)] == [
+        "REJECTED"
+    ]
+
+
+def test_linked_new_issue_has_an_independent_ledger_for_manual_recovery():
+    original_body = BODY.encode("utf-8")
+    original_digest = hashlib.sha256(original_body).hexdigest()
+    new_body = BODY.replace(
+        REQUEST_ID, "a25c4e9c-5c64-4a73-ae54-e989a477e9e1"
+    ).encode("utf-8")
+    prior_issue_history = [_marker(36, original_digest, "FAILED")]
+
+    decision = MarkerLedger().inspect(
+        issue_number=37,
+        body=new_body,
+        comments=prior_issue_history,
+    )
+
+    assert decision.action == "START"
+    assert decision.reason == "first_observation"
+    assert decision.marker is not None
+    assert "issue=37" in decision.marker
+    assert decision.body_sha256 == hashlib.sha256(new_body).hexdigest()
