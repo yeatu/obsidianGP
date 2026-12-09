@@ -811,12 +811,6 @@ class MemoryStore:
 
         for _attempt in range(self.max_retries):
             head = self.port.branch_head(MEMORY_BRANCH)
-            self._schema_validate(head, schema_name, supplied)
-            for extra_path, extra_payload in extra_objects.items():
-                observed_extra = self.port.read_file(head, extra_path)
-                if observed_extra is not None and observed_extra != extra_payload:
-                    raise MemoryStoreError("content-addressed artifact chunk collision")
-
             prior_event = self.port.read_file(head, event_path)
             if prior_event is not None:
                 event = self._json_object(prior_event, "existing event")
@@ -839,6 +833,15 @@ class MemoryStore:
                     sequence=int(event["sequence"]),
                     idempotent_replay=True,
                 )
+
+            # New writes are fully schema- and taxonomy-validated. Exact replays
+            # above are safe because the immutable event and stored bytes match
+            # the canonical incoming payload byte-for-byte.
+            self._schema_validate(head, schema_name, supplied)
+            for extra_path, extra_payload in extra_objects.items():
+                observed_extra = self.port.read_file(head, extra_path)
+                if observed_extra is not None and observed_extra != extra_payload:
+                    raise MemoryStoreError("content-addressed artifact chunk collision")
 
             catalogue_path = f"{MEMORY_ROOT}catalogue/current.json"
             ledger_path = f"{MEMORY_ROOT}ledger/HEAD.json"
