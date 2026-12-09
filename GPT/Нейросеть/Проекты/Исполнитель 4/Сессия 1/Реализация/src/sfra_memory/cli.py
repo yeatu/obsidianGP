@@ -1126,7 +1126,8 @@ def _facet_review_queue(args: argparse.Namespace) -> int:
         "assignment_evidence_included": False,
         "source_paths_included": False,
         "node_ids_included": False,
-        "raw_target_ids_included": False,
+        "stable_target_ids_included": True,
+        "opaque_target_ids_included": False,
         "reviewer_details_included": False,
     }
     print(json.dumps(report, ensure_ascii=False, sort_keys=True))
