@@ -5,6 +5,7 @@ on:
     branches: [main]
     paths:
       - '.github/workflows/sfra-memory-integrity.yml'
+      - 'GPT/Нейросеть/Проекты/Исполнитель 4/Сессия 1/Реализация/src/sfra_memory/**'
   workflow_dispatch:
 
 permissions: {}
