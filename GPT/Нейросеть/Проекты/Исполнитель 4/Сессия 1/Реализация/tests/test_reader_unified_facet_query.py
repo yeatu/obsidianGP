@@ -1,0 +1,278 @@
+from __future__ import annotations
+
+import pytest
+
+from sfra_memory.canonical import canonical_json_bytes, content_digest, logical_record_id
+from sfra_memory.reader import MemoryReadError, MemoryReader
+
+
+HEAD = "9" * 40
+BRANCH = "sfra-memory"
+CATALOGUE = "memory/v1/catalogue/current.json"
+TAXONOMY_PATH = "memory/v1/taxonomy/interaction-query-v1.json"
+CREATED_AT = "2026-12-09T12:00:00Z"
+INTERACTION_FACET = {"facet_id": "interaction.kind", "value": "interaction.kind.retrieval"}
+
+
+def _taxonomy():
+    return {
+        "format": "sfra.facet-taxonomy.v1",
+        "schema_version": 1,
+        "taxonomy_id": "interaction-query",
+        "version": 1,
+        "status": "review",
+        "facets": [{
+            "facet_id": "interaction.kind",
+            "parent_id": None,
+            "label": "Interaction kind",
+            "definition": "Synthetic interaction category.",
+            "kind": "classification",
+            "value_type": "controlled",
+            "values": [{"value_id": "interaction.kind.retrieval", "label": "Retrieval"}],
+            "applies_to": ["interaction"],
+            "cardinality": "many",
+        }],
+    }
+
+
+def _interaction():
+    record = {
+        "format": "sfra.interaction-record.v1",
+        "schema_version": 1,
+        "session_id": "private-session-id",
+        "sequence": 1,
+        "capture_mode": "structured",
+        "created_at": CREATED_AT,
+        "participants": [{"participant_id": "user", "role": "user"}],
+        "entries": [{
+            "entry_id": "entry-1",
+            "entry_type": "message",
+            "created_at": CREATED_AT,
+            "content": "Synthetic interaction content that must not leak.",
+        }],
+        "state": "open",
+        "facet_assignments": [],
+    }
+    record["interaction_id"] = logical_record_id(record, "interaction_id")
+    return record
+
+
+def _assignment(taxonomy, interaction_id, *, target_id=None):
+    assignment = {
+        "format": "sfra.facet-assignment.v1",
+        "schema_version": 1,
+        "target": {
+            "target_type": "interaction",
+            "target_id": target_id or interaction_id,
+        },
+        "taxonomy": {
+            "taxonomy_id": taxonomy["taxonomy_id"],
+            "version": taxonomy["version"],
+            "taxonomy_sha256": content_digest(canonical_json_bytes(taxonomy)),
+        },
+        "facet_id": "interaction.kind",
+        "value": "interaction.kind.retrieval",
+        "state": "proposed",
+        "origin": "rule",
+        "confidence": 0.9,
+        "created_at": CREATED_AT,
+        "valid_from": None,
+        "valid_until": None,
+        "supersedes": None,
+        "evidence": [{"evidence_type": "rule", "reference": "synthetic-fixture"}],
+        "review": None,
+    }
+    assignment["assignment_id"] = logical_record_id(assignment, "assignment_id")
+    return assignment
+
+
+class InteractionFacetPort:
+    def __init__(self, *, orphan_assignment=False):
+        taxonomy = _taxonomy()
+        record = _interaction()
+        assignment = _assignment(
+            taxonomy,
+            record["interaction_id"],
+            target_id=("sha256:" + "1" * 64) if orphan_assignment else None,
+        )
+        taxonomy_raw = canonical_json_bytes(taxonomy)
+        assignment_raw = canonical_json_bytes(assignment)
+        record_raw = canonical_json_bytes(record)
+        taxonomy_digest = content_digest(taxonomy_raw)
+        assignment_digest = content_digest(assignment_raw)
+        record_digest = content_digest(record_raw)
+        self.files = {
+            TAXONOMY_PATH: taxonomy_raw,
+            f"memory/v1/objects/sha256/{assignment_digest.split(':', 1)[1]}.json": assignment_raw,
+            f"memory/v1/objects/sha256/{record_digest.split(':', 1)[1]}.json": record_raw,
+            CATALOGUE: canonical_json_bytes({
+                "format": "sfra.memory.catalogue.v1",
+                "schema_version": 1,
+                "generation": 2,
+                "branch": BRANCH,
+                "root": "memory/v1",
+                "taxonomy": {
+                    "taxonomy_id": taxonomy["taxonomy_id"],
+                    "version": taxonomy["version"],
+                    "path": TAXONOMY_PATH,
+                    "sha256": taxonomy_digest,
+                    "status": taxonomy["status"],
+                },
+                "source_snapshots": [],
+                "computation_artifacts": [],
+                "knowledge_records": [],
+                "interaction_records": [record_digest],
+                "facet_assignments": [assignment_digest],
+                "event_head": {
+                    "sequence": 2,
+                    "event_id": "interaction-query-fixture",
+                    "event_sha256": "sha256:" + "2" * 64,
+                },
+                "updated_at": CREATED_AT,
+            }),
+        }
+        self.record = record
+        self.assignment = assignment
+
+    def branch_head(self, branch=BRANCH):
+        assert branch == BRANCH
+        return HEAD
+
+    def read_file(self, commit_sha, path):
+        assert commit_sha == HEAD
+        return self.files.get(path)
+
+
+def test_query_interactions_hydrates_catalogue_assignment_and_defaults_to_confirmed_only():
+    reader = MemoryReader(InteractionFacetPort())
+
+    default = reader.query_interactions([INTERACTION_FACET])
+    proposed = reader.query_interactions(
+        [INTERACTION_FACET],
+        states=("proposed",),
+    )
+
+    assert default["total_matches"] == 0
+    assert proposed["memory_commit_sha"] == HEAD
+    assert proposed["total_matches"] == 1
+    assert len(proposed["results"]) == 1
+    assert proposed["results"][0]["facet_assignments"][0]["state"] == "proposed"
+
+
+def test_query_interactions_fails_closed_on_orphaned_catalogue_assignment():
+    reader = MemoryReader(InteractionFacetPort(orphan_assignment=True))
+    with pytest.raises(MemoryReadError, match="missing interaction"):
+        reader.query_interactions([INTERACTION_FACET], states=("proposed",))
+
+
+def _knowledge_item(created_at, marker):
+    return {
+        "object_sha256": "sha256:" + marker * 64,
+        "record": {
+            "record_id": "sha256:" + marker * 64,
+            "record_kind": "knowledge_note",
+            "created_at": created_at,
+            "source": None,
+            "body": {"label": "Synthetic knowledge", "content": "private knowledge"},
+        },
+        "facet_assignments": [],
+    }
+
+
+def _artifact_item(created_at, marker):
+    return {
+        "object_sha256": "sha256:" + marker * 64,
+        "record": {
+            "artifact_id": "sha256:" + marker * 64,
+            "artifact_kind": "b1_context_pack",
+            "created_at": created_at,
+        },
+        "facet_assignments": [],
+    }
+
+
+def test_query_memory_merges_three_families_on_one_pinned_commit(monkeypatch):
+    reader = MemoryReader(InteractionFacetPort())
+    calls = []
+
+    def fake_knowledge(required_facets=(), **kwargs):
+        calls.append(("knowledge", kwargs["commit_sha"]))
+        return {
+            "memory_commit_sha": kwargs["commit_sha"],
+            "taxonomy_id": "interaction-query",
+            "taxonomy_version": 1,
+            "results": [
+                _knowledge_item("2026-12-09T12:00:01Z", "a"),
+                _knowledge_item("2026-12-09T12:00:02Z", "b"),
+            ],
+            "total_matches": 2,
+        }
+
+    def fake_artifacts(**kwargs):
+        calls.append(("artifacts", kwargs["commit_sha"]))
+        return [_artifact_item("2026-12-09T12:00:03Z", "c")]
+
+    monkeypatch.setattr(reader, "query_knowledge_records", fake_knowledge)
+    monkeypatch.setattr(reader, "query_artifacts", fake_artifacts)
+
+    result = reader.query_memory_records(
+        [INTERACTION_FACET],
+        states=("proposed",),
+        families=("knowledge", "interactions", "artifacts"),
+        limit=10,
+        commit_sha=HEAD,
+    )
+
+    assert result["memory_commit_sha"] == HEAD
+    assert result["families"] == ["knowledge", "interactions", "artifacts"]
+    assert result["family_match_counts"] == {
+        "knowledge": 2,
+        "interactions": 1,
+        "artifacts": 1,
+    }
+    assert result["match_count"] == 4
+    assert result["total_matches"] == 4
+    assert result["candidate_window_full"] is False
+    assert [item["family"] for item in result["results"]] == [
+        "artifacts", "knowledge", "knowledge", "interactions"
+    ]
+    assert calls == [("knowledge", HEAD), ("artifacts", HEAD)]
+
+
+def test_query_memory_reports_a_lower_bound_when_artifact_window_is_full(monkeypatch):
+    reader = MemoryReader(InteractionFacetPort())
+
+    def fake_knowledge(required_facets=(), **kwargs):
+        return {
+            "memory_commit_sha": kwargs["commit_sha"],
+            "taxonomy_id": "interaction-query",
+            "taxonomy_version": 1,
+            "results": [_knowledge_item("2026-12-09T12:00:01Z", "a")],
+            "total_matches": 2,
+        }
+
+    def fake_artifacts(**kwargs):
+        return [_artifact_item(f"2026-12-09T12:00:{i:02d}Z", "c") for i in range(1, 2)]
+
+    monkeypatch.setattr(reader, "query_knowledge_records", fake_knowledge)
+    monkeypatch.setattr(reader, "query_artifacts", fake_artifacts)
+
+    result = reader.query_memory_records(
+        [INTERACTION_FACET],
+        families=("knowledge", "artifacts"),
+        limit=1,
+        commit_sha=HEAD,
+    )
+
+    assert result["total_matches"] is None
+    assert result["total_matches_lower_bound"] == 3
+    assert result["candidate_window_full"] is True
+    assert result["match_count"] == 1
+
+
+def test_query_memory_rejects_duplicate_or_empty_families():
+    reader = MemoryReader(InteractionFacetPort())
+    with pytest.raises(ValueError, match="families"):
+        reader.query_memory_records([INTERACTION_FACET], families=())
+    with pytest.raises(ValueError, match="families"):
+        reader.query_memory_records([INTERACTION_FACET], families=("knowledge", "knowledge"))
