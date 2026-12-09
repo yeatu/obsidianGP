@@ -8,12 +8,20 @@ from collections.abc import Mapping
 from typing import Any
 
 from .canonical import content_digest
+from .facet_engine import (
+    FacetValidationError,
+    filter_candidates_by_facets,
+    validate_facet_assignment,
+    validate_taxonomy,
+)
 from .github_gitdata import MEMORY_BRANCH, MEMORY_ROOT, MAX_BLOB_BYTES
 from .store import GitDataPort
 
 _SHA256_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
 _GIT_SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 _MAX_INTERACTION_RECORDS = 1000
+_MAX_KNOWLEDGE_RECORDS = 1000
+_MAX_FACET_ASSIGNMENTS = 5000
 
 
 class MemoryReadError(RuntimeError):
@@ -58,6 +66,189 @@ class MemoryReader:
         if content_digest(raw) != object_sha256:
             raise MemoryReadError("memory object digest verification failed")
         return self._json_object(raw, "memory object")
+
+
+    def _load_current_taxonomy(
+        self,
+        head: str,
+        catalogue: Mapping[str, Any],
+    ) -> dict[str, Any]:
+        """Load and validate the exact taxonomy snapshot referenced by the catalogue."""
+        taxonomy_ref = catalogue.get("taxonomy")
+        if not isinstance(taxonomy_ref, Mapping):
+            raise MemoryReadError("memory catalogue taxonomy reference is invalid")
+        taxonomy_id = taxonomy_ref.get("taxonomy_id")
+        version = taxonomy_ref.get("version")
+        path = taxonomy_ref.get("path")
+        expected_digest = taxonomy_ref.get("sha256")
+        if (
+            not isinstance(taxonomy_id, str)
+            or not taxonomy_id
+            or type(version) is not int
+            or version < 1
+            or not isinstance(path, str)
+            or not path.startswith(f"{MEMORY_ROOT}taxonomy/")
+            or any(part in {"", ".", ".."} for part in path.split("/"))
+        ):
+            raise MemoryReadError("memory catalogue taxonomy identity or path is invalid")
+        if expected_digest is not None and (
+            not isinstance(expected_digest, str) or not _SHA256_RE.fullmatch(expected_digest)
+        ):
+            raise MemoryReadError("memory catalogue taxonomy digest is invalid")
+        raw = self.port.read_file(head, path)
+        if raw is None:
+            raise MemoryReadError("current facet taxonomy object is missing")
+        if expected_digest is not None and content_digest(raw) != expected_digest:
+            raise MemoryReadError("current facet taxonomy digest verification failed")
+        taxonomy = self._json_object(raw, "facet taxonomy")
+        if taxonomy.get("taxonomy_id") != taxonomy_id or taxonomy.get("version") != version:
+            raise MemoryReadError("taxonomy content identity differs from the catalogue pointer")
+        try:
+            validate_taxonomy(taxonomy)
+        except FacetValidationError:
+            raise MemoryReadError("current facet taxonomy failed structural validation") from None
+        return taxonomy
+
+    def _load_facet_assignment(
+        self,
+        head: str,
+        digest: str,
+        taxonomy: Mapping[str, Any],
+    ) -> dict[str, Any]:
+        assignment = self._load_object(head, digest)
+        if assignment.get("format") != "sfra.facet-assignment.v1":
+            raise MemoryReadError("facet assignment reference points to a different record type")
+        try:
+            validate_facet_assignment(assignment, taxonomy)
+        except FacetValidationError:
+            raise MemoryReadError("facet assignment does not validate against the current taxonomy") from None
+        return assignment
+
+    @staticmethod
+    def _assignment_targets_record(
+        assignment: Mapping[str, Any],
+        record: Mapping[str, Any],
+    ) -> bool:
+        target = assignment.get("target")
+        if not isinstance(target, Mapping):
+            return False
+        target_id = target.get("target_id")
+        candidates = {record.get("record_id")}
+        source = record.get("source")
+        if isinstance(source, Mapping):
+            candidates.update({
+                source.get("path"),
+                source.get("node_id"),
+                source.get("content_hash"),
+                source.get("document_hash"),
+            })
+        candidates.discard(None)
+        return target_id in candidates
+
+    def list_facet_assignments(
+        self,
+        *,
+        target_id: str | None = None,
+        states: tuple[str, ...] | None = None,
+        limit: int | None = None,
+        commit_sha: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """List assignments belonging to the exact current taxonomy version."""
+        if limit is not None and (type(limit) is not int or not 1 <= limit <= _MAX_FACET_ASSIGNMENTS):
+            raise ValueError("limit must be between 1 and 5000")
+        head, catalogue = self._snapshot(commit_sha)
+        taxonomy = self._load_current_taxonomy(head, catalogue)
+        digests = catalogue.get("facet_assignments", [])
+        if not isinstance(digests, list) or len(digests) > _MAX_FACET_ASSIGNMENTS:
+            raise MemoryReadError("catalogue facet_assignments exceeds its bounded read contract")
+        result: list[dict[str, Any]] = []
+        for digest in digests:
+            assignment = self._load_facet_assignment(head, digest, taxonomy)
+            target = assignment.get("target", {})
+            if target_id is not None and target.get("target_id") != target_id:
+                continue
+            if states is not None and assignment.get("state") not in states:
+                continue
+            result.append({"object_sha256": digest, "record": assignment})
+        return result[-limit:] if limit is not None else result
+
+    def list_knowledge_records(
+        self,
+        *,
+        limit: int | None = None,
+        commit_sha: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """Load knowledge records and hydrate their exact referenced facet assignments."""
+        if limit is not None and (type(limit) is not int or not 1 <= limit <= _MAX_KNOWLEDGE_RECORDS):
+            raise ValueError("limit must be between 1 and 1000")
+        head, catalogue = self._snapshot(commit_sha)
+        taxonomy = self._load_current_taxonomy(head, catalogue)
+        digests = catalogue.get("knowledge_records", [])
+        if not isinstance(digests, list) or len(digests) > _MAX_KNOWLEDGE_RECORDS:
+            raise MemoryReadError("catalogue knowledge_records exceeds its bounded read contract")
+
+        result: list[dict[str, Any]] = []
+        for digest in digests:
+            record = self._load_object(head, digest)
+            if record.get("format") != "sfra.knowledge-record.v1":
+                raise MemoryReadError("knowledge catalogue points to a different record type")
+            raw_refs = record.get("facet_assignments", [])
+            if not isinstance(raw_refs, list) or len(raw_refs) > _MAX_FACET_ASSIGNMENTS:
+                raise MemoryReadError("knowledge record facet reference list is invalid or oversized")
+            assignments: list[dict[str, Any]] = []
+            seen: set[str] = set()
+            for assignment_digest in raw_refs:
+                if assignment_digest in seen:
+                    raise MemoryReadError("knowledge record contains duplicate facet assignment references")
+                seen.add(assignment_digest)
+                assignment = self._load_facet_assignment(head, assignment_digest, taxonomy)
+                if not self._assignment_targets_record(assignment, record):
+                    raise MemoryReadError("facet assignment target does not match its knowledge record")
+                assignments.append(assignment)
+            result.append({
+                "object_sha256": digest,
+                "record": record,
+                "facet_assignments": assignments,
+            })
+        return result[-limit:] if limit is not None else result
+
+    def query_knowledge_records(
+        self,
+        required_facets: tuple[Mapping[str, Any], ...] | list[Mapping[str, Any]] = (),
+        *,
+        mode: str = "all",
+        exclude: tuple[Mapping[str, Any], ...] | list[Mapping[str, Any]] = (),
+        states: tuple[str, ...] = ("confirmed",),
+        include_descendants: bool = False,
+        limit: int = 100,
+        commit_sha: str | None = None,
+    ) -> dict[str, Any]:
+        """Query hydrated knowledge records using the current, versioned facet taxonomy."""
+        if type(limit) is not int or not 1 <= limit <= 1000:
+            raise ValueError("limit must be between 1 and 1000")
+        head, catalogue = self._snapshot(commit_sha)
+        taxonomy = self._load_current_taxonomy(head, catalogue)
+        records = self.list_knowledge_records(commit_sha=head)
+        selected = filter_candidates_by_facets(
+            records,
+            required_facets,
+            mode=mode,
+            exclude=exclude,
+            states=states,
+            taxonomy=taxonomy,
+            include_descendants=include_descendants,
+        )
+        return {
+            "format": "sfra.knowledge-query-result.v1",
+            "memory_branch": MEMORY_BRANCH,
+            "memory_commit_sha": head,
+            "taxonomy_id": taxonomy["taxonomy_id"],
+            "taxonomy_version": taxonomy["version"],
+            "match_mode": mode,
+            "assignment_states": list(states),
+            "results": selected[:limit],
+            "total_matches": len(selected),
+        }
 
     def list_interactions(
         self,

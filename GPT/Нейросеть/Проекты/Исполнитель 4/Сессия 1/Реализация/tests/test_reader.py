@@ -1,3 +1,5 @@
+import json
+
 import pytest
 
 from sfra_memory.canonical import canonical_json_bytes, content_digest, logical_record_id
@@ -104,3 +106,259 @@ def test_reader_rejects_missing_session():
     reader = MemoryReader(ReaderPort(sample_record()))
     with pytest.raises(MemoryReadError):
         reader.restore_session("not-found")
+
+
+
+def _facet_reader_port():
+    from sfra_memory.canonical import canonical_json_bytes, content_digest, logical_record_id
+
+    files = {}
+    taxonomy = {
+        "format": "sfra.facet-taxonomy.v1",
+        "schema_version": 1,
+        "taxonomy_id": "demo",
+        "version": 1,
+        "status": "active",
+        "facets": [
+            {
+                "facet_id": "subject",
+                "parent_id": None,
+                "label": "Subject",
+                "definition": "The subject of a knowledge record.",
+                "kind": "classification",
+                "value_type": "controlled",
+                "values": [
+                    {"value_id": "subject.person", "label": "Person"},
+                    {"value_id": "subject.place", "label": "Place"},
+                ],
+                "applies_to": ["document"],
+                "cardinality": "many",
+            },
+            {
+                "facet_id": "subject.person.detail",
+                "parent_id": "subject",
+                "label": "Person detail",
+                "definition": "A child facet for person-related documents.",
+                "kind": "classification",
+                "value_type": "controlled",
+                "values": [{"value_id": "person.detail.biography", "label": "Biography"}],
+                "applies_to": ["document"],
+                "cardinality": "many",
+            },
+        ],
+    }
+    taxonomy_raw = canonical_json_bytes(taxonomy)
+    taxonomy_digest = content_digest(taxonomy_raw)
+    taxonomy_path = "memory/v1/taxonomy/demo-v1.json"
+    files[taxonomy_path] = taxonomy_raw
+
+    def add_object(value):
+        raw = canonical_json_bytes(value)
+        digest = content_digest(raw)
+        files[f"memory/v1/objects/sha256/{digest.split(':', 1)[1]}.json"] = raw
+        return digest
+
+    def add_knowledge_record(
+        label,
+        content,
+        facet_value,
+        assignment_state="confirmed",
+        facet_id="subject",
+    ):
+        record = {
+            "format": "sfra.knowledge-record.v1",
+            "schema_version": 1,
+            "record_kind": "knowledge_note",
+            "created_at": "2026-12-09T12:00:00Z",
+            "source": None,
+            "body": {"label": label, "content": content},
+            "facet_assignments": [],
+            "provenance": [],
+            "supersedes": None,
+        }
+        record_id = logical_record_id(record, "record_id")
+        record["record_id"] = record_id
+        assignment = {
+            "format": "sfra.facet-assignment.v1",
+            "schema_version": 1,
+            "assignment_id": "sha256:" + (
+                "a" if facet_value.endswith("person")
+                else "b" if facet_value.endswith("place")
+                else "c"
+            ) * 64,
+            "target": {
+                "target_type": "document",
+                "target_id": record_id,
+                "content_hash": None,
+                "source_commit_sha": None,
+            },
+            "taxonomy": {
+                "taxonomy_id": "demo",
+                "version": 1,
+                "taxonomy_sha256": taxonomy_digest,
+            },
+            "facet_id": facet_id,
+            "value": facet_value,
+            "state": assignment_state,
+            "origin": "user" if assignment_state == "confirmed" else "model",
+            "confidence": 1.0 if assignment_state == "confirmed" else 0.8,
+            "created_at": "2026-12-09T12:00:00Z",
+            "valid_from": None,
+            "valid_until": None,
+            "supersedes": None,
+            "evidence": [{"evidence_type": "human_review" if assignment_state == "confirmed" else "rule", "reference": "reader-fixture"}],
+            "review": (
+                {
+                    "reviewer": "owner",
+                    "reviewed_at": "2026-12-09T12:00:00Z",
+                    "outcome": "confirmed",
+                }
+                if assignment_state == "confirmed"
+                else None
+            ),
+        }
+        assignment_digest = add_object(assignment)
+        record["facet_assignments"] = [assignment_digest]
+        record_digest = add_object(record)
+        return record_digest, assignment_digest
+
+    person_record, person_assignment = add_knowledge_record(
+        "Person notes", "Biographical material", "subject.person", "confirmed"
+    )
+    place_record, place_assignment = add_knowledge_record(
+        "Place notes", "Geographical material", "subject.place", "proposed"
+    )
+    child_record, child_assignment = add_knowledge_record(
+        "Person detail notes",
+        "Biographical details",
+        "person.detail.biography",
+        "confirmed",
+        facet_id="subject.person.detail",
+    )
+    head = "2" * 40
+    files["memory/v1/catalogue/current.json"] = canonical_json_bytes({
+        "format": "sfra.memory.catalogue.v1",
+        "schema_version": 1,
+        "generation": 4,
+        "branch": "sfra-memory",
+        "root": "memory/v1",
+        "taxonomy": {
+            "taxonomy_id": "demo",
+            "version": 1,
+            "path": taxonomy_path,
+            "sha256": taxonomy_digest,
+            "status": "active",
+        },
+        "source_snapshots": [],
+        "computation_artifacts": [],
+        "knowledge_records": [person_record, place_record, child_record],
+        "interaction_records": [],
+        "facet_assignments": [person_assignment, place_assignment, child_assignment],
+        "event_head": {
+            "sequence": 4,
+            "event_id": "facet-reader",
+            "event_sha256": "sha256:" + "c" * 64,
+        },
+        "updated_at": "2026-12-09T12:00:00Z",
+    })
+
+    class Port:
+        def __init__(self):
+            self.files = files
+
+        def branch_head(self, branch="sfra-memory"):
+            assert branch == "sfra-memory"
+            return head
+
+        def read_file(self, commit_sha, path):
+            assert commit_sha == head
+            return self.files.get(path)
+
+    return Port()
+
+
+def test_knowledge_facet_query_defaults_to_confirmed_and_pins_taxonomy():
+    reader = MemoryReader(_facet_reader_port())
+    result = reader.query_knowledge_records(
+        [{"facet_id": "subject", "value": "subject.person"}],
+    )
+    assert result["taxonomy_id"] == "demo"
+    assert result["taxonomy_version"] == 1
+    assert result["total_matches"] == 1
+    assert result["results"][0]["record"]["body"]["label"] == "Person notes"
+    assert result["results"][0]["facet_assignments"][0]["state"] == "confirmed"
+
+
+def test_knowledge_facet_query_can_include_proposed_only_by_explicit_opt_in():
+    reader = MemoryReader(_facet_reader_port())
+    default_result = reader.query_knowledge_records([
+        {"facet_id": "subject", "value": "subject.place"}
+    ])
+    assert default_result["total_matches"] == 0
+
+    proposed_result = reader.query_knowledge_records(
+        [{"facet_id": "subject", "value": "subject.place"}],
+        states=("proposed",),
+    )
+    assert proposed_result["total_matches"] == 1
+    assert proposed_result["results"][0]["record"]["body"]["label"] == "Place notes"
+
+
+def test_knowledge_facet_query_supports_descendant_facets():
+    reader = MemoryReader(_facet_reader_port())
+    direct = reader.query_knowledge_records([
+        {"facet_id": "subject.person.detail", "value": "person.detail.biography"}
+    ])
+    assert direct["total_matches"] == 1
+
+    parent_without_descendants = reader.query_knowledge_records([
+        {"facet_id": "subject", "value": "person.detail.biography"}
+    ])
+    assert parent_without_descendants["total_matches"] == 0
+
+    parent_with_descendants = reader.query_knowledge_records(
+        [{"facet_id": "subject", "value": "person.detail.biography"}],
+        include_descendants=True,
+    )
+    assert parent_with_descendants["total_matches"] == 1
+    assert (
+        parent_with_descendants["results"][0]["record"]["body"]["label"]
+        == "Person detail notes"
+    )
+
+def test_knowledge_reader_fails_closed_on_assignment_target_mismatch():
+    from sfra_memory.canonical import canonical_json_bytes, content_digest
+
+    port = _facet_reader_port()
+    catalogue = json.loads(port.files[CATALOGUE])
+    record_digest = catalogue["knowledge_records"][0]
+    record_path = f"memory/v1/objects/sha256/{record_digest.split(':', 1)[1]}.json"
+    record = json.loads(port.files[record_path])
+
+    assignment_digest = record["facet_assignments"][0]
+    assignment_path = f"memory/v1/objects/sha256/{assignment_digest.split(':', 1)[1]}.json"
+    assignment = json.loads(port.files[assignment_path])
+    assignment["target"]["target_id"] = "another-record"
+    assignment_bytes = canonical_json_bytes(assignment)
+    replacement_assignment_digest = content_digest(assignment_bytes)
+    replacement_assignment_path = (
+        f"memory/v1/objects/sha256/{replacement_assignment_digest.split(':', 1)[1]}.json"
+    )
+    del port.files[assignment_path]
+    port.files[replacement_assignment_path] = assignment_bytes
+
+    record["facet_assignments"] = [replacement_assignment_digest]
+    record_bytes = canonical_json_bytes(record)
+    replacement_record_digest = content_digest(record_bytes)
+    replacement_record_path = (
+        f"memory/v1/objects/sha256/{replacement_record_digest.split(':', 1)[1]}.json"
+    )
+    del port.files[record_path]
+    port.files[replacement_record_path] = record_bytes
+
+    catalogue["knowledge_records"][0] = replacement_record_digest
+    catalogue["facet_assignments"][0] = replacement_assignment_digest
+    port.files[CATALOGUE] = canonical_json_bytes(catalogue)
+
+    with pytest.raises(MemoryReadError, match="target does not match"):
+        MemoryReader(port).list_knowledge_records()
