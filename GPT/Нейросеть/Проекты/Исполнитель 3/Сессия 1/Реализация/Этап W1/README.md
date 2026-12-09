@@ -2,6 +2,33 @@
 
 This isolated package implements the approved GitHub Issues → GitHub Actions → SFRA worker transport. The preserved Local MCP lane is not used by this adapter.
 
+## Owner-approved operating envelope — 2026-12-09
+
+The owner has approved the following operating decisions (recorded in [Issue #145](https://github.com/yeatu/obsidianGP/issues/145#issuecomment-7547713811)):
+
+| Parameter | Approved value |
+|---|---|
+| Manual daily request cap | None |
+| Active indexing workers | Maximum 2 |
+| Pending queue | `queue: max`; up to 100 pending per concurrency group |
+| Latency objective | p95 ≤5 minutes after worker admission; not yet a measured SLA |
+| Derived index retention | Invocation only |
+| Logs/checks retention | 14 days; repository-level setting must be verified |
+| Manual recovery window | Up to 14 calendar days |
+| Source recovery | Rebuild from the exact pinned event commit SHA |
+| Additional infrastructure | None without measured need and separate approval |
+
+No daily cap is not the same as unlimited throughput. GitHub cancels/rejects runs added after the 100-pending limit of a concurrency group is full. The two deterministic worker-slot groups remain the active indexing cap. Overflowed/canceled requests must be identified from Actions and manually recovered within the approved 14-day window: preserve the original Issue and its history, then open a linked owner-authored `[SFRA]` Issue with a new request ID and unchanged request intent. Do not edit or delete the original Issue or markers. The behavior and limit are documented by [GitHub Actions limits](https://docs.github.com/en/actions/reference/limits).
+
+## Current readiness — 2026-12-09
+
+- The bounded read-only real-materials pilot passed on [Actions run #48275558891](https://github.com/yeatu/obsidianGP/actions/runs/48275558891): 66/66 Markdown files, 9,080 structural nodes, 21 passages, no unresolved Node ID collisions, two identical full-corpus identity inventories, four retrieval/exact-read cases passed and eight in-memory W1 operations passed.
+- The pilot was read-only and did not post live Issue comments or change the Vault. Its one-off PR #553 was closed unmerged; evidence is retained in [#483](https://github.com/yeatu/obsidianGP/issues/483#issuecomment-7547338626).
+- The production workflow remains default-off. Owner-scoped authorization for the existing worker is recorded in [#483](https://github.com/yeatu/obsidianGP/issues/483#issuecomment-7547761388).
+- Before production activation, verify the repository-level 14-day Actions retention setting, confirm current exact-head safety checks, document/verify recovery, then enable only `SFRA_W1_PRODUCTION_ENABLED=1` and complete one monitored live acceptance request. Until that is done, Production HOLD remains in force.
+- The approved production scope remains: `issues.opened` only; owner-authored `[SFRA]` Issues; worker permissions `contents: read` and `issues: write`; source `yeatu/obsidianGP@main:ГП/` pinned to exact event `GITHUB_SHA`; bounded status/content comments only on the originating Issue; no source writes, persistent index, artifacts, cache, PAT, OIDC or provider.
+
+
 ## Implemented
 
 - Fail-closed issues.opened gate: exact repository (yeatu/obsidianGP), owner-authored Issue, matching webhook sender, non-PR Issue and [SFRA] title prefix.
