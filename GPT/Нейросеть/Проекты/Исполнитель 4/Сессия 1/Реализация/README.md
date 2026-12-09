@@ -311,3 +311,18 @@ Repeat `--facet` and `--exclude-facet` to combine required and excluded labels. 
 All three families are queried using one observed memory commit SHA. Results are merged by creation time and returned in a deterministic order. Each family contributes up to the requested global limit of candidates, which is sufficient to compute the merged top-limit result. The catalogue count for artifacts is reported as a lower bound when the artifact candidate window fills; in that case `total_matches` is `null`, `total_matches_lower_bound` is populated and `candidate_window_full` is true. The CLI does not pretend a bounded result window is an exact global count.
 
 The command emits only a safe metadata projection. It does not emit knowledge or transcript content, summaries, session IDs, participant details, source paths, heading paths, Node IDs, entity identity keys, relation qualifiers, facet evidence, review details or payload bytes. It requires read access only and does not write to either memory or inbox branches.
+
+
+## Metadata-only facet review queue
+
+Before confirming a proposed classification, inspect the current taxonomy and assignment queue without reading payloads or source notes:
+
+```bash
+GITHUB_TOKEN=... python -m sfra_memory.cli facet-review-queue
+```
+
+The default view contains only `proposed` assignments. Repeat `--state` to inspect other lifecycle states; `--facet-id` and `--target-type` can narrow the view. The command pins one exact `sfra-memory` commit and reports taxonomy ID/version/status and counts by assignment state.
+
+Each queue row contains assignment/object identities, facet and controlled value, state, origin, confidence, creation time, taxonomy identity, target type and evidence count. Stable entity/relation/content-addressed target IDs may be shown; opaque Node IDs and source paths are redacted. Evidence content, reviewer identity/comments and knowledge/transcript/payload content are never emitted.
+
+This is a **read-only review aid**. It cannot confirm, reject, dispute or supersede an assignment and cannot activate a taxonomy. Those transitions remain explicit owner-reviewed writes through the separate memory writer. The queue does not change the 29 current assignments from `proposed`.
