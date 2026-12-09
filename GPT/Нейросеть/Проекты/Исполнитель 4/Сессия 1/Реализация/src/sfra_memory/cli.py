@@ -194,6 +194,26 @@ def _parser() -> argparse.ArgumentParser:
     memory_query.add_argument("--include-descendants", action="store_true")
     memory_query.add_argument("--limit", type=int, default=100)
 
+    review_queue = commands.add_parser(
+        "facet-review-queue",
+        help="inspect facet assignments for owner review without exposing evidence or source identifiers",
+    )
+    review_queue.add_argument("--repository", default="yeatu/obsidianGP")
+    review_queue.add_argument(
+        "--state", dest="states", action="append",
+        choices=("confirmed", "proposed", "rejected", "disputed", "superseded"),
+        help="assignment state to include; repeatable; defaults to proposed",
+    )
+    review_queue.add_argument(
+        "--facet-id", dest="facet_ids", action="append", default=[],
+        help="limit the queue to one or more exact facet IDs; repeatable",
+    )
+    review_queue.add_argument(
+        "--target-type", dest="target_types", action="append", default=[],
+        help="limit the queue to one or more target types; repeatable",
+    )
+    review_queue.add_argument("--limit", type=int, default=1000)
+
     return parser
 
 
@@ -923,8 +943,200 @@ def _query_relations(args: argparse.Namespace) -> int:
     return 0
 
 
+def _facet_assignment_review_metadata(
+    item: dict,
+    taxonomy: dict,
+) -> dict:
+    assignment = item.get("record")
+    if not isinstance(assignment, dict):
+        raise ValueError("facet assignment review item is malformed")
+    target = assignment.get("target")
+    taxonomy_ref = assignment.get("taxonomy")
+    evidence = assignment.get("evidence", [])
+    if not isinstance(target, dict) or not isinstance(taxonomy_ref, dict) or not isinstance(evidence, list):
+        raise ValueError("facet assignment review metadata is malformed")
+
+    assignment_id = assignment.get("assignment_id")
+    object_sha256 = item.get("object_sha256")
+    facet_id = assignment.get("facet_id")
+    state = assignment.get("state")
+    origin = assignment.get("origin")
+    created_at = assignment.get("created_at")
+    target_type = target.get("target_type")
+    if not all(isinstance(value, str) and value for value in (
+        assignment_id, object_sha256, facet_id, state, origin, created_at, target_type
+    )):
+        raise ValueError("facet assignment review identity is incomplete")
+
+    facets = taxonomy.get("facets", [])
+    if not isinstance(facets, list):
+        raise ValueError("facet taxonomy structure is malformed")
+    facet = next((value for value in facets if isinstance(value, dict) and value.get("facet_id") == facet_id), None)
+    if facet is None:
+        raise ValueError("facet assignment references an unknown taxonomy facet")
+
+    value_type = facet.get("value_type")
+    projected_value = None
+    raw_value = assignment.get("value")
+    if value_type == "controlled":
+        allowed = {
+            item.get("value_id")
+            for item in facet.get("values", [])
+            if isinstance(item, dict) and isinstance(item.get("value_id"), str)
+        }
+        if isinstance(raw_value, str) and raw_value in allowed:
+            projected_value = raw_value
+    elif isinstance(raw_value, (int, float, bool)) and not isinstance(raw_value, bool):
+        projected_value = raw_value
+    elif type(raw_value) is bool:
+        projected_value = raw_value
+
+    raw_target_id = target.get("target_id")
+    target_id_kind = "opaque"
+    safe_target_id = None
+    if isinstance(raw_target_id, str):
+        if raw_target_id.startswith("ent:") and len(raw_target_id) == 68:
+            target_id_kind = "entity"
+            safe_target_id = raw_target_id
+        elif raw_target_id.startswith("rel:") and len(raw_target_id) == 68:
+            target_id_kind = "relation"
+            safe_target_id = raw_target_id
+        elif raw_target_id.startswith("sha256:") and len(raw_target_id) == 71:
+            target_id_kind = "content_addressed"
+            safe_target_id = raw_target_id
+        elif "/" in raw_target_id:
+            target_id_kind = "path_redacted"
+        elif target_type in {"node", "passage"}:
+            target_id_kind = "node_id_redacted"
+
+    content_hash = target.get("content_hash")
+    source_commit_sha = target.get("source_commit_sha")
+    target_metadata = {
+        "target_type": target_type,
+        "target_id_kind": target_id_kind,
+        "target_id": safe_target_id,
+        "content_hash": (
+            content_hash
+            if isinstance(content_hash, str)
+            and len(content_hash) == 71
+            and content_hash.startswith("sha256:")
+            else None
+        ),
+        "source_commit_sha": (
+            source_commit_sha
+            if isinstance(source_commit_sha, str)
+            and len(source_commit_sha) == 40
+            and all(ch in "0123456789abcdef" for ch in source_commit_sha)
+            else None
+        ),
+    }
+    confidence = assignment.get("confidence")
+    if not isinstance(confidence, (int, float)) or isinstance(confidence, bool):
+        confidence = None
+    review = assignment.get("review")
+    taxonomy_result = {
+        "taxonomy_id": taxonomy_ref.get("taxonomy_id"),
+        "version": taxonomy_ref.get("version"),
+    }
+    if not isinstance(taxonomy_result["taxonomy_id"], str) or type(taxonomy_result["version"]) is not int:
+        raise ValueError("facet assignment taxonomy reference is malformed")
+
+    return {
+        "assignment_id": assignment_id,
+        "object_sha256": object_sha256,
+        "facet_id": facet_id,
+        "facet_label": facet.get("label") if isinstance(facet.get("label"), str) else None,
+        "value_type": value_type,
+        "value": projected_value,
+        "state": state,
+        "origin": origin,
+        "confidence": confidence,
+        "created_at": created_at,
+        "taxonomy": taxonomy_result,
+        "target": target_metadata,
+        "evidence_count": len(evidence),
+        "review_decision_present": isinstance(review, dict),
+    }
+
+
+def _facet_review_queue(args: argparse.Namespace) -> int:
+    if type(args.limit) is not int or not 1 <= args.limit <= 5000:
+        print("SFRA_MEMORY_FACET_REVIEW_QUEUE_FAILED", file=sys.stderr)
+        return 1
+    if (
+        any(not isinstance(value, str) or not value or value != value.strip() for value in args.facet_ids)
+        or len(set(args.facet_ids)) != len(args.facet_ids)
+        or any(not isinstance(value, str) or not value or value != value.strip() for value in args.target_types)
+        or len(set(args.target_types)) != len(args.target_types)
+    ):
+        print("SFRA_MEMORY_FACET_REVIEW_QUEUE_FAILED", file=sys.stderr)
+        return 1
+
+    reader, memory_commit_sha, error = _pinned_memory_reader(args)
+    if error is not None:
+        return error
+    states = tuple(args.states or ("proposed",))
+    try:
+        taxonomy_result = reader.get_taxonomy_snapshot(commit_sha=memory_commit_sha)
+        if taxonomy_result.get("memory_commit_sha") != memory_commit_sha:
+            raise MemoryReadError("facet review queue taxonomy is not pinned to the observed commit")
+        taxonomy = taxonomy_result.get("taxonomy")
+        if not isinstance(taxonomy, dict):
+            raise MemoryReadError("facet review queue taxonomy is malformed")
+        all_items = reader.list_facet_assignments(commit_sha=memory_commit_sha)
+        state_counts: dict[str, int] = {}
+        for item in all_items:
+            assignment = item.get("record")
+            if not isinstance(assignment, dict) or not isinstance(assignment.get("state"), str):
+                raise MemoryReadError("facet assignment catalogue entry is malformed")
+            assignment_state = assignment["state"]
+            state_counts[assignment_state] = state_counts.get(assignment_state, 0) + 1
+
+        selected = []
+        for item in all_items:
+            assignment = item["record"]
+            target = assignment.get("target", {})
+            if assignment["state"] not in states:
+                continue
+            if args.facet_ids and assignment.get("facet_id") not in args.facet_ids:
+                continue
+            if args.target_types and target.get("target_type") not in args.target_types:
+                continue
+            selected.append(_facet_assignment_review_metadata(item, taxonomy))
+    except Exception:
+        print("SFRA_MEMORY_FACET_REVIEW_QUEUE_FAILED", file=sys.stderr)
+        return 1
+
+    report = {
+        "memory_commit_sha": memory_commit_sha,
+        "taxonomy": {
+            "taxonomy_id": taxonomy.get("taxonomy_id"),
+            "version": taxonomy.get("version"),
+            "status": taxonomy.get("status"),
+        },
+        "state_filter": list(states),
+        "facet_id_filter": list(args.facet_ids),
+        "target_type_filter": list(args.target_types),
+        "total_assignment_count": len(all_items),
+        "state_counts": state_counts,
+        "match_count": len(selected[:args.limit]),
+        "total_matches": len(selected),
+        "results_truncated": len(selected) > args.limit,
+        "assignments": selected[:args.limit],
+        "assignment_evidence_included": False,
+        "source_paths_included": False,
+        "node_ids_included": False,
+        "raw_target_ids_included": False,
+        "reviewer_details_included": False,
+    }
+    print(json.dumps(report, ensure_ascii=False, sort_keys=True))
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     args = _parser().parse_args(argv)
+    if args.command == "facet-review-queue":
+        return _facet_review_queue(args)
     if args.command == "query-memory":
         return _query_memory(args)
     if args.command == "list-entities":
