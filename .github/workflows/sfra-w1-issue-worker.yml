@@ -80,6 +80,22 @@ jobs:
             GPT/Нейросеть/Проекты/Исполнитель 3/Сессия 1/Реализация/Этап В2.2/
             GPT/Нейросеть/Проекты/Исполнитель 3/Сессия 1/Реализация/Этап W1/
 
+      - name: Assert exact event checkout and production-state exclusion
+        shell: bash
+        env:
+          EXPECTED_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"
+          test -d "ГП"
+          test ! -L "ГП"
+          test ! -e "sfra-state"
+          sparse_paths="$(git -c core.quotePath=false sparse-checkout list | sed 's:/*$::')"
+          printf '%s\\n' "$sparse_paths" | grep -Fxq "ГП"
+          ! printf '%s\\n' "$sparse_paths" | grep -Eq '(^|/)(sfra-state)(/|$)'
+          test -z "$(git -c core.quotePath=false status --porcelain)"
+          echo "W1_SOURCE_SHA_AND_STATE_GUARDS=PASSED"
+
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
