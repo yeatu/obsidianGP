@@ -1,0 +1,138 @@
+from sfra_memory.facet_engine import (
+    FacetValidationError,
+    facet_descendants,
+    filter_candidates_by_facets,
+    validate_facet_assignment,
+    validate_taxonomy,
+)
+
+
+def taxonomy(status="active"):
+    return {
+        "format": "sfra.facet-taxonomy.v1",
+        "schema_version": 1,
+        "taxonomy_id": "demo",
+        "version": 1,
+        "status": status,
+        "facets": [
+            {
+                "facet_id": "subject",
+                "parent_id": None,
+                "label": "Subject",
+                "definition": "What a passage concerns.",
+                "kind": "classification",
+                "value_type": "controlled",
+                "values": [{"value_id": "person", "label": "Person"}],
+                "applies_to": ["node"],
+                "cardinality": "many",
+            },
+            {
+                "facet_id": "subject.person",
+                "parent_id": "subject",
+                "label": "Person details",
+                "definition": "Details about a person.",
+                "kind": "classification",
+                "value_type": "controlled",
+                "values": [{"value_id": "wizard", "label": "Wizard"}],
+                "applies_to": ["node"],
+                "cardinality": "many",
+            },
+        ],
+    }
+
+
+def assignment(state="confirmed", facet_id="subject", value="person"):
+    return {
+        "format": "sfra.facet-assignment.v1",
+        "schema_version": 1,
+        "assignment_id": "sha256:" + "a" * 64,
+        "target": {
+            "target_type": "node",
+            "target_id": "node-1",
+            "content_hash": None,
+            "source_commit_sha": None,
+        },
+        "taxonomy": {"taxonomy_id": "demo", "version": 1, "taxonomy_sha256": None},
+        "facet_id": facet_id,
+        "value": value,
+        "state": state,
+        "origin": "user",
+        "confidence": 1.0,
+        "created_at": "2026-12-09T10:00:00Z",
+        "valid_from": None,
+        "valid_until": None,
+        "supersedes": None,
+        "evidence": [{"evidence_type": "human_review", "reference": "decision-1"}],
+        "review": {
+            "reviewer": "owner",
+            "reviewed_at": "2026-12-09T10:00:00Z",
+            "outcome": "confirmed",
+        },
+    }
+
+
+def test_taxonomy_hierarchy_resolves_descendants():
+    value = taxonomy()
+    validate_taxonomy(value)
+    assert facet_descendants(value, "subject") == frozenset({"subject", "subject.person"})
+
+
+def test_taxonomy_rejects_parent_cycles():
+    value = taxonomy()
+    value["facets"][0]["parent_id"] = "subject.person"
+    with pytest.raises(FacetValidationError):
+        validate_taxonomy(value)
+
+
+def test_assignment_must_resolve_exact_taxonomy_facet_and_value():
+    value = taxonomy()
+    validate_facet_assignment(assignment(), value)
+    with pytest.raises(FacetValidationError):
+        validate_facet_assignment(assignment(facet_id="not-a-facet"), value)
+    with pytest.raises(FacetValidationError):
+        validate_facet_assignment(assignment(value="not-a-value"), value)
+
+
+def test_draft_taxonomy_only_accepts_proposals():
+    value = taxonomy(status="draft")
+    validate_facet_assignment(assignment(state="proposed"), value)
+    with pytest.raises(FacetValidationError):
+        validate_facet_assignment(assignment(state="confirmed"), value)
+
+
+def test_filter_uses_confirmed_assignments_and_supports_hierarchy_and_exclusion():
+    candidates = [
+        {
+            "id": "confirmed-child",
+            "facet_assignments": [
+                {"facet_id": "subject.person", "value": "wizard", "state": "confirmed"}
+            ],
+        },
+        {
+            "id": "proposed-root",
+            "facet_assignments": [
+                {"facet_id": "subject", "value": "person", "state": "proposed"}
+            ],
+        },
+        {
+            "id": "confirmed-root",
+            "facet_assignments": [
+                {"facet_id": "subject", "value": "person", "state": "confirmed"}
+            ],
+        },
+    ]
+    selected = filter_candidates_by_facets(
+        candidates,
+        [{"facet_id": "subject", "value": "person"}],
+        taxonomy=taxonomy(),
+        include_descendants=True,
+    )
+    assert [item["id"] for item in selected] == ["confirmed-child", "confirmed-root"]
+    without_child = filter_candidates_by_facets(
+        candidates,
+        [{"facet_id": "subject"}],
+        exclude=[{"facet_id": "subject.person"}],
+        taxonomy=taxonomy(),
+        include_descendants=True,
+    )
+    assert [item["id"] for item in without_child] == ["confirmed-root"]
