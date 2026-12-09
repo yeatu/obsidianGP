@@ -80,7 +80,13 @@ class MemoryAuditor:
         return result
 
     @classmethod
-    def _json_object(cls, raw: bytes, label: str) -> dict[str, Any]:
+    def _json_object(
+        cls,
+        raw: bytes,
+        label: str,
+        *,
+        require_canonical: bool = False,
+    ) -> dict[str, Any]:
         try:
             value = json.loads(
                 raw.decode("utf-8", errors="strict"),
@@ -92,11 +98,12 @@ class MemoryAuditor:
             raise MemoryAuditError(f"{label} is not valid UTF-8 JSON") from None
         if not isinstance(value, dict):
             raise MemoryAuditError(f"{label} must be a JSON object")
-        try:
-            if canonical_json_bytes(value) != raw:
-                raise MemoryAuditError(f"{label} is not stored in canonical JSON form")
-        except (TypeError, ValueError):
-            raise MemoryAuditError(f"{label} cannot be represented as canonical JSON") from None
+        if require_canonical:
+            try:
+                if canonical_json_bytes(value) != raw:
+                    raise MemoryAuditError(f"{label} is not stored in canonical JSON form")
+            except (TypeError, ValueError):
+                raise MemoryAuditError(f"{label} cannot be represented as canonical JSON") from None
         return value
 
     def _read(self, head: str, path: str, label: str) -> bytes:
@@ -114,7 +121,7 @@ class MemoryAuditor:
         raw = self._read(head, path, "immutable memory object")
         if content_digest(raw) != digest:
             raise MemoryAuditError("immutable memory object digest verification failed")
-        return self._json_object(raw, "immutable memory object"), raw
+        return self._json_object(raw, "immutable memory object", require_canonical=True), raw
 
     def _load_schema(self, head: str, schema_name: str) -> Draft202012Validator:
         raw = self._read(head, f"{MEMORY_ROOT}schemas/{schema_name}", "memory schema")
@@ -355,7 +362,7 @@ class MemoryAuditor:
                 raise MemoryAuditError("event IDs are not unique")
             event_ids.add(event_id)
             raw = self._read(head, path, "memory event")
-            event = self._json_object(raw, "memory event")
+            event = self._json_object(raw, "memory event", require_canonical=True)
             self._validate(event_validator, event, "memory event")
             if event.get("event_id") != event_id:
                 raise MemoryAuditError("event ID differs from its immutable filename")
