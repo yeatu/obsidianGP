@@ -176,7 +176,14 @@ def _validate_checkout(vault_git_root: Path, vault_root: Path, expected_sha: str
         )
 
     try:
-        dirty = _git(checkout, "status", "--porcelain", "--untracked-files=all")
+        dirty = _git(
+            checkout,
+            "status",
+            "--porcelain",
+            "--untracked-files=all",
+            "--",
+            _SOURCE_DIRECTORY,
+        )
     except Exception as exc:
         raise EphemeralSnapshotError(
             "The source checkout cleanliness could not be verified",
@@ -341,7 +348,14 @@ def build_ephemeral_pinned_snapshot(
         ) from exc
 
     try:
-        if _git(checkout, "status", "--porcelain", "--untracked-files=all"):
+        if _git(
+            checkout,
+            "status",
+            "--porcelain",
+            "--untracked-files=all",
+            "--",
+            _SOURCE_DIRECTORY,
+        ):
             raise EphemeralSnapshotError("The source checkout changed during temporary indexing")
         if _git(sidecar_root, "status", "--porcelain", "--untracked-files=all"):
             raise EphemeralSnapshotError("The temporary sidecar is not clean after binding")
