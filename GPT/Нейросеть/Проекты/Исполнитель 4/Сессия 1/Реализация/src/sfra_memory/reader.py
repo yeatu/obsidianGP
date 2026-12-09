@@ -248,43 +248,149 @@ class MemoryReader:
         limit: int | None = None,
         commit_sha: str | None = None,
     ) -> list[dict[str, Any]]:
-        """Load knowledge records and hydrate their exact referenced facet assignments."""
+        """Load knowledge records and hydrate target-matched assignments from one snapshot.
+
+        Knowledge record objects are immutable. New facet assignments therefore
+        arrive only through the append-only catalogue and must not require
+        rewriting the record's original ``facet_assignments`` back-reference list.
+        """
         if limit is not None and (type(limit) is not int or not 1 <= limit <= _MAX_KNOWLEDGE_RECORDS):
             raise ValueError("limit must be between 1 and 1000")
         head, catalogue = self._snapshot(commit_sha)
         taxonomy = self._load_current_taxonomy(head, catalogue)
         digests = catalogue.get("knowledge_records", [])
         if not isinstance(digests, list) or len(digests) > _MAX_KNOWLEDGE_RECORDS:
-            raise MemoryReadError("catalogue knowledge_records exceeds its bounded read contract")
+            raise MemoryReadError("catalogue knowledge_records exceeds its bounded read limit")
+        if any(not isinstance(item, str) or not _SHA256_RE.fullmatch(item) for item in digests):
+            raise MemoryReadError("catalogue knowledge record reference is invalid")
+        if len(set(digests)) != len(digests):
+            raise MemoryReadError("catalogue knowledge_records contains duplicate references")
 
-        result: list[dict[str, Any]] = []
+        assignment_digests = catalogue.get("facet_assignments", [])
+        if (
+            not isinstance(assignment_digests, list)
+            or len(assignment_digests) > _MAX_FACET_ASSIGNMENTS
+            or any(not isinstance(item, str) or not _SHA256_RE.fullmatch(item) for item in assignment_digests)
+            or len(set(assignment_digests)) != len(assignment_digests)
+        ):
+            raise MemoryReadError("catalogue facet_assignments exceeds its bounded read contract")
+
+        # Validate the complete assignment stream in append order, including
+        # supersession relationships, before hydrating any family-specific view.
+        assignment_order = {digest: index for index, digest in enumerate(assignment_digests)}
+        assignments_by_target_id: dict[str, list[tuple[str, dict[str, Any]]]] = {}
+        catalogue_assignments: dict[str, dict[str, Any]] = {}
+        prior_assignments: list[Mapping[str, Any]] = []
+        for assignment_digest in assignment_digests:
+            assignment = self._load_facet_assignment(
+                head,
+                assignment_digest,
+                taxonomy,
+                existing_assignments=prior_assignments,
+            )
+            prior_assignments.append(assignment)
+            catalogue_assignments[assignment_digest] = assignment
+            target = assignment.get("target")
+            if not isinstance(target, Mapping):
+                raise MemoryReadError("facet assignment target is malformed")
+            target_type = target.get("target_type")
+            target_id = target.get("target_id")
+            if not isinstance(target_type, str) or not isinstance(target_id, str) or not target_id:
+                raise MemoryReadError("facet assignment target identity is malformed")
+            if target_type in {"interaction", "message", "artifact"}:
+                continue
+            assignments_by_target_id.setdefault(target_id, []).append(
+                (assignment_digest, assignment)
+            )
+
+        loaded_records: list[tuple[str, dict[str, Any]]] = []
         for digest in digests:
             record = self._load_object(head, digest)
             if record.get("format") != "sfra.knowledge-record.v1":
                 raise MemoryReadError("knowledge catalogue points to a different record type")
+            record_id = record.get("record_id")
+            if not isinstance(record_id, str) or not _SHA256_RE.fullmatch(record_id):
+                raise MemoryReadError("knowledge record logical identity is invalid")
             raw_refs = record.get("facet_assignments", [])
-            if not isinstance(raw_refs, list) or len(raw_refs) > _MAX_FACET_ASSIGNMENTS:
+            if (
+                not isinstance(raw_refs, list)
+                or len(raw_refs) > _MAX_FACET_ASSIGNMENTS
+                or any(not isinstance(item, str) or not _SHA256_RE.fullmatch(item) for item in raw_refs)
+                or len(set(raw_refs)) != len(raw_refs)
+            ):
                 raise MemoryReadError("knowledge record facet reference list is invalid or oversized")
-            assignments: list[dict[str, Any]] = []
-            seen: set[str] = set()
             for assignment_digest in raw_refs:
-                if assignment_digest in seen:
-                    raise MemoryReadError("knowledge record contains duplicate facet assignment references")
-                seen.add(assignment_digest)
-                assignment = self._load_facet_assignment(
-                    head,
-                    assignment_digest,
-                    taxonomy,
-                    existing_assignments=assignments,
-                )
+                assignment = catalogue_assignments.get(assignment_digest)
+                if assignment is None:
+                    raise MemoryReadError("knowledge record references a facet assignment outside the catalogue")
                 if not self._assignment_targets_record(assignment, record):
                     raise MemoryReadError("facet assignment target does not match its knowledge record")
-                assignments.append(assignment)
-            result.append({
+            loaded_records.append((digest, record))
+
+        result_by_digest: dict[str, list[dict[str, Any]]] = {}
+        matched_assignment_owners: dict[str, str] = {}
+        for digest, record in loaded_records:
+            target_ids = {record["record_id"]}
+            body = record.get("body")
+            if isinstance(body, Mapping):
+                entity = body.get("entity")
+                relation = body.get("relation")
+                if isinstance(entity, Mapping) and isinstance(entity.get("entity_id"), str):
+                    target_ids.add(entity["entity_id"])
+                if isinstance(relation, Mapping) and isinstance(relation.get("relation_id"), str):
+                    target_ids.add(relation["relation_id"])
+            source = record.get("source")
+            if isinstance(source, Mapping):
+                target_ids.update(
+                    value for value in (
+                        source.get("path"),
+                        source.get("node_id"),
+                        source.get("content_hash"),
+                        source.get("document_hash"),
+                    )
+                    if isinstance(value, str) and value
+                )
+
+            attached: list[tuple[str, dict[str, Any]]] = []
+            seen_assignment_digests: set[str] = set()
+            for target_id in target_ids:
+                for assignment_digest, assignment in assignments_by_target_id.get(target_id, []):
+                    if assignment_digest in seen_assignment_digests:
+                        continue
+                    if not self._assignment_targets_record(assignment, record):
+                        continue
+                    previous_owner = matched_assignment_owners.get(assignment_digest)
+                    if previous_owner is not None and previous_owner != digest:
+                        raise MemoryReadError("knowledge facet assignment target matches multiple knowledge records")
+                    matched_assignment_owners[assignment_digest] = digest
+                    seen_assignment_digests.add(assignment_digest)
+                    attached.append((assignment_digest, assignment))
+            attached.sort(key=lambda item: assignment_order[item[0]])
+            raw_refs = set(record.get("facet_assignments", []))
+            if not raw_refs.issubset(seen_assignment_digests):
+                raise MemoryReadError("knowledge record references a facet assignment that is not target-matched")
+            result_by_digest[digest] = [assignment for _assignment_digest, assignment in attached]
+
+        # Every non-interaction/non-message/non-artifact catalogue assignment
+        # belongs to one knowledge target. Reject orphaned or ambiguous targets
+        # instead of silently hiding them from search and review.
+        knowledge_target_types = {
+            "document", "node", "passage", "entity", "claim", "fact",
+            "event", "decision", "plan", "question",
+        }
+        for assignment_digest, assignment in catalogue_assignments.items():
+            target_type = assignment["target"]["target_type"]
+            if target_type in knowledge_target_types and assignment_digest not in matched_assignment_owners:
+                raise MemoryReadError("knowledge facet assignment points to a missing knowledge record")
+
+        result = [
+            {
                 "object_sha256": digest,
                 "record": record,
-                "facet_assignments": assignments,
-            })
+                "facet_assignments": result_by_digest[digest],
+            }
+            for digest, record in loaded_records
+        ]
         try:
             build_entity_registry([item["record"] for item in result])
         except EntityRegistryValidationError:
