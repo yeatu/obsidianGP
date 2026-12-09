@@ -13,7 +13,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: sfra-memory-producer-integration-\${{ github.event.pull_request.number }}
+  group: sfra-memory-producer-integration-${{ github.event.pull_request.number }}
   cancel-in-progress: true
 
 jobs:
@@ -59,7 +59,7 @@ jobs:
 
       - name: Run real-producer APIs against synthetic fixture only
         env:
-          SFRA_SOURCE_COMMIT_SHA: \${{ github.event.pull_request.base.sha }}
+          SFRA_SOURCE_COMMIT_SHA: ${{ github.event.pull_request.base.sha }}
           PYTHONDONTWRITEBYTECODE: "1"
         shell: bash
         run: |
