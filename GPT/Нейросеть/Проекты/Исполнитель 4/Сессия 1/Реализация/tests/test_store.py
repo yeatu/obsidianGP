@@ -957,3 +957,28 @@ def test_store_uses_object_digest_separately_from_logical_assignment_id():
     different_value = make_assignment("artifact.kind.two", "model")
     with pytest.raises(MemorySchemaError, match="current taxonomy"):
         store._validate_facet_assignment(port.head, different_value)
+
+
+
+def test_exact_idempotent_replay_does_not_require_revalidating_immutable_schema():
+    port = FakeGitDataPort()
+    store = MemoryStore(port)
+    record = sample_interaction()
+    args = dict(
+        record=record,
+        record_kind="interaction_record",
+        event_id="session-immutable-replay",
+        actor_type="user",
+        actor_id="owner",
+        created_at="2026-12-09T12:00:00Z",
+        target_type="interaction",
+    )
+    first = store.append_record(**args)
+    del port.snapshots[port.head][SCHEMA]
+
+    replay = store.append_record(**args)
+
+    assert first.idempotent_replay is False
+    assert replay.idempotent_replay is True
+    assert replay.object_sha256 == first.object_sha256
+    assert port.commits == 1
