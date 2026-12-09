@@ -153,7 +153,7 @@ class MemoryStore:
             raise MemoryStoreError("record exceeds the single-object size limit")
         object_sha = content_digest(object_bytes)
         object_path = f"{MEMORY_ROOT}objects/sha256/{object_sha.split(':', 1)[1]}.json"
-        event_path = f"{MEMORY_ROOT}events/{timestamp:%Y/%m}/{event_id}.json"
+        event_path = f"{MEMORY_ROOT}events/{event_id}.json"
 
         for _attempt in range(self.max_retries):
             head = self.port.branch_head(MEMORY_BRANCH)
@@ -167,8 +167,6 @@ class MemoryStore:
                 observed_object = self.port.read_file(head, object_path)
                 if observed_object != object_bytes:
                     raise MemoryStoreError("idempotent event points to a missing or inconsistent object")
-                prior_head = self.port.read_file(head, f"{MEMORY_ROOT}ledger/HEAD.json")
-                head_data = self._json_object(prior_head or b"{}", "event head")
                 return AppendResult(
                     branch=MEMORY_BRANCH,
                     commit_sha=head,

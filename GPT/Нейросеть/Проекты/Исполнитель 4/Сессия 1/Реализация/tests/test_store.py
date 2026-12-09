@@ -128,7 +128,7 @@ def test_append_record_writes_object_event_head_and_catalogue_atomically():
     assert result.object_path.startswith("memory/v1/objects/sha256/")
     snapshot = port.snapshots[result.commit_sha]
     assert result.object_path in snapshot
-    assert "memory/v1/events/2026/12/session-27-turn-1.json" in snapshot
+    assert "memory/v1/events/session-27-turn-1.json" in snapshot
     assert json.loads(snapshot[LEDGER])["event_sha256"] == result.event_sha256
     catalogue = json.loads(snapshot[CATALOGUE])
     assert catalogue["generation"] == 1
