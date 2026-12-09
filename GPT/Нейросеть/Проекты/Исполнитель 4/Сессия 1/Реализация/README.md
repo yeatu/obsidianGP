@@ -20,7 +20,6 @@ This package is the first GitHub Git-data adapter for the repository-backed memo
 
 `MemoryAuditor.audit()` enumerates one pinned `sfra-memory` commit and verifies the complete event sequence and previous-event hash chain, the catalogue/ledger head, schema validity, logical IDs, content-addressed object bytes, taxonomy transitions in event-time order, source bindings and every transcript/artifact chunk. It returns a deterministic summary or fails closed on the first integrity violation. The auditor is read-only.
 
-
 Each object has a logical ID (hash of the record without its ID field) and a physical object hash (hash of the final canonical bytes including that logical ID). The immutable object lives at `memory/v1/objects/sha256/<physical-hash>.json`.
 
 Each accepted write emits an event at `memory/v1/events/<event-id>.json`. Events form a hash chain using sequence number and previous event digest. In the same commit, the store advances `ledger/HEAD.json` and `catalogue/current.json`.
@@ -31,7 +30,6 @@ The commit is created with the exact observed `sfra-memory` head as its parent. 
 
 Taxonomy changes are versioned immutable snapshots. A proposal advances exactly one semantic version and pins the exact digest of the previous snapshot. A reviewer activates only the current review-state version; activation writes a new active snapshot with reviewer and timestamp provenance rather than overwriting the proposal. Every transition atomically advances the taxonomy pointer, ledger head and catalogue. Historical snapshots and transition events remain in Git history.
 
-
 Taxonomy structure is checked for duplicate IDs, unresolved parents, cycles and invalid value hierarchies. An assignment must resolve against the exact taxonomy ID/version, use a facet that applies to its target type, and use a valid controlled value where required. A taxonomy in draft/review state accepts proposals but cannot yield confirmed assignments. Query filtering supports all/any facet conditions, exclusions and optional descendant matching; proposed labels are excluded unless the caller explicitly opts in.
 
 ## Cross-session restoration and artifacts
@@ -40,17 +38,17 @@ Taxonomy structure is checked for duplicate IDs, unresolved parents, cycles and 
 
 ## Separate write path
 
-A dedicated GitHub Actions writer consumes immutable requests from the `sfra-memory-inbox` branch and appends validated records to `sfra-memory`. The writer is owner-push gated, serialized, default-off behind `SFRA_MEMORY_WRITER_ENABLED=1`, and has a separate `contents: write` job permission. The W1 retrieval worker remains read-only. Inbox requests use `inbox/v1/requests/<request-id>.json` with optional SHA-256-addressed payloads under `inbox/v1/payloads/`. The consumer validates exact request schema, actor identity, path, byte size and content hash before invoking the memory store. Duplicate JSON keys and high-confidence credential material are rejected. Inbox items are append-only and request IDs are idempotency keys.
+A dedicated GitHub Actions writer consumes immutable requests from the `sfra-memory-inbox` branch and appends validated records to `sfra-memory`. The writer is restricted to pushes made by the repository owner (`github.actor == 'yeatu'`) on the exact `sfra-memory-inbox` branch, is serialized, and has a separate `contents: write` job permission. It no longer depends on a repository variable to be manually enabled. W1 remains read-only. Inbox requests use `inbox/v1/requests/<request-id>.json` with optional SHA-256-addressed payloads under `inbox/v1/payloads/`. The consumer validates exact request schema, actor identity, path, byte size and content hash before invoking the memory store. Duplicate JSON keys and high-confidence credential material are rejected. Inbox items are append-only and request IDs are idempotency keys.
 
 ## Boundaries
 
 - Fixed target branch: `sfra-memory`.
 - Fixed write root: `memory/v1/**`.
 - No write path accepts a caller-supplied branch or arbitrary repository path.
-- No writes to `main`, `ГП/`, workflow files, code or the legacy `sfra-state` branch.
+- No writes to `main`, `ГП/`, workflow files, code or the legacy `sfra-state` branch by the memory store.
 - This package does not activate the W1 production worker, perform a real-corpus import, or capture conversations automatically.
 - The package supports full interaction payloads through the interaction schema; caller capture policy is explicit and is not altered by repository visibility.
-- Credentials and private keys are never accepted as memory payload fields by the future request envelope.
+- Credentials and private keys are never accepted by the current write-request consumer as memory payload content.
 
 ## Read-only integrity audit
 
