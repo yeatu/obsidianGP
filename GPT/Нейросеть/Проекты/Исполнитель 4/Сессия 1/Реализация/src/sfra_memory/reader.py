@@ -168,11 +168,6 @@ class MemoryReader:
                 and target.get("content_hash") == payload.get("sha256")
                 and target.get("source_commit_sha") == source.get("commit_sha")
             )
-        if "interaction_id" in record:
-            return (
-                target.get("target_type") == "interaction"
-                and target.get("target_id") == record.get("interaction_id")
-            )
         target_id = target.get("target_id")
         candidates = {record.get("record_id")}
         body = record.get("body")
@@ -484,7 +479,7 @@ class MemoryReader:
         limit: int | None = None,
         commit_sha: str | None = None,
     ) -> list[dict[str, Any]]:
-        """List persisted interactions and hydrate assignments from the same pinned catalogue."""
+        """List persisted interactions in a pinned memory snapshot."""
         if limit is not None and (type(limit) is not int or not 1 <= limit <= _MAX_INTERACTION_RECORDS):
             raise ValueError("limit must be between 1 and 1000")
         head, catalogue = self._snapshot(commit_sha)
@@ -495,103 +490,23 @@ class MemoryReader:
             raise MemoryReadError("interaction catalogue exceeds the bounded read limit")
 
         records: list[dict[str, Any]] = []
-        records_by_id: dict[str, dict[str, Any]] = {}
         for digest in digests:
             record = self._load_object(head, digest)
             if record.get("format") != "sfra.interaction-record.v1":
                 raise MemoryReadError("interaction catalogue points to a different record type")
-            interaction_id = record.get("interaction_id")
-            if not isinstance(interaction_id, str) or not _SHA256_RE.fullmatch(interaction_id):
-                raise MemoryReadError("interaction record logical identity is invalid")
-            if logical_record_id(record, "interaction_id") != interaction_id:
-                raise MemoryReadError("interaction record logical identity does not match its content")
-            if interaction_id in records_by_id:
-                raise MemoryReadError("multiple interaction records share one logical identity")
-            item = {
-                "object_sha256": digest,
-                "record": record,
-                "facet_assignments": [],
-            }
-            records.append(item)
-            records_by_id[interaction_id] = item
-
-        assignment_digests = catalogue.get("facet_assignments", [])
-        if not isinstance(assignment_digests, list) or len(assignment_digests) > _MAX_FACET_ASSIGNMENTS:
-            raise MemoryReadError("catalogue facet_assignments exceeds its bounded read contract")
-        if assignment_digests:
-            taxonomy = self._load_current_taxonomy(head, catalogue)
-            existing_assignments: list[Mapping[str, Any]] = []
-            for assignment_digest in assignment_digests:
-                assignment = self._load_facet_assignment(
-                    head,
-                    assignment_digest,
-                    taxonomy,
-                    existing_assignments=existing_assignments,
-                )
-                existing_assignments.append(assignment)
-                target = assignment.get("target")
-                if not isinstance(target, Mapping) or target.get("target_type") != "interaction":
-                    continue
-                target_id = target.get("target_id")
-                item = records_by_id.get(target_id) if isinstance(target_id, str) else None
-                if item is None:
-                    raise MemoryReadError("interaction facet assignment points to a missing interaction")
-                if not self._assignment_targets_record(assignment, item["record"]):
-                    raise MemoryReadError("interaction facet assignment target does not match its interaction")
-                item["facet_assignments"].append(assignment)
-
-        selected = [
-            item for item in records
-            if (session_id is None or item["record"].get("session_id") == session_id)
-            and (states is None or item["record"].get("state") in states)
-        ]
-        selected.sort(
+            if session_id is not None and record.get("session_id") != session_id:
+                continue
+            if states is not None and record.get("state") not in states:
+                continue
+            records.append({"object_sha256": digest, "record": record})
+        records.sort(
             key=lambda item: (
                 item["record"].get("session_id", ""),
                 item["record"].get("sequence", 0),
                 item["record"].get("created_at", ""),
             )
         )
-        return selected[-limit:] if limit is not None else selected
-
-
-    def query_interactions(
-        self,
-        required_facets: tuple[Mapping[str, Any], ...] | list[Mapping[str, Any]] = (),
-        *,
-        mode: str = "all",
-        exclude: tuple[Mapping[str, Any], ...] | list[Mapping[str, Any]] = (),
-        states: tuple[str, ...] = ("confirmed",),
-        include_descendants: bool = False,
-        limit: int = 100,
-        commit_sha: str | None = None,
-    ) -> dict[str, Any]:
-        """Query interaction records using taxonomy assignments from one exact memory snapshot."""
-        if type(limit) is not int or not 1 <= limit <= 1000:
-            raise ValueError("limit must be between 1 and 1000")
-        head, catalogue = self._snapshot(commit_sha)
-        taxonomy = self._load_current_taxonomy(head, catalogue)
-        records = self.list_interactions(commit_sha=head)
-        selected = filter_candidates_by_facets(
-            records,
-            required_facets,
-            mode=mode,
-            exclude=exclude,
-            states=states,
-            taxonomy=taxonomy,
-            include_descendants=include_descendants,
-        )
-        return {
-            "format": "sfra.interaction-query-result.v1",
-            "memory_branch": MEMORY_BRANCH,
-            "memory_commit_sha": head,
-            "taxonomy_id": taxonomy["taxonomy_id"],
-            "taxonomy_version": taxonomy["version"],
-            "match_mode": mode,
-            "assignment_states": list(states),
-            "results": selected[:limit],
-            "total_matches": len(selected),
-        }
+        return records[-limit:] if limit is not None else records
 
 
     def _load_interaction_entries(
@@ -1031,155 +946,6 @@ class MemoryReader:
                 raise MemoryReadError("computation artifact facet query is invalid") from None
 
         return candidates[:limit]
-    def query_memory_records(
-        self,
-        required_facets: tuple[Mapping[str, Any], ...] | list[Mapping[str, Any]] = (),
-        *,
-        mode: str = "all",
-        exclude: tuple[Mapping[str, Any], ...] | list[Mapping[str, Any]] = (),
-        states: tuple[str, ...] = ("confirmed",),
-        families: tuple[str, ...] | list[str] = ("knowledge", "interactions", "artifacts"),
-        include_descendants: bool = False,
-        limit: int = 100,
-        commit_sha: str | None = None,
-    ) -> dict[str, Any]:
-        """Search knowledge, interactions and computation artifacts in one pinned facet view.
-
-        Each family contributes at most the requested global limit of newest
-        candidates. The merged top-limit result is therefore complete for the
-        requested window. Artifact counts become a lower bound if that family
-        fills its candidate window; this is reported rather than silently
-        claiming an exact total.
-        """
-        if type(limit) is not int or not 1 <= limit <= 500:
-            raise ValueError("limit must be between 1 and 500")
-        if isinstance(families, (str, bytes)) or not isinstance(families, Sequence):
-            raise ValueError("families must be a sequence")
-        allowed_families = {"knowledge", "interactions", "artifacts"}
-        if (
-            not families
-            or any(not isinstance(item, str) or item not in allowed_families for item in families)
-            or len(set(families)) != len(families)
-        ):
-            raise ValueError("families must be a non-empty unique subset of knowledge, interactions and artifacts")
-        if not (required_facets or exclude):
-            raise ValueError("combined memory search requires at least one facet filter")
-        if mode not in {"all", "any"}:
-            raise ValueError("mode must be 'all' or 'any'")
-        if include_descendants and not (required_facets or exclude):
-            raise ValueError("include_descendants requires at least one facet filter")
-        head, catalogue = self._snapshot(commit_sha)
-        taxonomy = self._load_current_taxonomy(head, catalogue)
-
-        grouped: dict[str, list[dict[str, Any]]] = {
-            "knowledge": [],
-            "interactions": [],
-            "artifacts": [],
-        }
-        exact_total = 0
-        exact_total_known = True
-        family_total_counts: dict[str, int | None] = {}
-
-        if "knowledge" in families:
-            result = self.query_knowledge_records(
-                required_facets,
-                mode=mode,
-                exclude=exclude,
-                states=states,
-                include_descendants=include_descendants,
-                limit=limit,
-                commit_sha=head,
-            )
-            grouped["knowledge"] = [
-                {"family": "knowledge", **item}
-                for item in result["results"]
-            ]
-            family_total_counts["knowledge"] = result["total_matches"]
-            exact_total += result["total_matches"]
-
-        if "interactions" in families:
-            result = self.query_interactions(
-                required_facets,
-                mode=mode,
-                exclude=exclude,
-                states=states,
-                include_descendants=include_descendants,
-                limit=limit,
-                commit_sha=head,
-            )
-            grouped["interactions"] = [
-                {"family": "interactions", **item}
-                for item in result["results"]
-            ]
-            family_total_counts["interactions"] = result["total_matches"]
-            exact_total += result["total_matches"]
-
-        if "artifacts" in families:
-            artifact_results = self.query_artifacts(
-                required_facets=required_facets,
-                mode=mode,
-                exclude=exclude,
-                states=states,
-                include_descendants=include_descendants,
-                limit=limit,
-                commit_sha=head,
-            )
-            grouped["artifacts"] = [
-                {"family": "artifacts", **item}
-                for item in artifact_results
-            ]
-            if len(artifact_results) >= limit:
-                exact_total_known = False
-                family_total_counts["artifacts"] = None
-            else:
-                family_total_counts["artifacts"] = len(artifact_results)
-                exact_total += len(artifact_results)
-
-        merged = [
-            item
-            for family in families
-            for item in grouped[family]
-        ]
-        merged.sort(
-            key=lambda item: (
-                item["record"].get("created_at", ""),
-                item.get("object_sha256", ""),
-                item["family"],
-            ),
-            reverse=True,
-        )
-        selected = merged[:limit]
-        lower_bound = sum(
-            len(grouped[family])
-            for family in families
-        )
-        # Family results are each bounded by the global limit; a full window
-        # means additional matches may exist even when the merged list is short.
-        candidate_window_full = any(
-            family == "artifacts" and len(grouped[family]) >= limit
-            for family in families
-        )
-        return {
-            "format": "sfra.memory.query-result.v1",
-            "memory_branch": MEMORY_BRANCH,
-            "memory_commit_sha": head,
-            "taxonomy_id": taxonomy["taxonomy_id"],
-            "taxonomy_version": taxonomy["version"],
-            "match_mode": mode,
-            "assignment_states": list(states),
-            "families": list(families),
-            "family_match_counts": family_total_counts,
-            "match_count": len(selected),
-            "total_matches": exact_total if exact_total_known else None,
-            "total_matches_lower_bound": (
-                exact_total + (len(grouped["artifacts"]) if not family_total_counts.get("artifacts") else 0)
-                if not exact_total_known else None
-            ),
-            "candidate_window_full": candidate_window_full,
-            "results": selected,
-        }
-
-
     def load_artifact_payload(
         self,
         artifact_sha256: str,
