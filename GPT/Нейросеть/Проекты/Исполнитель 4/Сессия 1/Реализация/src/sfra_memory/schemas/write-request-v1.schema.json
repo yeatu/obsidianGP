@@ -31,7 +31,8 @@
         "knowledge_record",
         "interaction_record",
         "computation_artifact",
-        "facet_assignment"
+        "facet_assignment",
+        "facet_taxonomy"
       ]
     },
     "actor_type": {
@@ -88,6 +89,65 @@
           "maxLength": 128
         }
       }
+    },
+    "taxonomy_action": {
+      "enum": [
+        "propose",
+        "activate"
+      ]
     }
-  }
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "record_kind": {
+            "const": "facet_taxonomy"
+          }
+        },
+        "required": [
+          "record_kind"
+        ]
+      },
+      "then": {
+        "required": [
+          "taxonomy_action"
+        ],
+        "properties": {
+          "target_type": {
+            "const": "facet_taxonomy"
+          }
+        },
+        "not": {
+          "required": [
+            "payload_ref"
+          ]
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "record_kind": {
+            "enum": [
+              "knowledge_record",
+              "interaction_record",
+              "computation_artifact",
+              "facet_assignment"
+            ]
+          }
+        },
+        "required": [
+          "record_kind"
+        ]
+      },
+      "then": {
+        "not": {
+          "required": [
+            "taxonomy_action"
+          ]
+        }
+      }
+    }
+  ]
 }
