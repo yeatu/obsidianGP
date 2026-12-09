@@ -4,7 +4,7 @@
   "title": "SFRA Memory Catalogue v1",
   "type": "object",
   "additionalProperties": false,
-  "required": ["format","schema_version","generation","branch","root","taxonomy","source_snapshots","computation_artifacts","knowledge_records","interaction_records","event_head","updated_at"],
+  "required": ["format","schema_version","generation","branch","root","taxonomy","source_snapshots","computation_artifacts","knowledge_records","interaction_records","facet_assignments","event_head","updated_at"],
   "properties": {
     "format":{"const":"sfra.memory.catalogue.v1"},
     "schema_version":{"const":1},
@@ -16,6 +16,7 @@
     "computation_artifacts":{"type":"array","items":{"type":"string","pattern":"^sha256:[0-9a-f]{64}$"}},
     "knowledge_records":{"type":"array","items":{"type":"string","pattern":"^sha256:[0-9a-f]{64}$"}},
     "interaction_records":{"type":"array","items":{"type":"string","pattern":"^sha256:[0-9a-f]{64}$"}},
+    "facet_assignments":{"type":"array","items":{"type":"string","pattern":"^sha256:[0-9a-f]{64}$"}},
     "event_head":{"type":["object","null"],"additionalProperties":false,"required":["sequence","event_id","event_sha256"],"properties":{"sequence":{"type":"integer","minimum":1},"event_id":{"type":"string"},"event_sha256":{"type":"string","pattern":"^sha256:[0-9a-f]{64}$"}}},
     "updated_at":{"type":["string","null"],"format":"date-time"}
   }
