@@ -38,13 +38,18 @@ def main(argv: list[str] | None = None) -> int:
         print("SFRA_MEMORY_REPOSITORY_REJECTED", file=sys.stderr)
         return 2
 
+    if args.command == "audit":
+        try:
+            port = GitHubGitDataPort(args.repository, token)
+            report = MemoryAuditor(port).audit(args.commit_sha)
+        except (MemoryAuditError, GitDataError, OSError, ValueError):
+            print("SFRA_MEMORY_AUDIT_FAILED", file=sys.stderr)
+            return 1
+        print(json.dumps(report, sort_keys=True))
+        return 0
+
     try:
         port = GitHubGitDataPort(args.repository, token)
-        if args.command == "audit":
-            report = MemoryAuditor(port).audit(args.commit_sha)
-            print(json.dumps(report, sort_keys=True))
-            return 0
-
         store = MemoryStore(port)
         result = process_write_request(
             args.request_file,
@@ -52,9 +57,6 @@ def main(argv: list[str] | None = None) -> int:
             store=store,
             authenticated_actor=args.authenticated_actor,
         )
-    except MemoryAuditError:
-        print("SFRA_MEMORY_AUDIT_FAILED", file=sys.stderr)
-        return 1
     except (MemoryWriteRequestError, MemoryStoreError, GitDataError, OSError, ValueError):
         print("SFRA_MEMORY_WRITE_FAILED", file=sys.stderr)
         return 1
