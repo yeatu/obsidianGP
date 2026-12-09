@@ -1,0 +1,50 @@
+{
+  "format": "sfra.memory.write-request.v1",
+  "schema_version": 1,
+  "request_id": "writer-transport-probe-2026-12-09-001",
+  "record_kind": "interaction_record",
+  "actor_type": "user",
+  "actor_id": "yeatu",
+  "created_at": "2026-12-09T15:00:17.493Z",
+  "target_type": "interaction",
+  "record": {
+    "format": "sfra.interaction-record.v1",
+    "schema_version": 1,
+    "session_id": "sfra-writer-transport-probe-2026-12-09",
+    "sequence": 1,
+    "capture_mode": "summary",
+    "created_at": "2026-12-09T15:00:17.493Z",
+    "participants": [
+      {
+        "participant_id": "owner",
+        "role": "user"
+      },
+      {
+        "participant_id": "assistant",
+        "role": "assistant"
+      }
+    ],
+    "entries": [
+      {
+        "entry_id": "probe-summary-001",
+        "entry_type": "summary",
+        "created_at": "2026-12-09T15:00:17.493Z",
+        "speaker_id": "assistant",
+        "content": "Синтетическая техническая запись для проверки доставки и повторного проигрывания запросов SFRA Memory Inbox. Не является пользовательским диалогом и не содержит импортированного исторического содержимого.",
+        "content_format": "plain_text",
+        "tags": [
+          "sfra",
+          "synthetic",
+          "transport-probe"
+        ]
+      }
+    ],
+    "summary": "Синтетическая техническая запись для проверки доставки и повторного проигрывания запросов SFRA Memory Inbox. Не является пользовательским диалогом и не содержит импортированного исторического содержимого.",
+    "open_questions": [],
+    "intents": [
+      "Проверить запуск owner-gated writer и идемпотентную обработку уже ожидающего запроса."
+    ],
+    "state": "archived",
+    "source_commit_sha": "64be059c66fb00bd67088b38fbb7f64376c55e6e"
+  }
+}
