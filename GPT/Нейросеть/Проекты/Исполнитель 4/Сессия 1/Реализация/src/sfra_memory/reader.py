@@ -127,6 +127,20 @@ class MemoryReader:
             raise MemoryReadError("current facet taxonomy failed structural validation") from None
         return taxonomy
 
+    def get_taxonomy_snapshot(
+        self,
+        *,
+        commit_sha: str | None = None,
+    ) -> dict[str, Any]:
+        """Return the validated current taxonomy from one exact memory commit."""
+        head, catalogue = self._snapshot(commit_sha)
+        taxonomy = self._load_current_taxonomy(head, catalogue)
+        return {
+            "memory_branch": MEMORY_BRANCH,
+            "memory_commit_sha": head,
+            "taxonomy": taxonomy,
+        }
+
     def _load_facet_assignment(
         self,
         head: str,
