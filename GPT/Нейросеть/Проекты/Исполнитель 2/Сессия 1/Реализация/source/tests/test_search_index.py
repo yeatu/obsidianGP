@@ -954,3 +954,145 @@ def test_partial_fallback_does_not_combine_root_nodes_with_different_heading_pat
     index.import_nodes([north, temperature, *noise])
 
     assert results(index, "поста температура") == []
+
+
+def test_distributed_multi_number_query_returns_same_heading_root_sections_without_decoys(index):
+    heading = ["Цепочка допуска"]
+    launch = node(
+        "launch_z9",
+        "synthetic/dependencies/chain.md",
+        "Перед запуском узла Z-9 необходимо проверить клапан K-2.",
+        heading=heading,
+    )
+    valve = node(
+        "valve_k2",
+        "synthetic/dependencies/chain.md",
+        "Проверка клапана требует подтверждения датчика D-5.",
+        line=3,
+        heading=heading,
+    )
+    sensor = node(
+        "sensor_d5",
+        "synthetic/dependencies/chain.md",
+        "Датчик D-5 должен быть опломбирован.",
+        line=4,
+        heading=heading,
+    )
+    same_heading_lexical_decoy = node(
+        "same_heading_lexical_decoy",
+        "synthetic/dependencies/chain.md",
+        "Датчик ожидает отдельной проверки.",
+        line=5,
+        heading=heading,
+    )
+    same_heading_numeric_decoy = node(
+        "same_heading_numeric_decoy",
+        "synthetic/dependencies/chain.md",
+        "Показание 5 записано без контекста.",
+        line=6,
+        heading=heading,
+    )
+    different_heading_decoy = node(
+        "different_heading_decoy",
+        "synthetic/dependencies/chain.md",
+        "Датчик D-5 проходит отдельную сервисную проверку.",
+        line=8,
+        heading=["Сервисные сведения"],
+    )
+    noise = [
+        node(
+            f"numeric_group_noise_{i}",
+            f"synthetic/numeric-group-noise/{i}.md",
+            f"Нейтральная заметка номер {i}.",
+        )
+        for i in range(20)
+    ]
+    index.import_nodes([
+        launch,
+        valve,
+        sensor,
+        same_heading_lexical_decoy,
+        same_heading_numeric_decoy,
+        different_heading_decoy,
+        *noise,
+    ])
+
+    found = {item["node_id"] for item in results(
+        index, "запуск Z-9 при недоступном датчике D-5"
+    )}
+
+    assert {"launch_z9", "valve_k2", "sensor_d5"} <= found
+    assert "same_heading_lexical_decoy" not in found
+    assert "same_heading_numeric_decoy" not in found
+    assert "different_heading_decoy" not in found
+
+
+def test_distributed_numeric_root_group_excludes_same_heading_lexical_and_number_only_decoys(index):
+    heading = ["Цепочка допуска"]
+    launch = node(
+        "launch_z9",
+        "synthetic/dependencies/chain.md",
+        "Перед запуском узла Z-9 необходимо проверить клапан K-2.",
+        heading=heading,
+    )
+    valve = node(
+        "valve_k2",
+        "synthetic/dependencies/chain.md",
+        "Проверка клапана требует подтверждения датчика D-5.",
+        line=3,
+        heading=heading,
+    )
+    sensor = node(
+        "sensor_d5",
+        "synthetic/dependencies/chain.md",
+        "Датчик D-5 должен быть опломбирован.",
+        line=4,
+        heading=heading,
+    )
+    lexical_only = node(
+        "same_heading_lexical_only",
+        "synthetic/dependencies/chain.md",
+        "Датчик ожидает отдельной проверки.",
+        line=5,
+        heading=heading,
+    )
+    numeric_only = node(
+        "same_heading_numeric_only",
+        "synthetic/dependencies/chain.md",
+        "Показание 5 записано без контекста.",
+        line=6,
+        heading=heading,
+    )
+    different_heading = node(
+        "different_heading_sensor",
+        "synthetic/dependencies/chain.md",
+        "Датчик D-5 проходит отдельную сервисную проверку.",
+        line=8,
+        heading=["Сервисные сведения"],
+    )
+    noise = [
+        node(
+            f"distributed_numeric_noise_{i}",
+            f"synthetic/distributed-numeric-noise/{i}.md",
+            f"Нейтральная заметка номер {i}.",
+        )
+        for i in range(20)
+    ]
+    index.import_nodes([
+        launch,
+        valve,
+        sensor,
+        lexical_only,
+        numeric_only,
+        different_heading,
+        *noise,
+    ])
+
+    found = {item["node_id"] for item in results(
+        index, "запуск Z-9 при недоступном датчике D-5"
+    )}
+
+    assert {"launch_z9", "valve_k2", "sensor_d5"} <= found
+    assert "same_heading_lexical_only" not in found
+    assert "same_heading_numeric_only" not in found
+    assert "different_heading_sensor" not in found
