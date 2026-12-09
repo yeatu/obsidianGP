@@ -1,0 +1,374 @@
+from __future__ import annotations
+
+import json
+
+import pytest
+
+from sfra_memory.canonical import canonical_json_bytes, content_digest, logical_record_id
+from sfra_memory.entity_registry import entity_id_for, relation_id_for
+from sfra_memory.reader import MemoryReader
+from sfra_memory.store import MemorySchemaError, MemoryStore
+from sfra_memory.github_gitdata import BranchConflict
+
+BRANCH = "sfra-memory"
+CATALOGUE = "memory/v1/catalogue/current.json"
+LEDGER = "memory/v1/ledger/HEAD.json"
+KNOWLEDGE_SCHEMA = "memory/v1/schemas/knowledge-record.schema.json"
+TAXONOMY_PATH = "memory/v1/taxonomy/core-v1.json"
+HEAD_0 = "0" * 40
+CREATED_AT = "2026-12-09T12:00:00Z"
+
+
+KNOWLEDGE_RECORD_SCHEMA = {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "type": "object",
+    "additionalProperties": False,
+    "required": [
+        "format", "schema_version", "record_id", "record_kind",
+        "created_at", "source", "body", "facet_assignments",
+    ],
+    "properties": {
+        "format": {"const": "sfra.knowledge-record.v1"},
+        "schema_version": {"const": 1},
+        "record_id": {"type": "string", "pattern": "^sha256:[0-9a-f]{64}$"},
+        "record_kind": {
+            "enum": [
+                "document_identity", "node_identity", "entity", "claim",
+                "relation", "knowledge_note", "source_observation",
+            ]
+        },
+        "created_at": {"type": "string", "format": "date-time"},
+        "source": {"type": ["object", "null"]},
+        "body": {
+            "type": "object",
+            "additionalProperties": True,
+            "required": ["label", "content"],
+            "properties": {"label": {"type": "string"}, "content": {"type": "string"}},
+        },
+        "facet_assignments": {
+            "type": "array",
+            "items": {"type": "string", "pattern": "^sha256:[0-9a-f]{64}$"},
+        },
+        "provenance": {"type": "array"},
+        "supersedes": {"type": ["string", "null"], "pattern": "^sha256:[0-9a-f]{64}$"},
+    },
+}
+
+
+def _taxonomy():
+    return {
+        "format": "sfra.facet-taxonomy.v1",
+        "schema_version": 1,
+        "taxonomy_id": "sfra.core",
+        "version": 1,
+        "status": "draft",
+        "facets": [{
+            "facet_id": "subject",
+            "parent_id": None,
+            "label": "Subject",
+            "definition": "Entity subject type.",
+            "kind": "classification",
+            "value_type": "controlled",
+            "values": [{"value_id": "subject.person", "label": "Person"}],
+            "applies_to": ["entity"],
+            "cardinality": "many",
+        }],
+    }
+
+
+class EntityMemoryPort:
+    def __init__(self):
+        taxonomy = _taxonomy()
+        taxonomy_raw = canonical_json_bytes(taxonomy)
+        taxonomy_digest = content_digest(taxonomy_raw)
+        self.head = HEAD_0
+        self.snapshots = {
+            HEAD_0: {
+                CATALOGUE: canonical_json_bytes({
+                    "format": "sfra.memory.catalogue.v1",
+                    "schema_version": 1,
+                    "generation": 0,
+                    "branch": BRANCH,
+                    "root": "memory/v1",
+                    "taxonomy": {
+                        "taxonomy_id": "sfra.core",
+                        "version": 1,
+                        "path": TAXONOMY_PATH,
+                        "sha256": taxonomy_digest,
+                        "status": "draft",
+                    },
+                    "source_snapshots": [],
+                    "computation_artifacts": [],
+                    "knowledge_records": [],
+                    "interaction_records": [],
+                    "facet_assignments": [],
+                    "event_head": None,
+                    "updated_at": None,
+                }),
+                LEDGER: canonical_json_bytes({
+                    "format": "sfra.memory.event-head.v1",
+                    "schema_version": 1,
+                    "sequence": 0,
+                    "event_id": None,
+                    "event_sha256": None,
+                    "previous_event_sha256": None,
+                }),
+                KNOWLEDGE_SCHEMA: canonical_json_bytes(KNOWLEDGE_RECORD_SCHEMA),
+                TAXONOMY_PATH: taxonomy_raw,
+            }
+        }
+        self.commits = 0
+
+    def branch_head(self, branch=BRANCH):
+        assert branch == BRANCH
+        return self.head
+
+    def read_file(self, commit_sha, path):
+        return self.snapshots[commit_sha].get(path)
+
+    def commit_files(self, updates, *, expected_head, message, branch=BRANCH):
+        assert branch == BRANCH
+        if expected_head != self.head:
+            raise BranchConflict("stale branch head")
+        next_sha = f"{self.commits + 1:040x}"
+        next_snapshot = dict(self.snapshots[self.head])
+        next_snapshot.update(updates)
+        self.snapshots[next_sha] = next_snapshot
+        self.head = next_sha
+        self.commits += 1
+        return next_sha
+
+
+def _entity_record(namespace, entity_type, identity_key, label, aliases=(), *, supersedes=None):
+    identity = {
+        "namespace": namespace,
+        "entity_type": entity_type,
+        "identity_key": identity_key,
+    }
+    entity = {
+        "entity_id": entity_id_for(**identity),
+        **identity,
+        "preferred_label": label,
+        "aliases": list(aliases),
+    }
+    record = {
+        "format": "sfra.knowledge-record.v1",
+        "schema_version": 1,
+        "record_kind": "entity",
+        "created_at": CREATED_AT,
+        "source": None,
+        "body": {
+            "label": label,
+            "content": "Synthetic entity fixture.",
+            "entity": entity,
+        },
+        "facet_assignments": [],
+        "provenance": [{"origin": "synthetic_fixture"}],
+    }
+    if supersedes is not None:
+        record["supersedes"] = supersedes
+    record["record_id"] = logical_record_id(record, "record_id")
+    return record
+
+
+def _relation_record(relation_type, source_entity_id, target_entity_id, qualifiers=None, *, supersedes=None):
+    qualifiers = qualifiers or {}
+    relation = {
+        "relation_id": relation_id_for(
+            relation_type,
+            source_entity_id,
+            target_entity_id,
+            qualifiers,
+        ),
+        "relation_type": relation_type,
+        "source_entity_id": source_entity_id,
+        "target_entity_id": target_entity_id,
+        "qualifiers": qualifiers,
+    }
+    record = {
+        "format": "sfra.knowledge-record.v1",
+        "schema_version": 1,
+        "record_kind": "relation",
+        "created_at": CREATED_AT,
+        "source": None,
+        "body": {
+            "label": f"Synthetic {relation_type} relation",
+            "content": "Synthetic relationship fixture.",
+            "relation": relation,
+        },
+        "facet_assignments": [],
+        "provenance": [{"origin": "synthetic_fixture"}],
+    }
+    if supersedes is not None:
+        record["supersedes"] = supersedes
+    record["record_id"] = logical_record_id(record, "record_id")
+    return record
+
+
+def _append(store, record, event_id, target_type):
+    return store.append_record(
+        record,
+        record_kind="knowledge_record",
+        event_id=event_id,
+        actor_type="system",
+        actor_id="synthetic-test",
+        created_at=CREATED_AT,
+        target_type=target_type,
+    )
+
+
+def test_entity_identity_is_stable_across_label_and_alias_revisions():
+    first_id = entity_id_for("sfra", "person", "fixture/person/001")
+    second_id = entity_id_for("sfra", "person", "fixture/person/001")
+    changed_label_id = entity_id_for("sfra", "person", "fixture/person/001")
+
+    assert first_id == second_id == changed_label_id
+    assert first_id.startswith("ent:")
+    assert len(first_id) == 68
+
+
+def test_entity_revision_and_alias_lookup_are_exact_and_ambiguous_names_are_not_guessed():
+    port = EntityMemoryPort()
+    store = MemoryStore(port)
+    first = _entity_record(
+        "sfra", "person", "fixture/person/001", "Synthetic Ada",
+        [{"value": "A. Example", "kind": "short", "language": "en"}],
+    )
+    second = _entity_record(
+        "sfra", "person", "fixture/person/002", "Synthetic Bob",
+        [{"value": "Common Alias", "kind": "alternate"}],
+    )
+    _append(store, first, "entity-ada-v1", "entity")
+    _append(store, second, "entity-bob-v1", "entity")
+
+    revised = _entity_record(
+        "sfra", "person", "fixture/person/001", "Synthetic Ada Lovelace",
+        [
+            {"value": "Synthetic Ada", "kind": "former", "language": "en"},
+            {"value": "A. Example", "kind": "short", "language": "en"},
+            {"value": "Common Alias", "kind": "alternate"},
+        ],
+        supersedes=first["record_id"],
+    )
+    result = _append(store, revised, "entity-ada-v2", "entity")
+
+    reader = MemoryReader(port)
+    registry = reader.list_entity_registry(commit_sha=result.commit_sha)
+    assert registry["entity_count"] == 2
+    assert registry["relation_count"] == 0
+    ada_id = first["body"]["entity"]["entity_id"]
+    ada = next(item for item in registry["entities"] if item["entity_id"] == ada_id)
+    assert ada["record_id"] == revised["record_id"]
+    assert ada["entity"]["preferred_label"] == "Synthetic Ada Lovelace"
+
+    exact = reader.resolve_entity(ada_id, commit_sha=result.commit_sha)
+    assert exact["status"] == "resolved"
+    assert exact["candidates"][0]["entity_id"] == ada_id
+
+    alias = reader.resolve_entity("  A. EXAMPLE  ", language="en", commit_sha=result.commit_sha)
+    assert alias["status"] == "resolved"
+    assert alias["candidates"][0]["entity_id"] == ada_id
+
+    ambiguous = reader.resolve_entity("Common Alias", commit_sha=result.commit_sha)
+    assert ambiguous["status"] == "ambiguous"
+    assert ambiguous["match_count"] == 2
+    assert [item["entity_id"] for item in ambiguous["candidates"]] == sorted([
+        first["body"]["entity"]["entity_id"],
+        second["body"]["entity"]["entity_id"],
+    ])
+
+
+def test_entity_update_must_supersede_exact_current_revision():
+    port = EntityMemoryPort()
+    store = MemoryStore(port)
+    first = _entity_record("sfra", "person", "fixture/person/003", "Synthetic Person")
+    _append(store, first, "entity-person-003-v1", "entity")
+    before = port.head
+
+    invalid = _entity_record(
+        "sfra", "person", "fixture/person/003", "Changed Without Supersedes"
+    )
+    with pytest.raises(MemorySchemaError, match="entity identity or relation"):
+        _append(store, invalid, "entity-person-003-invalid", "entity")
+
+    assert port.head == before
+    assert port.commits == 1
+
+
+def test_relation_links_resolve_both_endpoints_and_allow_graph_cycles_without_hash_cycles():
+    port = EntityMemoryPort()
+    store = MemoryStore(port)
+    alice = _entity_record("sfra", "person", "fixture/person/alice", "Synthetic Alice")
+    bob = _entity_record("sfra", "person", "fixture/person/bob", "Synthetic Bob")
+    alice_id = alice["body"]["entity"]["entity_id"]
+    bob_id = bob["body"]["entity"]["entity_id"]
+    _append(store, alice, "entity-alice-v1", "entity")
+    _append(store, bob, "entity-bob-v1", "entity")
+
+    edge_a_to_b = _relation_record("member_of", alice_id, bob_id, {"role": "synthetic"})
+    edge_b_to_a = _relation_record("member_of", bob_id, alice_id, {"role": "synthetic"})
+    first_edge = _append(store, edge_a_to_b, "relation-alice-bob", "relation")
+    final_edge = _append(store, edge_b_to_a, "relation-bob-alice", "relation")
+
+    reader = MemoryReader(port)
+    outgoing = reader.list_entity_relations(alice_id, direction="outgoing", commit_sha=final_edge.commit_sha)
+    assert outgoing["match_count"] == 1
+    assert outgoing["relations"][0]["target"]["entity_id"] == bob_id
+
+    incoming = reader.list_entity_relations(alice_id, direction="incoming", commit_sha=final_edge.commit_sha)
+    assert incoming["match_count"] == 1
+    assert incoming["relations"][0]["source"]["entity_id"] == bob_id
+
+    all_edges = reader.list_entity_relations(commit_sha=final_edge.commit_sha)
+    assert all_edges["match_count"] == 2
+    for edge in all_edges["relations"]:
+        assert edge["relation_id"].startswith("rel:")
+        assert edge["object_sha256"].startswith("sha256:")
+        assert edge["relation_id"] != edge["object_sha256"]
+        assert edge["source"]["entity_id"].startswith("ent:")
+        assert edge["target"]["entity_id"].startswith("ent:")
+
+
+def test_relation_write_rejects_missing_endpoint_without_branch_mutation():
+    port = EntityMemoryPort()
+    store = MemoryStore(port)
+    entity = _entity_record("sfra", "person", "fixture/person/004", "Synthetic Person")
+    _append(store, entity, "entity-person-004-v1", "entity")
+    before = port.head
+
+    relation = _relation_record(
+        "member_of",
+        entity["body"]["entity"]["entity_id"],
+        entity_id_for("sfra", "organization", "missing/organization/001"),
+    )
+    with pytest.raises(MemorySchemaError, match="entity identity or relation"):
+        _append(store, relation, "relation-with-missing-endpoint", "relation")
+
+    assert port.head == before
+    assert port.commits == 1
+
+
+def test_reader_rejects_orphaned_relation_in_exact_snapshot():
+    port = EntityMemoryPort()
+    store = MemoryStore(port)
+    entity = _entity_record("sfra", "person", "fixture/person/005", "Synthetic Person")
+    _append(store, entity, "entity-person-005-v1", "entity")
+    relation = _relation_record(
+        "member_of",
+        entity["body"]["entity"]["entity_id"],
+        entity_id_for("sfra", "organization", "missing/organization/002"),
+    )
+    # Simulate a corrupt historical snapshot bypassing the guarded writer.
+    relation_id = relation["record_id"]
+    relation_sha = content_digest(canonical_json_bytes(relation))
+    relation_path = f"memory/v1/objects/sha256/{relation_sha.split(':', 1)[1]}.json"
+    old_snapshot = port.snapshots[port.head]
+    catalogue = json.loads(old_snapshot[CATALOGUE])
+    catalogue["knowledge_records"].append(relation_sha)
+    port.snapshots[port.head] = {
+        **old_snapshot,
+        relation_path: canonical_json_bytes(relation),
+        CATALOGUE: canonical_json_bytes(catalogue),
+    }
+    with pytest.raises(Exception, match="entity registry|relation link"):
+        MemoryReader(port).list_entity_registry(commit_sha=port.head)
