@@ -467,5 +467,5 @@ def test_taxonomy_action_cannot_be_smuggled_into_other_record_kinds(tmp_path):
         "record": {"created_at": "2026-12-09T12:00:00Z"},
     }
     root, path = make_request(tmp_path, request)
-    with pytest.raises(MemoryWriteRequestError, match="only supported"):
+    with pytest.raises(MemoryWriteRequestError, match="v1 contract"):
         process_write_request(path, inbox_root=root, store=FakeStore(), authenticated_actor="yeatu")
