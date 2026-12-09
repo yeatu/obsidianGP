@@ -573,6 +573,8 @@ def test_query_artifacts_rejects_invalid_filters():
     reader = MemoryReader(FakeGitDataPort())
     with pytest.raises(ValueError, match="artifact_kind"):
         reader.query_artifacts(artifact_kind="not-a-kind")
+    with pytest.raises(ValueError, match="artifact_kind"):
+        reader.query_artifacts(artifact_kind=[])
     with pytest.raises(ValueError, match="source_commit_sha"):
         reader.query_artifacts(source_commit_sha="main")
     with pytest.raises(ValueError, match="snapshot_id"):
