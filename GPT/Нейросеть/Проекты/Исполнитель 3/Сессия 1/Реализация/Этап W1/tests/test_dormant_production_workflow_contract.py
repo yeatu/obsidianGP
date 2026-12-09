@@ -58,3 +58,17 @@ def test_production_worker_workflow_is_dedicated_and_default_off():
     assert "GITHUB_TOKEN: ${{ github.token }}" in worker_job
     assert "actions/upload-artifact" not in worker_job
     assert "actions/cache" not in worker_job
+
+
+def test_only_the_dedicated_worker_workflow_invokes_the_production_entrypoint():
+    workflow_dir = _repo_root() / ".github" / "workflows"
+    callers = sorted(
+        path.name
+        for path in workflow_dir.glob("*.yml")
+        if "python -m sfra_web_adapter.entrypoint" in path.read_text(encoding="utf-8")
+    )
+
+    # The production entrypoint must never be reachable from a fixture,
+    # pull-request, or manually dispatched test workflow.
+    assert callers == ["sfra-w1-issue-worker.yml"]
+
