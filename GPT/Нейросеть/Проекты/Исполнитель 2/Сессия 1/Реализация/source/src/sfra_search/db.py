@@ -1050,20 +1050,28 @@ class SFRAIndex:
                 def same_numeric_group(left: sqlite3.Row, right: sqlite3.Row) -> bool:
                     if left["source_path"] != right["source_path"]:
                         return False
-                    if left["version_id"] == right["version_id"]:
+                    if left["node_version_id"] == right["node_version_id"]:
                         return True
-                    if left["node_id"] == right["parent_node_id"]:
-                        return True
-                    if right["node_id"] == left["parent_node_id"]:
-                        return True
+                    # Distributed exact-number evidence may combine root-level
+                    # structural sections only when both carry the same explicit
+                    # non-empty heading path. Broad document roots and parser
+                    # heading/child spans are deliberately excluded: they can
+                    # contain all numbers by aggregation without identifying the
+                    # individual dependency-bearing source nodes.
                     if (
-                        left["parent_node_id"] is not None
-                        and left["parent_node_id"] == right["parent_node_id"]
+                        left["node_type"] == "document"
+                        or right["node_type"] == "document"
+                        or left["parent_node_id"] is not None
+                        or right["parent_node_id"] is not None
                     ):
-                        return True
+                        return False
                     left_heading = left["heading_path_json"]
                     right_heading = right["heading_path_json"]
-                    return bool(left_heading) and left_heading != "[]" and left_heading == right_heading
+                    return (
+                        bool(left_heading)
+                        and left_heading != "[]"
+                        and left_heading == right_heading
+                    )
 
                 for version_id in list(candidates):
                     number_fields = number_fields_by_version.get(version_id, {})
@@ -1133,10 +1141,11 @@ class SFRAIndex:
                         if keep:
                             individually_valid.add(int(version_id))
 
-                # Exact identifiers may be distributed across root sections in one
-                # explicit structural group. Aggregate only direct source-text number
-                # evidence and local lexical terms; never combine paths, documents,
-                # empty headings, or distinct heading paths.
+                # Exact identifiers may be distributed across top-level sections
+                # that share one explicit heading path in the same source document.
+                # Broad document/heading/parser-child spans are excluded from this
+                # aggregation; each included root must contribute a lexical signal
+                # and at least one direct number from its own source text.
                 group_valid: set[int] = set()
                 minimum_group_terms = max(2, (len(query_term_keys) + 1) // 2)
                 candidate_versions = list(candidates)
@@ -1167,7 +1176,10 @@ class SFRAIndex:
                     for other_id in group_versions:
                         other_local_terms = local_lexical_terms_by_version.get(int(other_id), set())
                         other_direct_numbers = direct_number_keys_by_version.get(int(other_id), set())
-                        if other_local_terms or other_direct_numbers:
+                        # Every root section must contribute both a local lexical
+                        # signal and at least one exact number from its own text.
+                        # This excludes same-heading one-token and number-only decoys.
+                        if other_local_terms and other_direct_numbers:
                             group_valid.add(int(other_id))
 
                 for version_id in list(candidates):
