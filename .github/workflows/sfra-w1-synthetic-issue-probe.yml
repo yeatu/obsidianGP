@@ -51,7 +51,7 @@ jobs:
           test ! -e "ГП"
           test ! -e "sfra-state"
           sparse_paths="$(git -c core.quotePath=false sparse-checkout list)"
-          ! printf '%s\\n' "$sparse_paths" | grep -Eq '(^|/)(ГП|sfra-state)(/|$)'
+          ! printf '%s\n' "$sparse_paths" | grep -Eq '(^|/)(ГП|sfra-state)(/|$)'
           echo "SYNTHETIC_SOURCE_AND_STATE_EXCLUDED=PASSED"
       - name: Set up Python 3.11
         uses: actions/setup-python@v5
@@ -147,7 +147,7 @@ jobs:
           test ! -e "ГП"
           test ! -e "sfra-state"
           sparse_paths="$(git -c core.quotePath=false sparse-checkout list)"
-          ! printf '%s\\n' "$sparse_paths" | grep -Eq '(^|/)(ГП|sfra-state)(/|$)'
+          ! printf '%s\n' "$sparse_paths" | grep -Eq '(^|/)(ГП|sfra-state)(/|$)'
           echo "SYNTHETIC_SOURCE_AND_STATE_EXCLUDED=PASSED"
       - name: Set up Python 3.11
         uses: actions/setup-python@v5
