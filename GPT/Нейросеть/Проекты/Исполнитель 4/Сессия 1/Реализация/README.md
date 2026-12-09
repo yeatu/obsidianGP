@@ -125,6 +125,31 @@ python -m sfra_memory.cli preview-batch \\
 
 The batch is bounded to 1–100 items. It rejects duplicate request IDs and unsafe paths, validates every request/payload pair before emitting a report, and returns a deterministic aggregate digest, total byte size and counts by artifact kind. Like the single-item preview, it is read-only and metadata-only.
 
+### Local E1/E2/B1 producer capture
+
+When the E1 state snapshot and its SQLite database are already available locally, `capture-producers` runs the real E1 verifier, E2 one-shot search/snapshot export and B1 Context Builder/validator, then returns one redacted batch preview:
+
+```bash
+python -m sfra_memory.cli capture-producers \\
+  --e1-state-dir /local/path/to/e1-state \\
+  --e2-source-db /local/path/to/e1-state/state/structure.sqlite3 \\
+  --query "your retrieval query" \\
+  --source-commit <40-character-main-commit-sha> \\
+  --request-prefix capture-20261209-001
+```
+
+This is preview-only. It creates no bundle and does not write to an inbox. Add `--stage-dir /local/path/to/new-capture-bundle` to deliberately create a new local directory containing immutable request files, content-addressed payloads, `capture-manifest.json` and a metadata-only `preview.json`. The target directory must not already exist. E2 retrieval is bounded top-k, so B1 receives it as incomplete rather than claiming exhaustive corpus coverage.
+
+Appending that staged bundle to a local inbox is a separate step:
+
+```bash
+python -m sfra_memory.cli submit-bundle \\
+  --bundle-root /local/path/to/new-capture-bundle \\
+  --inbox-root /local/repo-checkout/inbox/v1
+```
+
+This only writes to the specified local inbox. It does not push a branch or contact GitHub. Review and preview the inbox, then use a separate owner-authenticated Git operation to publish its immutable request/payload files to `sfra-memory-inbox`. The writer action remains the only path that commits those records to `sfra-memory`.
+
 **Data-handling warning:** E1 and E2 SQLite snapshots can contain indexed source text. The repository is public, so storing real source-bearing payloads under `sfra-memory` would make them publicly readable. Real Vault/E1 capture remains disabled pending a separate storage/access decision. W1 stays read-only. The adapters and preview path are tested with synthetic fixtures only.
 
 The dedicated `.github/workflows/sfra-memory-producer-integration.yml` workflow installs the actual E1, E2, B1 and memory packages and runs one synthetic producer path:
