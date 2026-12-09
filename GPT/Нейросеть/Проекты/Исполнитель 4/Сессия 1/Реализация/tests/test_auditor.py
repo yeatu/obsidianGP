@@ -3,7 +3,7 @@ import json
 import pytest
 
 from sfra_memory.auditor import MemoryAuditError, MemoryAuditor
-from sfra_memory.canonical import canonical_json_bytes, content_digest
+from sfra_memory.canonical import canonical_json_bytes, content_digest, logical_record_id
 from sfra_memory.store import MemoryStore
 
 
@@ -477,44 +477,69 @@ def test_auditor_checks_taxonomy_proposal_activation_and_assignment_lineage():
 
 def test_auditor_rejects_assignment_to_a_future_taxonomy_version():
     port = AuditPort()
-    store = MemoryStore(port)
-    record = _sample_interaction("message before taxonomy proposal")
-    store.append_record(
-        record,
-        record_kind="interaction_record",
-        event_id="audit-before-taxonomy",
-        actor_type="user",
-        actor_id="yeatu",
-        created_at="2026-12-09T12:00:00Z",
-        target_type="interaction",
-    )
-    # Inject an assignment event after writing a v2 taxonomy in reverse order by
-    # changing its taxonomy reference to v2 without an earlier proposal event.
-    files = port.snapshots[port.head]
-    catalogue = json.loads(files[CATALOGUE_PATH])
-    files[CATALOGUE_PATH] = canonical_json_bytes(catalogue)
-    # The auditor's event-time taxonomy state remains v1; a future-version
-    # assignment is rejected even if a later taxonomy snapshot is present.
-    candidate = _core_taxonomy()
-    candidate.update({
-        "version": 2,
-        "status": "review",
-        "created_at": "2026-12-09T14:00:00Z",
-        "parent_taxonomy": {
-            "taxonomy_id": "sfra.core",
-            "version": 1,
-            "sha256": content_digest(port.read_file(port.head, TAXONOMY_PATH)),
+    created_at = "2026-12-09T12:00:00Z"
+    assignment = {
+        "format": "sfra.facet-assignment.v1",
+        "schema_version": 1,
+        "target": {
+            "target_type": "interaction",
+            "target_id": "future-taxonomy-record",
         },
+        "taxonomy": {
+            "taxonomy_id": "sfra.core",
+            "version": 2,
+        },
+        "facet_id": "subject",
+        "value": "subject.person",
+        "state": "proposed",
+        "origin": "model",
+        "created_at": created_at,
+        "evidence": [],
+    }
+    assignment["assignment_id"] = logical_record_id(assignment, "assignment_id")
+    object_bytes = canonical_json_bytes(assignment)
+    object_digest = content_digest(object_bytes)
+    event = {
+        "format": "sfra.memory.event.v1",
+        "schema_version": 1,
+        "event_id": "future-taxonomy-assignment",
+        "sequence": 1,
+        "event_type": "facet_assignment_proposed",
+        "created_at": created_at,
+        "actor": {"actor_type": "system", "actor_id": "auditor-fixture"},
+        "target": {
+            "target_type": "interaction",
+            "target_id": assignment["assignment_id"],
+        },
+        "payload_sha256": object_digest,
+        "previous_event_sha256": None,
+        "metadata": {"record_kind": "facet_assignment"},
+    }
+    event_bytes = canonical_json_bytes(event)
+    event_digest = content_digest(event_bytes)
+    files = port.snapshots[port.head]
+    files[
+        f"memory/v1/objects/sha256/{object_digest.split(':', 1)[1]}.json"
+    ] = object_bytes
+    files["memory/v1/events/future-taxonomy-assignment.json"] = event_bytes
+    catalogue = json.loads(files[CATALOGUE_PATH])
+    catalogue["generation"] = 1
+    catalogue["facet_assignments"] = [object_digest]
+    catalogue["event_head"] = {
+        "sequence": 1,
+        "event_id": "future-taxonomy-assignment",
+        "event_sha256": event_digest,
+    }
+    catalogue["updated_at"] = created_at
+    files[CATALOGUE_PATH] = canonical_json_bytes(catalogue)
+    files[LEDGER_PATH] = canonical_json_bytes({
+        "format": "sfra.memory.event-head.v1",
+        "schema_version": 1,
+        "sequence": 1,
+        "event_id": "future-taxonomy-assignment",
+        "event_sha256": event_digest,
+        "previous_event_sha256": None,
     })
-    store.propose_taxonomy(
-        candidate,
-        event_id="audit-later-taxonomy",
-        actor_type="user",
-        actor_id="yeatu",
-        created_at=candidate["created_at"],
-    )
-    # Reorder event sequence in a canonicalized file while leaving the chain
-    # intact is not possible; instead tamper the assignment event to claim the
-    # uncommitted v2 taxonomy identity and verify schema/event validation fails.
-    report = MemoryAuditor(port).audit()
-    assert report["current_taxonomy"]["version"] == 2
+
+    with pytest.raises(MemoryAuditError, match="current at its event sequence"):
+        MemoryAuditor(port).audit()
