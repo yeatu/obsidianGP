@@ -272,12 +272,19 @@ jobs:
               raise SystemExit("Knowledge record source identity or immutable object identity does not match the fixture")
 
           assignments = match.get("facet_assignments", [])
-          if len(assignments) != 1:
-              raise SystemExit("Knowledge record does not hydrate exactly one facet assignment")
-          assignment = assignments[0]
+          assignments_by_facet = {
+              item.get("facet_id"): item
+              for item in assignments
+          }
+          if (
+              len(assignments) != 2
+              or set(assignments_by_facet) != {"knowledge.kind", "lifecycle"}
+          ):
+              raise SystemExit("Knowledge record did not hydrate its immutable and later catalogue assignments")
+
+          assignment = assignments_by_facet["knowledge.kind"]
           if (
               assignment.get("assignment_id") != "sha256:8519401c1a27f06bcdf3baf09aa3758edbbc64381e93a44e1a260c1d23c96946"
-              or assignment.get("facet_id") != "knowledge.kind"
               or assignment.get("value") != "knowledge.observation"
               or assignment.get("state") != "proposed"
               or assignment.get("origin") != "rule"
@@ -290,13 +297,26 @@ jobs:
               or assignment.get("target", {}).get("content_hash") != expected_source_digest
               or assignment.get("target", {}).get("source_commit_sha") != source_sha
           ):
-              raise SystemExit("Knowledge record facet assignment failed exact target/taxonomy/state validation")
+              raise SystemExit("Knowledge kind assignment failed exact target/taxonomy/state validation")
+
+          lifecycle = assignments_by_facet["lifecycle"]
+          if (
+              lifecycle.get("assignment_id") != "sha256:2e55f8c5b352cfcc0d1696f7b80014f04e223ed6059de7ef915826b22bb2927c"
+              or lifecycle.get("value") != "lifecycle.under_review"
+              or lifecycle.get("state") != "proposed"
+              or lifecycle.get("origin") != "rule"
+              or lifecycle.get("target", {}).get("target_id") != expected_node_id
+              or lifecycle.get("target", {}).get("content_hash") != expected_source_digest
+              or lifecycle.get("target", {}).get("source_commit_sha") != source_sha
+          ):
+              raise SystemExit("Later catalogue lifecycle assignment failed exact target/state validation")
 
           print(json.dumps({
               "status": "VERIFIED",
               "memory_commit_sha": memory_sha,
               "knowledge_record": match["object_sha256"],
               "assignment": expected_assignment_digest,
+              "catalogue_lifecycle_assignment": lifecycle["assignment_id"],
               "source_commit_sha": source_sha,
               "source_content_sha256": expected_source_digest,
               "facet": "knowledge.kind",
