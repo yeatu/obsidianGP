@@ -1,0 +1,93 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "sfra.memory.write-request.v1",
+  "title": "SFRA Memory Write Request v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "format",
+    "schema_version",
+    "request_id",
+    "record_kind",
+    "actor_type",
+    "actor_id",
+    "created_at",
+    "target_type",
+    "record"
+  ],
+  "properties": {
+    "format": {
+      "const": "sfra.memory.write-request.v1"
+    },
+    "schema_version": {
+      "const": 1
+    },
+    "request_id": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$"
+    },
+    "record_kind": {
+      "enum": [
+        "knowledge_record",
+        "interaction_record",
+        "computation_artifact",
+        "facet_assignment"
+      ]
+    },
+    "actor_type": {
+      "enum": [
+        "user",
+        "assistant",
+        "system",
+        "tool"
+      ]
+    },
+    "actor_id": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128
+    },
+    "created_at": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "target_type": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 64
+    },
+    "record": {
+      "type": "object"
+    },
+    "payload_ref": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "path",
+        "sha256",
+        "byte_size",
+        "media_type"
+      ],
+      "properties": {
+        "path": {
+          "type": "string",
+          "pattern": "^payloads/[0-9a-f]{64}\\.bin$"
+        },
+        "sha256": {
+          "type": "string",
+          "pattern": "^sha256:[0-9a-f]{64}$"
+        },
+        "byte_size": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 20971520
+        },
+        "media_type": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        }
+      }
+    }
+  }
+}

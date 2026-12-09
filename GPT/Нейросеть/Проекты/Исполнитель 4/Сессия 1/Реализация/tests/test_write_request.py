@@ -1,0 +1,203 @@
+import json
+
+import pytest
+
+from sfra_memory.canonical import content_digest
+from sfra_memory.write_request import MemoryWriteRequestError, process_write_request
+
+
+class FakeStore:
+    def __init__(self):
+        self.calls = []
+
+    def append_record(self, record, **kwargs):
+        self.calls.append(("record", record, kwargs))
+        return {"kind": "record"}
+
+    def append_interaction_record(self, record, **kwargs):
+        self.calls.append(("interaction", record, kwargs))
+        return {"kind": "interaction"}
+
+    def append_artifact_payload(self, record, payload, **kwargs):
+        self.calls.append(("artifact", record, payload, kwargs))
+        return {"kind": "artifact"}
+
+
+def make_request(tmp_path, request):
+    root = tmp_path / "inbox" / "v1"
+    (root / "requests").mkdir(parents=True)
+    path = root / "requests" / f"{request['request_id']}.json"
+    path.write_text(json.dumps(request), encoding="utf-8")
+    return root, path
+
+
+def test_simple_knowledge_record_is_validated_and_dispatched(tmp_path):
+    request = {
+        "format": "sfra.memory.write-request.v1",
+        "schema_version": 1,
+        "request_id": "knowledge-1",
+        "record_kind": "knowledge_record",
+        "actor_type": "user",
+        "actor_id": "yeatu",
+        "created_at": "2026-12-09T12:00:00Z",
+        "target_type": "knowledge_note",
+        "record": {"format": "sfra.knowledge-record.v1", "schema_version": 1},
+    }
+    root, path = make_request(tmp_path, request)
+    store = FakeStore()
+    result = process_write_request(path, inbox_root=root, store=store, authenticated_actor="yeatu")
+    assert result == {"kind": "record"}
+    assert store.calls[0][0] == "record"
+    assert store.calls[0][2]["event_id"] == "knowledge-1"
+
+
+def test_actor_spoof_is_rejected(tmp_path):
+    request = {
+        "format": "sfra.memory.write-request.v1",
+        "schema_version": 1,
+        "request_id": "spoof-1",
+        "record_kind": "interaction_record",
+        "actor_type": "user",
+        "actor_id": "someone-else",
+        "created_at": "2026-12-09T12:00:00Z",
+        "target_type": "interaction",
+        "record": {"entries": []},
+    }
+    root, path = make_request(tmp_path, request)
+    with pytest.raises(MemoryWriteRequestError):
+        process_write_request(path, inbox_root=root, store=FakeStore(), authenticated_actor="yeatu")
+
+
+def test_interaction_payload_reference_is_hash_verified_and_restored(tmp_path):
+    request = {
+        "format": "sfra.memory.write-request.v1",
+        "schema_version": 1,
+        "request_id": "interaction-large-1",
+        "record_kind": "interaction_record",
+        "actor_type": "user",
+        "actor_id": "yeatu",
+        "created_at": "2026-12-09T12:00:00Z",
+        "target_type": "interaction",
+        "record": {"entries": []},
+    }
+    root, path = make_request(tmp_path, request)
+    entries = [{"entry_id": "turn-1", "content": "saved transcript"}]
+    payload = json.dumps(entries, separators=(",", ":")).encode()
+    digest = content_digest(payload)
+    payload_file = root / "payloads" / f"{digest.split(':', 1)[1]}.bin"
+    payload_file.parent.mkdir()
+    payload_file.write_bytes(payload)
+    request["payload_ref"] = {
+        "path": f"payloads/{digest.split(':', 1)[1]}.bin",
+        "sha256": digest,
+        "byte_size": len(payload),
+        "media_type": "application/vnd.sfra.interaction-entries+json",
+    }
+    path.write_text(json.dumps(request), encoding="utf-8")
+    store = FakeStore()
+    process_write_request(path, inbox_root=root, store=store, authenticated_actor="yeatu")
+    assert store.calls[0][0] == "interaction"
+    assert store.calls[0][1]["entries"] == entries
+
+
+def test_artifact_payload_reference_is_hash_verified(tmp_path):
+    request = {
+        "format": "sfra.memory.write-request.v1",
+        "schema_version": 1,
+        "request_id": "artifact-1",
+        "record_kind": "computation_artifact",
+        "actor_type": "assistant",
+        "actor_id": "assistant",
+        "created_at": "2026-12-09T12:00:00Z",
+        "target_type": "artifact",
+        "record": {
+            "source_binding": {
+                "repository": "yeatu/obsidianGP",
+                "branch": "main",
+                "commit_sha": "a" * 40,
+                "scope": "ГП/",
+            },
+            "producer": {"component": "E2", "version": "1.0"},
+            "artifact_kind": "e2_search_index",
+            "payload": {"media_type": "application/octet-stream"},
+        },
+    }
+    root, path = make_request(tmp_path, request)
+    payload = b"artifact bytes"
+    digest = content_digest(payload)
+    payload_file = root / "payloads" / f"{digest.split(':', 1)[1]}.bin"
+    payload_file.parent.mkdir()
+    payload_file.write_bytes(payload)
+    request["payload_ref"] = {
+        "path": f"payloads/{digest.split(':', 1)[1]}.bin",
+        "sha256": digest,
+        "byte_size": len(payload),
+        "media_type": "application/octet-stream",
+    }
+    path.write_text(json.dumps(request), encoding="utf-8")
+    store = FakeStore()
+    process_write_request(path, inbox_root=root, store=store, authenticated_actor="yeatu")
+    assert store.calls[0][0] == "artifact"
+    assert store.calls[0][2] == payload
+
+
+def test_payload_path_traversal_is_rejected(tmp_path):
+    request = {
+        "format": "sfra.memory.write-request.v1",
+        "schema_version": 1,
+        "request_id": "traversal-1",
+        "record_kind": "computation_artifact",
+        "actor_type": "assistant",
+        "actor_id": "assistant",
+        "created_at": "2026-12-09T12:00:00Z",
+        "target_type": "artifact",
+        "record": {"payload": {"media_type": "application/octet-stream"}},
+        "payload_ref": {
+            "path": "payloads/../secret.bin",
+            "sha256": "sha256:" + "a" * 64,
+            "byte_size": 4,
+            "media_type": "application/octet-stream",
+        },
+    }
+    root, path = make_request(tmp_path, request)
+    with pytest.raises(MemoryWriteRequestError):
+        process_write_request(path, inbox_root=root, store=FakeStore(), authenticated_actor="yeatu")
+
+
+def test_artifact_rejects_an_unpinned_or_wrong_source_scope(tmp_path):
+    request = {
+        "format": "sfra.memory.write-request.v1",
+        "schema_version": 1,
+        "request_id": "artifact-source-check",
+        "record_kind": "computation_artifact",
+        "actor_type": "assistant",
+        "actor_id": "assistant",
+        "created_at": "2026-12-09T12:00:00Z",
+        "target_type": "artifact",
+        "record": {
+            "source_binding": {
+                "repository": "yeatu/obsidianGP",
+                "branch": "main",
+                "commit_sha": "a" * 40,
+                "scope": "OTHER/",
+            },
+            "producer": {"component": "E2", "version": "1.0"},
+            "artifact_kind": "e2_search_index",
+            "payload": {"media_type": "application/octet-stream"},
+        },
+    }
+    root, path = make_request(tmp_path, request)
+    payload = b"artifact bytes"
+    digest = content_digest(payload)
+    payload_file = root / "payloads" / f"{digest.split(':', 1)[1]}.bin"
+    payload_file.parent.mkdir()
+    payload_file.write_bytes(payload)
+    request["payload_ref"] = {
+        "path": f"payloads/{digest.split(':', 1)[1]}.bin",
+        "sha256": digest,
+        "byte_size": len(payload),
+        "media_type": "application/octet-stream",
+    }
+    path.write_text(json.dumps(request), encoding="utf-8")
+    with pytest.raises(MemoryWriteRequestError):
+        process_write_request(path, inbox_root=root, store=FakeStore(), authenticated_actor="yeatu")

@@ -30,6 +30,10 @@ Taxonomy structure is checked for duplicate IDs, unresolved parents, cycles and 
 
 `MemoryReader` restores persisted records for one session in sequence order, including complete saved transcript entries when requested. It can also build a compact recent-interaction context with summaries, decisions, open questions and intentions. Returned context is pinned to an exact memory commit SHA. Computation artifacts are stored as a canonical manifest plus SHA-256-addressed binary chunks; each chunk and the complete payload are verified before bytes are returned.
 
+## Separate write path
+
+A dedicated GitHub Actions writer consumes immutable requests from the `sfra-memory-inbox` branch and appends validated records to `sfra-memory`. The writer is owner-push gated, serialized, and has a separate `contents: write` job permission. The W1 retrieval worker remains read-only. Inbox requests use `inbox/v1/requests/<request-id>.json` with optional SHA-256-addressed payloads under `inbox/v1/payloads/`. The consumer validates exact request schema, actor identity, path, byte size and content hash before invoking the memory store. Inbox items are append-only and request IDs are idempotency keys.
+
 ## Boundaries
 
 - Fixed target branch: `sfra-memory`.

@@ -1,0 +1,208 @@
+"""Validated inbox request decoding for the separate SFRA memory writer."""
+
+from __future__ import annotations
+
+import json
+import re
+from pathlib import Path
+from typing import Any, Mapping
+
+from jsonschema import Draft202012Validator, FormatChecker, SchemaError, ValidationError
+
+from .canonical import content_digest
+from .store import AppendResult, MemoryStore
+
+MAX_REQUEST_BYTES = 512 * 1024
+MAX_PAYLOAD_BYTES = 20 * 1024 * 1024
+_REQUEST_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+_PAYLOAD_PATH_RE = re.compile(r"^payloads/[0-9a-f]{64}\.bin$")
+
+
+class MemoryWriteRequestError(ValueError):
+    """An inbox write request is malformed, unauthenticated or unsafe."""
+
+
+def _read_regular_file(path: Path, root: Path, *, max_bytes: int) -> bytes:
+    root_abs = root.absolute()
+    root_resolved = root.resolve(strict=True)
+    for parent in (root_abs, *root_abs.parents):
+        if parent.exists() and parent.is_symlink():
+            raise MemoryWriteRequestError("inbox root path must not contain symlinks")
+    candidate = path if path.is_absolute() else Path.cwd() / path
+    try:
+        relative = candidate.absolute().relative_to(root_abs)
+    except ValueError:
+        raise MemoryWriteRequestError("inbox input is outside the configured root") from None
+    current = root_abs
+    for part in relative.parts:
+        current = current / part
+        if current.is_symlink():
+            raise MemoryWriteRequestError("inbox input must not traverse symlinks")
+    resolved = current.resolve(strict=True)
+    try:
+        resolved.relative_to(root_resolved)
+    except ValueError:
+        raise MemoryWriteRequestError("inbox input escaped its checked-out root") from None
+    if not resolved.is_file():
+        raise MemoryWriteRequestError("inbox input is not a regular file")
+    size = resolved.stat().st_size
+    if size <= 0 or size > max_bytes:
+        raise MemoryWriteRequestError("inbox input size is outside the configured limit")
+    return resolved.read_bytes()
+
+
+def _schema() -> dict[str, Any]:
+    schema_path = Path(__file__).with_name("schemas") / "write-request-v1.schema.json"
+    try:
+        value = json.loads(schema_path.read_text(encoding="utf-8"))
+        Draft202012Validator.check_schema(value)
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError, SchemaError):
+        raise MemoryWriteRequestError("write request schema is missing or invalid") from None
+    if not isinstance(value, dict):
+        raise MemoryWriteRequestError("write request schema must be an object")
+    return value
+
+
+def _parse_json_object(raw: bytes, label: str) -> dict[str, Any]:
+    try:
+        value = json.loads(raw.decode("utf-8", errors="strict"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        raise MemoryWriteRequestError(f"{label} is not valid UTF-8 JSON") from None
+    if not isinstance(value, dict):
+        raise MemoryWriteRequestError(f"{label} must contain a JSON object")
+    return value
+
+
+def _load_payload(payload_ref: Mapping[str, Any], inbox_root: Path) -> bytes:
+    relative_path = payload_ref.get("path")
+    if not isinstance(relative_path, str) or not _PAYLOAD_PATH_RE.fullmatch(relative_path):
+        raise MemoryWriteRequestError("payload path is not content-addressed")
+    relative = Path(relative_path)
+    if relative.is_absolute() or any(part in {"", ".", ".."} for part in relative.parts):
+        raise MemoryWriteRequestError("payload path contains an unsafe component")
+    payload = _read_regular_file(
+        inbox_root / relative,
+        inbox_root,
+        max_bytes=MAX_PAYLOAD_BYTES,
+    )
+    if len(payload) != payload_ref.get("byte_size"):
+        raise MemoryWriteRequestError("payload byte size does not match the request manifest")
+    digest = content_digest(payload)
+    if digest != payload_ref.get("sha256"):
+        raise MemoryWriteRequestError("payload digest does not match the request manifest")
+    if relative.name != digest.split(":", 1)[1] + ".bin":
+        raise MemoryWriteRequestError("payload filename does not match its SHA-256 identity")
+    return payload
+
+
+def process_write_request(
+    request_file: str | Path,
+    *,
+    inbox_root: str | Path,
+    store: MemoryStore,
+    authenticated_actor: str,
+) -> AppendResult:
+    """Validate one immutable inbox request and persist it through MemoryStore."""
+    root = Path(inbox_root)
+    file_path = Path(request_file)
+    if authenticated_actor != "yeatu":
+        raise MemoryWriteRequestError("memory inbox writer accepts only the repository owner")
+    raw = _read_regular_file(file_path, root, max_bytes=MAX_REQUEST_BYTES)
+    request = _parse_json_object(raw, "write request")
+    try:
+        Draft202012Validator(
+            _schema(),
+            format_checker=FormatChecker(),
+        ).validate(request)
+    except ValidationError:
+        raise MemoryWriteRequestError("write request does not match the v1 contract") from None
+
+    try:
+        relative_request = file_path.resolve(strict=True).relative_to(root.resolve(strict=True))
+    except (OSError, ValueError):
+        raise MemoryWriteRequestError("request file is outside the inbox root") from None
+    if len(relative_request.parts) != 2 or relative_request.parts[0] != "requests" or relative_request.suffix != ".json":
+        raise MemoryWriteRequestError("request file must be requests/<request-id>.json")
+
+    request_id = request["request_id"]
+    if relative_request.stem != request_id or not _REQUEST_ID_RE.fullmatch(request_id):
+        raise MemoryWriteRequestError("request filename and request_id differ")
+
+    actor_type = request["actor_type"]
+    actor_id = request["actor_id"]
+    if actor_type == "user" and actor_id != authenticated_actor:
+        raise MemoryWriteRequestError("user actor does not match the authenticated GitHub actor")
+    if actor_type != "user" and actor_id not in {"assistant", "system", "sfra-tool"}:
+        raise MemoryWriteRequestError("non-user actor_id is not in the allowed actor namespace")
+
+    record = request["record"]
+    if not isinstance(record, dict):
+        raise MemoryWriteRequestError("record must be an object")
+    payload_ref = request.get("payload_ref")
+    payload = _load_payload(payload_ref, root) if payload_ref is not None else None
+    record_kind = request["record_kind"]
+
+    if record_kind == "interaction_record":
+        if payload is not None:
+            expected_media = "application/vnd.sfra.interaction-entries+json"
+            if payload_ref.get("media_type") != expected_media:
+                raise MemoryWriteRequestError("interaction transcript media type is invalid")
+            try:
+                entries = json.loads(payload.decode("utf-8", errors="strict"))
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                raise MemoryWriteRequestError("interaction transcript payload is not valid JSON") from None
+            if not isinstance(entries, list) or any(not isinstance(item, dict) for item in entries):
+                raise MemoryWriteRequestError("interaction transcript payload must be an array of entry objects")
+            if record.get("entries") not in (None, []):
+                raise MemoryWriteRequestError("record entries and transcript payload cannot both be populated")
+            record = dict(record)
+            record["entries"] = entries
+        return store.append_interaction_record(
+            record,
+            event_id=request_id,
+            actor_type=actor_type,
+            actor_id=actor_id,
+            created_at=request["created_at"],
+        )
+
+    if record_kind == "computation_artifact":
+        if payload is None:
+            raise MemoryWriteRequestError("computation artifacts require a payload reference")
+        source_binding = record.get("source_binding")
+        expected_repository = getattr(
+            getattr(store, "port", None),
+            "repository",
+            "yeatu/obsidianGP",
+        )
+        if (
+            not isinstance(source_binding, dict)
+            or source_binding.get("repository") != expected_repository
+            or source_binding.get("branch") != "main"
+            or source_binding.get("scope") != "ГП/"
+            or not isinstance(source_binding.get("commit_sha"), str)
+            or not re.fullmatch(r"[0-9a-f]{40}", source_binding["commit_sha"])
+        ):
+            raise MemoryWriteRequestError("computation artifact must pin the approved main:ГП source revision")
+        payload_meta = record.get("payload")
+        if not isinstance(payload_meta, dict) or payload_meta.get("media_type") != payload_ref.get("media_type"):
+            raise MemoryWriteRequestError("artifact record and payload media types differ")
+        return store.append_artifact_payload(
+            record,
+            payload,
+            event_id=request_id,
+            actor_type=actor_type,
+            actor_id=actor_id,
+            created_at=request["created_at"],
+        )
+
+    if payload is not None:
+        raise MemoryWriteRequestError("payload references are supported only for interaction and computation records")
+    return store.append_record(
+        record,
+        record_kind=record_kind,
+        event_id=request_id,
+        actor_type=actor_type,
+        actor_id=actor_id,
+        created_at=request["created_at"],
+        target_type=request["target_type"],
+    )

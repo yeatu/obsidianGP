@@ -1,0 +1,121 @@
+name: SFRA memory inbox writer
+
+on:
+  push:
+    branches:
+      - sfra-memory-inbox
+    paths:
+      - 'inbox/v1/requests/**'
+      - 'inbox/v1/payloads/**'
+
+permissions: {}
+
+concurrency:
+  group: sfra-memory-writer
+  cancel-in-progress: false
+  queue: max
+
+jobs:
+  writer:
+    if: >-
+      github.repository == 'yeatu/obsidianGP' &&
+      github.ref == 'refs/heads/sfra-memory-inbox' &&
+      github.event_name == 'push' &&
+      github.actor == 'yeatu'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - name: Check out the runtime from main
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          persist-credentials: false
+          sparse-checkout: |
+            GPT/Нейросеть/Проекты/Исполнитель 4/Сессия 1/Реализация/
+          sparse-checkout-cone-mode: true
+
+      - name: Check out the immutable inbox event
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          path: .memory-inbox
+          persist-credentials: false
+          fetch-depth: 0
+          sparse-checkout: |
+            inbox/v1/
+          sparse-checkout-cone-mode: true
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install the pinned memory runtime
+        working-directory: 'GPT/Нейросеть/Проекты/Исполнитель 4/Сессия 1/Реализация'
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e .
+
+      - name: Identify new immutable request files
+        id: requests
+        working-directory: .memory-inbox
+        shell: bash
+        env:
+          BEFORE_SHA: ${{ github.event.before }}
+          AFTER_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import os
+          import re
+          import subprocess
+
+          before = os.environ["BEFORE_SHA"]
+          after = os.environ["AFTER_SHA"]
+          if not re.fullmatch(r"[0-9a-f]{40}", before) or not re.fullmatch(r"[0-9a-f]{40}", after):
+              raise SystemExit("Invalid inbox push revision")
+
+          changed = subprocess.run(
+              ["git", "diff", "--name-status", before, after, "--", "inbox/v1"],
+              check=True, capture_output=True, text=True,
+          ).stdout.splitlines()
+          requests = []
+          for line in changed:
+              fields = line.split("\t")
+              if len(fields) != 2 or fields[0] != "A":
+                  raise SystemExit("Inbox requests and payloads must be append-only")
+              path = fields[1]
+              if re.fullmatch(r"inbox/v1/requests/[A-Za-z0-9][A-Za-z0-9._-]{0,127}\.json", path):
+                  requests.append(path)
+              elif re.fullmatch(r"inbox/v1/payloads/[0-9a-f]{64}\.bin", path):
+                  continue
+              else:
+                  raise SystemExit("Inbox push contains a path outside the v1 request/payload allowlist")
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+              output.write("files<<SFRA_MEMORY_REQUESTS\n")
+              output.write("\n".join(sorted(requests)) + "\n")
+              output.write("SFRA_MEMORY_REQUESTS\n")
+          PY
+
+      - name: Persist requests to the dedicated memory branch
+        if: steps.requests.outputs.files != ''
+        working-directory: .memory-inbox
+        shell: bash
+        env:
+          REQUEST_FILES: ${{ steps.requests.outputs.files }}
+          GITHUB_TOKEN: ${{ github.token }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          GITHUB_ACTOR: ${{ github.actor }}
+        run: |
+          set -euo pipefail
+          while IFS= read -r request_file; do
+            [[ -n "$request_file" ]] || continue
+            python -m sfra_memory.cli consume \
+              --request-file "$request_file" \
+              --inbox-root "inbox/v1" \
+              --repository "$GITHUB_REPOSITORY" \
+              --authenticated-actor "$GITHUB_ACTOR"
+          done <<< "$REQUEST_FILES"
