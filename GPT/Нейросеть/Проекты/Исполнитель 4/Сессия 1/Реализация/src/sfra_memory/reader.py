@@ -4,10 +4,10 @@ from __future__ import annotations
 
 import json
 import re
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from typing import Any
 
-from .canonical import content_digest
+from .canonical import content_digest, logical_record_id
 from .facet_engine import (
     FacetValidationError,
     filter_candidates_by_facets,
@@ -22,6 +22,7 @@ _GIT_SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 _MAX_INTERACTION_RECORDS = 1000
 _MAX_KNOWLEDGE_RECORDS = 1000
 _MAX_FACET_ASSIGNMENTS = 5000
+_MAX_COMPUTATION_ARTIFACTS = 5000
 _ARTIFACT_KINDS = frozenset({
     "e1_index_snapshot",
     "e2_search_index",
@@ -137,6 +138,7 @@ class MemoryReader:
         return assignment
 
     @staticmethod
+    @staticmethod
     def _assignment_targets_record(
         assignment: Mapping[str, Any],
         record: Mapping[str, Any],
@@ -144,6 +146,8 @@ class MemoryReader:
         target = assignment.get("target")
         if not isinstance(target, Mapping):
             return False
+        if "artifact_id" in record:
+            return target.get("target_type") == "artifact" and target.get("target_id") == record.get("artifact_id")
         target_id = target.get("target_id")
         candidates = {record.get("record_id")}
         source = record.get("source")
@@ -479,18 +483,31 @@ class MemoryReader:
         *,
         artifact_kind: str | None = None,
         source_commit_sha: str | None = None,
+        source_repository: str | None = None,
+        source_branch: str | None = None,
+        source_scope: str | None = None,
         snapshot_id: str | None = None,
         producer_component: str | None = None,
+        producer_version: str | None = None,
         node_id: str | None = None,
+        node_content_hash: str | None = None,
+        node_role: str | None = None,
         interaction_ref: str | None = None,
+        required_facets: Sequence[Mapping[str, Any]] = (),
+        mode: str = "all",
+        exclude: Sequence[Mapping[str, Any]] = (),
+        states: Sequence[str] = ("confirmed",),
+        include_descendants: bool = False,
         limit: int = 100,
         commit_sha: str | None = None,
     ) -> list[dict[str, Any]]:
-        """Find exact artifact records by provenance and links, newest entry first.
+        """Find computation artifacts using combined provenance, links and taxonomy facets.
 
-        The memory commit pins the snapshot being queried. Source commit and
-        snapshot ID filter the source revision captured by each artifact.
-        Payload bytes remain separate and must be loaded with load_artifact_payload().
+        Facet assignments are loaded from the exact catalogue snapshot and
+        validated against that snapshot's exact taxonomy. Only confirmed
+        assignments participate by default; proposed labels require an
+        explicit states=("proposed",) opt-in. The memory commit pins the
+        complete query view, and payload bytes remain separately loadable.
         """
         if artifact_kind is not None and (
             not isinstance(artifact_kind, str) or artifact_kind not in _ARTIFACT_KINDS
@@ -505,73 +522,218 @@ class MemoryReader:
             not isinstance(snapshot_id, str) or not _SHA256_RE.fullmatch(snapshot_id)
         ):
             raise ValueError("snapshot_id must be sha256:<64 lowercase hex>")
+        if node_content_hash is not None and (
+            not isinstance(node_content_hash, str) or not _SHA256_RE.fullmatch(node_content_hash)
+        ):
+            raise ValueError("node_content_hash must be sha256:<64 lowercase hex>")
         if interaction_ref is not None and (
             not isinstance(interaction_ref, str) or not _SHA256_RE.fullmatch(interaction_ref)
         ):
             raise ValueError("interaction_ref must be sha256:<64 lowercase hex>")
+
         for value, name in (
+            (source_repository, "source_repository"),
+            (source_branch, "source_branch"),
+            (source_scope, "source_scope"),
             (producer_component, "producer_component"),
+            (producer_version, "producer_version"),
             (node_id, "node_id"),
+            (node_role, "node_role"),
         ):
             if value is not None and (
                 not isinstance(value, str) or not value or value != value.strip()
             ):
                 raise ValueError(f"{name} must be a non-empty trimmed string")
+
+        for value, name in (
+            (required_facets, "required_facets"),
+            (exclude, "exclude"),
+            (states, "states"),
+        ):
+            if isinstance(value, (str, bytes)) or not isinstance(value, Sequence):
+                raise ValueError(f"{name} must be a sequence")
+        if mode not in {"all", "any"}:
+            raise ValueError("mode must be 'all' or 'any'")
+        if any(
+            not isinstance(state, str)
+            or state not in {"proposed", "confirmed", "rejected", "disputed", "superseded"}
+            for state in states
+        ):
+            raise ValueError("states contains an unsupported facet assignment state")
+        if type(include_descendants) is not bool:
+            raise ValueError("include_descendants must be a boolean")
+        if include_descendants and not (required_facets or exclude):
+            raise ValueError("include_descendants requires at least one facet filter")
         if type(limit) is not int or not 1 <= limit <= 500:
             raise ValueError("limit must be an integer between 1 and 500")
 
-        # Catalogue entries are append-only; reverse them to return the newest
-        # matching immutable artifacts first without consulting mutable timestamps.
         head, catalogue = self._snapshot(commit_sha)
         digests = catalogue.get("computation_artifacts", [])
-        if not isinstance(digests, list):
-            raise MemoryReadError("catalogue computation_artifacts is invalid")
+        if not isinstance(digests, list) or len(digests) > _MAX_COMPUTATION_ARTIFACTS:
+            raise MemoryReadError("catalogue computation_artifacts exceeds its bounded read contract")
+        if any(not isinstance(item, str) or not _SHA256_RE.fullmatch(item) for item in digests):
+            raise MemoryReadError("catalogue computation artifact reference is invalid")
+        if len(set(digests)) != len(digests):
+            raise MemoryReadError("catalogue computation_artifacts contains duplicate references")
 
-        result: list[dict[str, Any]] = []
+        has_facet_filter = bool(required_facets or exclude)
+
+        def matches_base_filters(
+            record: Mapping[str, Any],
+            node_refs: list[Mapping[str, Any]],
+            interaction_refs: list[str],
+        ) -> bool:
+            source = record["source_binding"]
+            producer = record["producer"]
+            if artifact_kind is not None and record["artifact_kind"] != artifact_kind:
+                return False
+            if source_commit_sha is not None and source.get("commit_sha") != source_commit_sha:
+                return False
+            if source_repository is not None and source.get("repository") != source_repository:
+                return False
+            if source_branch is not None and source.get("branch") != source_branch:
+                return False
+            if source_scope is not None and source.get("scope") != source_scope:
+                return False
+            if snapshot_id is not None and source.get("snapshot_id") != snapshot_id:
+                return False
+            if producer_component is not None and producer.get("component") != producer_component:
+                return False
+            if producer_version is not None and producer.get("version") != producer_version:
+                return False
+            if node_id is not None and not any(item.get("node_id") == node_id for item in node_refs):
+                return False
+            if node_content_hash is not None and not any(
+                item.get("content_hash") == node_content_hash for item in node_refs
+            ):
+                return False
+            if node_role is not None and not any(item.get("role") == node_role for item in node_refs):
+                return False
+            if interaction_ref is not None and interaction_ref not in interaction_refs:
+                return False
+            return True
+
+        artifacts_by_id: dict[str, dict[str, Any]] = {}
+        ordered: list[dict[str, Any]] = []
+        candidates: list[dict[str, Any]] = []
         for digest in reversed(digests):
             record = self._load_object(head, digest)
             if record.get("format") != "sfra.computation-artifact.v1":
                 raise MemoryReadError("artifact catalogue points to a different record type")
+            artifact_id = record.get("artifact_id")
+            if not isinstance(artifact_id, str) or not _SHA256_RE.fullmatch(artifact_id):
+                raise MemoryReadError("computation artifact logical identity is invalid")
+            if logical_record_id(record, "artifact_id") != artifact_id:
+                raise MemoryReadError("computation artifact logical identity does not match its content")
+            if artifact_id in artifacts_by_id:
+                raise MemoryReadError("multiple computation artifacts share one logical identity")
+
             kind = record.get("artifact_kind")
             source = record.get("source_binding")
             producer = record.get("producer")
-            if not isinstance(kind, str) or kind not in _ARTIFACT_KINDS or not isinstance(source, Mapping) or not isinstance(producer, Mapping):
+            if (
+                not isinstance(kind, str)
+                or kind not in _ARTIFACT_KINDS
+                or not isinstance(source, Mapping)
+                or not isinstance(producer, Mapping)
+            ):
                 raise MemoryReadError("computation artifact metadata is malformed")
 
-            if artifact_kind is not None and kind != artifact_kind:
-                continue
-            if source_commit_sha is not None and source.get("commit_sha") != source_commit_sha:
-                continue
-            if snapshot_id is not None and source.get("snapshot_id") != snapshot_id:
-                continue
-            if producer_component is not None and producer.get("component") != producer_component:
-                continue
-
-            if node_id is not None:
-                refs = record.get("node_refs", [])
-                if not isinstance(refs, list) or any(
-                    not isinstance(item, Mapping) or not isinstance(item.get("node_id"), str)
-                    for item in refs
+            node_refs = record.get("node_refs", [])
+            if not isinstance(node_refs, list) or len(node_refs) > 10000:
+                raise MemoryReadError("computation artifact node_refs are invalid or oversized")
+            for item in node_refs:
+                if (
+                    not isinstance(item, Mapping)
+                    or not isinstance(item.get("node_id"), str)
+                    or not item.get("node_id")
+                    or not isinstance(item.get("content_hash"), str)
+                    or not _SHA256_RE.fullmatch(item["content_hash"])
+                    or (
+                        item.get("role") is not None
+                        and (not isinstance(item.get("role"), str) or not item.get("role"))
+                    )
                 ):
                     raise MemoryReadError("computation artifact node_refs are malformed")
-                if not any(item.get("node_id") == node_id for item in refs):
+
+            interaction_refs = record.get("interaction_refs", [])
+            if (
+                not isinstance(interaction_refs, list)
+                or len(interaction_refs) > 10000
+                or any(not isinstance(item, str) or not _SHA256_RE.fullmatch(item) for item in interaction_refs)
+            ):
+                raise MemoryReadError("computation artifact interaction_refs are malformed")
+
+            artifact = {"object_sha256": digest, "record": record}
+            if not has_facet_filter:
+                if matches_base_filters(record, node_refs, interaction_refs):
+                    candidates.append(artifact)
+                    if len(candidates) >= limit:
+                        break
+                continue
+            artifacts_by_id[artifact_id] = artifact
+            ordered.append(artifact)
+
+        if not has_facet_filter:
+            return candidates
+
+        assignments_by_artifact: dict[str, list[dict[str, Any]]] = {}
+        taxonomy = None
+        if has_facet_filter:
+            taxonomy = self._load_current_taxonomy(head, catalogue)
+            assignment_digests = catalogue.get("facet_assignments", [])
+            if (
+                not isinstance(assignment_digests, list)
+                or len(assignment_digests) > _MAX_FACET_ASSIGNMENTS
+            ):
+                raise MemoryReadError("catalogue facet_assignments exceeds its bounded read contract")
+            if any(not isinstance(item, str) or not _SHA256_RE.fullmatch(item) for item in assignment_digests):
+                raise MemoryReadError("catalogue facet assignment reference is invalid")
+            if len(set(assignment_digests)) != len(assignment_digests):
+                raise MemoryReadError("catalogue facet_assignments contains duplicate references")
+
+            for assignment_digest in assignment_digests:
+                assignment = self._load_facet_assignment(head, assignment_digest, taxonomy)
+                target = assignment.get("target")
+                if not isinstance(target, Mapping):
+                    raise MemoryReadError("facet assignment target is malformed")
+                if target.get("target_type") != "artifact":
                     continue
+                target_id = target.get("target_id")
+                if not isinstance(target_id, str) or target_id not in artifacts_by_id:
+                    raise MemoryReadError("artifact facet assignment points to a missing artifact")
+                if not self._assignment_targets_record(assignment, artifacts_by_id[target_id]["record"]):
+                    raise MemoryReadError("artifact facet assignment target does not match its artifact")
+                assignments_by_artifact.setdefault(target_id, []).append(assignment)
 
-            if interaction_ref is not None:
-                refs = record.get("interaction_refs", [])
-                if not isinstance(refs, list) or any(
-                    not isinstance(item, str) or not _SHA256_RE.fullmatch(item)
-                    for item in refs
-                ):
-                    raise MemoryReadError("computation artifact interaction_refs are malformed")
-                if interaction_ref not in refs:
-                    continue
+        for artifact in ordered:
+            record = artifact["record"]
+            if not matches_base_filters(
+                record,
+                record.get("node_refs", []),
+                record.get("interaction_refs", []),
+            ):
+                continue
+            candidates.append({
+                **artifact,
+                "facet_assignments": assignments_by_artifact.get(record["artifact_id"], []),
+            })
 
-            result.append({"object_sha256": digest, "record": record})
-            if len(result) >= limit:
-                break
-        return result
+        if has_facet_filter:
+            try:
+                candidates = list(filter_candidates_by_facets(
+                    candidates,
+                    required_facets,
+                    mode=mode,
+                    exclude=exclude,
+                    states=states,
+                    taxonomy=taxonomy,
+                    include_descendants=include_descendants,
+                ))
+            except (FacetValidationError, ValueError):
+                raise MemoryReadError("computation artifact facet query is invalid") from None
 
+        return candidates[:limit]
     def load_artifact_payload(
         self,
         artifact_sha256: str,
