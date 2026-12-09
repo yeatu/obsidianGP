@@ -5,6 +5,7 @@ on:
     paths:
       - 'GPT/Нейросеть/Проекты/Исполнитель 4/Сессия 1/Реализация/**'
       - '.github/workflows/sfra-memory-foundation-tests.yml'
+      - '.github/workflows/sfra-memory-writer.yml'
 
 permissions:
   contents: read
