@@ -10,7 +10,12 @@ from typing import Any, Protocol
 from jsonschema import Draft202012Validator, FormatChecker, SchemaError, ValidationError
 
 from .canonical import canonical_json_bytes, content_digest, logical_record_id
-from .facet_engine import FacetValidationError, validate_facet_assignment, validate_taxonomy
+from .facet_engine import (
+    FacetValidationError,
+    validate_assignment_review_transition,
+    validate_facet_assignment,
+    validate_taxonomy,
+)
 from .github_gitdata import MEMORY_BRANCH, MEMORY_ROOT, MAX_BLOB_BYTES
 from .entity_registry import EntityRegistryValidationError, build_entity_registry
 
@@ -554,8 +559,18 @@ class MemoryAuditor:
                         timeline_taxonomy,
                         existing_assignments=prior_facet_assignments,
                     )
+                    actor = event.get("actor")
+                    if not isinstance(actor, Mapping):
+                        raise FacetValidationError("facet assignment event actor is invalid")
+                    validate_assignment_review_transition(
+                        record,
+                        prior_facet_assignments,
+                        actor_type=actor.get("actor_type"),
+                        actor_id=actor.get("actor_id"),
+                        event_created_at=event.get("created_at"),
+                    )
                 except FacetValidationError:
-                    raise MemoryAuditError("facet assignment failed exact-version taxonomy validation") from None
+                    raise MemoryAuditError("facet assignment failed exact-version taxonomy/review validation") from None
                 prior_facet_assignments.append(record)
 
             if record_kind == "interaction_record":
