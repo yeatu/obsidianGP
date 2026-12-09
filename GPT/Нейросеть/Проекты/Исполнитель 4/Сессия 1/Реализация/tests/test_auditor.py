@@ -211,10 +211,10 @@ class AuditPort:
         taxonomy_raw = canonical_json_bytes(taxonomy)
         self.head = INITIAL_HEAD
         files = {
-            path: (json.dumps(schema, ensure_ascii=False, indent=2) + "\\n").encode("utf-8")
+            path: (json.dumps(schema, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
             for path, schema in _schema_bundle().items()
         }
-        taxonomy_raw = (json.dumps(taxonomy, ensure_ascii=False, indent=2) + "\\n").encode("utf-8")
+        taxonomy_raw = (json.dumps(taxonomy, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
         files[TAXONOMY_PATH] = taxonomy_raw
         files[CATALOGUE_PATH] = (json.dumps({
             "format": "sfra.memory.catalogue.v1",
@@ -236,7 +236,7 @@ class AuditPort:
             "facet_assignments": [],
             "event_head": None,
             "updated_at": None,
-        }, ensure_ascii=False, indent=2) + "\\n").encode("utf-8")
+        }, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
         files[LEDGER_PATH] = (json.dumps({
             "format": "sfra.memory.event-head.v1",
             "schema_version": 1,
@@ -244,7 +244,7 @@ class AuditPort:
             "event_id": None,
             "event_sha256": None,
             "previous_event_sha256": None,
-        }, ensure_ascii=False, indent=2) + "\\n").encode("utf-8")
+        }, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
         self.snapshots = {self.head: files}
         self.commit_count = 0
 
