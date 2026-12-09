@@ -562,3 +562,36 @@ def test_auditor_rejects_assignment_to_a_future_taxonomy_version():
 
     with pytest.raises(MemoryAuditError, match="current at its event sequence"):
         MemoryAuditor(port).audit()
+
+
+
+def test_auditor_verifies_chunked_computation_artifact_payload():
+    port = AuditPort()
+    store = MemoryStore(port)
+    payload = b"artifact-payload-" * 16_000
+    record = {
+        "format": "sfra.computation-artifact.v1",
+        "schema_version": 1,
+        "artifact_kind": "b1_context_pack",
+        "created_at": "2026-12-09T12:00:00Z",
+        "source_binding": {
+            "repository": "yeatu/obsidianGP",
+            "branch": "main",
+            "commit_sha": "a" * 40,
+            "scope": "ГП/",
+        },
+        "producer": {"component": "B1", "version": "1.0"},
+        "payload": {"media_type": "application/vnd.sfra.context-pack+json"},
+    }
+    store.append_artifact_payload(
+        record,
+        payload,
+        event_id="audit-context-pack",
+        actor_type="assistant",
+        actor_id="assistant",
+        created_at="2026-12-09T12:00:00Z",
+    )
+    report = MemoryAuditor(port).audit()
+    assert report["events_verified"] == 1
+    assert report["objects_verified"] == 1
+    assert report["payload_chunks_verified"] == 1

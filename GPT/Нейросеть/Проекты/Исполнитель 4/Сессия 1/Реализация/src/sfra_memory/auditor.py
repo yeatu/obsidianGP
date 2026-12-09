@@ -235,6 +235,22 @@ class MemoryAuditor:
             or content_digest(combined) != expected_total_digest
         ):
             raise MemoryAuditError("complete payload digest or size verification failed")
+        if namespace == "interactions":
+            try:
+                entries = json.loads(
+                    combined.decode("utf-8", errors="strict"),
+                    object_pairs_hook=MemoryAuditor._reject_duplicate_pairs,
+                )
+            except MemoryAuditError:
+                raise
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                raise MemoryAuditError("chunked interaction transcript is not valid UTF-8 JSON") from None
+            if (
+                not isinstance(entries, list)
+                or any(not isinstance(item, dict) for item in entries)
+                or canonical_json_bytes(entries) != combined
+            ):
+                raise MemoryAuditError("chunked interaction transcript is not a canonical array of entry objects")
         return paths
 
     def audit(self, commit_sha: str | None = None) -> dict[str, Any]:
@@ -271,6 +287,20 @@ class MemoryAuditor:
 
         if catalogue.get("branch") != MEMORY_BRANCH or catalogue.get("root") != "memory/v1":
             raise MemoryAuditError("catalogue branch/root identity mismatch")
+        if ledger.get("format") != "sfra.memory.event-head.v1" or ledger.get("schema_version") != 1:
+            raise MemoryAuditError("event ledger head format/version is invalid")
+        source_snapshots = catalogue.get("source_snapshots")
+        if not isinstance(source_snapshots, list):
+            raise MemoryAuditError("catalogue source_snapshots must be an array")
+        for source in source_snapshots:
+            if not isinstance(source, Mapping) or (
+                source.get("repository") != "yeatu/obsidianGP"
+                or source.get("branch") != "main"
+                or source.get("scope") != "ГП/"
+                or not isinstance(source.get("commit_sha"), str)
+                or not _GIT_SHA_RE.fullmatch(source["commit_sha"])
+            ):
+                raise MemoryAuditError("catalogue source snapshot is outside the approved main:ГП scope")
         generation = catalogue.get("generation")
         sequence = ledger.get("sequence")
         if type(generation) is not int or type(sequence) is not int or generation != sequence or sequence < 0:
@@ -372,6 +402,8 @@ class MemoryAuditor:
             }
             if catalogue_head != expected_head:
                 raise MemoryAuditError("catalogue event head does not match ledger HEAD")
+            if catalogue.get("updated_at") != last_event.get("created_at"):
+                raise MemoryAuditError("catalogue updated_at does not match the final event timestamp")
 
         taxonomy_snapshot_paths = {initial_taxonomy_path}
         taxonomy_history_count = 1
@@ -422,8 +454,14 @@ class MemoryAuditor:
                     raise MemoryAuditError("taxonomy event target does not match its version")
                 if event_type == "facet_taxonomy_proposed":
                     parent = snapshot.get("parent_taxonomy")
+                    actor = event.get("actor")
                     if (
-                        snapshot.get("review") is not None
+                        not isinstance(actor, Mapping)
+                        or actor.get("actor_type") != "user"
+                        or not isinstance(actor.get("actor_id"), str)
+                        or not actor.get("actor_id")
+                        or snapshot.get("created_at") != event.get("created_at")
+                        or snapshot.get("review") is not None
                         or not isinstance(parent, Mapping)
                         or timeline_taxonomy.get("status") not in {"draft", "active"}
                         or taxonomy_id != timeline_taxonomy.get("taxonomy_id")
@@ -437,8 +475,13 @@ class MemoryAuditor:
                     prior_parent = timeline_taxonomy.get("parent_taxonomy")
                     new_parent = snapshot.get("parent_taxonomy")
                     review = snapshot.get("review")
+                    actor = event.get("actor")
                     if (
-                        timeline_taxonomy.get("status") != "review"
+                        not isinstance(actor, Mapping)
+                        or actor.get("actor_type") != "user"
+                        or actor.get("actor_id") != metadata.get("reviewer")
+                        or review.get("reviewed_at") != event.get("created_at")
+                        or timeline_taxonomy.get("status") != "review"
                         or taxonomy_id != timeline_taxonomy.get("taxonomy_id")
                         or version != timeline_taxonomy.get("version")
                         or not isinstance(review, Mapping)
