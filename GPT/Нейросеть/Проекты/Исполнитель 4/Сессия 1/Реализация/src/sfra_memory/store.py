@@ -166,10 +166,19 @@ class MemoryStore:
             raise MemoryStoreError("memory catalogue taxonomy pointer is incomplete")
         if (
             not isinstance(value.get("taxonomy_id"), str)
-            or not isinstance(value.get("version"), int)
+            or type(value.get("version")) is not int
+            or value.get("version") < 1
             or not isinstance(value.get("path"), str)
             or not value["path"].startswith(f"{MEMORY_ROOT}taxonomy/")
+            or any(part in {"", ".", ".."} for part in value["path"].split("/"))
             or value.get("status") not in {"draft", "review", "active", "retired"}
+            or (
+                value.get("sha256") is not None
+                and (
+                    not isinstance(value.get("sha256"), str)
+                    or not re.fullmatch(r"sha256:[0-9a-f]{64}", value["sha256"])
+                )
+            )
         ):
             raise MemoryStoreError("memory catalogue taxonomy pointer is malformed")
         return dict(value)
@@ -208,6 +217,7 @@ class MemoryStore:
         actor_id: str,
         expected_digest: str | None = None,
         expected_metadata: Mapping[str, Any] | None = None,
+        expected_event_created_at: str | None = None,
     ) -> AppendResult | None:
         event_path = f"{MEMORY_ROOT}events/{event_id}.json"
         raw_event = self.port.read_file(head, event_path)
@@ -223,6 +233,10 @@ class MemoryStore:
             or target.get("target_type") != "facet_taxonomy"
             or target.get("target_id") != f"{taxonomy_id}@v{version}"
             or event.get("actor") != {"actor_type": actor_type, "actor_id": actor_id}
+            or (
+                expected_event_created_at is not None
+                and event.get("created_at") != expected_event_created_at
+            )
             or not isinstance(metadata, Mapping)
             or metadata.get("taxonomy_id") != taxonomy_id
             or metadata.get("version") != version
@@ -233,17 +247,18 @@ class MemoryStore:
         ):
             raise IdempotencyConflict("taxonomy event_id was replayed with different review metadata")
         digest = event.get("payload_sha256")
-        if not isinstance(digest, str) or not digest.startswith("sha256:"):
+        if not isinstance(digest, str) or not re.fullmatch(r"sha256:[0-9a-f]{64}", digest):
             raise MemoryStoreError("existing taxonomy event has an invalid payload digest")
         if expected_digest is not None and digest != expected_digest:
             raise IdempotencyConflict("taxonomy event_id was replayed with different content")
         path = metadata.get("taxonomy_path")
-        if (
-            not isinstance(path, str)
-            or not path.startswith(f"{MEMORY_ROOT}taxonomy/")
-            or any(part in {"", ".", ".."} for part in path.split("/"))
-        ):
-            raise MemoryStoreError("existing taxonomy event has an unsafe snapshot path")
+        expected_status = "review" if event_type == "facet_taxonomy_proposed" else "active"
+        expected_path = (
+            f"{MEMORY_ROOT}taxonomy/{taxonomy_id}-v{version}-{expected_status}-"
+            f"{digest.split(':', 1)[1]}.json"
+        )
+        if not isinstance(path, str) or path != expected_path:
+            raise MemoryStoreError("existing taxonomy event has an unsafe or non-canonical snapshot path")
         observed = self.port.read_file(head, path)
         if observed is None or content_digest(observed) != digest:
             raise MemoryStoreError("existing taxonomy event points to a missing or changed snapshot")
@@ -267,6 +282,7 @@ class MemoryStore:
                 or review.get("outcome") != "approved"
             ):
                 raise MemoryStoreError("activated taxonomy review does not match its event")
+        self._validate_taxonomy_snapshot(head, taxonomy)
         return AppendResult(
             branch=MEMORY_BRANCH,
             commit_sha=head,
@@ -302,9 +318,17 @@ class MemoryStore:
         if len(taxonomy_bytes) > MAX_BLOB_BYTES:
             raise MemoryStoreError("taxonomy snapshot exceeds the configured object size limit")
         taxonomy_digest = content_digest(taxonomy_bytes)
-        taxonomy_id = taxonomy["taxonomy_id"]
-        version = taxonomy["version"]
-        status = taxonomy["status"]
+        taxonomy_id = taxonomy.get("taxonomy_id")
+        version = taxonomy.get("version")
+        status = taxonomy.get("status")
+        if (
+            not isinstance(taxonomy_id, str)
+            or not re.fullmatch(r"[a-z0-9][a-z0-9._-]{0,127}", taxonomy_id)
+            or type(version) is not int
+            or version < 1
+            or status not in {"review", "active"}
+        ):
+            raise MemoryStoreError("taxonomy transition identity or status is invalid")
         taxonomy_path = (
             f"{MEMORY_ROOT}taxonomy/{taxonomy_id}-v{version}-{status}-"
             f"{taxonomy_digest.split(':', 1)[1]}.json"
@@ -432,6 +456,7 @@ class MemoryStore:
                     actor_type=actor_type,
                     actor_id=actor_id,
                     expected_digest=candidate_digest,
+                    expected_event_created_at=created_at,
                 )
                 if replay is not None:
                     return replay
@@ -512,6 +537,7 @@ class MemoryStore:
                 actor_type=actor_type,
                 actor_id=actor_id,
                 expected_metadata=expected_metadata,
+                expected_event_created_at=created_at,
             )
             if replay is not None:
                 return replay
