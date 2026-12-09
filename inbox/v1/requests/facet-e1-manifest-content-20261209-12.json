@@ -1,0 +1,43 @@
+{
+  "format": "sfra.memory.write-request.v1",
+  "schema_version": 1,
+  "request_id": "facet-e1-manifest-content-20261209-12",
+  "record_kind": "facet_assignment",
+  "actor_type": "assistant",
+  "actor_id": "assistant",
+  "created_at": "2026-12-09T17:13:00Z",
+  "target_type": "facet_assignment",
+  "record": {
+    "format": "sfra.facet-assignment.v1",
+    "schema_version": 1,
+    "target": {
+      "target_type": "artifact",
+      "target_id": "sha256:2bff0e899cabf6970be7242735b4f06379a60fb457febfff37ac45cd21a04b8f",
+      "content_hash": "sha256:82d23ed09822abf62fa6b8fe379b6a0c6099540a505f24c94df1b2fa7b1f4184",
+      "source_commit_sha": "1ec7feaa31195a9bddc355d7214c97786714259b"
+    },
+    "taxonomy": {
+      "taxonomy_id": "sfra.core",
+      "version": 2,
+      "taxonomy_sha256": "sha256:f275014260a651a6e36b2ce3e08ddb23fcef41191114c9b7f992cc1aabf85ac4"
+    },
+    "facet_id": "artifact.content_class",
+    "value": "artifact.content_class.metadata_only",
+    "state": "proposed",
+    "origin": "rule",
+    "confidence": 0.99,
+    "created_at": "2026-12-09T17:13:00Z",
+    "valid_from": null,
+    "valid_until": null,
+    "supersedes": null,
+    "evidence": [
+      {
+        "evidence_type": "rule",
+        "reference": "sfra.memory.synthetic-artifact-classification.v1",
+        "note": "Proposed from immutable metadata; not a review decision."
+      }
+    ],
+    "review": null,
+    "assignment_id": "sha256:67095cd9b7f67ba370e01f14c4ed1638832ba2d8527f71d13536e76654c899a5"
+  }
+}
