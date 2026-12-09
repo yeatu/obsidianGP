@@ -63,6 +63,39 @@ python -m sfra_memory.cli preview-artifact \
 
 This command does not require `GITHUB_TOKEN`, does not call GitHub, and does not modify the input directory. It checks the write-request schema, source binding, producer metadata, credential patterns and exact payload digest/size. Its output contains only request/payload digests, byte size, media type, producer, source binding and reference counts. Payload bytes, source paths and node IDs are not printed. Previewing does not create the staged files; a caller must first create them deliberately.
 
+For several artifacts, create a manifest below the same input root:
+
+```json
+{
+  "format": "sfra.memory.capture-preview-manifest.v1",
+  "schema_version": 1,
+  "artifacts": [
+    {
+      "request_file": "requests/e1.json",
+      "payload_file": "payloads/<sha256>.bin"
+    },
+    {
+      "request_file": "requests/e2.json",
+      "payload_file": "payloads/<sha256>.bin"
+    },
+    {
+      "request_file": "requests/b1.json",
+      "payload_file": "payloads/<sha256>.bin"
+    }
+  ]
+}
+```
+
+Then run:
+
+```bash
+python -m sfra_memory.cli preview-batch \\
+  --input-root /tmp/sfra-capture-preview \\
+  --manifest-file capture-manifest.json
+```
+
+The batch is bounded to 1–100 items. It rejects duplicate request IDs and unsafe paths, validates every request/payload pair before emitting a report, and returns a deterministic aggregate digest, total byte size and counts by artifact kind. Like the single-item preview, it is read-only and metadata-only.
+
 **Data-handling warning:** E1 and E2 SQLite snapshots can contain indexed source text. The repository is public, so storing real source-bearing payloads under `sfra-memory` would make them publicly readable. Real Vault/E1 capture remains disabled pending a separate storage/access decision. W1 stays read-only. The adapters and preview path are tested with synthetic fixtures only.
 
 ## Boundaries
