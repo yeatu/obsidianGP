@@ -11,7 +11,12 @@ from typing import Any, Mapping, Protocol
 from jsonschema import Draft202012Validator, FormatChecker, SchemaError, ValidationError
 
 from .canonical import canonical_json_bytes, content_digest, logical_record_id
-from .facet_engine import FacetValidationError, validate_facet_assignment, validate_taxonomy
+from .facet_engine import (
+    FacetValidationError,
+    validate_assignment_review_transition,
+    validate_facet_assignment,
+    validate_taxonomy,
+)
 from .github_gitdata import BranchConflict, MEMORY_BRANCH, MEMORY_ROOT, MAX_BLOB_BYTES
 from .entity_registry import (
     EntityRegistryValidationError,
@@ -744,6 +749,48 @@ class MemoryStore:
             raise ValueError("created_at must include a timezone")
         return parsed
 
+    def _validate_facet_assignment_review_append(
+        self,
+        head: str,
+        catalogue: Mapping[str, Any],
+        assignment: Mapping[str, Any],
+        *,
+        actor_type: str,
+        actor_id: str,
+        event_created_at: str,
+    ) -> None:
+        """Bind a review outcome to the authenticated owner and one exact proposal."""
+        if assignment.get("state") not in {"confirmed", "rejected", "disputed"}:
+            return
+        digests = catalogue.get("facet_assignments")
+        if not isinstance(digests, list) or len(digests) > 5000:
+            raise MemorySchemaError("facet review cannot resolve the bounded assignment catalogue")
+        existing: list[Mapping[str, Any]] = []
+        for digest in digests:
+            if not isinstance(digest, str) or not re.fullmatch(r"sha256:[0-9a-f]{64}", digest):
+                raise MemorySchemaError("facet review catalogue contains an invalid assignment reference")
+            object_path = f"{MEMORY_ROOT}objects/sha256/{digest.split(':', 1)[1]}.json"
+            raw = self.port.read_file(head, object_path)
+            if raw is None or content_digest(raw) != digest:
+                raise MemorySchemaError("facet review predecessor object is missing or inconsistent")
+            previous = self._json_object(raw, "existing facet assignment")
+            if (
+                previous.get("format") != "sfra.facet-assignment.v1"
+                or previous.get("assignment_id") != logical_record_id(previous, "assignment_id")
+            ):
+                raise MemorySchemaError("facet review predecessor identity is invalid")
+            existing.append(previous)
+        try:
+            validate_assignment_review_transition(
+                assignment,
+                existing,
+                actor_type=actor_type,
+                actor_id=actor_id,
+                event_created_at=event_created_at,
+            )
+        except FacetValidationError:
+            raise MemorySchemaError("facet assignment review transition failed owner/predecessor validation") from None
+
     def _validate_entity_registry_append(
         self,
         head: str,
@@ -909,6 +956,15 @@ class MemoryStore:
                 raise MemoryStoreError("catalogue generation and event sequence diverged")
             if catalogue_key not in catalogue or not isinstance(catalogue[catalogue_key], list):
                 raise MemoryStoreError(f"catalogue does not support {record_kind}")
+            if record_kind == "facet_assignment":
+                self._validate_facet_assignment_review_append(
+                    head,
+                    catalogue,
+                    supplied,
+                    actor_type=actor_type,
+                    actor_id=actor_id,
+                    event_created_at=created_at,
+                )
             if record_kind == "knowledge_record" and supplied.get("record_kind") in {"entity", "relation"}:
                 self._validate_entity_registry_append(head, catalogue, supplied)
 
