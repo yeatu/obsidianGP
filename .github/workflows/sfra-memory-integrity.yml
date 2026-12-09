@@ -519,3 +519,129 @@ jobs:
               "relation_qualifiers_emitted": False,
           }, ensure_ascii=False, sort_keys=True))
           PY
+
+      - name: Verify live unified Knowledge Interaction Artifact facet query
+        working-directory: source/GPT/Нейросеть/Проекты/Исполнитель 4/Сессия 1/Реализация
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          MEMORY_SHA: ${{ steps.memory.outputs.sha }}
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import json
+          import os
+          import subprocess
+          import sys
+
+          memory_sha = os.environ["MEMORY_SHA"]
+          command = [
+              sys.executable,
+              "-m",
+              "sfra_memory.cli",
+              "query-memory",
+              "--facet",
+              '{"facet_id":"knowledge.kind","value":"knowledge.observation"}',
+              "--facet",
+              '{"facet_id":"artifact.kind","value":"artifact.kind.b1_context_pack"}',
+              "--mode",
+              "any",
+              "--state",
+              "proposed",
+              "--family",
+              "knowledge",
+              "--family",
+              "interactions",
+              "--family",
+              "artifacts",
+              "--limit",
+              "100",
+          ]
+          completed = subprocess.run(command, check=False, capture_output=True, text=True)
+          if completed.returncode != 0:
+              raise SystemExit("Unified cross-family facet query CLI failed")
+          try:
+              report = json.loads(completed.stdout)
+          except json.JSONDecodeError:
+              raise SystemExit("Unified facet query did not emit valid JSON") from None
+
+          counts = report.get("family_match_counts", {})
+          if (
+              report.get("memory_commit_sha") != memory_sha
+              or report.get("taxonomy") != {"taxonomy_id": "sfra.core", "version": 2}
+              or report.get("families") != ["knowledge", "interactions", "artifacts"]
+              or report.get("match_mode") != "any"
+              or report.get("assignment_states") != ["proposed"]
+              or counts.get("knowledge") != 1
+              or counts.get("interactions") != 0
+              or not isinstance(counts.get("artifacts"), int)
+              or counts["artifacts"] < 1
+              or report.get("candidate_window_full") is not False
+              or report.get("total_matches") != 1 + counts["artifacts"]
+              or report.get("total_matches_lower_bound") is not None
+              or report.get("match_count") != report.get("total_matches")
+          ):
+              raise SystemExit("Unified cross-family result failed exact-head, taxonomy, count or family checks")
+
+          results = report.get("results", [])
+          if len(results) != report["match_count"]:
+              raise SystemExit("Unified cross-family result count does not match its records")
+          families_found = {item.get("family") for item in results}
+          if not {"knowledge", "artifacts"}.issubset(families_found) or "interactions" in families_found:
+              raise SystemExit("Unified facet query did not select only matching Knowledge and Artifact records")
+
+          knowledge = [
+              item for item in results
+              if item.get("family") == "knowledge"
+          ]
+          artifacts = [
+              item for item in results
+              if item.get("family") == "artifacts"
+          ]
+          if (
+              len(knowledge) != 1
+              or knowledge[0].get("object_sha256") != "sha256:74de9d3edefc6e48fe9d0dd837075c36ba523bfbd4146140f1c1a8eea3ebed9d"
+              or any(item.get("artifact_kind") != "b1_context_pack" for item in artifacts)
+          ):
+              raise SystemExit("Unified facet query returned an unexpected synthetic record")
+
+          required_redactions = (
+              "record_contents_included",
+              "transcript_contents_included",
+              "source_paths_included",
+              "node_ids_included",
+              "facet_evidence_included",
+              "entity_details_included",
+              "relation_details_included",
+          )
+          if any(report.get(field) is not False for field in required_redactions):
+              raise SystemExit("Unified facet query redaction metadata is incomplete")
+
+          forbidden = (
+              "Synthetic observation:",
+              "private-session",
+              "Synthetic Entity",
+              "synthetic-entity-e2e/",
+              '"entries"',
+              '"participants"',
+              '"path"',
+              '"node_id"',
+              '"evidence"',
+              '"qualifiers":',
+              '"review"',
+          )
+          if any(token in completed.stdout for token in forbidden):
+              raise SystemExit("Unified facet query exposed source, transcript, entity or assignment evidence")
+
+          print(json.dumps({
+              "status": "VERIFIED",
+              "memory_commit_sha": memory_sha,
+              "taxonomy": "sfra.core v2",
+              "families": report["families"],
+              "family_match_counts": counts,
+              "mode": "any",
+              "assignment_state": "proposed",
+              "candidate_window_full": False,
+              "total_matches": report["total_matches"],
+              "metadata_only": True,
+          }, ensure_ascii=False, sort_keys=True))
+          PY
