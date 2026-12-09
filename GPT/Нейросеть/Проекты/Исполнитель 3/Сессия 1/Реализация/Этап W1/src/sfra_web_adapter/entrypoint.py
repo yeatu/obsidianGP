@@ -18,7 +18,11 @@ import re
 import shutil
 from typing import Any, Callable
 
-from .event import parse_opened_issue_event
+from sfra_issue_core import IssueRequestError, IssueWorkerError, SafeProjectionError
+
+from .ephemeral_snapshot import EphemeralSnapshotError
+from .event import EventRejection, parse_opened_issue_event
+from .github_api import GitHubAPIError
 from .github_worker import GitHubW1Execution, handle_github_issue_opened_event
 
 _REPOSITORY = "yeatu/obsidianGP"
@@ -169,15 +173,38 @@ def run_enabled_worker(
                 raise WorkerEntrypointConfigurationError("The SFRA temp workspace could not be removed") from exc
 
 
+def safe_failure_code(exc: Exception) -> str:
+    """Map exceptions to fixed diagnostic labels; never expose messages or type names."""
+    known_codes = (
+        (WorkerEntrypointConfigurationError, "ENTRYPOINT_CONFIGURATION_ERROR"),
+        (EventRejection, "EVENT_REJECTED"),
+        (GitHubAPIError, "GITHUB_API_ERROR"),
+        (EphemeralSnapshotError, "EPHEMERAL_SNAPSHOT_ERROR"),
+        (SafeProjectionError, "SAFE_PROJECTION_ERROR"),
+        (IssueRequestError, "ISSUE_REQUEST_ERROR"),
+        (IssueWorkerError, "ISSUE_WORKER_ERROR"),
+        (TimeoutError, "OPERATION_TIMEOUT"),
+        (ImportError, "DEPENDENCY_IMPORT_ERROR"),
+        (OSError, "RUNNER_IO_ERROR"),
+        (TypeError, "TYPE_CONTRACT_ERROR"),
+        (ValueError, "VALUE_CONTRACT_ERROR"),
+    )
+    for exception_type, code in known_codes:
+        if isinstance(exc, exception_type):
+            return code
+    return "UNEXPECTED_RUNTIME_ERROR"
+
+
 def main() -> int:
-    """CLI shim; stdout exposes only a bounded outcome label."""
+    """CLI shim; stdout exposes only bounded outcome and allowlisted error codes."""
     try:
         result = run_enabled_worker(os.environ)
     except WorkerEntrypointDisabled:
         print("SFRA_W1_OUTCOME=DISABLED")
         return 0
-    except Exception:
+    except Exception as exc:
         print("SFRA_W1_OUTCOME=FAILED")
+        print("SFRA_W1_ERROR_CODE=" + safe_failure_code(exc))
         return 1
     allowed_outcomes = {
         "COMPLETED", "REJECTED", "FAILED",
@@ -185,8 +212,11 @@ def main() -> int:
     }
     if result.outcome not in allowed_outcomes:
         print("SFRA_W1_OUTCOME=FAILED")
+        print("SFRA_W1_ERROR_CODE=UNEXPECTED_WORKER_OUTCOME")
         return 1
     print("SFRA_W1_OUTCOME=" + result.outcome)
+    if result.outcome == "FAILED":
+        print("SFRA_W1_ERROR_CODE=WORKER_REPORTED_FAILURE")
     return 0 if result.outcome in {"COMPLETED", "already_completed", "terminal_state"} else 1
 
 
@@ -194,6 +224,7 @@ __all__ = [
     "WorkerEntrypointDisabled",
     "WorkerEntrypointConfigurationError",
     "run_enabled_worker",
+    "safe_failure_code",
     "main",
 ]
 
