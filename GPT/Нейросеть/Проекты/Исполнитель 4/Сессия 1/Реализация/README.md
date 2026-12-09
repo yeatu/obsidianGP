@@ -44,26 +44,26 @@ On every accepted owner push to `sfra-memory-inbox`, and on an owner-authored sa
 
 ## Source-pinned computation capture and offline preview
 
-The capture adapters live in \`sfra_memory.capture\`:
+The capture adapters live in `sfra_memory.capture`:
 
-- \`build_e1_index_snapshot_request()\` requires a trusted E1 state verifier and bundles the exact E1 manifest plus \`structure.sqlite3\`. The E1 vault input revision (\`vault_ref\` / \`vault_commit_sha\`) remains separate from the SFRA source binding (\`main:ГП/\`).
-- \`build_e2_index_snapshot_request()\` accepts only an integrity-checked schema-v2 SQLite/FTS5 index. \`sfra run-once --snapshot-output <path>\` can explicitly export the disposable E2 index; without that argument, the one-shot index remains in memory.
-- \`build_e2_retrieval_result_request()\` stores a retrieval report with exact Node ID + Content Hash references.
-- \`build_b1_context_pack_request()\` requires the B1 producer validator and links Included, Deferred, Known and Version Changes node versions.
-- \`write_computation_artifact_to_inbox()\` is a separate local append operation. It never overwrites a request ID and validates payload digest, size and the complete write-request schema before writing.
+- `build_e1_index_snapshot_request()` requires a trusted E1 state verifier and bundles the exact E1 manifest plus `structure.sqlite3`. The E1 vault input revision (`vault_ref` / `vault_commit_sha`) remains separate from the SFRA source binding (`main:ГП/`).
+- `build_e2_index_snapshot_request()` accepts only an integrity-checked schema-v2 SQLite/FTS5 index. `sfra run-once --snapshot-output <path>` can explicitly export the disposable E2 index; without that argument, the one-shot index remains in memory.
+- `build_e2_retrieval_result_request()` stores a retrieval report with exact Node ID + Content Hash references.
+- `build_b1_context_pack_request()` requires the B1 producer validator and links Included, Deferred, Known and Version Changes node versions.
+- `write_computation_artifact_to_inbox()` is a separate local append operation. It never overwrites a request ID and validates payload digest, size and the complete write-request schema before writing.
 
 For a request and payload already staged locally, run an offline, metadata-only preview:
 
-\`\`\`bash
-python -m sfra_memory.cli preview-artifact \\
-  --input-root /tmp/sfra-capture-preview \\
-  --request-file requests/<request-id>.json \\
+```bash
+python -m sfra_memory.cli preview-artifact \
+  --input-root /tmp/sfra-capture-preview \
+  --request-file requests/<request-id>.json \
   --payload-file payloads/<sha256>.bin
-\`\`\`
+```
 
-This command does not require \`GITHUB_TOKEN\`, does not call GitHub, and does not modify the input directory. It checks the write-request schema, source binding, producer metadata, credential patterns and exact payload digest/size. Its output contains only request/payload digests, byte size, media type, producer, source binding and reference counts. Payload bytes, source paths and node IDs are not printed. Previewing does not create the staged files; a caller must first create them deliberately.
+This command does not require `GITHUB_TOKEN`, does not call GitHub, and does not modify the input directory. It checks the write-request schema, source binding, producer metadata, credential patterns and exact payload digest/size. Its output contains only request/payload digests, byte size, media type, producer, source binding and reference counts. Payload bytes, source paths and node IDs are not printed. Previewing does not create the staged files; a caller must first create them deliberately.
 
-**Data-handling warning:** E1 and E2 SQLite snapshots can contain indexed source text. The repository is public, so storing real source-bearing payloads under \`sfra-memory\` would make them publicly readable. Real Vault/E1 capture remains disabled pending a separate storage/access decision. W1 stays read-only. The adapters and preview path are tested with synthetic fixtures only.
+**Data-handling warning:** E1 and E2 SQLite snapshots can contain indexed source text. The repository is public, so storing real source-bearing payloads under `sfra-memory` would make them publicly readable. Real Vault/E1 capture remains disabled pending a separate storage/access decision. W1 stays read-only. The adapters and preview path are tested with synthetic fixtures only.
 
 ## Boundaries
 
