@@ -1,0 +1,68 @@
+name: SFRA memory producer integration (synthetic only)
+
+on:
+  pull_request:
+    paths:
+      - ".github/workflows/sfra-memory-producer-integration.yml"
+      - "GPT/Нейросеть/Проекты/Исполнитель 1/Сессия 1/Реализация/**"
+      - "GPT/Нейросеть/Проекты/Исполнитель 2/Сессия 1/Реализация/source/**"
+      - "GPT/Нейросеть/Проекты/Исполнитель 3/Сессия 1/Реализация/Этап Б1/**"
+      - "GPT/Нейросеть/Проекты/Исполнитель 4/Сессия 1/Реализация/**"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sfra-memory-producer-integration-\${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  producer-integration:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Check out only SFRA code and synthetic test sources
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            GPT/Нейросеть/Проекты/Исполнитель 1/Сессия 1/Реализация
+            GPT/Нейросеть/Проекты/Исполнитель 2/Сессия 1/Реализация/source
+            GPT/Нейросеть/Проекты/Исполнитель 3/Сессия 1/Реализация/Этап Б1
+            GPT/Нейросеть/Проекты/Исполнитель 4/Сессия 1/Реализация
+          sparse-checkout-cone-mode: true
+
+      - name: Assert production Vault and state repositories are excluded
+        shell: bash
+        run: |
+          set -euo pipefail
+          test ! -e "ГП"
+          test ! -e "sfra-state"
+          sparse_paths="$(git sparse-checkout list)"
+          ! printf '%s\n' "$sparse_paths" | grep -Eq '(^|/)(ГП|sfra-state)(/|$)'
+          echo "PRODUCTION_SOURCE_AND_STATE=EXCLUDED"
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install the four SFRA producer and memory packages
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -m pip install --upgrade pip
+          python -m pip install -e "GPT/Нейросеть/Проекты/Исполнитель 1/Сессия 1/Реализация"
+          python -m pip install -e "GPT/Нейросеть/Проекты/Исполнитель 2/Сессия 1/Реализация/source[dev]"
+          python -m pip install -e "GPT/Нейросеть/Проекты/Исполнитель 3/Сессия 1/Реализация/Этап Б1"
+          python -m pip install -e "GPT/Нейросеть/Проекты/Исполнитель 4/Сессия 1/Реализация[test]"
+
+      - name: Run real-producer APIs against synthetic fixture only
+        env:
+          SFRA_SOURCE_COMMIT_SHA: \${{ github.event.pull_request.base.sha }}
+          PYTHONDONTWRITEBYTECODE: "1"
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -m pytest -q \
+            "GPT/Нейросеть/Проекты/Исполнитель 4/Сессия 1/Реализация/integration_tests/test_producer_capture_integration.py"
