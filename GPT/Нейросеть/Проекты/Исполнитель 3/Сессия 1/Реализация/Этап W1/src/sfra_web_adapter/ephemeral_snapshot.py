@@ -44,6 +44,16 @@ class EphemeralSnapshotError(ValueError):
             "EPHEMERAL_SIDECAR_BUILD_ERROR",
             "EPHEMERAL_E3_BIND_ERROR",
             "EPHEMERAL_FINAL_VERIFY_ERROR",
+            "EPHEMERAL_SOURCE_CHECKOUT_PATH_ERROR",
+            "EPHEMERAL_SOURCE_PATH_ERROR",
+            "EPHEMERAL_SOURCE_GIT_ERROR",
+            "EPHEMERAL_SOURCE_COMMIT_ERROR",
+            "EPHEMERAL_SOURCE_ORIGIN_ERROR",
+            "EPHEMERAL_SOURCE_DIRTY_ERROR",
+            "EPHEMERAL_SOURCE_ROOT_ERROR",
+            "EPHEMERAL_SOURCE_SYMLINK_ERROR",
+            "EPHEMERAL_SOURCE_SPECIAL_FILE_ERROR",
+            "EPHEMERAL_SOURCE_TREE_IO_ERROR",
         }
     )
 
@@ -88,39 +98,90 @@ def _git(root: Path, *arguments: str) -> str:
 def _validate_source_tree(vault_root: Path) -> None:
     """Reject symlinks and special files before E1 traverses the source scope."""
     if vault_root.is_symlink() or not vault_root.is_dir():
-        raise EphemeralSnapshotError("The pinned ГП source root is unavailable")
+        raise EphemeralSnapshotError(
+            "The pinned ГП source root is unavailable",
+            diagnostic_code="EPHEMERAL_SOURCE_ROOT_ERROR",
+        )
     try:
         for path in vault_root.rglob("*"):
             info = path.lstat()
             if stat.S_ISLNK(info.st_mode):
-                raise EphemeralSnapshotError("The pinned source tree contains a symlink")
+                raise EphemeralSnapshotError(
+                    "The pinned source tree contains a symlink",
+                    diagnostic_code="EPHEMERAL_SOURCE_SYMLINK_ERROR",
+                )
             if not (stat.S_ISDIR(info.st_mode) or stat.S_ISREG(info.st_mode)):
-                raise EphemeralSnapshotError("The pinned source tree contains a special file")
+                raise EphemeralSnapshotError(
+                    "The pinned source tree contains a special file",
+                    diagnostic_code="EPHEMERAL_SOURCE_SPECIAL_FILE_ERROR",
+                )
     except OSError as exc:
-        raise EphemeralSnapshotError("The pinned source tree could not be inspected") from exc
+        raise EphemeralSnapshotError(
+            "The pinned source tree could not be inspected",
+            diagnostic_code="EPHEMERAL_SOURCE_TREE_IO_ERROR",
+        ) from exc
 
 
 def _validate_checkout(vault_git_root: Path, vault_root: Path, expected_sha: str) -> None:
     if vault_git_root.is_symlink() or not vault_git_root.is_dir():
-        raise EphemeralSnapshotError("The source Git checkout is unavailable")
+        raise EphemeralSnapshotError(
+            "The source Git checkout is unavailable",
+            diagnostic_code="EPHEMERAL_SOURCE_CHECKOUT_PATH_ERROR",
+        )
     try:
         checkout = vault_git_root.resolve(strict=True)
         source = vault_root.resolve(strict=True)
         if source != checkout / _SOURCE_DIRECTORY:
-            raise EphemeralSnapshotError("Only the exact repository ГП/ subtree may be indexed")
+            raise EphemeralSnapshotError(
+                "Only the exact repository ГП/ subtree may be indexed",
+                diagnostic_code="EPHEMERAL_SOURCE_PATH_ERROR",
+            )
+    except EphemeralSnapshotError:
+        raise
     except (OSError, RuntimeError) as exc:
-        raise EphemeralSnapshotError("The source checkout paths are invalid") from exc
+        raise EphemeralSnapshotError(
+            "The source checkout paths are invalid",
+            diagnostic_code="EPHEMERAL_SOURCE_PATH_ERROR",
+        ) from exc
 
-    actual_sha = _git(checkout, "rev-parse", "--verify", "HEAD^{commit}")
+    try:
+        actual_sha = _git(checkout, "rev-parse", "--verify", "HEAD^{commit}")
+    except Exception as exc:
+        raise EphemeralSnapshotError(
+            "The source checkout commit could not be verified",
+            diagnostic_code="EPHEMERAL_SOURCE_GIT_ERROR",
+        ) from exc
     if not _GIT_SHA_RE.fullmatch(actual_sha) or actual_sha != expected_sha:
-        raise EphemeralSnapshotError("The source checkout HEAD differs from the pinned commit SHA")
+        raise EphemeralSnapshotError(
+            "The source checkout HEAD differs from the pinned commit SHA",
+            diagnostic_code="EPHEMERAL_SOURCE_COMMIT_ERROR",
+        )
 
-    remote = _git(checkout, "remote", "get-url", "origin")
+    try:
+        remote = _git(checkout, "remote", "get-url", "origin")
+    except Exception as exc:
+        raise EphemeralSnapshotError(
+            "The source checkout origin could not be verified",
+            diagnostic_code="EPHEMERAL_SOURCE_GIT_ERROR",
+        ) from exc
     if remote not in _ALLOWED_REMOTES:
-        raise EphemeralSnapshotError("The source checkout origin is not yeatu/obsidianGP")
+        raise EphemeralSnapshotError(
+            "The source checkout origin is not yeatu/obsidianGP",
+            diagnostic_code="EPHEMERAL_SOURCE_ORIGIN_ERROR",
+        )
 
-    if _git(checkout, "status", "--porcelain", "--untracked-files=all"):
-        raise EphemeralSnapshotError("The pinned source checkout is dirty")
+    try:
+        dirty = _git(checkout, "status", "--porcelain", "--untracked-files=all")
+    except Exception as exc:
+        raise EphemeralSnapshotError(
+            "The source checkout cleanliness could not be verified",
+            diagnostic_code="EPHEMERAL_SOURCE_GIT_ERROR",
+        ) from exc
+    if dirty:
+        raise EphemeralSnapshotError(
+            "The pinned source checkout is dirty",
+            diagnostic_code="EPHEMERAL_SOURCE_DIRTY_ERROR",
+        )
     _validate_source_tree(source)
 
 
@@ -173,9 +234,14 @@ def build_ephemeral_pinned_snapshot(
             if isinstance(exc, EphemeralSnapshotError)
             else "The pinned source checkout failed validation"
         )
+        diagnostic_code = (
+            exc.diagnostic_code
+            if isinstance(exc, EphemeralSnapshotError)
+            else "EPHEMERAL_SOURCE_CHECKOUT_ERROR"
+        )
         raise EphemeralSnapshotError(
             message,
-            diagnostic_code="EPHEMERAL_SOURCE_CHECKOUT_ERROR",
+            diagnostic_code=diagnostic_code,
         ) from exc
 
     try:
