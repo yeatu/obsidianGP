@@ -16,6 +16,7 @@ EVENT_SCHEMA_PATH = "memory/v1/schemas/event.schema.json"
 CATALOGUE_SCHEMA_PATH = "memory/v1/schemas/catalogue.schema.json"
 TAXONOMY_SCHEMA_PATH = "memory/v1/schemas/facet-taxonomy.schema.json"
 INTERACTION_SCHEMA_PATH = "memory/v1/schemas/interaction-record.schema.json"
+KNOWLEDGE_SCHEMA_PATH = "memory/v1/schemas/knowledge-record.schema.json"
 ARTIFACT_SCHEMA_PATH = "memory/v1/schemas/computation-artifact.schema.json"
 
 
@@ -93,6 +94,24 @@ def _schema_bundle():
                 "description": {"type": "string"},
                 "review": {"type": "object"},
                 "facets": {"type": "array"},
+            },
+        },
+        KNOWLEDGE_SCHEMA_PATH: {
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "type": "object",
+            "required": [
+                "format", "schema_version", "record_id", "record_kind", "created_at",
+                "source", "body", "facet_assignments",
+            ],
+            "properties": {
+                "format": {"const": "sfra.knowledge-record.v1"},
+                "schema_version": {"const": 1},
+                "record_id": {"type": "string", "pattern": "^sha256:[0-9a-f]{64}$"},
+                "record_kind": {"type": "string"},
+                "created_at": {"type": "string", "format": "date-time"},
+                "source": {"type": ["object", "null"]},
+                "body": {"type": "object"},
+                "facet_assignments": {"type": "array"},
             },
         },
         INTERACTION_SCHEMA_PATH: {
