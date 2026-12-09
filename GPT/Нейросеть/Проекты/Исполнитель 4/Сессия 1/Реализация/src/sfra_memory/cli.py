@@ -42,8 +42,12 @@ def main(argv: list[str] | None = None) -> int:
         try:
             port = GitHubGitDataPort(args.repository, token)
             report = MemoryAuditor(port).audit(args.commit_sha)
-        except (MemoryAuditError, GitDataError, OSError, ValueError):
-            print("SFRA_MEMORY_AUDIT_FAILED", file=sys.stderr)
+        except (MemoryAuditError, GitDataError, OSError, ValueError) as exc:
+            if isinstance(exc, (MemoryAuditError, GitDataError, ValueError)):
+                detail = str(exc)
+            else:
+                detail = "operating-system error"
+            print(f"SFRA_MEMORY_AUDIT_FAILED [{type(exc).__name__}]: {detail}", file=sys.stderr)
             return 1
         print(json.dumps(report, sort_keys=True))
         return 0
