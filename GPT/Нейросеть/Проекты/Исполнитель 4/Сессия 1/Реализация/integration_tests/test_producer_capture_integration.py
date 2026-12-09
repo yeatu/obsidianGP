@@ -193,3 +193,103 @@ def test_real_e1_e2_b1_producer_apis_feed_the_capture_preview(tmp_path):
         "producer-integration-e2-result",
         "producer-integration-b1",
     }
+
+
+def test_local_capture_producers_cli_previews_then_stages_and_submits_separately(
+    tmp_path, monkeypatch, capsys
+):
+    import json
+    from sfra_memory import cli
+    import sfra_context_builder
+
+    monkeypatch.delenv("GITHUB_TOKEN", raising=False)
+
+    def forbidden_github(*_args, **_kwargs):
+        raise AssertionError("local producer capture must not contact GitHub")
+
+    monkeypatch.setattr(cli, "GitHubGitDataPort", forbidden_github)
+    monkeypatch.setattr(sfra_context_builder, "TiktokenCounter", SyntheticWordCounter)
+
+    vault = tmp_path / "local-synthetic-vault"
+    vault.mkdir()
+    (vault / "Synthetic.md").write_text(
+        "# Local Capture\n\n"
+        "A synthetic cartographer mapped the violet glass observatory.\n",
+        encoding="utf-8",
+    )
+    indexed = index_vault(vault, tmp_path / "local-e1-index")
+    e1_state = tmp_path / "local-e1-state"
+    create_state_snapshot(
+        indexed.database_path,
+        e1_state,
+        source_repository="yeatu/obsidianGP",
+        vault_ref="executor-1/sfra-local-capture-cli",
+        vault_commit_sha="d" * 40,
+        workflow_run_id="synthetic-local-capture",
+    )
+    source_sha = os.environ.get("SFRA_SOURCE_COMMIT_SHA", "a" * 40)
+    base_args = [
+        "capture-producers",
+        "--e1-state-dir", str(e1_state),
+        "--e2-source-db", str(e1_state / "state" / "structure.sqlite3"),
+        "--query", "synthetic cartographer violet observatory",
+        "--source-commit", source_sha,
+        "--request-prefix", "local-cli-capture",
+        "--budget-tokens", "2048",
+        "--limit", "10",
+    ]
+
+    # Default mode only computes a redacted preview and leaves no bundle behind.
+    preview_exit = cli.main(base_args)
+    preview_output = capsys.readouterr()
+    assert preview_exit == 0
+    preview = json.loads(preview_output.out)
+    assert preview["artifact_count"] == 4
+    assert preview["write_performed"] is False
+    assert preview["bundle_staged"] is False
+    assert preview["network_accessed"] is False
+    assert preview_output.err == ""
+
+    # Staging is a separate, explicit local file operation.
+    bundle = tmp_path / "prepared-local-bundle"
+    stage_exit = cli.main(base_args + ["--stage-dir", str(bundle)])
+    stage_output = capsys.readouterr()
+    assert stage_exit == 0
+    staged = json.loads(stage_output.out)
+    assert staged["bundle_staged"] is True
+    assert staged["stage_files_written"] is True
+    assert staged["github_push_performed"] is False
+    assert (bundle / "capture-manifest.json").is_file()
+
+    # Submit only appends to a local inbox. It still performs no GitHub call.
+    inbox = tmp_path / "repo-checkout" / "inbox" / "v1"
+    submit_exit = cli.main([
+        "submit-bundle",
+        "--bundle-root", str(bundle),
+        "--inbox-root", str(inbox),
+    ])
+    submit_output = capsys.readouterr()
+    assert submit_exit == 0
+    submitted = json.loads(submit_output.out)
+    assert submitted["requests_added"] == 4
+    assert submitted["network_accessed"] is False
+    assert submitted["github_push_performed"] is False
+
+    # The bundle manifest can be previewed again after staging and after submit.
+    preview_batch_exit = cli.main([
+        "preview-batch",
+        "--input-root", str(bundle),
+        "--manifest-file", "capture-manifest.json",
+    ])
+    preview_batch_output = capsys.readouterr()
+    assert preview_batch_exit == 0
+    assert json.loads(preview_batch_output.out)["artifact_count"] == 4
+
+    replay_exit = cli.main([
+        "submit-bundle",
+        "--bundle-root", str(bundle),
+        "--inbox-root", str(inbox),
+    ])
+    replay_output = capsys.readouterr()
+    assert replay_exit == 0
+    assert json.loads(replay_output.out)["idempotent_replays"] == 4
