@@ -5,12 +5,21 @@ from __future__ import annotations
 import argparse
 import json
 import os
+from pathlib import Path
 import sys
 
 from .github_gitdata import GitDataError, GitHubGitDataPort
 from .store import MemoryStore, MemoryStoreError
 from .auditor import MemoryAuditError, MemoryAuditor
-from .write_request import MemoryWriteRequestError, process_write_request
+from .capture import CaptureError, preview_computation_artifact
+from .write_request import (
+    MAX_PAYLOAD_BYTES,
+    MAX_REQUEST_BYTES,
+    MemoryWriteRequestError,
+    _parse_json_object,
+    _read_regular_file,
+    process_write_request,
+)
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -25,11 +34,41 @@ def _parser() -> argparse.ArgumentParser:
     audit = commands.add_parser("audit", help="verify one exact sfra-memory snapshot")
     audit.add_argument("--repository", required=True)
     audit.add_argument("--commit-sha")
+
+    preview = commands.add_parser(
+        "preview-artifact",
+        help="offline metadata-only validation; does not write files or contact GitHub",
+    )
+    preview.add_argument("--input-root", required=True)
+    preview.add_argument("--request-file", required=True, help="relative to --input-root")
+    preview.add_argument("--payload-file", required=True, help="relative to --input-root")
     return parser
+
+
+def _preview_artifact(args: argparse.Namespace) -> int:
+    root = Path(args.input_root).expanduser()
+    request_path = Path(args.request_file)
+    payload_path = Path(args.payload_file)
+    if not request_path.is_absolute():
+        request_path = root / request_path
+    if not payload_path.is_absolute():
+        payload_path = root / payload_path
+    try:
+        request_raw = _read_regular_file(request_path, root, max_bytes=MAX_REQUEST_BYTES)
+        payload = _read_regular_file(payload_path, root, max_bytes=MAX_PAYLOAD_BYTES)
+        request = _parse_json_object(request_raw, "write request")
+        report = preview_computation_artifact(request, payload)
+    except (CaptureError, MemoryWriteRequestError, OSError, ValueError):
+        print("SFRA_MEMORY_CAPTURE_PREVIEW_FAILED", file=sys.stderr)
+        return 1
+    print(json.dumps(report, ensure_ascii=False, sort_keys=True))
+    return 0
 
 
 def main(argv: list[str] | None = None) -> int:
     args = _parser().parse_args(argv)
+    if args.command == "preview-artifact":
+        return _preview_artifact(args)
     token = os.environ.get("GITHUB_TOKEN", "")
     if not token:
         print("SFRA_MEMORY_CONFIGURATION_ERROR", file=sys.stderr)
