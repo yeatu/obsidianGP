@@ -12,10 +12,14 @@ This package is the first GitHub Git-data adapter for the repository-backed memo
 - Non-force branch advancement. A racing writer cannot overwrite another writer's commit.
 - Hierarchical taxonomy/assignment validation and explicit facet filtering that defaults to confirmed assignments only.
 - Immutable taxonomy proposal and reviewed activation snapshots, with exact parent digests and an append-only transition event history.
+- A read-only exact-commit integrity auditor that verifies ledger continuity, catalogue/object reconciliation, taxonomy lineage and chunk payload hashes.
 - Cross-session interaction restoration and immutable, chunked computation artifacts.
 - Fixed branch/path allowlists and a bounded JSON object size.
 
 ## Store protocol
+
+`MemoryAuditor.audit()` enumerates one pinned `sfra-memory` commit and verifies the complete event sequence and previous-event hash chain, the catalogue/ledger head, schema validity, logical IDs, content-addressed object bytes, taxonomy transitions in event-time order, source bindings and every transcript/artifact chunk. It returns a deterministic summary or fails closed on the first integrity violation. The auditor is read-only.
+
 
 Each object has a logical ID (hash of the record without its ID field) and a physical object hash (hash of the final canonical bytes including that logical ID). The immutable object lives at `memory/v1/objects/sha256/<physical-hash>.json`.
 

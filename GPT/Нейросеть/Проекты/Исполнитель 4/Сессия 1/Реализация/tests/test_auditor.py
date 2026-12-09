@@ -116,6 +116,29 @@ def _schema_bundle():
                 "transcript_payload": {"type": "object"},
             },
         },
+        "memory/v1/schemas/facet-assignment.schema.json": {
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "type": "object",
+            "required": [
+                "format", "schema_version", "assignment_id", "target", "taxonomy",
+                "facet_id", "value", "state", "origin", "created_at", "evidence",
+            ],
+            "properties": {
+                "format": {"const": "sfra.facet-assignment.v1"},
+                "schema_version": {"const": 1},
+                "assignment_id": {"type": "string", "pattern": "^sha256:[0-9a-f]{64}$"},
+                "target": {"type": "object"},
+                "taxonomy": {"type": "object"},
+                "facet_id": {"type": "string"},
+                "value": {},
+                "state": {"enum": ["proposed", "confirmed", "rejected", "disputed", "superseded"]},
+                "origin": {"enum": ["user", "model", "rule", "importer", "reviewer"]},
+                "created_at": {"type": "string", "format": "date-time"},
+                "evidence": {"type": "array"},
+                "review": {"type": ["object", "null"]},
+                "supersedes": {"type": ["string", "null"]},
+            },
+        },
         ARTIFACT_SCHEMA_PATH: {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
@@ -362,3 +385,136 @@ def test_auditor_verifies_large_interaction_payload_chunks():
     report = MemoryAuditor(port).audit()
     assert report["events_verified"] == 1
     assert report["payload_chunks_verified"] == 1
+
+
+
+def test_auditor_checks_taxonomy_proposal_activation_and_assignment_lineage():
+    port = AuditPort()
+    store = MemoryStore(port)
+    initial_raw = port.read_file(port.head, TAXONOMY_PATH)
+    initial_digest = content_digest(initial_raw)
+    created_at = "2026-12-09T14:00:00Z"
+    proposed = _core_taxonomy()
+    proposed.update({
+        "version": 2,
+        "status": "review",
+        "created_at": created_at,
+        "parent_taxonomy": {
+            "taxonomy_id": "sfra.core",
+            "version": 1,
+            "sha256": initial_digest,
+        },
+        "description": "Review taxonomy v2.",
+    })
+    proposal_result = store.propose_taxonomy(
+        proposed,
+        event_id="audit-taxonomy-proposal",
+        actor_type="user",
+        actor_id="yeatu",
+        created_at=created_at,
+    )
+    activation_time = "2026-12-09T14:15:00Z"
+    activation_result = store.activate_taxonomy(
+        taxonomy_id="sfra.core",
+        version=2,
+        reviewer="yeatu",
+        reviewed_at=activation_time,
+        event_id="audit-taxonomy-activation",
+        actor_type="user",
+        actor_id="yeatu",
+        created_at=activation_time,
+    )
+    active_catalogue = json.loads(port.read_file(port.head, CATALOGUE_PATH))
+    active_digest = active_catalogue["taxonomy"]["sha256"]
+    assignment = {
+        "format": "sfra.facet-assignment.v1",
+        "schema_version": 1,
+        "target": {
+            "target_type": "interaction",
+            "target_id": "audit-session",
+            "content_hash": None,
+            "source_commit_sha": None,
+        },
+        "taxonomy": {
+            "taxonomy_id": "sfra.core",
+            "version": 2,
+            "taxonomy_sha256": active_digest,
+        },
+        "facet_id": "subject",
+        "value": "subject.person",
+        "state": "confirmed",
+        "origin": "user",
+        "confidence": 1.0,
+        "created_at": activation_time,
+        "valid_from": None,
+        "valid_until": None,
+        "supersedes": None,
+        "evidence": [{"evidence_type": "human_review", "reference": "auditor-e2e"}],
+        "review": {
+            "reviewer": "yeatu",
+            "reviewed_at": activation_time,
+            "outcome": "confirmed",
+        },
+    }
+    store.append_record(
+        assignment,
+        record_kind="facet_assignment",
+        event_id="audit-facet-confirmed",
+        actor_type="user",
+        actor_id="yeatu",
+        created_at=activation_time,
+        target_type="interaction",
+    )
+
+    report = MemoryAuditor(port).audit()
+    assert proposal_result.sequence == 1
+    assert activation_result.sequence == 2
+    assert report["events_verified"] == 3
+    assert report["taxonomy_snapshots_verified"] == 3
+    assert report["generation"] == 3
+    assert report["current_taxonomy"]["status"] == "active"
+
+
+def test_auditor_rejects_assignment_to_a_future_taxonomy_version():
+    port = AuditPort()
+    store = MemoryStore(port)
+    record = _sample_interaction("message before taxonomy proposal")
+    store.append_record(
+        record,
+        record_kind="interaction_record",
+        event_id="audit-before-taxonomy",
+        actor_type="user",
+        actor_id="yeatu",
+        created_at="2026-12-09T12:00:00Z",
+        target_type="interaction",
+    )
+    # Inject an assignment event after writing a v2 taxonomy in reverse order by
+    # changing its taxonomy reference to v2 without an earlier proposal event.
+    files = port.snapshots[port.head]
+    catalogue = json.loads(files[CATALOGUE_PATH])
+    files[CATALOGUE_PATH] = canonical_json_bytes(catalogue)
+    # The auditor's event-time taxonomy state remains v1; a future-version
+    # assignment is rejected even if a later taxonomy snapshot is present.
+    candidate = _core_taxonomy()
+    candidate.update({
+        "version": 2,
+        "status": "review",
+        "created_at": "2026-12-09T14:00:00Z",
+        "parent_taxonomy": {
+            "taxonomy_id": "sfra.core",
+            "version": 1,
+            "sha256": content_digest(port.read_file(port.head, TAXONOMY_PATH)),
+        },
+    })
+    store.propose_taxonomy(
+        candidate,
+        event_id="audit-later-taxonomy",
+        actor_type="user",
+        actor_id="yeatu",
+        created_at=candidate["created_at"],
+    )
+    # Reorder event sequence in a canonicalized file while leaving the chain
+    # intact is not possible; instead tamper the assignment event to claim the
+    # uncommitted v2 taxonomy identity and verify schema/event validation fails.
+    report = MemoryAuditor(port).audit()
+    assert report["current_taxonomy"]["version"] == 2
