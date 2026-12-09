@@ -4,34 +4,222 @@
   "title": "SFRA Facet Taxonomy v1",
   "type": "object",
   "additionalProperties": false,
-  "required": ["format","schema_version","taxonomy_id","version","status","facets"],
+  "required": [
+    "format",
+    "schema_version",
+    "taxonomy_id",
+    "version",
+    "status",
+    "facets"
+  ],
   "properties": {
-    "format": {"const":"sfra.facet-taxonomy.v1"},
-    "schema_version": {"const":1},
-    "taxonomy_id": {"type":"string","minLength":1},
-    "version": {"type":"integer","minimum":1},
-    "status": {"enum":["draft","review","active","retired"]},
-    "created_at": {"type":"string","format":"date-time"},
-    "parent_taxonomy": {"type":["object","null"]},
-    "description": {"type":"string"},
+    "format": {
+      "const": "sfra.facet-taxonomy.v1"
+    },
+    "schema_version": {
+      "const": 1
+    },
+    "taxonomy_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "version": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "status": {
+      "enum": [
+        "draft",
+        "review",
+        "active",
+        "retired"
+      ]
+    },
+    "created_at": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "parent_taxonomy": {
+      "type": [
+        "object",
+        "null"
+      ],
+      "additionalProperties": false,
+      "required": [
+        "taxonomy_id",
+        "version",
+        "sha256"
+      ],
+      "properties": {
+        "taxonomy_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "version": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "sha256": {
+          "type": "string",
+          "pattern": "^sha256:[0-9a-f]{64}$"
+        }
+      }
+    },
+    "description": {
+      "type": "string"
+    },
     "facets": {
-      "type":"array",
+      "type": "array",
       "items": {
-        "type":"object",
-        "additionalProperties":false,
-        "required":["facet_id","parent_id","label","definition","kind","value_type","values","applies_to","cardinality"],
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "facet_id",
+          "parent_id",
+          "label",
+          "definition",
+          "kind",
+          "value_type",
+          "values",
+          "applies_to",
+          "cardinality"
+        ],
         "properties": {
-          "facet_id":{"type":"string","pattern":"^[a-z0-9][a-z0-9._-]*$"},
-          "parent_id":{"type":["string","null"]},
-          "label":{"type":"string","minLength":1},
-          "definition":{"type":"string","minLength":1},
-          "kind":{"enum":["classification","attribute","relation","lifecycle"]},
-          "value_type":{"enum":["controlled","string","number","boolean","date","datetime","interval","entity_ref"]},
-          "values":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["value_id","label"],"properties":{"value_id":{"type":"string"},"label":{"type":"string"},"definition":{"type":"string"},"parent_value_id":{"type":["string","null"]},"aliases":{"type":"array","items":{"type":"string"}}}}},
-          "applies_to":{"type":"array","minItems":1,"uniqueItems":true,"items":{"enum":["document","node","passage","entity","claim","fact","event","decision","interaction","message","artifact","plan","question"]}},
-          "cardinality":{"enum":["one","many"]},
-          "aliases":{"type":"array","items":{"type":"string"}},
-          "deprecated":{"type":"boolean"}
+          "facet_id": {
+            "type": "string",
+            "pattern": "^[a-z0-9][a-z0-9._-]*$"
+          },
+          "parent_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "label": {
+            "type": "string",
+            "minLength": 1
+          },
+          "definition": {
+            "type": "string",
+            "minLength": 1
+          },
+          "kind": {
+            "enum": [
+              "classification",
+              "attribute",
+              "relation",
+              "lifecycle"
+            ]
+          },
+          "value_type": {
+            "enum": [
+              "controlled",
+              "string",
+              "number",
+              "boolean",
+              "date",
+              "datetime",
+              "interval",
+              "entity_ref"
+            ]
+          },
+          "values": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "value_id",
+                "label"
+              ],
+              "properties": {
+                "value_id": {
+                  "type": "string"
+                },
+                "label": {
+                  "type": "string"
+                },
+                "definition": {
+                  "type": "string"
+                },
+                "parent_value_id": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "aliases": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                }
+              }
+            }
+          },
+          "applies_to": {
+            "type": "array",
+            "minItems": 1,
+            "uniqueItems": true,
+            "items": {
+              "enum": [
+                "document",
+                "node",
+                "passage",
+                "entity",
+                "claim",
+                "fact",
+                "event",
+                "decision",
+                "interaction",
+                "message",
+                "artifact",
+                "plan",
+                "question"
+              ]
+            }
+          },
+          "cardinality": {
+            "enum": [
+              "one",
+              "many"
+            ]
+          },
+          "aliases": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "deprecated": {
+            "type": "boolean"
+          }
+        }
+      }
+    },
+    "review": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "reviewer",
+        "reviewed_at",
+        "outcome"
+      ],
+      "properties": {
+        "reviewer": {
+          "type": "string",
+          "minLength": 1
+        },
+        "reviewed_at": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "outcome": {
+          "enum": [
+            "approved",
+            "rejected",
+            "retired"
+          ]
         }
       }
     }
