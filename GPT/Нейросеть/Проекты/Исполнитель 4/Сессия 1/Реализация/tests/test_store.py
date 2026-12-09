@@ -4,7 +4,9 @@ import pytest
 
 from sfra_memory.canonical import canonical_json_bytes, content_digest
 from sfra_memory.github_gitdata import BranchConflict
+from sfra_memory.reader import MemoryReader
 from sfra_memory.store import IdempotencyConflict, MemoryStore
+from sfra_memory.write_request import process_write_request
 
 
 BRANCH = "sfra-memory"
@@ -363,3 +365,110 @@ def test_large_interaction_transcript_is_chunked_and_restored_losslessly():
 
     restored = MemoryReader(port).restore_session("session-large", commit_sha=result.commit_sha)
     assert restored["records"][0]["entries"] == entries
+
+
+
+def test_interaction_inbox_round_trips_through_store_and_reader(tmp_path):
+    created_at = "2026-12-09T12:30:00Z"
+    session_id = "session-inbox-roundtrip"
+    request_id = "interaction-inbox-roundtrip"
+    entries = [
+        {
+            "entry_id": "message-1",
+            "entry_type": "message",
+            "created_at": created_at,
+            "speaker_id": "owner",
+            "content": "Synthetic inbox round-trip message.",
+            "content_format": "plain_text",
+        },
+        {
+            "entry_id": "decision-1",
+            "entry_type": "decision",
+            "created_at": created_at,
+            "speaker_id": "assistant",
+            "content": "Synthetic round-trip decision.",
+            "content_format": "plain_text",
+        },
+    ]
+    payload = canonical_json_bytes(entries)
+    digest = content_digest(payload)
+
+    inbox_root = tmp_path / "inbox" / "v1"
+    request_dir = inbox_root / "requests"
+    payload_dir = inbox_root / "payloads"
+    request_dir.mkdir(parents=True)
+    payload_dir.mkdir()
+    payload_name = f"{digest.split(':', 1)[1]}.bin"
+    (payload_dir / payload_name).write_bytes(payload)
+
+    record = {
+        "format": "sfra.interaction-record.v1",
+        "schema_version": 1,
+        "session_id": session_id,
+        "sequence": 1,
+        "capture_mode": "full_transcript",
+        "created_at": created_at,
+        "participants": [
+            {"participant_id": "owner", "role": "user"},
+            {"participant_id": "assistant", "role": "assistant"},
+        ],
+        "entries": [],
+        "summary": "Synthetic end-to-end inbox test.",
+        "open_questions": ["Does the restored transcript match the submitted payload?"],
+        "intents": ["Verify inbox, store, reader and idempotent replay."],
+        "state": "open",
+    }
+    request = {
+        "format": "sfra.memory.write-request.v1",
+        "schema_version": 1,
+        "request_id": request_id,
+        "record_kind": "interaction_record",
+        "actor_type": "user",
+        "actor_id": "yeatu",
+        "created_at": created_at,
+        "target_type": "interaction",
+        "record": record,
+        "payload_ref": {
+            "path": f"payloads/{payload_name}",
+            "sha256": digest,
+            "byte_size": len(payload),
+            "media_type": "application/vnd.sfra.interaction-entries+json",
+        },
+    }
+    request_file = request_dir / f"{request_id}.json"
+    request_file.write_text(json.dumps(request), encoding="utf-8")
+
+    port = FakeGitDataPort()
+    store = MemoryStore(port)
+    first = process_write_request(
+        request_file,
+        inbox_root=inbox_root,
+        store=store,
+        authenticated_actor="yeatu",
+    )
+    first_head = port.head
+
+    assert first.sequence == 1
+    assert first.idempotent_replay is False
+    restored = MemoryReader(port).restore_session(session_id, include_transcript=True)
+    assert restored["include_transcript"] is True
+    assert restored["memory_commit_sha"] == first_head
+    assert len(restored["records"]) == 1
+    restored_record = restored["records"][0]
+    assert restored_record["summary"] == record["summary"]
+    assert restored_record["open_questions"] == record["open_questions"]
+    assert restored_record["entries"] == entries
+    assert restored_record["decisions"] == [
+        {"entry_id": "decision-1", "content": "Synthetic round-trip decision."}
+    ]
+
+    replay = process_write_request(
+        request_file,
+        inbox_root=inbox_root,
+        store=store,
+        authenticated_actor="yeatu",
+    )
+    assert replay.idempotent_replay is True
+    assert replay.commit_sha == first_head
+    assert port.head == first_head
+    assert port.commits == 1
