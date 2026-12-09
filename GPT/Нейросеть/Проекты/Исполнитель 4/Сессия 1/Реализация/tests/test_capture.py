@@ -255,3 +255,78 @@ def test_b1_context_pack_adapter_rejects_missing_validator():
             source_binding=_source_binding(), producer_version="1.0.0",
             validate_context_pack=None,
         )
+import hashlib
+import json
+
+from sfra_memory.capture import (
+    CaptureError,
+    build_computation_artifact_request,
+    preview_computation_artifact,
+    write_computation_artifact_to_inbox,
+)
+
+
+def _binding():
+    return {
+        "repository": "yeatu/obsidianGP",
+        "branch": "main",
+        "commit_sha": "a" * 40,
+        "scope": "ГП/",
+        "snapshot_id": "sha256:" + "b" * 64,
+    }
+
+
+def test_preview_reports_identity_and_provenance_but_not_payload_contents():
+    payload = b'{"raw_text":"synthetic private fixture text"}'
+    request = build_computation_artifact_request(
+        request_id="preview-test-001",
+        artifact_kind="retrieval_result",
+        source_binding=_binding(),
+        producer={"component": "E2", "version": "0.1.0"},
+        payload_bytes=payload,
+        media_type="application/json",
+        created_at="2026-12-09T17:30:00Z",
+    )
+
+    report = preview_computation_artifact(request, payload)
+
+    assert report["format"] == "sfra.memory.capture-preview.v1"
+    assert report["request_id"] == "preview-test-001"
+    assert report["artifact_kind"] == "retrieval_result"
+    assert report["source_binding"]["snapshot_id"] == "sha256:" + "b" * 64
+    assert report["payload"]["sha256"] == "sha256:" + hashlib.sha256(payload).hexdigest()
+    assert report["payload"]["byte_size"] == len(payload)
+    assert report["write_performed"] is False
+    assert report["inbox_modified"] is False
+    assert report["network_accessed"] is False
+    encoded = json.dumps(report)
+    assert "synthetic private fixture text" not in encoded
+    assert "raw_text" not in encoded
+
+
+def test_preview_rejects_payload_digest_mismatch():
+    payload = b"original bytes"
+    request = build_computation_artifact_request(
+        request_id="preview-mismatch",
+        artifact_kind="other",
+        source_binding=_binding(),
+        producer={"component": "fixture", "version": "1"},
+        payload_bytes=payload,
+        media_type="application/octet-stream",
+    )
+    with pytest.raises(CaptureError, match="payload bytes"):
+        preview_computation_artifact(request, b"tampered bytes")
+
+
+def test_preview_rejects_high_confidence_secret_material():
+    payload = b"-----BEGIN PRIVATE KEY-----"
+    request = build_computation_artifact_request(
+        request_id="preview-secret",
+        artifact_kind="other",
+        source_binding=_binding(),
+        producer={"component": "fixture", "version": "1"},
+        payload_bytes=payload,
+        media_type="application/octet-stream",
+    )
+    with pytest.raises(CaptureError, match="validation"):
+        preview_computation_artifact(request, payload)
