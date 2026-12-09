@@ -165,7 +165,8 @@ def test_facet_review_queue_pins_commit_and_redacts_source_and_evidence(monkeypa
     assert report["assignment_evidence_included"] is False
     assert report["source_paths_included"] is False
     assert report["node_ids_included"] is False
-    assert report["raw_target_ids_included"] is False
+    assert report["stable_target_ids_included"] is True
+    assert report["opaque_target_ids_included"] is False
     assert report["reviewer_details_included"] is False
 
     assert observed["branch"] == "sfra-memory"
