@@ -583,3 +583,97 @@ def test_query_artifacts_rejects_invalid_filters():
         reader.query_artifacts(interaction_ref="not-a-hash")
     with pytest.raises(ValueError, match="limit"):
         reader.query_artifacts(limit=True)
+
+
+
+def test_computation_artifact_inbox_round_trips_to_provenance_query(tmp_path):
+    created_at = "2026-12-09T15:45:00Z"
+    request_id = "b1-context-pack-inbox-e2e"
+    source_commit = "a" * 40
+    snapshot_id = "sha256:" + "b" * 64
+    interaction_ref = "sha256:" + "c" * 64
+    node_id = "node:synthetic/context-pack-target"
+    payload = canonical_json_bytes({
+        "fixture": "synthetic-b1-context-pack",
+        "schema_version": "sfra.context_pack.v1",
+        "query": "synthetic provenance round trip",
+        "included_node_ids": [node_id],
+    })
+    digest = content_digest(payload)
+
+    inbox_root = tmp_path / "inbox" / "v1"
+    request_dir = inbox_root / "requests"
+    payload_dir = inbox_root / "payloads"
+    request_dir.mkdir(parents=True)
+    payload_dir.mkdir()
+    payload_name = f"{digest.split(':', 1)[1]}.bin"
+    (payload_dir / payload_name).write_bytes(payload)
+
+    record = {
+        "format": "sfra.computation-artifact.v1",
+        "schema_version": 1,
+        "artifact_kind": "b1_context_pack",
+        "created_at": created_at,
+        "source_binding": {
+            "repository": "yeatu/obsidianGP",
+            "branch": "main",
+            "commit_sha": source_commit,
+            "scope": "ГП/",
+            "snapshot_id": snapshot_id,
+        },
+        "producer": {
+            "component": "B1",
+            "version": "1.0.0",
+            "configuration_sha256": "sha256:" + "d" * 64,
+        },
+        "payload": {"media_type": "application/json"},
+        "node_refs": [
+            {"node_id": node_id, "content_hash": "sha256:" + "e" * 64, "role": "included"}
+        ],
+        "interaction_refs": [interaction_ref],
+    }
+    request = {
+        "format": "sfra.memory.write-request.v1",
+        "schema_version": 1,
+        "request_id": request_id,
+        "record_kind": "computation_artifact",
+        "actor_type": "assistant",
+        "actor_id": "assistant",
+        "created_at": created_at,
+        "target_type": "artifact",
+        "record": record,
+        "payload_ref": {
+            "path": f"payloads/{payload_name}",
+            "sha256": digest,
+            "byte_size": len(payload),
+            "media_type": "application/json",
+        },
+    }
+    request_file = request_dir / f"{request_id}.json"
+    request_file.write_text(json.dumps(request), encoding="utf-8")
+
+    port = FakeGitDataPort()
+    store = MemoryStore(port)
+    result = process_write_request(
+        request_file,
+        inbox_root=inbox_root,
+        store=store,
+        authenticated_actor="yeatu",
+    )
+    reader = MemoryReader(port)
+    matches = reader.query_artifacts(
+        artifact_kind="b1_context_pack",
+        source_commit_sha=source_commit,
+        snapshot_id=snapshot_id,
+        producer_component="B1",
+        node_id=node_id,
+        interaction_ref=interaction_ref,
+        commit_sha=result.commit_sha,
+    )
+
+    assert len(matches) == 1
+    assert matches[0]["object_sha256"] == result.object_sha256
+    assert reader.load_artifact_payload(
+        result.object_sha256,
+        commit_sha=result.commit_sha,
+    ) == payload
