@@ -255,8 +255,6 @@ def test_b1_context_pack_adapter_rejects_missing_validator():
             source_binding=_source_binding(), producer_version="1.0.0",
             validate_context_pack=None,
         )
-from __future__ import annotations
-
 import hashlib
 import json
 
