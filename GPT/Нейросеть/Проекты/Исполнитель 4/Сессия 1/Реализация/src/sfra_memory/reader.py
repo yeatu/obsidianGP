@@ -576,8 +576,46 @@ class MemoryReader:
         if len(set(digests)) != len(digests):
             raise MemoryReadError("catalogue computation_artifacts contains duplicate references")
 
+        has_facet_filter = bool(required_facets or exclude)
+
+        def matches_base_filters(
+            record: Mapping[str, Any],
+            node_refs: list[Mapping[str, Any]],
+            interaction_refs: list[str],
+        ) -> bool:
+            source = record["source_binding"]
+            producer = record["producer"]
+            if artifact_kind is not None and record["artifact_kind"] != artifact_kind:
+                return False
+            if source_commit_sha is not None and source.get("commit_sha") != source_commit_sha:
+                return False
+            if source_repository is not None and source.get("repository") != source_repository:
+                return False
+            if source_branch is not None and source.get("branch") != source_branch:
+                return False
+            if source_scope is not None and source.get("scope") != source_scope:
+                return False
+            if snapshot_id is not None and source.get("snapshot_id") != snapshot_id:
+                return False
+            if producer_component is not None and producer.get("component") != producer_component:
+                return False
+            if producer_version is not None and producer.get("version") != producer_version:
+                return False
+            if node_id is not None and not any(item.get("node_id") == node_id for item in node_refs):
+                return False
+            if node_content_hash is not None and not any(
+                item.get("content_hash") == node_content_hash for item in node_refs
+            ):
+                return False
+            if node_role is not None and not any(item.get("role") == node_role for item in node_refs):
+                return False
+            if interaction_ref is not None and interaction_ref not in interaction_refs:
+                return False
+            return True
+
         artifacts_by_id: dict[str, dict[str, Any]] = {}
         ordered: list[dict[str, Any]] = []
+        candidates: list[dict[str, Any]] = []
         for digest in reversed(digests):
             record = self._load_object(head, digest)
             if record.get("format") != "sfra.computation-artifact.v1":
@@ -627,10 +665,18 @@ class MemoryReader:
                 raise MemoryReadError("computation artifact interaction_refs are malformed")
 
             artifact = {"object_sha256": digest, "record": record}
+            if not has_facet_filter:
+                if matches_base_filters(record, node_refs, interaction_refs):
+                    candidates.append(artifact)
+                    if len(candidates) >= limit:
+                        break
+                continue
             artifacts_by_id[artifact_id] = artifact
             ordered.append(artifact)
 
-        has_facet_filter = bool(required_facets or exclude)
+        if not has_facet_filter:
+            return candidates
+
         assignments_by_artifact: dict[str, list[dict[str, Any]]] = {}
         taxonomy = None
         if has_facet_filter:
@@ -660,47 +706,18 @@ class MemoryReader:
                     raise MemoryReadError("artifact facet assignment target does not match its artifact")
                 assignments_by_artifact.setdefault(target_id, []).append(assignment)
 
-        candidates: list[dict[str, Any]] = []
         for artifact in ordered:
             record = artifact["record"]
-            source = record["source_binding"]
-            producer = record["producer"]
-            if artifact_kind is not None and record["artifact_kind"] != artifact_kind:
-                continue
-            if source_commit_sha is not None and source.get("commit_sha") != source_commit_sha:
-                continue
-            if source_repository is not None and source.get("repository") != source_repository:
-                continue
-            if source_branch is not None and source.get("branch") != source_branch:
-                continue
-            if source_scope is not None and source.get("scope") != source_scope:
-                continue
-            if snapshot_id is not None and source.get("snapshot_id") != snapshot_id:
-                continue
-            if producer_component is not None and producer.get("component") != producer_component:
-                continue
-            if producer_version is not None and producer.get("version") != producer_version:
-                continue
-
-            refs = record.get("node_refs", [])
-            if node_id is not None and not any(item.get("node_id") == node_id for item in refs):
-                continue
-            if node_content_hash is not None and not any(
-                item.get("content_hash") == node_content_hash for item in refs
+            if not matches_base_filters(
+                record,
+                record.get("node_refs", []),
+                record.get("interaction_refs", []),
             ):
                 continue
-            if node_role is not None and not any(item.get("role") == node_role for item in refs):
-                continue
-            if interaction_ref is not None and interaction_ref not in record.get("interaction_refs", []):
-                continue
-
-            if has_facet_filter:
-                candidates.append({
-                    **artifact,
-                    "facet_assignments": assignments_by_artifact.get(record["artifact_id"], []),
-                })
-            else:
-                candidates.append(artifact)
+            candidates.append({
+                **artifact,
+                "facet_assignments": assignments_by_artifact.get(record["artifact_id"], []),
+            })
 
         if has_facet_filter:
             try:
