@@ -457,3 +457,184 @@ def test_e2_hit_and_explicit_scope_reads_do_not_inflate_fallback_rate():
     assert reader.dependency_source_reads == 0
     assert runner._fallback_rate(reader.dependency_source_reads, 2) == 0.0
 
+
+
+def test_gq015_e1_derived_runtime_reaches_b1_dependency_resolver(tmp_path):
+    from sfra_context_builder import ContextBuilder, TiktokenCounter, parse_search_request
+    from sfra_context_integrations.pipeline import ContextIntegrationPipeline
+    from sfra_context_integrations.search_adapter import E2SearchAdapter
+    from sfra_context_integrations.snapshot import bind_pinned_snapshot
+    from sfra_context_integrations.source_reader import E1SourceReader
+    from sfra_search.runtime import search_structural_database
+
+    corpus, _ = runner.validate_corpus(
+        runner.CORPUS_DIR / "corpus.v1.json",
+        runner.CORPUS_DIR / "gold-case.schema.json",
+    )
+    case = next(item for item in corpus["cases"] if item["id"] == "gq-015-unresolved-dependency")
+    fixture = runner._create_disposable_repositories(corpus, tmp_path)
+    e1 = fixture["e1"]
+    pinned = bind_pinned_snapshot(
+        sidecar_root=fixture["sidecar_root"],
+        vault_git_root=fixture["vault_git"],
+        vault_root=fixture["vault_root"],
+        state_verifier=e1.verify_state_directory,
+        expected_repository="yeatu/obsidianGP",
+        expected_sidecar_branch="sfra-state",
+    )
+    launch_id = fixture["gold_to_e1"]["launch_z9"]
+    valve_id = fixture["gold_to_e1"]["valve_k2"]
+    sensor_id = fixture["gold_to_e1"]["sensor_d5"]
+
+    raw_runtime = search_structural_database(
+        fixture["database_path"],
+        case["query"],
+        entities=(),
+        limit=100,
+        entity_config=None,
+    )
+    raw_hit_ids = {
+        item["node_id"] for item in raw_runtime["search"]["results"]
+    }
+    reverse_map = {
+        e1_id: gold_id for gold_id, e1_id in fixture["gold_to_e1"].items()
+    }
+    raw_hit_gold_ids = sorted(reverse_map.get(item, "unmapped") for item in raw_hit_ids)
+
+    from sfra_search.structural import load_current_nodes
+    current_nodes, _ = load_current_nodes(fixture["database_path"])
+    current_by_id = {item["node_id"]: item for item in current_nodes}
+    dependency_node_state = {
+        gold_id: (
+            {
+                "present": True,
+                "node_type": current_by_id[e1_id]["node_type"],
+                "parent_node_id": current_by_id[e1_id]["parent_node_id"],
+                "heading_path": current_by_id[e1_id]["heading_path"],
+                "content_hash_matches": current_by_id[e1_id]["content_hash"] == next(
+                    item["content_hash"]
+                    for document in corpus["documents"]
+                    for item in document["nodes"]
+                    if item["node_id"] == gold_id
+                ),
+            }
+            if e1_id in current_by_id
+            else {"present": False}
+        )
+        for gold_id, e1_id in (
+            ("launch_z9", launch_id),
+            ("valve_k2", valve_id),
+            ("sensor_d5", sensor_id),
+        )
+    }
+    single_term_hits = {}
+    for label, single_term_query in (
+        ("launch_lexical", "запуск"),
+        ("sensor_lexical", "датчик"),
+        ("z9_numeric", "Z-9"),
+        ("d5_numeric", "D-5"),
+    ):
+        envelope = search_structural_database(
+            fixture["database_path"],
+            single_term_query,
+            entities=(),
+            limit=100,
+            entity_config=None,
+        )
+        single_term_hits[label] = sorted(
+            reverse_map.get(item["node_id"], "unmapped")
+            for item in envelope["search"]["results"]
+        )
+
+    from sfra_search.normalize import extract_numbers
+    chain_heading = ["Цепочка допуска"]
+    chain_node_summaries = []
+    for item in current_nodes:
+        if item["source_path"] != "synthetic/dependencies/chain.md":
+            continue
+        numbers = sorted({
+            key for key, _, _, _ in extract_numbers(item["raw_text"])
+            if key in {"9", "5"}
+        })
+        if item["heading_path"] == chain_heading or numbers:
+            chain_node_summaries.append({
+                "gold_id": reverse_map.get(item["node_id"], "unmapped"),
+                "node_type": item["node_type"],
+                "parent_present": item["parent_node_id"] is not None,
+                "heading_path": item["heading_path"],
+                "number_keys": numbers,
+                "has_launch_term": "запуск" in item["raw_text"].casefold(),
+                "has_sensor_term": "датчик" in item["raw_text"].casefold(),
+            })
+    raw_hit_summaries = [
+        {
+            "gold_id": reverse_map.get(node_id, "unmapped"),
+            "node_type": current_by_id[node_id]["node_type"],
+            "heading_path": current_by_id[node_id]["heading_path"],
+            "parent_present": current_by_id[node_id]["parent_node_id"] is not None,
+            "number_keys": sorted({
+                key for key, _, _, _ in extract_numbers(current_by_id[node_id]["raw_text"])
+                if key in {"9", "5"}
+            }),
+        }
+        for node_id in sorted(raw_hit_ids)
+        if node_id in current_by_id
+    ]
+    assert launch_id in raw_hit_ids, (
+        "E1-derived E2 runtime omitted the mapped dependency root; "
+        f"raw_hit_gold_ids={raw_hit_gold_ids}, "
+        f"dependency_node_state={dependency_node_state}, "
+        f"single_term_hits={single_term_hits}, "
+        f"chain_node_summaries={chain_node_summaries}, "
+        f"raw_hit_summaries={raw_hit_summaries}"
+    )
+
+    counter = TiktokenCounter("o200k_base")
+    counted_api = runner.CountingSourceAPI(e1)
+    source_reader = runner.CountingSourceReader(E1SourceReader(counted_api, pinned, counter))
+    adapter = E2SearchAdapter(
+        pinned,
+        source_reader,
+        search_call=search_structural_database,
+        search_limit=100,
+    )
+    resolver = runner.ScenarioResolver(source_reader, {sensor_id})
+    pipeline = ContextIntegrationPipeline(
+        pinned_snapshot=pinned,
+        search_adapter=adapter,
+        context_builder=ContextBuilder(counter),
+        source_reader=source_reader,
+        dependency_resolver=resolver,
+    )
+
+    counted_api.reset()
+    source_reader.reset()
+    result = pipeline.run(parse_search_request({
+        "query": case["query"],
+        "budget_tokens": 10000,
+    }))
+    accepted_ids = {item.node_id for item in result.search.batch.candidates}
+    diagnostic_codes = [
+        item.get("code") for item in result.search.diagnostics
+    ]
+
+    assert launch_id in accepted_ids, (
+        "E3 rejected the E1-derived E2 locator before B1; "
+        f"raw_hit_ids={sorted(raw_hit_ids)}, "
+        f"accepted_candidate_ids={sorted(accepted_ids)}, "
+        f"diagnostic_codes={diagnostic_codes}"
+    )
+    launch = next(item for item in result.search.batch.candidates if item.node_id == launch_id)
+    assert launch.required_with == (valve_id,)
+
+    assert source_reader.dependency_resolutions > 0
+    assert source_reader.dependency_source_reads > 0
+    assert result.context_pack["status"] == "partial"
+    assert any(
+        item.get("reason") == "unresolved_required_dependency"
+        for item in result.context_pack.get("Deferred", [])
+    )
+    assert any(
+        item.get("code") == "unresolved_required_dependency"
+        for item in result.context_pack.get("Diagnostics", [])
+    )
