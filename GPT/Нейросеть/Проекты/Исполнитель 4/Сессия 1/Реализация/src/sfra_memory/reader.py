@@ -492,7 +492,9 @@ class MemoryReader:
         snapshot ID filter the source revision captured by each artifact.
         Payload bytes remain separate and must be loaded with load_artifact_payload().
         """
-        if artifact_kind is not None and artifact_kind not in _ARTIFACT_KINDS:
+        if artifact_kind is not None and (
+            not isinstance(artifact_kind, str) or artifact_kind not in _ARTIFACT_KINDS
+        ):
             raise ValueError("artifact_kind is not a supported computation artifact kind")
         if source_commit_sha is not None and (
             not isinstance(source_commit_sha, str)
@@ -533,7 +535,7 @@ class MemoryReader:
             kind = record.get("artifact_kind")
             source = record.get("source_binding")
             producer = record.get("producer")
-            if kind not in _ARTIFACT_KINDS or not isinstance(source, Mapping) or not isinstance(producer, Mapping):
+            if not isinstance(kind, str) or kind not in _ARTIFACT_KINDS or not isinstance(source, Mapping) or not isinstance(producer, Mapping):
                 raise MemoryReadError("computation artifact metadata is malformed")
 
             if artifact_kind is not None and kind != artifact_kind:
