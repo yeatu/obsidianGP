@@ -8,7 +8,8 @@ The owner has approved the following operating decisions (recorded in [Issue #14
 
 | Parameter | Approved value |
 |---|---|
-| Initial monitored pilot intake | No manual 10-requests/day cap |\n| Expected steady-state daily demand | Not numerically specified |
+| Initial monitored pilot intake | No manual 10-requests/day cap |
+| Expected steady-state daily demand | Not numerically specified |
 | Active indexing workers | Maximum 2 |
 | Pending queue | `queue: max`; up to 100 pending per concurrency group |
 | Latency objective | p95 ≤5 minutes after worker admission; not yet a measured SLA |
@@ -59,6 +60,8 @@ The repository variable is intentionally not created or set. Therefore the prese
 The owner authorization for the dormant workflow definition is recorded in Issue #483. Enabling it still requires the independent verifier review, exact-head synthetic acceptance, operational acceptance, and the current cloud data-plane decision. The completed W1 package and historical Issue #227 evidence remain preserved; the worker remains dormant.
 
 The body must contain the exact sfra.issue.v1 request envelope accepted by V2.2. The handler binds the immutable event body digest, then the worker rereads the Issue through the GitHub API and compares its current body with the first-seen digest before invoking either application port. A response is written as a comment on that same synthetic request Issue.
+
+## Delivery and recovery
 
 Delivery is at-least-once for service execution, not exactly-once. Per-Issue concurrency serializes active runs; a deterministic two-slot admission map caps active indexing workers at two. The worker opts into `queue: max`, allowing up to 100 pending runs in each Issue group and each slot group; once a group bound is reached, additional queued runs are rejected by GitHub. This is a bounded Actions queue, not durable application storage. A crash after a read-only application call but before the terminal comment can cause the application call to repeat. A bot-authored terminal marker suppresses later duplicate deliveries as best-effort deduplication.
 
