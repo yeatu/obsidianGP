@@ -446,7 +446,7 @@ def test_auditor_checks_taxonomy_proposal_activation_and_assignment_lineage():
     )
     active_catalogue = json.loads(port.read_file(port.head, CATALOGUE_PATH))
     active_digest = active_catalogue["taxonomy"]["sha256"]
-    assignment = {
+    proposed_assignment = {
         "format": "sfra.facet-assignment.v1",
         "schema_version": 1,
         "target": {
@@ -462,13 +462,31 @@ def test_auditor_checks_taxonomy_proposal_activation_and_assignment_lineage():
         },
         "facet_id": "subject",
         "value": "subject.person",
-        "state": "confirmed",
-        "origin": "user",
-        "confidence": 1.0,
+        "state": "proposed",
+        "origin": "rule",
+        "confidence": 0.9,
         "created_at": activation_time,
         "valid_from": None,
         "valid_until": None,
         "supersedes": None,
+        "evidence": [{"evidence_type": "rule", "reference": "auditor-e2e"}],
+        "review": None,
+    }
+    facet_proposal = store.append_record(
+        proposed_assignment,
+        record_kind="facet_assignment",
+        event_id="audit-facet-proposed",
+        actor_type="system",
+        actor_id="sfra-tool",
+        created_at=activation_time,
+        target_type="interaction",
+    )
+    assignment = {
+        **proposed_assignment,
+        "state": "confirmed",
+        "origin": "reviewer",
+        "confidence": 1.0,
+        "supersedes": facet_proposal.logical_id,
         "evidence": [{"evidence_type": "human_review", "reference": "auditor-e2e"}],
         "review": {
             "reviewer": "yeatu",
@@ -489,9 +507,10 @@ def test_auditor_checks_taxonomy_proposal_activation_and_assignment_lineage():
     report = MemoryAuditor(port).audit()
     assert proposal_result.sequence == 1
     assert activation_result.sequence == 2
-    assert report["events_verified"] == 3
+    assert facet_proposal.sequence == 3
+    assert report["events_verified"] == 4
     assert report["taxonomy_snapshots_verified"] == 3
-    assert report["generation"] == 3
+    assert report["generation"] == 4
     assert report["current_taxonomy"]["status"] == "active"
 
 
