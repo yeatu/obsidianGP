@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import json
 import re
+import time
 from collections import OrderedDict
 from typing import Any, Mapping
 from urllib.error import HTTPError, URLError
@@ -17,6 +18,8 @@ _SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 _REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 MAX_RESPONSE_BYTES = 16 * 1024 * 1024
 MAX_BLOB_BYTES = 512 * 1024
+_MAX_GET_ATTEMPTS = 3
+_RETRYABLE_GET_STATUS = frozenset({429, 500, 502, 503, 504})
 
 
 class GitDataError(RuntimeError):
@@ -56,32 +59,48 @@ class GitHubGitDataPort:
 
     def _request(self, method: str, route: str, payload: Mapping[str, Any] | None = None) -> dict[str, Any]:
         body = None if payload is None else json.dumps(payload, separators=(",", ":")).encode("utf-8")
-        request = Request(
-            self.api_url + route,
-            data=body,
-            method=method,
-            headers={
-                "Accept": "application/vnd.github+json",
-                "Authorization": f"Bearer {self._token}",
-                "X-GitHub-Api-Version": "2022-11-28",
-                "Content-Type": "application/json",
-                "User-Agent": "sfra-memory/0.1",
-            },
-        )
-        try:
-            with urlopen(request, timeout=self.timeout) as response:
-                raw = response.read(MAX_RESPONSE_BYTES + 1)
-                if len(raw) > MAX_RESPONSE_BYTES:
-                    raise GitDataError("GitHub response exceeded the configured size limit")
-        except HTTPError as exc:
-            if method == "PATCH" and exc.code in {409, 422}:
-                raise BranchConflict("memory branch ref update was not a fast-forward") from None
-            raise GitDataError(f"GitHub Git-data request failed with HTTP {exc.code}") from None
-        except (URLError, TimeoutError, OSError) as exc:
-            raise GitDataError("GitHub Git-data request failed or timed out") from None
+        attempts = _MAX_GET_ATTEMPTS if method == "GET" else 1
+        raw: bytes | None = None
+        for attempt in range(attempts):
+            request = Request(
+                self.api_url + route,
+                data=body,
+                method=method,
+                headers={
+                    "Accept": "application/vnd.github+json",
+                    "Authorization": f"Bearer {self._token}",
+                    "X-GitHub-Api-Version": "2022-11-28",
+                    "Content-Type": "application/json",
+                    "User-Agent": "sfra-memory/0.1",
+                },
+            )
+            try:
+                with urlopen(request, timeout=self.timeout) as response:
+                    raw = response.read(MAX_RESPONSE_BYTES + 1)
+                    if len(raw) > MAX_RESPONSE_BYTES:
+                        raise GitDataError("GitHub response exceeded the configured size limit")
+                break
+            except HTTPError as exc:
+                if method == "PATCH" and exc.code in {409, 422}:
+                    raise BranchConflict("memory branch ref update was not a fast-forward") from None
+                if (
+                    method == "GET"
+                    and exc.code in _RETRYABLE_GET_STATUS
+                    and attempt + 1 < attempts
+                ):
+                    time.sleep(0.2 * (2 ** attempt))
+                    continue
+                raise GitDataError(f"GitHub Git-data request failed with HTTP {exc.code}") from None
+            except (URLError, TimeoutError, OSError):
+                if method == "GET" and attempt + 1 < attempts:
+                    time.sleep(0.2 * (2 ** attempt))
+                    continue
+                raise GitDataError("GitHub Git-data request failed or timed out") from None
+        if raw is None:
+            raise GitDataError("GitHub Git-data request returned no response")
         try:
             value = json.loads(raw.decode("utf-8"))
-        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        except (UnicodeDecodeError, json.JSONDecodeError):
             raise GitDataError("GitHub returned an invalid JSON response") from None
         if not isinstance(value, dict):
             raise GitDataError("GitHub returned an unexpected response shape")
