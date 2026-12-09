@@ -1,0 +1,43 @@
+{
+  "format": "sfra.memory.write-request.v1",
+  "schema_version": 1,
+  "request_id": "10-unified-query-lifecycle-knowledge-20261209",
+  "record_kind": "facet_assignment",
+  "actor_type": "system",
+  "actor_id": "synthetic-test",
+  "created_at": "2026-12-09T19:50:00Z",
+  "target_type": "node",
+  "record": {
+    "format": "sfra.facet-assignment.v1",
+    "schema_version": 1,
+    "target": {
+      "target_type": "node",
+      "target_id": "node_sfra_synthetic_knowledge_fixture_20261209",
+      "content_hash": "sha256:67e5973ae7b5c5a62fc4c0c87b36da9565b480245e6053b8110fa4a11b04b143",
+      "source_commit_sha": "9b6e2f5660f9f6369df11abed295a2dfe7884225"
+    },
+    "taxonomy": {
+      "taxonomy_id": "sfra.core",
+      "version": 2,
+      "taxonomy_sha256": "sha256:f275014260a651a6e36b2ce3e08ddb23fcef41191114c9b7f992cc1aabf85ac4"
+    },
+    "facet_id": "lifecycle",
+    "value": "lifecycle.under_review",
+    "state": "proposed",
+    "origin": "rule",
+    "confidence": 0.99,
+    "created_at": "2026-12-09T19:50:00Z",
+    "valid_from": null,
+    "valid_until": null,
+    "supersedes": null,
+    "evidence": [
+      {
+        "evidence_type": "rule",
+        "reference": "sfra.synthetic-unified-query-e2e-v1",
+        "note": "Synthetic-only cross-family query fixture; proposed for retrieval verification, not a review decision."
+      }
+    ],
+    "review": null,
+    "assignment_id": "sha256:2e55f8c5b352cfcc0d1696f7b80014f04e223ed6059de7ef915826b22bb2927c"
+  }
+}

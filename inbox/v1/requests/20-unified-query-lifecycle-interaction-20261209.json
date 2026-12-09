@@ -1,0 +1,41 @@
+{
+  "format": "sfra.memory.write-request.v1",
+  "schema_version": 1,
+  "request_id": "20-unified-query-lifecycle-interaction-20261209",
+  "record_kind": "facet_assignment",
+  "actor_type": "system",
+  "actor_id": "synthetic-test",
+  "created_at": "2026-12-09T19:50:00Z",
+  "target_type": "interaction",
+  "record": {
+    "format": "sfra.facet-assignment.v1",
+    "schema_version": 1,
+    "target": {
+      "target_type": "interaction",
+      "target_id": "sha256:bb3ad6380b2fe2d00bbb048bd2a52f524ee986cec7eb81005c7d00ba54b62026"
+    },
+    "taxonomy": {
+      "taxonomy_id": "sfra.core",
+      "version": 2,
+      "taxonomy_sha256": "sha256:f275014260a651a6e36b2ce3e08ddb23fcef41191114c9b7f992cc1aabf85ac4"
+    },
+    "facet_id": "lifecycle",
+    "value": "lifecycle.under_review",
+    "state": "proposed",
+    "origin": "rule",
+    "confidence": 0.99,
+    "created_at": "2026-12-09T19:50:00Z",
+    "valid_from": null,
+    "valid_until": null,
+    "supersedes": null,
+    "evidence": [
+      {
+        "evidence_type": "rule",
+        "reference": "sfra.synthetic-unified-query-e2e-v1",
+        "note": "Synthetic-only cross-family query fixture; proposed for retrieval verification, not a review decision."
+      }
+    ],
+    "review": null,
+    "assignment_id": "sha256:786b9f82e994924297e338e1918cc88f7625123f082e311331fbf59c2517d283"
+  }
+}
