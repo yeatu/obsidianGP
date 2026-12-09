@@ -187,3 +187,20 @@ A dedicated read-only GitHub Actions workflow audits each push to `sfra-memory` 
 python -m pip install -e ".[test]"
 pytest -q
 ```
+
+
+### Read-only computation artifact query CLI
+
+Query the current memory catalogue without exposing payload bytes, source paths, node IDs or facet evidence. The command resolves the `sfra-memory` branch once and passes that exact commit SHA to every Reader operation:
+
+```bash
+GITHUB_TOKEN=... python -m sfra_memory.cli query-artifacts \\
+  --artifact-kind b1_context_pack \\
+  --source-commit-sha <source-commit-sha> \\
+  --producer-component B1 \\
+  --facet '{"facet_id":"artifact.kind","value":"artifact.kind.b1_context_pack"}' \\
+  --mode all \\
+  --include-descendants
+```
+
+Repeat `--facet` and `--exclude-facet` to combine required and excluded labels. Repeat `--state` to select facet states; the default is `confirmed`. Reading `proposed` assignments requires an explicit facet filter. The output is a metadata-only projection containing artifact identities, source repository/branch/revision, producer, payload digest/size, reference counts and facet labels. It omits payload content, source paths, Node IDs, interaction references and assignment evidence. The command requires a GitHub token with read access and has no write path.
