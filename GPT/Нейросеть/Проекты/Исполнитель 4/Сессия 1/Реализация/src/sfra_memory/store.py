@@ -248,12 +248,25 @@ class MemoryStore:
         if observed is None or content_digest(observed) != digest:
             raise MemoryStoreError("existing taxonomy event points to a missing or changed snapshot")
         taxonomy = self._json_object(observed, "existing taxonomy snapshot")
+        expected_status = "review" if event_type == "facet_taxonomy_proposed" else "active"
         if (
             taxonomy.get("taxonomy_id") != taxonomy_id
             or taxonomy.get("version") != version
-            or taxonomy.get("status") != metadata.get("status")
+            or taxonomy.get("status") != expected_status
+            or metadata.get("status") != expected_status
         ):
             raise MemoryStoreError("existing taxonomy snapshot does not match its event")
+        if event_type == "facet_taxonomy_proposed":
+            if taxonomy.get("review") is not None:
+                raise MemoryStoreError("proposed taxonomy unexpectedly contains a review decision")
+        else:
+            review = taxonomy.get("review")
+            if not isinstance(review, Mapping) or (
+                review.get("reviewer") != metadata.get("reviewer")
+                or review.get("reviewed_at") != metadata.get("reviewed_at")
+                or review.get("outcome") != "approved"
+            ):
+                raise MemoryStoreError("activated taxonomy review does not match its event")
         return AppendResult(
             branch=MEMORY_BRANCH,
             commit_sha=head,
@@ -432,6 +445,10 @@ class MemoryStore:
                 current_ref = self._taxonomy_ref(catalogue)
                 current_taxonomy = self._read_current_taxonomy(head, current_ref)
                 parent_ref = candidate.get("parent_taxonomy")
+                current_taxonomy_bytes = self.port.read_file(head, current_ref["path"])
+                if current_taxonomy_bytes is None:
+                    raise MemoryStoreError("current taxonomy snapshot is missing")
+                current_taxonomy_digest = content_digest(current_taxonomy_bytes)
                 if (
                     candidate.get("taxonomy_id") != current_ref["taxonomy_id"]
                     or version != current_ref["version"] + 1
@@ -439,7 +456,7 @@ class MemoryStore:
                     or not isinstance(parent_ref, Mapping)
                     or parent_ref.get("taxonomy_id") != current_ref["taxonomy_id"]
                     or parent_ref.get("version") != current_ref["version"]
-                    or parent_ref.get("sha256") != current_ref.get("sha256")
+                    or parent_ref.get("sha256") != current_taxonomy_digest
                 ):
                     raise MemoryStoreError("taxonomy proposal must extend the exact current taxonomy snapshot by one version")
                 return self._commit_taxonomy_transition(
@@ -481,6 +498,8 @@ class MemoryStore:
             raise ValueError("taxonomy reviewer must match the authenticated actor")
         self._parse_time(created_at)
         self._parse_time(reviewed_at)
+        if reviewed_at != created_at:
+            raise ValueError("taxonomy review timestamp must equal the activation event timestamp")
         expected_metadata = {"reviewer": reviewer, "reviewed_at": reviewed_at}
         for _attempt in range(self.max_retries):
             head = self.port.branch_head(MEMORY_BRANCH)
