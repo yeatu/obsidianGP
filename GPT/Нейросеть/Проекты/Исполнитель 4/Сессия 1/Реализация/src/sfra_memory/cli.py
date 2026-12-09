@@ -16,6 +16,7 @@ from .capture_pipeline import (
 from .github_gitdata import GitDataError, GitHubGitDataPort
 from .store import MemoryStore, MemoryStoreError
 from .auditor import MemoryAuditError, MemoryAuditor
+from .reader import MemoryReadError, MemoryReader
 from .capture import (
     CaptureError,
     preview_computation_artifact,
@@ -80,6 +81,41 @@ def _parser() -> argparse.ArgumentParser:
     )
     submit.add_argument("--bundle-root", required=True)
     submit.add_argument("--inbox-root", required=True)
+
+    query = commands.add_parser(
+        "query-artifacts",
+        help="read-only metadata query pinned to one exact sfra-memory commit",
+    )
+    query.add_argument("--repository", default="yeatu/obsidianGP")
+    query.add_argument("--artifact-kind")
+    query.add_argument("--source-commit-sha")
+    query.add_argument("--source-repository")
+    query.add_argument("--source-branch")
+    query.add_argument("--source-scope")
+    query.add_argument("--snapshot-id")
+    query.add_argument("--producer-component")
+    query.add_argument("--producer-version")
+    query.add_argument("--node-id")
+    query.add_argument("--node-content-hash")
+    query.add_argument("--node-role")
+    query.add_argument("--interaction-ref")
+    query.add_argument(
+        "--facet", dest="facets", action="append", default=[],
+        help='required facet as JSON: {"facet_id":"...","value":"..."}; repeatable',
+    )
+    query.add_argument(
+        "--exclude-facet", dest="exclude_facets", action="append", default=[],
+        help='excluded facet as JSON: {"facet_id":"...","value":"..."}; repeatable',
+    )
+    query.add_argument("--mode", choices=("all", "any"), default="all")
+    query.add_argument(
+        "--state", dest="states", action="append",
+        choices=("confirmed", "proposed", "rejected", "disputed", "superseded"),
+        help="facet state to include; repeatable; defaults to confirmed",
+    )
+    query.add_argument("--include-descendants", action="store_true")
+    query.add_argument("--limit", type=int, default=100)
+
     return parser
 
 
@@ -198,8 +234,168 @@ def _submit_bundle(args: argparse.Namespace) -> int:
     return 0
 
 
+
+def _parse_query_facets(values: list[str]) -> list[dict[str, str]]:
+    parsed: list[dict[str, str]] = []
+    for raw in values:
+        item = _parse_json_object(raw.encode("utf-8"), "facet filter")
+        if (
+            set(item) != {"facet_id", "value"}
+            or any(
+                not isinstance(item[field], str)
+                or not item[field]
+                or item[field] != item[field].strip()
+                for field in ("facet_id", "value")
+            )
+        ):
+            raise ValueError("facet filter must contain only non-empty facet_id and value")
+        parsed.append({"facet_id": item["facet_id"], "value": item["value"]})
+    return parsed
+
+
+def _artifact_query_metadata(item: dict) -> dict:
+    record = item.get("record")
+    if not isinstance(record, dict):
+        raise ValueError("artifact query result has no record")
+    source = record.get("source_binding")
+    producer = record.get("producer")
+    payload = record.get("payload")
+    node_refs = record.get("node_refs", [])
+    interaction_refs = record.get("interaction_refs", [])
+    assignments = item.get("facet_assignments", [])
+    if (
+        not isinstance(source, dict)
+        or not isinstance(producer, dict)
+        or not isinstance(payload, dict)
+        or not isinstance(node_refs, list)
+        or not isinstance(interaction_refs, list)
+        or not isinstance(assignments, list)
+    ):
+        raise ValueError("artifact query result metadata is malformed")
+
+    def project(mapping: dict, fields: tuple[str, ...]) -> dict:
+        return {
+            field: mapping[field]
+            for field in fields
+            if isinstance(mapping.get(field), str) and mapping[field]
+        }
+
+    safe_assignments = []
+    for assignment in assignments:
+        if not isinstance(assignment, dict):
+            raise ValueError("artifact facet assignment is malformed")
+        projected = project(
+            assignment, ("facet_id", "value", "state", "origin")
+        )
+        if len(projected) != 4:
+            raise ValueError("artifact facet assignment is incomplete")
+        confidence = assignment.get("confidence")
+        if isinstance(confidence, (int, float)) and not isinstance(confidence, bool):
+            projected["confidence"] = confidence
+        safe_assignments.append(projected)
+
+    parts = payload.get("parts", [])
+    if not isinstance(parts, list):
+        raise ValueError("artifact payload part list is malformed")
+    payload_metadata = {
+        **project(payload, ("sha256", "media_type")),
+        "byte_size": payload.get("byte_size"),
+        "part_count": len(parts),
+    }
+    if type(payload_metadata["byte_size"]) is not int:
+        raise ValueError("artifact payload size is malformed")
+
+    return {
+        "object_sha256": item.get("object_sha256"),
+        "artifact_id": record.get("artifact_id"),
+        "artifact_kind": record.get("artifact_kind"),
+        "source_binding": project(
+            source, ("repository", "branch", "commit_sha", "snapshot_id")
+        ),
+        "producer": project(producer, ("component", "version", "schema_version")),
+        "payload": payload_metadata,
+        "node_ref_count": len(node_refs),
+        "interaction_ref_count": len(interaction_refs),
+        "facet_assignments": safe_assignments,
+    }
+
+
+def _query_artifacts(args: argparse.Namespace) -> int:
+    try:
+        required_facets = _parse_query_facets(args.facets)
+        excluded_facets = _parse_query_facets(args.exclude_facets)
+    except (MemoryWriteRequestError, ValueError, UnicodeError):
+        print("SFRA_MEMORY_ARTIFACT_QUERY_FAILED", file=sys.stderr)
+        return 1
+
+    states = tuple(args.states or ("confirmed",))
+    has_facet_filter = bool(required_facets or excluded_facets)
+    if ("proposed" in states and not has_facet_filter) or (
+        args.include_descendants and not has_facet_filter
+    ):
+        print("SFRA_MEMORY_ARTIFACT_QUERY_FAILED", file=sys.stderr)
+        return 1
+
+    token = os.environ.get("GITHUB_TOKEN", "")
+    if not token:
+        print("SFRA_MEMORY_CONFIGURATION_ERROR", file=sys.stderr)
+        return 2
+    if args.repository != "yeatu/obsidianGP":
+        print("SFRA_MEMORY_REPOSITORY_REJECTED", file=sys.stderr)
+        return 2
+
+    try:
+        port = GitHubGitDataPort(args.repository, token)
+        memory_commit_sha = port.branch_head("sfra-memory")
+        if (
+            not isinstance(memory_commit_sha, str)
+            or len(memory_commit_sha) != 40
+            or any(ch not in "0123456789abcdef" for ch in memory_commit_sha)
+        ):
+            raise MemoryReadError("sfra-memory branch has no valid commit head")
+        reader = MemoryReader(port)
+        matches = reader.query_artifacts(
+            artifact_kind=args.artifact_kind,
+            source_commit_sha=args.source_commit_sha,
+            source_repository=args.source_repository,
+            source_branch=args.source_branch,
+            source_scope=args.source_scope,
+            snapshot_id=args.snapshot_id,
+            producer_component=args.producer_component,
+            producer_version=args.producer_version,
+            node_id=args.node_id,
+            node_content_hash=args.node_content_hash,
+            node_role=args.node_role,
+            interaction_ref=args.interaction_ref,
+            required_facets=required_facets,
+            mode=args.mode,
+            exclude=excluded_facets,
+            states=states,
+            include_descendants=args.include_descendants,
+            limit=args.limit,
+            commit_sha=memory_commit_sha,
+        )
+        artifacts = [_artifact_query_metadata(item) for item in matches]
+    except Exception:
+        print("SFRA_MEMORY_ARTIFACT_QUERY_FAILED", file=sys.stderr)
+        return 1
+
+    report = {
+        "memory_commit_sha": memory_commit_sha,
+        "match_count": len(artifacts),
+        "payload_contents_included": False,
+        "source_paths_included": False,
+        "node_ids_included": False,
+        "artifacts": artifacts,
+    }
+    print(json.dumps(report, ensure_ascii=False, sort_keys=True))
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     args = _parser().parse_args(argv)
+    if args.command == "query-artifacts":
+        return _query_artifacts(args)
     if args.command == "preview-artifact":
         return _preview_artifact(args)
     if args.command == "preview-batch":
