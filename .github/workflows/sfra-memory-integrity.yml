@@ -199,3 +199,109 @@ jobs:
               "raw_payloads_emitted": False,
           }, ensure_ascii=False, sort_keys=True))
           PY
+
+
+      - name: Verify live synthetic Knowledge Memory query
+        working-directory: source/GPT/Нейросеть/Проекты/Исполнитель 4/Сессия 1/Реализация
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          MEMORY_SHA: ${{ steps.memory.outputs.sha }}
+          SOURCE_CHECKOUT: ${{ github.workspace }}/source
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import hashlib
+          import json
+          import os
+          from pathlib import Path
+
+          from sfra_memory.github_gitdata import GitHubGitDataPort
+          from sfra_memory.reader import MemoryReader
+
+          repository = "yeatu/obsidianGP"
+          memory_sha = os.environ["MEMORY_SHA"]
+          source_sha = "9b6e2f5660f9f6369df11abed295a2dfe7884225"
+          source_path = "SFRA_TEST/knowledge-memory/synthetic-observation.md"
+          expected_source_digest = "sha256:67e5973ae7b5c5a62fc4c0c87b36da9565b480245e6053b8110fa4a11b04b143"
+          expected_record_id = "sha256:aa380519da5fca10ed85c0c831c92cc7a05dd0436f4f702011d93b2b1b411264"
+          expected_assignment_digest = "sha256:455d3d274f9b909398555ba6e08ee32d9f138a9e2fec20e265d0f04b202b18eb"
+          expected_node_id = "node_sfra_synthetic_knowledge_fixture_20261209"
+
+          source_file = Path(os.environ["SOURCE_CHECKOUT"]) / source_path
+          if source_file.is_symlink() or not source_file.is_file():
+              raise SystemExit("Synthetic Knowledge Memory source fixture is missing or unsafe")
+          actual_source_digest = "sha256:" + hashlib.sha256(source_file.read_bytes()).hexdigest()
+          if actual_source_digest != expected_source_digest:
+              raise SystemExit("Synthetic Knowledge Memory source fixture digest changed")
+
+          reader = MemoryReader(
+              GitHubGitDataPort(repository, os.environ["GITHUB_TOKEN"])
+          )
+          result = reader.query_knowledge_records(
+              [{"facet_id": "knowledge.kind", "value": "knowledge.observation"}],
+              states=("proposed",),
+              mode="all",
+              limit=10,
+              commit_sha=memory_sha,
+          )
+          matches = result["results"]
+          if (
+              result.get("memory_commit_sha") != memory_sha
+              or result.get("taxonomy_id") != "sfra.core"
+              or result.get("taxonomy_version") != 2
+              or result.get("total_matches") != 1
+              or len(matches) != 1
+          ):
+              raise SystemExit("Synthetic Knowledge Memory facet query did not return exactly one pinned record")
+
+          match = matches[0]
+          record = match["record"]
+          source = record.get("source", {})
+          if (
+              match.get("object_sha256") != "sha256:74de9d3edefc6e48fe9d0dd837075c36ba523bfbd4146140f1c1a8eea3ebed9d"
+              or record.get("record_id") != expected_record_id
+              or source.get("repository") != repository
+              or source.get("branch") != "main"
+              or source.get("commit_sha") != source_sha
+              or source.get("scope") != "SFRA_TEST/knowledge-memory/"
+              or source.get("path") != source_path
+              or source.get("node_id") != expected_node_id
+              or source.get("content_hash") != expected_source_digest
+              or source.get("document_hash") != expected_source_digest
+          ):
+              raise SystemExit("Knowledge record source identity or immutable object identity does not match the fixture")
+
+          assignments = match.get("facet_assignments", [])
+          if len(assignments) != 1:
+              raise SystemExit("Knowledge record does not hydrate exactly one facet assignment")
+          assignment = assignments[0]
+          if (
+              assignment.get("assignment_id") != "sha256:8519401c1a27f06bcdf3baf09aa3758edbbc64381e93a44e1a260c1d23c96946"
+              or assignment.get("facet_id") != "knowledge.kind"
+              or assignment.get("value") != "knowledge.observation"
+              or assignment.get("state") != "proposed"
+              or assignment.get("origin") != "rule"
+              or assignment.get("taxonomy") != {
+                  "taxonomy_id": "sfra.core",
+                  "version": 2,
+                  "taxonomy_sha256": "sha256:f275014260a651a6e36b2ce3e08ddb23fcef41191114c9b7f992cc1aabf85ac4",
+              }
+              or assignment.get("target", {}).get("target_id") != expected_node_id
+              or assignment.get("target", {}).get("content_hash") != expected_source_digest
+              or assignment.get("target", {}).get("source_commit_sha") != source_sha
+          ):
+              raise SystemExit("Knowledge record facet assignment failed exact target/taxonomy/state validation")
+
+          print(json.dumps({
+              "status": "VERIFIED",
+              "memory_commit_sha": memory_sha,
+              "knowledge_record": match["object_sha256"],
+              "assignment": expected_assignment_digest,
+              "source_commit_sha": source_sha,
+              "source_content_sha256": expected_source_digest,
+              "facet": "knowledge.kind",
+              "value": "knowledge.observation",
+              "state": "proposed",
+              "raw_knowledge_content_emitted": False,
+          }, ensure_ascii=False, sort_keys=True))
+          PY
