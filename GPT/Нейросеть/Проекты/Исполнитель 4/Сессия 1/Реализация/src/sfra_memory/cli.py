@@ -167,6 +167,33 @@ def _parser() -> argparse.ArgumentParser:
     query_relations.add_argument("--relation-type")
     query_relations.add_argument("--direction", choices=("both", "outgoing", "incoming"), default="both")
 
+    memory_query = commands.add_parser(
+        "query-memory",
+        help="search knowledge, interaction and computation records in one exact pinned facet view",
+    )
+    memory_query.add_argument("--repository", default="yeatu/obsidianGP")
+    memory_query.add_argument(
+        "--facet", dest="facets", action="append", default=[],
+        help='required facet as JSON: {"facet_id":"...","value":"..."}; repeatable',
+    )
+    memory_query.add_argument(
+        "--exclude-facet", dest="exclude_facets", action="append", default=[],
+        help='excluded facet as JSON: {"facet_id":"...","value":"..."}; repeatable',
+    )
+    memory_query.add_argument("--mode", choices=("all", "any"), default="all")
+    memory_query.add_argument(
+        "--state", dest="states", action="append",
+        choices=("confirmed", "proposed", "rejected", "disputed", "superseded"),
+        help="facet state to include; repeatable; defaults to confirmed",
+    )
+    memory_query.add_argument(
+        "--family", dest="families", action="append",
+        choices=("knowledge", "interactions", "artifacts"),
+        help="record family to include; repeatable; defaults to all three",
+    )
+    memory_query.add_argument("--include-descendants", action="store_true")
+    memory_query.add_argument("--limit", type=int, default=100)
+
     return parser
 
 
@@ -599,6 +626,153 @@ def _query_knowledge(args: argparse.Namespace) -> int:
     return 0
 
 
+def _interaction_query_metadata(item: dict) -> dict:
+    record = item.get("record")
+    assignments = item.get("facet_assignments", [])
+    if not isinstance(record, dict) or not isinstance(assignments, list):
+        raise ValueError("interaction query result metadata is malformed")
+
+    interaction_id = record.get("interaction_id")
+    created_at = record.get("created_at")
+    capture_mode = record.get("capture_mode")
+    state = record.get("state")
+    sequence = record.get("sequence")
+    object_sha256 = item.get("object_sha256")
+    if not all(isinstance(value, str) and value for value in (
+        interaction_id, created_at, capture_mode, state, object_sha256
+    )) or type(sequence) is not int:
+        raise ValueError("interaction query identity metadata is incomplete")
+
+    safe_assignments = []
+    for assignment in assignments:
+        if not isinstance(assignment, dict):
+            raise ValueError("interaction facet assignment is malformed")
+        projected = {
+            field: assignment[field]
+            for field in ("assignment_id", "facet_id", "state", "origin")
+            if isinstance(assignment.get(field), str) and assignment[field]
+        }
+        if len(projected) != 4:
+            raise ValueError("interaction facet assignment is incomplete")
+        value = assignment.get("value")
+        if isinstance(value, (str, int, float, bool)) or value is None:
+            projected["value"] = value
+        confidence = assignment.get("confidence")
+        if isinstance(confidence, (int, float)) and not isinstance(confidence, bool):
+            projected["confidence"] = confidence
+        taxonomy = assignment.get("taxonomy")
+        if isinstance(taxonomy, dict):
+            taxonomy_projection = {}
+            if isinstance(taxonomy.get("taxonomy_id"), str):
+                taxonomy_projection["taxonomy_id"] = taxonomy["taxonomy_id"]
+            if type(taxonomy.get("version")) is int:
+                taxonomy_projection["version"] = taxonomy["version"]
+            projected["taxonomy"] = taxonomy_projection
+        safe_assignments.append(projected)
+
+    return {
+        "interaction_id": interaction_id,
+        "object_sha256": object_sha256,
+        "sequence": sequence,
+        "created_at": created_at,
+        "capture_mode": capture_mode,
+        "state": state,
+        "facet_assignments": safe_assignments,
+    }
+
+
+def _query_memory(args: argparse.Namespace) -> int:
+    try:
+        required_facets = _parse_query_facets(args.facets)
+        excluded_facets = _parse_query_facets(args.exclude_facets)
+    except (MemoryWriteRequestError, ValueError, UnicodeError):
+        print("SFRA_MEMORY_COMBINED_QUERY_FAILED", file=sys.stderr)
+        return 1
+
+    states = tuple(args.states or ("confirmed",))
+    families = tuple(args.families or ("knowledge", "interactions", "artifacts"))
+    has_facet_filter = bool(required_facets or excluded_facets)
+    if not has_facet_filter or ("proposed" in states and not has_facet_filter) or (
+        args.include_descendants and not has_facet_filter
+    ):
+        print("SFRA_MEMORY_COMBINED_QUERY_FAILED", file=sys.stderr)
+        return 1
+    if type(args.limit) is not int or not 1 <= args.limit <= 500 or len(set(families)) != len(families):
+        print("SFRA_MEMORY_COMBINED_QUERY_FAILED", file=sys.stderr)
+        return 1
+
+    reader, memory_commit_sha, error = _pinned_memory_reader(args)
+    if error is not None:
+        return error
+    try:
+        result = reader.query_memory_records(
+            required_facets=required_facets,
+            mode=args.mode,
+            exclude=excluded_facets,
+            states=states,
+            families=families,
+            include_descendants=args.include_descendants,
+            limit=args.limit,
+            commit_sha=memory_commit_sha,
+        )
+        if (
+            not isinstance(result, dict)
+            or result.get("memory_commit_sha") != memory_commit_sha
+            or not isinstance(result.get("results"), list)
+            or type(result.get("match_count")) is not int
+            or not isinstance(result.get("taxonomy_id"), str)
+            or type(result.get("taxonomy_version")) is not int
+            or not isinstance(result.get("family_match_counts"), dict)
+            or type(result.get("candidate_window_full")) is not bool
+            or result.get("total_matches") is not None and type(result.get("total_matches")) is not int
+            or result.get("total_matches_lower_bound") is not None and type(result.get("total_matches_lower_bound")) is not int
+        ):
+            raise MemoryReadError("combined memory query result metadata is malformed")
+
+        projected = []
+        for item in result["results"]:
+            if not isinstance(item, dict) or item.get("family") not in families:
+                raise MemoryReadError("combined memory query returned an unexpected record family")
+            if item["family"] == "knowledge":
+                safe = _knowledge_query_metadata(item)
+            elif item["family"] == "interactions":
+                safe = _interaction_query_metadata(item)
+            elif item["family"] == "artifacts":
+                safe = _artifact_query_metadata(item)
+            else:
+                raise MemoryReadError("combined memory query returned an unsupported family")
+            projected.append({"family": item["family"], **safe})
+    except Exception:
+        print("SFRA_MEMORY_COMBINED_QUERY_FAILED", file=sys.stderr)
+        return 1
+
+    report = {
+        "memory_commit_sha": memory_commit_sha,
+        "taxonomy": {
+            "taxonomy_id": result["taxonomy_id"],
+            "version": result["taxonomy_version"],
+        },
+        "match_mode": args.mode,
+        "assignment_states": list(states),
+        "families": list(families),
+        "family_match_counts": result["family_match_counts"],
+        "match_count": len(projected),
+        "total_matches": result.get("total_matches"),
+        "total_matches_lower_bound": result.get("total_matches_lower_bound"),
+        "candidate_window_full": result["candidate_window_full"],
+        "record_contents_included": False,
+        "transcript_contents_included": False,
+        "source_paths_included": False,
+        "node_ids_included": False,
+        "facet_evidence_included": False,
+        "entity_details_included": False,
+        "relation_details_included": False,
+        "results": projected,
+    }
+    print(json.dumps(report, ensure_ascii=False, sort_keys=True))
+    return 0
+
+
 def _pinned_memory_reader(args: argparse.Namespace):
     token = os.environ.get("GITHUB_TOKEN", "")
     if not token:
@@ -751,6 +925,8 @@ def _query_relations(args: argparse.Namespace) -> int:
 
 def main(argv: list[str] | None = None) -> int:
     args = _parser().parse_args(argv)
+    if args.command == "query-memory":
+        return _query_memory(args)
     if args.command == "list-entities":
         return _list_entities(args)
     if args.command == "resolve-entity":
