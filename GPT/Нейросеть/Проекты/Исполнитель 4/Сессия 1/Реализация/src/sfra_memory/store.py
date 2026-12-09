@@ -11,7 +11,7 @@ from typing import Any, Mapping, Protocol
 from jsonschema import Draft202012Validator, FormatChecker, SchemaError, ValidationError
 
 from .canonical import canonical_json_bytes, content_digest, logical_record_id
-from .facet_engine import FacetValidationError, validate_facet_assignment
+from .facet_engine import FacetValidationError, validate_facet_assignment, validate_taxonomy
 from .github_gitdata import BranchConflict, MEMORY_BRANCH, MEMORY_ROOT, MAX_BLOB_BYTES
 
 _MAX_RETRIES = 4
@@ -31,6 +31,8 @@ _EVENT_TYPES = {
     "computation_artifact_added",
     "facet_assignment_proposed",
     "facet_assignment_reviewed",
+    "facet_taxonomy_proposed",
+    "facet_taxonomy_activated",
     "decision_recorded",
 }
 
@@ -137,6 +139,404 @@ class MemoryStore:
             raise MemorySchemaError("facet assignment does not match the current taxonomy") from None
 
 
+
+
+    def _validate_taxonomy_snapshot(self, head: str, taxonomy: dict[str, Any]) -> None:
+        schema_path = f"{MEMORY_ROOT}schemas/facet-taxonomy.schema.json"
+        raw_schema = self.port.read_file(head, schema_path)
+        if raw_schema is None:
+            raise MemorySchemaError("required facet taxonomy schema is missing")
+        schema = self._json_object(raw_schema, "facet taxonomy schema")
+        try:
+            Draft202012Validator.check_schema(schema)
+            Draft202012Validator(schema, format_checker=FormatChecker()).validate(taxonomy)
+            validate_taxonomy(taxonomy)
+        except (SchemaError, ValidationError, FacetValidationError, TypeError, ValueError) as exc:
+            raise MemorySchemaError(
+                f"taxonomy failed validation: {type(exc).__name__}"
+            ) from None
+
+    @staticmethod
+    def _taxonomy_ref(catalogue: Mapping[str, Any]) -> dict[str, Any]:
+        value = catalogue.get("taxonomy")
+        if not isinstance(value, dict):
+            raise MemoryStoreError("memory catalogue taxonomy pointer is invalid")
+        required = ("taxonomy_id", "version", "path", "sha256", "status")
+        if any(key not in value for key in required):
+            raise MemoryStoreError("memory catalogue taxonomy pointer is incomplete")
+        if (
+            not isinstance(value.get("taxonomy_id"), str)
+            or not isinstance(value.get("version"), int)
+            or not isinstance(value.get("path"), str)
+            or not value["path"].startswith(f"{MEMORY_ROOT}taxonomy/")
+            or value.get("status") not in {"draft", "review", "active", "retired"}
+        ):
+            raise MemoryStoreError("memory catalogue taxonomy pointer is malformed")
+        return dict(value)
+
+    def _read_current_taxonomy(
+        self,
+        head: str,
+        taxonomy_ref: Mapping[str, Any],
+    ) -> dict[str, Any]:
+        path = taxonomy_ref["path"]
+        raw = self.port.read_file(head, path)
+        if raw is None:
+            raise MemoryStoreError("current taxonomy snapshot is missing")
+        expected_digest = taxonomy_ref.get("sha256")
+        if expected_digest is not None and content_digest(raw) != expected_digest:
+            raise MemoryStoreError("current taxonomy snapshot digest does not match the catalogue")
+        taxonomy = self._json_object(raw, "current taxonomy")
+        if (
+            taxonomy.get("taxonomy_id") != taxonomy_ref.get("taxonomy_id")
+            or taxonomy.get("version") != taxonomy_ref.get("version")
+            or taxonomy.get("status") != taxonomy_ref.get("status")
+        ):
+            raise MemoryStoreError("current taxonomy snapshot identity differs from the catalogue")
+        self._validate_taxonomy_snapshot(head, taxonomy)
+        return taxonomy
+
+    def _replay_taxonomy_event(
+        self,
+        head: str,
+        *,
+        event_id: str,
+        event_type: str,
+        taxonomy_id: str,
+        version: int,
+        actor_type: str,
+        actor_id: str,
+        expected_digest: str | None = None,
+        expected_metadata: Mapping[str, Any] | None = None,
+    ) -> AppendResult | None:
+        event_path = f"{MEMORY_ROOT}events/{event_id}.json"
+        raw_event = self.port.read_file(head, event_path)
+        if raw_event is None:
+            return None
+        event = self._json_object(raw_event, "existing taxonomy event")
+        metadata = event.get("metadata")
+        target = event.get("target")
+        if (
+            event.get("event_id") != event_id
+            or event.get("event_type") != event_type
+            or not isinstance(target, Mapping)
+            or target.get("target_type") != "facet_taxonomy"
+            or target.get("target_id") != f"{taxonomy_id}@v{version}"
+            or event.get("actor") != {"actor_type": actor_type, "actor_id": actor_id}
+            or not isinstance(metadata, Mapping)
+            or metadata.get("taxonomy_id") != taxonomy_id
+            or metadata.get("version") != version
+        ):
+            raise IdempotencyConflict("taxonomy event_id already belongs to a different transition")
+        if expected_metadata is not None and any(
+            metadata.get(key) != value for key, value in expected_metadata.items()
+        ):
+            raise IdempotencyConflict("taxonomy event_id was replayed with different review metadata")
+        digest = event.get("payload_sha256")
+        if not isinstance(digest, str) or not digest.startswith("sha256:"):
+            raise MemoryStoreError("existing taxonomy event has an invalid payload digest")
+        if expected_digest is not None and digest != expected_digest:
+            raise IdempotencyConflict("taxonomy event_id was replayed with different content")
+        path = metadata.get("taxonomy_path")
+        if (
+            not isinstance(path, str)
+            or not path.startswith(f"{MEMORY_ROOT}taxonomy/")
+            or any(part in {"", ".", ".."} for part in path.split("/"))
+        ):
+            raise MemoryStoreError("existing taxonomy event has an unsafe snapshot path")
+        observed = self.port.read_file(head, path)
+        if observed is None or content_digest(observed) != digest:
+            raise MemoryStoreError("existing taxonomy event points to a missing or changed snapshot")
+        taxonomy = self._json_object(observed, "existing taxonomy snapshot")
+        if (
+            taxonomy.get("taxonomy_id") != taxonomy_id
+            or taxonomy.get("version") != version
+            or taxonomy.get("status") != metadata.get("status")
+        ):
+            raise MemoryStoreError("existing taxonomy snapshot does not match its event")
+        return AppendResult(
+            branch=MEMORY_BRANCH,
+            commit_sha=head,
+            logical_id=digest,
+            object_sha256=digest,
+            object_path=path,
+            event_id=event_id,
+            event_sha256=content_digest(raw_event),
+            sequence=int(event.get("sequence", 0)),
+            idempotent_replay=True,
+        )
+
+    def _commit_taxonomy_transition(
+        self,
+        *,
+        head: str,
+        catalogue: dict[str, Any],
+        ledger: dict[str, Any],
+        expected_current_ref: Mapping[str, Any],
+        taxonomy: dict[str, Any],
+        event_id: str,
+        event_type: str,
+        actor_type: str,
+        actor_id: str,
+        created_at: str,
+        event_metadata: Mapping[str, Any] | None = None,
+    ) -> AppendResult:
+        if catalogue.get("taxonomy") != dict(expected_current_ref):
+            raise BranchConflict("current taxonomy pointer changed before transition")
+        if catalogue.get("generation") != ledger.get("sequence"):
+            raise MemoryStoreError("catalogue generation and event sequence diverged")
+        taxonomy_bytes = canonical_json_bytes(taxonomy)
+        if len(taxonomy_bytes) > MAX_BLOB_BYTES:
+            raise MemoryStoreError("taxonomy snapshot exceeds the configured object size limit")
+        taxonomy_digest = content_digest(taxonomy_bytes)
+        taxonomy_id = taxonomy["taxonomy_id"]
+        version = taxonomy["version"]
+        status = taxonomy["status"]
+        taxonomy_path = (
+            f"{MEMORY_ROOT}taxonomy/{taxonomy_id}-v{version}-{status}-"
+            f"{taxonomy_digest.split(':', 1)[1]}.json"
+        )
+        event_path = f"{MEMORY_ROOT}events/{event_id}.json"
+        previous_event_sha = ledger.get("event_sha256")
+        sequence = int(ledger.get("sequence", 0)) + 1
+        metadata = {
+            "taxonomy_id": taxonomy_id,
+            "version": version,
+            "status": status,
+            "taxonomy_path": taxonomy_path,
+        }
+        if event_metadata:
+            metadata.update(dict(event_metadata))
+        event = {
+            "format": "sfra.memory.event.v1",
+            "schema_version": 1,
+            "event_id": event_id,
+            "sequence": sequence,
+            "event_type": event_type,
+            "created_at": created_at,
+            "actor": {"actor_type": actor_type, "actor_id": actor_id},
+            "target": {
+                "target_type": "facet_taxonomy",
+                "target_id": f"{taxonomy_id}@v{version}",
+            },
+            "payload_sha256": taxonomy_digest,
+            "previous_event_sha256": previous_event_sha,
+            "metadata": metadata,
+        }
+        event_bytes = canonical_json_bytes(event)
+        event_sha = content_digest(event_bytes)
+        head_data = {
+            "format": "sfra.memory.event-head.v1",
+            "schema_version": 1,
+            "sequence": sequence,
+            "event_id": event_id,
+            "event_sha256": event_sha,
+            "previous_event_sha256": previous_event_sha,
+        }
+        next_catalogue = dict(catalogue)
+        next_catalogue["taxonomy"] = {
+            "taxonomy_id": taxonomy_id,
+            "version": version,
+            "path": taxonomy_path,
+            "sha256": taxonomy_digest,
+            "status": status,
+        }
+        next_catalogue["generation"] = sequence
+        next_catalogue["event_head"] = {
+            "sequence": sequence,
+            "event_id": event_id,
+            "event_sha256": event_sha,
+        }
+        next_catalogue["updated_at"] = created_at
+        updates = {
+            taxonomy_path: taxonomy_bytes,
+            event_path: event_bytes,
+            f"{MEMORY_ROOT}ledger/HEAD.json": canonical_json_bytes(head_data),
+            f"{MEMORY_ROOT}catalogue/current.json": canonical_json_bytes(next_catalogue),
+        }
+        existing = self.port.read_file(head, taxonomy_path)
+        if existing is not None and existing != taxonomy_bytes:
+            raise MemoryStoreError("immutable taxonomy snapshot path collision")
+        commit_sha = self.port.commit_files(
+            updates,
+            expected_head=head,
+            message=f"SFRA taxonomy: {taxonomy_id} v{version} {status}",
+            branch=MEMORY_BRANCH,
+        )
+        return AppendResult(
+            branch=MEMORY_BRANCH,
+            commit_sha=commit_sha,
+            logical_id=taxonomy_digest,
+            object_sha256=taxonomy_digest,
+            object_path=taxonomy_path,
+            event_id=event_id,
+            event_sha256=event_sha,
+            sequence=sequence,
+            idempotent_replay=False,
+        )
+
+    def propose_taxonomy(
+        self,
+        taxonomy: Mapping[str, Any],
+        *,
+        event_id: str,
+        actor_type: str,
+        actor_id: str,
+        created_at: str,
+    ) -> AppendResult:
+        """Append a review-state taxonomy version whose parent pins the current snapshot."""
+        if not _EVENT_ID_RE.fullmatch(event_id or ""):
+            raise ValueError("event_id must be a stable 1-128 character idempotency key")
+        if actor_type != "user" or not isinstance(actor_id, str) or not actor_id:
+            raise ValueError("taxonomy proposals require an authenticated user actor")
+        self._parse_time(created_at)
+        candidate = dict(taxonomy)
+        if candidate.get("status") != "review" or candidate.get("review") is not None:
+            raise MemoryStoreError("a proposed taxonomy must be in review state without a review decision")
+        if candidate.get("created_at") != created_at:
+            raise MemoryStoreError("taxonomy created_at must equal the proposal event timestamp")
+        taxonomy_id = candidate.get("taxonomy_id")
+        if not isinstance(taxonomy_id, str) or not re.fullmatch(
+            r"[a-z0-9][a-z0-9._-]{0,127}", taxonomy_id
+        ):
+            raise MemoryStoreError("taxonomy_id is not a safe stable identifier")
+        version = candidate.get("version")
+        if type(version) is not int or version < 1:
+            raise MemoryStoreError("taxonomy version must be a positive integer")
+
+        for _attempt in range(self.max_retries):
+            head = self.port.branch_head(MEMORY_BRANCH)
+            try:
+                self._validate_taxonomy_snapshot(head, candidate)
+                candidate_bytes = canonical_json_bytes(candidate)
+                candidate_digest = content_digest(candidate_bytes)
+                replay = self._replay_taxonomy_event(
+                    head,
+                    event_id=event_id,
+                    event_type="facet_taxonomy_proposed",
+                    taxonomy_id=taxonomy_id,
+                    version=version,
+                    actor_type=actor_type,
+                    actor_id=actor_id,
+                    expected_digest=candidate_digest,
+                )
+                if replay is not None:
+                    return replay
+
+                catalogue_raw = self.port.read_file(head, f"{MEMORY_ROOT}catalogue/current.json")
+                ledger_raw = self.port.read_file(head, f"{MEMORY_ROOT}ledger/HEAD.json")
+                if catalogue_raw is None or ledger_raw is None:
+                    raise MemoryStoreError("memory catalogue or ledger is missing")
+                catalogue = self._json_object(catalogue_raw, "catalogue")
+                ledger = self._json_object(ledger_raw, "event head")
+                current_ref = self._taxonomy_ref(catalogue)
+                current_taxonomy = self._read_current_taxonomy(head, current_ref)
+                parent_ref = candidate.get("parent_taxonomy")
+                if (
+                    candidate.get("taxonomy_id") != current_ref["taxonomy_id"]
+                    or version != current_ref["version"] + 1
+                    or current_taxonomy.get("status") not in {"draft", "active"}
+                    or not isinstance(parent_ref, Mapping)
+                    or parent_ref.get("taxonomy_id") != current_ref["taxonomy_id"]
+                    or parent_ref.get("version") != current_ref["version"]
+                    or parent_ref.get("sha256") != current_ref.get("sha256")
+                ):
+                    raise MemoryStoreError("taxonomy proposal must extend the exact current taxonomy snapshot by one version")
+                return self._commit_taxonomy_transition(
+                    head=head,
+                    catalogue=catalogue,
+                    ledger=ledger,
+                    expected_current_ref=current_ref,
+                    taxonomy=candidate,
+                    event_id=event_id,
+                    event_type="facet_taxonomy_proposed",
+                    actor_type=actor_type,
+                    actor_id=actor_id,
+                    created_at=created_at,
+                )
+            except BranchConflict:
+                continue
+        raise BranchConflict("taxonomy proposal lost each bounded concurrent update attempt")
+
+    def activate_taxonomy(
+        self,
+        *,
+        taxonomy_id: str,
+        version: int,
+        reviewer: str,
+        reviewed_at: str,
+        event_id: str,
+        actor_type: str = "user",
+        actor_id: str | None = None,
+        created_at: str,
+    ) -> AppendResult:
+        """Activate exactly the current review snapshot with an explicit human approval."""
+        if not _EVENT_ID_RE.fullmatch(event_id or ""):
+            raise ValueError("event_id must be a stable 1-128 character idempotency key")
+        if actor_type != "user" or not isinstance(reviewer, str) or not reviewer.strip():
+            raise ValueError("taxonomy activation requires an identified human reviewer")
+        if actor_id is None:
+            actor_id = reviewer
+        if actor_id != reviewer:
+            raise ValueError("taxonomy reviewer must match the authenticated actor")
+        self._parse_time(created_at)
+        self._parse_time(reviewed_at)
+        expected_metadata = {"reviewer": reviewer, "reviewed_at": reviewed_at}
+        for _attempt in range(self.max_retries):
+            head = self.port.branch_head(MEMORY_BRANCH)
+            replay = self._replay_taxonomy_event(
+                head,
+                event_id=event_id,
+                event_type="facet_taxonomy_activated",
+                taxonomy_id=taxonomy_id,
+                version=version,
+                actor_type=actor_type,
+                actor_id=actor_id,
+                expected_metadata=expected_metadata,
+            )
+            if replay is not None:
+                return replay
+            try:
+                catalogue_raw = self.port.read_file(head, f"{MEMORY_ROOT}catalogue/current.json")
+                ledger_raw = self.port.read_file(head, f"{MEMORY_ROOT}ledger/HEAD.json")
+                if catalogue_raw is None or ledger_raw is None:
+                    raise MemoryStoreError("memory catalogue or ledger is missing")
+                catalogue = self._json_object(catalogue_raw, "catalogue")
+                ledger = self._json_object(ledger_raw, "event head")
+                current_ref = self._taxonomy_ref(catalogue)
+                if (
+                    current_ref.get("taxonomy_id") != taxonomy_id
+                    or current_ref.get("version") != version
+                    or current_ref.get("status") != "review"
+                ):
+                    raise MemoryStoreError("only the exact current review taxonomy version can be activated")
+                candidate = self._read_current_taxonomy(head, current_ref)
+                if candidate.get("review") is not None:
+                    raise MemoryStoreError("review-state taxonomy already carries a review decision")
+                candidate = dict(candidate)
+                candidate["status"] = "active"
+                candidate["review"] = {
+                    "reviewer": reviewer,
+                    "reviewed_at": reviewed_at,
+                    "outcome": "approved",
+                }
+                self._validate_taxonomy_snapshot(head, candidate)
+                return self._commit_taxonomy_transition(
+                    head=head,
+                    catalogue=catalogue,
+                    ledger=ledger,
+                    expected_current_ref=current_ref,
+                    taxonomy=candidate,
+                    event_id=event_id,
+                    event_type="facet_taxonomy_activated",
+                    actor_type=actor_type,
+                    actor_id=actor_id,
+                    created_at=created_at,
+                    event_metadata=expected_metadata,
+                )
+            except BranchConflict:
+                continue
+        raise BranchConflict("taxonomy activation lost each bounded concurrent update attempt")
 
     def append_interaction_record(
         self,
