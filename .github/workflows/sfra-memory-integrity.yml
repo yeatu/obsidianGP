@@ -125,8 +125,8 @@ jobs:
       - name: Verify live synthetic E1 E2 B1 artifact queries
         working-directory: source/GPT/Нейросеть/Проекты/Исполнитель 4/Сессия 1/Реализация
         env:
-          GITHUB_TOKEN: \${{ github.token }}
-          MEMORY_SHA: \${{ steps.memory.outputs.sha }}
+          GITHUB_TOKEN: ${{ github.token }}
+          MEMORY_SHA: ${{ steps.memory.outputs.sha }}
         run: |
           set -euo pipefail
           python - <<'PY'
