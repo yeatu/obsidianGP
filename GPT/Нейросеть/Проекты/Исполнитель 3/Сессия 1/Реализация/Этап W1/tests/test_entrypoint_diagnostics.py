@@ -65,3 +65,18 @@ def test_main_reports_worker_returned_failure_without_raw_exception_details(
         "SFRA_W1_OUTCOME=FAILED",
         "SFRA_W1_ERROR_CODE=WORKER_REPORTED_FAILURE",
     ]
+
+
+
+def test_ephemeral_snapshot_stage_codes_are_fixed_and_allowlisted() -> None:
+    stage_error = EphemeralSnapshotError(
+        "private source path and content",
+        diagnostic_code="EPHEMERAL_E1_INDEX_ERROR",
+    )
+    assert entrypoint.safe_failure_code(stage_error) == "EPHEMERAL_E1_INDEX_ERROR"
+
+    invalid_code = EphemeralSnapshotError(
+        "private source path and content",
+        diagnostic_code="PRIVATE_PATH:/ГП/secret.md",
+    )
+    assert entrypoint.safe_failure_code(invalid_code) == "EPHEMERAL_SNAPSHOT_ERROR"

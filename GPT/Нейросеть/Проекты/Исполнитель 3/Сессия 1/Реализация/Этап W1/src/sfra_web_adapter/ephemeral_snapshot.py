@@ -34,6 +34,32 @@ _ALLOWED_REMOTES = frozenset(
 class EphemeralSnapshotError(ValueError):
     """The exact source checkout or temporary E1/E3 snapshot is invalid."""
 
+    DIAGNOSTIC_CODES = frozenset(
+        {
+            "EPHEMERAL_SNAPSHOT_ERROR",
+            "EPHEMERAL_SOURCE_CHECKOUT_ERROR",
+            "EPHEMERAL_WORKSPACE_ERROR",
+            "EPHEMERAL_DEPENDENCY_ERROR",
+            "EPHEMERAL_E1_INDEX_ERROR",
+            "EPHEMERAL_SIDECAR_BUILD_ERROR",
+            "EPHEMERAL_E3_BIND_ERROR",
+            "EPHEMERAL_FINAL_VERIFY_ERROR",
+        }
+    )
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        diagnostic_code: str = "EPHEMERAL_SNAPSHOT_ERROR",
+    ) -> None:
+        super().__init__(message)
+        self.diagnostic_code = (
+            diagnostic_code
+            if diagnostic_code in self.DIAGNOSTIC_CODES
+            else "EPHEMERAL_SNAPSHOT_ERROR"
+        )
+
 
 @dataclass(frozen=True, slots=True)
 class EphemeralSnapshotBuild:
@@ -139,8 +165,31 @@ def build_ephemeral_pinned_snapshot(
     checkout = Path(vault_git_root).expanduser()
     source = Path(vault_root).expanduser()
     workspace_input = Path(workspace_root).expanduser()
-    _validate_checkout(checkout, source, source_commit_sha)
-    workspace = _prepare_workspace(workspace_input, checkout)
+    try:
+        _validate_checkout(checkout, source, source_commit_sha)
+    except Exception as exc:
+        message = (
+            str(exc)
+            if isinstance(exc, EphemeralSnapshotError)
+            else "The pinned source checkout failed validation"
+        )
+        raise EphemeralSnapshotError(
+            message,
+            diagnostic_code="EPHEMERAL_SOURCE_CHECKOUT_ERROR",
+        ) from exc
+
+    try:
+        workspace = _prepare_workspace(workspace_input, checkout)
+    except Exception as exc:
+        message = (
+            str(exc)
+            if isinstance(exc, EphemeralSnapshotError)
+            else "The temporary workspace could not be prepared"
+        )
+        raise EphemeralSnapshotError(
+            message,
+            diagnostic_code="EPHEMERAL_WORKSPACE_ERROR",
+        ) from exc
 
     index_root = workspace / "index-build"
     sidecar_root = workspace / "sidecar"
@@ -149,7 +198,10 @@ def build_ephemeral_pinned_snapshot(
         from sfra_indexer.state import create_state_snapshot, verify_state_directory
         from sfra_context_integrations import bind_pinned_snapshot
     except ImportError as exc:
-        raise EphemeralSnapshotError("The accepted E1 and E3 packages must be installed") from exc
+        raise EphemeralSnapshotError(
+            "The accepted E1 and E3 packages must be installed",
+            diagnostic_code="EPHEMERAL_DEPENDENCY_ERROR",
+        ) from exc
 
     try:
         index_result = index_vault(
@@ -159,7 +211,10 @@ def build_ephemeral_pinned_snapshot(
             source_identity=_SOURCE_IDENTITY,
         )
     except Exception as exc:
-        raise EphemeralSnapshotError("E1 indexing failed for the pinned source revision") from exc
+        raise EphemeralSnapshotError(
+            "E1 indexing failed for the pinned source revision",
+            diagnostic_code="EPHEMERAL_E1_INDEX_ERROR",
+        ) from exc
 
     try:
         create_state_snapshot(
@@ -186,10 +241,11 @@ def build_ephemeral_pinned_snapshot(
             "-m",
             f"Ephemeral E1 snapshot for source {source_commit_sha}",
         )
-    except EphemeralSnapshotError:
-        raise
     except Exception as exc:
-        raise EphemeralSnapshotError("The temporary E1 sidecar could not be committed locally") from exc
+        raise EphemeralSnapshotError(
+            "The temporary E1 sidecar could not be built locally",
+            diagnostic_code="EPHEMERAL_SIDECAR_BUILD_ERROR",
+        ) from exc
 
     try:
         snapshot = bind_pinned_snapshot(
@@ -207,15 +263,22 @@ def build_ephemeral_pinned_snapshot(
         if snapshot.manifest.get("node_id_source_identity") != _SOURCE_IDENTITY:
             raise EphemeralSnapshotError("E3 manifest does not attest the Node ID source namespace")
         snapshot.verify_current()
-    except EphemeralSnapshotError:
-        raise
     except Exception as exc:
-        raise EphemeralSnapshotError("E3 refused the temporary pinned snapshot") from exc
+        raise EphemeralSnapshotError(
+            "E3 refused the temporary pinned snapshot",
+            diagnostic_code="EPHEMERAL_E3_BIND_ERROR",
+        ) from exc
 
-    if _git(checkout, "status", "--porcelain", "--untracked-files=all"):
-        raise EphemeralSnapshotError("The source checkout changed during temporary indexing")
-    if _git(sidecar_root, "status", "--porcelain", "--untracked-files=all"):
-        raise EphemeralSnapshotError("The temporary sidecar is not clean after binding")
+    try:
+        if _git(checkout, "status", "--porcelain", "--untracked-files=all"):
+            raise EphemeralSnapshotError("The source checkout changed during temporary indexing")
+        if _git(sidecar_root, "status", "--porcelain", "--untracked-files=all"):
+            raise EphemeralSnapshotError("The temporary sidecar is not clean after binding")
+    except Exception as exc:
+        raise EphemeralSnapshotError(
+            "The final temporary snapshot integrity check failed",
+            diagnostic_code="EPHEMERAL_FINAL_VERIFY_ERROR",
+        ) from exc
 
     return EphemeralSnapshotBuild(
         snapshot=snapshot,
