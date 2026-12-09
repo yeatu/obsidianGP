@@ -128,6 +128,11 @@ def _validate_checkout(vault_git_root: Path, vault_root: Path, expected_sha: str
             "The source Git checkout is unavailable",
             diagnostic_code="EPHEMERAL_SOURCE_CHECKOUT_PATH_ERROR",
         )
+    if vault_root.is_symlink():
+        raise EphemeralSnapshotError(
+            "The pinned ГП source root is a symlink",
+            diagnostic_code="EPHEMERAL_SOURCE_ROOT_ERROR",
+        )
     try:
         checkout = vault_git_root.resolve(strict=True)
         source = vault_root.resolve(strict=True)
