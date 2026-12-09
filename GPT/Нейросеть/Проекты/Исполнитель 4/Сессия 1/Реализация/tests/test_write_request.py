@@ -41,7 +41,7 @@ def test_simple_knowledge_record_is_validated_and_dispatched(tmp_path):
         "actor_id": "yeatu",
         "created_at": "2026-12-09T12:00:00Z",
         "target_type": "knowledge_note",
-        "record": {"format": "sfra.knowledge-record.v1", "schema_version": 1},
+        "record": {"format": "sfra.knowledge-record.v1", "schema_version": 1, "created_at": "2026-12-09T12:00:00Z"},
     }
     root, path = make_request(tmp_path, request)
     store = FakeStore()
@@ -61,7 +61,7 @@ def test_actor_spoof_is_rejected(tmp_path):
         "actor_id": "someone-else",
         "created_at": "2026-12-09T12:00:00Z",
         "target_type": "interaction",
-        "record": {"entries": []},
+        "record": {"created_at": "2026-12-09T12:00:00Z", "entries": []},
     }
     root, path = make_request(tmp_path, request)
     with pytest.raises(MemoryWriteRequestError):
@@ -78,7 +78,7 @@ def test_interaction_payload_reference_is_hash_verified_and_restored(tmp_path):
         "actor_id": "yeatu",
         "created_at": "2026-12-09T12:00:00Z",
         "target_type": "interaction",
-        "record": {"entries": []},
+        "record": {"created_at": "2026-12-09T12:00:00Z", "entries": []},
     }
     root, path = make_request(tmp_path, request)
     entries = [{"entry_id": "turn-1", "content": "saved transcript"}]
@@ -111,6 +111,7 @@ def test_artifact_payload_reference_is_hash_verified(tmp_path):
         "created_at": "2026-12-09T12:00:00Z",
         "target_type": "artifact",
         "record": {
+            "created_at": "2026-12-09T12:00:00Z",
             "source_binding": {
                 "repository": "yeatu/obsidianGP",
                 "branch": "main",
@@ -151,7 +152,7 @@ def test_payload_path_traversal_is_rejected(tmp_path):
         "actor_id": "assistant",
         "created_at": "2026-12-09T12:00:00Z",
         "target_type": "artifact",
-        "record": {"payload": {"media_type": "application/octet-stream"}},
+        "record": {"created_at": "2026-12-09T12:00:00Z", "payload": {"media_type": "application/octet-stream"}},
         "payload_ref": {
             "path": "payloads/../secret.bin",
             "sha256": "sha256:" + "a" * 64,

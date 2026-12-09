@@ -26,16 +26,16 @@ _CREDENTIAL_KEY_RE = re.compile(
 )
 _SECRET_TEXT_RE = re.compile(
     r"-----BEGIN (?:OPENSSH |RSA |EC |ENCRYPTED )?PRIVATE KEY-----|"
-    r"\\b(?:gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,})\\b|"
-    r"\\bAKIA[0-9A-Z]{16}\\b|\\bxox[baprs]-[0-9A-Za-z-]{10,}\\b|"
-    r"\\bsk-[A-Za-z0-9]{24,}\\b",
+    r"\b(?:gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,})\\b|"
+    r"\bAKIA[0-9A-Z]{16}\\b|\\bxox[baprs]-[0-9A-Za-z-]{10,}\\b|"
+    r"\bsk-[A-Za-z0-9]{24,}\\b",
     re.IGNORECASE,
 )
 _SECRET_BYTES_RE = re.compile(
     rb"-----BEGIN (?:OPENSSH |RSA |EC |ENCRYPTED )?PRIVATE KEY-----|"
-    rb"\\b(?:gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,})\\b|"
-    rb"\\bAKIA[0-9A-Z]{16}\\b|\\bxox[baprs]-[0-9A-Za-z-]{10,}\\b|"
-    rb"\\bsk-[A-Za-z0-9]{24,}\\b",
+    rb"\b(?:gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,})\\b|"
+    rb"\bAKIA[0-9A-Z]{16}\\b|\\bxox[baprs]-[0-9A-Za-z-]{10,}\\b|"
+    rb"\bsk-[A-Za-z0-9]{24,}\\b",
     re.IGNORECASE,
 )
 
