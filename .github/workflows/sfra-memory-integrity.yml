@@ -305,3 +305,93 @@ jobs:
               "raw_knowledge_content_emitted": False,
           }, ensure_ascii=False, sort_keys=True))
           PY
+
+      - name: Verify live synthetic Knowledge Memory CLI query
+        working-directory: source/GPT/Нейросеть/Проекты/Исполнитель 4/Сессия 1/Реализация
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          MEMORY_SHA: ${{ steps.memory.outputs.sha }}
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import json
+          import os
+          import subprocess
+          import sys
+
+          command = [
+              sys.executable,
+              "-m",
+              "sfra_memory.cli",
+              "query-knowledge",
+              "--facet",
+              '{"facet_id":"knowledge.kind","value":"knowledge.observation"}',
+              "--state",
+              "proposed",
+              "--limit",
+              "10",
+          ]
+          completed = subprocess.run(command, check=False, capture_output=True, text=True)
+          if completed.returncode != 0:
+              raise SystemExit("Read-only Knowledge Memory CLI query failed")
+          try:
+              report = json.loads(completed.stdout)
+          except json.JSONDecodeError:
+              raise SystemExit("Knowledge Memory CLI did not emit valid JSON") from None
+
+          expected_memory_sha = os.environ["MEMORY_SHA"]
+          expected_source_sha = "9b6e2f5660f9f6369df11abed295a2dfe7884225"
+          expected_record_id = "sha256:aa380519da5fca10ed85c0c831c92cc7a05dd0436f4f702011d93b2b1b411264"
+          expected_object = "sha256:74de9d3edefc6e48fe9d0dd837075c36ba523bfbd4146140f1c1a8eea3ebed9d"
+
+          if (
+              report.get("memory_commit_sha") != expected_memory_sha
+              or report.get("taxonomy") != {"taxonomy_id": "sfra.core", "version": 2}
+              or report.get("match_count") != 1
+              or report.get("total_matches") != 1
+              or report.get("record_contents_included") is not False
+              or report.get("source_paths_included") is not False
+              or report.get("node_ids_included") is not False
+              or report.get("facet_evidence_included") is not False
+              or report.get("entity_details_included") is not False
+          ):
+              raise SystemExit("Knowledge Memory CLI metadata report failed exact-head or redaction checks")
+
+          record = report["records"][0]
+          source = record.get("source", {})
+          assignments = record.get("facet_assignments", [])
+          if (
+              record.get("object_sha256") != expected_object
+              or record.get("record_id") != expected_record_id
+              or source.get("repository") != "yeatu/obsidianGP"
+              or source.get("branch") != "main"
+              or source.get("commit_sha") != expected_source_sha
+              or source.get("content_hash") != "sha256:67e5973ae7b5c5a62fc4c0c87b36da9565b480245e6053b8110fa4a11b04b143"
+              or len(assignments) != 1
+              or assignments[0].get("facet_id") != "knowledge.kind"
+              or assignments[0].get("value") != "knowledge.observation"
+              or assignments[0].get("state") != "proposed"
+          ):
+              raise SystemExit("Knowledge Memory CLI did not return the expected synthetic record metadata")
+
+          forbidden = (
+              "node_sfra_synthetic_knowledge_fixture_20261209",
+              "SFRA_TEST/knowledge-memory/synthetic-observation.md",
+              "Synthetic observation:",
+          )
+          if any(token in completed.stdout for token in forbidden):
+              raise SystemExit("Knowledge Memory CLI output contains a forbidden source detail")
+
+          print(json.dumps({
+              "status": "VERIFIED",
+              "memory_commit_sha": expected_memory_sha,
+              "knowledge_record": expected_object,
+              "source_commit_sha": expected_source_sha,
+              "facet": "knowledge.kind",
+              "value": "knowledge.observation",
+              "state": "proposed",
+              "record_contents_emitted": False,
+              "source_paths_emitted": False,
+              "node_ids_emitted": False,
+          }, ensure_ascii=False, sort_keys=True))
+          PY
