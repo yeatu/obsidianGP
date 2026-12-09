@@ -17,8 +17,19 @@ import tempfile
 from typing import Any
 from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
 
+from jsonschema import Draft202012Validator, FormatChecker, ValidationError
+
 from .canonical import canonical_json_bytes, content_digest
-from .write_request import MAX_PAYLOAD_BYTES, MAX_REQUEST_BYTES
+from .write_request import (
+    MAX_PAYLOAD_BYTES,
+    MAX_REQUEST_BYTES,
+    MemoryWriteRequestError,
+    _parse_json_object,
+    _read_regular_file,
+    _scan_sensitive_bytes,
+    _scan_sensitive_value,
+    _schema,
+)
 
 _REQUEST_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 _SHA256_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
@@ -190,6 +201,102 @@ def build_computation_artifact_request(
     return request
 
 
+def preview_computation_artifact(
+    request: Mapping[str, Any],
+    payload_bytes: bytes,
+) -> dict[str, Any]:
+    """Validate a computation request and return metadata without writing or networking.
+
+    The preview intentionally excludes payload contents, source paths and node IDs.
+    It includes exact content digests and the source binding so the operator can
+    verify what would be submitted before choosing a separate append operation.
+    """
+    if not isinstance(request, Mapping):
+        raise CaptureError("request must be a mapping")
+    if not isinstance(payload_bytes, bytes) or not payload_bytes:
+        raise CaptureError("payload_bytes must be non-empty bytes")
+    if len(payload_bytes) > MAX_PAYLOAD_BYTES:
+        raise CaptureError("payload exceeds the configured memory writer size limit")
+    try:
+        normalized = dict(request)
+        Draft202012Validator(
+            _schema(),
+            format_checker=FormatChecker(),
+        ).validate(normalized)
+        _scan_sensitive_value(normalized)
+        _scan_sensitive_bytes(payload_bytes)
+    except (MemoryWriteRequestError, ValidationError) as exc:
+        raise CaptureError("request or payload failed memory-writer validation") from exc
+
+    record = normalized["record"]
+    payload_ref = normalized.get("payload_ref")
+    if not isinstance(record, Mapping) or not isinstance(payload_ref, Mapping):
+        raise CaptureError("computation request record or payload reference is invalid")
+    if record.get("format") != "sfra.computation-artifact.v1" or record.get("schema_version") != 1:
+        raise CaptureError("request record is not a computation-artifact v1 object")
+    if record.get("created_at") != normalized.get("created_at"):
+        raise CaptureError("request and artifact timestamps differ")
+    binding = _source_binding(record.get("source_binding"))
+    producer = _producer(record.get("producer"))
+    artifact_kind = record.get("artifact_kind")
+    if not isinstance(artifact_kind, str) or artifact_kind not in _ARTIFACT_KINDS:
+        raise CaptureError("artifact_kind is unsupported")
+    payload_meta = record.get("payload")
+    if not isinstance(payload_meta, Mapping):
+        raise CaptureError("artifact payload metadata is invalid")
+    media_type = payload_meta.get("media_type")
+    if (
+        not isinstance(media_type, str)
+        or not _MEDIA_TYPE_RE.fullmatch(media_type)
+        or payload_ref.get("media_type") != media_type
+    ):
+        raise CaptureError("artifact and request media types differ")
+
+    actual_digest = content_digest(payload_bytes)
+    if (
+        payload_ref.get("sha256") != actual_digest
+        or payload_ref.get("byte_size") != len(payload_bytes)
+        or payload_ref.get("path") != f"payloads/{actual_digest.split(':', 1)[1]}.bin"
+    ):
+        raise CaptureError("payload bytes do not match the content-addressed request reference")
+
+    try:
+        request_bytes = canonical_json_bytes(normalized)
+    except (TypeError, ValueError, UnicodeError):
+        raise CaptureError("write request cannot be represented as canonical JSON") from None
+    if len(request_bytes) + 1 > MAX_REQUEST_BYTES:
+        raise CaptureError("write request exceeds the configured size limit")
+
+    source_binding = {
+        key: binding[key]
+        for key in ("repository", "branch", "commit_sha", "scope")
+    }
+    for key in ("source_inventory_sha256", "snapshot_id"):
+        if key in binding:
+            source_binding[key] = binding[key]
+
+    report = {
+        "format": "sfra.memory.capture-preview.v1",
+        "request_id": normalized["request_id"],
+        "artifact_kind": artifact_kind,
+        "producer": producer,
+        "source_binding": source_binding,
+        "payload": {
+            "media_type": media_type,
+            "sha256": actual_digest,
+            "byte_size": len(payload_bytes),
+        },
+        "request_sha256": content_digest(request_bytes),
+        "node_ref_count": len(record.get("node_refs", [])),
+        "interaction_ref_count": len(record.get("interaction_refs", [])),
+        "facet_assignment_count": len(record.get("facet_assignments", [])),
+        "write_performed": False,
+        "inbox_modified": False,
+        "network_accessed": False,
+    }
+    return report
+
+
 def _check_no_symlink_components(path: Path) -> None:
     absolute = path.absolute()
     for parent in (absolute, *absolute.parents):
@@ -221,35 +328,9 @@ def write_computation_artifact_to_inbox(
     payload_bytes: bytes,
 ) -> tuple[Path, Path]:
     """Append a request and payload locally; never overwrite an existing request."""
-    if not isinstance(request, Mapping):
-        raise CaptureError("request must be a mapping")
-    request_id = request.get("request_id")
-    record = request.get("record")
-    if not isinstance(request_id, str) or not _REQUEST_ID_RE.fullmatch(request_id):
-        raise CaptureError("request_id is invalid")
-    if (
-        request.get("format") != "sfra.memory.write-request.v1"
-        or request.get("schema_version") != 1
-        or request.get("record_kind") != "computation_artifact"
-        or not isinstance(record, Mapping)
-        or request.get("created_at") != record.get("created_at")
-    ):
-        raise CaptureError("request envelope does not match the computation-artifact v1 contract")
-    payload_ref = request.get("payload_ref")
-    if not isinstance(payload_ref, Mapping):
-        raise CaptureError("request has no payload_ref")
-    if not isinstance(payload_bytes, bytes) or not payload_bytes:
-        raise CaptureError("payload_bytes must be non-empty bytes")
-    digest = content_digest(payload_bytes)
-    if (
-        payload_ref.get("sha256") != digest
-        or payload_ref.get("byte_size") != len(payload_bytes)
-        or payload_ref.get("path") != f"payloads/{digest.split(':', 1)[1]}.bin"
-    ):
-        raise CaptureError("payload bytes do not match the content-addressed request reference")
-    if len(payload_bytes) > MAX_PAYLOAD_BYTES:
-        raise CaptureError("payload exceeds the configured memory writer size limit")
-
+    report = preview_computation_artifact(request, payload_bytes)
+    request_id = report["request_id"]
+    digest = report["payload"]["sha256"]
     root = Path(inbox_root).expanduser()
     _check_no_symlink_components(root)
     root.mkdir(parents=True, exist_ok=True)
