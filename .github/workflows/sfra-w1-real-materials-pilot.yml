@@ -70,7 +70,7 @@ jobs:
           set -euo pipefail
           test -d "source-checkout/ГП"
           test ! -e "source-checkout/sfra-state"
-          source_paths="$(git -C source-checkout sparse-checkout list)"
+          source_paths="$(git -C source-checkout sparse-checkout list | sed 's:/*$::')"
           test "$source_paths" = "ГП"
 
       - name: Set up Python
