@@ -61,7 +61,7 @@ GITHUB_TOKEN=... python -m sfra_memory.cli audit --repository yeatu/obsidianGP
 GITHUB_TOKEN=... python -m sfra_memory.cli audit --repository yeatu/obsidianGP --commit-sha <full-commit-sha>
 ```
 
-A dedicated read-only GitHub Actions workflow audits each push to `sfra-memory` under `memory/v1/**`. It checks out the exact pushed commit and grants only `contents: read`.
+A dedicated read-only GitHub Actions workflow audits each push to `sfra-memory` under `memory/v1/**`; it can also be started manually from the Actions page by selecting the `sfra-memory` branch. Both modes check out the exact event SHA and grant only `contents: read`.
 
 ## Run tests
 
