@@ -1050,7 +1050,7 @@ class SFRAIndex:
                 def same_numeric_group(left: sqlite3.Row, right: sqlite3.Row) -> bool:
                     if left["source_path"] != right["source_path"]:
                         return False
-                    if left["node_version_id"] == right["node_version_id"]:
+                    if left["version_id"] == right["version_id"]:
                         return True
                     # Distributed exact-number evidence may combine root-level
                     # structural sections only when both carry the same explicit
