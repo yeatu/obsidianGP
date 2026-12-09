@@ -12,6 +12,7 @@ from .facet_engine import (
 from .store import AppendResult, IdempotencyConflict, MemoryStore, MemoryStoreError
 from .reader import MemoryReadError, MemoryReader
 from .write_request import MemoryWriteRequestError, process_write_request
+from .auditor import MemoryAuditError, MemoryAuditor
 
 __all__ = [
     "AppendResult",
@@ -28,6 +29,8 @@ __all__ = [
     "MemoryStoreError",
     "MemoryReader",
     "MemoryReadError",
+    "MemoryAuditError",
+    "MemoryAuditor",
     "MemoryWriteRequestError",
     "process_write_request",
     "canonical_json_bytes",
