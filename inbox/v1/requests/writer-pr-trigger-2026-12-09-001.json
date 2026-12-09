@@ -1,0 +1,51 @@
+{
+  "format": "sfra.memory.write-request.v1",
+  "schema_version": 1,
+  "request_id": "writer-pr-trigger-2026-12-09-001",
+  "record_kind": "interaction_record",
+  "actor_type": "tool",
+  "actor_id": "sfra-tool",
+  "created_at": "2026-12-09T15:05:20.167Z",
+  "target_type": "interaction",
+  "record": {
+    "format": "sfra.interaction-record.v1",
+    "schema_version": 1,
+    "session_id": "sfra-writer-pr-trigger-2026-12-09",
+    "sequence": 1,
+    "capture_mode": "summary",
+    "created_at": "2026-12-09T15:05:20.167Z",
+    "participants": [
+      {
+        "participant_id": "sfra-tool",
+        "role": "tool",
+        "label": "SFRA writer trigger"
+      },
+      {
+        "participant_id": "assistant",
+        "role": "assistant"
+      }
+    ],
+    "entries": [
+      {
+        "entry_id": "pr-trigger-001",
+        "entry_type": "summary",
+        "created_at": "2026-12-09T15:05:20.167Z",
+        "speaker_id": "sfra-tool",
+        "content": "Синтетическая техническая запись для проверки PR-триггера SFRA Memory Inbox и повторной обработки ожидающих заявок. Не является пользовательской перепиской и не содержит исторического контента.",
+        "content_format": "plain_text",
+        "tags": [
+          "sfra",
+          "synthetic",
+          "pr-trigger"
+        ]
+      }
+    ],
+    "summary": "Синтетическая техническая запись для проверки PR-триггера SFRA Memory Inbox и повторной обработки ожидающих заявок. Не является пользовательской перепиской и не содержит исторического контента.",
+    "open_questions": [],
+    "intents": [
+      "Проверить owner-authored pull_request-триггер writer и идемпотентную обработку inbox."
+    ],
+    "state": "archived",
+    "source_commit_sha": "8ecad0500c8b47af62286794d18da314d4d30d32"
+  }
+}
