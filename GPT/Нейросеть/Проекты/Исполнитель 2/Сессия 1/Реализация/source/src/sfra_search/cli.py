@@ -61,6 +61,7 @@ def build_parser() -> argparse.ArgumentParser:
     once.add_argument("--entity", action="append", default=[], help="Entity name to resolve; may be repeated")
     once.add_argument("--limit", type=int, default=20)
     once.add_argument("--entity-config", help="Optional JSON Entity Registry configuration")
+    once.add_argument("--snapshot-output", help="Optional one-shot SQLite snapshot path (contains indexed source text)")
     source = sub.add_parser("get-source", help="Fetch an exact Executor 1 source node by Node ID + Content Hash")
     source.add_argument("--source-db", required=True, help="Executor 1 structural SQLite database (opened read-only)")
     source.add_argument("--node-id", required=True, help="Producer-issued stable Node ID")
@@ -75,6 +76,7 @@ def main(argv: list[str] | None = None) -> int:
             report = search_structural_database(
                 args.source_db, args.query, entities=args.entity, limit=args.limit,
                 entity_config=args.entity_config,
+                snapshot_output=args.snapshot_output,
             )
             _print(report)
             return 0
