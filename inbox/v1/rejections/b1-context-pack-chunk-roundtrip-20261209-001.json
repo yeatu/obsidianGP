@@ -1,0 +1,8 @@
+{
+  "format": "sfra.memory.inbox-rejection.v1",
+  "schema_version": 1,
+  "request_id": "b1-context-pack-chunk-roundtrip-20261209-001",
+  "rejected_at": "2026-12-09T16:00:49Z",
+  "reason_code": "payload_digest_mismatch",
+  "replacement_request_id": "b1-context-pack-chunk-roundtrip-20261209-002"
+}
