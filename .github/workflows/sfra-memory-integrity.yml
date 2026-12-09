@@ -706,10 +706,10 @@ jobs:
               "assignment_evidence_included",
               "source_paths_included",
               "node_ids_included",
-              "raw_target_ids_included",
+              "opaque_target_ids_included",
               "reviewer_details_included",
           )
-          if any(report.get(field) is not False for field in redactions):
+          if any(report.get(field) is not False for field in redactions) or report.get("stable_target_ids_included") is not True:
               raise SystemExit("Facet review queue redaction metadata is incomplete")
           for item in assignments:
               target = item.get("target", {})
