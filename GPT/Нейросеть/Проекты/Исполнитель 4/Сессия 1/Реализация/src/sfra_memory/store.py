@@ -134,8 +134,40 @@ class MemoryStore:
         if expected_hash is not None and content_digest(taxonomy_raw) != expected_hash:
             raise MemorySchemaError("current taxonomy digest does not match the catalogue")
         taxonomy = self._json_object(taxonomy_raw, "taxonomy")
+        assignment_digests = catalogue.get("facet_assignments", [])
+        if (
+            not isinstance(assignment_digests, list)
+            or len(assignment_digests) > 5000
+            or any(
+                not isinstance(digest, str)
+                or not re.fullmatch(r"sha256:[0-9a-f]{64}", digest)
+                for digest in assignment_digests
+            )
+            or len(set(assignment_digests)) != len(assignment_digests)
+        ):
+            raise MemorySchemaError("catalogue facet assignment references are invalid")
+        existing_assignments: list[Mapping[str, Any]] = []
+        for digest in assignment_digests:
+            object_path = (
+                f"{MEMORY_ROOT}objects/sha256/{digest.split(':', 1)[1]}.json"
+            )
+            raw_assignment = self.port.read_file(head, object_path)
+            if raw_assignment is None:
+                raise MemorySchemaError("catalogue facet assignment object is missing")
+            existing = self._json_object(raw_assignment, "existing facet assignment")
+            if (
+                existing.get("format") != "sfra.facet-assignment.v1"
+                or existing.get("assignment_id") != logical_record_id(existing, "assignment_id")
+                or existing.get("assignment_id") != digest
+            ):
+                raise MemorySchemaError("catalogue facet assignment identity is inconsistent")
+            existing_assignments.append(existing)
         try:
-            validate_facet_assignment(record, taxonomy)
+            validate_facet_assignment(
+                record,
+                taxonomy,
+                existing_assignments=existing_assignments,
+            )
         except FacetValidationError:
             raise MemorySchemaError("facet assignment does not match the current taxonomy") from None
 

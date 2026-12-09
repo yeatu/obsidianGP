@@ -127,12 +127,18 @@ class MemoryReader:
         head: str,
         digest: str,
         taxonomy: Mapping[str, Any],
+        *,
+        existing_assignments: Sequence[Mapping[str, Any]] = (),
     ) -> dict[str, Any]:
         assignment = self._load_object(head, digest)
         if assignment.get("format") != "sfra.facet-assignment.v1":
             raise MemoryReadError("facet assignment reference points to a different record type")
         try:
-            validate_facet_assignment(assignment, taxonomy)
+            validate_facet_assignment(
+                assignment,
+                taxonomy,
+                existing_assignments=existing_assignments,
+            )
         except FacetValidationError:
             raise MemoryReadError("facet assignment does not validate against the current taxonomy") from None
         return assignment
@@ -187,8 +193,15 @@ class MemoryReader:
         if not isinstance(digests, list) or len(digests) > _MAX_FACET_ASSIGNMENTS:
             raise MemoryReadError("catalogue facet_assignments exceeds its bounded read contract")
         result: list[dict[str, Any]] = []
+        existing_assignments: list[Mapping[str, Any]] = []
         for digest in digests:
-            assignment = self._load_facet_assignment(head, digest, taxonomy)
+            assignment = self._load_facet_assignment(
+                head,
+                digest,
+                taxonomy,
+                existing_assignments=existing_assignments,
+            )
+            existing_assignments.append(assignment)
             target = assignment.get("target", {})
             if target_id is not None and target.get("target_id") != target_id:
                 continue
@@ -226,7 +239,12 @@ class MemoryReader:
                 if assignment_digest in seen:
                     raise MemoryReadError("knowledge record contains duplicate facet assignment references")
                 seen.add(assignment_digest)
-                assignment = self._load_facet_assignment(head, assignment_digest, taxonomy)
+                assignment = self._load_facet_assignment(
+                    head,
+                    assignment_digest,
+                    taxonomy,
+                    existing_assignments=assignments,
+                )
                 if not self._assignment_targets_record(assignment, record):
                     raise MemoryReadError("facet assignment target does not match its knowledge record")
                 assignments.append(assignment)
@@ -701,8 +719,15 @@ class MemoryReader:
             if len(set(assignment_digests)) != len(assignment_digests):
                 raise MemoryReadError("catalogue facet_assignments contains duplicate references")
 
+            prior_assignments: list[Mapping[str, Any]] = []
             for assignment_digest in assignment_digests:
-                assignment = self._load_facet_assignment(head, assignment_digest, taxonomy)
+                assignment = self._load_facet_assignment(
+                    head,
+                    assignment_digest,
+                    taxonomy,
+                    existing_assignments=prior_assignments,
+                )
+                prior_assignments.append(assignment)
                 target = assignment.get("target")
                 if not isinstance(target, Mapping):
                     raise MemoryReadError("facet assignment target is malformed")

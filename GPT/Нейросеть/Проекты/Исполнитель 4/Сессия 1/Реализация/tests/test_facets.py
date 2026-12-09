@@ -169,3 +169,39 @@ def test_filter_rejects_assignment_from_another_taxonomy_version():
         taxonomy=taxonomy(),
     )
     assert selected == []
+
+
+def test_single_cardinality_allows_repeated_same_value_from_distinct_origins():
+    value = taxonomy()
+    value["facets"][0]["cardinality"] = "one"
+    value["facets"][0]["values"].append(
+        {"value_id": "organisation", "label": "Organisation"}
+    )
+
+    rule_proposal = assignment(state="proposed")
+    rule_proposal["assignment_id"] = "sha256:" + "b" * 64
+    rule_proposal["origin"] = "rule"
+
+    model_proposal = assignment(state="proposed")
+    model_proposal["assignment_id"] = "sha256:" + "c" * 64
+    model_proposal["origin"] = "model"
+
+    # One logical value may have several independent provenance records.
+    validate_facet_assignment(
+        model_proposal,
+        value,
+        existing_assignments=[rule_proposal],
+    )
+
+    conflicting = assignment(
+        state="proposed",
+        value="organisation",
+    )
+    conflicting["assignment_id"] = "sha256:" + "d" * 64
+    conflicting["origin"] = "model"
+    with pytest.raises(FacetValidationError, match="different active value"):
+        validate_facet_assignment(
+            conflicting,
+            value,
+            existing_assignments=[rule_proposal],
+        )
