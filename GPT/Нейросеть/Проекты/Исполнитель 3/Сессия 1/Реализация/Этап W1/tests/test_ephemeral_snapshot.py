@@ -92,7 +92,7 @@ def test_rejects_a_source_checkout_that_does_not_match_the_supplied_commit(tmp_p
     checkout, source, source_sha = _source_checkout(tmp_path)
     wrong_sha = "0" * 40 if source_sha != "0" * 40 else "1" * 40
 
-    with pytest.raises(EphemeralSnapshotError, match="HEAD differs"):
+    with pytest.raises(EphemeralSnapshotError, match="HEAD differs") as captured:
         build_ephemeral_pinned_snapshot(
             vault_git_root=checkout,
             vault_root=source,
@@ -101,6 +101,7 @@ def test_rejects_a_source_checkout_that_does_not_match_the_supplied_commit(tmp_p
             workflow_run_id="synthetic-run-2",
         )
 
+    assert captured.value.diagnostic_code == "EPHEMERAL_SOURCE_CHECKOUT_ERROR"
     assert not (tmp_path / "runner-temp").exists()
 
 
@@ -108,7 +109,7 @@ def test_rejects_dirty_source_checkout_before_indexing(tmp_path: Path):
     checkout, source, source_sha = _source_checkout(tmp_path)
     (source / "uncommitted.md").write_text("not pinned\n", encoding="utf-8")
 
-    with pytest.raises(EphemeralSnapshotError, match="dirty"):
+    with pytest.raises(EphemeralSnapshotError, match="dirty") as captured:
         build_ephemeral_pinned_snapshot(
             vault_git_root=checkout,
             vault_root=source,
@@ -116,6 +117,8 @@ def test_rejects_dirty_source_checkout_before_indexing(tmp_path: Path):
             source_commit_sha=source_sha,
             workflow_run_id="synthetic-run-3",
         )
+
+    assert captured.value.diagnostic_code == "EPHEMERAL_SOURCE_CHECKOUT_ERROR"
 
 
 def test_rejects_source_symlinks_before_e1_traversal(tmp_path: Path):
@@ -127,7 +130,7 @@ def test_rejects_source_symlinks_before_e1_traversal(tmp_path: Path):
     _git(checkout, "commit", "--no-gpg-sign", "-m", "Add synthetic source symlink")
     source_sha = _git(checkout, "rev-parse", "HEAD")
 
-    with pytest.raises(EphemeralSnapshotError, match="symlink"):
+    with pytest.raises(EphemeralSnapshotError, match="symlink") as captured:
         build_ephemeral_pinned_snapshot(
             vault_git_root=checkout,
             vault_root=source,
@@ -135,6 +138,8 @@ def test_rejects_source_symlinks_before_e1_traversal(tmp_path: Path):
             source_commit_sha=source_sha,
             workflow_run_id="synthetic-run-4",
         )
+
+    assert captured.value.diagnostic_code == "EPHEMERAL_SOURCE_CHECKOUT_ERROR"
 
 
 def test_pinned_snapshot_detects_temporary_sqlite_tampering(tmp_path: Path):
@@ -167,7 +172,7 @@ def test_pinned_snapshot_detects_source_head_drift(tmp_path: Path):
 def test_rejects_workspace_inside_source_checkout(tmp_path: Path):
     checkout, source, source_sha = _source_checkout(tmp_path)
 
-    with pytest.raises(EphemeralSnapshotError, match="outside"):
+    with pytest.raises(EphemeralSnapshotError, match="outside") as captured:
         build_ephemeral_pinned_snapshot(
             vault_git_root=checkout,
             vault_root=source,
@@ -175,6 +180,8 @@ def test_rejects_workspace_inside_source_checkout(tmp_path: Path):
             source_commit_sha=source_sha,
             workflow_run_id="synthetic-run-5",
         )
+
+    assert captured.value.diagnostic_code == "EPHEMERAL_WORKSPACE_ERROR"
 
 
 
@@ -1419,3 +1426,112 @@ def test_e1_index_failure_exposes_only_a_safe_stage_code(tmp_path: Path, monkeyp
     assert captured.value.diagnostic_code == "EPHEMERAL_E1_INDEX_ERROR"
     assert "private source fragment" not in str(captured.value)
     assert str(tmp_path) not in str(captured.value)
+
+
+
+def test_dependency_import_failure_has_a_safe_stage_code(tmp_path: Path, monkeypatch):
+    import builtins
+
+    checkout, source, source_sha = _source_checkout(tmp_path)
+    original_import = builtins.__import__
+
+    def fail_e1_import(name, globals=None, locals=None, fromlist=(), level=0):
+        if name == "sfra_indexer":
+            raise ImportError("private package path and environment detail")
+        return original_import(name, globals, locals, fromlist, level)
+
+    monkeypatch.setattr(builtins, "__import__", fail_e1_import)
+
+    with pytest.raises(EphemeralSnapshotError) as captured:
+        build_ephemeral_pinned_snapshot(
+            vault_git_root=checkout,
+            vault_root=source,
+            workspace_root=tmp_path / "runner-temp",
+            source_commit_sha=source_sha,
+            workflow_run_id="synthetic-dependency-failure",
+        )
+
+    assert captured.value.diagnostic_code == "EPHEMERAL_DEPENDENCY_ERROR"
+    assert "private package path" not in str(captured.value)
+    assert "environment detail" not in str(captured.value)
+
+
+def test_sidecar_creation_failure_has_a_safe_stage_code(tmp_path: Path, monkeypatch):
+    from sfra_indexer import state as index_state
+
+    checkout, source, source_sha = _source_checkout(tmp_path)
+
+    def fail_sidecar(*args, **kwargs):
+        raise RuntimeError("private source path and SQLite detail")
+
+    monkeypatch.setattr(index_state, "create_state_snapshot", fail_sidecar)
+
+    with pytest.raises(EphemeralSnapshotError) as captured:
+        build_ephemeral_pinned_snapshot(
+            vault_git_root=checkout,
+            vault_root=source,
+            workspace_root=tmp_path / "runner-temp",
+            source_commit_sha=source_sha,
+            workflow_run_id="synthetic-sidecar-failure",
+        )
+
+    assert captured.value.diagnostic_code == "EPHEMERAL_SIDECAR_BUILD_ERROR"
+    assert "private source path" not in str(captured.value)
+    assert "SQLite detail" not in str(captured.value)
+
+
+def test_e3_binding_failure_has_a_safe_stage_code(tmp_path: Path, monkeypatch):
+    import sfra_context_integrations
+
+    checkout, source, source_sha = _source_checkout(tmp_path)
+
+    def fail_binding(*args, **kwargs):
+        raise RuntimeError("private manifest path and identity detail")
+
+    monkeypatch.setattr(sfra_context_integrations, "bind_pinned_snapshot", fail_binding)
+
+    with pytest.raises(EphemeralSnapshotError) as captured:
+        build_ephemeral_pinned_snapshot(
+            vault_git_root=checkout,
+            vault_root=source,
+            workspace_root=tmp_path / "runner-temp",
+            source_commit_sha=source_sha,
+            workflow_run_id="synthetic-e3-failure",
+        )
+
+    assert captured.value.diagnostic_code == "EPHEMERAL_E3_BIND_ERROR"
+    assert "private manifest path" not in str(captured.value)
+    assert "identity detail" not in str(captured.value)
+
+
+def test_final_integrity_failure_has_a_safe_stage_code(tmp_path: Path, monkeypatch):
+    import sfra_web_adapter.ephemeral_snapshot as snapshot_module
+
+    checkout, source, source_sha = _source_checkout(tmp_path)
+    original_git = snapshot_module._git
+    checkout_status_checks = 0
+
+    def fail_final_checkout_check(root: Path, *arguments: str) -> str:
+        nonlocal checkout_status_checks
+        if (
+            Path(root).resolve() == checkout.resolve()
+            and arguments == ("status", "--porcelain", "--untracked-files=all")
+        ):
+            checkout_status_checks += 1
+            if checkout_status_checks == 2:
+                raise RuntimeError("private final integrity details")
+        return original_git(root, *arguments)
+
+    monkeypatch.setattr(snapshot_module, "_git", fail_final_checkout_check)
+
+    with pytest.raises(EphemeralSnapshotError) as captured:
+        build_ephemeral_pinned_snapshot(
+            vault_git_root=checkout,
+            vault_root=source,
+            workspace_root=tmp_path / "runner-temp",
+            source_commit_sha=source_sha,
+            workflow_run_id="synthetic-final-verification-failure",
+        )
+
+    assert captured.value.diagnostic_code == "EPHEMERAL_FINAL_VERIFY_ERROR"
+    assert "private final integrity details" not in str(captured.value)
