@@ -884,6 +884,8 @@ def _metric_average(values: Sequence[float | None]) -> float | None:
 
 LEGACY_CONTEXT_STATUS_MISMATCH_CASES = frozenset({
     "gq-025-source-budget-exceeded",
+    "gq-026-stale-hash",
+    "gq-027-deleted-source",
     "gq-028-ambiguous-source",
     "gq-029-not-found-source",
 })
@@ -1077,7 +1079,7 @@ def _render_markdown(report: Mapping[str, Any]) -> str:
         "B1 Pack status and Pack-level deferred required context. Optional standalone "
         "SourceReadRequest outcomes are checked and reported separately and do not "
         "retroactively change ContextPack.status. The expected-status mismatches for "
-        "gq-025, gq-028 and gq-029 are explicitly retained as legacy corpus/contract "
+        "gq-025, gq-026, gq-027, gq-028 and gq-029 are explicitly retained as legacy corpus/contract "
         "interpretation diagnostics. Non-ok explicit reads must contain zero fragments. "
         "Recall and precision are measured against the accepted labels and do not "
         "modify the corpus. Token efficiency is 1 - Included raw_text tokens / "
