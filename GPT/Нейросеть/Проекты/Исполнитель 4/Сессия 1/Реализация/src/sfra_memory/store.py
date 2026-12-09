@@ -11,6 +11,7 @@ from typing import Any, Mapping, Protocol
 from jsonschema import Draft202012Validator, FormatChecker, SchemaError, ValidationError
 
 from .canonical import canonical_json_bytes, content_digest, logical_record_id
+from .facet_engine import FacetValidationError, validate_facet_assignment
 from .github_gitdata import BranchConflict, MEMORY_BRANCH, MEMORY_ROOT, MAX_BLOB_BYTES
 
 _MAX_RETRIES = 4
@@ -100,6 +101,37 @@ class MemoryStore:
         except (SchemaError, ValidationError, TypeError, ValueError) as exc:
             # Do not echo record values or potentially sensitive content.
             raise MemorySchemaError(f"record failed validation against {schema_name}: {type(exc).__name__}") from None
+        if schema_name == "facet-assignment.schema.json":
+            self._validate_facet_assignment(head, record)
+
+    def _validate_facet_assignment(self, head: str, record: dict[str, Any]) -> None:
+        catalogue_path = f"{MEMORY_ROOT}catalogue/current.json"
+        catalogue_raw = self.port.read_file(head, catalogue_path)
+        if catalogue_raw is None:
+            raise MemorySchemaError("facet assignment cannot resolve the memory catalogue")
+        catalogue = self._json_object(catalogue_raw, "catalogue")
+        taxonomy_ref = catalogue.get("taxonomy")
+        if not isinstance(taxonomy_ref, dict):
+            raise MemorySchemaError("facet assignment cannot resolve the current taxonomy")
+        if (
+            record.get("taxonomy", {}).get("taxonomy_id") != taxonomy_ref.get("taxonomy_id")
+            or record.get("taxonomy", {}).get("version") != taxonomy_ref.get("version")
+        ):
+            raise MemorySchemaError("facet assignment references a non-current taxonomy version")
+        taxonomy_path = taxonomy_ref.get("path")
+        if not isinstance(taxonomy_path, str) or not taxonomy_path.startswith(f"{MEMORY_ROOT}taxonomy/"):
+            raise MemorySchemaError("catalogue taxonomy path is outside the taxonomy root")
+        taxonomy_raw = self.port.read_file(head, taxonomy_path)
+        if taxonomy_raw is None:
+            raise MemorySchemaError("current taxonomy object is missing")
+        expected_hash = taxonomy_ref.get("sha256")
+        if expected_hash is not None and content_digest(taxonomy_raw) != expected_hash:
+            raise MemorySchemaError("current taxonomy digest does not match the catalogue")
+        taxonomy = self._json_object(taxonomy_raw, "taxonomy")
+        try:
+            validate_facet_assignment(record, taxonomy)
+        except FacetValidationError:
+            raise MemorySchemaError("facet assignment does not match the current taxonomy") from None
 
     @staticmethod
     def _parse_time(value: Any) -> datetime:
@@ -134,11 +166,20 @@ class MemoryStore:
             raise ValueError("target_type is required")
         timestamp = self._parse_time(created_at)
         id_field, schema_name, catalogue_key, default_event_type = _ID_FIELDS[record_kind]
-        event_type = "decision_recorded" if record_kind == "interaction_record" and any(
+        if record_kind == "facet_assignment":
+            event_type = (
+                "facet_assignment_proposed"
+                if record.get("state") == "proposed"
+                else "facet_assignment_reviewed"
+            )
+        elif record_kind == "interaction_record" and any(
             item.get("entry_type") == "decision"
             for item in (record.get("entries") or [])
             if isinstance(item, dict)
-        ) else default_event_type
+        ):
+            event_type = "decision_recorded"
+        else:
+            event_type = default_event_type
         if event_type not in _EVENT_TYPES:
             raise ValueError("unsupported event type")
 

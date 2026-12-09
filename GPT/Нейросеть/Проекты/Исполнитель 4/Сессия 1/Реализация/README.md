@@ -10,6 +10,7 @@ This package is the first GitHub Git-data adapter for the repository-backed memo
 - Atomic Git-data commits containing the immutable object, event, event-head and updated catalogue.
 - Exact-commit read-back verification.
 - Non-force branch advancement. A racing writer cannot overwrite another writer's commit.
+- Hierarchical taxonomy/assignment validation and explicit facet filtering that defaults to confirmed assignments only.
 - Fixed branch/path allowlists and a bounded JSON object size.
 
 ## Store protocol
@@ -19,6 +20,10 @@ Each object has a logical ID (hash of the record without its ID field) and a phy
 Each accepted write emits an event at `memory/v1/events/<event-id>.json`. Events form a hash chain using sequence number and previous event digest. In the same commit, the store advances `ledger/HEAD.json` and `catalogue/current.json`.
 
 The commit is created with the exact observed `sfra-memory` head as its parent. The Git ref update is non-force. The store retries from a freshly read head after a concurrency conflict, but never force-pushes. Exact output bytes are read back from the resulting commit before success is returned.
+
+## Facet semantics
+
+Taxonomy structure is checked for duplicate IDs, unresolved parents, cycles and invalid value hierarchies. An assignment must resolve against the exact taxonomy ID/version, use a facet that applies to its target type, and use a valid controlled value where required. A taxonomy in draft/review state accepts proposals but cannot yield confirmed assignments. Query filtering supports all/any facet conditions, exclusions and optional descendant matching; proposed labels are excluded unless the caller explicitly opts in.
 
 ## Boundaries
 
