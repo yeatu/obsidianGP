@@ -35,15 +35,16 @@ jobs:
           ref: ${{ github.event.pull_request.head.sha }}
           persist-credentials: false
           sparse-checkout: |
-            .github/workflows
-            SFRA_TEST/real-materials-pilot
-            GPT/Нейросеть/Проекты/Исполнитель 1/Сессия 1/Реализация
-            GPT/Нейросеть/Проекты/Исполнитель 2/Сессия 1/Реализация/source
-            GPT/Нейросеть/Проекты/Исполнитель 3/Сессия 1/Реализация/Этап Б1
-            GPT/Нейросеть/Проекты/Исполнитель 3/Сессия 1/Реализация/Этап В1
-            GPT/Нейросеть/Проекты/Исполнитель 3/Сессия 1/Реализация/Этап В2.2
-            GPT/Нейросеть/Проекты/Исполнитель 3/Сессия 1/Реализация/Этап W1
-          sparse-checkout-cone-mode: true
+            /.github/workflows/
+            /SFRA_TEST/real-materials-pilot/
+            /GPT/Нейросеть/Проекты/Исполнитель 1/Сессия 1/Реализация/
+            /GPT/Нейросеть/Проекты/Исполнитель 2/Сессия 1/Реализация/source/
+            /GPT/Нейросеть/Проекты/Исполнитель 3/Сессия 1/Реализация/Этап Б1/
+            /GPT/Нейросеть/Проекты/Исполнитель 3/Сессия 1/Реализация/Этап В1/
+            /GPT/Нейросеть/Проекты/Исполнитель 3/Сессия 1/Реализация/Этап В2.2/
+            /GPT/Нейросеть/Проекты/Исполнитель 3/Сессия 1/Реализация/Этап W1/
+            /GPT/Нейросеть/Проекты/Аналитик 1/Сессия 4/Issue 41/corpus.v1.json
+          sparse-checkout-cone-mode: false
 
       - name: Assert the pilot harness checkout excludes real source and state
         shell: bash
@@ -51,6 +52,12 @@ jobs:
           set -euo pipefail
           test ! -e "ГП"
           test ! -e "sfra-state"
+          GOLD_DIR="GPT/Нейросеть/Проекты/Аналитик 1/Сессия 4/Issue 41"
+          test -f "$GOLD_DIR/corpus.v1.json"
+          test ! -e "$GOLD_DIR/README.md"
+          test ! -e "$GOLD_DIR/annotation-guide.md"
+          test ! -e "$GOLD_DIR/coverage-matrix.md"
+          test ! -e "$GOLD_DIR/gold-case.schema.json"
           sparse_paths="$(git sparse-checkout list)"
           ! printf '%s\n' "$sparse_paths" | grep -Eq '^(ГП|sfra-state)(/|$)'
 
