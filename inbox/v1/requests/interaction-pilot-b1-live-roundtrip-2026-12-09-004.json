@@ -1,0 +1,114 @@
+{
+  "format": "sfra.memory.write-request.v1",
+  "schema_version": 1,
+  "request_id": "interaction-pilot-b1-live-roundtrip-2026-12-09-004",
+  "record_kind": "interaction_record",
+  "actor_type": "assistant",
+  "actor_id": "assistant",
+  "created_at": "2026-12-09T16:04:02Z",
+  "target_type": "interaction",
+  "record": {
+    "format": "sfra.interaction-record.v1",
+    "schema_version": 1,
+    "session_id": "sfra-interaction-memory-pilot-2026-12-09",
+    "sequence": 4,
+    "capture_mode": "structured",
+    "created_at": "2026-12-09T16:04:02Z",
+    "updated_at": "2026-12-09T16:04:02Z",
+    "participants": [
+      {
+        "participant_id": "owner",
+        "role": "user",
+        "label": "repository owner"
+      },
+      {
+        "participant_id": "assistant",
+        "role": "assistant",
+        "label": "ChatGPT"
+      }
+    ],
+    "entries": [
+      {
+        "entry_id": "summary-004",
+        "entry_type": "summary",
+        "created_at": "2026-12-09T16:04:02Z",
+        "speaker_id": "assistant",
+        "content": "Пилот SFRA продолжен: вычислительная память получила первый live B1 Context Pack и проверенный путь восстановления.\n\nPR #593 добавил append-only inbox rejection tombstones и live read-back проверку computation artifacts через MemoryReader; CI run #48343042591 прошёл (75 tests passed). Ошибочная синтетическая заявка с неверным SHA-256 осталась неизменяемой и была исключена из обработки через rejection record; исправленная заявка получила новый request ID.\n\nWorkflow run #48343693319 завершился успешно. Синтетический B1 Context Pack размером 521088 байт сохранён в двух immutable chunks и восстановлен MemoryReader побайтно. Аудит подтвердил generation 5, ledger sequence 5, 5 событий, 5 объектов, 2 payload chunks и одну taxonomy snapshot. Interaction Memory восстановлена: 3 записи и 9 transcript entries основной пилотной сессии; 1 запись и 1 entry транспортной пробы.\n\nsfra-memory head: aa56b97112794a48b6bb7303155c86dce6fc2e65. main source binding: d56ac9eeffa62b3c512a0c87d36aa45ddd8cf086. Payload является синтетическим тестом, не содержит Vault-derived текста. Реальный E1/Vault импорт не выполнялся; W1 остаётся read-only; real-E1 workflow остаётся отключённым.\n",
+        "content_format": "markdown",
+        "tags": [
+          "sfra",
+          "computation-memory",
+          "b1",
+          "live-roundtrip",
+          "progress"
+        ]
+      },
+      {
+        "entry_id": "decision-004",
+        "entry_type": "decision",
+        "created_at": "2026-12-09T16:04:02Z",
+        "speaker_id": "assistant",
+        "content": "Ошибочные inbox requests не переписываются и не удаляются: они остаются неизменяемыми и выводятся из обработки только через валидный rejection tombstone с отдельным replacement request ID.",
+        "content_format": "plain_text",
+        "tags": [
+          "append-only",
+          "rejection",
+          "integrity"
+        ]
+      },
+      {
+        "entry_id": "constraint-004",
+        "entry_type": "constraint",
+        "created_at": "2026-12-09T16:04:02Z",
+        "speaker_id": "assistant",
+        "content": "Не импортировать реальные Vault/E1 данные и не публиковать Vault-derived metadata в Actions logs. Сохранять W1 read-only; тесты вычислительной памяти использовать синтетические данные до отдельного безопасного capture design.",
+        "content_format": "plain_text",
+        "tags": [
+          "security",
+          "vault",
+          "read-only",
+          "synthetic-only"
+        ]
+      },
+      {
+        "entry_id": "question-004",
+        "entry_type": "open_question",
+        "created_at": "2026-12-09T16:04:02Z",
+        "speaker_id": "assistant",
+        "content": "Как построить отдельный privacy-safe E1 snapshot capture и E2 retrieval artifact flow так, чтобы не выводить Vault-derived content или metadata в публичные Actions logs?",
+        "content_format": "plain_text",
+        "tags": [
+          "e1",
+          "e2",
+          "privacy",
+          "workflow"
+        ]
+      },
+      {
+        "entry_id": "intent-004",
+        "entry_type": "intent",
+        "created_at": "2026-12-09T16:04:02Z",
+        "speaker_id": "assistant",
+        "content": "Следующий этап: подготовить E1 snapshot manifest/index export и E2 retrieval result capture adapters на синтетических fixture данных; real-Vault capture отдельно спроектировать и не включать автоматически.",
+        "content_format": "plain_text",
+        "tags": [
+          "next-step",
+          "e1",
+          "e2",
+          "b1"
+        ]
+      }
+    ],
+    "summary": "Пилот SFRA продолжен: вычислительная память получила первый live B1 Context Pack и проверенный путь восстановления.\n\nPR #593 добавил append-only inbox rejection tombstones и live read-back проверку computation artifacts через MemoryReader; CI run #48343042591 прошёл (75 tests passed). Ошибочная синтетическая заявка с неверным SHA-256 осталась неизменяемой и была исключена из обработки через rejection record; исправленная заявка получила новый request ID.\n\nWorkflow run #48343693319 завершился успешно. Синтетический B1 Context Pack размером 521088 байт сохранён в двух immutable chunks и восстановлен MemoryReader побайтно. Аудит подтвердил generation 5, ledger sequence 5, 5 событий, 5 объектов, 2 payload chunks и одну taxonomy snapshot. Interaction Memory восстановлена: 3 записи и 9 transcript entries основной пилотной сессии; 1 запись и 1 entry транспортной пробы.\n\nsfra-memory head: aa56b97112794a48b6bb7303155c86dce6fc2e65. main source binding: d56ac9eeffa62b3c512a0c87d36aa45ddd8cf086. Payload является синтетическим тестом, не содержит Vault-derived текста. Реальный E1/Vault импорт не выполнялся; W1 остаётся read-only; real-E1 workflow остаётся отключённым.\n",
+    "decisions": [],
+    "open_questions": [
+      "Как построить отдельный privacy-safe E1 snapshot capture и E2 retrieval artifact flow без публикации Vault-derived metadata?"
+    ],
+    "intents": [
+      "Подготовить E1 snapshot manifest/index export и E2 retrieval result capture adapters на синтетических fixtures.",
+      "Оставить реальный Vault capture выключенным до отдельного безопасного проектирования."
+    ],
+    "state": "open",
+    "source_commit_sha": "d56ac9eeffa62b3c512a0c87d36aa45ddd8cf086"
+  }
+}
