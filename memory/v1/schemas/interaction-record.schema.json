@@ -4,25 +4,287 @@
   "title": "SFRA Interaction Record v1",
   "type": "object",
   "additionalProperties": false,
-  "required": ["format","schema_version","interaction_id","session_id","sequence","capture_mode","created_at","participants","entries","state"],
+  "required": [
+    "format",
+    "schema_version",
+    "interaction_id",
+    "session_id",
+    "sequence",
+    "capture_mode",
+    "created_at",
+    "participants",
+    "entries",
+    "state"
+  ],
   "properties": {
-    "format":{"const":"sfra.interaction-record.v1"},
-    "schema_version":{"const":1},
-    "interaction_id":{"type":"string","pattern":"^sha256:[0-9a-f]{64}$"},
-    "session_id":{"type":"string","minLength":1},
-    "sequence":{"type":"integer","minimum":1},
-    "capture_mode":{"enum":["full_transcript","structured","summary","decision_log","mixed"]},
-    "created_at":{"type":"string","format":"date-time"},
-    "updated_at":{"type":["string","null"],"format":"date-time"},
-    "participants":{"type":"array","minItems":1,"items":{"type":"object","additionalProperties":false,"required":["participant_id","role"],"properties":{"participant_id":{"type":"string"},"role":{"enum":["user","assistant","tool","system","other"]},"label":{"type":["string","null"]}}}},
-    "conversation_ref":{"type":["string","null"]},
-    "entries":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["entry_id","entry_type","created_at","content"],"properties":{"entry_id":{"type":"string"},"entry_type":{"enum":["message","summary","decision","open_question","intent","constraint","correction","tool_event","attachment_ref"]},"created_at":{"type":"string","format":"date-time"},"speaker_id":{"type":["string","null"]},"content":{"type":"string"},"content_format":{"enum":["plain_text","markdown","json","reference"]},"reply_to":{"type":["string","null"]},"attachments":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["media_type","reference"],"properties":{"media_type":{"type":"string"},"reference":{"type":"string"},"sha256":{"type":["string","null"],"pattern":"^sha256:[0-9a-f]{64}$"},"byte_size":{"type":["integer","null"],"minimum":0}}}},"tags":{"type":"array","items":{"type":"string"}}}}},
-    "summary":{"type":["string","null"]},
-    "decisions":{"type":"array","items":{"type":"string","pattern":"^sha256:[0-9a-f]{64}$"}},
-    "open_questions":{"type":"array","items":{"type":"string"}},
-    "intents":{"type":"array","items":{"type":"string"}},
-    "state":{"enum":["open","closed","superseded","archived"]},
-    "source_commit_sha":{"type":["string","null"],"pattern":"^[0-9a-f]{40}$"},
-    "facet_assignments":{"type":"array","items":{"type":"string","pattern":"^sha256:[0-9a-f]{64}$"}}
+    "format": {
+      "const": "sfra.interaction-record.v1"
+    },
+    "schema_version": {
+      "const": 1
+    },
+    "interaction_id": {
+      "type": "string",
+      "pattern": "^sha256:[0-9a-f]{64}$"
+    },
+    "session_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "sequence": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "capture_mode": {
+      "enum": [
+        "full_transcript",
+        "structured",
+        "summary",
+        "decision_log",
+        "mixed"
+      ]
+    },
+    "created_at": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "updated_at": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "format": "date-time"
+    },
+    "participants": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "participant_id",
+          "role"
+        ],
+        "properties": {
+          "participant_id": {
+            "type": "string"
+          },
+          "role": {
+            "enum": [
+              "user",
+              "assistant",
+              "tool",
+              "system",
+              "other"
+            ]
+          },
+          "label": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      }
+    },
+    "conversation_ref": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "entries": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "entry_id",
+          "entry_type",
+          "created_at",
+          "content"
+        ],
+        "properties": {
+          "entry_id": {
+            "type": "string"
+          },
+          "entry_type": {
+            "enum": [
+              "message",
+              "summary",
+              "decision",
+              "open_question",
+              "intent",
+              "constraint",
+              "correction",
+              "tool_event",
+              "attachment_ref"
+            ]
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "speaker_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "content": {
+            "type": "string"
+          },
+          "content_format": {
+            "enum": [
+              "plain_text",
+              "markdown",
+              "json",
+              "reference"
+            ]
+          },
+          "reply_to": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "attachments": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "media_type",
+                "reference"
+              ],
+              "properties": {
+                "media_type": {
+                  "type": "string"
+                },
+                "reference": {
+                  "type": "string"
+                },
+                "sha256": {
+                  "type": [
+                    "string",
+                    "null"
+                  ],
+                  "pattern": "^sha256:[0-9a-f]{64}$"
+                },
+                "byte_size": {
+                  "type": [
+                    "integer",
+                    "null"
+                  ],
+                  "minimum": 0
+                }
+              }
+            }
+          },
+          "tags": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        }
+      }
+    },
+    "summary": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "decisions": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "pattern": "^sha256:[0-9a-f]{64}$"
+      }
+    },
+    "open_questions": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "intents": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "state": {
+      "enum": [
+        "open",
+        "closed",
+        "superseded",
+        "archived"
+      ]
+    },
+    "source_commit_sha": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "pattern": "^[0-9a-f]{40}$"
+    },
+    "facet_assignments": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "pattern": "^sha256:[0-9a-f]{64}$"
+      }
+    },
+    "transcript_payload": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "media_type",
+        "sha256",
+        "byte_size",
+        "parts"
+      ],
+      "properties": {
+        "media_type": {
+          "type": "string"
+        },
+        "sha256": {
+          "type": "string",
+          "pattern": "^sha256:[0-9a-f]{64}$"
+        },
+        "byte_size": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "parts": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "path",
+              "sha256",
+              "byte_size"
+            ],
+            "properties": {
+              "path": {
+                "type": "string"
+              },
+              "sha256": {
+                "type": "string",
+                "pattern": "^sha256:[0-9a-f]{64}$"
+              },
+              "byte_size": {
+                "type": "integer",
+                "minimum": 1
+              }
+            }
+          }
+        }
+      }
+    }
   }
 }
