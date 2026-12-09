@@ -472,3 +472,112 @@ def test_interaction_inbox_round_trips_through_store_and_reader(tmp_path):
     assert replay.commit_sha == first_head
     assert port.head == first_head
     assert port.commits == 1
+
+
+
+def test_query_artifacts_filters_exact_provenance_and_links():
+    port = FakeGitDataPort()
+    store = MemoryStore(port)
+    reader = MemoryReader(port)
+    source_commit = "b" * 40
+    snapshot_id = "sha256:" + "c" * 64
+    interaction_ref = "sha256:" + "d" * 64
+    shared_node = "node:project/identity"
+
+    def append_artifact(
+        *,
+        kind: str,
+        component: str,
+        event_id: str,
+        created_at: str,
+        payload_data: dict,
+        interaction_refs: list[str] | None = None,
+    ):
+        artifact = {
+            "format": "sfra.computation-artifact.v1",
+            "schema_version": 1,
+            "artifact_kind": kind,
+            "created_at": created_at,
+            "source_binding": {
+                "repository": "yeatu/obsidianGP",
+                "branch": "main",
+                "commit_sha": source_commit,
+                "scope": "ГП/",
+                "snapshot_id": snapshot_id,
+            },
+            "producer": {
+                "component": component,
+                "version": "2.0.0",
+                "schema_version": 1,
+            },
+            "payload": {"media_type": "application/json"},
+            "node_refs": [
+                {"node_id": shared_node, "content_hash": "sha256:" + "e" * 64}
+            ],
+            "interaction_refs": interaction_refs or [],
+        }
+        return store.append_artifact_payload(
+            artifact,
+            canonical_json_bytes(payload_data),
+            event_id=event_id,
+            actor_type="system",
+            actor_id="test",
+            created_at=created_at,
+        )
+
+    e1 = append_artifact(
+        kind="e1_index_snapshot",
+        component="E1",
+        event_id="query-e1-snapshot",
+        created_at="2026-12-09T12:00:00Z",
+        payload_data={"kind": "e1", "verified": True},
+    )
+    b1 = append_artifact(
+        kind="b1_context_pack",
+        component="B1",
+        event_id="query-b1-context-pack",
+        created_at="2026-12-09T12:01:00Z",
+        payload_data={"kind": "b1", "schema_version": "sfra.context_pack.v1"},
+        interaction_refs=[interaction_ref],
+    )
+
+    matches = reader.query_artifacts(
+        artifact_kind="b1_context_pack",
+        source_commit_sha=source_commit,
+        snapshot_id=snapshot_id,
+        producer_component="B1",
+        node_id=shared_node,
+        interaction_ref=interaction_ref,
+    )
+    assert len(matches) == 1
+    assert matches[0]["object_sha256"] == b1.object_sha256
+    restored = reader.load_artifact_payload(
+        matches[0]["object_sha256"],
+        commit_sha=b1.commit_sha,
+    )
+    assert json.loads(restored) == {
+        "kind": "b1",
+        "schema_version": "sfra.context_pack.v1",
+    }
+
+    by_node = reader.query_artifacts(node_id=shared_node)
+    assert [item["object_sha256"] for item in by_node] == [
+        b1.object_sha256,
+        e1.object_sha256,
+    ]
+    historical = reader.query_artifacts(commit_sha=e1.commit_sha)
+    assert [item["object_sha256"] for item in historical] == [e1.object_sha256]
+
+
+def test_query_artifacts_rejects_invalid_filters():
+    reader = MemoryReader(FakeGitDataPort())
+    with pytest.raises(ValueError, match="artifact_kind"):
+        reader.query_artifacts(artifact_kind="not-a-kind")
+    with pytest.raises(ValueError, match="source_commit_sha"):
+        reader.query_artifacts(source_commit_sha="main")
+    with pytest.raises(ValueError, match="snapshot_id"):
+        reader.query_artifacts(snapshot_id="latest")
+    with pytest.raises(ValueError, match="interaction_ref"):
+        reader.query_artifacts(interaction_ref="not-a-hash")
+    with pytest.raises(ValueError, match="limit"):
+        reader.query_artifacts(limit=True)
