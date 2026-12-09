@@ -52,6 +52,17 @@ A dedicated GitHub Actions writer consumes immutable requests from the `sfra-mem
 - The package supports full interaction payloads through the interaction schema; caller capture policy is explicit and is not altered by repository visibility.
 - Credentials and private keys are never accepted as memory payload fields by the future request envelope.
 
+## Read-only integrity audit
+
+Run the memory auditor against the current branch head or a pinned commit SHA:
+
+```bash
+GITHUB_TOKEN=... python -m sfra_memory.cli audit --repository yeatu/obsidianGP
+GITHUB_TOKEN=... python -m sfra_memory.cli audit --repository yeatu/obsidianGP --commit-sha <full-commit-sha>
+```
+
+A dedicated read-only GitHub Actions workflow audits each push to `sfra-memory` under `memory/v1/**`. It checks out the exact pushed commit and grants only `contents: read`.
+
 ## Run tests
 
 ```bash
