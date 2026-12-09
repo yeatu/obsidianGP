@@ -18,6 +18,8 @@ _SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 _REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 MAX_RESPONSE_BYTES = 16 * 1024 * 1024
 MAX_BLOB_BYTES = 512 * 1024
+# Keep fallback traversal bounded even when the recursive Git Trees response is truncated.
+MAX_TREE_ENTRIES = 250_000
 _MAX_GET_ATTEMPTS = 3
 _RETRYABLE_GET_STATUS = frozenset({429, 500, 502, 503, 504})
 
@@ -134,6 +136,52 @@ class GitHubGitDataPort:
             raise GitDataError("GitHub commit has no valid tree identity")
         return tree_sha
 
+    def _tree_index_from_subtrees(self, root_tree_sha: str) -> dict[str, dict[str, Any]]:
+        """Build the exact path index using bounded non-recursive tree reads."""
+        pending: list[tuple[str, str]] = [("", root_tree_sha)]
+        index: dict[str, dict[str, Any]] = {}
+
+        while pending:
+            prefix, tree_sha = pending.pop()
+            tree = self._request("GET", f"{self._repo_api}/git/trees/{tree_sha}")
+            if tree.get("truncated") is True:
+                raise GitDataError("memory subtree response was truncated")
+            entries = tree.get("tree")
+            if not isinstance(entries, list):
+                raise GitDataError("GitHub returned an invalid memory subtree")
+
+            for item in entries:
+                if not isinstance(item, dict) or not isinstance(item.get("path"), str):
+                    raise GitDataError("GitHub returned an invalid memory tree entry")
+                name = item["path"]
+                # A non-recursive Git tree contains direct child names only.
+                if (
+                    not name
+                    or "/" in name
+                    or "\\" in name
+                    or "\x00" in name
+                    or name in {".", ".."}
+                ):
+                    raise GitDataError("GitHub returned an unsafe memory tree entry path")
+
+                full_path = f"{prefix}/{name}" if prefix else name
+                if full_path in index:
+                    raise GitDataError("GitHub returned duplicate paths in a memory tree")
+
+                normalized = dict(item)
+                normalized["path"] = full_path
+                index[full_path] = normalized
+                if len(index) > MAX_TREE_ENTRIES:
+                    raise GitDataError("memory tree exceeded the configured entry limit")
+
+                if item.get("type") == "tree" and item.get("mode") == "040000":
+                    child_sha = item.get("sha")
+                    if not isinstance(child_sha, str) or not _SHA_RE.fullmatch(child_sha):
+                        raise GitDataError("GitHub returned an invalid memory subtree identity")
+                    pending.append((full_path, child_sha))
+
+        return index
+
     def _tree_index(self, commit_sha: str) -> dict[str, dict[str, Any]]:
         cached = self._tree_cache.get(commit_sha)
         if cached is not None:
@@ -143,19 +191,24 @@ class GitHubGitDataPort:
         tree_sha = self._commit_tree_sha(commit_sha)
         tree = self._request("GET", f"{self._repo_api}/git/trees/{tree_sha}?recursive=1")
         if tree.get("truncated") is True:
-            raise GitDataError("memory tree response was truncated")
-        entries = tree.get("tree")
-        if not isinstance(entries, list):
-            raise GitDataError("GitHub returned an invalid tree")
+            # GitHub caps recursive tree responses. Rebuild the complete index from
+            # immutable child trees instead of using the partial recursive response.
+            index = self._tree_index_from_subtrees(tree_sha)
+        else:
+            entries = tree.get("tree")
+            if not isinstance(entries, list):
+                raise GitDataError("GitHub returned an invalid tree")
+            if len(entries) > MAX_TREE_ENTRIES:
+                raise GitDataError("memory tree exceeded the configured entry limit")
 
-        index: dict[str, dict[str, Any]] = {}
-        for item in entries:
-            if not isinstance(item, dict) or not isinstance(item.get("path"), str):
-                raise GitDataError("GitHub returned an invalid tree entry")
-            entry_path = item["path"]
-            if entry_path in index:
-                raise GitDataError("GitHub returned duplicate paths in a memory tree")
-            index[entry_path] = item
+            index = {}
+            for item in entries:
+                if not isinstance(item, dict) or not isinstance(item.get("path"), str):
+                    raise GitDataError("GitHub returned an invalid tree entry")
+                entry_path = item["path"]
+                if entry_path in index:
+                    raise GitDataError("GitHub returned duplicate paths in a memory tree")
+                index[entry_path] = item
 
         self._tree_cache[commit_sha] = index
         self._tree_cache.move_to_end(commit_sha)
