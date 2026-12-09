@@ -29,12 +29,13 @@ jobs:
     permissions:
       contents: read
     steps:
-      - name: Check out only the pilot harness and SFRA packages
+      - name: Check out pilot harness, SFRA packages, and repository-root marker
         uses: actions/checkout@v4
         with:
           ref: ${{ github.event.pull_request.head.sha }}
           persist-credentials: false
           sparse-checkout: |
+            .github/workflows
             SFRA_TEST/real-materials-pilot
             GPT/Нейросеть/Проекты/Исполнитель 1/Сессия 1/Реализация
             GPT/Нейросеть/Проекты/Исполнитель 2/Сессия 1/Реализация/source
