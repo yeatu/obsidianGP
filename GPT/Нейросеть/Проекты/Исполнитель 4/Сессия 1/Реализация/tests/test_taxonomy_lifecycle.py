@@ -317,3 +317,78 @@ def test_taxonomy_activation_requires_authenticated_reviewer():
             actor_id="yeatu",
             created_at="2026-12-09T14:15:00Z",
         )
+
+
+
+def test_inbox_proposal_and_activation_roundtrip_through_real_memory_store(tmp_path):
+    from sfra_memory.write_request import process_write_request
+
+    port = TaxonomyPort()
+    store = MemoryStore(port)
+    inbox_root = tmp_path / "inbox" / "v1"
+    requests_dir = inbox_root / "requests"
+    requests_dir.mkdir(parents=True)
+
+    proposed_taxonomy = proposal(port)
+    proposal_request = {
+        "format": "sfra.memory.write-request.v1",
+        "schema_version": 1,
+        "request_id": "e2e-taxonomy-proposal-v2",
+        "record_kind": "facet_taxonomy",
+        "taxonomy_action": "propose",
+        "actor_type": "user",
+        "actor_id": "yeatu",
+        "created_at": proposed_taxonomy["created_at"],
+        "target_type": "facet_taxonomy",
+        "record": proposed_taxonomy,
+    }
+    proposal_path = requests_dir / f"{proposal_request['request_id']}.json"
+    proposal_path.write_text(json.dumps(proposal_request), encoding="utf-8")
+    proposal_result = process_write_request(
+        proposal_path,
+        inbox_root=inbox_root,
+        store=store,
+        authenticated_actor="yeatu",
+    )
+    assert proposal_result.sequence == 1
+
+    activation_time = "2026-12-09T15:15:00Z"
+    activation_request = {
+        "format": "sfra.memory.write-request.v1",
+        "schema_version": 1,
+        "request_id": "e2e-taxonomy-activation-v2",
+        "record_kind": "facet_taxonomy",
+        "taxonomy_action": "activate",
+        "actor_type": "user",
+        "actor_id": "yeatu",
+        "created_at": activation_time,
+        "target_type": "facet_taxonomy",
+        "record": {
+            "taxonomy_id": "sfra.core",
+            "version": 2,
+            "reviewer": "yeatu",
+            "reviewed_at": activation_time,
+            "created_at": activation_time,
+        },
+    }
+    activation_path = requests_dir / f"{activation_request['request_id']}.json"
+    activation_path.write_text(json.dumps(activation_request), encoding="utf-8")
+    activation_result = process_write_request(
+        activation_path,
+        inbox_root=inbox_root,
+        store=store,
+        authenticated_actor="yeatu",
+    )
+
+    catalogue = json.loads(port.read_file(port.head, CATALOGUE_PATH))
+    ledger = json.loads(port.read_file(port.head, LEDGER_PATH))
+    active_snapshot = json.loads(
+        port.read_file(port.head, catalogue["taxonomy"]["path"])
+    )
+    assert activation_result.sequence == 2
+    assert catalogue["taxonomy"]["taxonomy_id"] == "sfra.core"
+    assert catalogue["taxonomy"]["version"] == 2
+    assert catalogue["taxonomy"]["status"] == "active"
+    assert active_snapshot["review"]["reviewer"] == "yeatu"
+    assert ledger["sequence"] == 2
+    assert port.commit_count == 2
