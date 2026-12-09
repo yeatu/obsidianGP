@@ -13,6 +13,14 @@ from jsonschema import Draft202012Validator, FormatChecker, SchemaError, Validat
 from .canonical import canonical_json_bytes, content_digest, logical_record_id
 from .facet_engine import FacetValidationError, validate_facet_assignment, validate_taxonomy
 from .github_gitdata import BranchConflict, MEMORY_BRANCH, MEMORY_ROOT, MAX_BLOB_BYTES
+from .entity_registry import (
+    EntityRegistryValidationError,
+    build_entity_registry,
+    validate_entity_record,
+    validate_entity_revision,
+    validate_relation_record,
+    validate_relation_revision,
+)
 
 _MAX_RETRIES = 4
 _ARTIFACT_CHUNK_BYTES = 480 * 1024
@@ -736,6 +744,50 @@ class MemoryStore:
             raise ValueError("created_at must include a timezone")
         return parsed
 
+    def _validate_entity_registry_append(
+        self,
+        head: str,
+        catalogue: Mapping[str, Any],
+        incoming: Mapping[str, Any],
+    ) -> None:
+        """Validate stable entity revisions and relation endpoints at one exact head."""
+        digests = catalogue.get("knowledge_records")
+        if not isinstance(digests, list) or len(digests) > 1000 or len(digests) != len(set(digests)):
+            raise MemorySchemaError("knowledge catalogue is invalid or exceeds the entity registry bound")
+        existing: list[dict[str, Any]] = []
+        for digest in digests:
+            if not isinstance(digest, str) or not re.fullmatch(r"sha256:[0-9a-f]{64}", digest):
+                raise MemorySchemaError("knowledge catalogue contains an invalid object identity")
+            object_path = f"{MEMORY_ROOT}objects/sha256/{digest.split(':', 1)[1]}.json"
+            raw = self.port.read_file(head, object_path)
+            if raw is None or content_digest(raw) != digest:
+                raise MemorySchemaError("knowledge catalogue references a missing or changed object")
+            record = self._json_object(raw, "existing knowledge record")
+            if (
+                record.get("format") != "sfra.knowledge-record.v1"
+                or record.get("record_id") != logical_record_id(record, "record_id")
+            ):
+                raise MemorySchemaError("existing knowledge record identity is inconsistent")
+            existing.append(record)
+
+        try:
+            current = build_entity_registry(existing)
+            if incoming.get("record_kind") == "entity":
+                validate_entity_record(incoming)
+                validate_entity_revision(existing, incoming)
+            elif incoming.get("record_kind") == "relation":
+                relation = validate_relation_record(incoming)
+                validate_relation_revision(existing, incoming)
+                if (
+                    relation.get("source_entity_id") not in current["entities"]
+                    or relation.get("target_entity_id") not in current["entities"]
+                ):
+                    raise EntityRegistryValidationError(
+                        "new relation must resolve both endpoints in the current memory snapshot"
+                    )
+        except EntityRegistryValidationError:
+            raise MemorySchemaError("knowledge entity identity or relation link failed validation") from None
+
     def append_record(
         self,
         record: Mapping[str, Any],
@@ -857,6 +909,8 @@ class MemoryStore:
                 raise MemoryStoreError("catalogue generation and event sequence diverged")
             if catalogue_key not in catalogue or not isinstance(catalogue[catalogue_key], list):
                 raise MemoryStoreError(f"catalogue does not support {record_kind}")
+            if record_kind == "knowledge_record" and supplied.get("record_kind") in {"entity", "relation"}:
+                self._validate_entity_registry_append(head, catalogue, supplied)
 
             existing_object = self.port.read_file(head, object_path)
             if existing_object is not None and existing_object != object_bytes:
