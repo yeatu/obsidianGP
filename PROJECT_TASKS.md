@@ -14,7 +14,8 @@
 
 | Parameter | Decision |
 |---|---|
-| Initial monitored pilot intake | No manual 10-requests/day cap |\n| Expected steady-state daily demand | Not numerically specified |
+| Initial monitored pilot intake | No manual 10-requests/day cap |
+| Expected steady-state daily demand | Not numerically specified |
 | Active indexing workers | Maximum 2 |
 | Pending queue | GitHub Actions `queue: max`, up to 100 pending runs per concurrency group |
 | Latency objective | p95 ≤5 minutes after worker admission; target, not measured SLA |
