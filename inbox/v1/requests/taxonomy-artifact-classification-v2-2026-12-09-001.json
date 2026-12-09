@@ -1,0 +1,617 @@
+{
+  "format": "sfra.memory.write-request.v1",
+  "schema_version": 1,
+  "request_id": "taxonomy-artifact-classification-v2-2026-12-09-001",
+  "record_kind": "facet_taxonomy",
+  "actor_type": "user",
+  "actor_id": "yeatu",
+  "created_at": "2026-12-09T17:02:45Z",
+  "target_type": "facet_taxonomy",
+  "taxonomy_action": "propose",
+  "record": {
+    "format": "sfra.facet-taxonomy.v1",
+    "schema_version": 1,
+    "taxonomy_id": "sfra.core",
+    "version": 2,
+    "status": "review",
+    "created_at": "2026-12-09T17:02:45Z",
+    "parent_taxonomy": {
+      "taxonomy_id": "sfra.core",
+      "version": 1,
+      "sha256": "sha256:f836331a22052d419f1e033968a05bd43acd6d5d054805b63bea754e2ca6f4ca"
+    },
+    "description": "Core taxonomy v2 proposal: add controlled classifications for computation artifact kind, producer, origin and content class. Existing v1 facets are preserved unchanged.",
+    "facets": [
+      {
+        "facet_id": "subject",
+        "parent_id": null,
+        "label": "Предмет",
+        "definition": "Что или кто является предметом описания.",
+        "kind": "classification",
+        "value_type": "controlled",
+        "values": [
+          {
+            "value_id": "subject.person",
+            "label": "Персона"
+          },
+          {
+            "value_id": "subject.place",
+            "label": "Место"
+          },
+          {
+            "value_id": "subject.organization",
+            "label": "Организация или сообщество"
+          },
+          {
+            "value_id": "subject.event",
+            "label": "Событие"
+          },
+          {
+            "value_id": "subject.object",
+            "label": "Объект"
+          },
+          {
+            "value_id": "subject.concept",
+            "label": "Понятие"
+          },
+          {
+            "value_id": "subject.system",
+            "label": "Система"
+          },
+          {
+            "value_id": "subject.process",
+            "label": "Процесс"
+          },
+          {
+            "value_id": "subject.work",
+            "label": "Произведение"
+          },
+          {
+            "value_id": "subject.document",
+            "label": "Документ"
+          },
+          {
+            "value_id": "subject.other",
+            "label": "Другое"
+          }
+        ],
+        "applies_to": [
+          "document",
+          "node",
+          "passage",
+          "entity"
+        ],
+        "cardinality": "many"
+      },
+      {
+        "facet_id": "knowledge.kind",
+        "parent_id": null,
+        "label": "Тип знания",
+        "definition": "Форма содержащейся информации, не равная оценке её истинности.",
+        "kind": "classification",
+        "value_type": "controlled",
+        "values": [
+          {
+            "value_id": "knowledge.fact",
+            "label": "Факт"
+          },
+          {
+            "value_id": "knowledge.claim",
+            "label": "Утверждение"
+          },
+          {
+            "value_id": "knowledge.hypothesis",
+            "label": "Гипотеза"
+          },
+          {
+            "value_id": "knowledge.question",
+            "label": "Вопрос"
+          },
+          {
+            "value_id": "knowledge.decision",
+            "label": "Решение"
+          },
+          {
+            "value_id": "knowledge.plan",
+            "label": "План"
+          },
+          {
+            "value_id": "knowledge.observation",
+            "label": "Наблюдение"
+          },
+          {
+            "value_id": "knowledge.inference",
+            "label": "Вывод"
+          },
+          {
+            "value_id": "knowledge.opinion",
+            "label": "Мнение"
+          },
+          {
+            "value_id": "knowledge.instruction",
+            "label": "Инструкция"
+          },
+          {
+            "value_id": "knowledge.event",
+            "label": "Событийная запись"
+          },
+          {
+            "value_id": "knowledge.profile",
+            "label": "Профиль сущности"
+          }
+        ],
+        "applies_to": [
+          "document",
+          "node",
+          "passage",
+          "interaction",
+          "decision"
+        ],
+        "cardinality": "many"
+      },
+      {
+        "facet_id": "epistemic.status",
+        "parent_id": null,
+        "label": "Эпистемический статус",
+        "definition": "Как именно подтверждается утверждение и есть ли разногласия.",
+        "kind": "classification",
+        "value_type": "controlled",
+        "values": [
+          {
+            "value_id": "epistemic.source_asserted",
+            "label": "Утверждается источником"
+          },
+          {
+            "value_id": "epistemic.verified",
+            "label": "Независимо подтверждено"
+          },
+          {
+            "value_id": "epistemic.inferred",
+            "label": "Выведено из источников"
+          },
+          {
+            "value_id": "epistemic.disputed",
+            "label": "Оспаривается"
+          },
+          {
+            "value_id": "epistemic.unknown",
+            "label": "Неизвестно"
+          },
+          {
+            "value_id": "epistemic.rejected",
+            "label": "Отклонено"
+          },
+          {
+            "value_id": "epistemic.superseded",
+            "label": "Утратило актуальность"
+          }
+        ],
+        "applies_to": [
+          "claim",
+          "fact",
+          "entity",
+          "decision",
+          "document",
+          "node",
+          "passage"
+        ],
+        "cardinality": "many"
+      },
+      {
+        "facet_id": "time.scope",
+        "parent_id": null,
+        "label": "Временной охват",
+        "definition": "Временная применимость описываемого материала.",
+        "kind": "classification",
+        "value_type": "controlled",
+        "values": [
+          {
+            "value_id": "time.timeless",
+            "label": "Вневременное"
+          },
+          {
+            "value_id": "time.current",
+            "label": "Актуальное"
+          },
+          {
+            "value_id": "time.historical",
+            "label": "Историческое"
+          },
+          {
+            "value_id": "time.future",
+            "label": "Будущее"
+          },
+          {
+            "value_id": "time.point",
+            "label": "Момент времени"
+          },
+          {
+            "value_id": "time.interval",
+            "label": "Период"
+          }
+        ],
+        "applies_to": [
+          "document",
+          "node",
+          "passage",
+          "entity",
+          "event",
+          "decision"
+        ],
+        "cardinality": "many"
+      },
+      {
+        "facet_id": "modality",
+        "parent_id": null,
+        "label": "Модальность",
+        "definition": "Режим существования или обязательности описываемого.",
+        "kind": "classification",
+        "value_type": "controlled",
+        "values": [
+          {
+            "value_id": "modality.actual",
+            "label": "Фактическое"
+          },
+          {
+            "value_id": "modality.possible",
+            "label": "Возможное"
+          },
+          {
+            "value_id": "modality.counterfactual",
+            "label": "Контрфактическое"
+          },
+          {
+            "value_id": "modality.normative",
+            "label": "Нормативное"
+          },
+          {
+            "value_id": "modality.conditional",
+            "label": "Условное"
+          },
+          {
+            "value_id": "modality.hypothetical",
+            "label": "Гипотетическое"
+          }
+        ],
+        "applies_to": [
+          "claim",
+          "fact",
+          "plan",
+          "event",
+          "decision",
+          "document",
+          "node",
+          "passage"
+        ],
+        "cardinality": "many"
+      },
+      {
+        "facet_id": "relation",
+        "parent_id": null,
+        "label": "Отношение",
+        "definition": "Тип связи между сущностями, событиями или утверждениями.",
+        "kind": "relation",
+        "value_type": "controlled",
+        "values": [
+          {
+            "value_id": "relation.part_of",
+            "label": "Часть целого"
+          },
+          {
+            "value_id": "relation.instance_of",
+            "label": "Экземпляр класса"
+          },
+          {
+            "value_id": "relation.causes",
+            "label": "Причиняет"
+          },
+          {
+            "value_id": "relation.caused_by",
+            "label": "Вызвано"
+          },
+          {
+            "value_id": "relation.precedes",
+            "label": "Предшествует"
+          },
+          {
+            "value_id": "relation.follows",
+            "label": "Следует за"
+          },
+          {
+            "value_id": "relation.located_in",
+            "label": "Находится в"
+          },
+          {
+            "value_id": "relation.member_of",
+            "label": "Участник"
+          },
+          {
+            "value_id": "relation.owns",
+            "label": "Владеет"
+          },
+          {
+            "value_id": "relation.uses",
+            "label": "Использует"
+          },
+          {
+            "value_id": "relation.opposes",
+            "label": "Противостоит"
+          },
+          {
+            "value_id": "relation.supports",
+            "label": "Поддерживает"
+          },
+          {
+            "value_id": "relation.contradicts",
+            "label": "Противоречит"
+          },
+          {
+            "value_id": "relation.alias_of",
+            "label": "Псевдоним"
+          },
+          {
+            "value_id": "relation.derived_from",
+            "label": "Происходит из"
+          }
+        ],
+        "applies_to": [
+          "entity",
+          "claim",
+          "event",
+          "document",
+          "node",
+          "passage"
+        ],
+        "cardinality": "many"
+      },
+      {
+        "facet_id": "lifecycle",
+        "parent_id": null,
+        "label": "Состояние записи",
+        "definition": "Рабочее состояние самого знания или артефакта.",
+        "kind": "lifecycle",
+        "value_type": "controlled",
+        "values": [
+          {
+            "value_id": "lifecycle.draft",
+            "label": "Черновик"
+          },
+          {
+            "value_id": "lifecycle.active",
+            "label": "Действующее"
+          },
+          {
+            "value_id": "lifecycle.under_review",
+            "label": "На проверке"
+          },
+          {
+            "value_id": "lifecycle.archived",
+            "label": "В архиве"
+          },
+          {
+            "value_id": "lifecycle.superseded",
+            "label": "Заменено"
+          },
+          {
+            "value_id": "lifecycle.deleted",
+            "label": "Удалено логически"
+          }
+        ],
+        "applies_to": [
+          "document",
+          "node",
+          "passage",
+          "entity",
+          "interaction",
+          "decision",
+          "artifact"
+        ],
+        "cardinality": "one"
+      },
+      {
+        "facet_id": "interaction.kind",
+        "parent_id": null,
+        "label": "Тип взаимодействия",
+        "definition": "Функция реплики или эпизода взаимодействия.",
+        "kind": "classification",
+        "value_type": "controlled",
+        "values": [
+          {
+            "value_id": "interaction.question",
+            "label": "Вопрос"
+          },
+          {
+            "value_id": "interaction.request",
+            "label": "Запрос"
+          },
+          {
+            "value_id": "interaction.instruction",
+            "label": "Инструкция"
+          },
+          {
+            "value_id": "interaction.decision",
+            "label": "Принятое решение"
+          },
+          {
+            "value_id": "interaction.preference",
+            "label": "Предпочтение"
+          },
+          {
+            "value_id": "interaction.correction",
+            "label": "Коррекция"
+          },
+          {
+            "value_id": "interaction.answer",
+            "label": "Ответ"
+          },
+          {
+            "value_id": "interaction.follow_up",
+            "label": "Незавершённый вопрос"
+          },
+          {
+            "value_id": "interaction.intent",
+            "label": "Намерение"
+          },
+          {
+            "value_id": "interaction.summary",
+            "label": "Итог"
+          }
+        ],
+        "applies_to": [
+          "interaction",
+          "message",
+          "decision"
+        ],
+        "cardinality": "many"
+      },
+      {
+        "facet_id": "artifact.kind",
+        "parent_id": null,
+        "label": "Тип артефакта",
+        "definition": "Нормализованный тип computation artifact из контракта SFRA.",
+        "kind": "classification",
+        "value_type": "controlled",
+        "values": [
+          {
+            "value_id": "artifact.kind.e1_index_snapshot",
+            "label": "E1 index snapshot"
+          },
+          {
+            "value_id": "artifact.kind.e2_search_index",
+            "label": "E2 search index"
+          },
+          {
+            "value_id": "artifact.kind.entity_registry",
+            "label": "Entity Registry"
+          },
+          {
+            "value_id": "artifact.kind.intermediate_result",
+            "label": "Intermediate result"
+          },
+          {
+            "value_id": "artifact.kind.retrieval_result",
+            "label": "Retrieval result"
+          },
+          {
+            "value_id": "artifact.kind.b1_context_pack",
+            "label": "B1 Context Pack"
+          },
+          {
+            "value_id": "artifact.kind.snapshot_bundle",
+            "label": "Snapshot bundle"
+          },
+          {
+            "value_id": "artifact.kind.diagnostics",
+            "label": "Diagnostics"
+          },
+          {
+            "value_id": "artifact.kind.other",
+            "label": "Other"
+          },
+          {
+            "value_id": "artifact.kind.snapshot_manifest",
+            "label": "Snapshot manifest"
+          }
+        ],
+        "applies_to": [
+          "artifact"
+        ],
+        "cardinality": "one"
+      },
+      {
+        "facet_id": "artifact.producer",
+        "parent_id": null,
+        "label": "Producer артефакта",
+        "definition": "Подсистема, сформировавшая computation artifact.",
+        "kind": "classification",
+        "value_type": "controlled",
+        "values": [
+          {
+            "value_id": "artifact.producer.e1",
+            "label": "Executor 1 / E1"
+          },
+          {
+            "value_id": "artifact.producer.e2",
+            "label": "Executor 2 / E2"
+          },
+          {
+            "value_id": "artifact.producer.b1",
+            "label": "Executor 3 / B1"
+          },
+          {
+            "value_id": "artifact.producer.sfra_memory",
+            "label": "SFRA Memory"
+          },
+          {
+            "value_id": "artifact.producer.external",
+            "label": "External producer"
+          }
+        ],
+        "applies_to": [
+          "artifact"
+        ],
+        "cardinality": "one"
+      },
+      {
+        "facet_id": "artifact.origin",
+        "parent_id": null,
+        "label": "Происхождение артефакта",
+        "definition": "Происхождение данных и процесса создания артефакта.",
+        "kind": "classification",
+        "value_type": "controlled",
+        "values": [
+          {
+            "value_id": "artifact.origin.synthetic_fixture",
+            "label": "Synthetic fixture"
+          },
+          {
+            "value_id": "artifact.origin.production_capture",
+            "label": "Production capture"
+          },
+          {
+            "value_id": "artifact.origin.imported",
+            "label": "Imported artifact"
+          },
+          {
+            "value_id": "artifact.origin.derived",
+            "label": "Derived artifact"
+          }
+        ],
+        "applies_to": [
+          "artifact"
+        ],
+        "cardinality": "one"
+      },
+      {
+        "facet_id": "artifact.content_class",
+        "parent_id": null,
+        "label": "Класс содержимого",
+        "definition": "Классификация по наличию исходного текста и ограничениям обработки payload.",
+        "kind": "classification",
+        "value_type": "controlled",
+        "values": [
+          {
+            "value_id": "artifact.content_class.metadata_only",
+            "label": "Metadata only"
+          },
+          {
+            "value_id": "artifact.content_class.source_bearing",
+            "label": "Source-bearing payload"
+          },
+          {
+            "value_id": "artifact.content_class.derived_excerpt",
+            "label": "Derived excerpt or extract"
+          },
+          {
+            "value_id": "artifact.content_class.restricted",
+            "label": "Restricted payload"
+          }
+        ],
+        "applies_to": [
+          "artifact"
+        ],
+        "cardinality": "one"
+      }
+    ]
+  }
+}
