@@ -592,11 +592,16 @@ def test_gq015_e1_derived_runtime_reaches_b1_dependency_resolver(tmp_path):
     counter = TiktokenCounter("o200k_base")
     counted_api = runner.CountingSourceAPI(e1)
     source_reader = runner.CountingSourceReader(E1SourceReader(counted_api, pinned, counter))
-    adapter = E2SearchAdapter(
+    base_adapter = E2SearchAdapter(
         pinned,
         source_reader,
         search_call=search_structural_database,
         search_limit=100,
+    )
+    adapter = runner.ControlledE2SearchAdapter(
+        base_adapter,
+        incomplete=False,
+        omitted_ids={sensor_id},
     )
     resolver = runner.ScenarioResolver(source_reader, {sensor_id})
     pipeline = ContextIntegrationPipeline(
@@ -625,10 +630,16 @@ def test_gq015_e1_derived_runtime_reaches_b1_dependency_resolver(tmp_path):
         f"diagnostic_codes={diagnostic_codes}"
     )
     launch = next(item for item in result.search.batch.candidates if item.node_id == launch_id)
+    valve = next(item for item in result.search.batch.candidates if item.node_id == valve_id)
     assert launch.required_with == (valve_id,)
+    assert valve.required_with == (sensor_id,)
+    assert sensor_id not in accepted_ids
 
-    assert source_reader.dependency_resolutions > 0
-    assert source_reader.dependency_source_reads > 0
+    # The missing-node scenario calls the resolver adapter, which deliberately
+    # returns None before E1 current-address resolution or source read.
+    assert resolver.resolve_attempts > 0
+    assert source_reader.dependency_resolutions == 0
+    assert source_reader.dependency_source_reads == 0
     assert result.context_pack["status"] == "partial"
     assert any(
         item.get("reason") == "unresolved_required_dependency"
