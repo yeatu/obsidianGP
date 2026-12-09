@@ -5,6 +5,7 @@ on:
     branches: [sfra-memory]
     paths:
       - 'memory/v1/**'
+  workflow_dispatch:
 
 permissions: {}
 
@@ -17,7 +18,7 @@ jobs:
     if: >-
       github.repository == 'yeatu/obsidianGP' &&
       github.ref == 'refs/heads/sfra-memory' &&
-      github.event_name == 'push'
+      (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -30,7 +31,7 @@ jobs:
           path: source
           persist-credentials: false
 
-      - name: Check out the exact memory push commit
+      - name: Check out the exact memory push/dispatch commit
         uses: actions/checkout@v4
         with:
           ref: ${{ github.sha }}
@@ -38,7 +39,7 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
-      - name: Assert exact branch, push SHA and memory-only tree
+      - name: Assert exact branch, trigger SHA and memory-only tree
         shell: bash
         env:
           EXPECTED_SHA: ${{ github.sha }}
