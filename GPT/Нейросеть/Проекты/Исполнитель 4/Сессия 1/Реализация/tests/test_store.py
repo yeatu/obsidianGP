@@ -4,6 +4,7 @@ import pytest
 
 from sfra_memory.canonical import canonical_json_bytes, content_digest
 from sfra_memory.github_gitdata import BranchConflict
+from sfra_memory.reader import MemoryReader
 from sfra_memory.store import IdempotencyConflict, MemoryStore
 from sfra_memory.write_request import process_write_request
 
