@@ -286,3 +286,28 @@ GITHUB_TOKEN=... python -m sfra_memory.cli query-relations \
 ```
 
 `resolve-entity` preserves `ambiguous` results and emits all candidates; it never selects one by rank or insertion order. `query-relations` returns flat edges and deliberately omits arbitrary qualifier payloads. `list-entities` emits identity metadata and alias counts, not alias strings, source paths or entity content. All three commands require read access only.
+
+
+## Unified cross-family facet search
+
+`MemoryReader.query_memory_records()` and the `query-memory` CLI apply the same versioned taxonomy filters across three record families in one exact `sfra-memory` snapshot:
+
+- `knowledge`: source observations, knowledge notes, entities, relations and other knowledge records;
+- `interactions`: structured interaction records, with facet assignments hydrated from the append-only assignment catalogue;
+- `artifacts`: E1/E2/B1 computation artifacts.
+
+Example:
+
+```bash
+GITHUB_TOKEN=... python -m sfra_memory.cli query-memory \
+  --facet '{"facet_id":"knowledge.kind","value":"knowledge.observation"}' \
+  --mode all \
+  --state confirmed \
+  --limit 100
+```
+
+Repeat `--facet` and `--exclude-facet` to combine required and excluded labels. Repeat `--family` to narrow the search; without it, all three families are searched. The default assignment state is `confirmed`; proposed assignments require an explicit facet filter and `--state proposed`.
+
+All three families are queried using one observed memory commit SHA. Results are merged by creation time and returned in a deterministic order. Each family contributes up to the requested global limit of candidates, which is sufficient to compute the merged top-limit result. The catalogue count for artifacts is reported as a lower bound when the artifact candidate window fills; in that case `total_matches` is `null`, `total_matches_lower_bound` is populated and `candidate_window_full` is true. The CLI does not pretend a bounded result window is an exact global count.
+
+The command emits only a safe metadata projection. It does not emit knowledge or transcript content, summaries, session IDs, participant details, source paths, heading paths, Node IDs, entity identity keys, relation qualifiers, facet evidence, review details or payload bytes. It requires read access only and does not write to either memory or inbox branches.
