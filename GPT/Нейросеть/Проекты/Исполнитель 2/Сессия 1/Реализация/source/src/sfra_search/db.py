@@ -5,6 +5,7 @@ import json
 import os
 import re
 import sqlite3
+import tempfile
 from collections import Counter
 import time
 from pathlib import Path
@@ -155,6 +156,34 @@ class SFRAIndex:
         if self._memory_anchor is not None:
             self._memory_anchor.close()
             self._memory_anchor = None
+
+    def snapshot_bytes(self) -> bytes:
+        """Return a consistent standalone SQLite backup of this index.
+
+        The snapshot includes indexed source text. Callers must treat its output
+        as source-bearing data and must not publish it to public logs or storage
+        without an explicit data-handling decision.
+        """
+        with tempfile.TemporaryDirectory(prefix="sfra-search-snapshot-") as temp_dir:
+            snapshot_path = Path(temp_dir) / "snapshot.sqlite3"
+            source = self._connect()
+            destination = sqlite3.connect(str(snapshot_path), timeout=10)
+            try:
+                source.backup(destination)
+                destination.commit()
+                integrity = destination.execute("PRAGMA integrity_check").fetchone()
+                if integrity is None or integrity[0] != "ok":
+                    raise RuntimeError("SQLite snapshot failed PRAGMA integrity_check")
+                foreign_key_errors = destination.execute("PRAGMA foreign_key_check").fetchall()
+                if foreign_key_errors:
+                    raise RuntimeError("SQLite snapshot failed PRAGMA foreign_key_check")
+            finally:
+                destination.close()
+                source.close()
+            payload = snapshot_path.read_bytes()
+        if not payload.startswith(b"SQLite format 3\x00"):
+            raise RuntimeError("SQLite snapshot has an invalid database header")
+        return payload
 
     def _connect(self) -> sqlite3.Connection:
         conn = sqlite3.connect(self.db_path, timeout=10, isolation_level=None, uri=self._uri)
