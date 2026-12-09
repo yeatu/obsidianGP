@@ -147,7 +147,16 @@ class MemoryReader:
         if not isinstance(target, Mapping):
             return False
         if "artifact_id" in record:
-            return target.get("target_type") == "artifact" and target.get("target_id") == record.get("artifact_id")
+            payload = record.get("payload")
+            source = record.get("source_binding")
+            if not isinstance(payload, Mapping) or not isinstance(source, Mapping):
+                return False
+            return (
+                target.get("target_type") == "artifact"
+                and target.get("target_id") == record.get("artifact_id")
+                and target.get("content_hash") == payload.get("sha256")
+                and target.get("source_commit_sha") == source.get("commit_sha")
+            )
         target_id = target.get("target_id")
         candidates = {record.get("record_id")}
         source = record.get("source")

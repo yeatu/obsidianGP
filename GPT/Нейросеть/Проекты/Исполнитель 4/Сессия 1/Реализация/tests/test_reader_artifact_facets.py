@@ -130,7 +130,7 @@ def _assignment(taxonomy, artifact, facet_id, value, state, marker):
 
 
 class ArtifactFacetPort:
-    def __init__(self, *, orphan_assignment=False):
+    def __init__(self, *, orphan_assignment=False, mismatched_artifact_content=False):
         self.files = {}
         taxonomy = _taxonomy()
         taxonomy_raw = canonical_json_bytes(taxonomy)
@@ -185,6 +185,18 @@ class ArtifactFacetPort:
             self.files[f"memory/v1/objects/sha256/{digest.split(':', 1)[1]}.json"] = raw
 
         facet_digests = [b1_assignment_digest, e2_assignment_digest]
+        if mismatched_artifact_content:
+            malformed = dict(b1_assignment)
+            malformed["target"] = dict(malformed["target"])
+            malformed["target"]["content_hash"] = "sha256:" + "9" * 64
+            malformed.pop("assignment_id")
+            malformed["assignment_id"] = logical_record_id(malformed, "assignment_id")
+            malformed_raw = canonical_json_bytes(malformed)
+            malformed_digest = content_digest(malformed_raw)
+            self.files[
+                f"memory/v1/objects/sha256/{malformed_digest.split(':', 1)[1]}.json"
+            ] = malformed_raw
+            facet_digests.append(malformed_digest)
         if orphan_assignment:
             orphan = dict(e2_assignment)
             orphan["target"] = dict(orphan["target"])
@@ -302,3 +314,11 @@ def test_artifact_query_rejects_invalid_node_content_hash():
     reader = MemoryReader(ArtifactFacetPort())
     with pytest.raises(ValueError, match="node_content_hash"):
         reader.query_artifacts(node_content_hash="not-a-digest")
+
+
+def test_artifact_facet_query_fails_closed_on_payload_hash_mismatch():
+    reader = MemoryReader(ArtifactFacetPort(mismatched_artifact_content=True))
+    with pytest.raises(MemoryReadError, match="target does not match"):
+        reader.query_artifacts(
+            required_facets=[{"facet_id": "artifact.domain"}],
+        )
