@@ -21,7 +21,8 @@ jobs:
       github.repository == 'yeatu/obsidianGP' &&
       github.ref == 'refs/heads/sfra-memory-inbox' &&
       github.event_name == 'push' &&
-      github.actor == 'yeatu'
+      github.actor == 'yeatu' &&
+      vars.SFRA_MEMORY_WRITER_ENABLED == '1'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:

@@ -201,3 +201,87 @@ def test_artifact_rejects_an_unpinned_or_wrong_source_scope(tmp_path):
     path.write_text(json.dumps(request), encoding="utf-8")
     with pytest.raises(MemoryWriteRequestError):
         process_write_request(path, inbox_root=root, store=FakeStore(), authenticated_actor="yeatu")
+
+
+
+def test_duplicate_json_object_keys_are_rejected(tmp_path):
+    root = tmp_path / "inbox" / "v1"
+    (root / "requests").mkdir(parents=True)
+    path = root / "requests" / "duplicate.json"
+    path.write_text(
+        '{"format":"sfra.memory.write-request.v1","format":"sfra.memory.write-request.v1",'
+        '"schema_version":1,"request_id":"duplicate","record_kind":"knowledge_record",'
+        '"actor_type":"user","actor_id":"yeatu","created_at":"2026-12-09T12:00:00Z",'
+        '"target_type":"knowledge_note","record":{}}',
+        encoding="utf-8",
+    )
+    with pytest.raises(MemoryWriteRequestError, match="duplicate"):
+        process_write_request(path, inbox_root=root, store=FakeStore(), authenticated_actor="yeatu")
+
+
+def test_credential_like_record_fields_are_rejected(tmp_path):
+    request = {
+        "format": "sfra.memory.write-request.v1",
+        "schema_version": 1,
+        "request_id": "credential-field",
+        "record_kind": "knowledge_record",
+        "actor_type": "user",
+        "actor_id": "yeatu",
+        "created_at": "2026-12-09T12:00:00Z",
+        "target_type": "knowledge_note",
+        "record": {
+            "created_at": "2026-12-09T12:00:00Z",
+            "content": "regular note content",
+            "api_key": "not-a-real-secret",
+        },
+    }
+    root, path = make_request(tmp_path, request)
+    with pytest.raises(MemoryWriteRequestError, match="credential-like"):
+        process_write_request(path, inbox_root=root, store=FakeStore(), authenticated_actor="yeatu")
+
+
+def test_private_key_marker_in_transcript_payload_is_rejected(tmp_path):
+    request = {
+        "format": "sfra.memory.write-request.v1",
+        "schema_version": 1,
+        "request_id": "private-key-transcript",
+        "record_kind": "interaction_record",
+        "actor_type": "user",
+        "actor_id": "yeatu",
+        "created_at": "2026-12-09T12:00:00Z",
+        "target_type": "interaction",
+        "record": {"created_at": "2026-12-09T12:00:00Z", "entries": []},
+    }
+    root, path = make_request(tmp_path, request)
+    entries = [{"entry_id":"turn-1","content":"-----BEGIN PRIVATE KEY-----"}]
+    payload = json.dumps(entries, separators=(",", ":")).encode()
+    digest = content_digest(payload)
+    payload_file = root / "payloads" / f"{digest.split(':', 1)[1]}.bin"
+    payload_file.parent.mkdir()
+    payload_file.write_bytes(payload)
+    request["payload_ref"] = {
+        "path": f"payloads/{digest.split(':', 1)[1]}.bin",
+        "sha256": digest,
+        "byte_size": len(payload),
+        "media_type": "application/vnd.sfra.interaction-entries+json",
+    }
+    path.write_text(json.dumps(request), encoding="utf-8")
+    with pytest.raises(MemoryWriteRequestError, match="credential"):
+        process_write_request(path, inbox_root=root, store=FakeStore(), authenticated_actor="yeatu")
+
+
+def test_record_and_request_timestamps_must_match(tmp_path):
+    request = {
+        "format": "sfra.memory.write-request.v1",
+        "schema_version": 1,
+        "request_id": "timestamp-mismatch",
+        "record_kind": "knowledge_record",
+        "actor_type": "user",
+        "actor_id": "yeatu",
+        "created_at": "2026-12-09T12:00:00Z",
+        "target_type": "knowledge_note",
+        "record": {"created_at": "2026-12-09T12:01:00Z"},
+    }
+    root, path = make_request(tmp_path, request)
+    with pytest.raises(MemoryWriteRequestError, match="timestamps"):
+        process_write_request(path, inbox_root=root, store=FakeStore(), authenticated_actor="yeatu")

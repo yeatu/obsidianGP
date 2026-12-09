@@ -32,7 +32,7 @@ Taxonomy structure is checked for duplicate IDs, unresolved parents, cycles and 
 
 ## Separate write path
 
-A dedicated GitHub Actions writer consumes immutable requests from the `sfra-memory-inbox` branch and appends validated records to `sfra-memory`. The writer is owner-push gated, serialized, and has a separate `contents: write` job permission. The W1 retrieval worker remains read-only. Inbox requests use `inbox/v1/requests/<request-id>.json` with optional SHA-256-addressed payloads under `inbox/v1/payloads/`. The consumer validates exact request schema, actor identity, path, byte size and content hash before invoking the memory store. Inbox items are append-only and request IDs are idempotency keys.
+A dedicated GitHub Actions writer consumes immutable requests from the `sfra-memory-inbox` branch and appends validated records to `sfra-memory`. The writer is owner-push gated, serialized, default-off behind `SFRA_MEMORY_WRITER_ENABLED=1`, and has a separate `contents: write` job permission. The W1 retrieval worker remains read-only. Inbox requests use `inbox/v1/requests/<request-id>.json` with optional SHA-256-addressed payloads under `inbox/v1/payloads/`. The consumer validates exact request schema, actor identity, path, byte size and content hash before invoking the memory store. Duplicate JSON keys and high-confidence credential material are rejected. Inbox items are append-only and request IDs are idempotency keys.
 
 ## Boundaries
 
