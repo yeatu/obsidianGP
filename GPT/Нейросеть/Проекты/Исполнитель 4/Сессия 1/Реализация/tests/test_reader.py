@@ -158,7 +158,13 @@ def _facet_reader_port():
         files[f"memory/v1/objects/sha256/{digest.split(':', 1)[1]}.json"] = raw
         return digest
 
-    def add_knowledge_record(label, content, facet_value, assignment_state="confirmed"):
+    def add_knowledge_record(
+        label,
+        content,
+        facet_value,
+        assignment_state="confirmed",
+        facet_id="subject",
+    ):
         record = {
             "format": "sfra.knowledge-record.v1",
             "schema_version": 1,
@@ -175,7 +181,11 @@ def _facet_reader_port():
         assignment = {
             "format": "sfra.facet-assignment.v1",
             "schema_version": 1,
-            "assignment_id": "sha256:" + ("a" if facet_value.endswith("person") else "b") * 64,
+            "assignment_id": "sha256:" + (
+                "a" if facet_value.endswith("person")
+                else "b" if facet_value.endswith("place")
+                else "c"
+            ) * 64,
             "target": {
                 "target_type": "document",
                 "target_id": record_id,
@@ -187,7 +197,7 @@ def _facet_reader_port():
                 "version": 1,
                 "taxonomy_sha256": taxonomy_digest,
             },
-            "facet_id": "subject",
+            "facet_id": facet_id,
             "value": facet_value,
             "state": assignment_state,
             "origin": "user" if assignment_state == "confirmed" else "model",
@@ -218,6 +228,13 @@ def _facet_reader_port():
     place_record, place_assignment = add_knowledge_record(
         "Place notes", "Geographical material", "subject.place", "proposed"
     )
+    child_record, child_assignment = add_knowledge_record(
+        "Person detail notes",
+        "Biographical details",
+        "person.detail.biography",
+        "confirmed",
+        facet_id="subject.person.detail",
+    )
     head = "2" * 40
     files["memory/v1/catalogue/current.json"] = canonical_json_bytes({
         "format": "sfra.memory.catalogue.v1",
@@ -234,9 +251,9 @@ def _facet_reader_port():
         },
         "source_snapshots": [],
         "computation_artifacts": [],
-        "knowledge_records": [person_record, place_record],
+        "knowledge_records": [person_record, place_record, child_record],
         "interaction_records": [],
-        "facet_assignments": [person_assignment, place_assignment],
+        "facet_assignments": [person_assignment, place_assignment, child_assignment],
         "event_head": {
             "sequence": 4,
             "event_id": "facet-reader",
@@ -289,48 +306,25 @@ def test_knowledge_facet_query_can_include_proposed_only_by_explicit_opt_in():
 
 def test_knowledge_facet_query_supports_descendant_facets():
     reader = MemoryReader(_facet_reader_port())
-    result = reader.query_knowledge_records(
-        [{"facet_id": "subject.person.detail", "value": "person.detail.biography"}],
-        states=("confirmed",),
+    direct = reader.query_knowledge_records([
+        {"facet_id": "subject.person.detail", "value": "person.detail.biography"}
+    ])
+    assert direct["total_matches"] == 1
+
+    parent_without_descendants = reader.query_knowledge_records([
+        {"facet_id": "subject", "value": "person.detail.biography"}
+    ])
+    assert parent_without_descendants["total_matches"] == 0
+
+    parent_with_descendants = reader.query_knowledge_records(
+        [{"facet_id": "subject", "value": "person.detail.biography"}],
+        include_descendants=True,
     )
-    assert result["total_matches"] == 0
-
-    # Add an explicit child assignment fixture so descendant lookup is exercised
-    # through a parent query without widening the parent controlled value list.
-    taxonomy = {
-        "format": "sfra.facet-taxonomy.v1",
-        "schema_version": 1,
-        "taxonomy_id": "demo",
-        "version": 1,
-        "status": "active",
-        "facets": [
-            {
-                "facet_id": "subject",
-                "parent_id": None,
-                "label": "Subject",
-                "definition": "The subject.",
-                "kind": "classification",
-                "value_type": "controlled",
-                "values": [{"value_id":"subject.person","label":"Person"}],
-                "applies_to": ["document"],
-                "cardinality": "many",
-            },
-            {
-                "facet_id": "subject.person.detail",
-                "parent_id": "subject",
-                "label": "Person detail",
-                "definition": "A child facet.",
-                "kind": "classification",
-                "value_type": "controlled",
-                "values": [{"value_id":"person.detail.biography","label":"Biography"}],
-                "applies_to": ["document"],
-                "cardinality": "many",
-            },
-        ],
-    }
-    from sfra_memory.facet_engine import facet_descendants
-    assert facet_descendants(taxonomy, "subject") == frozenset({"subject", "subject.person.detail"})
-
+    assert parent_with_descendants["total_matches"] == 1
+    assert (
+        parent_with_descendants["results"][0]["record"]["body"]["label"]
+        == "Person detail notes"
+    )
 
 def test_knowledge_reader_fails_closed_on_assignment_target_mismatch():
     from sfra_memory.canonical import canonical_json_bytes, content_digest
