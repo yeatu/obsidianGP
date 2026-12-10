@@ -5,6 +5,14 @@ import pytest
 
 from sfra_memory.canonical import canonical_json_bytes, content_digest, logical_record_id
 from sfra_memory.catalogue_index import INDEX_NODE_PATH_PREFIX, build_catalogue_indexes
+from sfra_memory.event_ledger import (
+    EVENT_LEDGER_HEAD_PATH,
+    EVENT_RECORD_PATH_PREFIX,
+    EventLedgerIndexPair,
+    audit_event_ledger_stream,
+    event_payload_object_path,
+    event_record_path,
+)
 from sfra_memory.capture import (
     build_b1_context_pack_request,
     build_e1_index_snapshot_request,
@@ -136,6 +144,14 @@ class FakeGitDataPort:
 
     def read_file(self, commit_sha, path):
         return self.snapshots[commit_sha].get(path)
+
+    def read_file_streaming(self, commit_sha, path):
+        return self.read_file(commit_sha, path)
+
+    def iter_paths(self, commit_sha, prefix):
+        for path in sorted(self.snapshots[commit_sha]):
+            if path.startswith(prefix):
+                yield path
 
     def commit_files(self, updates, *, expected_head, message, branch=BRANCH):
         assert branch == BRANCH
@@ -1081,19 +1097,46 @@ def test_v2_writer_commits_record_event_ledger_nodes_and_root_atomically():
     assert len(port.snapshots) == 2
     snapshot = port.snapshots[result.commit_sha]
     assert result.object_path in snapshot
-    assert "memory/v1/events/session-27-turn-1.json" in snapshot
+    assert event_record_path(result.event_sha256) in snapshot
+    assert event_payload_object_path(result.object_sha256) in snapshot
+    assert EVENT_LEDGER_HEAD_PATH in snapshot
+    assert "memory/v1/events/session-27-turn-1.json" not in snapshot
     assert LEDGER in snapshot
     assert CATALOGUE in snapshot
     catalogue = json.loads(snapshot["memory/v1/catalogue/current.json"])
     assert catalogue["format"] == "sfra.memory.catalogue.v2"
     assert catalogue["generation"] == 1
-    assert catalogue["event_head"]["sequence"] == 1
+    assert catalogue["event_head"] == {
+        "sequence": 1,
+        "event_id": "session-27-turn-1",
+        "event_sha256": result.event_sha256,
+    }
     pointer = catalogue["catalogue_indexes"]["interaction_records"]
     assert pointer["count"] == 1
     assert pointer["path"] in snapshot
     assert pointer["sha256"] == content_digest(snapshot[pointer["path"]])
     assert any(path.startswith(INDEX_NODE_PATH_PREFIX) for path in snapshot)
-    assert json.loads(snapshot["memory/v1/ledger/HEAD.json"])["event_sha256"] == result.event_sha256
+    # The old v1 head is retained, not rewritten by the candidate v2 writer.
+    assert json.loads(snapshot[LEDGER])["sequence"] == 0
+    v2_head = json.loads(snapshot[EVENT_LEDGER_HEAD_PATH])
+    assert v2_head["sequence"] == v2_head["event_count"] == 1
+    assert v2_head["root_path"] in snapshot
+    event_root = snapshot[v2_head["root_path"]]
+    pair = EventLedgerIndexPair.from_root_descriptor(port, result.commit_sha, event_root)
+    pair.verify_event("session-27-turn-1", result.event_sha256, 1)
+
+    report = audit_event_ledger_stream(
+        port,
+        result.commit_sha,
+        page_size=1,
+        scan_orphan_event_records=True,
+        scan_orphan_payload_chunks=True,
+    )
+    assert report.event_count == 1
+    assert report.event_record_file_count == 1
+    assert report.orphan_event_record_count == 0
+    assert report.payload_chunk_file_count == 0
+    assert report.orphan_payload_chunk_file_count == 0
 
     page = MemoryReader(port).read_catalogue_page(
         "interaction_records",
@@ -1410,7 +1453,8 @@ def test_v2_writer_detects_a_corrupt_current_event_tail_before_append():
         created_at="2026-12-09T12:00:00Z",
         target_type="interaction",
     )
-    tail_path = "memory/v1/events/session-30-tail-1.json"
+    current_head = json.loads(port.snapshots[port.head][EVENT_LEDGER_HEAD_PATH])
+    tail_path = event_record_path(current_head["event_sha256"])
     port.snapshots[port.head][tail_path] += b" "
     with pytest.raises(MemoryStoreError, match="missing or corrupt tail event"):
         store.append_record_v2(
@@ -1424,6 +1468,86 @@ def test_v2_writer_detects_a_corrupt_current_event_tail_before_append():
         )
     assert port.head == first.commit_sha
     assert len(port.snapshots) == 2
+
+
+
+
+
+def test_v2_writer_deduplicates_reused_chunk_references_across_events_and_audits_them():
+    port = make_v2_fake_port()
+    store = MemoryStore(port)
+    record = sample_interaction("large-transcript-" + ("x" * 600_000))
+
+    first = store.append_interaction_record_v2(
+        record,
+        event_id="session-32-large-turn-1",
+        actor_type="user",
+        actor_id="owner",
+        created_at="2026-12-09T12:00:00Z",
+    )
+    second = store.append_interaction_record_v2(
+        record,
+        event_id="session-32-large-turn-2",
+        actor_type="user",
+        actor_id="owner",
+        created_at="2026-12-09T12:01:00Z",
+    )
+
+    assert first.sequence == 1
+    assert second.sequence == 2
+    assert len(port.snapshots) == 3
+    snapshot = port.snapshots[second.commit_sha]
+    record_bytes = snapshot[second.object_path]
+    stored_record = json.loads(record_bytes)
+    parts = stored_record["transcript_payload"]["parts"]
+    assert len(parts) >= 2
+
+    head = json.loads(snapshot[EVENT_LEDGER_HEAD_PATH])
+    root = snapshot[head["root_path"]]
+    pair = EventLedgerIndexPair.from_root_descriptor(port, second.commit_sha, root)
+    assert pair.event_count == 2
+    assert pair.payload_chunk_count == len(parts)
+    for part in parts:
+        pair.verify_payload_chunk("interactions", part["sha256"])
+
+    report = audit_event_ledger_stream(
+        port,
+        second.commit_sha,
+        page_size=1,
+        scan_orphan_event_records=True,
+        scan_orphan_payload_chunks=True,
+    )
+    assert report.event_count == 2
+    assert report.payload_chunks_verified == len(parts) * 2
+    assert report.payload_chunk_file_count == len(parts)
+    assert report.orphan_payload_chunk_file_count == 0
+    assert report.orphan_event_record_count == 0
+
+
+def test_v2_writer_refuses_to_bootstrap_over_a_nonempty_legacy_event_head():
+    port = make_v2_fake_port()
+    legacy = json.loads(port.snapshots[port.head][LEDGER])
+    legacy.update({
+        "sequence": 1,
+        "event_id": "preexisting-v1-event",
+        "event_sha256": "sha256:" + ("a" * 64),
+    })
+    port.snapshots[port.head][LEDGER] = canonical_json_bytes(legacy)
+    before = port.head
+
+    with pytest.raises(MemoryStoreError, match="only a verified empty candidate catalogue"):
+        MemoryStore(port).append_record_v2(
+            sample_interaction(),
+            record_kind="interaction_record",
+            event_id="session-33-no-silent-migration",
+            actor_type="user",
+            actor_id="owner",
+            created_at="2026-12-09T12:00:00Z",
+            target_type="interaction",
+        )
+    assert port.head == before
+    assert len(port.snapshots) == 1
+    assert EVENT_LEDGER_HEAD_PATH not in port.snapshots[before]
 
 
 def test_v2_idempotent_replay_requires_identical_event_metadata():
