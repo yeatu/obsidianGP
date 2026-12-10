@@ -1408,7 +1408,7 @@ def test_v2_writer_chunks_and_verifies_large_computation_artifact_payloads():
     )
     snapshot = port.snapshots[result.commit_sha]
     stored = json.loads(snapshot[result.object_path])
-    event = json.loads(snapshot[f"memory/v1/events/{result.event_id}.json"])
+    event = json.loads(snapshot[event_record_path(result.event_sha256)])
     assert event["target"]["target_type"] == "artifact"
     assert event["target"]["target_id"] == result.logical_id
     manifest = stored["payload"]
