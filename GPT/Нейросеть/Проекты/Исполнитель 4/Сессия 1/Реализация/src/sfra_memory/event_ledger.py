@@ -348,18 +348,22 @@ class EventLedgerIndexPair:
             for sequence, digest in self.ordered.page(start, limit)
         ]
 
-    def cursor(self, next_sequence: int) -> str:
-        """Create a cursor pinned to the exact commit and three-root descriptor."""
+    def _require_persisted_snapshot(self) -> None:
         if self.commit_sha is None or self.root_sha is None:
             raise EventLedgerIndexError("event-ledger cursor requires a persisted exact-commit snapshot")
+        if content_digest(self.root_descriptor()) != self.root_sha:
+            raise EventLedgerIndexError("draft event-ledger roots cannot issue cursors before persistence")
+
+    def cursor(self, next_sequence: int) -> str:
+        """Create a cursor pinned to the exact commit and three-root descriptor."""
+        self._require_persisted_snapshot()
         if type(next_sequence) is not int or not 0 <= next_sequence <= self.event_count:
             raise EventLedgerIndexError("event-ledger cursor sequence is outside the ledger")
         return encode_cursor(self.commit_sha, self.root_sha, next_sequence)
 
     def page_from_cursor(self, token: str, limit: int) -> dict[str, Any]:
         """Read a page from one exact event-ledger snapshot and return its next cursor."""
-        if self.commit_sha is None or self.root_sha is None:
-            raise EventLedgerIndexError("event-ledger cursor requires a persisted exact-commit snapshot")
+        self._require_persisted_snapshot()
         start = decode_cursor(
             token,
             expected_commit_sha=self.commit_sha,
