@@ -39,7 +39,7 @@ from .catalogue_index import (
 EVENT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 EVENT_ID_DOMAIN = b"sfra.memory.event-id.v1\x00"
 EVENT_SEQUENCE_DOMAIN = b"sfra.memory.event-sequence.v1\x00"
-EVENT_CHUNK_REF_DOMAIN = b"sfra.memory.event-chunk-reference.v1\\x00"
+EVENT_CHUNK_REF_DOMAIN = b"sfra.memory.event-chunk-reference.v1\x00"
 EVENT_LEDGER_FORMAT = "sfra.memory.event-ledger-index.v2"
 EVENT_LEDGER_NODE_PATH_PREFIX = "memory/v1/ledger/v2/index-nodes/sha256/"
 EVENT_LEDGER_ROOT_PATH_PREFIX = "memory/v1/ledger/v2/index-roots/sha256/"
