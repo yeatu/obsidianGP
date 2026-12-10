@@ -1,0 +1,441 @@
+"""Synthetic-only v2 append-only event ledger index primitives.
+
+The ledger is intentionally not wired into MemoryStore, MemoryAuditor or the
+live sfra-memory branch. It proves a bounded, immutable three-index contract:
+
+* zero-based append order -> immutable event SHA-256;
+* domain-separated event-ID hash -> immutable event SHA-256; and
+* event SHA-256 -> domain-separated one-based sequence token.
+
+The final mapping makes event digest uniqueness auditable without retaining a
+process-wide set of all observed event hashes. During a full streaming audit,
+each event can be checked with three point lookups at one pinned commit.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+from typing import Any, Iterable, Mapping, Sequence
+
+from .canonical import canonical_json_bytes, content_digest
+from .catalogue_index import (
+    CatalogueIndexError,
+    CatalogueIndexReadPort,
+    GIT_SHA_RE,
+    MAX_BLOB_BYTES,
+    MAX_PAGE_ENTRIES,
+    NodeRef,
+    PersistentBPlusTree,
+    SHA256_REF_RE,
+    decode_cursor,
+    encode_cursor,
+)
+
+EVENT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+EVENT_ID_DOMAIN = b"sfra.memory.event-id.v1\x00"
+EVENT_SEQUENCE_DOMAIN = b"sfra.memory.event-sequence.v1\x00"
+EVENT_LEDGER_FORMAT = "sfra.memory.event-ledger-index.v2"
+EVENT_LEDGER_NODE_PATH_PREFIX = "memory/v1/ledger/v2/index-nodes/sha256/"
+EVENT_LEDGER_ROOT_PATH_PREFIX = "memory/v1/ledger/v2/index-roots/sha256/"
+
+
+class EventLedgerIndexError(ValueError):
+    """An event-ledger index identity, ordering, size, or cursor invariant failed."""
+
+
+class EventIdempotencyConflict(EventLedgerIndexError):
+    """An event ID already exists with a different immutable event digest."""
+
+
+class DuplicateEventDigest(EventLedgerIndexError):
+    """An immutable event digest is already assigned to another sequence."""
+
+
+def _strict_json_object(raw: bytes, label: str) -> dict[str, Any]:
+    def reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        result: dict[str, Any] = {}
+        for key, value in pairs:
+            if key in result:
+                raise ValueError("duplicate JSON key")
+            result[key] = value
+        return result
+
+    try:
+        value = json.loads(raw.decode("utf-8", errors="strict"), object_pairs_hook=reject_duplicate_keys)
+    except (UnicodeDecodeError, json.JSONDecodeError, ValueError):
+        raise EventLedgerIndexError(f"{label} is not valid unambiguous UTF-8 JSON") from None
+    if not isinstance(value, dict) or canonical_json_bytes(value) != raw:
+        raise EventLedgerIndexError(f"{label} is not a canonical JSON object")
+    return value
+
+
+def event_id_key(event_id: str) -> str:
+    """Return an opaque, domain-separated SHA-256 key for a stable event ID."""
+    if not isinstance(event_id, str) or not EVENT_ID_RE.fullmatch(event_id):
+        raise EventLedgerIndexError("event ID must be a stable 1-128 character identifier")
+    return content_digest(EVENT_ID_DOMAIN + event_id.encode("ascii"))
+
+
+def event_sequence_key(sequence: int) -> str:
+    """Return an opaque digest binding one positive, one-based event sequence."""
+    if type(sequence) is not int or sequence < 1:
+        raise EventLedgerIndexError("event sequence must be a positive integer")
+    return content_digest(EVENT_SEQUENCE_DOMAIN + str(sequence).encode("ascii"))
+
+
+def _node_ref(value: Any, label: str, *, kind: str, total: int) -> NodeRef:
+    if not isinstance(value, dict) or set(value) != {"count", "max", "min", "sha256"}:
+        raise EventLedgerIndexError(f"{label} descriptor is malformed")
+    ref = NodeRef(value.get("sha256"), value.get("min"), value.get("max"), value.get("count"))
+    if (
+        not isinstance(ref.sha256, str)
+        or not SHA256_REF_RE.fullmatch(ref.sha256)
+        or type(ref.count) is not int
+        or ref.count != total
+    ):
+        raise EventLedgerIndexError(f"{label} identity/count is invalid")
+    if kind == "ordered":
+        if total:
+            if (
+                type(ref.minimum) is not int
+                or type(ref.maximum) is not int
+                or ref.minimum != 0
+                or ref.maximum != total - 1
+            ):
+                raise EventLedgerIndexError(f"{label} sequence range is invalid")
+        elif (ref.minimum, ref.maximum) != (0, 0):
+            raise EventLedgerIndexError(f"{label} empty range is invalid")
+    elif total:
+        if (
+            not isinstance(ref.minimum, str)
+            or not isinstance(ref.maximum, str)
+            or not SHA256_REF_RE.fullmatch(ref.minimum)
+            or not SHA256_REF_RE.fullmatch(ref.maximum)
+            or ref.minimum > ref.maximum
+        ):
+            raise EventLedgerIndexError(f"{label} digest range is invalid")
+    elif (ref.minimum, ref.maximum) != ("", ""):
+        raise EventLedgerIndexError(f"{label} empty range is invalid")
+    return ref
+
+
+class EventLedgerIndexPair:
+    """Atomic draft append over ordered, event-ID and event-digest indexes."""
+
+    def __init__(
+        self,
+        ordered: PersistentBPlusTree,
+        event_ids: PersistentBPlusTree,
+        event_digests: PersistentBPlusTree,
+        *,
+        commit_sha: str | None = None,
+        root_sha: str | None = None,
+    ) -> None:
+        if (
+            ordered.kind != "ordered"
+            or event_ids.kind != "mapping"
+            or event_digests.kind != "mapping"
+        ):
+            raise EventLedgerIndexError("event ledger requires ordered and two mapping indexes")
+        bounds = {
+            (tree.leaf_capacity, tree.fanout)
+            for tree in (ordered, event_ids, event_digests)
+        }
+        if len(bounds) != 1:
+            raise EventLedgerIndexError("event-ledger indexes must use identical node bounds")
+        counts = {tree.root.count for tree in (ordered, event_ids, event_digests)}
+        if len(counts) != 1:
+            raise EventLedgerIndexError("event-ledger index counts disagree")
+        if commit_sha is not None and (
+            not isinstance(commit_sha, str) or not GIT_SHA_RE.fullmatch(commit_sha)
+        ):
+            raise EventLedgerIndexError("event-ledger memory commit SHA is invalid")
+        if root_sha is not None and (
+            not isinstance(root_sha, str) or not SHA256_REF_RE.fullmatch(root_sha)
+        ):
+            raise EventLedgerIndexError("event-ledger root SHA is invalid")
+        self.ordered = ordered
+        self.event_ids = event_ids
+        self.event_digests = event_digests
+        self.commit_sha = commit_sha
+        self.root_sha = root_sha
+
+    @classmethod
+    def from_root_descriptor(
+        cls,
+        port: CatalogueIndexReadPort,
+        commit_sha: str,
+        root_bytes: bytes,
+    ) -> "EventLedgerIndexPair":
+        """Open all three roots at one immutable commit without scanning the trees."""
+        if not isinstance(commit_sha, str) or not GIT_SHA_RE.fullmatch(commit_sha):
+            raise EventLedgerIndexError("event-ledger memory commit SHA is invalid")
+        if not isinstance(root_bytes, bytes) or not root_bytes or len(root_bytes) > MAX_BLOB_BYTES:
+            raise EventLedgerIndexError("event-ledger root is empty or exceeds the Git blob size limit")
+        root = _strict_json_object(root_bytes, "event-ledger root descriptor")
+        required = {
+            "event_digest_key",
+            "event_digest_root",
+            "event_id_index_root",
+            "event_id_key",
+            "event_count",
+            "fanout",
+            "format",
+            "leaf_capacity",
+            "max_page_entries",
+            "ordered_root",
+            "ordering",
+            "schema_version",
+        }
+        if (
+            set(root) != required
+            or root.get("format") != EVENT_LEDGER_FORMAT
+            or type(root.get("schema_version")) is not int
+            or root["schema_version"] != 2
+            or type(root.get("event_count")) is not int
+            or root["event_count"] < 0
+            or type(root.get("leaf_capacity")) is not int
+            or root["leaf_capacity"] < 2
+            or type(root.get("fanout")) is not int
+            or root["fanout"] < 2
+            or type(root.get("max_page_entries")) is not int
+            or not 1 <= root["max_page_entries"] <= MAX_PAGE_ENTRIES
+            or root.get("ordering") != "append-sequence-ascending-v1"
+            or root.get("event_id_key") != "sha256(domain-separated-event-id-v1)"
+            or root.get("event_digest_key") != "sha256(event-digest-to-sequence-v1)"
+        ):
+            raise EventLedgerIndexError("event-ledger root descriptor is malformed")
+
+        count = root["event_count"]
+        ordered_ref = _node_ref(root["ordered_root"], "ordered root", kind="ordered", total=count)
+        id_ref = _node_ref(root["event_id_index_root"], "event-ID root", kind="mapping", total=count)
+        digest_ref = _node_ref(root["event_digest_root"], "event-digest root", kind="mapping", total=count)
+        leaf_capacity = root["leaf_capacity"]
+        fanout = root["fanout"]
+        ordered = PersistentBPlusTree.from_persisted_root(
+            "ordered",
+            ordered_ref,
+            leaf_capacity=leaf_capacity,
+            fanout=fanout,
+            port=port,
+            commit_sha=commit_sha,
+            node_path_prefix=EVENT_LEDGER_NODE_PATH_PREFIX,
+        )
+        event_ids = PersistentBPlusTree.from_persisted_root(
+            "mapping",
+            id_ref,
+            leaf_capacity=leaf_capacity,
+            fanout=fanout,
+            port=port,
+            commit_sha=commit_sha,
+            node_path_prefix=EVENT_LEDGER_NODE_PATH_PREFIX,
+        )
+        event_digests = PersistentBPlusTree.from_persisted_root(
+            "mapping",
+            digest_ref,
+            leaf_capacity=leaf_capacity,
+            fanout=fanout,
+            port=port,
+            commit_sha=commit_sha,
+            node_path_prefix=EVENT_LEDGER_NODE_PATH_PREFIX,
+        )
+        return cls(
+            ordered,
+            event_ids,
+            event_digests,
+            commit_sha=commit_sha,
+            root_sha=content_digest(root_bytes),
+        )
+
+    @property
+    def event_count(self) -> int:
+        return self.ordered.root.count
+
+    @property
+    def created_nodes(self) -> dict[str, bytes]:
+        """Return only newly created nodes reachable from the three current roots."""
+        result: dict[str, bytes] = {}
+        for tree in (self.ordered, self.event_ids, self.event_digests):
+            pending = [tree.root.sha256]
+            reachable_created: set[str] = set()
+            while pending:
+                sha = pending.pop()
+                raw = tree.created_nodes.get(sha)
+                if raw is None or sha in reachable_created:
+                    continue
+                reachable_created.add(sha)
+                node = _strict_json_object(raw, "new event-ledger index node")
+                if node.get("leaf") is False:
+                    pending.extend(item["sha256"] for item in node["children"])
+            for sha in reachable_created:
+                result[sha] = tree.created_nodes[sha]
+        return result
+
+    def append(self, event_id: str, event_sha256: str) -> bool:
+        """Append one event atomically; exact event replay is idempotent."""
+        id_key = event_id_key(event_id)
+        if not isinstance(event_sha256, str) or not SHA256_REF_RE.fullmatch(event_sha256):
+            raise EventLedgerIndexError("event payload digest must be a full SHA-256 reference")
+
+        prior_digest = self.event_ids.get(id_key)
+        if prior_digest is not None:
+            if prior_digest == event_sha256:
+                return False
+            raise EventIdempotencyConflict("event ID already belongs to a different immutable event digest")
+        if self.event_digests.get(event_sha256) is not None:
+            raise DuplicateEventDigest("event digest is already indexed at another sequence")
+
+        sequence = self.ordered.root.count
+        sequence_number = sequence + 1
+        trees = (self.ordered, self.event_ids, self.event_digests)
+        started: list[PersistentBPlusTree] = []
+        try:
+            for tree in trees:
+                tree._begin_transaction()
+                started.append(tree)
+            ordered_root = self.ordered._planned_root(sequence, event_sha256)
+            event_id_root = self.event_ids._planned_root(id_key, event_sha256)
+            event_digest_root = self.event_digests._planned_root(
+                event_sha256,
+                event_sequence_key(sequence_number),
+            )
+        except Exception:
+            for tree in reversed(started):
+                tree._rollback_transaction()
+            raise
+        finally:
+            for tree in reversed(started):
+                tree._finish_transaction()
+
+        self.ordered.root = ordered_root
+        self.event_ids.root = event_id_root
+        self.event_digests.root = event_digest_root
+        return True
+
+    def verify_event(self, event_id: str, event_sha256: str, sequence: int) -> None:
+        """Verify one streamed event against all three roots with bounded lookups."""
+        id_key = event_id_key(event_id)
+        if not isinstance(event_sha256, str) or not SHA256_REF_RE.fullmatch(event_sha256):
+            raise EventLedgerIndexError("streamed event digest is invalid")
+        if type(sequence) is not int or sequence < 1:
+            raise EventLedgerIndexError("streamed event sequence is invalid")
+        if self.ordered.get(sequence - 1) != event_sha256:
+            raise EventLedgerIndexError("event sequence index does not match the streamed event")
+        if self.event_ids.get(id_key) != event_sha256:
+            raise EventLedgerIndexError("event-ID index does not match the streamed event")
+        if self.event_digests.get(event_sha256) != event_sequence_key(sequence):
+            raise EventLedgerIndexError("event-digest index does not bind the exact sequence")
+
+    def page(self, start: int, limit: int) -> list[tuple[int, str]]:
+        """Return a bounded sequence page using one-based ledger sequence numbers."""
+        return [
+            (sequence + 1, digest)
+            for sequence, digest in self.ordered.page(start, limit)
+        ]
+
+    def cursor(self, next_sequence: int) -> str:
+        """Create a cursor pinned to the exact commit and three-root descriptor."""
+        if self.commit_sha is None or self.root_sha is None:
+            raise EventLedgerIndexError("event-ledger cursor requires a persisted exact-commit snapshot")
+        if type(next_sequence) is not int or not 0 <= next_sequence <= self.event_count:
+            raise EventLedgerIndexError("event-ledger cursor sequence is outside the ledger")
+        return encode_cursor(self.commit_sha, self.root_sha, next_sequence)
+
+    def page_from_cursor(self, token: str, limit: int) -> dict[str, Any]:
+        """Read a page from one exact event-ledger snapshot and return its next cursor."""
+        if self.commit_sha is None or self.root_sha is None:
+            raise EventLedgerIndexError("event-ledger cursor requires a persisted exact-commit snapshot")
+        start = decode_cursor(
+            token,
+            expected_commit_sha=self.commit_sha,
+            expected_root_sha=self.root_sha,
+        )
+        items = self.page(start, limit)
+        next_sequence = start + len(items)
+        next_cursor = self.cursor(next_sequence) if next_sequence < self.event_count else None
+        return {"items": items, "next_cursor": next_cursor}
+
+    def validate(self) -> int:
+        """Verify tree structure and point-check sequence/digest correspondence."""
+        counts = (
+            self.ordered.validate().count,
+            self.event_ids.validate().count,
+            self.event_digests.validate().count,
+        )
+        if len(set(counts)) != 1:
+            raise EventLedgerIndexError("event-ledger index counts disagree")
+        expected = 1
+        for sequence, event_sha in self.ordered.iter_items():
+            if sequence != expected - 1:
+                raise EventLedgerIndexError("event-ledger sequence contains a gap or duplicate")
+            if self.event_digests.get(event_sha) != event_sequence_key(expected):
+                raise EventLedgerIndexError("event-digest index does not match the ordered event stream")
+            expected += 1
+        return counts[0]
+
+    def root_descriptor(self) -> bytes:
+        """Serialize the bounded root descriptor that a versioned ledger head references."""
+        root = canonical_json_bytes(
+            {
+                "event_count": self.event_count,
+                "event_digest_key": "sha256(event-digest-to-sequence-v1)",
+                "event_digest_root": self.event_digests.root.as_json(),
+                "event_id_index_root": self.event_ids.root.as_json(),
+                "event_id_key": "sha256(domain-separated-event-id-v1)",
+                "fanout": self.ordered.fanout,
+                "format": EVENT_LEDGER_FORMAT,
+                "leaf_capacity": self.ordered.leaf_capacity,
+                "max_page_entries": MAX_PAGE_ENTRIES,
+                "ordered_root": self.ordered.root.as_json(),
+                "ordering": "append-sequence-ascending-v1",
+                "schema_version": 2,
+            }
+        )
+        if len(root) > MAX_BLOB_BYTES:
+            raise EventLedgerIndexError("event-ledger root descriptor exceeds the Git blob size limit")
+        return root
+
+
+def build_event_ledger_indexes(
+    events: Sequence[tuple[str, str]],
+    *,
+    leaf_capacity: int = 256,
+    fanout: int = 128,
+) -> tuple[EventLedgerIndexPair, bytes]:
+    """Build three balanced event-ledger roots from sequence-ordered synthetic events."""
+    if not isinstance(events, Sequence):
+        raise EventLedgerIndexError("events must be a finite sequence")
+    ids: list[str] = []
+    digests: list[str] = []
+    for event_id, event_sha in events:
+        ids.append(event_id_key(event_id))
+        if not isinstance(event_sha, str) or not SHA256_REF_RE.fullmatch(event_sha):
+            raise EventLedgerIndexError("event digest must be a full SHA-256 reference")
+        digests.append(event_sha)
+    if len(set(ids)) != len(ids):
+        raise EventLedgerIndexError("event ledger contains duplicate event IDs")
+    if len(set(digests)) != len(digests):
+        raise EventLedgerIndexError("event ledger contains duplicate event digests")
+
+    ordered = PersistentBPlusTree.bulk_load(
+        "ordered",
+        ((sequence, event_sha) for sequence, (_event_id, event_sha) in enumerate(events)),
+        leaf_capacity=leaf_capacity,
+        fanout=fanout,
+    )
+    event_ids = PersistentBPlusTree.bulk_load(
+        "mapping",
+        ((event_id_key(event_id), event_sha) for event_id, event_sha in sorted(events, key=lambda item: event_id_key(item[0]))),
+        leaf_capacity=leaf_capacity,
+        fanout=fanout,
+    )
+    event_digests = PersistentBPlusTree.bulk_load(
+        "mapping",
+        ((event_sha, event_sequence_key(sequence + 1)) for sequence, (_event_id, event_sha) in sorted(enumerate(events), key=lambda item: item[1][1])),
+        leaf_capacity=leaf_capacity,
+        fanout=fanout,
+    )
+    pair = EventLedgerIndexPair(ordered, event_ids, event_digests)
+    pair.validate()
+    return pair, pair.root_descriptor()
