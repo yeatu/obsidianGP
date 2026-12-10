@@ -22,6 +22,8 @@ MAX_BLOB_BYTES = 512 * 1024
 # global path-count ceiling; MAX_TREE_ENTRIES applies to one directory response only.
 MAX_TREE_ENTRIES = 250_000
 MAX_PENDING_TREE_NODES = 8_192
+MAX_CACHEABLE_DIRECT_TREE_RESPONSE_BYTES = 512 * 1024
+MAX_CACHED_TREE_ENTRY_BYTES = 4 * 1024 * 1024
 _MAX_GET_ATTEMPTS = 3
 _RETRYABLE_GET_STATUS = frozenset({429, 500, 502, 503, 504})
 
@@ -60,6 +62,14 @@ class GitHubGitDataPort:
         # a batch of reads from one snapshot does not refetch the same full tree.
         self._tree_cache: OrderedDict[str, dict[str, dict[str, Any]]] = OrderedDict()
         self._tree_cache_limit = 4
+        self._commit_tree_cache: OrderedDict[str, str] = OrderedDict()
+        self._commit_tree_cache_limit = 4
+        # Small non-recursive tree responses are immutable by tree SHA and safe to cache.
+        # A serialized-byte budget bounds this cache independently of repository size.
+        self._tree_entry_cache: OrderedDict[
+            str, tuple[tuple[dict[str, Any], ...], int]
+        ] = OrderedDict()
+        self._tree_entry_cache_bytes = 0
 
     def _request(self, method: str, route: str, payload: Mapping[str, Any] | None = None) -> dict[str, Any]:
         body = None if payload is None else json.dumps(payload, separators=(",", ":")).encode("utf-8")
@@ -132,10 +142,17 @@ class GitHubGitDataPort:
     def _commit_tree_sha(self, commit_sha: str) -> str:
         if not isinstance(commit_sha, str) or not _SHA_RE.fullmatch(commit_sha):
             raise ValueError("commit_sha must be a full Git SHA")
+        cached = self._commit_tree_cache.get(commit_sha)
+        if cached is not None:
+            self._commit_tree_cache.move_to_end(commit_sha)
+            return cached
         value = self._request("GET", f"{self._repo_api}/git/commits/{commit_sha}")
         tree_sha = value.get("tree", {}).get("sha")
         if not isinstance(tree_sha, str) or not _SHA_RE.fullmatch(tree_sha):
             raise GitDataError("GitHub commit has no valid tree identity")
+        self._commit_tree_cache[commit_sha] = tree_sha
+        while len(self._commit_tree_cache) > self._commit_tree_cache_limit:
+            self._commit_tree_cache.popitem(last=False)
         return tree_sha
 
     def _tree_index_from_subtrees(self, root_tree_sha: str) -> dict[str, dict[str, Any]]:
@@ -224,6 +241,10 @@ class GitHubGitDataPort:
         """Read and validate one complete non-recursive tree response."""
         if not isinstance(tree_sha, str) or not _SHA_RE.fullmatch(tree_sha):
             raise GitDataError("Git tree identity is invalid")
+        cached = self._tree_entry_cache.get(tree_sha)
+        if cached is not None:
+            self._tree_entry_cache.move_to_end(tree_sha)
+            return list(cached[0])
         tree = self._request("GET", f"{self._repo_api}/git/trees/{tree_sha}")
         if tree.get("truncated") is True:
             raise GitDataError("memory subtree response was truncated")
@@ -248,6 +269,20 @@ class GitHubGitDataPort:
             if name in seen_names:
                 raise GitDataError("GitHub returned duplicate names in a memory subtree")
             seen_names.add(name)
+        response_size = len(
+            json.dumps(entries, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+        )
+        if response_size <= MAX_CACHEABLE_DIRECT_TREE_RESPONSE_BYTES:
+            frozen = tuple(entries)
+            while (
+                self._tree_entry_cache
+                and self._tree_entry_cache_bytes + response_size > MAX_CACHED_TREE_ENTRY_BYTES
+            ):
+                _evicted_sha, (_evicted_entries, evicted_bytes) = self._tree_entry_cache.popitem(last=False)
+                self._tree_entry_cache_bytes -= evicted_bytes
+            if response_size <= MAX_CACHED_TREE_ENTRY_BYTES:
+                self._tree_entry_cache[tree_sha] = (frozen, response_size)
+                self._tree_entry_cache_bytes += response_size
         return entries
 
     def iter_paths(self, commit_sha: str, prefix: str = MEMORY_ROOT) -> Iterator[str]:
@@ -367,6 +402,49 @@ class GitHubGitDataPort:
         if len(content) > MAX_BLOB_BYTES:
             raise GitDataError("memory object exceeds the configured blob size limit")
         return content
+
+    def read_file_streaming(self, commit_sha: str, path: str) -> bytes | None:
+        """Read one regular memory blob by walking only its exact path at a pinned commit.
+
+        Unlike read_file(), this method never constructs the commit-wide path
+        dictionary. Each direct tree response is bounded and small immutable
+        directory responses are cached under a separate global entry budget.
+        """
+        self._validate_memory_path(path)
+        tree_sha = self._commit_tree_sha(commit_sha)
+        parts = path.split("/")
+        for index, name in enumerate(parts):
+            entries = self._tree_entries(tree_sha)
+            entry = next((item for item in entries if item["path"] == name), None)
+            if entry is None:
+                return None
+
+            is_last = index == len(parts) - 1
+            if not is_last:
+                if entry.get("type") != "tree" or entry.get("mode") != "040000":
+                    raise GitDataError("requested memory path parent is not a regular tree")
+                child_sha = entry.get("sha")
+                if not isinstance(child_sha, str) or not _SHA_RE.fullmatch(child_sha):
+                    raise GitDataError("GitHub returned an invalid memory subtree identity")
+                tree_sha = child_sha
+                continue
+
+            if entry.get("type") != "blob" or entry.get("mode") != "100644":
+                raise GitDataError("requested memory path is not a regular file blob")
+            blob_sha = entry.get("sha")
+            if not isinstance(blob_sha, str) or not _SHA_RE.fullmatch(blob_sha):
+                raise GitDataError("GitHub returned an invalid blob identity")
+            blob = self._request("GET", f"{self._repo_api}/git/blobs/{blob_sha}")
+            if blob.get("encoding") != "base64" or not isinstance(blob.get("content"), str):
+                raise GitDataError("GitHub blob is not base64 encoded")
+            try:
+                content = base64.b64decode(blob["content"], validate=False)
+            except (ValueError, TypeError):
+                raise GitDataError("GitHub returned an invalid blob payload") from None
+            if len(content) > MAX_BLOB_BYTES:
+                raise GitDataError("memory object exceeds the configured blob size limit")
+            return content
+        return None
 
     def commit_files(
         self,

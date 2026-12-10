@@ -35,3 +35,13 @@ This removes the global 250,000-total-path ceiling for callers that consume the 
 - This PR does not switch the production MemoryAuditor to `iter_paths()`.
 - The event-ledger streaming auditor remains a synthetic standalone primitive; orphan-event/index discovery and end-to-end integration are not yet claimed.
 - No live branch data, memory objects, events, catalogue, permissions, workflows, source/Vault/`ГП/` content or W1 behavior are changed.
+
+## Exact-path blob reads
+
+`GitHubGitDataPort.read_file_streaming(commit_sha, path)` resolves the requested path from the exact commit root one directory component at a time. It reads only the direct tree responses on that path, rejects missing/unsafe parents, symlinks and non-regular modes, then fetches the blob and enforces the existing 512 KiB blob ceiling. It never constructs or consults the complete `_tree_index`.
+
+Small direct-tree responses are cached by immutable tree SHA, with a 512 KiB per-response admission limit and a 4 MiB total serialized-byte budget. Large directory responses are not cached. `iter_paths()` uses the same bounded direct-tree reader/cache.
+
+The synthetic v2 event-ledger Reader and streaming Auditor opt into this method when the port provides it. Their tests make `_tree_index` fail immediately during the audit, proving that HEAD, root, index nodes, event JSON and payload-object reads use direct exact-path traversal. Test-only ports without the optional method fall back to their ordinary `read_file()`.
+
+**Remaining limit:** `commit_files()` still performs its post-commit read-back through the legacy `read_file()` path, and `read_file()` itself still constructs the full path index. This PR does not change that write/read-back contract.

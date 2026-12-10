@@ -97,3 +97,12 @@ Synthetic tests cover multiple bounded pages, exact-commit-only reads, empty led
 The v2 reader passes an explicit sharding flag to the shared B+ tree primitive. At read time it resolves a digest such as `sha256:ab...` to `<prefix>/ab/<remaining-62>.json`. The unsharded default remains unchanged for existing catalogue/v1 callers. The test fixture persists and reopens all three event-ledger trees using the sharded paths, so a successful in-memory build alone cannot mask a reader/writer path mismatch.
 
 The orphan scan recursively walks the event-record prefix, accepts only a two-hex shard directory plus a 62-hex JSON filename, reconstructs the full digest and checks membership in the event-digest tree. It reports an unindexed event-record file as an orphan. It also compares the number of indexed event files with the declared event count. It does not treat old content-addressed B+ nodes as orphan files: historical nodes may be referenced by earlier ledger roots, and root-history reachability needs its own explicit contract.
+
+
+## Exact-path reads in the streaming audit
+
+When the supplied port exposes `read_file_streaming(commit_sha, path)`, the v2 event audit selects it for the HEAD descriptor, root descriptor, event JSON records and payload objects. Each of the three persisted B+ readers is also explicitly configured to use the streaming reader for its content-addressed node fetches. This means the full event audit can run without materializing the adapter's commit-wide path dictionary. Ports used only in small in-memory tests may omit the optional method and continue to use `read_file()`.
+
+The direct reader traverses only the requested path from the exact commit's root tree, and the adapter caches small immutable direct-tree responses under a separate 4 MiB serialized-byte budget. The event-ledger end-to-end adapter test disables `_tree_index()` before audit; the audit still completes, proving that no HEAD/root/node/event/payload read falls back to the global index.
+
+The write adapter's current `commit_files()` post-commit read-back still uses the existing `read_file()` implementation. Its total-path ceiling remains a separate writer-side scaling task.

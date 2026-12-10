@@ -95,6 +95,7 @@ class PersistentBPlusTree:
         self._read_commit_sha: str | None = None
         self._read_node_path_prefix = INDEX_NODE_PATH_PREFIX
         self._read_node_path_sharded = False
+        self._read_path_streaming = False
         self.root = self._store_leaf([])
 
     def _store(self, payload: dict[str, Any], minimum: int | str, maximum: int | str, count: int) -> NodeRef:
@@ -178,7 +179,15 @@ class PersistentBPlusTree:
                 requested_path = self._read_node_path_prefix + digest_hex[:2] + "/" + digest_hex[2:] + ".json"
             else:
                 requested_path = self._read_node_path_prefix + digest_hex + ".json"
-            raw = self._read_port.read_file(self._read_commit_sha, requested_path)
+            streaming_reader = (
+                getattr(self._read_port, "read_file_streaming", None)
+                if self._read_path_streaming
+                else None
+            )
+            if callable(streaming_reader):
+                raw = streaming_reader(self._read_commit_sha, requested_path)
+            else:
+                raw = self._read_port.read_file(self._read_commit_sha, requested_path)
             if raw is not None:
                 self.nodes[ref.sha256] = raw
         if raw is None:
@@ -303,6 +312,7 @@ class PersistentBPlusTree:
         commit_sha: str,
         node_path_prefix: str = INDEX_NODE_PATH_PREFIX,
         node_path_sharded: bool = False,
+        read_path_streaming: bool = False,
     ) -> "PersistentBPlusTree":
         """Create a lazy mutation view over one immutable exact-commit root."""
         if not isinstance(commit_sha, str) or not GIT_SHA_RE.fullmatch(commit_sha):
@@ -319,6 +329,8 @@ class PersistentBPlusTree:
             raise CatalogueIndexError("persisted index node path prefix is invalid")
         if type(node_path_sharded) is not bool:
             raise CatalogueIndexError("persisted index node sharding flag is invalid")
+        if type(read_path_streaming) is not bool:
+            raise CatalogueIndexError("persisted index streaming-read flag is invalid")
         if type(leaf_capacity) is not int or leaf_capacity < 2 or type(fanout) is not int or fanout < 2:
             raise CatalogueIndexError("persisted index node bounds are invalid")
         tree.kind = kind
@@ -332,6 +344,7 @@ class PersistentBPlusTree:
         tree._read_commit_sha = commit_sha
         tree._read_node_path_prefix = node_path_prefix
         tree._read_node_path_sharded = node_path_sharded
+        tree._read_path_streaming = read_path_streaming
         tree.root = root
         # Verify only the root envelope now; inserts lazily load each path they touch.
         tree._load(root)
