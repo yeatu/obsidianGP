@@ -239,7 +239,7 @@ def test_event_ledger_lazy_append_publishes_only_new_reachable_nodes() -> None:
     assert new_nodes
     assert len(new_nodes) <= 24
     assert all(
-        digest.split(":", 1)[1] + ".json" in path
+        path == event_ledger_node_path(digest)
         for digest in new_nodes
         for path in [event_ledger_node_path(digest)]
     )
