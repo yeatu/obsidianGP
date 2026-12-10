@@ -170,13 +170,18 @@ class PersistentBPlusTree:
 
     def _load(self, ref: NodeRef) -> dict[str, Any]:
         raw = self.nodes.get(ref.sha256)
+        requested_path: str | None = None
         if raw is None and self._read_port is not None and self._read_commit_sha is not None:
-            path = self._read_node_path_prefix + ref.sha256.split(":", 1)[1] + ".json"
-            raw = self._read_port.read_file(self._read_commit_sha, path)
+            requested_path = self._read_node_path_prefix + ref.sha256.split(":", 1)[1] + ".json"
+            raw = self._read_port.read_file(self._read_commit_sha, requested_path)
             if raw is not None:
                 self.nodes[ref.sha256] = raw
-        if raw is None or len(raw) > MAX_BLOB_BYTES or _digest(raw) != ref.sha256:
-            raise CatalogueIndexError("referenced immutable index node is missing or corrupt")
+        if raw is None:
+            raise CatalogueIndexError(
+                f"referenced immutable index node is missing at {requested_path or '<local index cache>'}"
+            )
+        if len(raw) > MAX_BLOB_BYTES or _digest(raw) != ref.sha256:
+            raise CatalogueIndexError("referenced immutable index node is corrupt")
         value = _strict_json_object(raw, "catalogue index node")
         is_leaf = value.get("leaf")
         expected_fields = {
