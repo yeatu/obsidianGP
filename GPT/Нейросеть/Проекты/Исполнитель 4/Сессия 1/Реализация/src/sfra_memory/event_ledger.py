@@ -16,7 +16,10 @@ from __future__ import annotations
 
 import json
 import re
-from typing import Any, Iterable, Mapping, Sequence
+from datetime import datetime
+from dataclasses import dataclass
+from types import MappingProxyType
+from typing import Any, Mapping, Sequence
 
 from .canonical import canonical_json_bytes, content_digest
 from .catalogue_index import (
@@ -39,6 +42,11 @@ EVENT_LEDGER_FORMAT = "sfra.memory.event-ledger-index.v2"
 EVENT_LEDGER_NODE_PATH_PREFIX = "memory/v1/ledger/v2/index-nodes/sha256/"
 EVENT_LEDGER_ROOT_PATH_PREFIX = "memory/v1/ledger/v2/index-roots/sha256/"
 EVENT_RECORD_PATH_PREFIX = "memory/v1/ledger/v2/event-records/sha256/"
+EVENT_LEDGER_HEAD_PATH = "memory/v1/ledger/v2/HEAD.json"
+EVENT_OBJECT_PATH_PREFIX = "memory/v1/objects/sha256/"
+_EVENT_CHUNK_PATH_RE = re.compile(
+    r"^memory/v1/(?:artifacts|interactions)/chunks/[0-9a-f]{64}\.bin$"
+)
 
 
 class EventLedgerIndexError(ValueError):
@@ -442,6 +450,191 @@ class EventLedgerIndexPair:
         if len(root) > MAX_BLOB_BYTES:
             raise EventLedgerIndexError("event-ledger root descriptor exceeds the Git blob size limit")
         return root
+
+
+
+
+
+@dataclass(frozen=True)
+class EventLedgerCommitPlan:
+    """Immutable update bundle for one synthetic expected-head Git commit."""
+
+    expected_head_sha: str
+    sequence: int
+    event_sha256: str
+    root_sha256: str
+    updates: Mapping[str, bytes]
+    message: str
+
+
+def prepare_event_ledger_commit(
+    pair: "EventLedgerIndexPair",
+    *,
+    expected_head_sha: str,
+    event_bytes: bytes,
+    payload_object_bytes: bytes,
+    additional_blobs: Mapping[str, bytes] | None = None,
+) -> EventLedgerCommitPlan | None:
+    """Build one bounded atomic update set without performing any Git operation.
+
+    The caller supplies a pair opened from expected_head_sha. A successful plan
+    mutates that pair's in-memory draft roots and returns all immutable blobs
+    plus the new v2 ledger HEAD pointer. On a non-fast-forward conflict, discard
+    the plan and draft pair, reload the new exact head and prepare again.
+
+    Returns None for an exact event-ID plus event-byte replay. No network call,
+    Git ref update or repository write is performed here.
+    """
+    if not isinstance(expected_head_sha, str) or not GIT_SHA_RE.fullmatch(expected_head_sha):
+        raise EventLedgerIndexError("expected event-ledger commit SHA is invalid")
+    if pair.commit_sha != expected_head_sha:
+        raise EventLedgerIndexError("event-ledger pair is not pinned to the exact expected commit")
+    if pair.root_sha is None or content_digest(pair.root_descriptor()) != pair.root_sha:
+        raise EventLedgerIndexError("event-ledger pair contains unpersisted draft roots; reload the exact commit")
+    if not isinstance(event_bytes, bytes) or not event_bytes or len(event_bytes) > MAX_BLOB_BYTES:
+        raise EventLedgerIndexError("event JSON must be non-empty and within the Git blob size limit")
+    event = _strict_json_object(event_bytes, "event record")
+    required_fields = {
+        "actor",
+        "created_at",
+        "event_id",
+        "event_type",
+        "format",
+        "metadata",
+        "payload_sha256",
+        "previous_event_sha256",
+        "schema_version",
+        "sequence",
+        "target",
+    }
+    if (
+        set(event) != required_fields
+        or event.get("format") != "sfra.memory.event.v1"
+        or type(event.get("schema_version")) is not int
+        or event["schema_version"] != 1
+        or not isinstance(event.get("event_type"), str)
+        or not event["event_type"]
+        or not isinstance(event.get("created_at"), str)
+        or not event["created_at"]
+        or not isinstance(event.get("metadata"), dict)
+    ):
+        raise EventLedgerIndexError("event record does not match the strict v1 event envelope")
+    try:
+        created_at = datetime.fromisoformat(event["created_at"].replace("Z", "+00:00"))
+    except ValueError:
+        raise EventLedgerIndexError("event created_at must be a timezone-aware ISO-8601 timestamp") from None
+    if created_at.tzinfo is None or created_at.utcoffset() is None:
+        raise EventLedgerIndexError("event created_at must be a timezone-aware ISO-8601 timestamp")
+
+    event_id = event.get("event_id")
+    id_key = event_id_key(event_id)
+    event_sha = content_digest(event_bytes)
+    payload_sha = event.get("payload_sha256")
+    if not isinstance(payload_sha, str) or not SHA256_REF_RE.fullmatch(payload_sha):
+        raise EventLedgerIndexError("event payload SHA-256 is invalid")
+    if not isinstance(payload_object_bytes, bytes) or not payload_object_bytes:
+        raise EventLedgerIndexError("event payload object must be non-empty canonical JSON")
+    _strict_json_object(payload_object_bytes, "event payload object")
+    if content_digest(payload_object_bytes) != payload_sha:
+        raise EventLedgerIndexError("event payload object does not match its SHA-256 reference")
+
+    actor = event.get("actor")
+    target = event.get("target")
+    if (
+        not isinstance(actor, dict)
+        or set(actor) != {"actor_id", "actor_type"}
+        or actor.get("actor_type") not in {"user", "assistant", "system", "tool"}
+        or not isinstance(actor.get("actor_id"), str)
+        or not actor["actor_id"]
+        or not isinstance(target, dict)
+        or set(target) != {"target_id", "target_type"}
+        or not isinstance(target.get("target_type"), str)
+        or not target["target_type"]
+        or not isinstance(target.get("target_id"), str)
+        or not target["target_id"]
+    ):
+        raise EventLedgerIndexError("event actor or target identity is malformed")
+
+    prior_digest = pair.event_ids.get(id_key)
+    if prior_digest is not None:
+        if prior_digest != event_sha:
+            raise EventIdempotencyConflict("event ID already belongs to a different immutable event digest")
+        replay_sequence = event.get("sequence")
+        if (
+            type(replay_sequence) is not int
+            or replay_sequence < 1
+            or pair.ordered.get(replay_sequence - 1) != event_sha
+            or pair.event_digests.get(event_sha) != event_sequence_key(replay_sequence)
+        ):
+            raise EventLedgerIndexError("event ID replay is not bound to its original exact sequence")
+        return None
+
+    if pair.event_digests.get(event_sha) is not None:
+        raise DuplicateEventDigest("event digest is already indexed at another sequence")
+
+    sequence = pair.event_count + 1
+    if type(event.get("sequence")) is not int or event["sequence"] != sequence:
+        raise EventLedgerIndexError("event sequence is not the next append-only ledger sequence")
+    previous_event_sha = pair.ordered.get(pair.event_count - 1) if pair.event_count else None
+    if pair.event_count:
+        if (
+            previous_event_sha is None
+            or pair.event_digests.get(previous_event_sha) != event_sequence_key(pair.event_count)
+        ):
+            raise EventLedgerIndexError("existing event-ledger tail is inconsistent")
+    if event.get("previous_event_sha256") != previous_event_sha:
+        raise EventLedgerIndexError("event previous-event digest does not match the current ledger tail")
+
+    object_path = EVENT_OBJECT_PATH_PREFIX + payload_sha.split(":", 1)[1] + ".json"
+    extras = dict(additional_blobs or {})
+    validated_extras: dict[str, bytes] = {}
+    for extra_path, extra_bytes in extras.items():
+        if not isinstance(extra_path, str) or not _EVENT_CHUNK_PATH_RE.fullmatch(extra_path):
+            raise EventLedgerIndexError("additional event blobs are restricted to content-addressed memory chunks")
+        if not isinstance(extra_bytes, bytes) or not extra_bytes or len(extra_bytes) > MAX_BLOB_BYTES:
+            raise EventLedgerIndexError("additional event chunks must be non-empty bounded byte strings")
+        expected = content_digest(extra_bytes).split(":", 1)[1]
+        if not extra_path.endswith("/" + expected + ".bin"):
+            raise EventLedgerIndexError("additional event chunk path does not match its content digest")
+        validated_extras[extra_path] = extra_bytes
+
+    if not pair.append(event_id, event_sha):
+        raise EventLedgerIndexError("new event unexpectedly resolved as an idempotent replay")
+
+    updates = pair.pending_updates()
+    root_bytes = pair.root_descriptor()
+    root_sha = content_digest(root_bytes)
+    root_path = event_ledger_root_path(root_sha)
+    updates[event_record_path(event_sha)] = event_bytes
+    updates[object_path] = payload_object_bytes
+    updates.update(validated_extras)
+    head = {
+        "event_count": sequence,
+        "event_id_key": id_key,
+        "event_sha256": event_sha,
+        "format": "sfra.memory.event-ledger-head.v2",
+        "previous_event_sha256": previous_event_sha,
+        "root_path": root_path,
+        "root_sha256": root_sha,
+        "schema_version": 2,
+        "sequence": sequence,
+    }
+    updates[EVENT_LEDGER_HEAD_PATH] = canonical_json_bytes(head)
+
+    for update_path, update_bytes in updates.items():
+        if not isinstance(update_path, str) or not isinstance(update_bytes, bytes) or not update_bytes:
+            raise EventLedgerIndexError("event-ledger commit plan contains an invalid path or blob")
+        if len(update_bytes) > MAX_BLOB_BYTES:
+            raise EventLedgerIndexError("event-ledger commit plan contains an oversized blob")
+
+    return EventLedgerCommitPlan(
+        expected_head_sha=expected_head_sha,
+        sequence=sequence,
+        event_sha256=event_sha,
+        root_sha256=root_sha,
+        updates=MappingProxyType(dict(updates)),
+        message=f"SFRA event-ledger v2: append sequence {sequence} {event_sha.split(':', 1)[1][:12]}",
+    )
 
 
 def build_event_ledger_indexes(
