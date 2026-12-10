@@ -92,6 +92,7 @@ class PersistentBPlusTree:
         self._transaction_created: list[str] | None = None
         self._read_port: CatalogueIndexReadPort | None = None
         self._read_commit_sha: str | None = None
+        self._read_node_path_prefix = INDEX_NODE_PATH_PREFIX
         self.root = self._store_leaf([])
 
     def _store(self, payload: dict[str, Any], minimum: int | str, maximum: int | str, count: int) -> NodeRef:
@@ -169,7 +170,7 @@ class PersistentBPlusTree:
     def _load(self, ref: NodeRef) -> dict[str, Any]:
         raw = self.nodes.get(ref.sha256)
         if raw is None and self._read_port is not None and self._read_commit_sha is not None:
-            path = INDEX_NODE_PATH_PREFIX + ref.sha256.split(":", 1)[1] + ".json"
+            path = self._read_node_path_prefix + ref.sha256.split(":", 1)[1] + ".json"
             raw = self._read_port.read_file(self._read_commit_sha, path)
             if raw is not None:
                 self.nodes[ref.sha256] = raw
@@ -289,6 +290,7 @@ class PersistentBPlusTree:
         fanout: int,
         port: "CatalogueIndexReadPort",
         commit_sha: str,
+        node_path_prefix: str = INDEX_NODE_PATH_PREFIX,
     ) -> "PersistentBPlusTree":
         """Create a lazy mutation view over one immutable exact-commit root."""
         if not isinstance(commit_sha, str) or not GIT_SHA_RE.fullmatch(commit_sha):
@@ -296,6 +298,13 @@ class PersistentBPlusTree:
         tree = cls.__new__(cls)
         if kind not in {"ordered", "membership", "mapping"}:
             raise CatalogueIndexError("index kind is invalid")
+        if (
+            not isinstance(node_path_prefix, str)
+            or not node_path_prefix.startswith("memory/v1/")
+            or not node_path_prefix.endswith("/")
+            or ".." in node_path_prefix.split("/")
+        ):
+            raise CatalogueIndexError("persisted index node path prefix is invalid")
         if type(leaf_capacity) is not int or leaf_capacity < 2 or type(fanout) is not int or fanout < 2:
             raise CatalogueIndexError("persisted index node bounds are invalid")
         tree.kind = kind
@@ -307,6 +316,7 @@ class PersistentBPlusTree:
         tree._transaction_created = None
         tree._read_port = port
         tree._read_commit_sha = commit_sha
+        tree._read_node_path_prefix = node_path_prefix
         tree.root = root
         # Verify only the root envelope now; inserts lazily load each path they touch.
         tree._load(root)
