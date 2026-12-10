@@ -504,7 +504,7 @@ class GitHubGitDataPort:
         )
 
         for path, expected in updates.items():
-            observed = self.read_file(commit_sha, path)
+            observed = self.read_file_streaming(commit_sha, path)
             if observed != expected:
                 raise GitDataError("memory commit read-back verification failed")
         return commit_sha
