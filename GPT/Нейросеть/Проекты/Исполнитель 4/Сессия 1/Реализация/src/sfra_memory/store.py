@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime
+from importlib.resources import files as resource_files
 import json
 import re
 from typing import Any, Mapping, Protocol
@@ -11,6 +12,7 @@ from typing import Any, Mapping, Protocol
 from jsonschema import Draft202012Validator, FormatChecker, SchemaError, ValidationError
 
 from .canonical import canonical_json_bytes, content_digest, logical_record_id
+from .catalogue_index import CatalogueIndexError, CatalogueIndexPair, INDEX_NODE_PATH_PREFIX
 from .facet_engine import (
     FacetValidationError,
     validate_assignment_review_transition,
@@ -849,10 +851,16 @@ class MemoryStore:
     ) -> AppendResult:
         if record_kind not in _ID_FIELDS:
             raise ValueError("unsupported record_kind")
-        if not _EVENT_ID_RE.fullmatch(event_id or ""):
+        if not isinstance(event_id, str) or not _EVENT_ID_RE.fullmatch(event_id):
             raise ValueError("event_id must be a stable 1-128 character idempotency key")
-        if actor_type not in {"user", "assistant", "system", "tool"} or not actor_id:
+        if (
+            actor_type not in {"user", "assistant", "system", "tool"}
+            or not isinstance(actor_id, str)
+            or not actor_id
+        ):
             raise ValueError("actor identity is invalid")
+        if not isinstance(record, Mapping):
+            raise ValueError("record must be a mapping")
         if not isinstance(target_type, str) or not target_type:
             raise ValueError("target_type is required")
         timestamp = self._parse_time(created_at)
@@ -913,8 +921,25 @@ class MemoryStore:
             prior_event = self.port.read_file(head, event_path)
             if prior_event is not None:
                 event = self._json_object(prior_event, "existing event")
-                if event.get("payload_sha256") != object_sha:
-                    raise IdempotencyConflict("event_id already belongs to a different payload")
+                if (
+                    canonical_json_bytes(event) != prior_event
+                    or event.get("format") != "sfra.memory.event.v1"
+                    or type(event.get("schema_version")) is not int
+                    or event.get("schema_version") != 1
+                    or event.get("event_id") != event_id
+                    or type(event.get("sequence")) is not int
+                    or event.get("sequence") < 1
+                ):
+                    raise MemoryStoreError("idempotent event identity or canonical form is invalid")
+                if (
+                    event.get("payload_sha256") != object_sha
+                    or event.get("event_type") != event_type
+                    or event.get("created_at") != created_at
+                    or event.get("actor") != {"actor_type": actor_type, "actor_id": actor_id}
+                    or event.get("target") != {"target_type": target_type, "target_id": computed_logical_id}
+                    or event.get("metadata") != {"record_kind": record_kind}
+                ):
+                    raise IdempotencyConflict("event_id already belongs to a different payload or event metadata")
                 observed_object = self.port.read_file(head, object_path)
                 if observed_object != object_bytes:
                     raise MemoryStoreError("idempotent event points to a missing or inconsistent object")
@@ -1036,3 +1061,567 @@ class MemoryStore:
                 idempotent_replay=False,
             )
         raise BranchConflict("memory branch changed during each bounded write attempt")
+
+
+    def append_record_v2(
+        self,
+        record: Mapping[str, Any],
+        *,
+        record_kind: str,
+        event_id: str,
+        actor_type: str,
+        actor_id: str,
+        created_at: str,
+        target_type: str,
+        additional_objects: Mapping[str, bytes] | None = None,
+    ) -> AppendResult:
+        """Append a record to a candidate v2 catalogue in one atomic Git commit.
+
+        This opt-in path is intentionally limited to Knowledge, Interaction and
+        Computation Artifact records. Facet assignment/taxonomy writes remain
+        on the v1 writer until their order-sensitive review contracts and the
+        v2 Auditor are integrated. The live v1 append path is unchanged.
+        """
+        if record_kind not in {"knowledge_record", "interaction_record", "computation_artifact"}:
+            raise ValueError(
+                "v2 writer currently supports knowledge_record, interaction_record, and computation_artifact only"
+            )
+        if not _EVENT_ID_RE.fullmatch(event_id or ""):
+            raise ValueError("event_id must be a stable 1-128 character idempotency key")
+        if actor_type not in {"user", "assistant", "system", "tool"} or not actor_id:
+            raise ValueError("actor identity is invalid")
+        if not isinstance(target_type, str) or not target_type:
+            raise ValueError("target_type is required")
+
+        self._parse_time(created_at)
+        id_field, schema_name, catalogue_key, default_event_type = _ID_FIELDS[record_kind]
+        if record_kind == "interaction_record" and (
+            bool(record.get("decisions"))
+            or any(
+                item.get("entry_type") == "decision"
+                for item in (record.get("entries") or [])
+                if isinstance(item, dict)
+            )
+        ):
+            event_type = "decision_recorded"
+        else:
+            event_type = default_event_type
+
+        supplied = dict(record)
+        if record_kind == "knowledge_record" and supplied.get("record_kind") in {"entity", "relation"}:
+            raise ValueError("entity/relation writes require the v2 entity-registry integration")
+        computed_logical_id = logical_record_id(supplied, id_field)
+        existing_id = supplied.get(id_field)
+        if existing_id is not None and existing_id != computed_logical_id:
+            raise IdempotencyConflict("supplied logical ID does not match the record content")
+        supplied[id_field] = computed_logical_id
+        object_bytes = canonical_json_bytes(supplied)
+        if len(object_bytes) > MAX_BLOB_BYTES:
+            raise MemoryStoreError("record exceeds the single-object size limit")
+        object_sha = content_digest(object_bytes)
+        object_path = f"{MEMORY_ROOT}objects/sha256/{object_sha.split(':', 1)[1]}.json"
+        event_path = f"{MEMORY_ROOT}events/{event_id}.json"
+
+        extra_objects = dict(additional_objects or {})
+        for extra_path, extra_payload in extra_objects.items():
+            if not isinstance(extra_path, str) or not re.fullmatch(
+                r"memory/v1/(?:artifacts|interactions)/chunks/[0-9a-f]{64}\.bin",
+                extra_path,
+            ):
+                raise ValueError("additional objects are restricted to content-addressed memory chunks")
+            if not isinstance(extra_payload, bytes) or not extra_payload or len(extra_payload) > MAX_BLOB_BYTES:
+                raise ValueError("artifact chunks must be non-empty bounded byte strings")
+            chunk_namespace = (
+                "interactions"
+                if extra_path.startswith("memory/v1/interactions/chunks/")
+                else "artifacts"
+            )
+            expected_chunk_path = (
+                f"memory/v1/{chunk_namespace}/chunks/{content_digest(extra_payload).split(':', 1)[1]}.bin"
+            )
+            if extra_path != expected_chunk_path:
+                raise ValueError("artifact chunk path does not match its SHA-256 content identity")
+
+        def validate_payload_chunks(head: str) -> None:
+            expected_paths: set[str] = set()
+
+            if record_kind == "interaction_record":
+                manifest = supplied.get("transcript_payload")
+                if manifest is not None:
+                    if (
+                        not isinstance(manifest, Mapping)
+                        or set(manifest) != {"media_type", "sha256", "byte_size", "parts"}
+                        or manifest.get("media_type") != "application/vnd.sfra.interaction-entries+json"
+                        or not isinstance(manifest.get("sha256"), str)
+                        or not re.fullmatch(r"^sha256:[0-9a-f]{64}$", manifest["sha256"])
+                        or type(manifest.get("byte_size")) is not int
+                        or not 1 <= manifest["byte_size"] <= _MAX_ARTIFACT_BYTES
+                        or not isinstance(manifest.get("parts"), list)
+                        or not manifest["parts"]
+                        or supplied.get("entries") != []
+                    ):
+                        raise MemoryStoreError("interaction transcript payload manifest is malformed")
+                    chunks: list[bytes] = []
+                    for part in manifest["parts"]:
+                        if (
+                            not isinstance(part, Mapping)
+                            or set(part) != {"path", "sha256", "byte_size"}
+                            or not isinstance(part.get("sha256"), str)
+                            or not re.fullmatch(r"^sha256:[0-9a-f]{64}$", part["sha256"])
+                            or type(part.get("byte_size")) is not int
+                            or not 1 <= part["byte_size"] <= MAX_BLOB_BYTES
+                        ):
+                            raise MemoryStoreError("interaction transcript chunk descriptor is malformed")
+                        expected_path = (
+                            f"memory/v1/interactions/chunks/{part['sha256'].split(':', 1)[1]}.bin"
+                        )
+                        if part.get("path") != expected_path or expected_path in expected_paths:
+                            raise MemoryStoreError("interaction transcript chunk path is invalid or duplicated")
+                        expected_paths.add(expected_path)
+                        chunk = extra_objects.get(expected_path)
+                        if chunk is None:
+                            chunk = self.port.read_file(head, expected_path)
+                        if (
+                            not isinstance(chunk, bytes)
+                            or len(chunk) != part["byte_size"]
+                            or content_digest(chunk) != part["sha256"]
+                        ):
+                            raise MemoryStoreError("interaction transcript chunk is missing or corrupt")
+                        chunks.append(chunk)
+                    payload = b"".join(chunks)
+                    if (
+                        len(payload) != manifest["byte_size"]
+                        or content_digest(payload) != manifest["sha256"]
+                    ):
+                        raise MemoryStoreError("interaction transcript reconstructed payload digest/size mismatch")
+            elif record_kind == "computation_artifact":
+                manifest = supplied.get("payload")
+                if (
+                    not isinstance(manifest, Mapping)
+                    or set(manifest) != {"media_type", "sha256", "byte_size", "parts"}
+                    or not isinstance(manifest.get("media_type"), str)
+                    or not manifest["media_type"]
+                    or not isinstance(manifest.get("sha256"), str)
+                    or not re.fullmatch(r"^sha256:[0-9a-f]{64}$", manifest["sha256"])
+                    or type(manifest.get("byte_size")) is not int
+                    or not 1 <= manifest["byte_size"] <= _MAX_ARTIFACT_BYTES
+                    or not isinstance(manifest.get("parts"), list)
+                    or not manifest["parts"]
+                ):
+                    raise MemoryStoreError("computation artifact payload manifest is malformed")
+                chunks = []
+                for part in manifest["parts"]:
+                    if (
+                        not isinstance(part, Mapping)
+                        or set(part) != {"path", "sha256", "byte_size"}
+                        or not isinstance(part.get("sha256"), str)
+                        or not re.fullmatch(r"^sha256:[0-9a-f]{64}$", part["sha256"])
+                        or type(part.get("byte_size")) is not int
+                        or not 1 <= part["byte_size"] <= MAX_BLOB_BYTES
+                    ):
+                        raise MemoryStoreError("computation artifact chunk descriptor is malformed")
+                    expected_path = (
+                        f"memory/v1/artifacts/chunks/{part['sha256'].split(':', 1)[1]}.bin"
+                    )
+                    if part.get("path") != expected_path or expected_path in expected_paths:
+                        raise MemoryStoreError("computation artifact chunk path is invalid or duplicated")
+                    expected_paths.add(expected_path)
+                    chunk = extra_objects.get(expected_path)
+                    if chunk is None:
+                        chunk = self.port.read_file(head, expected_path)
+                    if (
+                        not isinstance(chunk, bytes)
+                        or len(chunk) != part["byte_size"]
+                        or content_digest(chunk) != part["sha256"]
+                    ):
+                        raise MemoryStoreError("computation artifact chunk is missing or corrupt")
+                    chunks.append(chunk)
+                payload = b"".join(chunks)
+                if (
+                    len(payload) != manifest["byte_size"]
+                    or content_digest(payload) != manifest["sha256"]
+                ):
+                    raise MemoryStoreError("computation artifact reconstructed payload digest/size mismatch")
+            elif extra_objects:
+                raise MemoryStoreError("this v2 record family cannot reference additional payload chunks")
+
+            if set(extra_objects) != expected_paths:
+                raise MemoryStoreError("additional payload chunks do not exactly match the record manifest")
+
+        family_names = {
+            "knowledge_records",
+            "interaction_records",
+            "facet_assignments",
+            "computation_artifacts",
+        }
+        catalogue_path = f"{MEMORY_ROOT}catalogue/current.json"
+        ledger_path = f"{MEMORY_ROOT}ledger/HEAD.json"
+        schema_path = resource_files("sfra_memory").joinpath("schemas/catalogue-v2.schema.json")
+
+        for _attempt in range(self.max_retries):
+            head = self.port.branch_head(MEMORY_BRANCH)
+            prior_event = self.port.read_file(head, event_path)
+            if prior_event is not None:
+                event = self._json_object(prior_event, "existing event")
+                if (
+                    canonical_json_bytes(event) != prior_event
+                    or event.get("format") != "sfra.memory.event.v1"
+                    or type(event.get("schema_version")) is not int
+                    or event.get("schema_version") != 1
+                    or event.get("event_id") != event_id
+                    or type(event.get("sequence")) is not int
+                    or event.get("sequence") < 1
+                ):
+                    raise MemoryStoreError("idempotent event identity or canonical form is invalid")
+                if (
+                    event.get("payload_sha256") != object_sha
+                    or event.get("event_type") != event_type
+                    or event.get("created_at") != created_at
+                    or event.get("actor") != {"actor_type": actor_type, "actor_id": actor_id}
+                    or event.get("target") != {"target_type": target_type, "target_id": computed_logical_id}
+                    or event.get("metadata") != {"record_kind": record_kind}
+                ):
+                    raise IdempotencyConflict("event_id already belongs to a different payload or event metadata")
+                observed_object = self.port.read_file(head, object_path)
+                if observed_object != object_bytes:
+                    raise MemoryStoreError("idempotent event points to a missing or inconsistent object")
+                for extra_path, extra_payload in extra_objects.items():
+                    if self.port.read_file(head, extra_path) != extra_payload:
+                        raise MemoryStoreError("idempotent event points to a missing or inconsistent chunk")
+                validate_payload_chunks(head)
+                return AppendResult(
+                    branch=MEMORY_BRANCH,
+                    commit_sha=head,
+                    logical_id=computed_logical_id,
+                    object_sha256=object_sha,
+                    object_path=object_path,
+                    event_id=event_id,
+                    event_sha256=content_digest(prior_event),
+                    sequence=int(event["sequence"]),
+                    idempotent_replay=True,
+                )
+
+            self._schema_validate(head, schema_name, supplied)
+            for extra_path, extra_payload in extra_objects.items():
+                observed_extra = self.port.read_file(head, extra_path)
+                if observed_extra is not None and observed_extra != extra_payload:
+                    raise MemoryStoreError("content-addressed artifact chunk collision")
+            validate_payload_chunks(head)
+
+            catalogue_raw = self.port.read_file(head, catalogue_path)
+            ledger_raw = self.port.read_file(head, ledger_path)
+            if catalogue_raw is None or ledger_raw is None:
+                raise MemoryStoreError("memory catalogue or event head is missing")
+            catalogue = self._json_object(catalogue_raw, "catalogue")
+            ledger = self._json_object(ledger_raw, "event head")
+            if (
+                catalogue.get("format") != "sfra.memory.catalogue.v2"
+                or type(catalogue.get("schema_version")) is not int
+                or catalogue.get("schema_version") != 2
+                or catalogue.get("branch") != MEMORY_BRANCH
+                or catalogue.get("root") != "memory/v1"
+            ):
+                raise MemoryStoreError("candidate v2 writer requires an exact v2 catalogue")
+            try:
+                schema = json.loads(schema_path.read_text(encoding="utf-8"))
+                Draft202012Validator.check_schema(schema)
+                Draft202012Validator(schema, format_checker=FormatChecker()).validate(catalogue)
+            except (OSError, json.JSONDecodeError, SchemaError, ValidationError, TypeError, ValueError) as exc:
+                raise MemorySchemaError(
+                    f"catalogue failed validation against catalogue-v2.schema.json: {type(exc).__name__}"
+                ) from None
+
+            sequence_now = ledger.get("sequence")
+            if type(sequence_now) is not int or sequence_now < 0 or catalogue.get("generation") != sequence_now:
+                raise MemoryStoreError("catalogue generation and event sequence diverged")
+            if (
+                ledger.get("format") != "sfra.memory.event-head.v1"
+                or type(ledger.get("schema_version")) is not int
+                or ledger.get("schema_version") != 1
+            ):
+                raise MemoryStoreError("candidate v2 writer requires a valid v1 event-head ledger")
+            catalogue_event_head = catalogue.get("event_head")
+            if sequence_now == 0:
+                if (
+                    catalogue_event_head is not None
+                    or ledger.get("event_sha256") is not None
+                    or ledger.get("event_id") is not None
+                    or ledger.get("previous_event_sha256") is not None
+                ):
+                    raise MemoryStoreError("empty event ledger and catalogue event head disagree")
+            else:
+                previous_event_id = ledger.get("event_id")
+                previous_event_digest = ledger.get("event_sha256")
+                previous_link_digest = ledger.get("previous_event_sha256")
+                if (
+                    not isinstance(catalogue_event_head, Mapping)
+                    or catalogue_event_head.get("sequence") != sequence_now
+                    or catalogue_event_head.get("event_id") != previous_event_id
+                    or catalogue_event_head.get("event_sha256") != previous_event_digest
+                    or not isinstance(previous_event_id, str)
+                    or not _EVENT_ID_RE.fullmatch(previous_event_id)
+                    or not isinstance(previous_event_digest, str)
+                    or not re.fullmatch(r"^sha256:[0-9a-f]{64}$", previous_event_digest)
+                    or (
+                        previous_link_digest is not None
+                        and (
+                            not isinstance(previous_link_digest, str)
+                            or not re.fullmatch(r"^sha256:[0-9a-f]{64}$", previous_link_digest)
+                        )
+                    )
+                ):
+                    raise MemoryStoreError("catalogue event head and event ledger disagree")
+                previous_event_path = f"{MEMORY_ROOT}events/{previous_event_id}.json"
+                previous_event_bytes = self.port.read_file(head, previous_event_path)
+                if (
+                    not isinstance(previous_event_bytes, bytes)
+                    or content_digest(previous_event_bytes) != previous_event_digest
+                ):
+                    raise MemoryStoreError("current event ledger references a missing or corrupt tail event")
+                previous_event = self._json_object(previous_event_bytes, "previous event")
+                if (
+                    canonical_json_bytes(previous_event) != previous_event_bytes
+                    or previous_event.get("format") != "sfra.memory.event.v1"
+                    or type(previous_event.get("schema_version")) is not int
+                    or previous_event.get("schema_version") != 1
+                    or previous_event.get("event_id") != previous_event_id
+                    or previous_event.get("sequence") != sequence_now
+                    or previous_event.get("previous_event_sha256") != previous_link_digest
+                    or previous_event.get("payload_sha256") is None
+                ):
+                    raise MemoryStoreError("current event ledger tail record is inconsistent")
+
+            indexes = catalogue.get("catalogue_indexes")
+            if not isinstance(indexes, Mapping) or set(indexes) != family_names:
+                raise MemoryStoreError("v2 catalogue index roots are missing or malformed")
+            pointer = indexes.get(catalogue_key)
+            if not isinstance(pointer, Mapping) or set(pointer) != {"count", "path", "sha256"}:
+                raise MemoryStoreError(f"v2 catalogue root pointer for {catalogue_key} is malformed")
+            root_digest = pointer.get("sha256")
+            root_count = pointer.get("count")
+            root_path = pointer.get("path")
+            if (
+                not isinstance(root_digest, str)
+                or not re.fullmatch(r"^sha256:[0-9a-f]{64}$", root_digest)
+                or type(root_count) is not int
+                or root_count < 0
+                or root_path != (
+                    f"{MEMORY_ROOT}catalogue/index-roots/{catalogue_key}/sha256/"
+                    f"{root_digest.split(':', 1)[1]}.json"
+                )
+            ):
+                raise MemoryStoreError(f"v2 catalogue root pointer for {catalogue_key} is invalid")
+            root_bytes = self.port.read_file(head, root_path)
+            if root_bytes is None or content_digest(root_bytes) != root_digest:
+                raise MemoryStoreError("v2 catalogue index root is missing or corrupt")
+
+            try:
+                index_pair = CatalogueIndexPair.from_root_descriptor(self.port, head, root_bytes)
+                if index_pair.ordered.root.count != root_count:
+                    raise MemoryStoreError("v2 catalogue root pointer count mismatch")
+                index_changed = index_pair.append(object_sha)
+                new_root_bytes = index_pair.root_descriptor() if index_changed else root_bytes
+            except CatalogueIndexError:
+                raise MemoryStoreError("v2 catalogue index failed lazy path-copy validation") from None
+
+            if index_changed:
+                new_root_digest = content_digest(new_root_bytes)
+                new_root_path = (
+                    f"{MEMORY_ROOT}catalogue/index-roots/{catalogue_key}/sha256/"
+                    f"{new_root_digest.split(':', 1)[1]}.json"
+                )
+                existing_root = self.port.read_file(head, new_root_path)
+                if existing_root is not None and existing_root != new_root_bytes:
+                    raise MemoryStoreError("content-addressed catalogue root path collision")
+                pointer_update = {
+                    "path": new_root_path,
+                    "sha256": new_root_digest,
+                    "count": root_count + 1,
+                }
+            else:
+                pointer_update = dict(pointer)
+
+            existing_object = self.port.read_file(head, object_path)
+            if existing_object is not None and existing_object != object_bytes:
+                raise MemoryStoreError("content-addressed object path collision")
+
+            sequence = sequence_now + 1
+            previous_event_sha = ledger.get("event_sha256")
+            event = {
+                "format": "sfra.memory.event.v1",
+                "schema_version": 1,
+                "event_id": event_id,
+                "sequence": sequence,
+                "event_type": event_type,
+                "created_at": created_at,
+                "actor": {"actor_type": actor_type, "actor_id": actor_id},
+                "target": {"target_type": target_type, "target_id": computed_logical_id},
+                "payload_sha256": object_sha,
+                "previous_event_sha256": previous_event_sha,
+                "metadata": {"record_kind": record_kind},
+            }
+            event_bytes = canonical_json_bytes(event)
+            event_sha = content_digest(event_bytes)
+            head_data = {
+                "format": "sfra.memory.event-head.v1",
+                "schema_version": 1,
+                "sequence": sequence,
+                "event_id": event_id,
+                "event_sha256": event_sha,
+                "previous_event_sha256": previous_event_sha,
+            }
+
+            catalogue["catalogue_indexes"] = dict(indexes)
+            catalogue["catalogue_indexes"][catalogue_key] = pointer_update
+            catalogue["generation"] = sequence
+            catalogue["event_head"] = {
+                "sequence": sequence,
+                "event_id": event_id,
+                "event_sha256": event_sha,
+            }
+            catalogue["updated_at"] = created_at
+
+            updates = dict(extra_objects)
+            updates[object_path] = object_bytes
+            updates[event_path] = event_bytes
+            updates[ledger_path] = canonical_json_bytes(head_data)
+            updates[catalogue_path] = canonical_json_bytes(catalogue)
+
+            if index_changed:
+                updates[new_root_path] = new_root_bytes
+                for node_digest, node_bytes in index_pair.created_nodes.items():
+                    node_path = INDEX_NODE_PATH_PREFIX + node_digest.split(":", 1)[1] + ".json"
+                    existing_node = self.port.read_file(head, node_path)
+                    if existing_node is not None and existing_node != node_bytes:
+                        raise MemoryStoreError("content-addressed index node path collision")
+                    updates[node_path] = node_bytes
+
+            try:
+                commit_sha = self.port.commit_files(
+                    updates,
+                    expected_head=head,
+                    message=f"SFRA memory v2: {record_kind} {computed_logical_id}",
+                    branch=MEMORY_BRANCH,
+                )
+            except BranchConflict:
+                continue
+            return AppendResult(
+                branch=MEMORY_BRANCH,
+                commit_sha=commit_sha,
+                logical_id=computed_logical_id,
+                object_sha256=object_sha,
+                object_path=object_path,
+                event_id=event_id,
+                event_sha256=event_sha,
+                sequence=sequence,
+                idempotent_replay=False,
+            )
+
+        raise BranchConflict("memory branch changed during each bounded v2 write attempt")
+
+
+    def append_interaction_record_v2(
+        self,
+        record: Mapping[str, Any],
+        *,
+        event_id: str,
+        actor_type: str,
+        actor_id: str,
+        created_at: str,
+    ) -> AppendResult:
+        """Persist an interaction and, when needed, its transcript chunks in v2."""
+        interaction = dict(record)
+        entries = interaction.get("entries")
+        if not isinstance(entries, list):
+            raise ValueError("interaction entries must be a list")
+        entries_bytes = canonical_json_bytes(entries)
+        if len(entries_bytes) > _MAX_ARTIFACT_BYTES:
+            raise MemoryStoreError("interaction transcript exceeds the configured total size limit")
+
+        extra_objects: dict[str, bytes] = {}
+        if len(entries_bytes) > _MAX_INLINE_INTERACTION_BYTES:
+            parts: list[dict[str, Any]] = []
+            for offset in range(0, len(entries_bytes), _ARTIFACT_CHUNK_BYTES):
+                chunk = entries_bytes[offset : offset + _ARTIFACT_CHUNK_BYTES]
+                chunk_digest = content_digest(chunk)
+                chunk_path = (
+                    f"{MEMORY_ROOT}interactions/chunks/{chunk_digest.split(':', 1)[1]}.bin"
+                )
+                extra_objects[chunk_path] = chunk
+                parts.append({
+                    "path": chunk_path,
+                    "sha256": chunk_digest,
+                    "byte_size": len(chunk),
+                })
+            interaction["entries"] = []
+            interaction["transcript_payload"] = {
+                "media_type": "application/vnd.sfra.interaction-entries+json",
+                "sha256": content_digest(entries_bytes),
+                "byte_size": len(entries_bytes),
+                "parts": parts,
+            }
+
+        return self.append_record_v2(
+            interaction,
+            record_kind="interaction_record",
+            event_id=event_id,
+            actor_type=actor_type,
+            actor_id=actor_id,
+            created_at=created_at,
+            target_type="interaction",
+            additional_objects=extra_objects,
+        )
+
+    def append_artifact_payload_v2(
+        self,
+        record: Mapping[str, Any],
+        payload: bytes,
+        *,
+        event_id: str,
+        actor_type: str,
+        actor_id: str,
+        created_at: str,
+    ) -> AppendResult:
+        """Persist a computation artifact and its chunks atomically in v2."""
+        if not isinstance(payload, bytes) or not payload:
+            raise ValueError("artifact payload must be non-empty bytes")
+        if len(payload) > _MAX_ARTIFACT_BYTES:
+            raise MemoryStoreError("artifact payload exceeds the configured total size limit")
+        artifact = dict(record)
+        payload_meta = artifact.get("payload")
+        if not isinstance(payload_meta, Mapping):
+            raise ValueError("artifact payload metadata must be an object")
+        media_type = payload_meta.get("media_type")
+        if not isinstance(media_type, str) or not media_type:
+            raise ValueError("artifact media_type is required")
+
+        parts: list[dict[str, Any]] = []
+        extra_objects: dict[str, bytes] = {}
+        for offset in range(0, len(payload), _ARTIFACT_CHUNK_BYTES):
+            chunk = payload[offset : offset + _ARTIFACT_CHUNK_BYTES]
+            chunk_digest = content_digest(chunk)
+            chunk_path = (
+                f"{MEMORY_ROOT}artifacts/chunks/{chunk_digest.split(':', 1)[1]}.bin"
+            )
+            extra_objects[chunk_path] = chunk
+            parts.append({
+                "path": chunk_path,
+                "sha256": chunk_digest,
+                "byte_size": len(chunk),
+            })
+        artifact["payload"] = {
+            "media_type": media_type,
+            "sha256": content_digest(payload),
+            "byte_size": len(payload),
+            "parts": parts,
+        }
+        return self.append_record_v2(
+            artifact,
+            record_kind="computation_artifact",
+            event_id=event_id,
+            actor_type=actor_type,
+            actor_id=actor_id,
+            created_at=created_at,
+            target_type="computation_artifact",
+            additional_objects=extra_objects,
+        )
