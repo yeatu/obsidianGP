@@ -62,6 +62,8 @@ class GitHubGitDataPort:
         # a batch of reads from one snapshot does not refetch the same full tree.
         self._tree_cache: OrderedDict[str, dict[str, dict[str, Any]]] = OrderedDict()
         self._tree_cache_limit = 4
+        self._commit_tree_cache: OrderedDict[str, str] = OrderedDict()
+        self._commit_tree_cache_limit = 4
         # Small non-recursive tree responses are immutable by tree SHA and safe to cache.
         # A serialized-byte budget bounds this cache independently of repository size.
         self._tree_entry_cache: OrderedDict[
@@ -140,10 +142,17 @@ class GitHubGitDataPort:
     def _commit_tree_sha(self, commit_sha: str) -> str:
         if not isinstance(commit_sha, str) or not _SHA_RE.fullmatch(commit_sha):
             raise ValueError("commit_sha must be a full Git SHA")
+        cached = self._commit_tree_cache.get(commit_sha)
+        if cached is not None:
+            self._commit_tree_cache.move_to_end(commit_sha)
+            return cached
         value = self._request("GET", f"{self._repo_api}/git/commits/{commit_sha}")
         tree_sha = value.get("tree", {}).get("sha")
         if not isinstance(tree_sha, str) or not _SHA_RE.fullmatch(tree_sha):
             raise GitDataError("GitHub commit has no valid tree identity")
+        self._commit_tree_cache[commit_sha] = tree_sha
+        while len(self._commit_tree_cache) > self._commit_tree_cache_limit:
+            self._commit_tree_cache.popitem(last=False)
         return tree_sha
 
     def _tree_index_from_subtrees(self, root_tree_sha: str) -> dict[str, dict[str, Any]]:
