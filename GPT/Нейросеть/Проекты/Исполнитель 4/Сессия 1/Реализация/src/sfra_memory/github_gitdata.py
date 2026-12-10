@@ -18,8 +18,10 @@ _SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 _REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 MAX_RESPONSE_BYTES = 16 * 1024 * 1024
 MAX_BLOB_BYTES = 512 * 1024
-# Keep fallback traversal bounded even when the recursive Git Trees response is truncated.
+# Keep each API tree response and the traversal frontier bounded. The iterator has no
+# global path-count ceiling; MAX_TREE_ENTRIES applies to one directory response only.
 MAX_TREE_ENTRIES = 250_000
+MAX_PENDING_TREE_NODES = 8_192
 _MAX_GET_ATTEMPTS = 3
 _RETRYABLE_GET_STATUS = frozenset({429, 500, 502, 503, 504})
 
@@ -215,6 +217,107 @@ class GitHubGitDataPort:
         while len(self._tree_cache) > self._tree_cache_limit:
             self._tree_cache.popitem(last=False)
         return index
+
+
+
+    def _tree_entries(self, tree_sha: str) -> list[dict[str, Any]]:
+        """Read and validate one complete non-recursive tree response."""
+        if not isinstance(tree_sha, str) or not _SHA_RE.fullmatch(tree_sha):
+            raise GitDataError("Git tree identity is invalid")
+        tree = self._request("GET", f"{self._repo_api}/git/trees/{tree_sha}")
+        if tree.get("truncated") is True:
+            raise GitDataError("memory subtree response was truncated")
+        entries = tree.get("tree")
+        if not isinstance(entries, list):
+            raise GitDataError("GitHub returned an invalid memory subtree")
+        if len(entries) > MAX_TREE_ENTRIES:
+            raise GitDataError("one memory subtree exceeded the configured direct-entry limit")
+        seen_names: set[str] = set()
+        for item in entries:
+            if not isinstance(item, dict) or not isinstance(item.get("path"), str):
+                raise GitDataError("GitHub returned an invalid memory tree entry")
+            name = item["path"]
+            if (
+                not name
+                or "/" in name
+                or "\\" in name
+                or "\x00" in name
+                or name in {".", ".."}
+            ):
+                raise GitDataError("GitHub returned an unsafe memory tree entry path")
+            if name in seen_names:
+                raise GitDataError("GitHub returned duplicate names in a memory subtree")
+            seen_names.add(name)
+        return entries
+
+    def iter_paths(self, commit_sha: str, prefix: str = MEMORY_ROOT):
+        """Yield regular-file paths below a safe prefix without building a full path index.
+
+        The exact commit's tree is walked directly. Only the one-directory API
+        response and a bounded frontier of pending child trees are retained;
+        there is no global path dictionary or total file-count limit. Traversal
+        order is deterministic depth-first but is not promised to be globally
+        lexicographic. Each individual directory response must be complete and
+        remain below MAX_TREE_ENTRIES; an oversized/truncated single subtree
+        fails closed.
+        """
+        if (
+            not isinstance(prefix, str)
+            or not prefix.startswith(MEMORY_ROOT)
+            or prefix.startswith("/")
+            or "\\" in prefix
+            or "\x00" in prefix
+            or any(part in {"", ".", ".."} for part in prefix.rstrip("/").split("/"))
+        ):
+            raise ValueError("path iteration is restricted to a safe memory/v1 prefix")
+
+        normalized_prefix = prefix.rstrip("/")
+        prefix_parts = normalized_prefix.split("/")
+        tree_sha = self._commit_tree_sha(commit_sha)
+        current_path = ""
+
+        # Resolve the requested prefix one directory at a time, pruning every
+        # unrelated repository subtree before the full walk begins.
+        for part in prefix_parts:
+            entries = self._tree_entries(tree_sha)
+            match = next((item for item in entries if item["path"] == part), None)
+            if match is None:
+                return
+            if match.get("type") != "tree" or match.get("mode") != "040000":
+                raise GitDataError("requested memory path prefix is not a regular directory")
+            child_sha = match.get("sha")
+            if not isinstance(child_sha, str) or not _SHA_RE.fullmatch(child_sha):
+                raise GitDataError("GitHub returned an invalid memory subtree identity")
+            current_path = f"{current_path}/{part}" if current_path else part
+            tree_sha = child_sha
+
+        pending: list[tuple[str, str]] = [(normalized_prefix, tree_sha)]
+        while pending:
+            base_path, current_tree_sha = pending.pop()
+            entries = self._tree_entries(current_tree_sha)
+            child_trees: list[tuple[str, str]] = []
+            for item in entries:
+                name = item["path"]
+                full_path = f"{base_path}/{name}"
+                entry_type = item.get("type")
+                mode = item.get("mode")
+                if entry_type == "tree" and mode == "040000":
+                    child_sha = item.get("sha")
+                    if not isinstance(child_sha, str) or not _SHA_RE.fullmatch(child_sha):
+                        raise GitDataError("GitHub returned an invalid memory subtree identity")
+                    child_trees.append((full_path, child_sha))
+                    continue
+                if entry_type != "blob" or mode != "100644":
+                    raise GitDataError("memory tree contains a non-regular file entry")
+                blob_sha = item.get("sha")
+                if not isinstance(blob_sha, str) or not _SHA_RE.fullmatch(blob_sha):
+                    raise GitDataError("GitHub returned an invalid memory blob identity")
+                yield full_path
+
+            if len(pending) + len(child_trees) > MAX_PENDING_TREE_NODES:
+                raise GitDataError("memory tree traversal exceeded the pending-subtree bound")
+            pending.extend(reversed(child_trees))
+
 
     def list_paths(self, commit_sha: str, prefix: str = MEMORY_ROOT) -> tuple[str, ...]:
         """List regular files below a fixed memory/v1 prefix at an exact commit."""
