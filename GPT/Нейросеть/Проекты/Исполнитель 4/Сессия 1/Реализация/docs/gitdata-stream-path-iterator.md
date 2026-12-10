@@ -31,8 +31,9 @@ This removes the global 250,000-total-path ceiling for callers that consume the 
 
 ## Compatibility and limitations
 
-- Existing `list_paths()`, `read_file()` and `commit_files()` behavior is unchanged; the current full-index read/write adapter still uses its 250,000 total-path ceiling.
-- This PR does not switch the production MemoryAuditor to `iter_paths()`.
+- Existing `list_paths()` and legacy `read_file()` remain unchanged and still use the current full-index behavior and its 250,000 total-path ceiling.
+- `commit_files()` now uses `read_file_streaming()` for post-commit read-back verification, so the commit's blob verification no longer builds the complete path index. Its expected-head check, one-tree/one-commit update, `force:false` ref update and byte-for-byte read-back are unchanged.
+- This does not switch the production MemoryAuditor to `iter_paths()` or `read_file_streaming()`.
 - The event-ledger streaming auditor remains a synthetic standalone primitive; orphan-event/index discovery and end-to-end integration are not yet claimed.
 - No live branch data, memory objects, events, catalogue, permissions, workflows, source/Vault/`ГП/` content or W1 behavior are changed.
 
@@ -44,4 +45,4 @@ Small direct-tree responses are cached by immutable tree SHA, with a 512 KiB per
 
 The synthetic v2 event-ledger Reader and streaming Auditor opt into this method when the port provides it. Their tests make `_tree_index` fail immediately during the audit, proving that HEAD, root, index nodes, event JSON and payload-object reads use direct exact-path traversal. Test-only ports without the optional method fall back to their ordinary `read_file()`.
 
-**Remaining limit:** `commit_files()` still performs its post-commit read-back through the legacy `read_file()` path, and `read_file()` itself still constructs the full path index. This PR does not change that write/read-back contract.
+**Remaining limit:** external callers that explicitly invoke legacy `read_file()` or `list_paths()` still construct the full path index. The v2 streaming Auditor and `commit_files()` post-commit verification avoid that path. Production MemoryAuditor and MemoryReader have not been switched to the streaming methods.
