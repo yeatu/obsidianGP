@@ -703,6 +703,40 @@ def test_gitdata_iter_paths_rejects_repeated_or_unsafe_prefix_separators(monkeyp
 
 
 
+
+def test_gitdata_read_file_streaming_avoids_full_path_index(monkeypatch):
+    fake = FakeGitHubApi()
+    port = make_port(monkeypatch, fake)
+    path = (
+        "memory/v1/ledger/v2/event-records/sha256/"
+        + "ab/"
+        + "c" * 62
+        + ".json"
+    )
+    content = b'{"format":"synthetic.streaming-read.v1"}'
+    commit_sha = port.commit_files(
+        {path: content},
+        expected_head=fake.branch_head,
+        message="Synthetic direct-path read test",
+    )
+
+    # The read-back above used the normal adapter path. The direct reader must
+    # work after discarding its full path index and must never recreate it.
+    port._tree_cache.clear()
+    monkeypatch.setattr(
+        port,
+        "_tree_index",
+        lambda _sha: pytest.fail("streaming exact-path read must not build a full path index"),
+    )
+
+    assert port.read_file_streaming(commit_sha, path) == content
+    assert port.read_file_streaming(
+        commit_sha,
+        "memory/v1/ledger/v2/event-records/sha256/ab/" + "d" * 62 + ".json",
+    ) is None
+    assert port._tree_cache == {}
+    assert port._tree_entry_cache_bytes <= 4 * 1024 * 1024
+
 def test_event_ledger_end_to_end_uses_real_gitdata_adapter_and_streaming_orphan_audit(monkeypatch):
     from sfra_memory.event_ledger import (
         EVENT_LEDGER_HEAD_PATH,
@@ -782,6 +816,15 @@ def test_event_ledger_end_to_end_uses_real_gitdata_adapter_and_streaming_orphan_
     assert port.read_file(event_head, EVENT_LEDGER_HEAD_PATH) == plan.updates[EVENT_LEDGER_HEAD_PATH]
     assert port.read_file(event_head, event_record_path(plan.event_sha256)) == event_bytes
 
+    # The production read_file() intentionally still uses the bounded full
+    # path index. The streaming auditor must choose the direct exact-path reader
+    # for HEAD, root, B+ nodes, event records and payload objects.
+    port._tree_cache.clear()
+    monkeypatch.setattr(
+        port,
+        "_tree_index",
+        lambda _sha: pytest.fail("streaming event audit must not build a full path index"),
+    )
     result = audit_event_ledger_stream(
         port,
         event_head,
@@ -794,6 +837,8 @@ def test_event_ledger_end_to_end_uses_real_gitdata_adapter_and_streaming_orphan_
     assert result.last_event_sha256 == plan.event_sha256
     assert result.event_record_file_count == 1
     assert result.orphan_event_record_count == 0
+    assert port._tree_cache == {}
+    assert port._tree_entry_cache_bytes <= 4 * 1024 * 1024
 
     # The actual adapter used one immutable commit for every atomic bundle and
     # never used force updates. The iterator walked nested sharded directories.
