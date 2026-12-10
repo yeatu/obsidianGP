@@ -678,8 +678,9 @@ def test_streaming_event_ledger_auditor_reads_exact_commit_in_bounded_pages() ->
     from sfra_memory.event_ledger import audit_event_ledger_stream
 
     port, _root = make_empty_atomic_ledger_port()
+    last_event_bytes = None
     for number in range(1, 8):
-        append_synthetic_event(port, number)
+        _new_head, last_event_bytes = append_synthetic_event(port, number)
     exact_head = port.head
     port.read_calls.clear()
 
@@ -688,42 +689,8 @@ def test_streaming_event_ledger_auditor_reads_exact_commit_in_bounded_pages() ->
     assert result.commit_sha == exact_head
     assert result.event_count == 7
     assert result.page_count == 4
-    assert result.last_event_sha256 == content_digest(event_record(
-        synthetic_id(7),
-        7,
-        content_digest(event_payload(7)),
-        content_digest(event_record(
-            synthetic_id(6),
-            6,
-            content_digest(event_payload(6)),
-            content_digest(event_record(
-                synthetic_id(5),
-                5,
-                content_digest(event_payload(5)),
-                content_digest(event_record(
-                    synthetic_id(4),
-                    4,
-                    content_digest(event_payload(4)),
-                    content_digest(event_record(
-                        synthetic_id(3),
-                        3,
-                        content_digest(event_payload(3)),
-                        content_digest(event_record(
-                            synthetic_id(2),
-                            2,
-                            content_digest(event_payload(2)),
-                            content_digest(event_record(
-                                synthetic_id(1),
-                                1,
-                                content_digest(event_payload(1)),
-                                None,
-                            )),
-                        )),
-                    )),
-                )),
-            )),
-        )),
-    ))
+    assert last_event_bytes is not None
+    assert result.last_event_sha256 == content_digest(last_event_bytes)
     assert port.read_calls
     assert {commit for commit, _path in port.read_calls} == {exact_head}
     # Pages of two events: the ordered index is fetched for four separate pages.
@@ -810,3 +777,28 @@ def test_streaming_event_ledger_auditor_rejects_broken_previous_event_chain() ->
 
 def test_streaming_event_ledger_auditor_rejects_wrong_head_tail_metadata() -> None:
     from sfra_memory.event_ledger import audit_event_ledger_stream
+
+    port, _root = make_empty_atomic_ledger_port()
+    _commit, event_bytes = append_synthetic_event(port, 1)
+    exact_head = port.head
+    head_raw = port.read_file(exact_head, EVENT_LEDGER_HEAD_PATH)
+    assert head_raw is not None
+    head = json.loads(head_raw)
+    head["event_sha256"] = event_sha(999)
+    port.snapshots[exact_head][EVENT_LEDGER_HEAD_PATH] = canonical_json_bytes(head)
+
+    with pytest.raises(EventLedgerStreamAuditError, match="tail metadata"):
+        audit_event_ledger_stream(port, exact_head, page_size=1)
+
+
+def test_streaming_event_ledger_auditor_accepts_empty_ledger_and_rejects_invalid_page_size() -> None:
+    from sfra_memory.event_ledger import audit_event_ledger_stream
+
+    port, _root = make_empty_atomic_ledger_port()
+    result = audit_event_ledger_stream(port, port.head, page_size=1)
+    assert result.event_count == 0
+    assert result.page_count == 0
+    assert result.last_event_sha256 is None
+
+    with pytest.raises(EventLedgerStreamAuditError, match="page size"):
+        audit_event_ledger_stream(port, port.head, page_size=MAX_PAGE_ENTRIES + 1)
