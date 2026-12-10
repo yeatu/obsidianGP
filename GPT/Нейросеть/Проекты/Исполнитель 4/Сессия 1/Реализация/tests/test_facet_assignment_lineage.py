@@ -176,6 +176,27 @@ def test_append_and_lookup_assignment_event_and_reference_blob() -> None:
     assert reopened.last_assignment_event_sequence == 11
 
 
+
+def test_exact_assignment_sequence_replay_is_idempotent_but_conflict_is_not() -> None:
+    index = make_index()
+    values = {
+        "sequence": 12,
+        "event_sha256": sha(b"replayed-event"),
+        "assignment_sha256": sha(b"replayed-assignment"),
+        "assignment_id": sha(b"replayed-assignment-id"),
+    }
+    assert index.append_assignment_event(**values)
+    before_root = index.assignment_sequences.root
+    before_count = index.assignment_event_count
+    assert not index.append_assignment_event(**values)
+    assert index.assignment_sequences.root == before_root
+    assert index.assignment_event_count == before_count
+
+    conflicting = dict(values, event_sha256=sha(b"different-event"))
+    with pytest.raises(FacetAssignmentLineageConflict, match="already bound"):
+        index.append_assignment_event(**conflicting)
+
+
 def test_same_immutable_assignment_under_another_event_id_is_not_a_second_logical_id() -> None:
     index = make_index()
     assignment_id = sha(b"same-logical-assignment")
