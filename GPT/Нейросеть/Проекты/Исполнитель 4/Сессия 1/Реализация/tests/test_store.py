@@ -5,7 +5,6 @@ import pytest
 
 from sfra_memory.canonical import canonical_json_bytes, content_digest, logical_record_id
 from sfra_memory.catalogue_index import INDEX_NODE_PATH_PREFIX, build_catalogue_indexes
-from sfra_memory.store import BranchConflict, IdempotencyConflict, MemorySchemaError
 from sfra_memory.capture import (
     build_b1_context_pack_request,
     build_e1_index_snapshot_request,
@@ -1211,9 +1210,10 @@ def test_v2_writer_rejects_entity_registry_records_until_cross_reference_validat
 
 def test_v2_writer_does_not_mutate_branch_when_catalogue_schema_is_invalid():
     port = make_v2_fake_port()
-    catalogue = json.loads(port.snapshots[HEAD_1][CATALOGUE])
+    head = port.branch_head(BRANCH)
+    catalogue = json.loads(port.snapshots[head][CATALOGUE])
     catalogue["unexpected"] = True
-    port.snapshots[HEAD_1][CATALOGUE] = canonical_json_bytes(catalogue)
+    port.snapshots[head][CATALOGUE] = canonical_json_bytes(catalogue)
     before = port.head
 
     with pytest.raises(MemorySchemaError, match="catalogue-v2.schema.json"):
