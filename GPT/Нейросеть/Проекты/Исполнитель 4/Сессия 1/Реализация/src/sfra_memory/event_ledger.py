@@ -607,8 +607,9 @@ class EventLedgerIndexPair:
             self.event_ids.validate().count,
             self.event_digests.validate().count,
         )
+        self.payload_chunks.validate()
         if len(set(counts)) != 1:
-            raise EventLedgerIndexError("event-ledger index counts disagree")
+            raise EventLedgerIndexError("event-ledger event index counts disagree")
         expected = 1
         for sequence, event_sha in self.ordered.iter_items():
             if sequence != expected - 1:
@@ -1210,12 +1211,13 @@ def audit_event_ledger_stream(
 def build_event_ledger_indexes(
     events: Sequence[tuple[str, str]],
     *,
+    payload_chunks: Sequence[tuple[str, str]] = (),
     leaf_capacity: int = 256,
     fanout: int = 128,
 ) -> tuple[EventLedgerIndexPair, bytes]:
-    """Build three balanced event-ledger roots from sequence-ordered synthetic events."""
-    if not isinstance(events, Sequence):
-        raise EventLedgerIndexError("events must be a finite sequence")
+    """Build four balanced roots from synthetic events and chunk references."""
+    if not isinstance(events, Sequence) or not isinstance(payload_chunks, Sequence):
+        raise EventLedgerIndexError("events and payload chunks must be finite sequences")
     ids: list[str] = []
     digests: list[str] = []
     for event_id, event_sha in events:
@@ -1227,6 +1229,14 @@ def build_event_ledger_indexes(
         raise EventLedgerIndexError("event ledger contains duplicate event IDs")
     if len(set(digests)) != len(digests):
         raise EventLedgerIndexError("event ledger contains duplicate event digests")
+
+    chunk_entries: dict[str, str] = {}
+    for namespace, chunk_sha in payload_chunks:
+        key = payload_chunk_key(namespace, chunk_sha)
+        previous = chunk_entries.get(key)
+        if previous is not None and previous != chunk_sha:
+            raise EventLedgerIndexError("payload chunk reference key collision")
+        chunk_entries[key] = chunk_sha
 
     ordered = PersistentBPlusTree.bulk_load(
         "ordered",
@@ -1246,6 +1256,12 @@ def build_event_ledger_indexes(
         leaf_capacity=leaf_capacity,
         fanout=fanout,
     )
-    pair = EventLedgerIndexPair(ordered, event_ids, event_digests)
+    chunk_index = PersistentBPlusTree.bulk_load(
+        "mapping",
+        sorted(chunk_entries.items()),
+        leaf_capacity=leaf_capacity,
+        fanout=fanout,
+    )
+    pair = EventLedgerIndexPair(ordered, event_ids, event_digests, chunk_index)
     pair.validate()
     return pair, pair.root_descriptor()
