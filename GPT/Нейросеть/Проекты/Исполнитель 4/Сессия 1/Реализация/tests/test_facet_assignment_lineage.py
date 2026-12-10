@@ -346,6 +346,13 @@ def test_cardinality_one_representative_preserves_v1_value_equality_and_grouping
     assert cardinality_group_key_for_assignment(superseded, cardinality_one=True) is None
     assert cardinality_group_key_for_assignment(existing, cardinality_one=False) is None
 
+    # Taxonomy version is intentionally absent from the v1 target+facet group key.
+    changed_taxonomy = dict(existing, taxonomy={"taxonomy_id": "other", "version": 99})
+    assert cardinality_group_key_for_assignment(
+        changed_taxonomy,
+        cardinality_one=True,
+    ) == group_key
+
 
 def test_sidecar_head_is_bound_to_exact_event_ledger_root_and_count() -> None:
     index = make_index()
