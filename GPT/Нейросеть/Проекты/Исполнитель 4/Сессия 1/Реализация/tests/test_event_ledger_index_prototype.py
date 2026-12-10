@@ -9,6 +9,7 @@ from sfra_memory.catalogue_index import CatalogueIndexError, CatalogueIndexReadP
 from sfra_memory.event_ledger import (
     EVENT_LEDGER_FORMAT,
     EVENT_LEDGER_NODE_PATH_PREFIX,
+    EVENT_RECORD_PATH_PREFIX,
     DuplicateEventDigest,
     EventIdempotencyConflict,
     EventLedgerIndexError,
@@ -311,3 +312,14 @@ def test_unpersisted_event_ledger_draft_cannot_issue_or_serve_persisted_cursors(
         loaded.cursor(4)
     with pytest.raises(EventLedgerIndexError, match="before persistence"):
         loaded.page_from_cursor(token, 3)
+
+
+def test_event_record_path_is_digest_addressed() -> None:
+    from sfra_memory.event_ledger import event_record_path
+
+    digest = event_sha(123)
+    path = event_record_path(digest)
+    assert path == EVENT_RECORD_PATH_PREFIX + digest.split(":", 1)[1] + ".json"
+    assert path.startswith("memory/v1/ledger/v2/event-records/sha256/")
+    with pytest.raises(EventLedgerIndexError):
+        event_record_path("../unsafe")
