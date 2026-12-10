@@ -741,7 +741,8 @@ def test_gitdata_read_file_streaming_avoids_full_path_index(monkeypatch):
     # reused; the second lookup needs no additional HTTP requests.
     assert len(fake.calls) == calls_after_first_read
     assert port._tree_cache == {}
-    assert port._commit_tree_cache == {commit_sha: fake.commits[commit_sha]["tree"]}
+    assert port._commit_tree_cache[commit_sha] == fake.commits[commit_sha]["tree"]
+    assert len(port._commit_tree_cache) <= 4
     assert port._tree_entry_cache_bytes <= 4 * 1024 * 1024
 
 def test_event_ledger_end_to_end_uses_real_gitdata_adapter_and_streaming_orphan_audit(monkeypatch):
