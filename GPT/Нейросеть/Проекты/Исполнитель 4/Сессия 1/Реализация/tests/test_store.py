@@ -4,6 +4,7 @@ import sqlite3
 import pytest
 
 from sfra_memory.canonical import canonical_json_bytes, content_digest, logical_record_id
+from sfra_memory.catalogue_index import INDEX_NODE_PATH_PREFIX, build_catalogue_indexes
 from sfra_memory.capture import (
     build_b1_context_pack_request,
     build_e1_index_snapshot_request,
@@ -13,7 +14,7 @@ from sfra_memory.capture import (
 )
 from sfra_memory.github_gitdata import BranchConflict
 from sfra_memory.reader import MemoryReader
-from sfra_memory.store import IdempotencyConflict, MemorySchemaError, MemoryStore
+from sfra_memory.store import IdempotencyConflict, MemorySchemaError, MemoryStore, MemoryStoreError
 from sfra_memory.write_request import process_write_request
 
 
@@ -188,8 +189,8 @@ def test_append_record_writes_object_event_head_and_catalogue_atomically():
     snapshot = port.snapshots[result.commit_sha]
     assert result.object_path in snapshot
     assert "memory/v1/events/session-27-turn-1.json" in snapshot
-    assert json.loads(snapshot[LEDGER])["event_sha256"] == result.event_sha256
-    catalogue = json.loads(snapshot[CATALOGUE])
+    assert json.loads(snapshot["memory/v1/ledger/HEAD.json"])["event_sha256"] == result.event_sha256
+    catalogue = json.loads(snapshot["memory/v1/catalogue/current.json"])
     assert catalogue["generation"] == 1
     assert result.object_sha256 in catalogue["interaction_records"]
 
@@ -210,7 +211,7 @@ def test_replaying_same_idempotency_key_is_safe_and_does_not_add_a_commit():
     second = store.append_record(**args)
     assert second.idempotent_replay is True
     assert second.object_sha256 == first.object_sha256
-    assert port.commits == 1
+    assert len(port.snapshots) == 2
 
 
 def test_reusing_event_id_for_different_content_fails_closed():
@@ -249,7 +250,7 @@ def test_record_rejects_invalid_schema_without_mutating_branch():
             target_type="interaction",
         )
     assert port.head == before
-    assert port.commits == 0
+    assert len(port.snapshots) == 1
 
 
 
@@ -479,7 +480,7 @@ def test_interaction_inbox_round_trips_through_store_and_reader(tmp_path):
     assert replay.idempotent_replay is True
     assert replay.commit_sha == first_head
     assert port.head == first_head
-    assert port.commits == 1
+    assert len(port.snapshots) == 2
 
 
 
@@ -896,7 +897,7 @@ def test_store_uses_object_digest_separately_from_logical_assignment_id():
     snapshot = port.snapshots[port.head]
     snapshot[taxonomy_path] = taxonomy_raw
 
-    catalogue = json.loads(snapshot[CATALOGUE])
+    catalogue = json.loads(snapshot["memory/v1/catalogue/current.json"])
     catalogue["taxonomy"] = {
         "taxonomy_id": "sfra.core",
         "version": 1,
@@ -948,7 +949,7 @@ def test_store_uses_object_digest_separately_from_logical_assignment_id():
     )
     snapshot[object_path] = existing_raw
     catalogue["facet_assignments"] = [object_digest]
-    snapshot[CATALOGUE] = canonical_json_bytes(catalogue)
+    snapshot["memory/v1/catalogue/current.json"] = canonical_json_bytes(catalogue)
 
     store = MemoryStore(port)
     same_value = make_assignment("artifact.kind.one", "model")
@@ -981,4 +982,389 @@ def test_exact_idempotent_replay_does_not_require_revalidating_immutable_schema(
     assert first.idempotent_replay is False
     assert replay.idempotent_replay is True
     assert replay.object_sha256 == first.object_sha256
-    assert port.commits == 1
+    assert len(port.snapshots) == 2
+
+
+
+def make_v2_fake_port(port=None):
+    port = port or FakeGitDataPort()
+    snapshot = port.snapshots[port.branch_head(BRANCH)]
+    families = (
+        "knowledge_records",
+        "interaction_records",
+        "facet_assignments",
+        "computation_artifacts",
+    )
+    catalogue_indexes = {}
+    for family in families:
+        _ordered, _membership, root_bytes = build_catalogue_indexes([])
+        # Seed the exact initial commit with both empty leaf nodes and the
+        # family root descriptor. The lazy writer reads those immutable blobs
+        # by digest before it can path-copy them.
+        for tree in (_ordered, _membership):
+            for node_digest, node_bytes in tree.nodes.items():
+                node_path = INDEX_NODE_PATH_PREFIX + node_digest.split(":", 1)[1] + ".json"
+                snapshot[node_path] = node_bytes
+        root_sha = content_digest(root_bytes)
+        root_path = (
+            f"memory/v1/catalogue/index-roots/{family}/sha256/"
+            f"{root_sha.split(':', 1)[1]}.json"
+        )
+        snapshot[root_path] = root_bytes
+        catalogue_indexes[family] = {
+            "path": root_path,
+            "sha256": root_sha,
+            "count": 0,
+        }
+
+    snapshot["memory/v1/catalogue/current.json"] = canonical_json_bytes({
+        "format": "sfra.memory.catalogue.v2",
+        "schema_version": 2,
+        "generation": 0,
+        "branch": BRANCH,
+        "root": "memory/v1",
+        "taxonomy": {
+            "taxonomy_id": "sfra.core",
+            "version": 1,
+            "path": "memory/v1/taxonomy/core-v1.json",
+            "sha256": None,
+            "status": "draft",
+        },
+        "source_snapshots": [],
+        "catalogue_indexes": catalogue_indexes,
+        "event_head": None,
+        "updated_at": None,
+    })
+    return port
+
+
+def test_v2_writer_commits_record_event_ledger_nodes_and_root_atomically():
+    port = make_v2_fake_port()
+    store = MemoryStore(port)
+
+    result = store.append_record_v2(
+        sample_interaction(),
+        record_kind="interaction_record",
+        event_id="session-27-turn-1",
+        actor_type="user",
+        actor_id="owner",
+        created_at="2026-12-09T12:00:00Z",
+        target_type="interaction",
+    )
+
+    assert result.sequence == 1
+    assert result.idempotent_replay is False
+    assert len(port.snapshots) == 2
+    snapshot = port.snapshots[result.commit_sha]
+    assert result.object_path in snapshot
+    assert "memory/v1/events/session-27-turn-1.json" in snapshot
+    assert LEDGER in snapshot
+    assert CATALOGUE in snapshot
+    catalogue = json.loads(snapshot["memory/v1/catalogue/current.json"])
+    assert catalogue["format"] == "sfra.memory.catalogue.v2"
+    assert catalogue["generation"] == 1
+    assert catalogue["event_head"]["sequence"] == 1
+    pointer = catalogue["catalogue_indexes"]["interaction_records"]
+    assert pointer["count"] == 1
+    assert pointer["path"] in snapshot
+    assert pointer["sha256"] == content_digest(snapshot[pointer["path"]])
+    assert any(path.startswith(INDEX_NODE_PATH_PREFIX) for path in snapshot)
+    assert json.loads(snapshot["memory/v1/ledger/HEAD.json"])["event_sha256"] == result.event_sha256
+
+    page = MemoryReader(port).read_catalogue_page(
+        "interaction_records",
+        limit=10,
+        commit_sha=result.commit_sha,
+    )
+    assert page["items"] == [result.object_sha256]
+    assert page["next_cursor"] is None
+
+
+def test_v2_writer_idempotent_replay_does_not_add_another_commit():
+    port = make_v2_fake_port()
+    store = MemoryStore(port)
+    args = dict(
+        record=sample_interaction(),
+        record_kind="interaction_record",
+        event_id="session-27-turn-1",
+        actor_type="user",
+        actor_id="owner",
+        created_at="2026-12-09T12:00:00Z",
+        target_type="interaction",
+    )
+    first = store.append_record_v2(**args)
+    second = store.append_record_v2(**args)
+
+    assert second.idempotent_replay is True
+    assert second.commit_sha == first.commit_sha
+    assert second.object_sha256 == first.object_sha256
+    assert len(port.snapshots) == 2
+
+
+def test_v2_writer_rejects_event_id_reuse_with_different_payload():
+    port = make_v2_fake_port()
+    store = MemoryStore(port)
+    args = dict(
+        record_kind="interaction_record",
+        event_id="session-27-turn-1",
+        actor_type="user",
+        actor_id="owner",
+        created_at="2026-12-09T12:00:00Z",
+        target_type="interaction",
+    )
+    store.append_record_v2(record=sample_interaction(), **args)
+    changed_record = sample_interaction()
+    changed_record["entries"][0]["content"] = "different payload for idempotency conflict"
+    with pytest.raises(IdempotencyConflict):
+        store.append_record_v2(record=changed_record, **args)
+    assert len(port.snapshots) == 2
+
+
+def test_v2_writer_keeps_membership_unique_when_same_record_has_another_event():
+    port = make_v2_fake_port()
+    store = MemoryStore(port)
+    args = dict(
+        record=sample_interaction(),
+        record_kind="interaction_record",
+        actor_type="user",
+        actor_id="owner",
+        created_at="2026-12-09T12:00:00Z",
+        target_type="interaction",
+    )
+    first = store.append_record_v2(event_id="session-27-turn-1", **args)
+    first_catalogue = json.loads(port.snapshots[first.commit_sha]["memory/v1/catalogue/current.json"])
+    first_root = first_catalogue["catalogue_indexes"]["interaction_records"]
+
+    second = store.append_record_v2(event_id="session-27-turn-2", **args)
+    second_catalogue = json.loads(port.snapshots[second.commit_sha]["memory/v1/catalogue/current.json"])
+    second_root = second_catalogue["catalogue_indexes"]["interaction_records"]
+
+    assert second.sequence == 2
+    assert len(port.snapshots) == 3
+    assert first_root == second_root
+    assert second_catalogue["generation"] == 2
+    assert second_catalogue["event_head"]["sequence"] == 2
+    assert MemoryReader(port).read_catalogue_page(
+        "interaction_records", limit=10, commit_sha=second.commit_sha
+    )["items"] == [first.object_sha256]
+
+
+def test_v2_writer_retries_a_fast_forward_conflict_from_a_fresh_exact_head():
+    class ConflictOncePort(FakeGitDataPort):
+        def __init__(self):
+            super().__init__()
+            self.fail_once = True
+
+        def commit_files(self, updates, *, expected_head, message, branch=BRANCH):
+            if self.fail_once:
+                self.fail_once = False
+                raise BranchConflict("synthetic expected-head race")
+            return super().commit_files(
+                updates,
+                expected_head=expected_head,
+                message=message,
+                branch=branch,
+            )
+
+    port = make_v2_fake_port(ConflictOncePort())
+    result = MemoryStore(port).append_record_v2(
+        sample_interaction(),
+        record_kind="interaction_record",
+        event_id="session-27-turn-1",
+        actor_type="user",
+        actor_id="owner",
+        created_at="2026-12-09T12:00:00Z",
+        target_type="interaction",
+    )
+    assert result.sequence == 1
+    assert len(port.snapshots) == 2
+
+
+def test_v2_writer_rejects_facet_assignments_until_ordered_review_validation_is_integrated():
+    port = make_v2_fake_port()
+    with pytest.raises(ValueError, match="supports knowledge_record"):
+        MemoryStore(port).append_record_v2(
+            {},
+            record_kind="facet_assignment",
+            event_id="facet-review-1",
+            actor_type="user",
+            actor_id="owner",
+            created_at="2026-12-09T12:00:00Z",
+            target_type="facet_assignment",
+        )
+    assert len(port.snapshots) == 1
+
+
+def test_v2_writer_rejects_entity_registry_records_until_cross_reference_validation_is_integrated():
+    port = make_v2_fake_port()
+    entity = {
+        "format": "sfra.knowledge-record.v1",
+        "schema_version": 1,
+        "record_kind": "entity",
+    }
+    with pytest.raises(ValueError, match="entity/relation writes"):
+        MemoryStore(port).append_record_v2(
+            entity,
+            record_kind="knowledge_record",
+            event_id="entity-1",
+            actor_type="user",
+            actor_id="owner",
+            created_at="2026-12-09T12:00:00Z",
+            target_type="knowledge",
+        )
+    assert len(port.snapshots) == 1
+
+
+def test_v2_writer_does_not_mutate_branch_when_catalogue_schema_is_invalid():
+    port = make_v2_fake_port()
+    head = port.branch_head(BRANCH)
+    catalogue = json.loads(port.snapshots[head][CATALOGUE])
+    catalogue["unexpected"] = True
+    port.snapshots[head][CATALOGUE] = canonical_json_bytes(catalogue)
+    before = port.head
+
+    with pytest.raises(MemorySchemaError, match="catalogue-v2.schema.json"):
+        MemoryStore(port).append_record_v2(
+            sample_interaction(),
+            record_kind="interaction_record",
+            event_id="session-27-turn-1",
+            actor_type="user",
+            actor_id="owner",
+            created_at="2026-12-09T12:00:00Z",
+            target_type="interaction",
+        )
+    assert port.head == before
+    assert len(port.snapshots) == 1
+
+
+
+def test_v2_writer_chunks_and_verifies_large_interaction_transcripts():
+    port = make_v2_fake_port()
+    record = sample_interaction("transcript-" + ("x" * 600_000))
+    result = MemoryStore(port).append_interaction_record_v2(
+        record,
+        event_id="session-28-large-transcript",
+        actor_type="user",
+        actor_id="owner",
+        created_at="2026-12-09T12:00:00Z",
+    )
+    snapshot = port.snapshots[result.commit_sha]
+    stored = json.loads(snapshot[result.object_path])
+    manifest = stored["transcript_payload"]
+    assert stored["entries"] == []
+    assert len(manifest["parts"]) >= 2
+    restored = b"".join(snapshot[part["path"]] for part in manifest["parts"])
+    assert len(restored) == manifest["byte_size"]
+    assert content_digest(restored) == manifest["sha256"]
+    assert json.loads(restored)[0]["content"] == record["entries"][0]["content"]
+
+
+def test_v2_writer_chunks_and_verifies_large_computation_artifact_payloads():
+    port = make_v2_fake_port()
+    payload = b"artifact-payload-" * 35_000
+    artifact = {
+        "format": "sfra.computation-artifact.v1",
+        "schema_version": 1,
+        "artifact_kind": "b1_context_pack",
+        "created_at": "2026-12-09T12:00:00Z",
+        "source_binding": {
+            "repository": "yeatu/obsidianGP",
+            "branch": "main",
+            "commit_sha": "a" * 40,
+            "scope": "ГП/",
+        },
+        "producer": {"component": "B1", "version": "1.0", "schema_version": 1},
+        "payload": {"media_type": "application/octet-stream"},
+    }
+    result = MemoryStore(port).append_artifact_payload_v2(
+        artifact,
+        payload,
+        event_id="artifact-context-pack-v2-1",
+        actor_type="system",
+        actor_id="test",
+        created_at="2026-12-09T12:00:00Z",
+    )
+    snapshot = port.snapshots[result.commit_sha]
+    stored = json.loads(snapshot[result.object_path])
+    manifest = stored["payload"]
+    assert len(manifest["parts"]) >= 2
+    restored = b"".join(snapshot[part["path"]] for part in manifest["parts"])
+    assert restored == payload
+    assert len(restored) == manifest["byte_size"]
+    assert content_digest(restored) == manifest["sha256"]
+
+
+def test_v2_writer_rejects_unreferenced_or_missing_chunk_blobs_before_commit():
+    port = make_v2_fake_port()
+    store = MemoryStore(port)
+    record = sample_interaction()
+    chunk = b"unreferenced chunk"
+    digest = content_digest(chunk)
+    path = f"memory/v1/interactions/chunks/{digest.split(':', 1)[1]}.bin"
+    with pytest.raises(MemoryStoreError, match="exactly match the record manifest"):
+        store.append_record_v2(
+            record,
+            record_kind="interaction_record",
+            event_id="session-29-orphan-chunk",
+            actor_type="user",
+            actor_id="owner",
+            created_at="2026-12-09T12:00:00Z",
+            target_type="interaction",
+            additional_objects={path: chunk},
+        )
+    assert port.head == HEAD_1
+    assert len(port.snapshots) == 1
+
+
+def test_v2_writer_detects_a_corrupt_current_event_tail_before_append():
+    port = make_v2_fake_port()
+    store = MemoryStore(port)
+    first = store.append_record_v2(
+        sample_interaction(),
+        record_kind="interaction_record",
+        event_id="session-30-tail-1",
+        actor_type="user",
+        actor_id="owner",
+        created_at="2026-12-09T12:00:00Z",
+        target_type="interaction",
+    )
+    tail_path = "memory/v1/events/session-30-tail-1.json"
+    port.snapshots[port.head][tail_path] += b" "
+    with pytest.raises(MemoryStoreError, match="missing or corrupt tail event"):
+        store.append_record_v2(
+            sample_interaction("next turn"),
+            record_kind="interaction_record",
+            event_id="session-30-tail-2",
+            actor_type="user",
+            actor_id="owner",
+            created_at="2026-12-09T12:01:00Z",
+            target_type="interaction",
+        )
+    assert port.head == first.commit_sha
+    assert len(port.snapshots) == 2
+
+
+def test_v2_idempotent_replay_requires_identical_event_metadata():
+    port = make_v2_fake_port()
+    store = MemoryStore(port)
+    record = sample_interaction()
+    store.append_record_v2(
+        record,
+        record_kind="interaction_record",
+        event_id="session-31-idempotent",
+        actor_type="user",
+        actor_id="owner",
+        created_at="2026-12-09T12:00:00Z",
+        target_type="interaction",
+    )
+    with pytest.raises(IdempotencyConflict, match="event metadata"):
+        store.append_record_v2(
+            record,
+            record_kind="interaction_record",
+            event_id="session-31-idempotent",
+            actor_type="user",
+            actor_id="owner",
+            created_at="2026-12-09T12:01:00Z",
+            target_type="interaction",
+        )
+    assert len(port.snapshots) == 2
