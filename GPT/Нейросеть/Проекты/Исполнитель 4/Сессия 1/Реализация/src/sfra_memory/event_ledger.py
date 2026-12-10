@@ -1,15 +1,16 @@
 """Synthetic-only v2 append-only event ledger index primitives.
 
 The ledger is intentionally not wired into MemoryStore, MemoryAuditor or the
-live sfra-memory branch. It proves a bounded, immutable three-index contract:
+live sfra-memory branch. It proves a bounded, immutable four-index contract:
 
 * zero-based append order -> immutable event SHA-256;
-* domain-separated event-ID hash -> immutable event SHA-256; and
-* event SHA-256 -> domain-separated one-based sequence token.
+* domain-separated event-ID hash -> immutable event SHA-256;
+* event SHA-256 -> domain-separated one-based sequence token; and
+* namespaced payload chunk reference -> immutable chunk SHA-256.
 
-The final mapping makes event digest uniqueness auditable without retaining a
-process-wide set of all observed event hashes. During a full streaming audit,
-each event can be checked with three point lookups at one pinned commit.
+The event indexes make event uniqueness auditable without retaining a
+process-wide set of event hashes. The chunk index makes payload-file
+reconciliation possible through bounded point lookups at one pinned commit.
 """
 
 from __future__ import annotations
@@ -189,7 +190,7 @@ def event_sequence_key(sequence: int) -> str:
 
 def payload_chunk_key(namespace: str, digest: str) -> str:
     """Return a domain-separated key for one chunk digest in one payload namespace."""
-    if namespace not in {"interactions", "artifacts"}:
+    if not isinstance(namespace, str) or namespace not in {"interactions", "artifacts"}:
         raise EventLedgerIndexError("payload chunk namespace is invalid")
     if not isinstance(digest, str) or not SHA256_REF_RE.fullmatch(digest):
         raise EventLedgerIndexError("payload chunk digest is invalid")
@@ -316,7 +317,7 @@ class EventLedgerIndexPair:
         commit_sha: str,
         root_bytes: bytes,
     ) -> "EventLedgerIndexPair":
-        """Open all three roots at one immutable commit without scanning the trees."""
+        """Open all four roots at one immutable commit without scanning the trees."""
         if not isinstance(commit_sha, str) or not GIT_SHA_RE.fullmatch(commit_sha):
             raise EventLedgerIndexError("event-ledger memory commit SHA is invalid")
         if not isinstance(root_bytes, bytes) or not root_bytes or len(root_bytes) > MAX_BLOB_BYTES:
@@ -443,7 +444,7 @@ class EventLedgerIndexPair:
 
     @property
     def created_nodes(self) -> dict[str, bytes]:
-        """Return only newly created nodes reachable from the three current roots."""
+        """Return only newly created nodes reachable from the four current roots."""
         result: dict[str, bytes] = {}
         for tree in (self.ordered, self.event_ids, self.event_digests, self.payload_chunks):
             pending = [tree.root.sha256]
@@ -579,7 +580,7 @@ class EventLedgerIndexPair:
             raise EventLedgerIndexError("draft event-ledger roots cannot issue cursors before persistence")
 
     def cursor(self, next_sequence: int) -> str:
-        """Create a cursor pinned to the exact commit and three-root descriptor."""
+        """Create a cursor pinned to the exact commit and four-root descriptor."""
         self._require_persisted_snapshot()
         if type(next_sequence) is not int or not 0 <= next_sequence <= self.event_count:
             raise EventLedgerIndexError("event-ledger cursor sequence is outside the ledger")
@@ -1108,7 +1109,7 @@ def audit_event_ledger_stream(
 
     The audit retains one bounded page, one event and one payload object at a
     time. It verifies event bytes/digests, strict event envelopes, contiguous
-    sequence numbers, the previous-event hash chain, three index memberships,
+    sequence numbers, the previous-event hash chain, all event-index memberships,
     and each event's canonical payload object. Interaction/artifact payload
     manifests are checked one chunk at a time, with a 20 MiB per-record bound.
     Tree-node caches are cleared after every page so memory use does not grow
@@ -1204,7 +1205,7 @@ def audit_event_ledger_stream(
     except EventLedgerIndexError as exc:
         raise EventLedgerStreamAuditError(f"event-ledger root cannot be opened: {exc}") from exc
     if pair.event_count != event_count:
-        raise EventLedgerStreamAuditError("event-ledger HEAD count disagrees with its three index roots")
+        raise EventLedgerStreamAuditError("event-ledger HEAD count disagrees with its event index roots")
 
     # A root descriptor is tiny. All tree nodes must be fetched lazily from this
     # exact commit, not retained from index construction or root validation.
