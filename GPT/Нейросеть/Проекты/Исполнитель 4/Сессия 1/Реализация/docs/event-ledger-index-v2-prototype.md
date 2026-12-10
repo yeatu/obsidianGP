@@ -105,4 +105,4 @@ When the supplied port exposes `read_file_streaming(commit_sha, path)`, the v2 e
 
 The direct reader traverses only the requested path from the exact commit's root tree, and the adapter caches small immutable direct-tree responses under a separate 4 MiB serialized-byte budget. The event-ledger end-to-end adapter test disables `_tree_index()` before audit; the audit still completes, proving that no HEAD/root/node/event/payload read falls back to the global index.
 
-The write adapter's current `commit_files()` post-commit read-back still uses the existing `read_file()` implementation. Its total-path ceiling remains a separate writer-side scaling task.
+The adapter's `commit_files()` post-commit verification now uses `read_file_streaming()` for each changed path, retaining byte-for-byte read-back checks without constructing the full path dictionary. The public legacy `read_file()` remains unchanged for compatibility; `list_paths()` also retains its sorted full-index behavior.
