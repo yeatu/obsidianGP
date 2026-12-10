@@ -20,7 +20,7 @@ import re
 from datetime import datetime
 from dataclasses import dataclass
 from types import MappingProxyType
-from typing import Any, Mapping, Sequence
+from typing import Any, Callable, Mapping, Sequence
 
 from .canonical import canonical_json_bytes, content_digest
 from .catalogue_index import (
@@ -39,6 +39,7 @@ from .catalogue_index import (
 EVENT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 EVENT_ID_DOMAIN = b"sfra.memory.event-id.v1\x00"
 EVENT_SEQUENCE_DOMAIN = b"sfra.memory.event-sequence.v1\x00"
+EVENT_CHUNK_REF_DOMAIN = b"sfra.memory.event-chunk-reference.v1\x00"
 EVENT_LEDGER_FORMAT = "sfra.memory.event-ledger-index.v2"
 EVENT_LEDGER_NODE_PATH_PREFIX = "memory/v1/ledger/v2/index-nodes/sha256/"
 EVENT_LEDGER_ROOT_PATH_PREFIX = "memory/v1/ledger/v2/index-roots/sha256/"
@@ -185,6 +186,21 @@ def event_sequence_key(sequence: int) -> str:
     return content_digest(EVENT_SEQUENCE_DOMAIN + str(sequence).encode("ascii"))
 
 
+
+def payload_chunk_key(namespace: str, digest: str) -> str:
+    """Return a domain-separated key for one chunk digest in one payload namespace."""
+    if namespace not in {"interactions", "artifacts"}:
+        raise EventLedgerIndexError("payload chunk namespace is invalid")
+    if not isinstance(digest, str) or not SHA256_REF_RE.fullmatch(digest):
+        raise EventLedgerIndexError("payload chunk digest is invalid")
+    return content_digest(
+        EVENT_CHUNK_REF_DOMAIN
+        + namespace.encode("ascii")
+        + b"\x00"
+        + digest.encode("ascii")
+    )
+
+
 def _sharded_digest_path(prefix: str, digest: str, suffix: str = ".json") -> str:
     """Build a two-hex directory shard path for a full SHA-256 reference."""
     if not isinstance(digest, str) or not SHA256_REF_RE.fullmatch(digest):
@@ -257,6 +273,7 @@ class EventLedgerIndexPair:
         ordered: PersistentBPlusTree,
         event_ids: PersistentBPlusTree,
         event_digests: PersistentBPlusTree,
+        payload_chunks: PersistentBPlusTree,
         *,
         commit_sha: str | None = None,
         root_sha: str | None = None,
@@ -265,11 +282,12 @@ class EventLedgerIndexPair:
             ordered.kind != "ordered"
             or event_ids.kind != "mapping"
             or event_digests.kind != "mapping"
+            or payload_chunks.kind != "mapping"
         ):
-            raise EventLedgerIndexError("event ledger requires ordered and two mapping indexes")
+            raise EventLedgerIndexError("event ledger requires ordered and three mapping indexes")
         bounds = {
             (tree.leaf_capacity, tree.fanout)
-            for tree in (ordered, event_ids, event_digests)
+            for tree in (ordered, event_ids, event_digests, payload_chunks)
         }
         if len(bounds) != 1:
             raise EventLedgerIndexError("event-ledger indexes must use identical node bounds")
@@ -287,6 +305,7 @@ class EventLedgerIndexPair:
         self.ordered = ordered
         self.event_ids = event_ids
         self.event_digests = event_digests
+        self.payload_chunks = payload_chunks
         self.commit_sha = commit_sha
         self.root_sha = root_sha
 
@@ -316,6 +335,9 @@ class EventLedgerIndexPair:
             "max_page_entries",
             "ordered_root",
             "ordering",
+            "payload_chunk_count",
+            "payload_chunk_key",
+            "payload_chunk_root",
             "schema_version",
         }
         if (
@@ -335,6 +357,9 @@ class EventLedgerIndexPair:
             or root.get("event_id_key") != "sha256(domain-separated-event-id-v1)"
             or root.get("event_digest_key") != "sha256(event-digest-to-sequence-v1)"
             or root.get("event_record_path") != "sha256-content-addressed-event-json-v1"
+            or type(root.get("payload_chunk_count")) is not int
+            or root["payload_chunk_count"] < 0
+            or root.get("payload_chunk_key") != "sha256(domain-separated-payload-chunk-namespace-and-digest-v1)"
         ):
             raise EventLedgerIndexError("event-ledger root descriptor is malformed")
 
@@ -342,6 +367,12 @@ class EventLedgerIndexPair:
         ordered_ref = _node_ref(root["ordered_root"], "ordered root", kind="ordered", total=count)
         id_ref = _node_ref(root["event_id_index_root"], "event-ID root", kind="mapping", total=count)
         digest_ref = _node_ref(root["event_digest_root"], "event-digest root", kind="mapping", total=count)
+        chunk_ref = _node_ref(
+            root["payload_chunk_root"],
+            "payload-chunk root",
+            kind="mapping",
+            total=root["payload_chunk_count"],
+        )
         leaf_capacity = root["leaf_capacity"]
         fanout = root["fanout"]
         ordered = PersistentBPlusTree.from_persisted_root(
@@ -377,10 +408,22 @@ class EventLedgerIndexPair:
             node_path_sharded=True,
             read_path_streaming=True,
         )
+        payload_chunks = PersistentBPlusTree.from_persisted_root(
+            "mapping",
+            chunk_ref,
+            leaf_capacity=leaf_capacity,
+            fanout=fanout,
+            port=port,
+            commit_sha=commit_sha,
+            node_path_prefix=EVENT_LEDGER_NODE_PATH_PREFIX,
+            node_path_sharded=True,
+            read_path_streaming=True,
+        )
         return cls(
             ordered,
             event_ids,
             event_digests,
+            payload_chunks,
             commit_sha=commit_sha,
             root_sha=content_digest(root_bytes),
         )
@@ -390,10 +433,19 @@ class EventLedgerIndexPair:
         return self.ordered.root.count
 
     @property
+    def payload_chunk_count(self) -> int:
+        return self.payload_chunks.root.count
+
+    def verify_payload_chunk(self, namespace: str, digest: str) -> None:
+        key = payload_chunk_key(namespace, digest)
+        if self.payload_chunks.get(key) != digest:
+            raise EventLedgerIndexError("payload chunk reference index does not match the manifest")
+
+    @property
     def created_nodes(self) -> dict[str, bytes]:
         """Return only newly created nodes reachable from the three current roots."""
         result: dict[str, bytes] = {}
-        for tree in (self.ordered, self.event_ids, self.event_digests):
+        for tree in (self.ordered, self.event_ids, self.event_digests, self.payload_chunks):
             pending = [tree.root.sha256]
             reachable_created: set[str] = set()
             while pending:
@@ -409,11 +461,25 @@ class EventLedgerIndexPair:
                 result[sha] = tree.created_nodes[sha]
         return result
 
-    def append(self, event_id: str, event_sha256: str) -> bool:
-        """Append one event atomically; exact event replay is idempotent."""
+    def append(
+        self,
+        event_id: str,
+        event_sha256: str,
+        *,
+        chunk_refs: Sequence[tuple[str, str]] = (),
+    ) -> bool:
+        """Append one event and all newly referenced chunks as one four-root mutation."""
         id_key = event_id_key(event_id)
         if not isinstance(event_sha256, str) or not SHA256_REF_RE.fullmatch(event_sha256):
             raise EventLedgerIndexError("event payload digest must be a full SHA-256 reference")
+
+        normalized_refs: dict[str, str] = {}
+        for namespace, digest in chunk_refs:
+            key = payload_chunk_key(namespace, digest)
+            previous_value = normalized_refs.get(key)
+            if previous_value is not None and previous_value != digest:
+                raise EventLedgerIndexError("payload chunk reference key collision")
+            normalized_refs[key] = digest
 
         prior_digest = self.event_ids.get(id_key)
         if prior_digest is not None:
@@ -425,18 +491,52 @@ class EventLedgerIndexPair:
 
         sequence = self.ordered.root.count
         sequence_number = sequence + 1
-        trees = (self.ordered, self.event_ids, self.event_digests)
+        ordered_root = self.ordered.root
+        event_id_root = self.event_ids.root
+        event_digest_root = self.event_digests.root
+        chunk_root = self.payload_chunks.root
+        trees = (self.ordered, self.event_ids, self.event_digests, self.payload_chunks)
         started: list[PersistentBPlusTree] = []
         try:
             for tree in trees:
                 tree._begin_transaction()
                 started.append(tree)
-            ordered_root = self.ordered._planned_root(sequence, event_sha256)
-            event_id_root = self.event_ids._planned_root(id_key, event_sha256)
-            event_digest_root = self.event_digests._planned_root(
+
+            ordered_result = self.ordered._insert(ordered_root, sequence, event_sha256)
+            ordered_root = (
+                ordered_result[0]
+                if len(ordered_result) == 1
+                else self.ordered._store_internal(ordered_result)
+            )
+            id_result = self.event_ids._insert(event_id_root, id_key, event_sha256)
+            event_id_root = (
+                id_result[0]
+                if len(id_result) == 1
+                else self.event_ids._store_internal(id_result)
+            )
+            digest_result = self.event_digests._insert(
+                event_digest_root,
                 event_sha256,
                 event_sequence_key(sequence_number),
             )
+            event_digest_root = (
+                digest_result[0]
+                if len(digest_result) == 1
+                else self.event_digests._store_internal(digest_result)
+            )
+
+            for key, digest in sorted(normalized_refs.items()):
+                existing = self.payload_chunks.get(key)
+                if existing is not None:
+                    if existing != digest:
+                        raise EventLedgerIndexError("payload chunk index key already maps to a different digest")
+                    continue
+                chunk_result = self.payload_chunks._insert(chunk_root, key, digest)
+                chunk_root = (
+                    chunk_result[0]
+                    if len(chunk_result) == 1
+                    else self.payload_chunks._store_internal(chunk_result)
+                )
         except Exception:
             for tree in reversed(started):
                 tree._rollback_transaction()
@@ -448,6 +548,7 @@ class EventLedgerIndexPair:
         self.ordered.root = ordered_root
         self.event_ids.root = event_id_root
         self.event_digests.root = event_digest_root
+        self.payload_chunks.root = chunk_root
         return True
 
     def verify_event(self, event_id: str, event_sha256: str, sequence: int) -> None:
@@ -506,8 +607,9 @@ class EventLedgerIndexPair:
             self.event_ids.validate().count,
             self.event_digests.validate().count,
         )
+        self.payload_chunks.validate()
         if len(set(counts)) != 1:
-            raise EventLedgerIndexError("event-ledger index counts disagree")
+            raise EventLedgerIndexError("event-ledger event index counts disagree")
         expected = 1
         for sequence, event_sha in self.ordered.iter_items():
             if sequence != expected - 1:
@@ -549,6 +651,9 @@ class EventLedgerIndexPair:
                 "max_page_entries": MAX_PAGE_ENTRIES,
                 "ordered_root": self.ordered.root.as_json(),
                 "ordering": "append-sequence-ascending-v1",
+                "payload_chunk_count": self.payload_chunks.root.count,
+                "payload_chunk_key": "sha256(domain-separated-payload-chunk-namespace-and-digest-v1)",
+                "payload_chunk_root": self.payload_chunks.root.as_json(),
                 "schema_version": 2,
             }
         )
@@ -571,6 +676,162 @@ class EventLedgerCommitPlan:
     updates: Mapping[str, bytes]
     message: str
 
+
+
+
+def _payload_chunk_manifest(
+    record: Mapping[str, Any],
+    record_kind: str | None,
+) -> tuple[str, int, str, list[dict[str, Any]]] | None:
+    """Validate a supported payload manifest and return namespace, size, digest and parts."""
+    if record_kind == "interaction_record":
+        manifest_key = "transcript_payload"
+        expected_media_type = "application/vnd.sfra.interaction-entries+json"
+        if manifest_key not in record:
+            if not isinstance(record.get("entries"), list):
+                raise EventLedgerIndexError("inline interaction entries are invalid")
+            return None
+        manifest = record.get(manifest_key)
+        if record.get("entries") != []:
+            raise EventLedgerIndexError("chunked interaction also contains inline transcript entries")
+        namespace = "interactions"
+    elif record_kind == "computation_artifact":
+        manifest_key = "payload"
+        expected_media_type = None
+        manifest = record.get(manifest_key)
+        namespace = "artifacts"
+    else:
+        return None
+
+    if not isinstance(manifest, Mapping) or set(manifest) != {"media_type", "sha256", "byte_size", "parts"}:
+        raise EventLedgerIndexError("payload manifest is invalid")
+    media_type = manifest.get("media_type")
+    total_size = manifest.get("byte_size")
+    total_digest = manifest.get("sha256")
+    parts = manifest.get("parts")
+    if (
+        not isinstance(media_type, str)
+        or not media_type
+        or (expected_media_type is not None and media_type != expected_media_type)
+        or type(total_size) is not int
+        or not 1 <= total_size <= MAX_EVENT_PAYLOAD_BYTES
+        or not isinstance(total_digest, str)
+        or not SHA256_REF_RE.fullmatch(total_digest)
+        or not isinstance(parts, list)
+        or not parts
+        or len(parts) > MAX_EVENT_PAYLOAD_PARTS
+    ):
+        raise EventLedgerIndexError("payload manifest is invalid or outside configured bounds")
+
+    validated_parts: list[dict[str, Any]] = []
+    expected_prefix = f"memory/v1/{namespace}/chunks/"
+    for part in parts:
+        if not isinstance(part, Mapping) or set(part) != {"path", "sha256", "byte_size"}:
+            raise EventLedgerIndexError("payload chunk descriptor is invalid")
+        digest = part.get("sha256")
+        byte_size = part.get("byte_size")
+        expected_path = (
+            expected_prefix + digest.split(":", 1)[1] + ".bin"
+            if isinstance(digest, str) and SHA256_REF_RE.fullmatch(digest)
+            else None
+        )
+        if (
+            expected_path is None
+            or part.get("path") != expected_path
+            or type(byte_size) is not int
+            or not 1 <= byte_size <= MAX_EVENT_PAYLOAD_CHUNK_BYTES
+        ):
+            raise EventLedgerIndexError("payload chunk path or size is invalid")
+        validated_parts.append(
+            {"path": expected_path, "sha256": digest, "byte_size": byte_size}
+        )
+    return namespace, total_size, total_digest, validated_parts
+
+
+def _prepare_payload_chunk_refs(
+    record: Mapping[str, Any],
+    *,
+    record_kind: str | None,
+    pair: "EventLedgerIndexPair",
+    expected_head_sha: str,
+    additional_blobs: Mapping[str, bytes],
+) -> list[tuple[str, str]]:
+    """Verify a new manifest against new/existing bytes and produce unique index refs."""
+    parsed = _payload_chunk_manifest(record, record_kind)
+    if parsed is None:
+        if additional_blobs:
+            raise EventLedgerIndexError("event contains chunk blobs without a supported payload manifest")
+        return []
+
+    namespace, total_size, total_digest, parts = parsed
+    new_paths: dict[str, str] = {}
+    refs: dict[str, tuple[str, str]] = {}
+    for part in parts:
+        digest = part["sha256"]
+        path = part["path"]
+        key = payload_chunk_key(namespace, digest)
+        refs[key] = (namespace, digest)
+        existing = pair.payload_chunks.get(key)
+        if existing is None:
+            new_paths[path] = digest
+        elif existing != digest:
+            raise EventLedgerIndexError("existing payload chunk index identity conflicts with the manifest")
+
+    if set(additional_blobs) != set(new_paths):
+        raise EventLedgerIndexError(
+            "atomic chunk update set must contain exactly the newly referenced payload chunks"
+        )
+
+    if pair.payload_chunks._read_port is None or pair.commit_sha != expected_head_sha:
+        if parts:
+            raise EventLedgerIndexError("payload chunk reuse requires a persisted exact-commit reader")
+
+    read_port = pair.payload_chunks._read_port
+    streaming_reader = getattr(read_port, "read_file_streaming", None) if read_port is not None else None
+    read_exact = streaming_reader if callable(streaming_reader) else (
+        read_port.read_file if read_port is not None else None
+    )
+    running_hash = hashlib.sha256()
+    transcript_bytes = bytearray() if namespace == "interactions" else None
+    observed_total = 0
+    for part in parts:
+        path = part["path"]
+        digest = part["sha256"]
+        chunk = additional_blobs.get(path)
+        if chunk is None:
+            if not callable(read_exact):
+                raise EventLedgerIndexError("existing payload chunk cannot be read at the exact commit")
+            chunk = read_exact(expected_head_sha, path)
+        if (
+            chunk is None
+            or len(chunk) != part["byte_size"]
+            or len(chunk) > MAX_EVENT_PAYLOAD_CHUNK_BYTES
+            or content_digest(chunk) != digest
+        ):
+            raise EventLedgerIndexError("payload chunk bytes do not match the manifest")
+        observed_total += len(chunk)
+        if observed_total > total_size or observed_total > MAX_EVENT_PAYLOAD_BYTES:
+            raise EventLedgerIndexError("payload chunk aggregate exceeds its declared size")
+        running_hash.update(chunk)
+        if transcript_bytes is not None:
+            transcript_bytes.extend(chunk)
+
+    if observed_total != total_size or f"sha256:{running_hash.hexdigest()}" != total_digest:
+        raise EventLedgerIndexError("payload chunks do not match the aggregate manifest digest/size")
+
+    if transcript_bytes is not None:
+        try:
+            entries = json.loads(bytes(transcript_bytes).decode("utf-8", errors="strict"))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            raise EventLedgerIndexError("chunked interaction transcript is not valid UTF-8 JSON") from None
+        if (
+            not isinstance(entries, list)
+            or any(not isinstance(item, dict) for item in entries)
+            or canonical_json_bytes(entries) != bytes(transcript_bytes)
+        ):
+            raise EventLedgerIndexError("chunked interaction transcript is not canonical JSON entries")
+
+    return sorted(refs.values())
 
 def prepare_event_ledger_commit(
     pair: "EventLedgerIndexPair",
@@ -603,7 +864,7 @@ def prepare_event_ledger_commit(
     payload_sha = event["payload_sha256"]
     if not isinstance(payload_object_bytes, bytes) or not payload_object_bytes:
         raise EventLedgerIndexError("event payload object must be non-empty canonical JSON")
-    _strict_json_object(payload_object_bytes, "event payload object")
+    payload_record = _strict_json_object(payload_object_bytes, "event payload object")
     if content_digest(payload_object_bytes) != payload_sha:
         raise EventLedgerIndexError("event payload object does not match its SHA-256 reference")
 
@@ -650,7 +911,15 @@ def prepare_event_ledger_commit(
             raise EventLedgerIndexError("additional event chunk path does not match its content digest")
         validated_extras[extra_path] = extra_bytes
 
-    if not pair.append(event_id, event_sha):
+    record_kind = event.get("metadata", {}).get("record_kind")
+    chunk_refs = _prepare_payload_chunk_refs(
+        payload_record,
+        record_kind=record_kind,
+        pair=pair,
+        expected_head_sha=expected_head_sha,
+        additional_blobs=validated_extras,
+    )
+    if not pair.append(event_id, event_sha, chunk_refs=chunk_refs):
         raise EventLedgerIndexError("new event unexpectedly resolved as an idempotent replay")
 
     updates = pair.pending_updates()
@@ -704,6 +973,8 @@ class EventLedgerStreamAuditResult:
     event_record_file_count: int | None = None
     orphan_event_record_count: int | None = None
     payload_chunks_verified: int = 0
+    payload_chunk_file_count: int | None = None
+    orphan_payload_chunk_file_count: int | None = None
 
 
 class EventLedgerStreamAuditError(EventLedgerIndexError):
@@ -719,6 +990,7 @@ def _verify_event_payload_chunks(
     record_kind: str,
     commit_sha: str,
     read_file,
+    verify_chunk: Callable[[str, str], None] | None = None,
 ) -> int:
     """Verify one record's chunk manifest with bounded per-record memory."""
     if record_kind == "interaction_record":
@@ -786,6 +1058,8 @@ def _verify_event_payload_chunks(
             or not 1 <= byte_size <= MAX_EVENT_PAYLOAD_CHUNK_BYTES
         ):
             raise EventLedgerStreamAuditError("payload chunk path or size is invalid")
+        if verify_chunk is not None:
+            verify_chunk(namespace, digest)
         chunk = read_file(commit_sha, expected_path)
         if (
             chunk is None
@@ -828,6 +1102,7 @@ def audit_event_ledger_stream(
     *,
     page_size: int = MAX_PAGE_ENTRIES,
     scan_orphan_event_records: bool = False,
+    scan_orphan_payload_chunks: bool = False,
 ) -> EventLedgerStreamAuditResult:
     """Audit every indexed event at one exact commit without materializing the ledger.
 
@@ -839,12 +1114,12 @@ def audit_event_ledger_stream(
     Tree-node caches are cleared after every page so memory use does not grow
     with ledger length.
 
-    Set scan_orphan_event_records=True when the port also provides
-    iter_paths(commit_sha, prefix). The audit then streams the event-record
-    directory and checks each filename against the event-digest index without
-    collecting all paths. This still does not scan orphan index nodes, validate
-    all referenced binary chunks, replay taxonomy chronology, or replace the
-    production v1 MemoryAuditor.
+    Set scan_orphan_event_records and/or scan_orphan_payload_chunks when the
+    port provides iter_paths(commit_sha, prefix). Both scans stream their
+    namespace and perform bounded point lookups without collecting all paths.
+    Chunk manifests are verified against the fourth payload-chunk index. This
+    still does not scan orphan index nodes, replay taxonomy chronology, or
+    replace the production v1 MemoryAuditor.
     """
     if not isinstance(commit_sha, str) or not GIT_SHA_RE.fullmatch(commit_sha):
         raise EventLedgerStreamAuditError("event-ledger audit commit SHA is invalid")
@@ -933,7 +1208,7 @@ def audit_event_ledger_stream(
 
     # A root descriptor is tiny. All tree nodes must be fetched lazily from this
     # exact commit, not retained from index construction or root validation.
-    for tree in (pair.ordered, pair.event_ids, pair.event_digests):
+    for tree in (pair.ordered, pair.event_ids, pair.event_digests, pair.payload_chunks):
         tree.nodes.clear()
         tree.refs.clear()
 
@@ -1019,11 +1294,20 @@ def audit_event_ledger_stream(
                 )
             ):
                 raise EventLedgerStreamAuditError("event payload record type or logical identity does not match its event target")
+            def verify_chunk_reference(namespace: str, digest: str) -> None:
+                try:
+                    pair.verify_payload_chunk(namespace, digest)
+                except EventLedgerIndexError as exc:
+                    raise EventLedgerStreamAuditError(
+                        f"payload chunk reference index membership failed: {exc}"
+                    ) from exc
+
             payload_chunks_verified += _verify_event_payload_chunks(
                 payload_record,
                 record_kind=record_kind,
                 commit_sha=commit_sha,
                 read_file=read_exact_file,
+                verify_chunk=verify_chunk_reference,
             )
 
             previous_event_sha = event_sha
@@ -1035,7 +1319,7 @@ def audit_event_ledger_stream(
         next_cursor = page.get("next_cursor")
         # Drop all lazily fetched tree nodes before the next page. The cursor
         # itself is pinned to the exact commit/root and does not depend on cache.
-        for tree in (pair.ordered, pair.event_ids, pair.event_digests):
+        for tree in (pair.ordered, pair.event_ids, pair.event_digests, pair.payload_chunks):
             tree.nodes.clear()
             tree.refs.clear()
 
@@ -1074,7 +1358,7 @@ def audit_event_ledger_stream(
                 else:
                     indexed_event_file_count += 1
                 if event_record_file_count % page_size == 0:
-                    for tree in (pair.ordered, pair.event_ids, pair.event_digests):
+                    for tree in (pair.ordered, pair.event_ids, pair.event_digests, pair.payload_chunks):
                         tree.nodes.clear()
                         tree.refs.clear()
         except EventLedgerStreamAuditError:
@@ -1091,6 +1375,63 @@ def audit_event_ledger_stream(
                 f"event-record directory contains {orphan_event_record_count} unindexed orphan file(s)"
             )
 
+    payload_chunk_file_count: int | None = None
+    orphan_payload_chunk_file_count: int | None = None
+    if scan_orphan_payload_chunks:
+        iter_paths = getattr(port, "iter_paths", None)
+        if not callable(iter_paths):
+            raise EventLedgerStreamAuditError(
+                "orphan payload-chunk scan requires a port with exact-commit iter_paths()"
+            )
+        payload_chunk_file_count = 0
+        orphan_payload_chunk_file_count = 0
+        indexed_payload_chunk_file_count = 0
+        try:
+            for namespace in ("interactions", "artifacts"):
+                prefix = f"memory/v1/{namespace}/chunks/"
+                for path in iter_paths(commit_sha, prefix):
+                    if not isinstance(path, str) or not path.startswith(prefix):
+                        raise EventLedgerStreamAuditError(
+                            "payload chunk path iterator returned a path outside its namespace"
+                        )
+                    filename = path[len(prefix):]
+                    if not re.fullmatch(r"[0-9a-f]{64}\.bin", filename):
+                        raise EventLedgerStreamAuditError(
+                            "payload chunk directory contains a non-content-addressed filename"
+                        )
+                    digest = "sha256:" + filename[:-4]
+                    payload_chunk_file_count += 1
+                    chunk = read_exact_file(commit_sha, path)
+                    if (
+                        chunk is None
+                        or not 1 <= len(chunk) <= MAX_EVENT_PAYLOAD_CHUNK_BYTES
+                        or content_digest(chunk) != digest
+                    ):
+                        raise EventLedgerStreamAuditError(
+                            "payload chunk file is missing, oversized or corrupt"
+                        )
+                    if pair.payload_chunks.get(payload_chunk_key(namespace, digest)) != digest:
+                        orphan_payload_chunk_file_count += 1
+                    else:
+                        indexed_payload_chunk_file_count += 1
+                    if payload_chunk_file_count % page_size == 0:
+                        for tree in (pair.ordered, pair.event_ids, pair.event_digests, pair.payload_chunks):
+                            tree.nodes.clear()
+                            tree.refs.clear()
+        except EventLedgerStreamAuditError:
+            raise
+        except Exception as exc:
+            raise EventLedgerStreamAuditError("streaming payload-chunk path enumeration failed") from exc
+
+        if indexed_payload_chunk_file_count != pair.payload_chunk_count:
+            raise EventLedgerStreamAuditError(
+                "payload chunk directory counts do not match the payload chunk reference index"
+            )
+        if orphan_payload_chunk_file_count:
+            raise EventLedgerStreamAuditError(
+                f"payload chunk directories contain {orphan_payload_chunk_file_count} unindexed orphan file(s)"
+            )
+
     return EventLedgerStreamAuditResult(
         commit_sha=commit_sha,
         root_sha256=head["root_sha256"],
@@ -1100,18 +1441,21 @@ def audit_event_ledger_stream(
         event_record_file_count=event_record_file_count,
         orphan_event_record_count=orphan_event_record_count,
         payload_chunks_verified=payload_chunks_verified,
+        payload_chunk_file_count=payload_chunk_file_count,
+        orphan_payload_chunk_file_count=orphan_payload_chunk_file_count,
     )
 
 
 def build_event_ledger_indexes(
     events: Sequence[tuple[str, str]],
     *,
+    payload_chunks: Sequence[tuple[str, str]] = (),
     leaf_capacity: int = 256,
     fanout: int = 128,
 ) -> tuple[EventLedgerIndexPair, bytes]:
-    """Build three balanced event-ledger roots from sequence-ordered synthetic events."""
-    if not isinstance(events, Sequence):
-        raise EventLedgerIndexError("events must be a finite sequence")
+    """Build four balanced roots from synthetic events and chunk references."""
+    if not isinstance(events, Sequence) or not isinstance(payload_chunks, Sequence):
+        raise EventLedgerIndexError("events and payload chunks must be finite sequences")
     ids: list[str] = []
     digests: list[str] = []
     for event_id, event_sha in events:
@@ -1123,6 +1467,14 @@ def build_event_ledger_indexes(
         raise EventLedgerIndexError("event ledger contains duplicate event IDs")
     if len(set(digests)) != len(digests):
         raise EventLedgerIndexError("event ledger contains duplicate event digests")
+
+    chunk_entries: dict[str, str] = {}
+    for namespace, chunk_sha in payload_chunks:
+        key = payload_chunk_key(namespace, chunk_sha)
+        previous = chunk_entries.get(key)
+        if previous is not None and previous != chunk_sha:
+            raise EventLedgerIndexError("payload chunk reference key collision")
+        chunk_entries[key] = chunk_sha
 
     ordered = PersistentBPlusTree.bulk_load(
         "ordered",
@@ -1142,6 +1494,12 @@ def build_event_ledger_indexes(
         leaf_capacity=leaf_capacity,
         fanout=fanout,
     )
-    pair = EventLedgerIndexPair(ordered, event_ids, event_digests)
+    chunk_index = PersistentBPlusTree.bulk_load(
+        "mapping",
+        sorted(chunk_entries.items()),
+        leaf_capacity=leaf_capacity,
+        fanout=fanout,
+    )
+    pair = EventLedgerIndexPair(ordered, event_ids, event_digests, chunk_index)
     pair.validate()
     return pair, pair.root_descriptor()
