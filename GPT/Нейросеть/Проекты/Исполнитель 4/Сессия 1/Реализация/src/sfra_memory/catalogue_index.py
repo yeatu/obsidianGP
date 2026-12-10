@@ -178,7 +178,7 @@ class PersistentBPlusTree:
                 self.nodes[ref.sha256] = raw
         if raw is None:
             raise CatalogueIndexError(
-                f"referenced immutable index node is missing at {requested_path or '<local index cache>'}"
+                f"referenced immutable index node is missing or corrupt at {requested_path or '<local index cache>'}"
             )
         if len(raw) > MAX_BLOB_BYTES or _digest(raw) != ref.sha256:
             raise CatalogueIndexError("referenced immutable index node is corrupt")
@@ -703,6 +703,7 @@ class CatalogueIndexPair:
             fanout=reader.fanout,
             port=port,
             commit_sha=commit_sha,
+            node_path_prefix=INDEX_NODE_PATH_PREFIX,
         )
         membership = PersistentBPlusTree.from_persisted_root(
             "membership",
@@ -711,6 +712,7 @@ class CatalogueIndexPair:
             fanout=reader.fanout,
             port=port,
             commit_sha=commit_sha,
+            node_path_prefix=INDEX_NODE_PATH_PREFIX,
         )
         return cls(ordered, membership)
 
