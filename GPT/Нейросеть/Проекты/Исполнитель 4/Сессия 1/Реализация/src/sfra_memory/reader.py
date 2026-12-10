@@ -4,8 +4,12 @@ from __future__ import annotations
 
 import json
 import re
+from functools import lru_cache
+from importlib.resources import files
 from collections.abc import Mapping, Sequence
 from typing import Any
+
+from jsonschema import Draft202012Validator, FormatChecker, SchemaError, ValidationError
 
 from .canonical import canonical_json_bytes, content_digest, logical_record_id
 from .catalogue_index import (
@@ -53,6 +57,27 @@ class MemoryReadError(RuntimeError):
     """A durable memory object is missing or fails integrity checks."""
 
 
+@lru_cache(maxsize=1)
+def _catalogue_v2_validator() -> Draft202012Validator:
+    """Load the packaged, strict candidate v2 catalogue schema once."""
+    try:
+        raw = files("sfra_memory").joinpath("schemas", "catalogue-v2.schema.json").read_bytes()
+        schema = json.loads(raw.decode("utf-8", errors="strict"))
+        Draft202012Validator.check_schema(schema)
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError, SchemaError, TypeError, ValueError):
+        raise MemoryReadError("packaged v2 catalogue schema is missing or invalid") from None
+    return Draft202012Validator(schema, format_checker=FormatChecker())
+
+
+def _validate_catalogue_v2(catalogue: Mapping[str, Any]) -> None:
+    """Reject incomplete/extended candidate v2 catalogues before any index I/O."""
+    try:
+        _catalogue_v2_validator().validate(catalogue)
+    except ValidationError:
+        # Catalogue fields are metadata, but keep the error projection stable and terse.
+        raise MemoryReadError("v2 catalogue failed strict schema validation") from None
+
+
 class MemoryReader:
     """Read immutable memory records from one exact sfra-memory commit."""
 
@@ -94,6 +119,7 @@ class MemoryReader:
             and type(schema_version) is int
             and schema_version == 2
         ):
+            _validate_catalogue_v2(catalogue)
             return head, catalogue
         if catalogue_format == "sfra.memory.catalogue.v2":
             raise MemoryReadError("v2 catalogue requires the bounded page API; legacy full-list reads are disabled")
