@@ -294,7 +294,7 @@ class PersistentBPlusTree:
         if not isinstance(commit_sha, str) or not GIT_SHA_RE.fullmatch(commit_sha):
             raise CatalogueIndexError("memory commit SHA is invalid")
         tree = cls.__new__(cls)
-        if kind not in {"ordered", "membership"}:
+        if kind not in {"ordered", "membership", "mapping"}:
             raise CatalogueIndexError("index kind is invalid")
         if type(leaf_capacity) is not int or leaf_capacity < 2 or type(fanout) is not int or fanout < 2:
             raise CatalogueIndexError("persisted index node bounds are invalid")
