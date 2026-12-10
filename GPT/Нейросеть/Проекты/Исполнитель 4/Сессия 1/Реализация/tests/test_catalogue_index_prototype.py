@@ -6,10 +6,12 @@ import json
 
 import pytest
 
+from sfra_memory.canonical import canonical_json_bytes, content_digest
 from sfra_memory.catalogue_index_prototype import (
     CatalogueIndexError,
     CatalogueIndexPrototype,
     MAX_BLOB_BYTES,
+    NodeRef,
     PersistentBPlusTree,
     build_prototype_indexes,
     decode_cursor,
@@ -303,3 +305,48 @@ def test_cursor_rejects_duplicate_keys_noncanonical_json_padding_and_extensions(
             expected_commit_sha=commit_sha,
             expected_root_sha=root_sha,
         )
+
+
+
+def test_index_nodes_and_child_descriptors_reject_unknown_fields_and_loose_types() -> None:
+    leaf_tree = PersistentBPlusTree("ordered")
+    leaf_payload = json.loads(leaf_tree.nodes[leaf_tree.root.sha256])
+    leaf_payload["unexpected"] = "extension"
+    raw = canonical_json_bytes(leaf_payload)
+    digest = content_digest(raw)
+    leaf_ref = NodeRef(digest, leaf_tree.root.minimum, leaf_tree.root.maximum, leaf_tree.root.count)
+    leaf_tree.nodes[digest] = raw
+    leaf_tree.refs[digest] = leaf_ref
+    leaf_tree.root = leaf_ref
+    with pytest.raises(CatalogueIndexError, match="envelope is malformed"):
+        leaf_tree.validate()
+
+    loose_version_tree = PersistentBPlusTree("membership")
+    loose_version = json.loads(loose_version_tree.nodes[loose_version_tree.root.sha256])
+    loose_version["schema_version"] = 2.0
+    raw = canonical_json_bytes(loose_version)
+    digest = content_digest(raw)
+    version_ref = NodeRef(digest, loose_version_tree.root.minimum, loose_version_tree.root.maximum, 0)
+    loose_version_tree.nodes[digest] = raw
+    loose_version_tree.refs[digest] = version_ref
+    loose_version_tree.root = version_ref
+    with pytest.raises(CatalogueIndexError, match="envelope is malformed"):
+        loose_version_tree.validate()
+
+    values = [digest_for(number) for number in range(20)]
+    internal_tree = PersistentBPlusTree.bulk_load("ordered", enumerate(values), leaf_capacity=2, fanout=3)
+    internal_payload = json.loads(internal_tree.nodes[internal_tree.root.sha256])
+    internal_payload["children"][0]["unexpected"] = "extension"
+    raw = canonical_json_bytes(internal_payload)
+    digest = content_digest(raw)
+    internal_ref = NodeRef(
+        digest,
+        internal_tree.root.minimum,
+        internal_tree.root.maximum,
+        internal_tree.root.count,
+    )
+    internal_tree.nodes[digest] = raw
+    internal_tree.refs[digest] = internal_ref
+    internal_tree.root = internal_ref
+    with pytest.raises(CatalogueIndexError, match="child descriptor is malformed"):
+        internal_tree.validate()
