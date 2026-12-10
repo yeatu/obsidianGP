@@ -105,7 +105,7 @@ When the supplied port exposes `read_file_streaming(commit_sha, path)`, the v2 e
 
 The direct reader traverses only the requested path from the exact commit's root tree, and the adapter caches small immutable direct-tree responses under a separate 4 MiB serialized-byte budget. The event-ledger end-to-end adapter test disables `_tree_index()` before audit; the audit still completes, proving that no HEAD/root/node/event/payload read falls back to the global index.
 
-The write adapter's current `commit_files()` post-commit read-back still uses the existing `read_file()` implementation. Its total-path ceiling remains a separate writer-side scaling task.
+The adapter's `commit_files()` post-commit read-back now uses `read_file_streaming()`, avoiding the complete path index for write verification. Legacy direct callers of `read_file()` and `list_paths()` still use the full-index path.
 
 
 ## Payload chunk verification in the streaming audit
@@ -121,3 +121,6 @@ For events whose metadata identifies `interaction_record` or `computation_artifa
 The audit reports `payload_chunks_verified`. Inline interaction records must contain an `entries` array and do not add a chunk count. Computation artifacts require a payload manifest.
 
 **Not yet claimed:** discovery of orphan chunk files. Referenced chunks are verified, but this prototype does not yet have a scalable chunk-membership index with which to prove that every file under the two chunk namespaces is referenced. The current flat expected-path set from v1 Auditor is intentionally not copied into the v2 streaming path. Orphan-chunk reconciliation remains a separate index-design task.
+
+
+The streaming audit validates event-to-record kind, schema format/version and logical target identity for Knowledge, Interaction, Computation Artifact and Facet Assignment records. It verifies chunk manifests for Interaction/Artifact records. Taxonomy proposal/activation event replay is explicitly rejected as unsupported by this prototype rather than treated as a generic object; taxonomy chronology remains a separate open requirement.
