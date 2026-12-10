@@ -461,11 +461,25 @@ class EventLedgerIndexPair:
                 result[sha] = tree.created_nodes[sha]
         return result
 
-    def append(self, event_id: str, event_sha256: str) -> bool:
-        """Append one event atomically; exact event replay is idempotent."""
+    def append(
+        self,
+        event_id: str,
+        event_sha256: str,
+        *,
+        chunk_refs: Sequence[tuple[str, str]] = (),
+    ) -> bool:
+        """Append one event and all newly referenced chunks as one four-root mutation."""
         id_key = event_id_key(event_id)
         if not isinstance(event_sha256, str) or not SHA256_REF_RE.fullmatch(event_sha256):
             raise EventLedgerIndexError("event payload digest must be a full SHA-256 reference")
+
+        normalized_refs: dict[str, str] = {}
+        for namespace, digest in chunk_refs:
+            key = payload_chunk_key(namespace, digest)
+            previous_value = normalized_refs.get(key)
+            if previous_value is not None and previous_value != digest:
+                raise EventLedgerIndexError("payload chunk reference key collision")
+            normalized_refs[key] = digest
 
         prior_digest = self.event_ids.get(id_key)
         if prior_digest is not None:
@@ -477,18 +491,52 @@ class EventLedgerIndexPair:
 
         sequence = self.ordered.root.count
         sequence_number = sequence + 1
-        trees = (self.ordered, self.event_ids, self.event_digests)
+        ordered_root = self.ordered.root
+        event_id_root = self.event_ids.root
+        event_digest_root = self.event_digests.root
+        chunk_root = self.payload_chunks.root
+        trees = (self.ordered, self.event_ids, self.event_digests, self.payload_chunks)
         started: list[PersistentBPlusTree] = []
         try:
             for tree in trees:
                 tree._begin_transaction()
                 started.append(tree)
-            ordered_root = self.ordered._planned_root(sequence, event_sha256)
-            event_id_root = self.event_ids._planned_root(id_key, event_sha256)
-            event_digest_root = self.event_digests._planned_root(
+
+            ordered_result = self.ordered._insert(ordered_root, sequence, event_sha256)
+            ordered_root = (
+                ordered_result[0]
+                if len(ordered_result) == 1
+                else self.ordered._store_internal(ordered_result)
+            )
+            id_result = self.event_ids._insert(event_id_root, id_key, event_sha256)
+            event_id_root = (
+                id_result[0]
+                if len(id_result) == 1
+                else self.event_ids._store_internal(id_result)
+            )
+            digest_result = self.event_digests._insert(
+                event_digest_root,
                 event_sha256,
                 event_sequence_key(sequence_number),
             )
+            event_digest_root = (
+                digest_result[0]
+                if len(digest_result) == 1
+                else self.event_digests._store_internal(digest_result)
+            )
+
+            for key, digest in sorted(normalized_refs.items()):
+                existing = self.payload_chunks.get(key)
+                if existing is not None:
+                    if existing != digest:
+                        raise EventLedgerIndexError("payload chunk index key already maps to a different digest")
+                    continue
+                chunk_result = self.payload_chunks._insert(chunk_root, key, digest)
+                chunk_root = (
+                    chunk_result[0]
+                    if len(chunk_result) == 1
+                    else self.payload_chunks._store_internal(chunk_result)
+                )
         except Exception:
             for tree in reversed(started):
                 tree._rollback_transaction()
@@ -500,6 +548,7 @@ class EventLedgerIndexPair:
         self.ordered.root = ordered_root
         self.event_ids.root = event_id_root
         self.event_digests.root = event_digest_root
+        self.payload_chunks.root = chunk_root
         return True
 
     def verify_event(self, event_id: str, event_sha256: str, sequence: int) -> None:
