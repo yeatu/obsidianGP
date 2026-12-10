@@ -724,11 +724,11 @@ def _verify_event_payload_chunks(
     if record_kind == "interaction_record":
         manifest_key = "transcript_payload"
         expected_media_type = "application/vnd.sfra.interaction-entries+json"
-        manifest = record.get(manifest_key)
-        if manifest is None:
+        if manifest_key not in record:
             if not isinstance(record.get("entries"), list):
                 raise EventLedgerStreamAuditError("inline interaction entries are invalid")
             return 0
+        manifest = record.get(manifest_key)
         if record.get("entries") != []:
             raise EventLedgerStreamAuditError("chunked interaction also contains inline transcript entries")
     elif record_kind == "computation_artifact":
@@ -976,7 +976,7 @@ def audit_event_ledger_stream(
                 raise EventLedgerStreamAuditError(f"event record {sequence} embeds a different sequence")
             record_kind = event.get("metadata", {}).get("record_kind")
             event_type = event.get("event_type")
-            if record_kind not in _EVENT_TYPES_BY_RECORD_KIND:
+            if not isinstance(record_kind, str) or record_kind not in _EVENT_TYPES_BY_RECORD_KIND:
                 if event_type in {"facet_taxonomy_proposed", "facet_taxonomy_activated"}:
                     raise EventLedgerStreamAuditError("candidate v2 streaming audit does not yet support taxonomy events")
                 raise EventLedgerStreamAuditError("event record_kind is missing or unsupported")
