@@ -273,6 +273,7 @@ class EventLedgerIndexPair:
         ordered: PersistentBPlusTree,
         event_ids: PersistentBPlusTree,
         event_digests: PersistentBPlusTree,
+        payload_chunks: PersistentBPlusTree,
         *,
         commit_sha: str | None = None,
         root_sha: str | None = None,
@@ -281,11 +282,12 @@ class EventLedgerIndexPair:
             ordered.kind != "ordered"
             or event_ids.kind != "mapping"
             or event_digests.kind != "mapping"
+            or payload_chunks.kind != "mapping"
         ):
-            raise EventLedgerIndexError("event ledger requires ordered and two mapping indexes")
+            raise EventLedgerIndexError("event ledger requires ordered and three mapping indexes")
         bounds = {
             (tree.leaf_capacity, tree.fanout)
-            for tree in (ordered, event_ids, event_digests)
+            for tree in (ordered, event_ids, event_digests, payload_chunks)
         }
         if len(bounds) != 1:
             raise EventLedgerIndexError("event-ledger indexes must use identical node bounds")
@@ -303,6 +305,7 @@ class EventLedgerIndexPair:
         self.ordered = ordered
         self.event_ids = event_ids
         self.event_digests = event_digests
+        self.payload_chunks = payload_chunks
         self.commit_sha = commit_sha
         self.root_sha = root_sha
 
@@ -332,6 +335,9 @@ class EventLedgerIndexPair:
             "max_page_entries",
             "ordered_root",
             "ordering",
+            "payload_chunk_count",
+            "payload_chunk_key",
+            "payload_chunk_root",
             "schema_version",
         }
         if (
@@ -351,6 +357,9 @@ class EventLedgerIndexPair:
             or root.get("event_id_key") != "sha256(domain-separated-event-id-v1)"
             or root.get("event_digest_key") != "sha256(event-digest-to-sequence-v1)"
             or root.get("event_record_path") != "sha256-content-addressed-event-json-v1"
+            or type(root.get("payload_chunk_count")) is not int
+            or root["payload_chunk_count"] < 0
+            or root.get("payload_chunk_key") != "sha256(domain-separated-payload-chunk-namespace-and-digest-v1)"
         ):
             raise EventLedgerIndexError("event-ledger root descriptor is malformed")
 
@@ -358,6 +367,12 @@ class EventLedgerIndexPair:
         ordered_ref = _node_ref(root["ordered_root"], "ordered root", kind="ordered", total=count)
         id_ref = _node_ref(root["event_id_index_root"], "event-ID root", kind="mapping", total=count)
         digest_ref = _node_ref(root["event_digest_root"], "event-digest root", kind="mapping", total=count)
+        chunk_ref = _node_ref(
+            root["payload_chunk_root"],
+            "payload-chunk root",
+            kind="mapping",
+            total=root["payload_chunk_count"],
+        )
         leaf_capacity = root["leaf_capacity"]
         fanout = root["fanout"]
         ordered = PersistentBPlusTree.from_persisted_root(
@@ -393,10 +408,22 @@ class EventLedgerIndexPair:
             node_path_sharded=True,
             read_path_streaming=True,
         )
+        payload_chunks = PersistentBPlusTree.from_persisted_root(
+            "mapping",
+            chunk_ref,
+            leaf_capacity=leaf_capacity,
+            fanout=fanout,
+            port=port,
+            commit_sha=commit_sha,
+            node_path_prefix=EVENT_LEDGER_NODE_PATH_PREFIX,
+            node_path_sharded=True,
+            read_path_streaming=True,
+        )
         return cls(
             ordered,
             event_ids,
             event_digests,
+            payload_chunks,
             commit_sha=commit_sha,
             root_sha=content_digest(root_bytes),
         )
@@ -406,10 +433,19 @@ class EventLedgerIndexPair:
         return self.ordered.root.count
 
     @property
+    def payload_chunk_count(self) -> int:
+        return self.payload_chunks.root.count
+
+    def verify_payload_chunk(self, namespace: str, digest: str) -> None:
+        key = payload_chunk_key(namespace, digest)
+        if self.payload_chunks.get(key) != digest:
+            raise EventLedgerIndexError("payload chunk reference index does not match the manifest")
+
+    @property
     def created_nodes(self) -> dict[str, bytes]:
         """Return only newly created nodes reachable from the three current roots."""
         result: dict[str, bytes] = {}
-        for tree in (self.ordered, self.event_ids, self.event_digests):
+        for tree in (self.ordered, self.event_ids, self.event_digests, self.payload_chunks):
             pending = [tree.root.sha256]
             reachable_created: set[str] = set()
             while pending:
@@ -565,6 +601,9 @@ class EventLedgerIndexPair:
                 "max_page_entries": MAX_PAGE_ENTRIES,
                 "ordered_root": self.ordered.root.as_json(),
                 "ordering": "append-sequence-ascending-v1",
+                "payload_chunk_count": self.payload_chunks.root.count,
+                "payload_chunk_key": "sha256(domain-separated-payload-chunk-namespace-and-digest-v1)",
+                "payload_chunk_root": self.payload_chunks.root.as_json(),
                 "schema_version": 2,
             }
         )
