@@ -447,6 +447,10 @@ def test_pinned_reader_rejects_root_extensions_and_unbounded_page_requests() -> 
     _values, _ordered, _membership, _root, _port, reader = make_pinned_reader()
     with pytest.raises(CatalogueIndexError, match="page bounds"):
         reader.page(0, MAX_PAGE_ENTRIES + 1)
+    with pytest.raises(CatalogueIndexError, match="exceeds the record count"):
+        reader.page(reader.record_count + 1, 1)
+    with pytest.raises(CatalogueIndexError, match="outside the catalogue record count"):
+        reader.cursor(reader.record_count + 1)
 
 
 def test_empty_pinned_index_returns_no_pages_and_no_membership() -> None:
@@ -464,3 +468,30 @@ def test_empty_pinned_index_returns_no_pages_and_no_membership() -> None:
         "items": [],
         "next_cursor": None,
     }
+
+
+
+def test_pinned_reader_rejects_invalid_child_ranges_before_following_them() -> None:
+    values = [digest_for(number) for number in range(40)]
+    ordered, membership, root_bytes = build_prototype_indexes(
+        values, leaf_capacity=4, fanout=4
+    )
+    files: dict[str, bytes] = {}
+    for tree in (ordered, membership):
+        for digest, raw in tree.nodes.items():
+            files[INDEX_NODE_PATH_PREFIX + digest.split(":", 1)[1] + ".json"] = raw
+
+    root = json.loads(root_bytes)
+    root_ref = root["ordered_root"]
+    original_root_node = json.loads(ordered.nodes[root_ref["sha256"]])
+    original_root_node["children"][0]["min"] = original_root_node["children"][0]["max"] + 1
+    corrupt_root_node = canonical_json_bytes(original_root_node)
+    corrupt_root_digest = content_digest(corrupt_root_node)
+    files[INDEX_NODE_PATH_PREFIX + corrupt_root_digest.split(":", 1)[1] + ".json"] = corrupt_root_node
+    root_ref["sha256"] = corrupt_root_digest
+    malformed_root_bytes = canonical_json_bytes(root)
+
+    port = InMemoryPinnedReadPort(files)
+    reader = PersistentCatalogueIndexReader(port, "d" * 40, malformed_root_bytes)
+    with pytest.raises(CatalogueIndexError, match="ordered child range descriptor is invalid"):
+        reader.page(0, 1)
