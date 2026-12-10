@@ -14,7 +14,7 @@ from sfra_memory.capture import (
 )
 from sfra_memory.github_gitdata import BranchConflict
 from sfra_memory.reader import MemoryReader
-from sfra_memory.store import IdempotencyConflict, MemorySchemaError, MemoryStore
+from sfra_memory.store import IdempotencyConflict, MemorySchemaError, MemoryStore, MemoryStoreError
 from sfra_memory.write_request import process_write_request
 
 
@@ -1228,3 +1228,136 @@ def test_v2_writer_does_not_mutate_branch_when_catalogue_schema_is_invalid():
         )
     assert port.head == before
     assert len(port.snapshots) == 1
+
+
+
+def test_v2_writer_chunks_and_verifies_large_interaction_transcripts():
+    port = make_v2_fake_port()
+    record = sample_interaction("transcript-" + ("x" * 600_000))
+    result = MemoryStore(port).append_interaction_record_v2(
+        record,
+        event_id="session-28-large-transcript",
+        actor_type="user",
+        actor_id="owner",
+        created_at="2026-12-09T12:00:00Z",
+    )
+    snapshot = port.snapshots[result.commit_sha]
+    stored = json.loads(snapshot[result.object_path])
+    manifest = stored["transcript_payload"]
+    assert stored["entries"] == []
+    assert len(manifest["parts"]) >= 2
+    restored = b"".join(snapshot[part["path"]] for part in manifest["parts"])
+    assert len(restored) == manifest["byte_size"]
+    assert content_digest(restored) == manifest["sha256"]
+    assert json.loads(restored)[0]["content"] == record["entries"][0]["content"]
+
+
+def test_v2_writer_chunks_and_verifies_large_computation_artifact_payloads():
+    port = make_v2_fake_port()
+    payload = b"artifact-payload-" * 35_000
+    artifact = {
+        "format": "sfra.computation-artifact.v1",
+        "schema_version": 1,
+        "artifact_kind": "b1_context_pack",
+        "created_at": "2026-12-09T12:00:00Z",
+        "source_binding": {
+            "repository": "yeatu/obsidianGP",
+            "branch": "main",
+            "commit_sha": "a" * 40,
+            "scope": "ГП/",
+        },
+        "producer": {"component": "B1", "version": "1.0", "schema_version": 1},
+        "payload": {"media_type": "application/octet-stream"},
+    }
+    result = MemoryStore(port).append_artifact_payload_v2(
+        artifact,
+        payload,
+        event_id="artifact-context-pack-v2-1",
+        actor_type="system",
+        actor_id="test",
+        created_at="2026-12-09T12:00:00Z",
+    )
+    snapshot = port.snapshots[result.commit_sha]
+    stored = json.loads(snapshot[result.object_path])
+    manifest = stored["payload"]
+    assert len(manifest["parts"]) >= 2
+    restored = b"".join(snapshot[part["path"]] for part in manifest["parts"])
+    assert restored == payload
+    assert len(restored) == manifest["byte_size"]
+    assert content_digest(restored) == manifest["sha256"]
+
+
+def test_v2_writer_rejects_unreferenced_or_missing_chunk_blobs_before_commit():
+    port = make_v2_fake_port()
+    store = MemoryStore(port)
+    record = sample_interaction()
+    chunk = b"unreferenced chunk"
+    digest = content_digest(chunk)
+    path = f"memory/v1/interactions/chunks/{digest.split(':', 1)[1]}.bin"
+    with pytest.raises(MemoryStoreError, match="exactly match the record manifest"):
+        store.append_record_v2(
+            record,
+            record_kind="interaction_record",
+            event_id="session-29-orphan-chunk",
+            actor_type="user",
+            actor_id="owner",
+            created_at="2026-12-09T12:00:00Z",
+            target_type="interaction",
+            additional_objects={path: chunk},
+        )
+    assert port.head == HEAD_1
+    assert len(port.snapshots) == 1
+
+
+def test_v2_writer_detects_a_corrupt_current_event_tail_before_append():
+    port = make_v2_fake_port()
+    store = MemoryStore(port)
+    first = store.append_record_v2(
+        sample_interaction(),
+        record_kind="interaction_record",
+        event_id="session-30-tail-1",
+        actor_type="user",
+        actor_id="owner",
+        created_at="2026-12-09T12:00:00Z",
+        target_type="interaction",
+    )
+    tail_path = "memory/v1/events/session-30-tail-1.json"
+    port.snapshots[port.head][tail_path] += b" "
+    with pytest.raises(MemoryStoreError, match="missing or corrupt tail event"):
+        store.append_record_v2(
+            sample_interaction("next turn"),
+            record_kind="interaction_record",
+            event_id="session-30-tail-2",
+            actor_type="user",
+            actor_id="owner",
+            created_at="2026-12-09T12:01:00Z",
+            target_type="interaction",
+        )
+    assert port.head == first.commit_sha
+    assert len(port.snapshots) == 2
+
+
+def test_v2_idempotent_replay_requires_identical_event_metadata():
+    port = make_v2_fake_port()
+    store = MemoryStore(port)
+    record = sample_interaction()
+    store.append_record_v2(
+        record,
+        record_kind="interaction_record",
+        event_id="session-31-idempotent",
+        actor_type="user",
+        actor_id="owner",
+        created_at="2026-12-09T12:00:00Z",
+        target_type="interaction",
+    )
+    with pytest.raises(IdempotencyConflict, match="event metadata"):
+        store.append_record_v2(
+            record,
+            record_kind="interaction_record",
+            event_id="session-31-idempotent",
+            actor_type="user",
+            actor_id="owner",
+            created_at="2026-12-09T12:01:00Z",
+            target_type="interaction",
+        )
+    assert len(port.snapshots) == 2
