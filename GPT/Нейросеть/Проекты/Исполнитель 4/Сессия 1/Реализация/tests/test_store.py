@@ -1180,6 +1180,61 @@ def test_v2_writer_retries_a_fast_forward_conflict_from_a_fresh_exact_head():
     assert len(port.snapshots) == 2
 
 
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"event_id": 123},
+        {"actor_type": []},
+        {"actor_id": 42},
+        {"created_at": 123},
+        {"target_type": None},
+    ],
+)
+def test_v2_writer_rejects_invalid_call_metadata_before_commit(overrides):
+    port = make_v2_fake_port()
+    args = {
+        "record": sample_interaction(),
+        "record_kind": "interaction_record",
+        "event_id": "valid-event-id",
+        "actor_type": "user",
+        "actor_id": "owner",
+        "created_at": "2026-12-09T12:00:00Z",
+        "target_type": "interaction",
+    }
+    args.update(overrides)
+    with pytest.raises(ValueError):
+        MemoryStore(port).append_record_v2(**args)
+    assert len(port.snapshots) == 1
+
+
+def test_v2_writer_rejects_noncanonical_target_type_for_chunked_artifact():
+    port = make_v2_fake_port()
+    with pytest.raises(ValueError, match="target_type='artifact'"):
+        MemoryStore(port).append_record_v2(
+            {
+                "format": "sfra.computation-artifact.v1",
+                "schema_version": 1,
+                "artifact_kind": "b1_context_pack",
+                "created_at": "2026-12-09T12:00:00Z",
+                "source_binding": {
+                    "repository": "yeatu/obsidianGP",
+                    "branch": "main",
+                    "commit_sha": "a" * 40,
+                    "scope": "ГП/",
+                },
+                "producer": {"component": "B1", "version": "1.0", "schema_version": 1},
+                "payload": {"media_type": "application/octet-stream"},
+            },
+            record_kind="computation_artifact",
+            event_id="artifact-wrong-target",
+            actor_type="system",
+            actor_id="test",
+            created_at="2026-12-09T12:00:00Z",
+            target_type="computation_artifact",
+        )
+    assert len(port.snapshots) == 1
+
+
 def test_v2_writer_rejects_facet_assignments_until_ordered_review_validation_is_integrated():
     port = make_v2_fake_port()
     with pytest.raises(ValueError, match="supports knowledge_record"):
@@ -1286,6 +1341,9 @@ def test_v2_writer_chunks_and_verifies_large_computation_artifact_payloads():
     )
     snapshot = port.snapshots[result.commit_sha]
     stored = json.loads(snapshot[result.object_path])
+    event = json.loads(snapshot[f"memory/v1/events/{result.event_id}.json"])
+    assert event["target"]["target_type"] == "artifact"
+    assert event["target"]["target_id"] == result.logical_id
     manifest = stored["payload"]
     assert len(manifest["parts"]) >= 2
     restored = b"".join(snapshot[part["path"]] for part in manifest["parts"])
