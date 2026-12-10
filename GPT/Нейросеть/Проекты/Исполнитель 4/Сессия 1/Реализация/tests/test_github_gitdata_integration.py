@@ -444,3 +444,208 @@ def test_gitdata_tree_fallback_rejects_unsafe_child_names(monkeypatch):
     with pytest.raises(GitDataError, match="unsafe memory tree entry path"):
         port.list_paths(fake.branch_head, "memory/v1/")
     assert fake.branch_head not in port._tree_cache
+
+
+
+def _tree_entry(name, kind, sha):
+    if kind == "tree":
+        return {"path": name, "mode": "040000", "type": "tree", "sha": sha}
+    return {"path": name, "mode": "100644", "type": "blob", "sha": sha}
+
+
+def test_gitdata_iter_paths_walks_only_requested_prefix_without_full_index(monkeypatch):
+    fake = FakeGitHubApi()
+    port = make_port(monkeypatch, fake)
+    commit_sha = fake.branch_head
+    root_sha, memory_sha, v1_sha = "a" * 40, "b" * 40, "c" * 40
+    events_sha, nested_sha, unrelated_sha = "d" * 40, "e" * 40, "f" * 40
+    responses = {
+        root_sha: [
+            _tree_entry("README.md", "blob", "1" * 40),
+            _tree_entry("docs", "tree", unrelated_sha),
+            _tree_entry("memory", "tree", memory_sha),
+        ],
+        memory_sha: [_tree_entry("v1", "tree", v1_sha)],
+        v1_sha: [
+            _tree_entry("catalogue", "blob", "2" * 40),
+            _tree_entry("events", "tree", events_sha),
+        ],
+        events_sha: [
+            _tree_entry("event-1.json", "blob", "3" * 40),
+            _tree_entry("nested", "tree", nested_sha),
+        ],
+        nested_sha: [_tree_entry("event-2.json", "blob", "4" * 40)],
+    }
+    calls = []
+    monkeypatch.setattr(port, "_commit_tree_sha", lambda sha: root_sha if sha == commit_sha else pytest.fail("wrong commit"))
+    monkeypatch.setattr(port, "_tree_index", lambda _sha: pytest.fail("full path index must not be constructed"))
+
+    def request(method, route, payload=None):
+        assert method == "GET"
+        assert payload is None
+        tree_sha = route.rsplit("/", 1)[1]
+        calls.append(tree_sha)
+        return {"truncated": False, "tree": responses[tree_sha]}
+
+    monkeypatch.setattr(port, "_request", request)
+
+    paths = list(port.iter_paths(commit_sha, "memory/v1/"))
+    assert set(paths) == {
+        "memory/v1/catalogue",
+        "memory/v1/events/event-1.json",
+        "memory/v1/events/nested/event-2.json",
+    }
+    assert unrelated_sha not in calls
+    assert set(calls) == {root_sha, memory_sha, v1_sha, events_sha, nested_sha}
+    assert commit_sha not in port._tree_cache
+
+
+def test_gitdata_iter_paths_has_no_global_250k_path_ceiling(monkeypatch):
+    import sfra_memory.github_gitdata as module
+
+    fake = FakeGitHubApi()
+    port = make_port(monkeypatch, fake)
+    commit_sha = fake.branch_head
+    root_sha, memory_sha, v1_sha = "a" * 40, "b" * 40, "c" * 40
+    subtree_shas = ["d" * 40, "e" * 40, "f" * 40]
+    responses = {
+        root_sha: [_tree_entry("memory", "tree", memory_sha)],
+        memory_sha: [_tree_entry("v1", "tree", v1_sha)],
+        v1_sha: [
+            _tree_entry("part-a", "tree", subtree_shas[0]),
+            _tree_entry("part-b", "tree", subtree_shas[1]),
+            _tree_entry("part-c", "tree", subtree_shas[2]),
+        ],
+    }
+    for index, sha in enumerate(subtree_shas):
+        responses[sha] = [
+            _tree_entry(f"file-{index}-{item}.json", "blob", f"{index + 1:x}" * 40)
+            for item in range(3)
+        ]
+    monkeypatch.setattr(module, "MAX_TREE_ENTRIES", 3)
+    monkeypatch.setattr(port, "_commit_tree_sha", lambda _sha: root_sha)
+
+    def request(method, route, payload=None):
+        assert method == "GET"
+        assert payload is None
+        return {"truncated": False, "tree": responses[route.rsplit("/", 1)[1]]}
+
+    monkeypatch.setattr(port, "_request", request)
+
+    paths = list(port.iter_paths(commit_sha, "memory/v1/"))
+    assert len(paths) == 9
+    assert len(paths) > module.MAX_TREE_ENTRIES
+    assert commit_sha not in port._tree_cache
+
+
+def test_gitdata_iter_paths_rejects_truncated_single_subtrees(monkeypatch):
+    fake = FakeGitHubApi()
+    port = make_port(monkeypatch, fake)
+    root_sha = "a" * 40
+    monkeypatch.setattr(port, "_commit_tree_sha", lambda _sha: root_sha)
+
+    def request(method, route, payload=None):
+        assert method == "GET"
+        assert payload is None
+        if route.endswith("/git/trees/" + root_sha):
+            return {"truncated": False, "tree": [_tree_entry("memory", "tree", "b" * 40)]}
+        if route.endswith("/git/trees/" + "b" * 40):
+            return {"truncated": False, "tree": [_tree_entry("v1", "tree", "c" * 40)]}
+        if route.endswith("/git/trees/" + "c" * 40):
+            return {"truncated": True, "tree": []}
+        raise AssertionError(route)
+
+    monkeypatch.setattr(port, "_request", request)
+    with pytest.raises(GitDataError, match="memory subtree response was truncated"):
+        list(port.iter_paths(fake.branch_head, "memory/v1/"))
+    assert fake.branch_head not in port._tree_cache
+
+
+def test_gitdata_iter_paths_rejects_symlink_or_unusual_modes(monkeypatch):
+    fake = FakeGitHubApi()
+    port = make_port(monkeypatch, fake)
+    root_sha = "a" * 40
+    monkeypatch.setattr(port, "_commit_tree_sha", lambda _sha: root_sha)
+
+    def request(method, route, payload=None):
+        assert method == "GET"
+        assert payload is None
+        tree_sha = route.rsplit("/", 1)[1]
+        if tree_sha == root_sha:
+            return {"truncated": False, "tree": [_tree_entry("memory", "tree", "b" * 40)]}
+        if tree_sha == "b" * 40:
+            return {"truncated": False, "tree": [_tree_entry("v1", "tree", "c" * 40)]}
+        if tree_sha == "c" * 40:
+            return {
+                "truncated": False,
+                "tree": [{"path": "escape", "mode": "120000", "type": "blob", "sha": "d" * 40}],
+            }
+        raise AssertionError(route)
+
+    monkeypatch.setattr(port, "_request", request)
+    with pytest.raises(GitDataError, match="non-regular file entry"):
+        list(port.iter_paths(fake.branch_head, "memory/v1/"))
+
+
+def test_gitdata_iter_paths_bounds_pending_subtree_frontier(monkeypatch):
+    import sfra_memory.github_gitdata as module
+
+    fake = FakeGitHubApi()
+    port = make_port(monkeypatch, fake)
+    root_sha = "a" * 40
+    monkeypatch.setattr(module, "MAX_PENDING_TREE_NODES", 1)
+    monkeypatch.setattr(port, "_commit_tree_sha", lambda _sha: root_sha)
+
+    responses = {
+        root_sha: [_tree_entry("memory", "tree", "b" * 40)],
+        "b" * 40: [_tree_entry("v1", "tree", "c" * 40)],
+        "c" * 40: [
+            _tree_entry("one", "tree", "d" * 40),
+            _tree_entry("two", "tree", "e" * 40),
+        ],
+    }
+
+    def request(method, route, payload=None):
+        assert method == "GET"
+        assert payload is None
+        return {"truncated": False, "tree": responses[route.rsplit("/", 1)[1]]}
+
+    monkeypatch.setattr(port, "_request", request)
+    with pytest.raises(GitDataError, match="pending-subtree bound"):
+        list(port.iter_paths(fake.branch_head, "memory/v1/"))
+
+
+
+def test_gitdata_iter_paths_returns_empty_for_missing_prefix_without_full_index(monkeypatch):
+    fake = FakeGitHubApi()
+    port = make_port(monkeypatch, fake)
+    root_sha = "a" * 40
+    memory_sha = "b" * 40
+    monkeypatch.setattr(port, "_commit_tree_sha", lambda _sha: root_sha)
+    calls = []
+
+    def request(method, route, payload=None):
+        assert method == "GET"
+        assert payload is None
+        tree_sha = route.rsplit("/", 1)[1]
+        calls.append(tree_sha)
+        if tree_sha == root_sha:
+            return {"truncated": False, "tree": [_tree_entry("memory", "tree", memory_sha)]}
+        if tree_sha == memory_sha:
+            return {"truncated": False, "tree": []}
+        raise AssertionError(route)
+
+    monkeypatch.setattr(port, "_request", request)
+    monkeypatch.setattr(port, "_tree_index", lambda _sha: pytest.fail("full path index must not be constructed"))
+
+    assert list(port.iter_paths(fake.branch_head, "memory/v1/missing/")) == []
+    assert calls == [root_sha, memory_sha]
+    assert fake.branch_head not in port._tree_cache
+
+
+def test_gitdata_iter_paths_rejects_repeated_or_unsafe_prefix_separators(monkeypatch):
+    fake = FakeGitHubApi()
+    port = make_port(monkeypatch, fake)
+    for prefix in ("memory/v1//", "memory/v1//events/", "memory/v1/../"):
+        with pytest.raises(ValueError):
+            list(port.iter_paths(fake.branch_head, prefix))
