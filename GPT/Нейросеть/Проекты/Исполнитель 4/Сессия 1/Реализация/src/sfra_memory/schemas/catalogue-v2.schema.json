@@ -1,0 +1,95 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/yeatu/obsidianGP/blob/main/GPT/Нейросеть/Проекты/Исполнитель%204/Сессия%201/Реализация/src/sfra_memory/schemas/catalogue-v2.schema.json",
+  "title": "SFRA Memory Catalogue v2 (candidate)",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "format",
+    "schema_version",
+    "generation",
+    "branch",
+    "root",
+    "taxonomy",
+    "source_snapshots",
+    "catalogue_indexes",
+    "event_head",
+    "updated_at"
+  ],
+  "properties": {
+    "format": { "const": "sfra.memory.catalogue.v2" },
+    "schema_version": { "const": 2 },
+    "generation": { "type": "integer", "minimum": 0 },
+    "branch": { "const": "sfra-memory" },
+    "root": { "const": "memory/v1" },
+    "taxonomy": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["taxonomy_id", "version", "path", "sha256", "status"],
+      "properties": {
+        "taxonomy_id": { "type": "string", "minLength": 1 },
+        "version": { "type": "integer", "minimum": 1 },
+        "path": { "type": "string", "minLength": 1 },
+        "sha256": { "type": ["string", "null"], "pattern": "^sha256:[0-9a-f]{64}$" },
+        "status": { "enum": ["draft", "review", "active", "retired"] }
+      }
+    },
+    "source_snapshots": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["repository", "branch", "commit_sha", "scope"],
+        "properties": {
+          "repository": { "type": "string" },
+          "branch": { "type": "string" },
+          "commit_sha": { "type": "string", "pattern": "^[0-9a-f]{40}$" },
+          "scope": { "type": "string" },
+          "artifact_id": { "type": ["string", "null"] }
+        }
+      }
+    },
+    "catalogue_indexes": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "knowledge_records",
+        "interaction_records",
+        "facet_assignments",
+        "computation_artifacts"
+      ],
+      "properties": {
+        "knowledge_records": { "$ref": "#/$defs/indexRootPointer" },
+        "interaction_records": { "$ref": "#/$defs/indexRootPointer" },
+        "facet_assignments": { "$ref": "#/$defs/indexRootPointer" },
+        "computation_artifacts": { "$ref": "#/$defs/indexRootPointer" }
+      }
+    },
+    "event_head": {
+      "type": ["object", "null"],
+      "additionalProperties": false,
+      "required": ["sequence", "event_id", "event_sha256"],
+      "properties": {
+        "sequence": { "type": "integer", "minimum": 1 },
+        "event_id": { "type": "string", "minLength": 1 },
+        "event_sha256": { "type": "string", "pattern": "^sha256:[0-9a-f]{64}$" }
+      }
+    },
+    "updated_at": { "type": ["string", "null"], "format": "date-time" }
+  },
+  "$defs": {
+    "indexRootPointer": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["path", "sha256", "count"],
+      "properties": {
+        "path": {
+          "type": "string",
+          "pattern": "^memory/v1/catalogue/index-roots/(knowledge_records|interaction_records|facet_assignments|computation_artifacts)/sha256/[0-9a-f]{64}\\.json$"
+        },
+        "sha256": { "type": "string", "pattern": "^sha256:[0-9a-f]{64}$" },
+        "count": { "type": "integer", "minimum": 0 }
+      }
+    }
+  }
+}
