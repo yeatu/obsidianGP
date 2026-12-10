@@ -313,12 +313,13 @@ class FacetAssignmentLineageIndex:
         *,
         leaf_capacity: int = 256,
         fanout: int = 128,
+        commit_sha: str | None = None,
     ) -> "FacetAssignmentLineageIndex":
         trees = [
             PersistentBPlusTree("mapping", leaf_capacity=leaf_capacity, fanout=fanout)
             for _ in range(4)
         ]
-        return cls(*trees)
+        return cls(*trees, commit_sha=commit_sha)
 
     @classmethod
     def from_root_descriptor(
