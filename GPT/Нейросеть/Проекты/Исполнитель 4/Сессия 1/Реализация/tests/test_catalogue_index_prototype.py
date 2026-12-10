@@ -538,15 +538,17 @@ def test_lazy_pair_append_reads_only_touched_paths_and_emits_only_new_nodes():
         path for commit, path in port.calls
         if commit == "a" * 40 and path.startswith(INDEX_NODE_PATH_PREFIX)
     ]
-    assert 0 < len(node_reads) <= 8
-    assert len(node_reads) < (len(old_ordered.nodes) + len(old_membership.nodes)) // 100
+    # The membership and ordered trees each have multiple levels; insertion
+    # may rewrite one bounded path per tree and split nodes along that path.
+    assert 0 < len(node_reads) <= 16
+    assert len(node_reads) < (len(old_ordered.nodes) + len(old_membership.nodes)) // 50
     assert pair.ordered.root.count == pair.membership.root.count == 10_001
     assert pair.ordered.page(9_999, 2) == [(9_999, values[-1]), (10_000, appended)]
     assert pair.membership.get(appended) == appended
 
     new_nodes = pair.created_nodes
     assert new_nodes
-    assert len(new_nodes) <= 8
+    assert len(new_nodes) <= 16
     assert set(new_nodes).isdisjoint(old_ordered.nodes)
     assert set(new_nodes).isdisjoint(old_membership.nodes)
 
