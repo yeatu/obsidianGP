@@ -94,6 +94,7 @@ class PersistentBPlusTree:
         self._read_port: CatalogueIndexReadPort | None = None
         self._read_commit_sha: str | None = None
         self._read_node_path_prefix = INDEX_NODE_PATH_PREFIX
+        self._read_node_path_sharded = False
         self.root = self._store_leaf([])
 
     def _store(self, payload: dict[str, Any], minimum: int | str, maximum: int | str, count: int) -> NodeRef:
@@ -172,7 +173,11 @@ class PersistentBPlusTree:
         raw = self.nodes.get(ref.sha256)
         requested_path: str | None = None
         if raw is None and self._read_port is not None and self._read_commit_sha is not None:
-            requested_path = self._read_node_path_prefix + ref.sha256.split(":", 1)[1] + ".json"
+            digest_hex = ref.sha256.split(":", 1)[1]
+            if self._read_node_path_sharded:
+                requested_path = self._read_node_path_prefix + digest_hex[:2] + "/" + digest_hex[2:] + ".json"
+            else:
+                requested_path = self._read_node_path_prefix + digest_hex + ".json"
             raw = self._read_port.read_file(self._read_commit_sha, requested_path)
             if raw is not None:
                 self.nodes[ref.sha256] = raw
@@ -297,6 +302,7 @@ class PersistentBPlusTree:
         port: "CatalogueIndexReadPort",
         commit_sha: str,
         node_path_prefix: str = INDEX_NODE_PATH_PREFIX,
+        node_path_sharded: bool = False,
     ) -> "PersistentBPlusTree":
         """Create a lazy mutation view over one immutable exact-commit root."""
         if not isinstance(commit_sha, str) or not GIT_SHA_RE.fullmatch(commit_sha):
@@ -311,6 +317,8 @@ class PersistentBPlusTree:
             or ".." in node_path_prefix.split("/")
         ):
             raise CatalogueIndexError("persisted index node path prefix is invalid")
+        if type(node_path_sharded) is not bool:
+            raise CatalogueIndexError("persisted index node sharding flag is invalid")
         if type(leaf_capacity) is not int or leaf_capacity < 2 or type(fanout) is not int or fanout < 2:
             raise CatalogueIndexError("persisted index node bounds are invalid")
         tree.kind = kind
@@ -323,6 +331,7 @@ class PersistentBPlusTree:
         tree._read_port = port
         tree._read_commit_sha = commit_sha
         tree._read_node_path_prefix = node_path_prefix
+        tree._read_node_path_sharded = node_path_sharded
         tree.root = root
         # Verify only the root envelope now; inserts lazily load each path they touch.
         tree._load(root)

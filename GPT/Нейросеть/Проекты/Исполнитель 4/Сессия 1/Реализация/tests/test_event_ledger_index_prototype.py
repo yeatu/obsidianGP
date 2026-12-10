@@ -19,7 +19,9 @@ from sfra_memory.event_ledger import (
     EventLedgerIndexPair,
     build_event_ledger_indexes,
     event_id_key,
+    event_ledger_node_path,
     event_ledger_root_path,
+    event_payload_object_path,
     event_record_path,
     event_sequence_key,
     prepare_event_ledger_commit,
@@ -50,9 +52,7 @@ def persist_all_nodes(pair: EventLedgerIndexPair) -> dict[str, bytes]:
     result: dict[str, bytes] = {}
     for tree in (pair.ordered, pair.event_ids, pair.event_digests):
         for digest, raw in tree.nodes.items():
-            result[
-                EVENT_LEDGER_NODE_PATH_PREFIX + digest.split(":", 1)[1] + ".json"
-            ] = raw
+            result[event_ledger_node_path(digest)] = raw
     return result
 
 
@@ -189,7 +189,13 @@ def test_event_ledger_root_roundtrip_reads_only_exact_snapshot_nodes() -> None:
     assert page["items"] == loaded.page(40, 7)
     assert page["next_cursor"] is not None
     assert {commit for commit, _path in port.calls} == {"a" * 40}
-    assert all(path.startswith(EVENT_LEDGER_NODE_PATH_PREFIX) for _commit, path in port.calls)
+    node_paths = [path for _commit, path in port.calls]
+    assert all(path.startswith(EVENT_LEDGER_NODE_PATH_PREFIX) for path in node_paths)
+    for node_path in node_paths:
+        shard_and_name = node_path[len(EVENT_LEDGER_NODE_PATH_PREFIX):].split("/")
+        assert len(shard_and_name) == 2
+        assert len(shard_and_name[0]) == 2
+        assert len(shard_and_name[1]) == 67  # 62 digest hex characters plus ".json"
 
     with pytest.raises(CatalogueIndexError):
         # Cursor from an immutable snapshot is not valid against another commit.
@@ -233,13 +239,13 @@ def test_event_ledger_lazy_append_publishes_only_new_reachable_nodes() -> None:
     assert new_nodes
     assert len(new_nodes) <= 24
     assert all(
-        digest.split(":", 1)[1] + ".json" in path
+        path == event_ledger_node_path(digest)
         for digest in new_nodes
-        for path in [EVENT_LEDGER_NODE_PATH_PREFIX + digest.split(":", 1)[1] + ".json"]
+        for path in [event_ledger_node_path(digest)]
     )
     # Only path-copied immutable blobs are added to the next commit.
     for digest, raw in new_nodes.items():
-        port.files[EVENT_LEDGER_NODE_PATH_PREFIX + digest.split(":", 1)[1] + ".json"] = raw
+        port.files[event_ledger_node_path(digest)] = raw
 
     new_descriptor = pair.root_descriptor()
     reloaded = EventLedgerIndexPair.from_root_descriptor(port, "d" * 40, new_descriptor)
@@ -330,7 +336,7 @@ def test_event_record_path_is_digest_addressed() -> None:
 
     digest = event_sha(123)
     path = event_record_path(digest)
-    assert path == EVENT_RECORD_PATH_PREFIX + digest.split(":", 1)[1] + ".json"
+    assert path == EVENT_RECORD_PATH_PREFIX + digest.split(":", 1)[1][:2] + "/" + digest.split(":", 1)[1][2:] + ".json"
     assert path.startswith("memory/v1/ledger/v2/event-records/sha256/")
     with pytest.raises(EventLedgerIndexError):
         event_record_path("../unsafe")
@@ -380,6 +386,7 @@ class AtomicEventLedgerPort:
         self.commit_count = 0
         self.commits: list[dict[str, object]] = []
         self.read_calls: list[tuple[str, str]] = []
+        self.path_scan_calls: list[tuple[str, str]] = []
 
     def branch_head(self, branch: str = MEMORY_BRANCH) -> str:
         if branch != MEMORY_BRANCH:
@@ -389,6 +396,15 @@ class AtomicEventLedgerPort:
     def read_file(self, commit_sha: str, path: str) -> bytes | None:
         self.read_calls.append((commit_sha, path))
         return self.snapshots.get(commit_sha, {}).get(path)
+
+    def iter_paths(self, commit_sha: str, prefix: str):
+        self.path_scan_calls.append((commit_sha, prefix))
+        snapshot = self.snapshots.get(commit_sha)
+        if snapshot is None:
+            raise ValueError("unknown immutable commit")
+        for path in sorted(snapshot):
+            if path.startswith(prefix):
+                yield path
 
     def commit_files(
         self,
@@ -478,7 +494,7 @@ def test_prepare_event_ledger_commit_bundles_all_blobs_under_fixed_namespaces() 
     assert plan.event_sha256 == expected_event_sha
     assert plan.expected_head_sha == "a" * 40
     assert plan.updates[event_record_path(expected_event_sha)] == event_bytes
-    assert plan.updates[EVENT_OBJECT_PATH_PREFIX + payload_sha.split(":", 1)[1] + ".json"] == payload
+    assert plan.updates[event_payload_object_path(payload_sha)] == payload
     assert plan.updates[chunk_path] == chunk
     assert EVENT_LEDGER_HEAD_PATH in plan.updates
     assert event_ledger_root_path(plan.root_sha256) in plan.updates
@@ -631,7 +647,7 @@ def test_synthetic_atomic_commit_rejects_stale_head_then_rebuilds_and_retries() 
     assert EVENT_LEDGER_HEAD_PATH in first_commit_updates
     assert event_record_path(event1_sha) in first_commit_updates
     assert (
-        EVENT_OBJECT_PATH_PREFIX + content_digest(payload1).split(":", 1)[1] + ".json"
+        event_payload_object_path(content_digest(payload1))
     ) in first_commit_updates
     final_pair = load_pair_from_atomic_port(port)
     assert final_pair.validate() == 2
@@ -684,13 +700,23 @@ def test_streaming_event_ledger_auditor_reads_exact_commit_in_bounded_pages() ->
     exact_head = port.head
     port.read_calls.clear()
 
-    result = audit_event_ledger_stream(port, exact_head, page_size=2)
+    result = audit_event_ledger_stream(
+        port,
+        exact_head,
+        page_size=2,
+        scan_orphan_event_records=True,
+    )
 
     assert result.commit_sha == exact_head
     assert result.event_count == 7
     assert result.page_count == 4
     assert last_event_bytes is not None
     assert result.last_event_sha256 == content_digest(last_event_bytes)
+    assert result.event_record_file_count == 7
+    assert result.orphan_event_record_count == 0
+    assert port.path_scan_calls == [
+        (exact_head, "memory/v1/ledger/v2/event-records/sha256/")
+    ]
     assert port.read_calls
     assert {commit for commit, _path in port.read_calls} == {exact_head}
     # Pages of two events: the ordered index is fetched for four separate pages.
@@ -718,7 +744,7 @@ def test_streaming_event_ledger_auditor_rejects_missing_corrupt_event_and_payloa
     # Restore the exact event and corrupt the content-addressed payload object.
     port.snapshots[exact_head][event_path] = event_bytes
     event = json.loads(event_bytes)
-    payload_path = EVENT_OBJECT_PATH_PREFIX + event["payload_sha256"].split(":", 1)[1] + ".json"
+    payload_path = event_payload_object_path(event["payload_sha256"])
     port.snapshots[exact_head][payload_path] = b'{"tampered":true}'
     with pytest.raises(EventLedgerStreamAuditError, match="payload object digest mismatch"):
         audit_event_ledger_stream(port, exact_head, page_size=1)
@@ -750,10 +776,10 @@ def test_streaming_event_ledger_auditor_rejects_broken_previous_event_chain() ->
     files[event_record_path(event1_sha)] = event1
     files[event_record_path(event2_sha)] = event2
     files[
-        EVENT_OBJECT_PATH_PREFIX + content_digest(event1_payload).split(":", 1)[1] + ".json"
+        event_payload_object_path(content_digest(event1_payload))
     ] = event1_payload
     files[
-        EVENT_OBJECT_PATH_PREFIX + content_digest(event2_payload).split(":", 1)[1] + ".json"
+        event_payload_object_path(content_digest(event2_payload))
     ] = event2_payload
     files[EVENT_LEDGER_HEAD_PATH] = canonical_json_bytes(
         {
@@ -817,7 +843,63 @@ def test_streaming_event_ledger_auditor_rejects_oversized_head_and_payload_blobs
     _commit, event_bytes = append_synthetic_event(port, 1)
     exact_head = port.head
     event = json.loads(event_bytes)
-    payload_path = EVENT_OBJECT_PATH_PREFIX + event["payload_sha256"].split(":", 1)[1] + ".json"
+    payload_path = event_payload_object_path(event["payload_sha256"])
     port.snapshots[exact_head][payload_path] = b"x" * (MAX_BLOB_BYTES + 1)
     with pytest.raises(EventLedgerStreamAuditError, match="payload object exceeds"):
         audit_event_ledger_stream(port, exact_head, page_size=1)
+
+
+
+def test_streaming_event_ledger_auditor_detects_orphan_event_record_files() -> None:
+    from sfra_memory.event_ledger import audit_event_ledger_stream
+
+    port, _root = make_empty_atomic_ledger_port()
+    _commit, event_bytes = append_synthetic_event(port, 1)
+    exact_head = port.head
+
+    orphan_payload = event_payload(777)
+    orphan_bytes = event_record(
+        "orphan-event-777",
+        777,
+        content_digest(orphan_payload),
+        content_digest(event_bytes),
+    )
+    orphan_sha = content_digest(orphan_bytes)
+    port.snapshots[exact_head][event_record_path(orphan_sha)] = orphan_bytes
+
+    with pytest.raises(EventLedgerStreamAuditError, match="1 unindexed orphan"):
+        audit_event_ledger_stream(
+            port,
+            exact_head,
+            page_size=1,
+            scan_orphan_event_records=True,
+        )
+
+
+def test_empty_stream_audit_can_scan_event_record_directory() -> None:
+    from sfra_memory.event_ledger import audit_event_ledger_stream
+
+    port, _root = make_empty_atomic_ledger_port()
+    result = audit_event_ledger_stream(
+        port,
+        port.head,
+        page_size=1,
+        scan_orphan_event_records=True,
+    )
+    assert result.event_count == 0
+    assert result.page_count == 0
+    assert result.event_record_file_count == 0
+    assert result.orphan_event_record_count == 0
+
+
+def test_v2_content_addressed_paths_are_sharded_by_first_two_hex_digits() -> None:
+    from sfra_memory.event_ledger import (
+        event_ledger_node_path,
+        event_payload_object_path,
+    )
+
+    digest = "sha256:ab" + "c" * 62
+    assert event_record_path(digest) == EVENT_RECORD_PATH_PREFIX + "ab/" + "c" * 62 + ".json"
+    assert event_ledger_root_path(digest) == "memory/v1/ledger/v2/index-roots/sha256/ab/" + "c" * 62 + ".json"
+    assert event_ledger_node_path(digest) == EVENT_LEDGER_NODE_PATH_PREFIX + "ab/" + "c" * 62 + ".json"
+    assert event_payload_object_path(digest) == EVENT_OBJECT_PATH_PREFIX + "ab/" + "c" * 62 + ".json"
