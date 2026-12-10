@@ -6,6 +6,15 @@ from urllib.parse import urlparse
 
 import pytest
 
+from sfra_memory.canonical import canonical_json_bytes, content_digest
+from sfra_memory.event_ledger import (
+    EVENT_LEDGER_HEAD_PATH,
+    EventLedgerIndexPair,
+    audit_event_ledger_stream,
+    build_event_ledger_indexes,
+    event_record_path,
+    prepare_event_ledger_commit,
+)
 from sfra_memory.github_gitdata import BranchConflict, GitDataError, GitHubGitDataPort
 
 
@@ -28,6 +37,8 @@ class FakeGitHubApi:
         self.branch_head = "1" * 40
         self.initial_tree = "2" * 40
         self.trees = {self.initial_tree: {}}
+        self.subtrees = {}
+        self.subtree_ids = {}
         self.commits = {self.branch_head: {"tree": self.initial_tree, "parent": None}}
         self.blobs = {}
         self.modes = {}
@@ -38,6 +49,37 @@ class FakeGitHubApi:
     def _sha(self):
         self.counter += 1
         return f"{self.counter:040x}"
+
+    def _direct_tree_entries(self, tree_sha, path_map):
+        files = {}
+        child_maps = {}
+        for path, blob_sha in sorted(path_map.items()):
+            name, separator, remainder = path.partition("/")
+            if not separator:
+                files[name] = {
+                    "path": name,
+                    "mode": self.modes.get(path, "100644"),
+                    "type": "blob",
+                    "sha": blob_sha,
+                }
+            else:
+                child_maps.setdefault(name, {})[remainder] = blob_sha
+
+        entries = list(files.values())
+        for name, child_map in sorted(child_maps.items()):
+            cache_key = (tree_sha, name)
+            subtree_sha = self.subtree_ids.get(cache_key)
+            if subtree_sha is None:
+                subtree_sha = self._sha()
+                self.subtree_ids[cache_key] = subtree_sha
+                self.subtrees[subtree_sha] = child_map
+            entries.append({
+                "path": name,
+                "mode": "040000",
+                "type": "tree",
+                "sha": subtree_sha,
+            })
+        return sorted(entries, key=lambda item: item["path"])
 
     def urlopen(self, request, timeout):
         parsed = urlparse(request.full_url)
@@ -57,10 +99,19 @@ class FakeGitHubApi:
 
         if method == "GET" and "/git/trees/" in route:
             tree_sha = route.rsplit("/", 1)[1]
-            items = [
-                {"path": path, "mode": self.modes.get(path, "100644"), "type": "blob", "sha": blob_sha}
-                for path, blob_sha in sorted(self.trees[tree_sha].items())
-            ]
+            if tree_sha in self.trees:
+                path_map = self.trees[tree_sha]
+            elif tree_sha in self.subtrees:
+                path_map = self.subtrees[tree_sha]
+            else:
+                raise AssertionError(f"unknown synthetic tree {tree_sha}")
+            if parsed.query == "recursive=1":
+                items = [
+                    {"path": path, "mode": self.modes.get(path, "100644"), "type": "blob", "sha": blob_sha}
+                    for path, blob_sha in sorted(path_map.items())
+                ]
+            else:
+                items = self._direct_tree_entries(tree_sha, path_map)
             return FakeResponse({"truncated": False, "tree": items})
 
         if method == "GET" and "/git/blobs/" in route:
@@ -649,3 +700,109 @@ def test_gitdata_iter_paths_rejects_repeated_or_unsafe_prefix_separators(monkeyp
     for prefix in ("memory/v1//", "memory/v1//events/", "memory/v1/../"):
         with pytest.raises(ValueError):
             list(port.iter_paths(fake.branch_head, prefix))
+
+
+
+def test_event_ledger_end_to_end_uses_real_gitdata_adapter_and_streaming_orphan_audit(monkeypatch):
+    from sfra_memory.event_ledger import (
+        EVENT_LEDGER_HEAD_PATH,
+        event_ledger_root_path,
+    )
+
+    fake = FakeGitHubApi()
+    port = make_port(monkeypatch, fake)
+    initial_head = port.branch_head()
+
+    empty_pair, empty_root = build_event_ledger_indexes([])
+    empty_root_sha = content_digest(empty_root)
+    empty_head = canonical_json_bytes(
+        {
+            "format": "sfra.memory.event-ledger-head.v2",
+            "schema_version": 2,
+            "sequence": 0,
+            "event_count": 0,
+            "event_id_key": None,
+            "event_sha256": None,
+            "previous_event_sha256": None,
+            "root_path": event_ledger_root_path(empty_root_sha),
+            "root_sha256": empty_root_sha,
+        }
+    )
+    initial_updates = empty_pair.pending_updates()
+    initial_updates[EVENT_LEDGER_HEAD_PATH] = empty_head
+    snapshot_head = port.commit_files(
+        initial_updates,
+        expected_head=initial_head,
+        message="Synthetic event-ledger v2 bootstrap",
+    )
+
+    observed_head = port.read_file(snapshot_head, EVENT_LEDGER_HEAD_PATH)
+    assert observed_head == empty_head
+    root_doc = port.read_file(snapshot_head, event_ledger_root_path(empty_root_sha))
+    assert root_doc == empty_root
+    loaded = EventLedgerIndexPair.from_root_descriptor(port, snapshot_head, root_doc)
+
+    payload = canonical_json_bytes(
+        {
+            "format": "synthetic.event-payload.v1",
+            "schema_version": 1,
+            "record_key": "adapter-e2e",
+            "value": "roundtrip through actual GitDataPort",
+        }
+    )
+    event_bytes = canonical_json_bytes(
+        {
+            "format": "sfra.memory.event.v1",
+            "schema_version": 1,
+            "event_id": "adapter-e2e-event",
+            "sequence": 1,
+            "event_type": "interaction_record_added",
+            "created_at": "2026-12-10T14:00:00Z",
+            "actor": {"actor_type": "assistant", "actor_id": "synthetic-runner"},
+            "target": {"target_type": "interaction_record", "target_id": "adapter-e2e"},
+            "payload_sha256": content_digest(payload),
+            "previous_event_sha256": None,
+            "metadata": {"record_kind": "interaction_record"},
+        }
+    )
+    plan = prepare_event_ledger_commit(
+        loaded,
+        expected_head_sha=snapshot_head,
+        event_bytes=event_bytes,
+        payload_object_bytes=payload,
+    )
+    assert plan is not None
+
+    event_head = port.commit_files(
+        plan.updates,
+        expected_head=plan.expected_head_sha,
+        message=plan.message,
+    )
+    assert fake.branch_head == event_head
+    assert port.read_file(event_head, EVENT_LEDGER_HEAD_PATH) == plan.updates[EVENT_LEDGER_HEAD_PATH]
+    assert port.read_file(event_head, event_record_path(plan.event_sha256)) == event_bytes
+
+    result = audit_event_ledger_stream(
+        port,
+        event_head,
+        page_size=1,
+        scan_orphan_event_records=True,
+    )
+    assert result.commit_sha == event_head
+    assert result.event_count == 1
+    assert result.page_count == 1
+    assert result.last_event_sha256 == plan.event_sha256
+    assert result.event_record_file_count == 1
+    assert result.orphan_event_record_count == 0
+
+    # The actual adapter used one immutable commit for every atomic bundle and
+    # never used force updates. The iterator walked nested sharded directories.
+    patches = [call for call in fake.calls if call[0] == "PATCH"]
+    assert len(patches) == 2
+    assert all(json.loads(call[3])["force"] is False for call in patches)
+    direct_tree_reads = [
+        call for call in fake.calls
+        if call[0] == "GET" and "/git/trees/" in call[1] and not call[2]
+    ]
+    assert direct_tree_reads
+    assert fake.branch_head == event_head
