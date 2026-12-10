@@ -379,6 +379,8 @@ class EventLedgerIndexPair:
             expected_commit_sha=self.commit_sha,
             expected_root_sha=self.root_sha,
         )
+        if start > self.event_count:
+            raise EventLedgerIndexError("event-ledger cursor sequence is outside the persisted snapshot")
         items = self.page(start, limit)
         next_sequence = start + len(items)
         next_cursor = self.cursor(next_sequence) if next_sequence < self.event_count else None
