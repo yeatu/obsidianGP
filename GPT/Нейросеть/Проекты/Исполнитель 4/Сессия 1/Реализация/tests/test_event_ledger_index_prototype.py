@@ -189,7 +189,13 @@ def test_event_ledger_root_roundtrip_reads_only_exact_snapshot_nodes() -> None:
     assert page["items"] == loaded.page(40, 7)
     assert page["next_cursor"] is not None
     assert {commit for commit, _path in port.calls} == {"a" * 40}
-    assert all(path.startswith(EVENT_LEDGER_NODE_PATH_PREFIX) for _commit, path in port.calls)
+    node_paths = [path for _commit, path in port.calls]
+    assert all(path.startswith(EVENT_LEDGER_NODE_PATH_PREFIX) for path in node_paths)
+    for node_path in node_paths:
+        shard_and_name = node_path[len(EVENT_LEDGER_NODE_PATH_PREFIX):].split("/")
+        assert len(shard_and_name) == 2
+        assert len(shard_and_name[0]) == 2
+        assert len(shard_and_name[1]) == 67  # 62 digest hex characters plus ".json"
 
     with pytest.raises(CatalogueIndexError):
         # Cursor from an immutable snapshot is not valid against another commit.
