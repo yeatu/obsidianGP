@@ -125,7 +125,12 @@ class MemoryStore:
 
     def _schema_validate(self, head: str, schema_name: str, record: dict[str, Any]) -> None:
         path = f"{MEMORY_ROOT}schemas/{schema_name}"
-        raw_schema = self.port.read_file(head, path)
+        streaming_reader = getattr(self.port, "read_file_streaming", None)
+        raw_schema = (
+            streaming_reader(head, path)
+            if callable(streaming_reader)
+            else self.port.read_file(head, path)
+        )
         if raw_schema is None:
             raise MemorySchemaError(f"required schema is missing: {schema_name}")
         schema = self._json_object(raw_schema, schema_name)
