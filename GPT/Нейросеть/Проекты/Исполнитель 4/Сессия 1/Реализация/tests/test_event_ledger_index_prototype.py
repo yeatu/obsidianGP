@@ -1136,6 +1136,24 @@ def test_event_writer_rejects_wrong_combined_chunk_manifest_digest() -> None:
 
 
 
+def test_streaming_event_audit_rejects_record_payload_identity_mismatch():
+    port, _root = make_empty_atomic_ledger_port()
+    bad_record = {
+        "format": "sfra.interaction-record.v1",
+        "schema_version": 1,
+        "interaction_id": "different-target",
+        "entries": [],
+    }
+    append_synthetic_payload_event(
+        port,
+        number=1,
+        record_kind="interaction_record",
+        payload_record=bad_record,
+    )
+    with pytest.raises(EventLedgerStreamAuditError, match="logical identity"):
+        audit_event_ledger_stream(port, port.head, page_size=1)
+
+
 def candidate_taxonomy_schema() -> dict[str, object]:
     return {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -1152,7 +1170,7 @@ def candidate_taxonomy_schema() -> dict[str, object]:
             "created_at": {"type": "string", "format": "date-time"},
             "parent_taxonomy": {"type": ["object", "null"]},
             "description": {"type": "string"},
-            "review": {"type": "object"},
+            "review": {"type": ["object", "null"]},
             "facets": {"type": "array"},
         },
     }
