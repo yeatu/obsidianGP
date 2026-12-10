@@ -21,9 +21,9 @@ All three trees share node bounds. A path-copy append plans the three replacemen
 - Immutable event JSON records: `memory/v1/ledger/v2/event-records/sha256/<first-two-hex>/<remaining-62-hex>.json`
 - Event payload objects: `memory/v1/ledger/v2/event-objects/sha256/<first-two-hex>/<remaining-62-hex>.json`
 
-All four v2 namespaces use the first two digest hex characters as a 256-way directory shard. The remaining 62 hex characters are the filename. This prevents a single flat `sha256/` directory from accumulating every event, payload object, root descriptor or index node. The existing v1 object layout and existing v1 catalogue node paths are unchanged.
+The four event-ledger object namespaces use the first two digest hex characters as a 256-way directory shard. The payload chunk reference tree shares the same immutable B+ node namespace. The remaining 62 hex characters are the filename. This prevents a single flat `sha256/` directory from accumulating every event, payload object, root descriptor or index node. The existing v1 object layout and existing v1 catalogue node paths are unchanged.
 
-The bounded root descriptor carries the three roots, entry count, tree version, ordering semantics, domain-separated key semantics, the content-addressed event-record layout, page maximum and leaf/fan-out parameters. It is read at one exact memory commit. Index nodes are fetched from that same commit only.
+The bounded root descriptor carries four roots: ordered sequence, event ID, event digest and payload chunk references. It includes event count, unique chunk-reference count, tree version, ordering semantics, domain-separated key semantics, the content-addressed event-record layout, page maximum and leaf/fan-out parameters. It is read at one exact memory commit. Index nodes are fetched from that same commit only.
 
 `EventLedgerIndexPair.pending_updates()` returns only newly created reachable node blobs plus the new root descriptor. A future writer must write the immutable event JSON at its event-digest path and merge it with these updates, the ledger head and catalogue pointer, then commit the complete update set with the same expected-head non-force fast-forward operation. The helper itself performs no network calls and makes no writes.
 
@@ -94,7 +94,7 @@ Synthetic tests cover multiple bounded pages, exact-commit-only reads, empty led
 
 ## Sharded v2 content-addressed paths
 
-The v2 reader passes an explicit sharding flag to the shared B+ tree primitive. At read time it resolves a digest such as `sha256:ab...` to `<prefix>/ab/<remaining-62>.json`. The unsharded default remains unchanged for existing catalogue/v1 callers. The test fixture persists and reopens all three event-ledger trees using the sharded paths, so a successful in-memory build alone cannot mask a reader/writer path mismatch.
+The v2 reader passes an explicit sharding flag to the shared B+ tree primitive. At read time it resolves a digest such as `sha256:ab...` to `<prefix>/ab/<remaining-62>.json`. The unsharded default remains unchanged for existing catalogue/v1 callers. The test fixture persists and reopens all four event-ledger trees using the sharded paths, so a successful in-memory build alone cannot mask a reader/writer path mismatch.
 
 The orphan scan recursively walks the event-record prefix, accepts only a two-hex shard directory plus a 62-hex JSON filename, reconstructs the full digest and checks membership in the event-digest tree. It reports an unindexed event-record file as an orphan. It also compares the number of indexed event files with the declared event count. It does not treat old content-addressed B+ nodes as orphan files: historical nodes may be referenced by earlier ledger roots, and root-history reachability needs its own explicit contract.
 
@@ -120,7 +120,26 @@ For events whose metadata identifies `interaction_record` or `computation_artifa
 
 The audit reports `payload_chunks_verified`. Inline interaction records must contain an `entries` array and do not add a chunk count. Computation artifacts require a payload manifest.
 
-**Not yet claimed:** discovery of orphan chunk files. Referenced chunks are verified, but this prototype does not yet have a scalable chunk-membership index with which to prove that every file under the two chunk namespaces is referenced. The current flat expected-path set from v1 Auditor is intentionally not copied into the v2 streaming path. Orphan-chunk reconciliation remains a separate index-design task.
+**Orphan chunk coverage:** the optional fourth-root reconciliation described below checks actual files against the chunk-reference index without a global set. It remains bounded by the current flat chunk-directory direct-entry limit.
 
 
 The streaming audit validates event-to-record kind, schema format/version and logical target identity for Knowledge, Interaction, Computation Artifact and Facet Assignment records. It verifies chunk manifests for Interaction/Artifact records. Taxonomy proposal/activation event replay is explicitly rejected as unsupported by this prototype rather than treated as a generic object; taxonomy chronology remains a separate open requirement.
+
+
+## Fourth B+ index: payload chunk references
+
+The event-ledger root descriptor includes an independent `payload_chunk_root`, `payload_chunk_count` and key-contract identifier. It is a SHA-to-SHA mapping B+ tree whose key is:
+
+`sha256(EVENT_CHUNK_REF_DOMAIN || namespace || NUL || chunk_sha256)`
+
+and whose value is the content digest itself. The namespace is either `interactions` or `artifacts`; therefore identical bytes referenced in both namespaces produce two distinct keys. Repeated references to the same namespace/digest are deduplicated.
+
+The event append path updates the sequence, event-ID, event-digest and chunk-reference roots in one coordinated in-memory transaction. A new chunk reference is accepted only when its exact content-addressed chunk blob is included in the same atomic commit plan. If the reference already exists in the pinned snapshot, the planner rereads and rechecks that chunk at the exact commit before reuse. The immutable HEAD/root pointer, four sets of newly reachable B+ nodes, event JSON, payload object and new chunk blobs are returned in one update map.
+
+## Orphan payload chunk reconciliation
+
+`audit_event_ledger_stream(..., scan_orphan_payload_chunks=True)` streams both `memory/v1/interactions/chunks/` and `memory/v1/artifacts/chunks/` using the exact-commit Git tree iterator. For each actual file it verifies the digest encoded in the filename against the file bytes, builds the namespaced key, and does one B+ membership lookup. It keeps only counters and a single file at a time; no global path or membership set is materialized.
+
+The scan fails on any unindexed chunk file. It also compares the count of indexed files with the fourth root's `payload_chunk_count`, detecting stale references whose files are missing. The per-record manifest pass separately checks that each referenced chunk's digest, part size and aggregate payload digest match. The result reports `payload_chunk_file_count` and `orphan_payload_chunk_file_count`.
+
+**Resource boundary:** the current Store chunk paths remain the existing flat `chunks/<64-hex>.bin` layout. Store's current chunk-count ceiling is 50,000, below the Git tree iterator's 250,000 direct-entry ceiling. A single chunk directory above the direct-entry limit still fails closed and would require a separately versioned sharded chunk-path layout. Historical B+ nodes/root reachability and taxonomy event chronology remain outside this prototype.

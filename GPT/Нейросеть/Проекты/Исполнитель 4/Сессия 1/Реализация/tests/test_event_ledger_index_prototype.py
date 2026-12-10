@@ -50,7 +50,7 @@ class LedgerPort(CatalogueIndexReadPort):
 
 def persist_all_nodes(pair: EventLedgerIndexPair) -> dict[str, bytes]:
     result: dict[str, bytes] = {}
-    for tree in (pair.ordered, pair.event_ids, pair.event_digests):
+    for tree in (pair.ordered, pair.event_ids, pair.event_digests, pair.payload_chunks):
         for digest, raw in tree.nodes.items():
             result[event_ledger_node_path(digest)] = raw
     return result
@@ -93,7 +93,8 @@ def test_event_ledger_append_is_atomic_idempotent_and_preserves_order() -> None:
     ordered = PersistentBPlusTree("ordered", leaf_capacity=4, fanout=3)
     event_ids = PersistentBPlusTree("mapping", leaf_capacity=4, fanout=3)
     event_digests = PersistentBPlusTree("mapping", leaf_capacity=4, fanout=3)
-    pair = EventLedgerIndexPair(ordered, event_ids, event_digests)
+    payload_chunks = PersistentBPlusTree("mapping", leaf_capacity=4, fanout=3)
+    pair = EventLedgerIndexPair(ordered, event_ids, event_digests, payload_chunks)
 
     rows = [(synthetic_id(i), event_sha(i + 1)) for i in range(40)]
     for event_id, digest in rows:
@@ -119,50 +120,68 @@ def test_event_ledger_rolls_back_all_roots_if_second_mapping_fails(monkeypatch) 
     ordered = PersistentBPlusTree("ordered", leaf_capacity=2, fanout=3)
     event_ids = PersistentBPlusTree("mapping", leaf_capacity=2, fanout=3)
     event_digests = PersistentBPlusTree("mapping", leaf_capacity=2, fanout=3)
-    pair = EventLedgerIndexPair(ordered, event_ids, event_digests)
+    payload_chunks = PersistentBPlusTree("mapping", leaf_capacity=2, fanout=3)
+    pair = EventLedgerIndexPair(ordered, event_ids, event_digests, payload_chunks)
     for i in range(8):
         pair.append(synthetic_id(i), event_sha(i + 1))
 
-    root_refs = (ordered.root, event_ids.root, event_digests.root)
-    node_sets = (set(ordered.nodes), set(event_ids.nodes), set(event_digests.nodes))
+    root_refs = (ordered.root, event_ids.root, event_digests.root, payload_chunks.root)
+    node_sets = (
+        set(ordered.nodes),
+        set(event_ids.nodes),
+        set(event_digests.nodes),
+        set(payload_chunks.nodes),
+    )
     created_sets = (
         set(ordered.created_nodes),
         set(event_ids.created_nodes),
         set(event_digests.created_nodes),
+        set(payload_chunks.created_nodes),
     )
 
     def fail_second_index(*_args, **_kwargs):
         raise CatalogueIndexError("injected event-ID index failure")
 
-    monkeypatch.setattr(event_ids, "_planned_root", fail_second_index)
+    monkeypatch.setattr(event_ids, "_insert", fail_second_index)
     with pytest.raises(CatalogueIndexError, match="injected event-ID index failure"):
         pair.append("event-rollback", event_sha(1000))
 
-    assert (ordered.root, event_ids.root, event_digests.root) == root_refs
-    assert (set(ordered.nodes), set(event_ids.nodes), set(event_digests.nodes)) == node_sets
+    assert (ordered.root, event_ids.root, event_digests.root, payload_chunks.root) == root_refs
+    assert (
+        set(ordered.nodes),
+        set(event_ids.nodes),
+        set(event_digests.nodes),
+        set(payload_chunks.nodes),
+    ) == node_sets
     assert (
         set(ordered.created_nodes),
         set(event_ids.created_nodes),
         set(event_digests.created_nodes),
+        set(payload_chunks.created_nodes),
     ) == created_sets
-    assert all(tree._transaction_created is None for tree in (ordered, event_ids, event_digests))
+    assert all(
+        tree._transaction_created is None
+        for tree in (ordered, event_ids, event_digests, payload_chunks)
+    )
 
 
 def test_event_ledger_keeps_a_preexisting_transaction_owned_by_its_caller() -> None:
     ordered = PersistentBPlusTree("ordered")
     event_ids = PersistentBPlusTree("mapping")
     event_digests = PersistentBPlusTree("mapping")
-    pair = EventLedgerIndexPair(ordered, event_ids, event_digests)
+    payload_chunks = PersistentBPlusTree("mapping")
+    pair = EventLedgerIndexPair(ordered, event_ids, event_digests, payload_chunks)
     event_ids._begin_transaction()
-    roots = (ordered.root, event_ids.root, event_digests.root)
+    roots = (ordered.root, event_ids.root, event_digests.root, payload_chunks.root)
 
     with pytest.raises(CatalogueIndexError, match="nested index mutation"):
         pair.append("event-while-busy", event_sha(1))
 
-    assert (ordered.root, event_ids.root, event_digests.root) == roots
+    assert (ordered.root, event_ids.root, event_digests.root, payload_chunks.root) == roots
     assert ordered._transaction_created is None
     assert event_ids._transaction_created == []
     assert event_digests._transaction_created is None
+    assert payload_chunks._transaction_created is None
     event_ids._finish_transaction()
 
 
@@ -298,7 +317,8 @@ def test_million_event_ledger_fixture_has_bounded_three_root_storage() -> None:
         leaf_capacity=1024,
         fanout=128,
     )
-    pair = EventLedgerIndexPair(ordered, event_ids, event_digests)
+    payload_chunks = PersistentBPlusTree.bulk_load("mapping", (), leaf_capacity=1024, fanout=128)
+    pair = EventLedgerIndexPair(ordered, event_ids, event_digests, payload_chunks)
     root = pair.root_descriptor()
 
     assert pair.event_count == count
@@ -479,15 +499,37 @@ def load_pair_from_atomic_port(port: AtomicEventLedgerPort) -> EventLedgerIndexP
 def test_prepare_event_ledger_commit_bundles_all_blobs_under_fixed_namespaces() -> None:
     port, root_bytes = make_empty_atomic_ledger_port()
     pair = EventLedgerIndexPair.from_root_descriptor(port, port.head, root_bytes)
-    payload = event_payload(1)
-    payload_sha = content_digest(payload)
-    event_bytes = event_record(synthetic_id(1), 1, payload_sha, None)
-    chunk = b"synthetic transcript chunk"
+    transcript = canonical_json_bytes(
+        [{
+            "entry_id": "chunked-turn",
+            "entry_type": "message",
+            "created_at": "2026-12-10T00:00:00Z",
+            "speaker_id": "owner",
+            "content": "synthetic transcript chunk",
+            "content_format": "plain_text",
+        }]
+    )
+    payload_record = json.loads(event_payload(1))
+    transcript_digest = content_digest(transcript)
     chunk_path = (
         "memory/v1/interactions/chunks/"
-        + content_digest(chunk).split(":", 1)[1]
+        + transcript_digest.split(":", 1)[1]
         + ".bin"
     )
+    payload_record["transcript_payload"] = {
+        "media_type": "application/vnd.sfra.interaction-entries+json",
+        "sha256": transcript_digest,
+        "byte_size": len(transcript),
+        "parts": [{
+            "path": chunk_path,
+            "sha256": transcript_digest,
+            "byte_size": len(transcript),
+        }],
+    }
+    payload = canonical_json_bytes(payload_record)
+    payload_sha = content_digest(payload)
+    event_bytes = event_record(synthetic_id(1), 1, payload_sha, None)
+    chunk = transcript
 
     plan = prepare_event_ledger_commit(
         pair,
@@ -504,6 +546,7 @@ def test_prepare_event_ledger_commit_bundles_all_blobs_under_fixed_namespaces() 
     assert plan.updates[event_record_path(expected_event_sha)] == event_bytes
     assert plan.updates[event_payload_object_path(payload_sha)] == payload
     assert plan.updates[chunk_path] == chunk
+    assert pair.payload_chunk_count == 1
     assert EVENT_LEDGER_HEAD_PATH in plan.updates
     assert event_ledger_root_path(plan.root_sha256) in plan.updates
     assert any(path.startswith(EVENT_LEDGER_NODE_PATH_PREFIX) for path in plan.updates)
@@ -527,6 +570,8 @@ def test_prepare_event_ledger_commit_bundles_all_blobs_under_fixed_namespaces() 
     )
     persisted_pair = load_pair_from_atomic_port(port)
     assert persisted_pair.commit_sha == commit_sha
+    assert persisted_pair.payload_chunk_count == 1
+    persisted_pair.verify_payload_chunk("interactions", transcript_digest)
     assert prepare_event_ledger_commit(
         persisted_pair,
         expected_head_sha=commit_sha,
@@ -534,6 +579,15 @@ def test_prepare_event_ledger_commit_bundles_all_blobs_under_fixed_namespaces() 
         payload_object_bytes=payload,
     ) is None
     assert len(port.commits) == 1
+    chunk_audit = audit_event_ledger_stream(
+        port,
+        commit_sha,
+        page_size=1,
+        scan_orphan_payload_chunks=True,
+    )
+    assert chunk_audit.payload_chunks_verified == 1
+    assert chunk_audit.payload_chunk_file_count == 1
+    assert chunk_audit.orphan_payload_chunk_file_count == 0
 
 
 def test_prepare_event_ledger_commit_rejects_wrong_sequence_previous_hash_and_payload() -> None:
@@ -920,9 +974,12 @@ def append_synthetic_payload_event(
     number: int,
     record_kind: str,
     payload_record: dict[str, object],
-    chunk_path: str,
-    chunk_bytes: bytes,
+    chunk_path: str | None = None,
+    chunk_bytes: bytes | None = None,
 ) -> str:
+    if (chunk_path is None) != (chunk_bytes is None):
+        raise AssertionError("chunk path and bytes must be supplied together")
+    additional_blobs = {} if chunk_path is None else {chunk_path: chunk_bytes}
     pair = load_pair_from_atomic_port(port)
     previous_sha = pair.ordered.get(pair.event_count - 1) if pair.event_count else None
     payload_object = canonical_json_bytes(payload_record)
@@ -943,7 +1000,7 @@ def append_synthetic_payload_event(
         expected_head_sha=port.head,
         event_bytes=event_bytes,
         payload_object_bytes=payload_object,
-        additional_blobs={chunk_path: chunk_bytes},
+        additional_blobs=additional_blobs,
     )
     assert plan is not None
     return port.commit_files(
@@ -1063,20 +1120,19 @@ def test_streaming_event_audit_rejects_missing_and_corrupt_payload_chunks() -> N
         audit_event_ledger_stream(port, exact_head, page_size=1)
 
 
-def test_streaming_event_audit_rejects_wrong_combined_chunk_manifest_digest() -> None:
+def test_event_writer_rejects_wrong_combined_chunk_manifest_digest() -> None:
     port, _root = make_empty_atomic_ledger_port()
     interaction, chunk_path, chunk_bytes = interaction_chunk_record(1)
     interaction["transcript_payload"]["sha256"] = event_sha(987)
-    append_synthetic_payload_event(
-        port,
-        number=1,
-        record_kind="interaction_record",
-        payload_record=interaction,
-        chunk_path=chunk_path,
-        chunk_bytes=chunk_bytes,
-    )
-    with pytest.raises(EventLedgerStreamAuditError, match="complete payload digest"):
-        audit_event_ledger_stream(port, port.head, page_size=1)
+    with pytest.raises(EventLedgerIndexError, match="aggregate manifest digest/size"):
+        append_synthetic_payload_event(
+            port,
+            number=1,
+            record_kind="interaction_record",
+            payload_record=interaction,
+            chunk_path=chunk_path,
+            chunk_bytes=chunk_bytes,
+        )
 
 
 def test_streaming_event_audit_rejects_payload_identity_and_unsupported_taxonomy_event() -> None:
@@ -1092,12 +1148,6 @@ def test_streaming_event_audit_rejects_payload_identity_and_unsupported_taxonomy
         number=1,
         record_kind="interaction_record",
         payload_record=bad_record,
-        chunk_path=(
-            "memory/v1/interactions/chunks/"
-            + content_digest(b"synthetic-unused-chunk").split(":", 1)[1]
-            + ".bin"
-        ),
-        chunk_bytes=b"synthetic-unused-chunk",
     )
     with pytest.raises(EventLedgerStreamAuditError, match="logical identity"):
         audit_event_ledger_stream(port, port.head, page_size=1)
@@ -1155,3 +1205,148 @@ def test_streaming_event_audit_rejects_payload_identity_and_unsupported_taxonomy
     )
     with pytest.raises(EventLedgerStreamAuditError, match="record_kind is missing or unsupported"):
         audit_event_ledger_stream(port, port.head, page_size=1)
+
+
+
+def test_payload_chunk_reference_index_is_namespaced_and_deduplicated() -> None:
+    digest = content_digest(b"identical bytes across namespaces")
+    pair, _root = build_event_ledger_indexes(
+        [],
+        payload_chunks=[
+            ("interactions", digest),
+            ("artifacts", digest),
+            ("interactions", digest),
+        ],
+    )
+    assert pair.payload_chunk_count == 2
+    pair.verify_payload_chunk("interactions", digest)
+    pair.verify_payload_chunk("artifacts", digest)
+    with pytest.raises(EventLedgerIndexError, match="does not match the manifest"):
+        pair.verify_payload_chunk("interactions", event_sha(990))
+
+
+def test_payload_chunk_reference_is_reused_at_the_exact_prior_commit() -> None:
+    port, _root = make_empty_atomic_ledger_port()
+    first_record, chunk_path, chunk_bytes = interaction_chunk_record(1)
+    append_synthetic_payload_event(
+        port,
+        number=1,
+        record_kind="interaction_record",
+        payload_record=first_record,
+        chunk_path=chunk_path,
+        chunk_bytes=chunk_bytes,
+    )
+    first_head = port.head
+
+    second_record = dict(first_record)
+    second_record["interaction_id"] = "interaction-2"
+    second_record["record_key"] = "payload-0002"
+    append_synthetic_payload_event(
+        port,
+        number=2,
+        record_kind="interaction_record",
+        payload_record=second_record,
+    )
+
+    assert (first_head, chunk_path) in port.read_calls
+    pair = load_pair_from_atomic_port(port)
+    assert pair.event_count == 2
+    assert pair.payload_chunk_count == 1
+    pair.verify_payload_chunk("interactions", content_digest(chunk_bytes))
+
+    report = audit_event_ledger_stream(
+        port,
+        port.head,
+        page_size=1,
+        scan_orphan_payload_chunks=True,
+    )
+    assert report.payload_chunks_verified == 2
+    assert report.payload_chunk_file_count == 1
+    assert report.orphan_payload_chunk_file_count == 0
+
+
+def test_payload_chunk_reference_append_rolls_back_fourth_root_with_event_roots(monkeypatch) -> None:
+    ordered = PersistentBPlusTree("ordered", leaf_capacity=2, fanout=3)
+    event_ids = PersistentBPlusTree("mapping", leaf_capacity=2, fanout=3)
+    event_digests = PersistentBPlusTree("mapping", leaf_capacity=2, fanout=3)
+    payload_chunks = PersistentBPlusTree("mapping", leaf_capacity=2, fanout=3)
+    pair = EventLedgerIndexPair(ordered, event_ids, event_digests, payload_chunks)
+
+    roots = (ordered.root, event_ids.root, event_digests.root, payload_chunks.root)
+    node_sets = (
+        set(ordered.nodes),
+        set(event_ids.nodes),
+        set(event_digests.nodes),
+        set(payload_chunks.nodes),
+    )
+    def fail_chunk_insert(*_args, **_kwargs):
+        raise CatalogueIndexError("injected chunk index failure")
+    monkeypatch.setattr(payload_chunks, "_insert", fail_chunk_insert)
+
+    with pytest.raises(CatalogueIndexError, match="injected chunk index failure"):
+        pair.append(
+            "event-with-chunk",
+            event_sha(991),
+            chunk_refs=[("interactions", event_sha(992))],
+        )
+
+    assert (ordered.root, event_ids.root, event_digests.root, payload_chunks.root) == roots
+    assert (
+        set(ordered.nodes),
+        set(event_ids.nodes),
+        set(event_digests.nodes),
+        set(payload_chunks.nodes),
+    ) == node_sets
+    assert all(
+        tree._transaction_created is None
+        for tree in (ordered, event_ids, event_digests, payload_chunks)
+    )
+
+
+def test_streaming_audit_detects_orphan_payload_chunk_files() -> None:
+    port, _root = make_empty_atomic_ledger_port()
+    interaction, chunk_path, chunk_bytes = interaction_chunk_record(1)
+    append_synthetic_payload_event(
+        port,
+        number=1,
+        record_kind="interaction_record",
+        payload_record=interaction,
+        chunk_path=chunk_path,
+        chunk_bytes=chunk_bytes,
+    )
+    exact_head = port.head
+    orphan_bytes = b"unreferenced synthetic chunk"
+    orphan_digest = content_digest(orphan_bytes).split(":", 1)[1]
+    orphan_path = f"memory/v1/artifacts/chunks/{orphan_digest}.bin"
+    port.snapshots[exact_head][orphan_path] = orphan_bytes
+
+    with pytest.raises(EventLedgerStreamAuditError, match="1 unindexed orphan"):
+        audit_event_ledger_stream(
+            port,
+            exact_head,
+            page_size=1,
+            scan_orphan_payload_chunks=True,
+        )
+
+
+def test_streaming_audit_detects_missing_indexed_payload_chunk_file() -> None:
+    port, _root = make_empty_atomic_ledger_port()
+    interaction, chunk_path, chunk_bytes = interaction_chunk_record(1)
+    append_synthetic_payload_event(
+        port,
+        number=1,
+        record_kind="interaction_record",
+        payload_record=interaction,
+        chunk_path=chunk_path,
+        chunk_bytes=chunk_bytes,
+    )
+    exact_head = port.head
+    del port.snapshots[exact_head][chunk_path]
+
+    with pytest.raises(EventLedgerStreamAuditError, match="integrity verification failed"):
+        audit_event_ledger_stream(
+            port,
+            exact_head,
+            page_size=1,
+            scan_orphan_payload_chunks=True,
+        )
