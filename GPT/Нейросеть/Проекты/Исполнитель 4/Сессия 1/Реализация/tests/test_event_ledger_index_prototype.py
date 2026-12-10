@@ -346,9 +346,11 @@ def test_event_record_path_is_digest_addressed() -> None:
 def event_payload(number: int) -> bytes:
     return canonical_json_bytes(
         {
-            "format": "synthetic.event-payload.v1",
+            "format": "sfra.interaction-record.v1",
             "schema_version": 1,
+            "interaction_id": f"interaction-{number}",
             "record_key": f"payload-{number:04d}",
+            "entries": [],
             "value": f"synthetic payload {number}",
         }
     )
@@ -359,6 +361,9 @@ def event_record(
     sequence: int,
     payload_sha: str,
     previous_event_sha: str | None,
+    *,
+    record_kind: str = "interaction_record",
+    event_type: str = "interaction_record_added",
 ) -> bytes:
     return canonical_json_bytes(
         {
@@ -366,13 +371,16 @@ def event_record(
             "schema_version": 1,
             "event_id": event_id,
             "sequence": sequence,
-            "event_type": "interaction_record_added",
+            "event_type": event_type,
             "created_at": "2026-12-10T00:00:00Z",
             "actor": {"actor_type": "assistant", "actor_id": "synthetic-runner"},
-            "target": {"target_type": "interaction_record", "target_id": f"interaction-{sequence}"},
+            "target": {
+                "target_type": "artifact" if record_kind == "computation_artifact" else "interaction",
+                "target_id": f"artifact-{sequence}" if record_kind == "computation_artifact" else f"interaction-{sequence}",
+            },
             "payload_sha256": payload_sha,
             "previous_event_sha256": previous_event_sha,
-            "metadata": {"record_kind": "interaction_record"},
+            "metadata": {"record_kind": record_kind},
         }
     )
 
@@ -903,3 +911,247 @@ def test_v2_content_addressed_paths_are_sharded_by_first_two_hex_digits() -> Non
     assert event_ledger_root_path(digest) == "memory/v1/ledger/v2/index-roots/sha256/ab/" + "c" * 62 + ".json"
     assert event_ledger_node_path(digest) == EVENT_LEDGER_NODE_PATH_PREFIX + "ab/" + "c" * 62 + ".json"
     assert event_payload_object_path(digest) == EVENT_OBJECT_PATH_PREFIX + "ab/" + "c" * 62 + ".json"
+
+
+
+def append_synthetic_payload_event(
+    port: AtomicEventLedgerPort,
+    *,
+    number: int,
+    record_kind: str,
+    payload_record: dict[str, object],
+    chunk_path: str,
+    chunk_bytes: bytes,
+) -> str:
+    pair = load_pair_from_atomic_port(port)
+    previous_sha = pair.ordered.get(pair.event_count - 1) if pair.event_count else None
+    payload_object = canonical_json_bytes(payload_record)
+    event_bytes = event_record(
+        f"payload-event-{number:04d}",
+        pair.event_count + 1,
+        content_digest(payload_object),
+        previous_sha,
+        record_kind=record_kind,
+        event_type=(
+            "computation_artifact_added"
+            if record_kind == "computation_artifact"
+            else "interaction_record_added"
+        ),
+    )
+    plan = prepare_event_ledger_commit(
+        pair,
+        expected_head_sha=port.head,
+        event_bytes=event_bytes,
+        payload_object_bytes=payload_object,
+        additional_blobs={chunk_path: chunk_bytes},
+    )
+    assert plan is not None
+    return port.commit_files(
+        plan.updates,
+        expected_head=plan.expected_head_sha,
+        message=plan.message,
+        branch=MEMORY_BRANCH,
+    )
+
+
+def interaction_chunk_record(number: int) -> tuple[dict[str, object], str, bytes]:
+    transcript = canonical_json_bytes(
+        [
+            {
+                "entry_id": f"turn-{number}",
+                "entry_type": "message",
+                "created_at": "2026-12-10T14:00:00Z",
+                "speaker_id": "owner",
+                "content": f"chunked transcript {number}",
+                "content_format": "plain_text",
+            }
+        ]
+    )
+    digest = content_digest(transcript)
+    path = f"memory/v1/interactions/chunks/{digest.split(':', 1)[1]}.bin"
+    record = {
+        "format": "sfra.interaction-record.v1",
+        "schema_version": 1,
+        "interaction_id": f"interaction-{number}",
+        "entries": [],
+        "record_key": f"payload-{number:04d}",
+        "value": f"synthetic payload {number}",
+        "transcript_payload": {
+            "media_type": "application/vnd.sfra.interaction-entries+json",
+            "sha256": digest,
+            "byte_size": len(transcript),
+            "parts": [{"path": path, "sha256": digest, "byte_size": len(transcript)}],
+        },
+    }
+    return record, path, transcript
+
+
+def artifact_chunk_record(number: int) -> tuple[dict[str, object], str, bytes]:
+    chunk = b"synthetic binary artifact chunk " + str(number).encode("ascii")
+    digest = content_digest(chunk)
+    path = f"memory/v1/artifacts/chunks/{digest.split(':', 1)[1]}.bin"
+    record = {
+        "format": "sfra.computation-artifact.v1",
+        "schema_version": 1,
+        "artifact_id": f"artifact-{number}",
+        "payload": {
+            "media_type": "application/vnd.sfra.context-pack+json",
+            "sha256": digest,
+            "byte_size": len(chunk),
+            "parts": [{"path": path, "sha256": digest, "byte_size": len(chunk)}],
+        },
+    }
+    return record, path, chunk
+
+
+def test_streaming_event_audit_verifies_interaction_and_artifact_chunks() -> None:
+    port, _root = make_empty_atomic_ledger_port()
+    interaction, interaction_path, interaction_chunk = interaction_chunk_record(1)
+    append_synthetic_payload_event(
+        port,
+        number=1,
+        record_kind="interaction_record",
+        payload_record=interaction,
+        chunk_path=interaction_path,
+        chunk_bytes=interaction_chunk,
+    )
+
+    artifact, artifact_path, artifact_chunk = artifact_chunk_record(2)
+    append_synthetic_payload_event(
+        port,
+        number=2,
+        record_kind="computation_artifact",
+        payload_record=artifact,
+        chunk_path=artifact_path,
+        chunk_bytes=artifact_chunk,
+    )
+
+    report = audit_event_ledger_stream(port, port.head, page_size=1)
+    assert report.event_count == 2
+    assert report.payload_chunks_verified == 2
+
+
+def test_streaming_event_audit_rejects_missing_and_corrupt_payload_chunks() -> None:
+    port, _root = make_empty_atomic_ledger_port()
+    interaction, chunk_path, chunk_bytes = interaction_chunk_record(1)
+    append_synthetic_payload_event(
+        port,
+        number=1,
+        record_kind="interaction_record",
+        payload_record=interaction,
+        chunk_path=chunk_path,
+        chunk_bytes=chunk_bytes,
+    )
+    exact_head = port.head
+    del port.snapshots[exact_head][chunk_path]
+    with pytest.raises(EventLedgerStreamAuditError, match="chunk integrity"):
+        audit_event_ledger_stream(port, exact_head, page_size=1)
+
+    port, _root = make_empty_atomic_ledger_port()
+    interaction, chunk_path, chunk_bytes = interaction_chunk_record(1)
+    append_synthetic_payload_event(
+        port,
+        number=1,
+        record_kind="interaction_record",
+        payload_record=interaction,
+        chunk_path=chunk_path,
+        chunk_bytes=chunk_bytes,
+    )
+    exact_head = port.head
+    port.snapshots[exact_head][chunk_path] = b"tampered chunk"
+    with pytest.raises(EventLedgerStreamAuditError, match="chunk integrity"):
+        audit_event_ledger_stream(port, exact_head, page_size=1)
+
+
+def test_streaming_event_audit_rejects_wrong_combined_chunk_manifest_digest() -> None:
+    port, _root = make_empty_atomic_ledger_port()
+    interaction, chunk_path, chunk_bytes = interaction_chunk_record(1)
+    interaction["transcript_payload"]["sha256"] = event_sha(987)
+    append_synthetic_payload_event(
+        port,
+        number=1,
+        record_kind="interaction_record",
+        payload_record=interaction,
+        chunk_path=chunk_path,
+        chunk_bytes=chunk_bytes,
+    )
+    with pytest.raises(EventLedgerStreamAuditError, match="complete payload digest"):
+        audit_event_ledger_stream(port, port.head, page_size=1)
+
+
+def test_streaming_event_audit_rejects_payload_identity_and_unsupported_taxonomy_event() -> None:
+    port, _root = make_empty_atomic_ledger_port()
+    bad_record = {
+        "format": "sfra.interaction-record.v1",
+        "schema_version": 1,
+        "interaction_id": "different-target",
+        "entries": [],
+    }
+    append_synthetic_payload_event(
+        port,
+        number=1,
+        record_kind="interaction_record",
+        payload_record=bad_record,
+        chunk_path=(
+            "memory/v1/interactions/chunks/"
+            + content_digest(b"synthetic-unused-chunk").split(":", 1)[1]
+            + ".bin"
+        ),
+        chunk_bytes=b"synthetic-unused-chunk",
+    )
+    with pytest.raises(EventLedgerStreamAuditError, match="logical identity"):
+        audit_event_ledger_stream(port, port.head, page_size=1)
+
+    port, _root = make_empty_atomic_ledger_port()
+    pair = load_pair_from_atomic_port(port)
+    payload = event_payload(1)
+    event_bytes = event_record(
+        "taxonomy-candidate",
+        1,
+        content_digest(payload),
+        None,
+        record_kind=None,
+        event_type="facet_taxonomy_proposed",
+    )
+    plan = prepare_event_ledger_commit(
+        pair,
+        expected_head_sha=port.head,
+        event_bytes=event_bytes,
+        payload_object_bytes=payload,
+    )
+    assert plan is not None
+    port.commit_files(
+        plan.updates,
+        expected_head=plan.expected_head_sha,
+        message=plan.message,
+        branch=MEMORY_BRANCH,
+    )
+    with pytest.raises(EventLedgerStreamAuditError, match="does not yet support taxonomy events"):
+        audit_event_ledger_stream(port, port.head, page_size=1)
+
+    port, _root = make_empty_atomic_ledger_port()
+    pair = load_pair_from_atomic_port(port)
+    payload = event_payload(1)
+    event_bytes = event_record(
+        "unsupported-kind",
+        1,
+        content_digest(payload),
+        None,
+        record_kind="unknown_record",
+        event_type="interaction_record_added",
+    )
+    plan = prepare_event_ledger_commit(
+        pair,
+        expected_head_sha=port.head,
+        event_bytes=event_bytes,
+        payload_object_bytes=payload,
+    )
+    assert plan is not None
+    port.commit_files(
+        plan.updates,
+        expected_head=plan.expected_head_sha,
+        message=plan.message,
+        branch=MEMORY_BRANCH,
+    )
+    with pytest.raises(EventLedgerStreamAuditError, match="record_kind is missing or unsupported"):
+        audit_event_ledger_stream(port, port.head, page_size=1)
