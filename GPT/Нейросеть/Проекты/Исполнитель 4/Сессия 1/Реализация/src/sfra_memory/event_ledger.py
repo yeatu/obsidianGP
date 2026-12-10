@@ -28,6 +28,15 @@ from jsonschema import Draft202012Validator, FormatChecker, SchemaError, Validat
 
 from .canonical import canonical_json_bytes, content_digest
 from .facet_engine import FacetValidationError, validate_taxonomy
+from .facet_assignment_lineage import (
+    FacetAssignmentLineageError,
+    FacetAssignmentLineageIndex,
+    FACET_ASSIGNMENT_LINEAGE_HEAD_PATH,
+    build_facet_assignment_lineage_head,
+    cardinality_group_key_for_assignment,
+    facet_assignment_lineage_node_path,
+    facet_assignment_lineage_root_path,
+)
 from .github_gitdata import MEMORY_ROOT
 from .catalogue_index import (
     CatalogueIndexError,
@@ -853,6 +862,8 @@ def prepare_event_ledger_commit(
     event_bytes: bytes,
     payload_object_bytes: bytes,
     additional_blobs: Mapping[str, bytes] | None = None,
+    facet_assignment_lineage: FacetAssignmentLineageIndex | None = None,
+    facet_assignment_cardinality_one: bool | None = None,
 ) -> EventLedgerCommitPlan | None:
     """Build one bounded atomic update set without performing any Git operation.
 
@@ -868,6 +879,29 @@ def prepare_event_ledger_commit(
         raise EventLedgerIndexError("expected event-ledger commit SHA is invalid")
     if pair.commit_sha != expected_head_sha:
         raise EventLedgerIndexError("event-ledger pair is not pinned to the exact expected commit")
+    if facet_assignment_lineage is not None:
+        if (
+            facet_assignment_lineage.commit_sha is not None
+            and facet_assignment_lineage.commit_sha != expected_head_sha
+        ):
+            raise EventLedgerIndexError(
+                "facet-assignment lineage index is not pinned to the exact expected commit"
+            )
+        if (
+            facet_assignment_lineage.root_sha is not None
+            and content_digest(facet_assignment_lineage.root_descriptor())
+            != facet_assignment_lineage.root_sha
+        ):
+            raise EventLedgerIndexError(
+                "facet-assignment lineage index contains unpersisted draft roots"
+            )
+        if (
+            facet_assignment_lineage.root_sha is None
+            and facet_assignment_lineage.assignment_event_count != 0
+        ):
+            raise EventLedgerIndexError(
+                "only an empty facet-assignment lineage index may bootstrap its persisted roots"
+            )
     if pair.root_sha is None:
         # A new v2 catalogue may bootstrap its empty four-root ledger in the
         # same first expected-head commit as the first event. No non-empty
@@ -899,6 +933,22 @@ def prepare_event_ledger_commit(
             or pair.event_digests.get(event_sha) != event_sequence_key(replay_sequence)
         ):
             raise EventLedgerIndexError("event ID replay is not bound to its original exact sequence")
+        if event.get("metadata", {}).get("record_kind") == "facet_assignment":
+            if facet_assignment_lineage is None:
+                raise EventLedgerIndexError(
+                    "facet-assignment event replay requires its companion lineage sidecar"
+                )
+            try:
+                facet_assignment_lineage.verify_assignment_event(
+                    sequence=replay_sequence,
+                    event_sha256=event_sha,
+                    assignment_sha256=payload_sha,
+                    assignment_id=payload_record.get("assignment_id"),
+                )
+            except FacetAssignmentLineageError as exc:
+                raise EventLedgerIndexError(
+                    f"facet-assignment event replay failed lineage verification: {exc}"
+                ) from exc
         return None
 
     if pair.event_digests.get(event_sha) is not None:
@@ -931,6 +981,44 @@ def prepare_event_ledger_commit(
         validated_extras[extra_path] = extra_bytes
 
     record_kind = event.get("metadata", {}).get("record_kind")
+    if record_kind == "facet_assignment":
+        if facet_assignment_lineage is None:
+            raise EventLedgerIndexError(
+                "facet-assignment event requires a companion lineage sidecar"
+            )
+        if type(facet_assignment_cardinality_one) is not bool:
+            raise EventLedgerIndexError(
+                "facet-assignment append requires the exact taxonomy cardinality flag"
+            )
+        try:
+            group_key = cardinality_group_key_for_assignment(
+                payload_record,
+                cardinality_one=facet_assignment_cardinality_one,
+            )
+            assignment_state = payload_record.get("state")
+            reviewed_states = {"confirmed", "rejected", "disputed"}
+            predecessor_id = (
+                payload_record.get("supersedes")
+                if assignment_state in reviewed_states
+                else None
+            )
+            facet_assignment_lineage.append_assignment_event(
+                sequence=sequence,
+                event_sha256=event_sha,
+                assignment_sha256=payload_sha,
+                assignment_id=payload_record.get("assignment_id"),
+                predecessor_assignment_id=predecessor_id,
+                cardinality_group_key=group_key,
+            )
+        except FacetAssignmentLineageError as exc:
+            raise EventLedgerIndexError(
+                f"facet-assignment lineage append failed: {exc}"
+            ) from exc
+    elif facet_assignment_cardinality_one is not None:
+        raise EventLedgerIndexError(
+            "facet-assignment cardinality metadata is only valid for facet-assignment events"
+        )
+
     chunk_refs = _prepare_payload_chunk_refs(
         payload_record,
         record_kind=record_kind,
@@ -960,6 +1048,31 @@ def prepare_event_ledger_commit(
         "sequence": sequence,
     }
     updates[EVENT_LEDGER_HEAD_PATH] = canonical_json_bytes(head)
+
+    if facet_assignment_lineage is not None:
+        try:
+            lineage_root_bytes = facet_assignment_lineage.root_descriptor()
+            lineage_root_sha = content_digest(lineage_root_bytes)
+            lineage_root_path = facet_assignment_lineage_root_path(lineage_root_sha)
+            updates[lineage_root_path] = lineage_root_bytes
+            updates.update(
+                {
+                    facet_assignment_lineage_node_path(digest): raw
+                    for digest, raw in facet_assignment_lineage.created_nodes.items()
+                }
+            )
+            updates.update(facet_assignment_lineage.reference_blobs)
+            updates[FACET_ASSIGNMENT_LINEAGE_HEAD_PATH] = (
+                build_facet_assignment_lineage_head(
+                    event_count=sequence,
+                    event_ledger_root_sha256=root_sha,
+                    lineage_root_bytes=lineage_root_bytes,
+                )
+            )
+        except FacetAssignmentLineageError as exc:
+            raise EventLedgerIndexError(
+                f"facet-assignment lineage commit planning failed: {exc}"
+            ) from exc
 
     for update_path, update_bytes in updates.items():
         if not isinstance(update_path, str) or not isinstance(update_bytes, bytes) or not update_bytes:
