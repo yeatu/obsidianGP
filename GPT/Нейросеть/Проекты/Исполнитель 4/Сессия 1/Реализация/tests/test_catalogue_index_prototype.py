@@ -10,7 +10,10 @@ from sfra_memory.canonical import canonical_json_bytes, content_digest
 from sfra_memory.catalogue_index_prototype import (
     CatalogueIndexError,
     CatalogueIndexPrototype,
+    INDEX_NODE_PATH_PREFIX,
+    PersistentCatalogueIndexReader,
     MAX_BLOB_BYTES,
+    MAX_PAGE_ENTRIES,
     NodeRef,
     PersistentBPlusTree,
     build_prototype_indexes,
@@ -350,3 +353,152 @@ def test_index_nodes_and_child_descriptors_reject_unknown_fields_and_loose_types
     internal_tree.root = internal_ref
     with pytest.raises(CatalogueIndexError, match="child descriptor is malformed"):
         internal_tree.validate()
+
+
+class InMemoryPinnedReadPort:
+    def __init__(self, files: dict[str, bytes]) -> None:
+        self.files = dict(files)
+        self.calls: list[tuple[str, str]] = []
+
+    def read_file(self, commit_sha: str, path: str) -> bytes | None:
+        self.calls.append((commit_sha, path))
+        return self.files.get(path)
+
+
+def make_pinned_reader(count: int = 100):
+    values = [digest_for(number) for number in range(count)]
+    ordered, membership, root_bytes = build_prototype_indexes(
+        values, leaf_capacity=8, fanout=8
+    )
+    files: dict[str, bytes] = {}
+    for tree in (ordered, membership):
+        for digest, raw in tree.nodes.items():
+            path = INDEX_NODE_PATH_PREFIX + digest.split(":", 1)[1] + ".json"
+            files[path] = raw
+    commit_sha = "a" * 40
+    port = InMemoryPinnedReadPort(files)
+    reader = PersistentCatalogueIndexReader(port, commit_sha, root_bytes)
+    return values, ordered, membership, root_bytes, port, reader
+
+
+def test_pinned_reader_reads_only_selected_page_nodes_from_exact_commit() -> None:
+    values, ordered, membership, _root, port, reader = make_pinned_reader()
+
+    result = reader.page(37, 7)
+    assert result == [(sequence, values[sequence]) for sequence in range(37, 44)]
+    # This range crosses one leaf boundary, so it reads two leaves plus
+    # their shared root-to-leaf path.
+    assert len(port.calls) <= reader_height(ordered) + 2
+    assert {commit for commit, _path in port.calls} == {"a" * 40}
+    assert all(path.startswith(INDEX_NODE_PATH_PREFIX) for _commit, path in port.calls)
+    assert len(port.calls) < len(ordered.nodes) + len(membership.nodes)
+
+    port.calls.clear()
+    assert reader.page(32, 4) == [(sequence, values[sequence]) for sequence in range(32, 36)]
+    assert len(port.calls) <= reader_height(ordered) + 1
+
+    assert reader.contains(values[51]) is True
+    assert reader.contains(digest_for(1000)) is False
+    assert ordered.root.count == membership.root.count == 100
+
+
+def reader_height(tree: PersistentBPlusTree) -> int:
+    return tree.height
+
+
+def test_pinned_reader_cursor_round_trip_and_exact_commit_rejection() -> None:
+    values, _ordered, _membership, _root, port, reader = make_pinned_reader()
+    token = reader.cursor(10)
+
+    first = reader.page_from_cursor(token, 6)
+    assert first["items"] == [(sequence, values[sequence]) for sequence in range(10, 16)]
+    assert first["next_cursor"] is not None
+
+    second = reader.page_from_cursor(first["next_cursor"], 6)
+    assert second["items"] == [(sequence, values[sequence]) for sequence in range(16, 22)]
+
+    calls_before = len(port.calls)
+    other_commit_reader = PersistentCatalogueIndexReader(
+        port, "b" * 40, reader.root_bytes
+    )
+    with pytest.raises(CatalogueIndexError, match="exact memory commit"):
+        other_commit_reader.page_from_cursor(token, 6)
+    assert len(port.calls) == calls_before
+
+
+def test_pinned_reader_rejects_missing_and_corrupt_index_nodes() -> None:
+    values, ordered, _membership, root_bytes, port, reader = make_pinned_reader()
+    root_node = json.loads(ordered.nodes[ordered.root.sha256])
+    first_child = root_node["children"][0]
+    child_sha = first_child["sha256"]
+    child_path = INDEX_NODE_PATH_PREFIX + child_sha.split(":", 1)[1] + ".json"
+
+    port.files.pop(child_path)
+    with pytest.raises(CatalogueIndexError, match="missing or exceeds"):
+        reader.page(0, 1)
+
+    port.files[child_path] = ordered.nodes[child_sha] + b" "
+    with pytest.raises(CatalogueIndexError, match="digest verification"):
+        reader.page(0, 1)
+
+
+def test_pinned_reader_rejects_root_extensions_and_unbounded_page_requests() -> None:
+    _values, _ordered, _membership, root_bytes, port, _reader = make_pinned_reader()
+    root = json.loads(root_bytes)
+    root["unexpected_extension"] = True
+    extended_root = canonical_json_bytes(root)
+
+    with pytest.raises(CatalogueIndexError, match="root descriptor is malformed"):
+        PersistentCatalogueIndexReader(port, "a" * 40, extended_root)
+
+    _values, _ordered, _membership, _root, _port, reader = make_pinned_reader()
+    with pytest.raises(CatalogueIndexError, match="page bounds"):
+        reader.page(0, MAX_PAGE_ENTRIES + 1)
+    with pytest.raises(CatalogueIndexError, match="exceeds the record count"):
+        reader.page(reader.record_count + 1, 1)
+    with pytest.raises(CatalogueIndexError, match="outside the catalogue record count"):
+        reader.cursor(reader.record_count + 1)
+
+
+def test_empty_pinned_index_returns_no_pages_and_no_membership() -> None:
+    _ordered, _membership, root_bytes = build_prototype_indexes([])
+    files: dict[str, bytes] = {}
+    for tree in (_ordered, _membership):
+        for digest, raw in tree.nodes.items():
+            files[INDEX_NODE_PATH_PREFIX + digest.split(":", 1)[1] + ".json"] = raw
+    port = InMemoryPinnedReadPort(files)
+    reader = PersistentCatalogueIndexReader(port, "c" * 40, root_bytes)
+
+    assert reader.page(0, 10) == []
+    assert reader.contains(digest_for(123)) is False
+    assert reader.page_from_cursor(reader.cursor(0), 10) == {
+        "items": [],
+        "next_cursor": None,
+    }
+
+
+
+def test_pinned_reader_rejects_invalid_child_ranges_before_following_them() -> None:
+    values = [digest_for(number) for number in range(40)]
+    ordered, membership, root_bytes = build_prototype_indexes(
+        values, leaf_capacity=4, fanout=4
+    )
+    files: dict[str, bytes] = {}
+    for tree in (ordered, membership):
+        for digest, raw in tree.nodes.items():
+            files[INDEX_NODE_PATH_PREFIX + digest.split(":", 1)[1] + ".json"] = raw
+
+    root = json.loads(root_bytes)
+    root_ref = root["ordered_root"]
+    original_root_node = json.loads(ordered.nodes[root_ref["sha256"]])
+    original_root_node["children"][0]["min"] = original_root_node["children"][0]["max"] + 1
+    corrupt_root_node = canonical_json_bytes(original_root_node)
+    corrupt_root_digest = content_digest(corrupt_root_node)
+    files[INDEX_NODE_PATH_PREFIX + corrupt_root_digest.split(":", 1)[1] + ".json"] = corrupt_root_node
+    root_ref["sha256"] = corrupt_root_digest
+    malformed_root_bytes = canonical_json_bytes(root)
+
+    port = InMemoryPinnedReadPort(files)
+    reader = PersistentCatalogueIndexReader(port, "d" * 40, malformed_root_bytes)
+    with pytest.raises(CatalogueIndexError, match="ordered child range descriptor is invalid"):
+        reader.page(0, 1)
