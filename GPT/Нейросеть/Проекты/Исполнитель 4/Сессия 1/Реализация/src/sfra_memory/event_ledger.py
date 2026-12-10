@@ -56,6 +56,10 @@ _EVENT_RECORD_ID_FIELDS = {
     "computation_artifact": ("sfra.computation-artifact.v1", "artifact_id"),
     "facet_assignment": ("sfra.facet-assignment.v1", "assignment_id"),
 }
+_EVENT_TARGET_TYPES_BY_RECORD_KIND = {
+    "interaction_record": "interaction",
+    "computation_artifact": "artifact",
+}
 
 EVENT_LEDGER_HEAD_PATH = "memory/v1/ledger/v2/HEAD.json"
 EVENT_OBJECT_PATH_PREFIX = "memory/v1/ledger/v2/event-objects/sha256/"
@@ -970,6 +974,14 @@ def audit_event_ledger_stream(
 
             if event["sequence"] != sequence:
                 raise EventLedgerStreamAuditError(f"event record {sequence} embeds a different sequence")
+            record_kind = event.get("metadata", {}).get("record_kind")
+            event_type = event.get("event_type")
+            if record_kind not in _EVENT_TYPES_BY_RECORD_KIND:
+                if event_type in {"facet_taxonomy_proposed", "facet_taxonomy_activated"}:
+                    raise EventLedgerStreamAuditError("candidate v2 streaming audit does not yet support taxonomy events")
+                raise EventLedgerStreamAuditError("event record_kind is missing or unsupported")
+            if event_type not in _EVENT_TYPES_BY_RECORD_KIND[record_kind]:
+                raise EventLedgerStreamAuditError("event type is inconsistent with its record kind")
             if event.get("previous_event_sha256") != previous_event_sha:
                 raise EventLedgerStreamAuditError(f"event record {sequence} breaks the previous-event hash chain")
             try:
@@ -990,14 +1002,6 @@ def audit_event_ledger_stream(
                 payload_record = _strict_json_object(payload_bytes, "event payload object")
             except EventLedgerIndexError as exc:
                 raise EventLedgerStreamAuditError(f"event record {sequence} payload object is invalid: {exc}") from exc
-            record_kind = event.get("metadata", {}).get("record_kind")
-            event_type = event.get("event_type")
-            if record_kind not in _EVENT_TYPES_BY_RECORD_KIND:
-                if event_type in {"facet_taxonomy_proposed", "facet_taxonomy_activated"}:
-                    raise EventLedgerStreamAuditError("candidate v2 streaming audit does not yet support taxonomy events")
-                raise EventLedgerStreamAuditError("event record_kind is missing or unsupported")
-            if event_type not in _EVENT_TYPES_BY_RECORD_KIND[record_kind]:
-                raise EventLedgerStreamAuditError("event type is inconsistent with its record kind")
             expected_format, id_field = _EVENT_RECORD_ID_FIELDS[record_kind]
             target = event.get("target")
             logical_id = payload_record.get(id_field)
@@ -1009,6 +1013,10 @@ def audit_event_ledger_stream(
                 or not logical_id
                 or not isinstance(target, dict)
                 or target.get("target_id") != logical_id
+                or (
+                    record_kind in _EVENT_TARGET_TYPES_BY_RECORD_KIND
+                    and target.get("target_type") != _EVENT_TARGET_TYPES_BY_RECORD_KIND[record_kind]
+                )
             ):
                 raise EventLedgerStreamAuditError("event payload record type or logical identity does not match its event target")
             payload_chunks_verified += _verify_event_payload_chunks(
