@@ -921,8 +921,25 @@ class MemoryStore:
             prior_event = self.port.read_file(head, event_path)
             if prior_event is not None:
                 event = self._json_object(prior_event, "existing event")
-                if event.get("payload_sha256") != object_sha:
-                    raise IdempotencyConflict("event_id already belongs to a different payload")
+                if (
+                    canonical_json_bytes(event) != prior_event
+                    or event.get("format") != "sfra.memory.event.v1"
+                    or type(event.get("schema_version")) is not int
+                    or event.get("schema_version") != 1
+                    or event.get("event_id") != event_id
+                    or type(event.get("sequence")) is not int
+                    or event.get("sequence") < 1
+                ):
+                    raise MemoryStoreError("idempotent event identity or canonical form is invalid")
+                if (
+                    event.get("payload_sha256") != object_sha
+                    or event.get("event_type") != event_type
+                    or event.get("created_at") != created_at
+                    or event.get("actor") != {"actor_type": actor_type, "actor_id": actor_id}
+                    or event.get("target") != {"target_type": target_type, "target_id": computed_logical_id}
+                    or event.get("metadata") != {"record_kind": record_kind}
+                ):
+                    raise IdempotencyConflict("event_id already belongs to a different payload or event metadata")
                 observed_object = self.port.read_file(head, object_path)
                 if observed_object != object_bytes:
                     raise MemoryStoreError("idempotent event points to a missing or inconsistent object")
@@ -1307,15 +1324,54 @@ class MemoryStore:
                 raise MemoryStoreError("candidate v2 writer requires a valid v1 event-head ledger")
             catalogue_event_head = catalogue.get("event_head")
             if sequence_now == 0:
-                if catalogue_event_head is not None or ledger.get("event_sha256") is not None:
+                if (
+                    catalogue_event_head is not None
+                    or ledger.get("event_sha256") is not None
+                    or ledger.get("event_id") is not None
+                    or ledger.get("previous_event_sha256") is not None
+                ):
                     raise MemoryStoreError("empty event ledger and catalogue event head disagree")
-            elif (
-                not isinstance(catalogue_event_head, Mapping)
-                or catalogue_event_head.get("sequence") != sequence_now
-                or catalogue_event_head.get("event_id") != ledger.get("event_id")
-                or catalogue_event_head.get("event_sha256") != ledger.get("event_sha256")
-            ):
-                raise MemoryStoreError("catalogue event head and event ledger disagree")
+            else:
+                previous_event_id = ledger.get("event_id")
+                previous_event_digest = ledger.get("event_sha256")
+                previous_link_digest = ledger.get("previous_event_sha256")
+                if (
+                    not isinstance(catalogue_event_head, Mapping)
+                    or catalogue_event_head.get("sequence") != sequence_now
+                    or catalogue_event_head.get("event_id") != previous_event_id
+                    or catalogue_event_head.get("event_sha256") != previous_event_digest
+                    or not isinstance(previous_event_id, str)
+                    or not _EVENT_ID_RE.fullmatch(previous_event_id)
+                    or not isinstance(previous_event_digest, str)
+                    or not re.fullmatch(r"^sha256:[0-9a-f]{64}$", previous_event_digest)
+                    or (
+                        previous_link_digest is not None
+                        and (
+                            not isinstance(previous_link_digest, str)
+                            or not re.fullmatch(r"^sha256:[0-9a-f]{64}$", previous_link_digest)
+                        )
+                    )
+                ):
+                    raise MemoryStoreError("catalogue event head and event ledger disagree")
+                previous_event_path = f"{MEMORY_ROOT}events/{previous_event_id}.json"
+                previous_event_bytes = self.port.read_file(head, previous_event_path)
+                if (
+                    not isinstance(previous_event_bytes, bytes)
+                    or content_digest(previous_event_bytes) != previous_event_digest
+                ):
+                    raise MemoryStoreError("current event ledger references a missing or corrupt tail event")
+                previous_event = self._json_object(previous_event_bytes, "previous event")
+                if (
+                    canonical_json_bytes(previous_event) != previous_event_bytes
+                    or previous_event.get("format") != "sfra.memory.event.v1"
+                    or type(previous_event.get("schema_version")) is not int
+                    or previous_event.get("schema_version") != 1
+                    or previous_event.get("event_id") != previous_event_id
+                    or previous_event.get("sequence") != sequence_now
+                    or previous_event.get("previous_event_sha256") != previous_link_digest
+                    or previous_event.get("payload_sha256") is None
+                ):
+                    raise MemoryStoreError("current event ledger tail record is inconsistent")
 
             indexes = catalogue.get("catalogue_indexes")
             if not isinstance(indexes, Mapping) or set(indexes) != family_names:
