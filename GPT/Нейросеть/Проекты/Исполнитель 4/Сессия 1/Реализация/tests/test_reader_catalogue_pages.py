@@ -329,3 +329,31 @@ def test_candidate_v2_schema_accepts_four_bounded_root_pointers_and_rejects_exte
     missing = json.loads(json.dumps(catalogue))
     del missing["catalogue_indexes"]["facet_assignments"]
     assert list(validator.iter_errors(missing))
+
+
+def test_v2_reader_applies_strict_top_level_schema_before_index_io():
+    port, _expected, catalogue = build_v2_port()
+    extended = json.loads(json.dumps(catalogue))
+    extended["unexpected_extension"] = {"silently": "ignore"}
+    port.files[CATALOGUE_PATH] = canonical_json_bytes(extended)
+
+    with pytest.raises(MemoryReadError, match="strict schema validation"):
+        MemoryReader(port).read_catalogue_page("knowledge_records")
+
+    assert not any(path.startswith(INDEX_NODE_PATH_PREFIX) for _commit, path in port.calls)
+
+
+def test_v2_reader_requires_all_schema_sections_and_strict_taxonomy_fields():
+    port, _expected, catalogue = build_v2_port()
+    missing = json.loads(json.dumps(catalogue))
+    del missing["source_snapshots"]
+    port.files[CATALOGUE_PATH] = canonical_json_bytes(missing)
+    with pytest.raises(MemoryReadError, match="strict schema validation"):
+        MemoryReader(port).read_catalogue_page("knowledge_records")
+
+    port, _expected, catalogue = build_v2_port()
+    malformed = json.loads(json.dumps(catalogue))
+    del malformed["taxonomy"]["status"]
+    port.files[CATALOGUE_PATH] = canonical_json_bytes(malformed)
+    with pytest.raises(MemoryReadError, match="strict schema validation"):
+        MemoryReader(port).read_catalogue_page("knowledge_records")
