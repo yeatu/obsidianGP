@@ -486,8 +486,10 @@ def prepare_event_ledger_commit(
     """
     if not isinstance(expected_head_sha, str) or not GIT_SHA_RE.fullmatch(expected_head_sha):
         raise EventLedgerIndexError("expected event-ledger commit SHA is invalid")
-    if pair.commit_sha is not None and pair.commit_sha != expected_head_sha:
-        raise EventLedgerIndexError("event-ledger pair is not pinned to the expected commit")
+    if pair.commit_sha != expected_head_sha:
+        raise EventLedgerIndexError("event-ledger pair is not pinned to the exact expected commit")
+    if pair.root_sha is None or content_digest(pair.root_descriptor()) != pair.root_sha:
+        raise EventLedgerIndexError("event-ledger pair contains unpersisted draft roots; reload the exact commit")
     if not isinstance(event_bytes, bytes) or not event_bytes or len(event_bytes) > MAX_BLOB_BYTES:
         raise EventLedgerIndexError("event JSON must be non-empty and within the Git blob size limit")
     event = _strict_json_object(event_bytes, "event record")
@@ -550,9 +552,14 @@ def prepare_event_ledger_commit(
     if prior_digest is not None:
         if prior_digest != event_sha:
             raise EventIdempotencyConflict("event ID already belongs to a different immutable event digest")
-        sequence_token = pair.event_digests.get(event_sha)
-        if sequence_token is None:
-            raise EventLedgerIndexError("event ID replay is missing its event-digest sequence mapping")
+        replay_sequence = event.get("sequence")
+        if (
+            type(replay_sequence) is not int
+            or replay_sequence < 1
+            or pair.ordered.get(replay_sequence - 1) != event_sha
+            or pair.event_digests.get(event_sha) != event_sequence_key(replay_sequence)
+        ):
+            raise EventLedgerIndexError("event ID replay is not bound to its original exact sequence")
         return None
 
     if pair.event_digests.get(event_sha) is not None:
