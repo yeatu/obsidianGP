@@ -254,7 +254,7 @@ def test_v2_reader_fails_closed_on_malformed_root_pointer_and_count():
         "memory/v1/catalogue/index-roots/knowledge_records/../../escape.json"
     )
     port.files[CATALOGUE_PATH] = canonical_json_bytes(malformed)
-    with pytest.raises(MemoryReadError, match="path"):
+    with pytest.raises(MemoryReadError, match="strict schema validation"):
         MemoryReader(port).read_catalogue_page("knowledge_records")
 
     port, _expected, catalogue = build_v2_port()
