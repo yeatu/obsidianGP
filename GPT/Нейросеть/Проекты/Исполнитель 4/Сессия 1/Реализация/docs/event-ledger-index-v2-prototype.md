@@ -94,7 +94,7 @@ Synthetic tests cover multiple bounded pages, exact-commit-only reads, empty led
 
 ## Sharded v2 content-addressed paths
 
-The v2 reader passes an explicit sharding flag to the shared B+ tree primitive. At read time it resolves a digest such as `sha256:ab...` to `<prefix>/ab/<remaining-62>.json`. The unsharded default remains unchanged for existing catalogue/v1 callers. The test fixture persists and reopens all three event-ledger trees using the sharded paths, so a successful in-memory build alone cannot mask a reader/writer path mismatch.
+The v2 reader passes an explicit sharding flag to the shared B+ tree primitive. At read time it resolves a digest such as `sha256:ab...` to `<prefix>/ab/<remaining-62>.json`. The unsharded default remains unchanged for existing catalogue/v1 callers. The test fixture persists and reopens all four event-ledger trees using the sharded paths, so a successful in-memory build alone cannot mask a reader/writer path mismatch.
 
 The orphan scan recursively walks the event-record prefix, accepts only a two-hex shard directory plus a 62-hex JSON filename, reconstructs the full digest and checks membership in the event-digest tree. It reports an unindexed event-record file as an orphan. It also compares the number of indexed event files with the declared event count. It does not treat old content-addressed B+ nodes as orphan files: historical nodes may be referenced by earlier ledger roots, and root-history reachability needs its own explicit contract.
 
