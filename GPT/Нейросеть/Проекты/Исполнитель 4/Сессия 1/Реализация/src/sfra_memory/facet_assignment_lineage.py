@@ -745,9 +745,13 @@ def build_facet_assignment_lineage_head(
     lineage_root = _strict_json_object(lineage_root_bytes, "facet-assignment lineage root")
     if (
         lineage_root.get("format") != FACET_ASSIGNMENT_LINEAGE_FORMAT
+        or type(lineage_root.get("schema_version")) is not int
         or lineage_root.get("schema_version") != 1
+        or type(lineage_root.get("assignment_event_count")) is not int
+        or lineage_root["assignment_event_count"] < 0
+        or lineage_root["assignment_event_count"] > event_count
     ):
-        raise FacetAssignmentLineageError("lineage root format is unsupported")
+        raise FacetAssignmentLineageError("lineage root format or event count is invalid")
     root_sha = content_digest(lineage_root_bytes)
     head = canonical_json_bytes(
         {
@@ -784,6 +788,8 @@ def validate_facet_assignment_lineage_head(
         "lineage_root_sha256",
         "schema_version",
     }
+    if type(expected_event_count) is not int or expected_event_count < 0:
+        raise FacetAssignmentLineageError("expected event-ledger count is invalid")
     _require_sha256(expected_event_ledger_root_sha256, "expected event-ledger root digest")
     if (
         set(head) != required
@@ -795,6 +801,7 @@ def validate_facet_assignment_lineage_head(
         or head.get("event_ledger_root_sha256") != expected_event_ledger_root_sha256
         or type(head.get("assignment_event_count")) is not int
         or head["assignment_event_count"] < 0
+        or head["assignment_event_count"] > expected_event_count
     ):
         raise FacetAssignmentLineageError(
             "facet-assignment lineage HEAD does not match the exact EventLedger v2 snapshot"
