@@ -39,6 +39,7 @@ from .catalogue_index import (
 EVENT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 EVENT_ID_DOMAIN = b"sfra.memory.event-id.v1\x00"
 EVENT_SEQUENCE_DOMAIN = b"sfra.memory.event-sequence.v1\x00"
+EVENT_CHUNK_REF_DOMAIN = b"sfra.memory.event-chunk-reference.v1\\x00"
 EVENT_LEDGER_FORMAT = "sfra.memory.event-ledger-index.v2"
 EVENT_LEDGER_NODE_PATH_PREFIX = "memory/v1/ledger/v2/index-nodes/sha256/"
 EVENT_LEDGER_ROOT_PATH_PREFIX = "memory/v1/ledger/v2/index-roots/sha256/"
@@ -183,6 +184,21 @@ def event_sequence_key(sequence: int) -> str:
     if type(sequence) is not int or sequence < 1:
         raise EventLedgerIndexError("event sequence must be a positive integer")
     return content_digest(EVENT_SEQUENCE_DOMAIN + str(sequence).encode("ascii"))
+
+
+
+def payload_chunk_key(namespace: str, digest: str) -> str:
+    """Return a domain-separated key for one chunk digest in one payload namespace."""
+    if namespace not in {"interactions", "artifacts"}:
+        raise EventLedgerIndexError("payload chunk namespace is invalid")
+    if not isinstance(digest, str) or not SHA256_REF_RE.fullmatch(digest):
+        raise EventLedgerIndexError("payload chunk digest is invalid")
+    return content_digest(
+        EVENT_CHUNK_REF_DOMAIN
+        + namespace.encode("ascii")
+        + b"\x00"
+        + digest.encode("ascii")
+    )
 
 
 def _sharded_digest_path(prefix: str, digest: str, suffix: str = ".json") -> str:
