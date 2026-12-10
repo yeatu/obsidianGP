@@ -292,3 +292,17 @@ def test_million_event_ledger_fixture_has_bounded_three_root_storage() -> None:
         assert ordered.get(sequence) == digest
         assert event_ids.get(f"sha256:{count + sequence:064x}") == digest
         assert event_digests.get(digest) == f"sha256:{2 * count + sequence:064x}"
+
+
+def test_unpersisted_event_ledger_draft_cannot_issue_or_serve_persisted_cursors() -> None:
+    rows = [(synthetic_id(i), event_sha(i + 1)) for i in range(10)]
+    pair, descriptor = build_event_ledger_indexes(rows)
+    port = LedgerPort(persist_all_nodes(pair))
+    loaded = EventLedgerIndexPair.from_root_descriptor(port, "e" * 40, descriptor)
+    token = loaded.cursor(4)
+
+    assert loaded.append(synthetic_id(11), event_sha(11)) is True
+    with pytest.raises(EventLedgerIndexError, match="before persistence"):
+        loaded.cursor(4)
+    with pytest.raises(EventLedgerIndexError, match="before persistence"):
+        loaded.page_from_cursor(token, 3)
