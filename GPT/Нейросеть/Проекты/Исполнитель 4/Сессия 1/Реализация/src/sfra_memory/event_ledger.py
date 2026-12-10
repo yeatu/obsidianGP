@@ -42,6 +42,7 @@ EVENT_LEDGER_FORMAT = "sfra.memory.event-ledger-index.v2"
 EVENT_LEDGER_NODE_PATH_PREFIX = "memory/v1/ledger/v2/index-nodes/sha256/"
 EVENT_LEDGER_ROOT_PATH_PREFIX = "memory/v1/ledger/v2/index-roots/sha256/"
 EVENT_RECORD_PATH_PREFIX = "memory/v1/ledger/v2/event-records/sha256/"
+_EVENT_RECORD_FILENAME_RE = re.compile(r"^([0-9a-f]{64})\\.json$")
 EVENT_LEDGER_HEAD_PATH = "memory/v1/ledger/v2/HEAD.json"
 EVENT_OBJECT_PATH_PREFIX = "memory/v1/objects/sha256/"
 _EVENT_CHUNK_PATH_RE = re.compile(
@@ -666,6 +667,8 @@ class EventLedgerStreamAuditResult:
     event_count: int
     page_count: int
     last_event_sha256: str | None
+    event_record_file_count: int | None = None
+    orphan_event_record_count: int | None = None
 
 
 class EventLedgerStreamAuditError(EventLedgerIndexError):
@@ -677,6 +680,7 @@ def audit_event_ledger_stream(
     commit_sha: str,
     *,
     page_size: int = MAX_PAGE_ENTRIES,
+    scan_orphan_event_records: bool = False,
 ) -> EventLedgerStreamAuditResult:
     """Audit every indexed event at one exact commit without materializing the ledger.
 
@@ -686,9 +690,12 @@ def audit_event_ledger_stream(
     and each event's canonical payload object. Tree-node caches are cleared
     after every page so memory use does not grow with ledger length.
 
-    This prototype deliberately does not claim to scan for orphan event files,
-    validate all referenced binary chunks, replay taxonomy chronology, or
-    replace the production v1 MemoryAuditor.
+    Set scan_orphan_event_records=True when the port also provides
+    iter_paths(commit_sha, prefix). The audit then streams the event-record
+    directory and checks each filename against the event-digest index without
+    collecting all paths. This still does not scan orphan index nodes, validate
+    all referenced binary chunks, replay taxonomy chronology, or replace the
+    production v1 MemoryAuditor.
     """
     if not isinstance(commit_sha, str) or not GIT_SHA_RE.fullmatch(commit_sha):
         raise EventLedgerStreamAuditError("event-ledger audit commit SHA is invalid")
@@ -777,16 +784,7 @@ def audit_event_ledger_stream(
         tree.nodes.clear()
         tree.refs.clear()
 
-    if event_count == 0:
-        return EventLedgerStreamAuditResult(
-            commit_sha=commit_sha,
-            root_sha256=head["root_sha256"],
-            event_count=0,
-            page_count=0,
-            last_event_sha256=None,
-        )
-
-    next_cursor: str | None = pair.cursor(0)
+    next_cursor: str | None = pair.cursor(0) if event_count else None
     expected_sequence = 1
     previous_event_sha: str | None = None
     last_event_sha: str | None = None
@@ -865,12 +863,57 @@ def audit_event_ledger_stream(
     ):
         raise EventLedgerStreamAuditError("event-ledger HEAD tail metadata does not match the streamed final event")
 
+    event_record_file_count: int | None = None
+    orphan_event_record_count: int | None = None
+    if scan_orphan_event_records:
+        iter_paths = getattr(port, "iter_paths", None)
+        if not callable(iter_paths):
+            raise EventLedgerStreamAuditError(
+                "orphan event-record scan requires a port with exact-commit iter_paths()"
+            )
+        event_record_file_count = 0
+        orphan_event_record_count = 0
+        indexed_event_file_count = 0
+        try:
+            for path in iter_paths(commit_sha, EVENT_RECORD_PATH_PREFIX):
+                if not isinstance(path, str) or not path.startswith(EVENT_RECORD_PATH_PREFIX):
+                    raise EventLedgerStreamAuditError("event-record path iterator returned a path outside its prefix")
+                filename = path[len(EVENT_RECORD_PATH_PREFIX):]
+                match = _EVENT_RECORD_FILENAME_RE.fullmatch(filename)
+                if match is None:
+                    raise EventLedgerStreamAuditError("event-record directory contains a non-digest filename")
+                event_sha = "sha256:" + match.group(1)
+                event_record_file_count += 1
+                if pair.event_digests.get(event_sha) is None:
+                    orphan_event_record_count += 1
+                else:
+                    indexed_event_file_count += 1
+                if event_record_file_count % page_size == 0:
+                    for tree in (pair.ordered, pair.event_ids, pair.event_digests):
+                        tree.nodes.clear()
+                        tree.refs.clear()
+        except EventLedgerStreamAuditError:
+            raise
+        except Exception as exc:
+            raise EventLedgerStreamAuditError("streaming event-record path enumeration failed") from exc
+
+        if indexed_event_file_count != event_count:
+            raise EventLedgerStreamAuditError(
+                "event-record directory count does not match indexed event count"
+            )
+        if orphan_event_record_count:
+            raise EventLedgerStreamAuditError(
+                f"event-record directory contains {orphan_event_record_count} unindexed orphan file(s)"
+            )
+
     return EventLedgerStreamAuditResult(
         commit_sha=commit_sha,
         root_sha256=head["root_sha256"],
         event_count=event_count,
         page_count=page_count,
         last_event_sha256=last_event_sha,
+        event_record_file_count=event_record_file_count,
+        orphan_event_record_count=orphan_event_record_count,
     )
 
 
