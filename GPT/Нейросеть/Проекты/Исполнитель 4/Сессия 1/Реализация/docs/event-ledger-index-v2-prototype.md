@@ -106,3 +106,18 @@ When the supplied port exposes `read_file_streaming(commit_sha, path)`, the v2 e
 The direct reader traverses only the requested path from the exact commit's root tree, and the adapter caches small immutable direct-tree responses under a separate 4 MiB serialized-byte budget. The event-ledger end-to-end adapter test disables `_tree_index()` before audit; the audit still completes, proving that no HEAD/root/node/event/payload read falls back to the global index.
 
 The write adapter's current `commit_files()` post-commit read-back still uses the existing `read_file()` implementation. Its total-path ceiling remains a separate writer-side scaling task.
+
+
+## Payload chunk verification in the streaming audit
+
+For events whose metadata identifies `interaction_record` or `computation_artifact`, the candidate streaming Auditor validates the payload record's manifest using the same path contract as the current Store:
+- interaction transcripts use `transcript_payload` and the `memory/v1/interactions/chunks/<sha256>.bin` namespace;
+- computation artifacts use `payload` and the `memory/v1/artifacts/chunks/<sha256>.bin` namespace;
+- every part must contain exactly `path`, `sha256` and `byte_size`, with a content-addressed path matching its digest;
+- each chunk is read individually from the pinned exact commit and its size and SHA-256 are checked;
+- the aggregate size and SHA-256 are recomputed incrementally and compared with the manifest;
+- chunked interaction transcripts are held only up to the existing 20 MiB per-payload bound and must decode to a canonical JSON array of entry objects.
+
+The audit reports `payload_chunks_verified`. Inline interaction records must contain an `entries` array and do not add a chunk count. Computation artifacts require a payload manifest.
+
+**Not yet claimed:** discovery of orphan chunk files. Referenced chunks are verified, but this prototype does not yet have a scalable chunk-membership index with which to prove that every file under the two chunk namespaces is referenced. The current flat expected-path set from v1 Auditor is intentionally not copied into the v2 streaming path. Orphan-chunk reconciliation remains a separate index-design task.
