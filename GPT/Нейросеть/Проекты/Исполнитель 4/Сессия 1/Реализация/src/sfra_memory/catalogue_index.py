@@ -181,7 +181,7 @@ class PersistentBPlusTree:
                 f"referenced immutable index node is missing or corrupt at {requested_path or '<local index cache>'}"
             )
         if len(raw) > MAX_BLOB_BYTES or _digest(raw) != ref.sha256:
-            raise CatalogueIndexError("referenced immutable index node is corrupt")
+            raise CatalogueIndexError("referenced immutable index node is missing or corrupt (size/digest check failed)")
         value = _strict_json_object(raw, "catalogue index node")
         is_leaf = value.get("leaf")
         expected_fields = {
