@@ -553,6 +553,10 @@ def test_lazy_pair_append_reads_only_touched_paths_and_emits_only_new_nodes():
     assert set(new_nodes).isdisjoint(old_membership.nodes)
 
     new_root = pair.root_descriptor()
+    # Simulate the immutable Git commit by publishing only the newly created
+    # node blobs; all old nodes are already available at the prior snapshot.
+    for node_digest, node_bytes in new_nodes.items():
+        port.files[INDEX_NODE_PATH_PREFIX + node_digest.split(":", 1)[1] + ".json"] = node_bytes
     new_root_reader = PersistentCatalogueIndexReader(port, "b" * 40, new_root)
     port.calls.clear()
     assert new_root_reader.page(9_999, 2) == [(9_999, values[-1]), (10_000, appended)]
