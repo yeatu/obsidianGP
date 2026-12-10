@@ -1128,3 +1128,30 @@ def test_streaming_event_audit_rejects_payload_identity_and_unsupported_taxonomy
     )
     with pytest.raises(EventLedgerStreamAuditError, match="does not yet support taxonomy events"):
         audit_event_ledger_stream(port, port.head, page_size=1)
+
+    port, _root = make_empty_atomic_ledger_port()
+    pair = load_pair_from_atomic_port(port)
+    payload = event_payload(1)
+    event_bytes = event_record(
+        "unsupported-kind",
+        1,
+        content_digest(payload),
+        None,
+        record_kind="unknown_record",
+        event_type="interaction_record_added",
+    )
+    plan = prepare_event_ledger_commit(
+        pair,
+        expected_head_sha=port.head,
+        event_bytes=event_bytes,
+        payload_object_bytes=payload,
+    )
+    assert plan is not None
+    port.commit_files(
+        plan.updates,
+        expected_head=plan.expected_head_sha,
+        message=plan.message,
+        branch=MEMORY_BRANCH,
+    )
+    with pytest.raises(EventLedgerStreamAuditError, match="record_kind is missing or unsupported"):
+        audit_event_ledger_stream(port, port.head, page_size=1)
