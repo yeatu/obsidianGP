@@ -613,3 +613,39 @@ def test_gitdata_iter_paths_bounds_pending_subtree_frontier(monkeypatch):
     monkeypatch.setattr(port, "_request", request)
     with pytest.raises(GitDataError, match="pending-subtree bound"):
         list(port.iter_paths(fake.branch_head, "memory/v1/"))
+
+
+
+def test_gitdata_iter_paths_returns_empty_for_missing_prefix_without_full_index(monkeypatch):
+    fake = FakeGitHubApi()
+    port = make_port(monkeypatch, fake)
+    root_sha = "a" * 40
+    memory_sha = "b" * 40
+    monkeypatch.setattr(port, "_commit_tree_sha", lambda _sha: root_sha)
+    calls = []
+
+    def request(method, route, payload=None):
+        assert method == "GET"
+        assert payload is None
+        tree_sha = route.rsplit("/", 1)[1]
+        calls.append(tree_sha)
+        if tree_sha == root_sha:
+            return {"truncated": False, "tree": [_tree_entry("memory", "tree", memory_sha)]}
+        if tree_sha == memory_sha:
+            return {"truncated": False, "tree": []}
+        raise AssertionError(route)
+
+    monkeypatch.setattr(port, "_request", request)
+    monkeypatch.setattr(port, "_tree_index", lambda _sha: pytest.fail("full path index must not be constructed"))
+
+    assert list(port.iter_paths(fake.branch_head, "memory/v1/missing/")) == []
+    assert calls == [root_sha, memory_sha]
+    assert fake.branch_head not in port._tree_cache
+
+
+def test_gitdata_iter_paths_rejects_repeated_or_unsafe_prefix_separators(monkeypatch):
+    fake = FakeGitHubApi()
+    port = make_port(monkeypatch, fake)
+    for prefix in ("memory/v1//", "memory/v1//events/", "memory/v1/../"):
+        with pytest.raises(ValueError):
+            list(port.iter_paths(fake.branch_head, prefix))
