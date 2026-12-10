@@ -7,9 +7,11 @@ from sfra_memory.canonical import canonical_json_bytes, content_digest, logical_
 from sfra_memory.catalogue_index import INDEX_NODE_PATH_PREFIX, build_catalogue_indexes
 from sfra_memory.event_ledger import (
     EVENT_LEDGER_HEAD_PATH,
+    EVENT_LEDGER_NODE_PATH_PREFIX,
     EVENT_RECORD_PATH_PREFIX,
     EventLedgerIndexPair,
     audit_event_ledger_stream,
+    event_ledger_node_path,
     event_payload_object_path,
     event_record_path,
 )
@@ -1122,6 +1124,22 @@ def test_v2_writer_commits_record_event_ledger_nodes_and_root_atomically():
     assert v2_head["sequence"] == v2_head["event_count"] == 1
     assert v2_head["root_path"] in snapshot
     event_root = snapshot[v2_head["root_path"]]
+    root_descriptor = json.loads(event_root)
+    current_roots = (
+        root_descriptor["ordered_root"],
+        root_descriptor["event_id_index_root"],
+        root_descriptor["event_digest_root"],
+        root_descriptor["payload_chunk_root"],
+    )
+    expected_event_nodes = {
+        event_ledger_node_path(root["sha256"])
+        for root in current_roots
+    }
+    actual_event_nodes = {
+        path for path in snapshot
+        if path.startswith(EVENT_LEDGER_NODE_PATH_PREFIX)
+    }
+    assert actual_event_nodes == expected_event_nodes
     pair = EventLedgerIndexPair.from_root_descriptor(port, result.commit_sha, event_root)
     pair.verify_event("session-27-turn-1", result.event_sha256, 1)
 
