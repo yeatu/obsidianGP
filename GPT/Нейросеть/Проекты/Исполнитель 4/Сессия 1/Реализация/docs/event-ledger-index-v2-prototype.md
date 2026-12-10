@@ -72,3 +72,19 @@ Leaf capacity and fan-out are candidate benchmark settings only. Worst-case meta
 The planner performs no network calls and has no Git ref mutation. It returns an immutable mapping and refuses a second plan from a draft pair whose root has already advanced; callers must reload the exact persisted commit before preparing the next event. Exact event-ID plus byte-identical event replay returns no plan, while a changed event under the same ID is rejected. A synthetic in-memory GitDataPort test applies the whole map as one expected-head commit. It proves that a competing plan built on the same old parent receives a non-fast-forward conflict with no partial file updates; after reopening the new exact head, a rebuilt second-event plan advances sequence and previous-event hash correctly.
 
 The candidate HEAD path is separate from the authoritative v1 `memory/v1/ledger/HEAD.json`. The existing Store and Auditor do not read or write it. Real GitDataPort integration and production activation remain separate, explicitly gated work.
+
+
+## Synthetic streaming Auditor prototype
+
+`audit_event_ledger_stream(port, commit_sha, page_size=...)` audits one candidate v2 ledger snapshot using only exact-commit reads. It reads the candidate HEAD and its content-addressed root, then walks the ordered index with opaque cursors and bounded pages. For every sequence it:
+- fetches the event JSON by its SHA-256-addressed path and verifies the bytes against the indexed digest;
+- validates the canonical v1 event envelope, event ID, actor/target, timezone-aware timestamp and payload digest field;
+- checks sequence continuity and the `previous_event_sha256` chain;
+- checks sequence, event-ID and event-digest membership against all three pinned indexes;
+- fetches the payload object by content SHA-256 and verifies canonical JSON and byte digest.
+
+After each page, the in-process node caches for all three trees are cleared. The result contains only the pinned commit/root, event count, number of pages and final event digest. The implementation does not materialize the full event list or retain a global seen-ID/digest set.
+
+Synthetic tests cover multiple bounded pages, exact-commit-only reads, empty ledgers, missing event records, payload digest corruption, broken previous-event chains, and mismatched HEAD tail metadata.
+
+**Explicit coverage boundary:** this prototype does not enumerate the full Git tree to discover orphan event records or orphan index nodes, validate every associated binary payload chunk, replay taxonomy transitions, or replace the production v1 Auditor. Those remain required before any production event-ledger migration or activation. The exact-commit read port may itself still use a bounded complete Git path index; end-to-end path traversal cost is tracked separately in #666.
