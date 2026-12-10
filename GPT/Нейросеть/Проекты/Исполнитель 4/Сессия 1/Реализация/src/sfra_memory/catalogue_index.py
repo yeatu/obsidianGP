@@ -88,7 +88,10 @@ class PersistentBPlusTree:
         self.fanout = fanout
         self.nodes: dict[str, bytes] = {}
         self.refs: dict[str, NodeRef] = {}
+        self.created_nodes: dict[str, bytes] = {}
         self._transaction_created: list[str] | None = None
+        self._read_port: CatalogueIndexReadPort | None = None
+        self._read_commit_sha: str | None = None
         self.root = self._store_leaf([])
 
     def _store(self, payload: dict[str, Any], minimum: int | str, maximum: int | str, count: int) -> NodeRef:
@@ -98,6 +101,7 @@ class PersistentBPlusTree:
         sha = _digest(raw)
         if sha not in self.nodes:
             self.nodes[sha] = raw
+            self.created_nodes[sha] = raw
             if self._transaction_created is not None:
                 self._transaction_created.append(sha)
         ref = NodeRef(sha, minimum, maximum, count)
@@ -115,6 +119,7 @@ class PersistentBPlusTree:
         for sha in self._transaction_created:
             self.nodes.pop(sha, None)
             self.refs.pop(sha, None)
+            self.created_nodes.pop(sha, None)
 
     def _finish_transaction(self) -> None:
         self._transaction_created = None
@@ -163,13 +168,14 @@ class PersistentBPlusTree:
 
     def _load(self, ref: NodeRef) -> dict[str, Any]:
         raw = self.nodes.get(ref.sha256)
-        if raw is None or _digest(raw) != ref.sha256:
+        if raw is None and self._read_port is not None and self._read_commit_sha is not None:
+            path = INDEX_NODE_PATH_PREFIX + ref.sha256.split(":", 1)[1] + ".json"
+            raw = self._read_port.read_file(self._read_commit_sha, path)
+            if raw is not None:
+                self.nodes[ref.sha256] = raw
+        if raw is None or len(raw) > MAX_BLOB_BYTES or _digest(raw) != ref.sha256:
             raise CatalogueIndexError("referenced immutable index node is missing or corrupt")
-        value = json.loads(raw.decode("utf-8"))
-        if canonical_json_bytes(value) != raw:
-            raise CatalogueIndexError("index node is not canonical JSON")
-        if not isinstance(value, dict):
-            raise CatalogueIndexError("index node envelope is malformed")
+        value = _strict_json_object(raw, "catalogue index node")
         is_leaf = value.get("leaf")
         expected_fields = {
             "entries" if is_leaf is True else "children",
@@ -187,7 +193,121 @@ class PersistentBPlusTree:
             or type(is_leaf) is not bool
         ):
             raise CatalogueIndexError("index node envelope is malformed")
+
+        if is_leaf:
+            entries = value["entries"]
+            if not isinstance(entries, list) or len(entries) > self.leaf_capacity:
+                raise CatalogueIndexError("index leaf entry count is invalid")
+            previous: int | str | None = None
+            for entry in entries:
+                if self.kind == "ordered":
+                    if not isinstance(entry, list) or len(entry) != 2:
+                        raise CatalogueIndexError("ordered leaf entry is malformed")
+                    key, item_digest = entry
+                    if type(key) is not int or key < 0:
+                        raise CatalogueIndexError("ordered leaf sequence is invalid")
+                    _validate_ref(item_digest)
+                else:
+                    key = entry
+                    _validate_ref(key)
+                if previous is not None and key <= previous:
+                    raise CatalogueIndexError("index leaf keys are not strictly ordered")
+                if self.kind == "ordered" and previous is not None and key != previous + 1:
+                    raise CatalogueIndexError("ordered leaf sequences are not contiguous")
+                previous = key
+            if entries:
+                minimum, maximum = (
+                    (entries[0], entries[-1])
+                    if self.kind == "membership"
+                    else (entries[0][0], entries[-1][0])
+                )
+            else:
+                minimum, maximum = (0, 0) if self.kind == "ordered" else ("", "")
+                if ref.count != 0:
+                    raise CatalogueIndexError("empty index leaf has a nonzero parent count")
+            actual = NodeRef(ref.sha256, minimum, maximum, len(entries))
+        else:
+            children_json = value["children"]
+            if not isinstance(children_json, list) or not 2 <= len(children_json) <= self.fanout:
+                raise CatalogueIndexError("index internal node fanout is invalid")
+            children: list[NodeRef] = []
+            total = 0
+            for item in children_json:
+                if not isinstance(item, dict) or set(item) != {"count", "max", "min", "sha256"}:
+                    raise CatalogueIndexError("index child descriptor is malformed")
+                child = NodeRef(item["sha256"], item["min"], item["max"], item["count"])
+                if (
+                    not isinstance(child.sha256, str)
+                    or not SHA256_REF_RE.fullmatch(child.sha256)
+                    or type(child.count) is not int
+                    or child.count < 1
+                ):
+                    raise CatalogueIndexError("index child identity/count is invalid")
+                if self.kind == "ordered":
+                    if (
+                        type(child.minimum) is not int
+                        or type(child.maximum) is not int
+                        or child.minimum < 0
+                        or child.maximum < child.minimum
+                    ):
+                        raise CatalogueIndexError("ordered child range descriptor is invalid")
+                else:
+                    if (
+                        not isinstance(child.minimum, str)
+                        or not isinstance(child.maximum, str)
+                        or not SHA256_REF_RE.fullmatch(child.minimum)
+                        or not SHA256_REF_RE.fullmatch(child.maximum)
+                        or child.minimum > child.maximum
+                    ):
+                        raise CatalogueIndexError("membership child range descriptor is invalid")
+                if children:
+                    previous_child = children[-1]
+                    if self.kind == "ordered":
+                        if previous_child.maximum + 1 != child.minimum:
+                            raise CatalogueIndexError("ordered child ranges are not contiguous")
+                    elif previous_child.maximum >= child.minimum:
+                        raise CatalogueIndexError("membership child ranges overlap")
+                children.append(child)
+                total += child.count
+            actual = NodeRef(ref.sha256, children[0].minimum, children[-1].maximum, total)
+
+        if actual != ref:
+            raise CatalogueIndexError("index node descriptor count/range mismatch")
+        self.refs[ref.sha256] = ref
         return value
+
+    @classmethod
+    def from_persisted_root(
+        cls,
+        kind: str,
+        root: NodeRef,
+        *,
+        leaf_capacity: int,
+        fanout: int,
+        port: "CatalogueIndexReadPort",
+        commit_sha: str,
+    ) -> "PersistentBPlusTree":
+        """Create a lazy mutation view over one immutable exact-commit root."""
+        if not isinstance(commit_sha, str) or not GIT_SHA_RE.fullmatch(commit_sha):
+            raise CatalogueIndexError("memory commit SHA is invalid")
+        tree = cls.__new__(cls)
+        if kind not in {"ordered", "membership"}:
+            raise CatalogueIndexError("index kind is invalid")
+        if type(leaf_capacity) is not int or leaf_capacity < 2 or type(fanout) is not int or fanout < 2:
+            raise CatalogueIndexError("persisted index node bounds are invalid")
+        tree.kind = kind
+        tree.leaf_capacity = leaf_capacity
+        tree.fanout = fanout
+        tree.nodes = {}
+        tree.refs = {}
+        tree.created_nodes = {}
+        tree._transaction_created = None
+        tree._read_port = port
+        tree._read_commit_sha = commit_sha
+        tree.root = root
+        # Verify only the root envelope now; inserts lazily load each path they touch.
+        tree._load(root)
+        return tree
 
     def _insert(self, ref: NodeRef, key: int | str, value: str) -> list[NodeRef]:
         node = self._load(ref)
@@ -534,6 +654,40 @@ class CatalogueIndexPair:
             raise CatalogueIndexError("ordered and membership indexes have different entry counts")
         self.ordered = ordered
         self.membership = membership
+
+    @classmethod
+    def from_root_descriptor(
+        cls,
+        port: "CatalogueIndexReadPort",
+        commit_sha: str,
+        root_bytes: bytes,
+    ) -> "CatalogueIndexPair":
+        """Open a lazy append view over a persisted immutable pair of roots."""
+        reader = PersistentCatalogueIndexReader(port, commit_sha, root_bytes)
+        ordered = PersistentBPlusTree.from_persisted_root(
+            "ordered",
+            reader.ordered_root,
+            leaf_capacity=reader.leaf_capacity,
+            fanout=reader.fanout,
+            port=port,
+            commit_sha=commit_sha,
+        )
+        membership = PersistentBPlusTree.from_persisted_root(
+            "membership",
+            reader.membership_root,
+            leaf_capacity=reader.leaf_capacity,
+            fanout=reader.fanout,
+            port=port,
+            commit_sha=commit_sha,
+        )
+        return cls(ordered, membership)
+
+    @property
+    def created_nodes(self) -> dict[str, bytes]:
+        return {
+            **self.ordered.created_nodes,
+            **self.membership.created_nodes,
+        }
 
     def append(self, digest: str) -> bool:
         _validate_ref(digest)
