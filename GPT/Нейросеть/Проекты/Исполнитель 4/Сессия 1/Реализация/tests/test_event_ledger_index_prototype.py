@@ -603,9 +603,12 @@ def test_synthetic_atomic_commit_rejects_stale_head_then_rebuilds_and_retries() 
     )
     assert port.branch_head() == commit2
     assert len(port.commits) == 2
-    assert set(port.commits[0]["updates"]).isdisjoint(
-        {"memory/v1/ledger/v2/HEAD.json", "memory/v1/objects/sha256/invalid.json"}
-    )
+    first_commit_updates = port.commits[0]["updates"]
+    assert EVENT_LEDGER_HEAD_PATH in first_commit_updates
+    assert event_record_path(event1_sha) in first_commit_updates
+    assert (
+        EVENT_OBJECT_PATH_PREFIX + content_digest(payload1).split(":", 1)[1] + ".json"
+    ) in first_commit_updates
     final_pair = load_pair_from_atomic_port(port)
     assert final_pair.validate() == 2
     final_pair.verify_event(synthetic_id(1), event1_sha, 1)
