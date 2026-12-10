@@ -157,9 +157,20 @@ def test_append_and_lookup_assignment_event_and_reference_blob() -> None:
     assert index.get_assignment_reference(assignment_id) == reference
     assert index.get_cardinality_representative(group_key) == reference
     assert len(index.reference_blobs) == 1
+    reference_sha = content_digest(reference.to_bytes())
     assert list(index.iter_assignment_sequence_items()) == [
-        (facet_assignment_sequence_key(11), next(iter(index.reference_blobs)).split("/")[-1][2:-5])
+        (facet_assignment_sequence_key(11), reference_sha)
     ]
+
+    port = MemoryPort()
+    root_bytes, _root_sha = persist(index, port)
+    reopened = FacetAssignmentLineageIndex.from_root_descriptor(port, COMMIT, root_bytes)
+    assert reopened.verify_assignment_event(
+        sequence=11,
+        event_sha256=event_sha,
+        assignment_sha256=assignment_sha,
+        assignment_id=assignment_id,
+    ) == reference
 
 
 def test_same_immutable_assignment_under_another_event_id_is_not_a_second_logical_id() -> None:
