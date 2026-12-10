@@ -1,18 +1,19 @@
-# Event ledger v2: bounded three-index prototype
+# Event ledger v2: bounded four-root candidate
 
-**Status:** synthetic engineering prototype only. The candidate is not wired into `MemoryStore`, `MemoryAuditor`, the current `ledger/HEAD.json`, or any live memory branch. This is evidence for Issue #666, not an accepted production contract.
+**Status:** integrated with the opt-in candidate-v2 `MemoryStore.append_record_v2()` path by synthetic-only PR #684. The v2 ledger HEAD and four indexes are committed atomically with the catalogue roots, record object and payload chunks. The production v1 Store/Auditor and live `sfra-memory` branch remain unchanged; this is not production activation or an accepted migration contract.
 
 ## Index shape
 
-The candidate uses three immutable content-addressed B+ trees with bounded leaves and internal fan-out:
+The candidate uses four immutable content-addressed B+ trees with bounded leaves and internal fan-out:
 
 1. **Sequence index:** zero-based ordinal -> immutable event SHA-256. Public ledger sequence numbers remain one-based; the mapping between the two is explicit.
 2. **Event-ID index:** domain-separated SHA-256(event ID) -> immutable event SHA-256. The event ID itself is not stored in the index.
 3. **Event-digest index:** immutable event SHA-256 -> domain-separated SHA-256(sequence). This rejects duplicate event digests assigned to different sequence numbers and lets a streaming Auditor check the exact sequence without keeping a global digest set.
+4. **Payload-chunk reference index:** domain-separated namespace + chunk SHA-256 -> chunk SHA-256. It deduplicates references within `interactions` or `artifacts` while keeping the two namespaces distinct, and lets the stream audit reconcile chunk files without a global membership set.
 
 The event ID hash domain is `sfra.memory.event-id.v1\0`; the sequence-token domain is `sfra.memory.event-sequence.v1\0`. The hash domains prevent accidental reuse of an unrelated SHA-256 reference as an event-ID key or sequence token.
 
-All three trees share node bounds. A path-copy append plans the three replacement roots before publishing any root in memory. If any of the three transaction begins or writes fails, only transactions started by that call are rolled back; a pre-existing caller-owned transaction is preserved. Exact event-ID + event-digest replay is idempotent. Reusing an event ID for a different digest, or reusing an event digest for a different event, is rejected.
+All four trees share node bounds. A path-copy append plans the four replacement roots before publishing any root in memory. If any transaction begin or write fails, only transactions started by that call are rolled back; a pre-existing caller-owned transaction is preserved. Exact event-ID + event-digest replay is idempotent. Reusing an event ID for a different digest, or reusing an event digest for a different event, is rejected.
 
 ## Root and immutable paths
 
@@ -25,7 +26,7 @@ The four event-ledger object namespaces use the first two digest hex characters 
 
 The bounded root descriptor carries four roots: ordered sequence, event ID, event digest and payload chunk references. It includes event count, unique chunk-reference count, tree version, ordering semantics, domain-separated key semantics, the content-addressed event-record layout, page maximum and leaf/fan-out parameters. It is read at one exact memory commit. Index nodes are fetched from that same commit only.
 
-`EventLedgerIndexPair.pending_updates()` returns only newly created reachable node blobs plus the new root descriptor. A future writer must write the immutable event JSON at its event-digest path and merge it with these updates, the ledger head and catalogue pointer, then commit the complete update set with the same expected-head non-force fast-forward operation. The helper itself performs no network calls and makes no writes.
+`EventLedgerIndexPair.pending_updates()` returns only newly created nodes reachable from the four current roots plus the new root descriptor. The candidate v2 `MemoryStore.append_record_v2()` now merges that plan with the catalogue index update, regular record object and payload bytes, then commits the complete set with one expected-head non-force fast-forward operation. The planner itself still performs no network calls and makes no writes. For the first append to an empty candidate catalogue, the empty four-root ledger is bootstrapped inside that same first commit; a non-empty legacy v1 event head without a v2 ledger is rejected rather than migrated.
 
 Read cursors bind the exact memory commit SHA, root descriptor digest and next zero-based page ordinal. A cursor cannot be reused against another commit or root.
 
@@ -41,11 +42,11 @@ This checks the event's sequence, unique ID and unique digest with three bounded
 
 ## Synthetic acceptance
 
-The prototype tests exercise:
+The synthetic prototype and Store integration tests exercise:
 - empty/singleton and multi-level boundaries;
 - append order and contiguous sequence numbering;
 - exact replay, reused event ID with different payload and duplicate event digest;
-- rollback across all three roots and preservation of a caller-owned transaction;
+- rollback across all four roots and preservation of a caller-owned transaction;
 - exact-commit lazy reads and immutable root descriptor roundtrips;
 - bounded page/cursor reads and stale commit/root rejection;
 - lazy append with only new reachable content-addressed nodes in the pending update set;
@@ -55,7 +56,7 @@ Leaf capacity and fan-out are candidate benchmark settings only. Worst-case meta
 
 ## Not implemented / safety boundary
 
-- No changes to `MemoryStore`, `MemoryAuditor`, `GitHubGitDataPort`, `ledger/HEAD.json`, v1 catalogue schemas, or production workflows.
+- No production `MemoryStore`/`MemoryAuditor` switch, no live `sfra-memory` writes, no v1 `ledger/HEAD.json` rewrite or migration, no source/Vault/`ГП/` reads/imports, and no workflow, W1, permission, trigger or production activation changes. The candidate v2 Store path uses `GitHubGitDataPort` only with synthetic fixtures in CI.
 - No migration, live `sfra-memory` writes, source/Vault/`ГП/` reads or imports, taxonomy change, W1 change or permission change.
 - No event files or event objects have been created by these tests outside synthetic in-memory fixtures.
 - The existing v1 event ledger and Auditor remain authoritative and unchanged.
@@ -64,7 +65,7 @@ Leaf capacity and fan-out are candidate benchmark settings only. Worst-case meta
 
 ## Synthetic atomic commit planning
 
-`prepare_event_ledger_commit()` builds a complete update plan for one append without committing it. It validates the canonical v1 event envelope, event ID, timezone-aware ISO-8601 timestamp, next sequence, previous-event digest, payload object SHA-256, and optional content-addressed transcript/artifact chunks. The pair must still be pinned to the exact expected commit and its roots must be unchanged from that persisted snapshot. It then appends the three index roots in memory and returns an immutable plan containing:
+`prepare_event_ledger_commit()` builds a complete update plan for one append without committing it. It validates the canonical v1 event envelope, event ID, timezone-aware ISO-8601 timestamp, next sequence, previous-event digest, payload object SHA-256, and optional content-addressed transcript/artifact chunks. The pair must still be pinned to the exact expected commit and its roots must be unchanged from that persisted snapshot (except the guarded empty-ledger bootstrap used by the first candidate append). It then appends the four index roots in memory and returns an immutable plan containing:
 
 - the exact expected Git parent SHA;
 - immutable event JSON at the event-digest path;
@@ -86,7 +87,7 @@ The candidate HEAD path is separate from the authoritative v1 `memory/v1/ledger/
 - checks sequence, event-ID and event-digest membership against all three pinned indexes;
 - fetches the payload object by content SHA-256 and verifies canonical JSON and byte digest.
 
-After each page, the in-process node caches for all three trees are cleared. The result contains only the pinned commit/root, event count, number of pages and final event digest. The implementation does not materialize the full event list or retain a global seen-ID/digest set.
+After each page, the in-process node caches for all four trees are cleared. The result contains only the pinned commit/root, event count, number of pages and final event digest. The implementation does not materialize the full event list or retain a global seen-ID/digest set.
 
 Synthetic tests cover multiple bounded pages, exact-commit-only reads, empty ledgers, missing event records, payload digest corruption, broken previous-event chains, and mismatched HEAD tail metadata.
 
@@ -101,7 +102,7 @@ The orphan scan recursively walks the event-record prefix, accepts only a two-he
 
 ## Exact-path reads in the streaming audit
 
-When the supplied port exposes `read_file_streaming(commit_sha, path)`, the v2 event audit selects it for the HEAD descriptor, root descriptor, event JSON records and payload objects. Each of the three persisted B+ readers is also explicitly configured to use the streaming reader for its content-addressed node fetches. This means the full event audit can run without materializing the adapter's commit-wide path dictionary. Ports used only in small in-memory tests may omit the optional method and continue to use `read_file()`.
+When the supplied port exposes `read_file_streaming(commit_sha, path)`, the v2 event audit selects it for the HEAD descriptor, root descriptor, event JSON records and payload objects. Each of the four persisted B+ readers is also explicitly configured to use the streaming reader for its content-addressed node fetches. This means the full event audit can run without materializing the adapter's commit-wide path dictionary. Ports used only in small in-memory tests may omit the optional method and continue to use `read_file()`.
 
 The direct reader traverses only the requested path from the exact commit's root tree, and the adapter caches small immutable direct-tree responses under a separate 4 MiB serialized-byte budget. The event-ledger end-to-end adapter test disables `_tree_index()` before audit; the audit still completes, proving that no HEAD/root/node/event/payload read falls back to the global index.
 
