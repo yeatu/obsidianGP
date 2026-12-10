@@ -263,6 +263,7 @@ class FacetAssignmentLineageIndex:
         *,
         commit_sha: str | None = None,
         root_sha: str | None = None,
+        last_assignment_event_sequence: int | None = None,
         new_references: Mapping[str, bytes] | None = None,
     ) -> None:
         trees = (
@@ -276,12 +277,21 @@ class FacetAssignmentLineageIndex:
         bounds = {(tree.leaf_capacity, tree.fanout) for tree in trees}
         if len(bounds) != 1:
             raise FacetAssignmentLineageError("lineage roots must use identical node bounds")
+        sequence_count = assignment_sequences.root.count
         if not (
-            assignment_sequences.root.count >= assignment_ids.root.count
-            and assignment_sequences.root.count >= reviewed_successors.root.count
-            and assignment_sequences.root.count >= cardinality_groups.root.count
+            sequence_count >= assignment_ids.root.count
+            and sequence_count >= reviewed_successors.root.count
+            and sequence_count >= cardinality_groups.root.count
         ):
             raise FacetAssignmentLineageError("lineage mapping counts are inconsistent")
+        if sequence_count == 0:
+            if last_assignment_event_sequence is not None:
+                raise FacetAssignmentLineageError("empty lineage sequence index has a non-empty tail")
+        elif (
+            type(last_assignment_event_sequence) is not int
+            or last_assignment_event_sequence < sequence_count
+        ):
+            raise FacetAssignmentLineageError("lineage last sequence is inconsistent with its event count")
         if commit_sha is not None and (
             not isinstance(commit_sha, str) or not GIT_SHA_RE.fullmatch(commit_sha)
         ):
@@ -294,6 +304,7 @@ class FacetAssignmentLineageIndex:
         self.cardinality_groups = cardinality_groups
         self.commit_sha = commit_sha
         self.root_sha = root_sha
+        self.last_assignment_event_sequence = last_assignment_event_sequence
         self._new_references = dict(new_references or {})
 
     @classmethod
@@ -323,6 +334,7 @@ class FacetAssignmentLineageIndex:
         root = _strict_json_object(root_bytes, "facet-assignment lineage root")
         required = {
             "assignment_event_count",
+            "last_assignment_event_sequence",
             "assignment_event_sequence_key",
             "assignment_event_sequence_root",
             "assignment_id_count",
@@ -368,6 +380,12 @@ class FacetAssignmentLineageIndex:
         group_count = root["cardinality_group_count"]
         if max(id_count, successor_count, group_count) > event_count:
             raise FacetAssignmentLineageError("lineage root counts exceed assignment event count")
+        last_sequence = root.get("last_assignment_event_sequence")
+        if event_count == 0:
+            if last_sequence is not None:
+                raise FacetAssignmentLineageError("empty lineage root has a non-empty sequence tail")
+        elif type(last_sequence) is not int or last_sequence < event_count:
+            raise FacetAssignmentLineageError("lineage root last sequence is inconsistent with its count")
         leaf_capacity = root.get("leaf_capacity")
         fanout = root.get("fanout")
         if type(leaf_capacity) is not int or leaf_capacity < 2 or type(fanout) is not int or fanout < 2:
@@ -397,6 +415,7 @@ class FacetAssignmentLineageIndex:
             *trees,
             commit_sha=commit_sha,
             root_sha=content_digest(root_bytes),
+            last_assignment_event_sequence=last_sequence,
         )
 
     @property
@@ -524,6 +543,13 @@ class FacetAssignmentLineageIndex:
             raise FacetAssignmentLineageConflict(
                 "assignment event sequence is already bound to another immutable reference"
             )
+        if (
+            self.last_assignment_event_sequence is not None
+            and sequence <= self.last_assignment_event_sequence
+        ):
+            raise FacetAssignmentLineageConflict(
+                "assignment event sequences must be appended in strictly increasing order"
+            )
 
         prior_assignment_ref = self.assignment_ids.get(assignment_key)
         if prior_assignment_ref is not None:
@@ -532,16 +558,46 @@ class FacetAssignmentLineageIndex:
                 raise FacetAssignmentLineageConflict(
                     "assignment ID already belongs to a different immutable record"
                 )
+            if prior_reference.sequence >= sequence:
+                raise FacetAssignmentLineageConflict(
+                    "assignment ID lineage points to a non-prior event"
+                )
 
         predecessor_key = (
             facet_assignment_predecessor_key(predecessor_assignment_id)
             if predecessor_assignment_id is not None
             else None
         )
-        if predecessor_key is not None and self.reviewed_successors.get(predecessor_key) is not None:
-            raise FacetAssignmentLineageConflict(
-                "a proposed assignment can have only one reviewed successor"
+        if predecessor_key is not None:
+            if predecessor_assignment_id == assignment_id:
+                raise FacetAssignmentLineageConflict(
+                    "a reviewed assignment cannot supersede itself"
+                )
+            parent_reference_sha = self.assignment_ids.get(
+                facet_assignment_id_key(predecessor_assignment_id)
             )
+            if parent_reference_sha is None:
+                raise FacetAssignmentLineageConflict(
+                    "reviewed assignment predecessor is missing from the lineage index"
+                )
+            parent_reference = self._read_reference(parent_reference_sha)
+            if parent_reference.sequence >= sequence:
+                raise FacetAssignmentLineageConflict(
+                    "reviewed assignment predecessor must occur at an earlier event sequence"
+                )
+            if self.reviewed_successors.get(predecessor_key) is not None:
+                raise FacetAssignmentLineageConflict(
+                    "a proposed assignment can have only one reviewed successor"
+                )
+
+        if cardinality_group_key is not None:
+            representative_sha = self.cardinality_groups.get(cardinality_group_key)
+            if representative_sha is not None:
+                representative = self._read_reference(representative_sha)
+                if representative.sequence >= sequence:
+                    raise FacetAssignmentLineageConflict(
+                        "cardinality representative must occur at an earlier event sequence"
+                    )
 
         trees = (
             self.assignment_sequences,
@@ -613,6 +669,7 @@ class FacetAssignmentLineageIndex:
             self.cardinality_groups.root,
         ) = new_roots
         self._new_references[reference_sha] = reference_bytes
+        self.last_assignment_event_sequence = sequence
         return True
 
     def verify_assignment_event(
@@ -701,6 +758,7 @@ class FacetAssignmentLineageIndex:
         root = canonical_json_bytes(
             {
                 "assignment_event_count": self.assignment_event_count,
+                "last_assignment_event_sequence": self.last_assignment_event_sequence,
                 "assignment_event_sequence_key": _SEQUENCE_KEY_ALGORITHM,
                 "assignment_event_sequence_root": self.assignment_sequences.root.as_json(),
                 "assignment_id_count": self.assignment_id_count,
@@ -752,6 +810,20 @@ def build_facet_assignment_lineage_head(
         or lineage_root["assignment_event_count"] > event_count
     ):
         raise FacetAssignmentLineageError("lineage root format or event count is invalid")
+    last_sequence = lineage_root.get("last_assignment_event_sequence")
+    assignment_count = lineage_root["assignment_event_count"]
+    if (
+        (assignment_count == 0 and last_sequence is not None)
+        or (
+            assignment_count > 0
+            and (
+                type(last_sequence) is not int
+                or last_sequence < assignment_count
+                or last_sequence > event_count
+            )
+        )
+    ):
+        raise FacetAssignmentLineageError("lineage root sequence tail is inconsistent with EventLedger")
     root_sha = content_digest(lineage_root_bytes)
     head = canonical_json_bytes(
         {
