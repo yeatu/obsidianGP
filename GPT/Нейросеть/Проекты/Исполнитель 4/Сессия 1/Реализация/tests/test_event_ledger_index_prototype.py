@@ -974,9 +974,12 @@ def append_synthetic_payload_event(
     number: int,
     record_kind: str,
     payload_record: dict[str, object],
-    chunk_path: str,
-    chunk_bytes: bytes,
+    chunk_path: str | None = None,
+    chunk_bytes: bytes | None = None,
 ) -> str:
+    if (chunk_path is None) != (chunk_bytes is None):
+        raise AssertionError("chunk path and bytes must be supplied together")
+    additional_blobs = {} if chunk_path is None else {chunk_path: chunk_bytes}
     pair = load_pair_from_atomic_port(port)
     previous_sha = pair.ordered.get(pair.event_count - 1) if pair.event_count else None
     payload_object = canonical_json_bytes(payload_record)
@@ -997,7 +1000,7 @@ def append_synthetic_payload_event(
         expected_head_sha=port.head,
         event_bytes=event_bytes,
         payload_object_bytes=payload_object,
-        additional_blobs={chunk_path: chunk_bytes},
+        additional_blobs=additional_blobs,
     )
     assert plan is not None
     return port.commit_files(
@@ -1117,20 +1120,19 @@ def test_streaming_event_audit_rejects_missing_and_corrupt_payload_chunks() -> N
         audit_event_ledger_stream(port, exact_head, page_size=1)
 
 
-def test_streaming_event_audit_rejects_wrong_combined_chunk_manifest_digest() -> None:
+def test_event_writer_rejects_wrong_combined_chunk_manifest_digest() -> None:
     port, _root = make_empty_atomic_ledger_port()
     interaction, chunk_path, chunk_bytes = interaction_chunk_record(1)
     interaction["transcript_payload"]["sha256"] = event_sha(987)
-    append_synthetic_payload_event(
-        port,
-        number=1,
-        record_kind="interaction_record",
-        payload_record=interaction,
-        chunk_path=chunk_path,
-        chunk_bytes=chunk_bytes,
-    )
-    with pytest.raises(EventLedgerStreamAuditError, match="complete payload digest"):
-        audit_event_ledger_stream(port, port.head, page_size=1)
+    with pytest.raises(EventLedgerIndexError, match="aggregate manifest digest/size"):
+        append_synthetic_payload_event(
+            port,
+            number=1,
+            record_kind="interaction_record",
+            payload_record=interaction,
+            chunk_path=chunk_path,
+            chunk_bytes=chunk_bytes,
+        )
 
 
 def test_streaming_event_audit_rejects_payload_identity_and_unsupported_taxonomy_event() -> None:
@@ -1146,12 +1148,6 @@ def test_streaming_event_audit_rejects_payload_identity_and_unsupported_taxonomy
         number=1,
         record_kind="interaction_record",
         payload_record=bad_record,
-        chunk_path=(
-            "memory/v1/interactions/chunks/"
-            + content_digest(b"synthetic-unused-chunk").split(":", 1)[1]
-            + ".bin"
-        ),
-        chunk_bytes=b"synthetic-unused-chunk",
     )
     with pytest.raises(EventLedgerStreamAuditError, match="logical identity"):
         audit_event_ledger_stream(port, port.head, page_size=1)
