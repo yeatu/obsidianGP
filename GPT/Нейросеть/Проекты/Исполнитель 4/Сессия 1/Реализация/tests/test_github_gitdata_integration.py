@@ -7,6 +7,7 @@ from urllib.parse import urlparse
 import pytest
 
 from sfra_memory.canonical import canonical_json_bytes, content_digest
+from sfra_memory.catalogue_index import INDEX_NODE_PATH_PREFIX, build_catalogue_indexes
 from sfra_memory.event_ledger import (
     EVENT_LEDGER_HEAD_PATH,
     EventLedgerIndexPair,
@@ -15,7 +16,14 @@ from sfra_memory.event_ledger import (
     event_record_path,
     prepare_event_ledger_commit,
 )
-from sfra_memory.github_gitdata import BranchConflict, GitDataError, GitHubGitDataPort
+from sfra_memory.github_gitdata import (
+    BranchConflict,
+    GitDataError,
+    GitHubGitDataPort,
+    MEMORY_BRANCH,
+    MEMORY_ROOT,
+)
+from sfra_memory.store import MemoryStore
 
 
 class FakeResponse:
@@ -893,3 +901,185 @@ def test_event_ledger_end_to_end_uses_real_gitdata_adapter_and_streaming_orphan_
     ]
     assert direct_tree_reads
     assert fake.branch_head == event_head
+
+
+
+def test_memory_store_append_and_four_root_event_ledger_are_one_gitdata_commit(monkeypatch):
+    fake = FakeGitHubApi()
+    port = make_port(monkeypatch, fake)
+    base_head = port.branch_head()
+
+    families = (
+        "knowledge_records",
+        "interaction_records",
+        "facet_assignments",
+        "computation_artifacts",
+    )
+    catalogue_indexes = {}
+    seed_updates = {
+        f"{MEMORY_ROOT}ledger/HEAD.json": canonical_json_bytes({
+            "format": "sfra.memory.event-head.v1",
+            "schema_version": 1,
+            "sequence": 0,
+            "event_id": None,
+            "event_sha256": None,
+            "previous_event_sha256": None,
+        }),
+        f"{MEMORY_ROOT}schemas/interaction-record.schema.json": canonical_json_bytes({
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "type": "object",
+            "required": [
+                "format",
+                "schema_version",
+                "session_id",
+                "sequence",
+                "capture_mode",
+                "created_at",
+                "participants",
+                "entries",
+                "state",
+            ],
+            "properties": {
+                "format": {"const": "sfra.interaction-record.v1"},
+                "schema_version": {"const": 1},
+                "interaction_id": {"type": "string"},
+                "session_id": {"type": "string", "minLength": 1},
+                "sequence": {"type": "integer", "minimum": 1},
+                "capture_mode": {"enum": ["full_transcript"]},
+                "created_at": {"type": "string", "format": "date-time"},
+                "participants": {"type": "array", "minItems": 1},
+                "entries": {"type": "array"},
+                "state": {"enum": ["open", "closed", "superseded", "archived"]},
+            },
+        }),
+    }
+    for family in families:
+        ordered, membership, root_bytes = build_catalogue_indexes([])
+        for tree in (ordered, membership):
+            for digest, raw in tree.nodes.items():
+                seed_updates[INDEX_NODE_PATH_PREFIX + digest.split(":", 1)[1] + ".json"] = raw
+        root_sha = content_digest(root_bytes)
+        root_path = (
+            f"{MEMORY_ROOT}catalogue/index-roots/{family}/sha256/"
+            f"{root_sha.split(':', 1)[1]}.json"
+        )
+        seed_updates[root_path] = root_bytes
+        catalogue_indexes[family] = {
+            "path": root_path,
+            "sha256": root_sha,
+            "count": 0,
+        }
+
+    seed_updates[f"{MEMORY_ROOT}catalogue/current.json"] = canonical_json_bytes({
+        "format": "sfra.memory.catalogue.v2",
+        "schema_version": 2,
+        "generation": 0,
+        "branch": MEMORY_BRANCH,
+        "root": "memory/v1",
+        "taxonomy": {
+            "taxonomy_id": "sfra.core",
+            "version": 1,
+            "path": f"{MEMORY_ROOT}taxonomy/core-v1.json",
+            "sha256": None,
+            "status": "draft",
+        },
+        "source_snapshots": [],
+        "catalogue_indexes": catalogue_indexes,
+        "event_head": None,
+        "updated_at": None,
+    })
+    seeded_head = port.commit_files(
+        seed_updates,
+        expected_head=base_head,
+        message="Synthetic v2 catalogue and empty legacy event-head fixture",
+        branch=MEMORY_BRANCH,
+    )
+
+    # The complete Store -> catalogue indexes -> four event roots -> chunk
+    # references -> commit read-back -> audit path must not build a global
+    # commit-wide path dictionary.
+    port._tree_cache.clear()
+    monkeypatch.setattr(
+        port,
+        "_tree_index",
+        lambda _sha: pytest.fail("candidate v2 Store append must use exact-path streaming reads"),
+    )
+
+    transcript = "synthetic Store + Ledger atomic integration " + ("x" * 600_000)
+    record = {
+        "format": "sfra.interaction-record.v1",
+        "schema_version": 1,
+        "session_id": "adapter-store-ledger-v2",
+        "sequence": 1,
+        "capture_mode": "full_transcript",
+        "created_at": "2026-12-10T14:00:00Z",
+        "participants": [{"participant_id": "owner", "role": "user"}],
+        "entries": [{
+            "entry_id": "adapter-store-ledger-turn",
+            "entry_type": "message",
+            "created_at": "2026-12-10T14:00:00Z",
+            "speaker_id": "owner",
+            "content": transcript,
+            "content_format": "plain_text",
+        }],
+        "state": "open",
+    }
+    result = MemoryStore(port).append_interaction_record_v2(
+        record,
+        event_id="adapter-store-ledger-event",
+        actor_type="assistant",
+        actor_id="synthetic-runner",
+        created_at="2026-12-10T14:00:00Z",
+    )
+
+    assert result.sequence == 1
+    assert result.idempotent_replay is False
+    assert result.commit_sha == fake.branch_head
+    assert result.commit_sha != seeded_head
+    stored = port.read_file_streaming(result.commit_sha, result.object_path)
+    record_object = json.loads(stored)
+    manifest = record_object["transcript_payload"]
+    event_head_raw = port.read_file_streaming(result.commit_sha, EVENT_LEDGER_HEAD_PATH)
+    event_head = json.loads(event_head_raw)
+    assert event_head["event_count"] == event_head["sequence"] == 1
+
+    catalogue = json.loads(port.read_file_streaming(
+        result.commit_sha,
+        f"{MEMORY_ROOT}catalogue/current.json",
+    ))
+    assert catalogue["generation"] == 1
+    assert catalogue["event_head"] == {
+        "sequence": 1,
+        "event_id": result.event_id,
+        "event_sha256": result.event_sha256,
+    }
+
+    root_bytes = port.read_file_streaming(result.commit_sha, event_head["root_path"])
+    pair = EventLedgerIndexPair.from_root_descriptor(port, result.commit_sha, root_bytes)
+    assert pair.event_count == 1
+    assert pair.payload_chunk_count == len(manifest["parts"])
+    pair.verify_event(result.event_id, result.event_sha256, 1)
+    for part in manifest["parts"]:
+        pair.verify_payload_chunk("interactions", part["sha256"])
+
+    report = audit_event_ledger_stream(
+        port,
+        result.commit_sha,
+        page_size=1,
+        scan_orphan_event_records=True,
+        scan_orphan_payload_chunks=True,
+    )
+    assert report.event_count == 1
+    assert report.event_record_file_count == 1
+    assert report.orphan_event_record_count == 0
+    assert report.payload_chunks_verified == len(manifest["parts"])
+    assert report.payload_chunk_file_count == len(manifest["parts"])
+    assert report.orphan_payload_chunk_file_count == 0
+    assert port._tree_cache == {}
+    assert port._tree_entry_cache_bytes <= 4 * 1024 * 1024
+
+    # Exactly two writes: initial synthetic fixture, then the single atomic
+    # Store + catalogue + event-ledger commit. Neither uses force updates.
+    patches = [call for call in fake.calls if call[0] == "PATCH"]
+    assert len(patches) == 2
+    assert all(json.loads(call[3])["force"] is False for call in patches)

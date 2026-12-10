@@ -1,7 +1,8 @@
-"""Synthetic-only v2 append-only event ledger index primitives.
+"""Candidate-v2 append-only event ledger index primitives.
 
-The ledger is intentionally not wired into MemoryStore, MemoryAuditor or the
-live sfra-memory branch. It proves a bounded, immutable four-index contract:
+The four-index ledger is integrated only into the opt-in synthetic candidate
+MemoryStore path. It is not activated for the live sfra-memory branch or the
+production MemoryAuditor. It proves a bounded, immutable four-index contract:
 
 * zero-based append order -> immutable event SHA-256;
 * domain-separated event-ID hash -> immutable event SHA-256;
@@ -856,7 +857,13 @@ def prepare_event_ledger_commit(
         raise EventLedgerIndexError("expected event-ledger commit SHA is invalid")
     if pair.commit_sha != expected_head_sha:
         raise EventLedgerIndexError("event-ledger pair is not pinned to the exact expected commit")
-    if pair.root_sha is None or content_digest(pair.root_descriptor()) != pair.root_sha:
+    if pair.root_sha is None:
+        # A new v2 catalogue may bootstrap its empty four-root ledger in the
+        # same first expected-head commit as the first event. No non-empty
+        # draft or previously populated ledger may use this bootstrap path.
+        if pair.event_count != 0 or pair.payload_chunk_count != 0:
+            raise EventLedgerIndexError("only an empty event ledger may bootstrap its first persisted roots")
+    elif content_digest(pair.root_descriptor()) != pair.root_sha:
         raise EventLedgerIndexError("event-ledger pair contains unpersisted draft roots; reload the exact commit")
     event = _validated_event_record(event_bytes)
     event_id = event["event_id"]
@@ -1504,3 +1511,37 @@ def build_event_ledger_indexes(
     pair = EventLedgerIndexPair(ordered, event_ids, event_digests, chunk_index)
     pair.validate()
     return pair, pair.root_descriptor()
+
+
+
+def empty_event_ledger_pair_for_commit(
+    port: CatalogueIndexReadPort,
+    commit_sha: str,
+    *,
+    leaf_capacity: int = 256,
+    fanout: int = 128,
+) -> EventLedgerIndexPair:
+    """Create an empty four-root bootstrap draft pinned to one exact base commit.
+
+    The empty root nodes are still only in memory. The first event commit plan
+    includes those nodes, the resulting four roots, the root descriptor, event
+    record, payload object, chunks and v2 HEAD in one atomic update map.
+    """
+    if not isinstance(commit_sha, str) or not GIT_SHA_RE.fullmatch(commit_sha):
+        raise EventLedgerIndexError("event-ledger bootstrap commit SHA is invalid")
+    if not callable(getattr(port, "read_file", None)):
+        raise EventLedgerIndexError("event-ledger bootstrap requires an exact-path read port")
+    pair, _root_bytes = build_event_ledger_indexes(
+        [],
+        leaf_capacity=leaf_capacity,
+        fanout=fanout,
+    )
+    pair.commit_sha = commit_sha
+    pair.root_sha = None
+    for tree in (pair.ordered, pair.event_ids, pair.event_digests, pair.payload_chunks):
+        tree._read_port = port
+        tree._read_commit_sha = commit_sha
+        tree._read_node_path_prefix = EVENT_LEDGER_NODE_PATH_PREFIX
+        tree._read_node_path_sharded = True
+        tree._read_path_streaming = True
+    return pair
