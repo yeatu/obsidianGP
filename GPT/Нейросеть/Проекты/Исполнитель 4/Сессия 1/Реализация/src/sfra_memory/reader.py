@@ -120,7 +120,7 @@ class MemoryReader:
             "facet_assignments": _MAX_FACET_ASSIGNMENTS,
             "computation_artifacts": _MAX_COMPUTATION_ARTIFACTS,
         }
-        if family not in families:
+        if not isinstance(family, str) or family not in families:
             raise MemoryReadError("catalogue page family is unsupported")
         if type(limit) is not int or not 1 <= limit <= MAX_PAGE_ENTRIES:
             raise MemoryReadError(f"catalogue page limit must be between 1 and {MAX_PAGE_ENTRIES}")
