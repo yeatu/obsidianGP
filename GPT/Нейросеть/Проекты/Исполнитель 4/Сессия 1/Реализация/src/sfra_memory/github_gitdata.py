@@ -62,8 +62,8 @@ class GitHubGitDataPort:
         # a batch of reads from one snapshot does not refetch the same full tree.
         self._tree_cache: OrderedDict[str, dict[str, dict[str, Any]]] = OrderedDict()
         self._tree_cache_limit = 4
-        # Small non-recursive tree responses are safe to cache by immutable tree SHA.
-        # The entry-count budget bounds this cache independently of repository size.
+        # Small non-recursive tree responses are immutable by tree SHA and safe to cache.
+        # A serialized-byte budget bounds this cache independently of repository size.
         self._tree_entry_cache: OrderedDict[
             str, tuple[tuple[dict[str, Any], ...], int]
         ] = OrderedDict()
