@@ -1444,3 +1444,110 @@ class MemoryStore:
             )
 
         raise BranchConflict("memory branch changed during each bounded v2 write attempt")
+
+
+    def append_interaction_record_v2(
+        self,
+        record: Mapping[str, Any],
+        *,
+        event_id: str,
+        actor_type: str,
+        actor_id: str,
+        created_at: str,
+    ) -> AppendResult:
+        """Persist an interaction and, when needed, its transcript chunks in v2."""
+        interaction = dict(record)
+        entries = interaction.get("entries")
+        if not isinstance(entries, list):
+            raise ValueError("interaction entries must be a list")
+        entries_bytes = canonical_json_bytes(entries)
+        if len(entries_bytes) > _MAX_ARTIFACT_BYTES:
+            raise MemoryStoreError("interaction transcript exceeds the configured total size limit")
+
+        extra_objects: dict[str, bytes] = {}
+        if len(entries_bytes) > _MAX_INLINE_INTERACTION_BYTES:
+            parts: list[dict[str, Any]] = []
+            for offset in range(0, len(entries_bytes), _ARTIFACT_CHUNK_BYTES):
+                chunk = entries_bytes[offset : offset + _ARTIFACT_CHUNK_BYTES]
+                chunk_digest = content_digest(chunk)
+                chunk_path = (
+                    f"{MEMORY_ROOT}interactions/chunks/{chunk_digest.split(':', 1)[1]}.bin"
+                )
+                extra_objects[chunk_path] = chunk
+                parts.append({
+                    "path": chunk_path,
+                    "sha256": chunk_digest,
+                    "byte_size": len(chunk),
+                })
+            interaction["entries"] = []
+            interaction["transcript_payload"] = {
+                "media_type": "application/vnd.sfra.interaction-entries+json",
+                "sha256": content_digest(entries_bytes),
+                "byte_size": len(entries_bytes),
+                "parts": parts,
+            }
+
+        return self.append_record_v2(
+            interaction,
+            record_kind="interaction_record",
+            event_id=event_id,
+            actor_type=actor_type,
+            actor_id=actor_id,
+            created_at=created_at,
+            target_type="interaction",
+            additional_objects=extra_objects,
+        )
+
+    def append_artifact_payload_v2(
+        self,
+        record: Mapping[str, Any],
+        payload: bytes,
+        *,
+        event_id: str,
+        actor_type: str,
+        actor_id: str,
+        created_at: str,
+    ) -> AppendResult:
+        """Persist a computation artifact and its chunks atomically in v2."""
+        if not isinstance(payload, bytes) or not payload:
+            raise ValueError("artifact payload must be non-empty bytes")
+        if len(payload) > _MAX_ARTIFACT_BYTES:
+            raise MemoryStoreError("artifact payload exceeds the configured total size limit")
+        artifact = dict(record)
+        payload_meta = artifact.get("payload")
+        if not isinstance(payload_meta, Mapping):
+            raise ValueError("artifact payload metadata must be an object")
+        media_type = payload_meta.get("media_type")
+        if not isinstance(media_type, str) or not media_type:
+            raise ValueError("artifact media_type is required")
+
+        parts: list[dict[str, Any]] = []
+        extra_objects: dict[str, bytes] = {}
+        for offset in range(0, len(payload), _ARTIFACT_CHUNK_BYTES):
+            chunk = payload[offset : offset + _ARTIFACT_CHUNK_BYTES]
+            chunk_digest = content_digest(chunk)
+            chunk_path = (
+                f"{MEMORY_ROOT}artifacts/chunks/{chunk_digest.split(':', 1)[1]}.bin"
+            )
+            extra_objects[chunk_path] = chunk
+            parts.append({
+                "path": chunk_path,
+                "sha256": chunk_digest,
+                "byte_size": len(chunk),
+            })
+        artifact["payload"] = {
+            "media_type": media_type,
+            "sha256": content_digest(payload),
+            "byte_size": len(payload),
+            "parts": parts,
+        }
+        return self.append_record_v2(
+            artifact,
+            record_kind="computation_artifact",
+            event_id=event_id,
+            actor_type=actor_type,
+            actor_id=actor_id,
+            created_at=created_at,
+            target_type="computation_artifact",
+            additional_objects=extra_objects,
+        )
