@@ -489,13 +489,23 @@ def test_prepare_event_ledger_commit_bundles_all_blobs_under_fixed_namespaces() 
     with pytest.raises(TypeError):
         plan.updates["memory/v1/forbidden.json"] = b"not mutable"
 
-    # Exact event bytes replay without a new commit plan or another index append.
+    # Persist the plan, reopen the exact new snapshot, then replay without a
+    # second commit plan or another index append.
+    commit_sha = port.commit_files(
+        plan.updates,
+        expected_head=plan.expected_head_sha,
+        message=plan.message,
+        branch=MEMORY_BRANCH,
+    )
+    persisted_pair = load_pair_from_atomic_port(port)
+    assert persisted_pair.commit_sha == commit_sha
     assert prepare_event_ledger_commit(
-        pair,
-        expected_head_sha=port.head,
+        persisted_pair,
+        expected_head_sha=commit_sha,
         event_bytes=event_bytes,
         payload_object_bytes=payload,
     ) is None
+    assert len(port.commits) == 1
 
 
 def test_prepare_event_ledger_commit_rejects_wrong_sequence_previous_hash_and_payload() -> None:
