@@ -851,10 +851,16 @@ class MemoryStore:
     ) -> AppendResult:
         if record_kind not in _ID_FIELDS:
             raise ValueError("unsupported record_kind")
-        if not _EVENT_ID_RE.fullmatch(event_id or ""):
+        if not isinstance(event_id, str) or not _EVENT_ID_RE.fullmatch(event_id):
             raise ValueError("event_id must be a stable 1-128 character idempotency key")
-        if actor_type not in {"user", "assistant", "system", "tool"} or not actor_id:
+        if (
+            actor_type not in {"user", "assistant", "system", "tool"}
+            or not isinstance(actor_id, str)
+            or not actor_id
+        ):
             raise ValueError("actor identity is invalid")
+        if not isinstance(record, Mapping):
+            raise ValueError("record must be a mapping")
         if not isinstance(target_type, str) or not target_type:
             raise ValueError("target_type is required")
         timestamp = self._parse_time(created_at)
@@ -1119,6 +1125,112 @@ class MemoryStore:
             if extra_path != expected_chunk_path:
                 raise ValueError("artifact chunk path does not match its SHA-256 content identity")
 
+        def validate_payload_chunks(head: str) -> None:
+            expected_paths: set[str] = set()
+
+            if record_kind == "interaction_record":
+                manifest = supplied.get("transcript_payload")
+                if manifest is not None:
+                    if (
+                        not isinstance(manifest, Mapping)
+                        or set(manifest) != {"media_type", "sha256", "byte_size", "parts"}
+                        or manifest.get("media_type") != "application/vnd.sfra.interaction-entries+json"
+                        or not isinstance(manifest.get("sha256"), str)
+                        or not re.fullmatch(r"^sha256:[0-9a-f]{64}$", manifest["sha256"])
+                        or type(manifest.get("byte_size")) is not int
+                        or not 1 <= manifest["byte_size"] <= _MAX_ARTIFACT_BYTES
+                        or not isinstance(manifest.get("parts"), list)
+                        or not manifest["parts"]
+                        or supplied.get("entries") != []
+                    ):
+                        raise MemoryStoreError("interaction transcript payload manifest is malformed")
+                    chunks: list[bytes] = []
+                    for part in manifest["parts"]:
+                        if (
+                            not isinstance(part, Mapping)
+                            or set(part) != {"path", "sha256", "byte_size"}
+                            or not isinstance(part.get("sha256"), str)
+                            or not re.fullmatch(r"^sha256:[0-9a-f]{64}$", part["sha256"])
+                            or type(part.get("byte_size")) is not int
+                            or not 1 <= part["byte_size"] <= MAX_BLOB_BYTES
+                        ):
+                            raise MemoryStoreError("interaction transcript chunk descriptor is malformed")
+                        expected_path = (
+                            f"memory/v1/interactions/chunks/{part['sha256'].split(':', 1)[1]}.bin"
+                        )
+                        if part.get("path") != expected_path or expected_path in expected_paths:
+                            raise MemoryStoreError("interaction transcript chunk path is invalid or duplicated")
+                        expected_paths.add(expected_path)
+                        chunk = extra_objects.get(expected_path)
+                        if chunk is None:
+                            chunk = self.port.read_file(head, expected_path)
+                        if (
+                            not isinstance(chunk, bytes)
+                            or len(chunk) != part["byte_size"]
+                            or content_digest(chunk) != part["sha256"]
+                        ):
+                            raise MemoryStoreError("interaction transcript chunk is missing or corrupt")
+                        chunks.append(chunk)
+                    payload = b"".join(chunks)
+                    if (
+                        len(payload) != manifest["byte_size"]
+                        or content_digest(payload) != manifest["sha256"]
+                    ):
+                        raise MemoryStoreError("interaction transcript reconstructed payload digest/size mismatch")
+            elif record_kind == "computation_artifact":
+                manifest = supplied.get("payload")
+                if (
+                    not isinstance(manifest, Mapping)
+                    or set(manifest) != {"media_type", "sha256", "byte_size", "parts"}
+                    or not isinstance(manifest.get("media_type"), str)
+                    or not manifest["media_type"]
+                    or not isinstance(manifest.get("sha256"), str)
+                    or not re.fullmatch(r"^sha256:[0-9a-f]{64}$", manifest["sha256"])
+                    or type(manifest.get("byte_size")) is not int
+                    or not 1 <= manifest["byte_size"] <= _MAX_ARTIFACT_BYTES
+                    or not isinstance(manifest.get("parts"), list)
+                    or not manifest["parts"]
+                ):
+                    raise MemoryStoreError("computation artifact payload manifest is malformed")
+                chunks = []
+                for part in manifest["parts"]:
+                    if (
+                        not isinstance(part, Mapping)
+                        or set(part) != {"path", "sha256", "byte_size"}
+                        or not isinstance(part.get("sha256"), str)
+                        or not re.fullmatch(r"^sha256:[0-9a-f]{64}$", part["sha256"])
+                        or type(part.get("byte_size")) is not int
+                        or not 1 <= part["byte_size"] <= MAX_BLOB_BYTES
+                    ):
+                        raise MemoryStoreError("computation artifact chunk descriptor is malformed")
+                    expected_path = (
+                        f"memory/v1/artifacts/chunks/{part['sha256'].split(':', 1)[1]}.bin"
+                    )
+                    if part.get("path") != expected_path or expected_path in expected_paths:
+                        raise MemoryStoreError("computation artifact chunk path is invalid or duplicated")
+                    expected_paths.add(expected_path)
+                    chunk = extra_objects.get(expected_path)
+                    if chunk is None:
+                        chunk = self.port.read_file(head, expected_path)
+                    if (
+                        not isinstance(chunk, bytes)
+                        or len(chunk) != part["byte_size"]
+                        or content_digest(chunk) != part["sha256"]
+                    ):
+                        raise MemoryStoreError("computation artifact chunk is missing or corrupt")
+                    chunks.append(chunk)
+                payload = b"".join(chunks)
+                if (
+                    len(payload) != manifest["byte_size"]
+                    or content_digest(payload) != manifest["sha256"]
+                ):
+                    raise MemoryStoreError("computation artifact reconstructed payload digest/size mismatch")
+            elif extra_objects:
+                raise MemoryStoreError("this v2 record family cannot reference additional payload chunks")
+
+            if set(extra_objects) != expected_paths:
+                raise MemoryStoreError("additional payload chunks do not exactly match the record manifest")
+
         family_names = {
             "knowledge_records",
             "interaction_records",
@@ -1159,6 +1271,7 @@ class MemoryStore:
                 observed_extra = self.port.read_file(head, extra_path)
                 if observed_extra is not None and observed_extra != extra_payload:
                     raise MemoryStoreError("content-addressed artifact chunk collision")
+            validate_payload_chunks(head)
 
             catalogue_raw = self.port.read_file(head, catalogue_path)
             ledger_raw = self.port.read_file(head, ledger_path)
