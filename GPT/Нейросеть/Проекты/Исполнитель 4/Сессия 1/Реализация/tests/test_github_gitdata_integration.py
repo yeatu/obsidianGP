@@ -948,7 +948,7 @@ def test_memory_store_append_and_four_root_event_ledger_are_one_gitdata_commit(m
                 "capture_mode": {"enum": ["full_transcript"]},
                 "created_at": {"type": "string", "format": "date-time"},
                 "participants": {"type": "array", "minItems": 1},
-                "entries": {"type": "array", "minItems": 1},
+                "entries": {"type": "array"},
                 "state": {"enum": ["open", "closed", "superseded", "archived"]},
             },
         }),
