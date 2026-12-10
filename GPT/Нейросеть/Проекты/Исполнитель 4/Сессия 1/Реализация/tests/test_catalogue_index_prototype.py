@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import base64
 import hashlib
 import json
 
@@ -242,3 +243,61 @@ def test_one_million_synthetic_entries_keep_every_blob_and_root_bounded() -> Non
         (number, values[number]) for number in range(count - 7, count)
     ]
     assert membership.get(values[count // 2]) == values[count // 2]
+
+
+
+def test_cursor_rejects_duplicate_keys_noncanonical_json_padding_and_extensions() -> None:
+    commit_sha = "a" * 40
+    root_sha = "sha256:" + "b" * 64
+    payload = {
+        "format": "sfra.memory.catalogue-cursor.v2",
+        "memory_commit_sha": commit_sha,
+        "next_sequence": 256,
+        "root_sha256": root_sha,
+        "schema_version": 2,
+    }
+
+    def encode_raw(raw: bytes) -> str:
+        return base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
+
+    duplicate_keys = (
+        b'{"format":"sfra.memory.catalogue-cursor.v2",'
+        b'"format":"sfra.memory.catalogue-cursor.v2"}'
+    )
+    with pytest.raises(CatalogueIndexError, match="malformed"):
+        decode_cursor(
+            encode_raw(duplicate_keys),
+            expected_commit_sha=commit_sha,
+            expected_root_sha=root_sha,
+        )
+
+    noncanonical_json = json.dumps(payload, sort_keys=True).encode("utf-8")
+    with pytest.raises(CatalogueIndexError, match="exact memory commit"):
+        decode_cursor(
+            encode_raw(noncanonical_json),
+            expected_commit_sha=commit_sha,
+            expected_root_sha=root_sha,
+        )
+
+    extended_payload = dict(payload, unexpected_extension="must-not-be-ignored")
+    extended_json = json.dumps(
+        extended_payload, sort_keys=True, separators=(",", ":")
+    ).encode("utf-8")
+    with pytest.raises(CatalogueIndexError, match="exact memory commit"):
+        decode_cursor(
+            encode_raw(extended_json),
+            expected_commit_sha=commit_sha,
+            expected_root_sha=root_sha,
+        )
+
+    canonical_json = json.dumps(
+        payload, sort_keys=True, separators=(",", ":")
+    ).encode("utf-8")
+    padded_token = base64.urlsafe_b64encode(canonical_json).decode("ascii")
+    assert padded_token != encode_raw(canonical_json)
+    with pytest.raises(CatalogueIndexError, match="exact memory commit"):
+        decode_cursor(
+            padded_token,
+            expected_commit_sha=commit_sha,
+            expected_root_sha=root_sha,
+        )
