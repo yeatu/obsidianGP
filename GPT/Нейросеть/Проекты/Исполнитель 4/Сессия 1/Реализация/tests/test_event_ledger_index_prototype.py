@@ -4,11 +4,14 @@ import json
 
 import pytest
 
-from sfra_memory.canonical import content_digest
+from sfra_memory.canonical import canonical_json_bytes, content_digest
 from sfra_memory.catalogue_index import CatalogueIndexError, CatalogueIndexReadPort, MAX_BLOB_BYTES, PersistentBPlusTree, encode_cursor
+from sfra_memory.github_gitdata import BranchConflict, MEMORY_BRANCH
 from sfra_memory.event_ledger import (
     EVENT_LEDGER_FORMAT,
+    EVENT_LEDGER_HEAD_PATH,
     EVENT_LEDGER_NODE_PATH_PREFIX,
+    EVENT_OBJECT_PATH_PREFIX,
     EVENT_RECORD_PATH_PREFIX,
     DuplicateEventDigest,
     EventIdempotencyConflict,
@@ -16,7 +19,10 @@ from sfra_memory.event_ledger import (
     EventLedgerIndexPair,
     build_event_ledger_indexes,
     event_id_key,
+    event_ledger_root_path,
+    event_record_path,
     event_sequence_key,
+    prepare_event_ledger_commit,
 )
 
 
@@ -326,3 +332,284 @@ def test_event_record_path_is_digest_addressed() -> None:
     assert path.startswith("memory/v1/ledger/v2/event-records/sha256/")
     with pytest.raises(EventLedgerIndexError):
         event_record_path("../unsafe")
+
+
+
+def event_payload(number: int) -> bytes:
+    return canonical_json_bytes(
+        {
+            "format": "synthetic.event-payload.v1",
+            "schema_version": 1,
+            "record_key": f"payload-{number:04d}",
+            "value": f"synthetic payload {number}",
+        }
+    )
+
+
+def event_record(
+    event_id: str,
+    sequence: int,
+    payload_sha: str,
+    previous_event_sha: str | None,
+) -> bytes:
+    return canonical_json_bytes(
+        {
+            "format": "sfra.memory.event.v1",
+            "schema_version": 1,
+            "event_id": event_id,
+            "sequence": sequence,
+            "event_type": "interaction_record_added",
+            "created_at": "2026-12-10T00:00:00Z",
+            "actor": {"actor_type": "assistant", "actor_id": "synthetic-runner"},
+            "target": {"target_type": "interaction_record", "target_id": f"interaction-{sequence}"},
+            "payload_sha256": payload_sha,
+            "previous_event_sha256": previous_event_sha,
+            "metadata": {"record_kind": "interaction_record"},
+        }
+    )
+
+
+class AtomicEventLedgerPort:
+    """In-memory GitDataPort fake; each commit applies the complete update map once."""
+
+    def __init__(self, initial_head: str, initial_files: dict[str, bytes]) -> None:
+        self.head = initial_head
+        self.snapshots = {initial_head: dict(initial_files)}
+        self.commit_count = 0
+        self.commits: list[dict[str, object]] = []
+
+    def branch_head(self, branch: str = MEMORY_BRANCH) -> str:
+        if branch != MEMORY_BRANCH:
+            raise ValueError("unexpected branch")
+        return self.head
+
+    def read_file(self, commit_sha: str, path: str) -> bytes | None:
+        return self.snapshots.get(commit_sha, {}).get(path)
+
+    def commit_files(
+        self,
+        updates,
+        *,
+        expected_head: str,
+        message: str,
+        branch: str = MEMORY_BRANCH,
+    ) -> str:
+        if branch != MEMORY_BRANCH:
+            raise ValueError("unexpected branch")
+        if expected_head != self.head:
+            raise BranchConflict("synthetic non-fast-forward")
+        if not updates:
+            raise ValueError("empty commit plan")
+        new_snapshot = dict(self.snapshots[self.head])
+        new_snapshot.update(dict(updates))
+        self.commit_count += 1
+        new_head = f"{self.commit_count:040x}"
+        self.snapshots[new_head] = new_snapshot
+        self.commits.append(
+            {
+                "expected_head": expected_head,
+                "message": message,
+                "updates": dict(updates),
+                "commit_sha": new_head,
+            }
+        )
+        self.head = new_head
+        return new_head
+
+
+def make_empty_atomic_ledger_port():
+    pair, root_bytes = build_event_ledger_indexes([])
+    root_sha = content_digest(root_bytes)
+    root_path = event_ledger_root_path(root_sha)
+    files = pair.pending_updates()
+    files[EVENT_LEDGER_HEAD_PATH] = canonical_json_bytes(
+        {
+            "format": "sfra.memory.event-ledger-head.v2",
+            "schema_version": 2,
+            "sequence": 0,
+            "event_count": 0,
+            "event_id_key": None,
+            "event_sha256": None,
+            "previous_event_sha256": None,
+            "root_path": root_path,
+            "root_sha256": root_sha,
+        }
+    )
+    initial_head = "a" * 40
+    return AtomicEventLedgerPort(initial_head, files), root_bytes
+
+
+def load_pair_from_atomic_port(port: AtomicEventLedgerPort) -> EventLedgerIndexPair:
+    head_bytes = port.read_file(port.head, EVENT_LEDGER_HEAD_PATH)
+    assert head_bytes is not None
+    head = json.loads(head_bytes)
+    root_bytes = port.read_file(port.head, head["root_path"])
+    assert root_bytes is not None
+    return EventLedgerIndexPair.from_root_descriptor(port, port.head, root_bytes)
+
+
+def test_prepare_event_ledger_commit_bundles_all_blobs_under_fixed_namespaces() -> None:
+    port, root_bytes = make_empty_atomic_ledger_port()
+    pair = EventLedgerIndexPair.from_root_descriptor(port, port.head, root_bytes)
+    payload = event_payload(1)
+    payload_sha = content_digest(payload)
+    event_bytes = event_record(synthetic_id(1), 1, payload_sha, None)
+    chunk = b"synthetic transcript chunk"
+    chunk_path = (
+        "memory/v1/interactions/chunks/"
+        + content_digest(chunk).split(":", 1)[1]
+        + ".bin"
+    )
+
+    plan = prepare_event_ledger_commit(
+        pair,
+        expected_head_sha=port.head,
+        event_bytes=event_bytes,
+        payload_object_bytes=payload,
+        additional_blobs={chunk_path: chunk},
+    )
+    assert plan is not None
+    expected_event_sha = content_digest(event_bytes)
+    assert plan.sequence == 1
+    assert plan.event_sha256 == expected_event_sha
+    assert plan.expected_head_sha == "a" * 40
+    assert plan.updates[event_record_path(expected_event_sha)] == event_bytes
+    assert plan.updates[EVENT_OBJECT_PATH_PREFIX + payload_sha.split(":", 1)[1] + ".json"] == payload
+    assert plan.updates[chunk_path] == chunk
+    assert EVENT_LEDGER_HEAD_PATH in plan.updates
+    assert event_ledger_root_path(plan.root_sha256) in plan.updates
+    assert any(path.startswith(EVENT_LEDGER_NODE_PATH_PREFIX) for path in plan.updates)
+    assert all(path.startswith("memory/v1/") for path in plan.updates)
+    head = json.loads(plan.updates[EVENT_LEDGER_HEAD_PATH])
+    assert head["sequence"] == head["event_count"] == 1
+    assert head["event_sha256"] == expected_event_sha
+    assert head["root_sha256"] == plan.root_sha256
+    assert head["previous_event_sha256"] is None
+
+    with pytest.raises(TypeError):
+        plan.updates["memory/v1/forbidden.json"] = b"not mutable"
+
+    # Exact event bytes replay without a new commit plan or another index append.
+    assert prepare_event_ledger_commit(
+        pair,
+        expected_head_sha=port.head,
+        event_bytes=event_bytes,
+        payload_object_bytes=payload,
+    ) is None
+
+
+def test_prepare_event_ledger_commit_rejects_wrong_sequence_previous_hash_and_payload() -> None:
+    port, root_bytes = make_empty_atomic_ledger_port()
+    pair = EventLedgerIndexPair.from_root_descriptor(port, port.head, root_bytes)
+    payload = event_payload(1)
+    payload_sha = content_digest(payload)
+
+    wrong_sequence = event_record(synthetic_id(1), 2, payload_sha, None)
+    with pytest.raises(EventLedgerIndexError, match="next append-only"):
+        prepare_event_ledger_commit(
+            pair,
+            expected_head_sha=port.head,
+            event_bytes=wrong_sequence,
+            payload_object_bytes=payload,
+        )
+
+    wrong_payload = event_record(synthetic_id(1), 1, event_sha(900), None)
+    with pytest.raises(EventLedgerIndexError, match="does not match"):
+        prepare_event_ledger_commit(
+            pair,
+            expected_head_sha=port.head,
+            event_bytes=wrong_payload,
+            payload_object_bytes=payload,
+        )
+
+    wrong_previous = event_record(synthetic_id(1), 1, payload_sha, event_sha(777))
+    with pytest.raises(EventLedgerIndexError, match="previous-event digest"):
+        prepare_event_ledger_commit(
+            pair,
+            expected_head_sha=port.head,
+            event_bytes=wrong_previous,
+            payload_object_bytes=payload,
+        )
+
+    with pytest.raises(EventLedgerIndexError, match="expected event-ledger commit SHA"):
+        prepare_event_ledger_commit(
+            pair,
+            expected_head_sha="not-a-git-sha",
+            event_bytes=event_record(synthetic_id(1), 1, payload_sha, None),
+            payload_object_bytes=payload,
+        )
+
+
+def test_synthetic_atomic_commit_rejects_stale_head_then_rebuilds_and_retries() -> None:
+    port, root_bytes = make_empty_atomic_ledger_port()
+    base_head = port.head
+    first_pair = EventLedgerIndexPair.from_root_descriptor(port, base_head, root_bytes)
+    competing_pair = EventLedgerIndexPair.from_root_descriptor(port, base_head, root_bytes)
+
+    payload1 = event_payload(1)
+    event1 = event_record(synthetic_id(1), 1, content_digest(payload1), None)
+    plan1 = prepare_event_ledger_commit(
+        first_pair,
+        expected_head_sha=base_head,
+        event_bytes=event1,
+        payload_object_bytes=payload1,
+    )
+    payload2 = event_payload(2)
+    event2_stale = event_record(synthetic_id(2), 1, content_digest(payload2), None)
+    stale_plan = prepare_event_ledger_commit(
+        competing_pair,
+        expected_head_sha=base_head,
+        event_bytes=event2_stale,
+        payload_object_bytes=payload2,
+    )
+    assert plan1 is not None and stale_plan is not None
+
+    commit1 = port.commit_files(
+        plan1.updates,
+        expected_head=plan1.expected_head_sha,
+        message=plan1.message,
+        branch=MEMORY_BRANCH,
+    )
+    assert port.branch_head() == commit1
+    snapshot_after_first = dict(port.snapshots[commit1])
+    with pytest.raises(BranchConflict):
+        port.commit_files(
+            stale_plan.updates,
+            expected_head=stale_plan.expected_head_sha,
+            message=stale_plan.message,
+            branch=MEMORY_BRANCH,
+        )
+    assert port.branch_head() == commit1
+    assert port.snapshots[commit1] == snapshot_after_first
+    assert event_record_path(content_digest(event2_stale)) not in snapshot_after_first
+    assert len(port.commits) == 1
+
+    # Reload the new exact head, rebind the previous-event hash and prepare again.
+    pair_after_first = load_pair_from_atomic_port(port)
+    event1_sha = content_digest(event1)
+    event2 = event_record(synthetic_id(2), 2, content_digest(payload2), event1_sha)
+    retried_plan = prepare_event_ledger_commit(
+        pair_after_first,
+        expected_head_sha=commit1,
+        event_bytes=event2,
+        payload_object_bytes=payload2,
+    )
+    assert retried_plan is not None
+    commit2 = port.commit_files(
+        retried_plan.updates,
+        expected_head=retried_plan.expected_head_sha,
+        message=retried_plan.message,
+        branch=MEMORY_BRANCH,
+    )
+    assert port.branch_head() == commit2
+    assert len(port.commits) == 2
+    assert set(port.commits[0]["updates"]).isdisjoint(
+        {"memory/v1/ledger/v2/HEAD.json", "memory/v1/objects/sha256/invalid.json"}
+    )
+    final_pair = load_pair_from_atomic_port(port)
+    assert final_pair.validate() == 2
+    final_pair.verify_event(synthetic_id(1), event1_sha, 1)
+    final_pair.verify_event(synthetic_id(2), content_digest(event2), 2)
+    final_head = json.loads(port.read_file(commit2, EVENT_LEDGER_HEAD_PATH))
+    assert final_head["sequence"] == final_head["event_count"] == 2
+    assert final_head["previous_event_sha256"] == event1_sha
