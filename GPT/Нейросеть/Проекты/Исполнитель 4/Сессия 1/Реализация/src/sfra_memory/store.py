@@ -1271,6 +1271,7 @@ class MemoryStore:
                 for extra_path, extra_payload in extra_objects.items():
                     if self.port.read_file(head, extra_path) != extra_payload:
                         raise MemoryStoreError("idempotent event points to a missing or inconsistent chunk")
+                validate_payload_chunks(head)
                 return AppendResult(
                     branch=MEMORY_BRANCH,
                     commit_sha=head,
