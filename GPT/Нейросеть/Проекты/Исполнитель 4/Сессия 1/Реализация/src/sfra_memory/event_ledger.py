@@ -1395,7 +1395,7 @@ def audit_event_ledger_stream(
                             "payload chunk path iterator returned a path outside its namespace"
                         )
                     filename = path[len(prefix):]
-                    if not re.fullmatch(r"[0-9a-f]{64}\\.bin", filename):
+                    if not re.fullmatch(r"[0-9a-f]{64}\.bin", filename):
                         raise EventLedgerStreamAuditError(
                             "payload chunk directory contains a non-content-addressed filename"
                         )
