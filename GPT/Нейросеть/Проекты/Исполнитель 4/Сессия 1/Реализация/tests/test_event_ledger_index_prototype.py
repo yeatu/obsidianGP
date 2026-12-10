@@ -514,6 +514,16 @@ def test_prepare_event_ledger_commit_rejects_wrong_sequence_previous_hash_and_pa
     payload = event_payload(1)
     payload_sha = content_digest(payload)
 
+    missing_timezone = json.loads(event_record(synthetic_id(1), 1, payload_sha, None))
+    missing_timezone["created_at"] = "2026-12-10T00:00:00"
+    with pytest.raises(EventLedgerIndexError, match="timezone-aware"):
+        prepare_event_ledger_commit(
+            pair,
+            expected_head_sha=port.head,
+            event_bytes=canonical_json_bytes(missing_timezone),
+            payload_object_bytes=payload,
+        )
+
     wrong_sequence = event_record(synthetic_id(1), 2, payload_sha, None)
     with pytest.raises(EventLedgerIndexError, match="next append-only"):
         prepare_event_ledger_commit(
