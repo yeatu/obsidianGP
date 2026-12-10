@@ -190,10 +190,17 @@ def test_gitdata_commit_is_atomic_fast_forwarded_and_read_back(monkeypatch):
     first = b'{"format":"sfra.memory.object.v1","value":"one"}'
     second = b'{"sequence":1}'
 
+    monkeypatch.setattr(
+        port,
+        "_tree_index",
+        lambda _sha: pytest.fail("commit read-back must not construct a full path index"),
+    )
+    first_path = "memory/v1/objects/sha256/" + "a" * 64 + ".json"
+    second_path = "memory/v1/ledger/HEAD.json"
     commit_sha = port.commit_files(
         {
-            "memory/v1/objects/sha256/" + "a" * 64 + ".json": first,
-            "memory/v1/ledger/HEAD.json": second,
+            first_path: first,
+            second_path: second,
         },
         expected_head=original_head,
         message="SFRA integration test write",
@@ -201,8 +208,10 @@ def test_gitdata_commit_is_atomic_fast_forwarded_and_read_back(monkeypatch):
 
     assert fake.branch_head == commit_sha
     assert commit_sha != original_head
-    assert port.read_file(commit_sha, "memory/v1/objects/sha256/" + "a" * 64 + ".json") == first
-    assert port.read_file(commit_sha, "memory/v1/ledger/HEAD.json") == second
+    assert port.read_file_streaming(commit_sha, first_path) == first
+    assert port.read_file_streaming(commit_sha, second_path) == second
+    assert port._tree_cache == {}
+    assert port._tree_entry_cache_bytes <= 4 * 1024 * 1024
     assert all(call[3] is None for call in fake.calls if call[0] == "GET")
     ref_updates = [call for call in fake.calls if call[0] == "PATCH"]
     assert len(ref_updates) == 1
@@ -211,7 +220,8 @@ def test_gitdata_commit_is_atomic_fast_forwarded_and_read_back(monkeypatch):
         call for call in fake.calls
         if call[0] == "GET" and "/git/trees/" in call[1]
     ]
-    assert len(tree_reads) == 1
+    assert len(tree_reads) > 1
+    assert all(call[2] == "" for call in tree_reads)
 
 
 def test_gitdata_adapter_rejects_branch_and_path_escape(monkeypatch):
