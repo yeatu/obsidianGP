@@ -375,7 +375,7 @@ def event_record(
             "created_at": "2026-12-10T00:00:00Z",
             "actor": {"actor_type": "assistant", "actor_id": "synthetic-runner"},
             "target": {
-                "target_type": "artifact" if record_kind == "computation_artifact" else "interaction_record",
+                "target_type": "artifact" if record_kind == "computation_artifact" else "interaction",
                 "target_id": f"artifact-{sequence}" if record_kind == "computation_artifact" else f"interaction-{sequence}",
             },
             "payload_sha256": payload_sha,
@@ -1076,4 +1076,55 @@ def test_streaming_event_audit_rejects_wrong_combined_chunk_manifest_digest() ->
         chunk_bytes=chunk_bytes,
     )
     with pytest.raises(EventLedgerStreamAuditError, match="complete payload digest"):
+        audit_event_ledger_stream(port, port.head, page_size=1)
+
+
+def test_streaming_event_audit_rejects_payload_identity_and_unsupported_taxonomy_event() -> None:
+    port, _root = make_empty_atomic_ledger_port()
+    bad_record = {
+        "format": "sfra.interaction-record.v1",
+        "schema_version": 1,
+        "interaction_id": "different-target",
+        "entries": [],
+    }
+    append_synthetic_payload_event(
+        port,
+        number=1,
+        record_kind="interaction_record",
+        payload_record=bad_record,
+        chunk_path=(
+            "memory/v1/interactions/chunks/"
+            + content_digest(b"synthetic-unused-chunk").split(":", 1)[1]
+            + ".bin"
+        ),
+        chunk_bytes=b"synthetic-unused-chunk",
+    )
+    with pytest.raises(EventLedgerStreamAuditError, match="logical identity"):
+        audit_event_ledger_stream(port, port.head, page_size=1)
+
+    port, _root = make_empty_atomic_ledger_port()
+    pair = load_pair_from_atomic_port(port)
+    payload = event_payload(1)
+    event_bytes = event_record(
+        "taxonomy-candidate",
+        1,
+        content_digest(payload),
+        None,
+        record_kind=None,
+        event_type="facet_taxonomy_proposed",
+    )
+    plan = prepare_event_ledger_commit(
+        pair,
+        expected_head_sha=port.head,
+        event_bytes=event_bytes,
+        payload_object_bytes=payload,
+    )
+    assert plan is not None
+    port.commit_files(
+        plan.updates,
+        expected_head=plan.expected_head_sha,
+        message=plan.message,
+        branch=MEMORY_BRANCH,
+    )
+    with pytest.raises(EventLedgerStreamAuditError, match="does not yet support taxonomy events"):
         audit_event_ledger_stream(port, port.head, page_size=1)
