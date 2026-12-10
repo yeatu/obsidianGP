@@ -29,6 +29,7 @@ GIT_SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 FORMAT_NODE = "sfra.memory.catalogue-index-node.v2"
 FORMAT_ROOT = "sfra.memory.catalogue-index-root.v2"
 FORMAT_CURSOR = "sfra.memory.catalogue-cursor.v2"
+INDEX_NODE_PATH_PREFIX = "memory/v1/catalogue/index-nodes/sha256/"
 MAX_PAGE_ENTRIES = 256
 
 
@@ -77,8 +78,8 @@ class PersistentBPlusTree:
         leaf_capacity: int = 256,
         fanout: int = 128,
     ) -> None:
-        if kind not in {"ordered", "membership"}:
-            raise ValueError("kind must be 'ordered' or 'membership'")
+        if kind not in {"ordered", "membership", "mapping"}:
+            raise ValueError("kind must be 'ordered', 'membership' or 'mapping'")
         if type(leaf_capacity) is not int or leaf_capacity < 2:
             raise ValueError("leaf_capacity must be an integer >= 2")
         if type(fanout) is not int or fanout < 2:
@@ -92,6 +93,7 @@ class PersistentBPlusTree:
         self._transaction_created: list[str] | None = None
         self._read_port: CatalogueIndexReadPort | None = None
         self._read_commit_sha: str | None = None
+        self._read_node_path_prefix = INDEX_NODE_PATH_PREFIX
         self.root = self._store_leaf([])
 
     def _store(self, payload: dict[str, Any], minimum: int | str, maximum: int | str, count: int) -> NodeRef:
@@ -168,13 +170,18 @@ class PersistentBPlusTree:
 
     def _load(self, ref: NodeRef) -> dict[str, Any]:
         raw = self.nodes.get(ref.sha256)
+        requested_path: str | None = None
         if raw is None and self._read_port is not None and self._read_commit_sha is not None:
-            path = INDEX_NODE_PATH_PREFIX + ref.sha256.split(":", 1)[1] + ".json"
-            raw = self._read_port.read_file(self._read_commit_sha, path)
+            requested_path = self._read_node_path_prefix + ref.sha256.split(":", 1)[1] + ".json"
+            raw = self._read_port.read_file(self._read_commit_sha, requested_path)
             if raw is not None:
                 self.nodes[ref.sha256] = raw
-        if raw is None or len(raw) > MAX_BLOB_BYTES or _digest(raw) != ref.sha256:
-            raise CatalogueIndexError("referenced immutable index node is missing or corrupt")
+        if raw is None:
+            raise CatalogueIndexError(
+                f"referenced immutable index node is missing or corrupt at {requested_path or '<local index cache>'}"
+            )
+        if len(raw) > MAX_BLOB_BYTES or _digest(raw) != ref.sha256:
+            raise CatalogueIndexError("referenced immutable index node is missing or corrupt (size/digest check failed)")
         value = _strict_json_object(raw, "catalogue index node")
         is_leaf = value.get("leaf")
         expected_fields = {
@@ -200,16 +207,19 @@ class PersistentBPlusTree:
                 raise CatalogueIndexError("index leaf entry count is invalid")
             previous: int | str | None = None
             for entry in entries:
-                if self.kind == "ordered":
-                    if not isinstance(entry, list) or len(entry) != 2:
-                        raise CatalogueIndexError("ordered leaf entry is malformed")
-                    key, item_digest = entry
-                    if type(key) is not int or key < 0:
-                        raise CatalogueIndexError("ordered leaf sequence is invalid")
-                    _validate_ref(item_digest)
-                else:
+                if self.kind == "membership":
                     key = entry
                     _validate_ref(key)
+                else:
+                    if not isinstance(entry, list) or len(entry) != 2:
+                        raise CatalogueIndexError(f"{self.kind} leaf entry is malformed")
+                    key, item_digest = entry
+                    if self.kind == "ordered":
+                        if type(key) is not int or key < 0:
+                            raise CatalogueIndexError("ordered leaf sequence is invalid")
+                    else:
+                        _validate_ref(key)
+                    _validate_ref(item_digest)
                 if previous is not None and key <= previous:
                     raise CatalogueIndexError("index leaf keys are not strictly ordered")
                 if self.kind == "ordered" and previous is not None and key != previous + 1:
@@ -259,7 +269,7 @@ class PersistentBPlusTree:
                         or not SHA256_REF_RE.fullmatch(child.maximum)
                         or child.minimum > child.maximum
                     ):
-                        raise CatalogueIndexError("membership child range descriptor is invalid")
+                        raise CatalogueIndexError(f"{self.kind} child range descriptor is invalid")
                 if children:
                     previous_child = children[-1]
                     if self.kind == "ordered":
@@ -286,13 +296,21 @@ class PersistentBPlusTree:
         fanout: int,
         port: "CatalogueIndexReadPort",
         commit_sha: str,
+        node_path_prefix: str = INDEX_NODE_PATH_PREFIX,
     ) -> "PersistentBPlusTree":
         """Create a lazy mutation view over one immutable exact-commit root."""
         if not isinstance(commit_sha, str) or not GIT_SHA_RE.fullmatch(commit_sha):
             raise CatalogueIndexError("memory commit SHA is invalid")
         tree = cls.__new__(cls)
-        if kind not in {"ordered", "membership"}:
+        if kind not in {"ordered", "membership", "mapping"}:
             raise CatalogueIndexError("index kind is invalid")
+        if (
+            not isinstance(node_path_prefix, str)
+            or not node_path_prefix.startswith("memory/v1/")
+            or not node_path_prefix.endswith("/")
+            or ".." in node_path_prefix.split("/")
+        ):
+            raise CatalogueIndexError("persisted index node path prefix is invalid")
         if type(leaf_capacity) is not int or leaf_capacity < 2 or type(fanout) is not int or fanout < 2:
             raise CatalogueIndexError("persisted index node bounds are invalid")
         tree.kind = kind
@@ -304,6 +322,7 @@ class PersistentBPlusTree:
         tree._transaction_created = None
         tree._read_port = port
         tree._read_commit_sha = commit_sha
+        tree._read_node_path_prefix = node_path_prefix
         tree.root = root
         # Verify only the root envelope now; inserts lazily load each path they touch.
         tree._load(root)
@@ -364,13 +383,18 @@ class PersistentBPlusTree:
             if key > self.root.count:
                 raise CatalogueIndexError("ordered index append would create a sequence gap")
             _validate_ref(value)
-        else:
+        elif self.kind == "membership":
             if not isinstance(key, str):
                 raise CatalogueIndexError("membership index keys must be strings")
             _validate_ref(key)
             _validate_ref(value)
             if key != value:
                 raise CatalogueIndexError("membership index key and value must be the same digest")
+        else:
+            if not isinstance(key, str):
+                raise CatalogueIndexError("mapping index keys must be SHA-256 references")
+            _validate_ref(key)
+            _validate_ref(value)
         before = self.root.sha256
         self.root = self._planned_root(key, value)
         return self.root.sha256 != before
@@ -477,13 +501,18 @@ class PersistentBPlusTree:
                     raise CatalogueIndexError("ordered bulk-load sequences must be contiguous from zero")
                 expected_sequence += 1
                 _validate_ref(value)
-            else:
+            elif kind == "membership":
                 if not isinstance(key, str):
                     raise CatalogueIndexError("membership index keys must be strings")
                 _validate_ref(key)
                 _validate_ref(value)
                 if key != value:
                     raise CatalogueIndexError("membership index key and value must be the same digest")
+            else:
+                if not isinstance(key, str):
+                    raise CatalogueIndexError("mapping index keys must be SHA-256 references")
+                _validate_ref(key)
+                _validate_ref(value)
             if seen and key <= previous:
                 raise CatalogueIndexError("bulk-load keys must be strictly increasing and unique")
             seen = True
@@ -536,16 +565,19 @@ class PersistentBPlusTree:
                     raise CatalogueIndexError("index leaf entry count is invalid")
                 previous: int | str | None = None
                 for item in entries:
-                    if self.kind == "ordered":
-                        if not isinstance(item, list) or len(item) != 2:
-                            raise CatalogueIndexError("ordered index leaf entry is malformed")
-                        key, value = item
-                        if type(key) is not int or key < 0:
-                            raise CatalogueIndexError("ordered leaf key is invalid")
-                        _validate_ref(value)
-                    else:
+                    if self.kind == "membership":
                         key = item
                         _validate_ref(key)
+                    else:
+                        if not isinstance(item, list) or len(item) != 2:
+                            raise CatalogueIndexError(f"{self.kind} index leaf entry is malformed")
+                        key, value = item
+                        if self.kind == "ordered":
+                            if type(key) is not int or key < 0:
+                                raise CatalogueIndexError("ordered leaf key is invalid")
+                        else:
+                            _validate_ref(key)
+                        _validate_ref(value)
                     if previous is not None and key <= previous:
                         raise CatalogueIndexError("index leaf keys are not strictly ordered")
                     if self.kind == "ordered" and previous is not None and key != previous + 1:
@@ -671,6 +703,7 @@ class CatalogueIndexPair:
             fanout=reader.fanout,
             port=port,
             commit_sha=commit_sha,
+            node_path_prefix=INDEX_NODE_PATH_PREFIX,
         )
         membership = PersistentBPlusTree.from_persisted_root(
             "membership",
@@ -679,6 +712,7 @@ class CatalogueIndexPair:
             fanout=reader.fanout,
             port=port,
             commit_sha=commit_sha,
+            node_path_prefix=INDEX_NODE_PATH_PREFIX,
         )
         return cls(ordered, membership)
 
