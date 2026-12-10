@@ -1421,7 +1421,7 @@ class MemoryStore:
                         not isinstance(tail_event_bytes, bytes)
                         or content_digest(tail_event_bytes) != event_sha
                     ):
-                        raise MemoryStoreError("v2 event-ledger tail record is missing or corrupt")
+                        raise MemoryStoreError("current event ledger references a missing or corrupt tail event")
                     tail_event = self._json_object(tail_event_bytes, "v2 event-ledger tail event")
                     tail_event_id = tail_event.get("event_id")
                     if (
