@@ -4,7 +4,7 @@ import json
 
 import pytest
 
-from sfra_memory.canonical import canonical_json_bytes, content_digest
+from sfra_memory.canonical import canonical_json_bytes, content_digest, logical_record_id
 from sfra_memory.catalogue_index import CatalogueIndexError, CatalogueIndexReadPort, MAX_BLOB_BYTES, MAX_PAGE_ENTRIES, PersistentBPlusTree, encode_cursor
 from sfra_memory.github_gitdata import BranchConflict, MEMORY_BRANCH
 from sfra_memory.facet_assignment_lineage import (
@@ -1837,3 +1837,338 @@ def test_assignment_event_requires_sidecar_and_exact_base_commit() -> None:
             facet_assignment_cardinality_one=False,
         )
 
+
+
+def candidate_facet_assignment_schema() -> dict[str, object]:
+    return {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "required": [
+            "format", "schema_version", "assignment_id", "target", "taxonomy",
+            "facet_id", "value", "state", "origin", "confidence", "created_at",
+            "valid_from", "valid_until", "supersedes", "evidence", "review",
+        ],
+        "properties": {
+            "format": {"const": "sfra.facet-assignment.v1"},
+            "schema_version": {"const": 1},
+            "assignment_id": {"type": "string", "pattern": "^sha256:[0-9a-f]{64}$"},
+            "target": {
+                "type": "object",
+                "required": ["target_type", "target_id", "content_hash", "source_commit_sha"],
+            },
+            "taxonomy": {
+                "type": "object",
+                "required": ["taxonomy_id", "version", "taxonomy_sha256"],
+            },
+            "facet_id": {"type": "string"},
+            "value": {"type": "string"},
+            "state": {"enum": ["proposed", "confirmed", "rejected", "disputed", "superseded"]},
+            "origin": {"enum": ["model", "rule", "user", "reviewer"]},
+            "confidence": {"type": "number"},
+            "created_at": {"type": "string", "format": "date-time"},
+            "valid_from": {"type": ["string", "null"]},
+            "valid_until": {"type": ["string", "null"]},
+            "supersedes": {"type": ["string", "null"]},
+            "evidence": {"type": "array"},
+            "review": {"type": ["object", "null"]},
+        },
+    }
+
+
+def make_candidate_assignment_history() -> AtomicEventLedgerPort:
+    port = make_valid_candidate_taxonomy_history()
+    active_snapshot = json.loads(
+        port.read_file(port.head, "memory/v1/catalogue/current.json")
+    )
+    taxonomy_path = active_snapshot["taxonomy"]["path"]
+    taxonomy_bytes = port.read_file(port.head, taxonomy_path)
+    assert taxonomy_bytes is not None
+    active_taxonomy = json.loads(taxonomy_bytes)
+    active_taxonomy["facets"][0]["applies_to"] = ["artifact"]
+    active_taxonomy["facets"][0]["cardinality"] = "one"
+    active_taxonomy["facets"][0]["values"] = [
+        {"value_id": "subject.person", "label": "Person"},
+        {"value_id": "subject.organization", "label": "Organization"},
+    ]
+
+    proposal_time = "2026-12-10T10:30:00Z"
+    proposal_taxonomy = dict(active_taxonomy)
+    proposal_taxonomy.update({
+        "version": 3,
+        "status": "review",
+        "created_at": proposal_time,
+        "parent_taxonomy": {
+            "taxonomy_id": active_taxonomy["taxonomy_id"],
+            "version": active_taxonomy["version"],
+            "sha256": content_digest(taxonomy_bytes),
+        },
+        "review": None,
+    })
+    append_candidate_taxonomy_event(
+        port,
+        proposal_taxonomy,
+        event_id="taxonomy-proposal-v3",
+        event_type="facet_taxonomy_proposed",
+        created_at=proposal_time,
+    )
+
+    activation_time = "2026-12-10T10:45:00Z"
+    active_taxonomy_v3 = dict(proposal_taxonomy)
+    active_taxonomy_v3.update({
+        "status": "active",
+        "review": {
+            "reviewer": "owner",
+            "reviewed_at": activation_time,
+            "outcome": "approved",
+        },
+    })
+    append_candidate_taxonomy_event(
+        port,
+        active_taxonomy_v3,
+        event_id="taxonomy-activation-v3",
+        event_type="facet_taxonomy_activated",
+        created_at=activation_time,
+        reviewer="owner",
+        reviewed_at=activation_time,
+    )
+    schema_path = "memory/v1/schemas/facet-assignment.schema.json"
+    port.snapshots[port.head][schema_path] = canonical_json_bytes(
+        candidate_facet_assignment_schema()
+    )
+    return port
+
+
+def make_candidate_assignment_record(
+    taxonomy_digest: str,
+    *,
+    state: str,
+    created_at: str,
+    supersedes: str | None = None,
+    review: dict[str, object] | None = None,
+) -> dict[str, object]:
+    value: dict[str, object] = {
+        "format": "sfra.facet-assignment.v1",
+        "schema_version": 1,
+        "target": {
+            "target_type": "artifact",
+            "target_id": "artifact-lineage-synthetic",
+            "content_hash": "sha256:" + "d" * 64,
+            "source_commit_sha": "b" * 40,
+        },
+        "taxonomy": {
+            "taxonomy_id": "sfra.core",
+            "version": 3,
+            "taxonomy_sha256": taxonomy_digest,
+        },
+        "facet_id": "subject",
+        "value": "subject.person",
+        "state": state,
+        "origin": "model" if state == "proposed" else "reviewer",
+        "confidence": 0.9,
+        "created_at": created_at,
+        "valid_from": None,
+        "valid_until": None,
+        "supersedes": supersedes,
+        "evidence": [{"kind": "synthetic-fixture"}],
+        "review": review,
+    }
+    value["assignment_id"] = logical_record_id(value, "assignment_id")
+    return value
+
+
+def append_candidate_assignment(
+    port: AtomicEventLedgerPort,
+    assignment: dict[str, object],
+    *,
+    event_id: str,
+    actor_type: str,
+    actor_id: str,
+    created_at: str,
+) -> str:
+    from sfra_memory.event_ledger import prepare_event_ledger_commit
+
+    pair = load_pair_from_atomic_port(port)
+    lineage_head_bytes = port.read_file(port.head, "memory/v1/ledger/facet-assignment-lineage/v1/HEAD.json")
+    if lineage_head_bytes is None:
+        lineage = FacetAssignmentLineageIndex.create_empty(commit_sha=port.head)
+    else:
+        lineage_head = json.loads(lineage_head_bytes)
+        lineage_root = port.read_file(port.head, lineage_head["lineage_root_path"])
+        assert lineage_root is not None
+        lineage = FacetAssignmentLineageIndex.from_root_descriptor(
+            port,
+            port.head,
+            lineage_root,
+        )
+    payload_bytes = canonical_json_bytes(assignment)
+    assignment_id = assignment["assignment_id"]
+    event_bytes = canonical_json_bytes({
+        "format": "sfra.memory.event.v1",
+        "schema_version": 1,
+        "event_id": event_id,
+        "sequence": pair.event_count + 1,
+        "event_type": (
+            "facet_assignment_proposed"
+            if assignment["state"] == "proposed"
+            else "facet_assignment_reviewed"
+        ),
+        "created_at": created_at,
+        "actor": {"actor_type": actor_type, "actor_id": actor_id},
+        "target": {"target_type": "facet_assignment", "target_id": assignment_id},
+        "payload_sha256": content_digest(payload_bytes),
+        "previous_event_sha256": (
+            pair.ordered.get(pair.event_count - 1) if pair.event_count else None
+        ),
+        "metadata": {"record_kind": "facet_assignment"},
+    })
+    plan = prepare_event_ledger_commit(
+        pair,
+        expected_head_sha=port.head,
+        event_bytes=event_bytes,
+        payload_object_bytes=payload_bytes,
+        facet_assignment_lineage=lineage,
+        facet_assignment_cardinality_one=True,
+    )
+    assert plan is not None
+    updates = dict(plan.updates)
+    catalogue = json.loads(
+        port.read_file(port.head, "memory/v1/catalogue/current.json")
+    )
+    catalogue.update({
+        "generation": plan.sequence,
+        "event_head": {
+            "sequence": plan.sequence,
+            "event_id": event_id,
+            "event_sha256": plan.event_sha256,
+        },
+        "updated_at": created_at,
+    })
+    updates["memory/v1/catalogue/current.json"] = canonical_json_bytes(catalogue)
+    return port.commit_files(
+        updates,
+        expected_head=plan.expected_head_sha,
+        message=plan.message,
+        branch=MEMORY_BRANCH,
+    )
+
+
+def test_streaming_audit_replays_facet_assignment_proposal_review_and_four_roots() -> None:
+    port = make_candidate_assignment_history()
+    catalogue = json.loads(
+        port.read_file(port.head, "memory/v1/catalogue/current.json")
+    )
+    taxonomy_digest = catalogue["taxonomy"]["sha256"]
+    proposal_time = "2026-12-10T11:00:00Z"
+    proposal = make_candidate_assignment_record(
+        taxonomy_digest,
+        state="proposed",
+        created_at=proposal_time,
+    )
+    append_candidate_assignment(
+        port,
+        proposal,
+        event_id="facet-lineage-proposal",
+        actor_type="assistant",
+        actor_id="synthetic-model",
+        created_at=proposal_time,
+    )
+    review_time = "2026-12-10T11:15:00Z"
+    review = make_candidate_assignment_record(
+        taxonomy_digest,
+        state="confirmed",
+        created_at=review_time,
+        supersedes=proposal["assignment_id"],
+        review={
+            "reviewer": "owner",
+            "reviewed_at": review_time,
+            "outcome": "confirmed",
+        },
+    )
+    append_candidate_assignment(
+        port,
+        review,
+        event_id="facet-lineage-review",
+        actor_type="user",
+        actor_id="owner",
+        created_at=review_time,
+    )
+
+    report = audit_event_ledger_stream(
+        port,
+        port.head,
+        page_size=1,
+        scan_orphan_facet_assignment_references=True,
+    )
+    assert report.event_count == 6
+    assert report.facet_assignment_events_verified == 2
+    assert report.facet_assignment_reviews_verified == 1
+    assert report.facet_assignment_id_entries_verified == 2
+    assert report.facet_assignment_cardinality_groups_verified == 1
+    assert report.facet_assignment_reference_file_count == 2
+    assert report.orphan_facet_assignment_reference_count == 0
+
+
+def test_streaming_audit_rejects_assignment_events_without_lineage_head() -> None:
+    port = make_candidate_assignment_history()
+    catalogue = json.loads(port.read_file(port.head, "memory/v1/catalogue/current.json"))
+    taxonomy_digest = catalogue["taxonomy"]["sha256"]
+    proposal_time = "2026-12-10T11:00:00Z"
+    proposal = make_candidate_assignment_record(
+        taxonomy_digest,
+        state="proposed",
+        created_at=proposal_time,
+    )
+    append_candidate_assignment(
+        port,
+        proposal,
+        event_id="facet-lineage-no-head",
+        actor_type="assistant",
+        actor_id="synthetic-model",
+        created_at=proposal_time,
+    )
+    del port.snapshots[port.head]["memory/v1/ledger/facet-assignment-lineage/v1/HEAD.json"]
+    with pytest.raises(EventLedgerStreamAuditError, match="without its required companion lineage sidecar"):
+        audit_event_ledger_stream(port, port.head, page_size=1)
+
+
+def test_streaming_audit_rejects_orphan_facet_assignment_reference_files() -> None:
+    port = make_candidate_assignment_history()
+    catalogue = json.loads(port.read_file(port.head, "memory/v1/catalogue/current.json"))
+    taxonomy_digest = catalogue["taxonomy"]["sha256"]
+    proposal_time = "2026-12-10T11:00:00Z"
+    proposal = make_candidate_assignment_record(
+        taxonomy_digest,
+        state="proposed",
+        created_at=proposal_time,
+    )
+    append_candidate_assignment(
+        port,
+        proposal,
+        event_id="facet-lineage-orphan-ref",
+        actor_type="assistant",
+        actor_id="synthetic-model",
+        created_at=proposal_time,
+    )
+    orphan_bytes = canonical_json_bytes({
+        "assignment_sha256": "sha256:" + "1" * 64,
+        "event_sha256": "sha256:" + "2" * 64,
+        "format": "sfra.memory.facet-assignment-lineage-ref.v1",
+        "schema_version": 1,
+        "sequence": 99,
+    })
+    orphan_digest = content_digest(orphan_bytes)
+    path = (
+        "memory/v1/ledger/facet-assignment-lineage/v1/assignment-refs/sha256/"
+        + orphan_digest.split(":")[1][:2]
+        + "/"
+        + orphan_digest.split(":")[1][2:]
+        + ".json"
+    )
+    port.snapshots[port.head][path] = orphan_bytes
+    with pytest.raises(EventLedgerStreamAuditError, match="orphan file"):
+        audit_event_ledger_stream(
+            port,
+            port.head,
+            page_size=1,
+            scan_orphan_facet_assignment_references=True,
+        )
