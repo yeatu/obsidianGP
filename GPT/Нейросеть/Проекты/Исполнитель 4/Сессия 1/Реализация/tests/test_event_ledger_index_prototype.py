@@ -184,6 +184,26 @@ def test_event_ledger_root_roundtrip_reads_only_exact_snapshot_nodes() -> None:
         decode_cursor(token, expected_commit_sha="b" * 40, expected_root_sha=loaded.root_sha)
 
 
+def test_pending_updates_include_only_fixed_content_addressed_ledger_paths() -> None:
+    from sfra_memory.event_ledger import event_ledger_root_path
+
+    rows = [(synthetic_id(i), event_sha(i + 1)) for i in range(12)]
+    pair, _descriptor = build_event_ledger_indexes(rows, leaf_capacity=4, fanout=3)
+    updates = pair.pending_updates()
+    root_bytes = pair.root_descriptor()
+    root_digest = content_digest(root_bytes)
+
+    assert updates[event_ledger_root_path(root_digest)] == root_bytes
+    assert updates
+    assert all(path.startswith("memory/v1/ledger/v2/") for path in updates)
+    assert all(
+        path.startswith(EVENT_LEDGER_NODE_PATH_PREFIX)
+        or path == event_ledger_root_path(root_digest)
+        for path in updates
+    )
+    assert all(len(raw) <= MAX_BLOB_BYTES for raw in updates.values())
+
+
 def test_event_ledger_lazy_append_publishes_only_new_reachable_nodes() -> None:
     rows = [(synthetic_id(i), event_sha(i + 1)) for i in range(100)]
     initial, old_descriptor = build_event_ledger_indexes(rows, leaf_capacity=8, fanout=4)
