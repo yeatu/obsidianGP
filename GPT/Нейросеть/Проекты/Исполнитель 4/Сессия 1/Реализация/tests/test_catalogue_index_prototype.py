@@ -601,7 +601,7 @@ def test_lazy_pair_second_tree_failure_rolls_back_only_new_path_copy_nodes(monke
 def test_pair_cleanup_when_membership_transaction_is_already_open() -> None:
     ordered = PersistentBPlusTree("ordered", leaf_capacity=4, fanout=3)
     membership = PersistentBPlusTree("membership", leaf_capacity=4, fanout=3)
-    index = CatalogueIndexPrototype(ordered, membership)
+    index = CatalogueIndexPair(ordered, membership)
     membership._begin_transaction()
     ordered_root = ordered.root
     membership_root = membership.root
