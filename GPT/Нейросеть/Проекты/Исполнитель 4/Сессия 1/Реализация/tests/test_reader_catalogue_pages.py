@@ -283,7 +283,6 @@ def test_v2_reader_rejects_missing_or_corrupted_root_and_node():
     port, expected, _catalogue = build_v2_port()
     result = MemoryReader(port).read_catalogue_page("knowledge_records", limit=5)
     assert result["items"] == expected["knowledge_records"][:5]
-    root = json.loads(port.files[catalogue["catalogue_indexes"]["knowledge_records"]["path"]]) if False else None
     # Remove one node reached by the first page; the reader must not fall back
     # to another branch head or silently return a partial page.
     node_paths = [
