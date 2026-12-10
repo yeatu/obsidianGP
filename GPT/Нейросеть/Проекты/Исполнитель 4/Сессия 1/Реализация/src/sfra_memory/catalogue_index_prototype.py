@@ -164,8 +164,12 @@ class PersistentBPlusTree:
         raw = self.nodes.get(ref.sha256)
         if raw is None or _digest(raw) != ref.sha256:
             raise CatalogueIndexError("referenced immutable index node is missing or corrupt")
-        value = json.loads(raw.decode("utf-8"))
-        if canonical_json_bytes(value) != raw:
+        try:
+            value = json.loads(raw.decode("utf-8"))
+            canonical = canonical_json_bytes(value)
+        except (ValueError, TypeError):
+            raise CatalogueIndexError("index node is not valid canonical UTF-8 JSON") from None
+        if canonical != raw:
             raise CatalogueIndexError("index node is not canonical JSON")
         if not isinstance(value, dict):
             raise CatalogueIndexError("index node envelope is malformed")
@@ -539,19 +543,27 @@ class CatalogueIndexPrototype:
         if self.membership.get(digest) is not None:
             return False
 
-        self.ordered._begin_transaction()
-        self.membership._begin_transaction()
+        ordered_started = False
+        membership_started = False
         try:
+            self.ordered._begin_transaction()
+            ordered_started = True
+            self.membership._begin_transaction()
+            membership_started = True
             sequence = self.ordered.root.count
             ordered_root = self.ordered._planned_root(sequence, digest)
             membership_root = self.membership._planned_root(digest, digest)
         except Exception:
-            self.ordered._rollback_transaction()
-            self.membership._rollback_transaction()
+            if membership_started:
+                self.membership._rollback_transaction()
+            if ordered_started:
+                self.ordered._rollback_transaction()
             raise
         finally:
-            self.ordered._finish_transaction()
-            self.membership._finish_transaction()
+            if membership_started:
+                self.membership._finish_transaction()
+            if ordered_started:
+                self.ordered._finish_transaction()
 
         self.ordered.root = ordered_root
         self.membership.root = membership_root
