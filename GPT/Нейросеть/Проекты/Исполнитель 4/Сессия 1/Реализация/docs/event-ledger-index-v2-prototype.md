@@ -16,9 +16,12 @@ All three trees share node bounds. A path-copy append plans the three replacemen
 
 ## Root and immutable paths
 
-- Index nodes: `memory/v1/ledger/v2/index-nodes/sha256/<node-sha256>.json`
-- Content-addressed root descriptors: `memory/v1/ledger/v2/index-roots/sha256/<root-sha256>.json`
-- Immutable event JSON records: `memory/v1/ledger/v2/event-records/sha256/<event-sha256>.json`
+- Index nodes: `memory/v1/ledger/v2/index-nodes/sha256/<first-two-hex>/<remaining-62-hex>.json`
+- Content-addressed root descriptors: `memory/v1/ledger/v2/index-roots/sha256/<first-two-hex>/<remaining-62-hex>.json`
+- Immutable event JSON records: `memory/v1/ledger/v2/event-records/sha256/<first-two-hex>/<remaining-62-hex>.json`
+- Event payload objects: `memory/v1/ledger/v2/event-objects/sha256/<first-two-hex>/<remaining-62-hex>.json`
+
+All four v2 namespaces use the first two digest hex characters as a 256-way directory shard. The remaining 62 hex characters are the filename. This prevents a single flat `sha256/` directory from accumulating every event, payload object, root descriptor or index node. The existing v1 object layout and existing v1 catalogue node paths are unchanged.
 
 The bounded root descriptor carries the three roots, entry count, tree version, ordering semantics, domain-separated key semantics, the content-addressed event-record layout, page maximum and leaf/fan-out parameters. It is read at one exact memory commit. Index nodes are fetched from that same commit only.
 
@@ -88,3 +91,9 @@ After each page, the in-process node caches for all three trees are cleared. The
 Synthetic tests cover multiple bounded pages, exact-commit-only reads, empty ledgers, missing event records, payload digest corruption, broken previous-event chains, and mismatched HEAD tail metadata.
 
 **Explicit coverage boundary:** this prototype does not enumerate the full Git tree to discover orphan event records or orphan index nodes, validate every associated binary payload chunk, replay taxonomy transitions, or replace the production v1 Auditor. Those remain required before any production event-ledger migration or activation. The exact-commit read port may itself still use a bounded complete Git path index; end-to-end path traversal cost is tracked separately in #666.
+
+## Sharded v2 content-addressed paths
+
+The v2 reader passes an explicit sharding flag to the shared B+ tree primitive. At read time it resolves a digest such as `sha256:ab...` to `<prefix>/ab/<remaining-62>.json`. The unsharded default remains unchanged for existing catalogue/v1 callers. The test fixture persists and reopens all three event-ledger trees using the sharded paths, so a successful in-memory build alone cannot mask a reader/writer path mismatch.
+
+The orphan scan recursively walks the event-record prefix, accepts only a two-hex shard directory plus a 62-hex JSON filename, reconstructs the full digest and checks membership in the event-digest tree. It reports an unindexed event-record file as an orphan. It also compares the number of indexed event files with the declared event count. It does not treat old content-addressed B+ nodes as orphan files: historical nodes may be referenced by earlier ledger roots, and root-history reachability needs its own explicit contract.
