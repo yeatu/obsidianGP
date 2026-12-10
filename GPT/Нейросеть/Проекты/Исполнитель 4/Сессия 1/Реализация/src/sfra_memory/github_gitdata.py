@@ -503,8 +503,11 @@ class GitHubGitDataPort:
             {"sha": commit_sha, "force": False},
         )
 
+        # Read back each changed path directly from the exact commit. This
+        # preserves byte-for-byte verification without materializing the full
+        # commit-wide path index after a successful write.
         for path, expected in updates.items():
-            observed = self.read_file(commit_sha, path)
+            observed = self.read_file_streaming(commit_sha, path)
             if observed != expected:
                 raise GitDataError("memory commit read-back verification failed")
         return commit_sha
