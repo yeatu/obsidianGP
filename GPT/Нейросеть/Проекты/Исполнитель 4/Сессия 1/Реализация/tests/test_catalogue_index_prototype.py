@@ -626,5 +626,5 @@ def test_validation_wraps_malformed_but_content_addressed_json() -> None:
     tree.refs[malformed_sha] = malformed_ref
     tree.root = malformed_ref
 
-    with pytest.raises(CatalogueIndexError, match="not valid canonical UTF-8 JSON"):
+    with pytest.raises(CatalogueIndexError, match="not valid unambiguous UTF-8 JSON"):
         tree.validate()
