@@ -7,7 +7,7 @@ import json
 import re
 import time
 from collections import OrderedDict
-from typing import Any, Mapping
+from typing import Any, Iterator, Mapping
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote
 from urllib.request import Request, urlopen
@@ -250,7 +250,7 @@ class GitHubGitDataPort:
             seen_names.add(name)
         return entries
 
-    def iter_paths(self, commit_sha: str, prefix: str = MEMORY_ROOT):
+    def iter_paths(self, commit_sha: str, prefix: str = MEMORY_ROOT) -> Iterator[str]:
         """Yield regular-file paths below a safe prefix without building a full path index.
 
         The exact commit's tree is walked directly. Only the one-directory API
@@ -265,6 +265,7 @@ class GitHubGitDataPort:
             not isinstance(prefix, str)
             or not prefix.startswith(MEMORY_ROOT)
             or prefix.startswith("/")
+            or prefix.endswith("//")
             or "\\" in prefix
             or "\x00" in prefix
             or any(part in {"", ".", ".."} for part in prefix.rstrip("/").split("/"))
@@ -274,7 +275,6 @@ class GitHubGitDataPort:
         normalized_prefix = prefix.rstrip("/")
         prefix_parts = normalized_prefix.split("/")
         tree_sha = self._commit_tree_sha(commit_sha)
-        current_path = ""
 
         # Resolve the requested prefix one directory at a time, pruning every
         # unrelated repository subtree before the full walk begins.
@@ -288,7 +288,6 @@ class GitHubGitDataPort:
             child_sha = match.get("sha")
             if not isinstance(child_sha, str) or not _SHA_RE.fullmatch(child_sha):
                 raise GitDataError("GitHub returned an invalid memory subtree identity")
-            current_path = f"{current_path}/{part}" if current_path else part
             tree_sha = child_sha
 
         pending: list[tuple[str, str]] = [(normalized_prefix, tree_sha)]
@@ -306,6 +305,8 @@ class GitHubGitDataPort:
                     if not isinstance(child_sha, str) or not _SHA_RE.fullmatch(child_sha):
                         raise GitDataError("GitHub returned an invalid memory subtree identity")
                     child_trees.append((full_path, child_sha))
+                    if len(pending) + len(child_trees) > MAX_PENDING_TREE_NODES:
+                        raise GitDataError("memory tree traversal exceeded the pending-subtree bound")
                     continue
                 if entry_type != "blob" or mode != "100644":
                     raise GitDataError("memory tree contains a non-regular file entry")
@@ -314,8 +315,6 @@ class GitHubGitDataPort:
                     raise GitDataError("GitHub returned an invalid memory blob identity")
                 yield full_path
 
-            if len(pending) + len(child_trees) > MAX_PENDING_TREE_NODES:
-                raise GitDataError("memory tree traversal exceeded the pending-subtree bound")
             pending.extend(reversed(child_trees))
 
 
