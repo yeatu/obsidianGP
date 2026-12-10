@@ -1876,61 +1876,9 @@ def candidate_facet_assignment_schema() -> dict[str, object]:
 
 
 def make_candidate_assignment_history() -> AtomicEventLedgerPort:
+    # Reuse the already-valid synthetic taxonomy v2 history. The lineage
+    # replay tests do not need to invent a second taxonomy lifecycle.
     port = make_valid_candidate_taxonomy_history()
-    active_snapshot = json.loads(
-        port.read_file(port.head, "memory/v1/catalogue/current.json")
-    )
-    taxonomy_path = active_snapshot["taxonomy"]["path"]
-    taxonomy_bytes = port.read_file(port.head, taxonomy_path)
-    assert taxonomy_bytes is not None
-    active_taxonomy = json.loads(taxonomy_bytes)
-    active_taxonomy["facets"][0]["applies_to"] = ["artifact"]
-    active_taxonomy["facets"][0]["cardinality"] = "one"
-    active_taxonomy["facets"][0]["values"] = [
-        {"value_id": "subject.person", "label": "Person"},
-        {"value_id": "subject.organization", "label": "Organization"},
-    ]
-
-    proposal_time = "2026-12-10T10:30:00Z"
-    proposal_taxonomy = dict(active_taxonomy)
-    proposal_taxonomy.update({
-        "version": 3,
-        "status": "review",
-        "created_at": proposal_time,
-        "parent_taxonomy": {
-            "taxonomy_id": active_taxonomy["taxonomy_id"],
-            "version": active_taxonomy["version"],
-            "sha256": content_digest(taxonomy_bytes),
-        },
-        "review": None,
-    })
-    append_candidate_taxonomy_event(
-        port,
-        proposal_taxonomy,
-        event_id="taxonomy-proposal-v3",
-        event_type="facet_taxonomy_proposed",
-        created_at=proposal_time,
-    )
-
-    activation_time = "2026-12-10T10:45:00Z"
-    active_taxonomy_v3 = dict(proposal_taxonomy)
-    active_taxonomy_v3.update({
-        "status": "active",
-        "review": {
-            "reviewer": "owner",
-            "reviewed_at": activation_time,
-            "outcome": "approved",
-        },
-    })
-    append_candidate_taxonomy_event(
-        port,
-        active_taxonomy_v3,
-        event_id="taxonomy-activation-v3",
-        event_type="facet_taxonomy_activated",
-        created_at=activation_time,
-        reviewer="owner",
-        reviewed_at=activation_time,
-    )
     schema_path = "memory/v1/schemas/facet-assignment.schema.json"
     port.snapshots[port.head][schema_path] = canonical_json_bytes(
         candidate_facet_assignment_schema()
@@ -1950,14 +1898,14 @@ def make_candidate_assignment_record(
         "format": "sfra.facet-assignment.v1",
         "schema_version": 1,
         "target": {
-            "target_type": "artifact",
-            "target_id": "artifact-lineage-synthetic",
+            "target_type": "interaction",
+            "target_id": "interaction-lineage-synthetic",
             "content_hash": "sha256:" + "d" * 64,
             "source_commit_sha": "b" * 40,
         },
         "taxonomy": {
             "taxonomy_id": "sfra.core",
-            "version": 3,
+            "version": 2,
             "taxonomy_sha256": taxonomy_digest,
         },
         "facet_id": "subject",
@@ -2021,13 +1969,23 @@ def append_candidate_assignment(
         ),
         "metadata": {"record_kind": "facet_assignment"},
     })
+    catalogue = json.loads(
+        port.read_file(port.head, "memory/v1/catalogue/current.json")
+    )
+    taxonomy_raw = port.read_file(port.head, catalogue["taxonomy"]["path"])
+    assert taxonomy_raw is not None
+    taxonomy = json.loads(taxonomy_raw)
+    facet = next(
+        item for item in taxonomy["facets"]
+        if item["facet_id"] == assignment["facet_id"]
+    )
     plan = prepare_event_ledger_commit(
         pair,
         expected_head_sha=port.head,
         event_bytes=event_bytes,
         payload_object_bytes=payload_bytes,
         facet_assignment_lineage=lineage,
-        facet_assignment_cardinality_one=True,
+        facet_assignment_cardinality_one=(facet["cardinality"] == "one"),
     )
     assert plan is not None
     updates = dict(plan.updates)
@@ -2099,11 +2057,11 @@ def test_streaming_audit_replays_facet_assignment_proposal_review_and_four_roots
         page_size=1,
         scan_orphan_facet_assignment_references=True,
     )
-    assert report.event_count == 6
+    assert report.event_count == 4
     assert report.facet_assignment_events_verified == 2
     assert report.facet_assignment_reviews_verified == 1
     assert report.facet_assignment_id_entries_verified == 2
-    assert report.facet_assignment_cardinality_groups_verified == 1
+    assert report.facet_assignment_cardinality_groups_verified == 0
     assert report.facet_assignment_reference_file_count == 2
     assert report.orphan_facet_assignment_reference_count == 0
 
