@@ -333,7 +333,6 @@ class EventLedgerIndexPair:
             node_path_prefix=EVENT_LEDGER_NODE_PATH_PREFIX,
             node_path_sharded=True,
             read_path_streaming=True,
-            read_path_streaming=True,
         )
         event_ids = PersistentBPlusTree.from_persisted_root(
             "mapping",
