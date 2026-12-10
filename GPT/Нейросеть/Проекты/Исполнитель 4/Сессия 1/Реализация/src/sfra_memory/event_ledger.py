@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import json
 import re
+from datetime import datetime
 from dataclasses import dataclass
 from types import MappingProxyType
 from typing import Any, Mapping, Sequence
@@ -518,6 +519,12 @@ def prepare_event_ledger_commit(
         or not isinstance(event.get("metadata"), dict)
     ):
         raise EventLedgerIndexError("event record does not match the strict v1 event envelope")
+    try:
+        created_at = datetime.fromisoformat(event["created_at"].replace("Z", "+00:00"))
+    except ValueError:
+        raise EventLedgerIndexError("event created_at must be a timezone-aware ISO-8601 timestamp") from None
+    if created_at.tzinfo is None or created_at.utcoffset() is None:
+        raise EventLedgerIndexError("event created_at must be a timezone-aware ISO-8601 timestamp")
 
     event_id = event.get("event_id")
     id_key = event_id_key(event_id)
