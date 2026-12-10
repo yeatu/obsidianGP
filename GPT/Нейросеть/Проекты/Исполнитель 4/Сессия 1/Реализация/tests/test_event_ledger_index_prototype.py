@@ -1225,6 +1225,46 @@ def test_payload_chunk_reference_index_is_namespaced_and_deduplicated() -> None:
         pair.verify_payload_chunk("interactions", event_sha(990))
 
 
+def test_payload_chunk_reference_is_reused_at_the_exact_prior_commit() -> None:
+    port, _root = make_empty_atomic_ledger_port()
+    first_record, chunk_path, chunk_bytes = interaction_chunk_record(1)
+    append_synthetic_payload_event(
+        port,
+        number=1,
+        record_kind="interaction_record",
+        payload_record=first_record,
+        chunk_path=chunk_path,
+        chunk_bytes=chunk_bytes,
+    )
+    first_head = port.head
+
+    second_record = dict(first_record)
+    second_record["interaction_id"] = "interaction-2"
+    second_record["record_key"] = "payload-0002"
+    append_synthetic_payload_event(
+        port,
+        number=2,
+        record_kind="interaction_record",
+        payload_record=second_record,
+    )
+
+    assert (first_head, chunk_path) in port.read_calls
+    pair = load_pair_from_atomic_port(port)
+    assert pair.event_count == 2
+    assert pair.payload_chunk_count == 1
+    pair.verify_payload_chunk("interactions", content_digest(chunk_bytes))
+
+    report = audit_event_ledger_stream(
+        port,
+        port.head,
+        page_size=1,
+        scan_orphan_payload_chunks=True,
+    )
+    assert report.payload_chunks_verified == 2
+    assert report.payload_chunk_file_count == 1
+    assert report.orphan_payload_chunk_file_count == 0
+
+
 def test_payload_chunk_reference_append_rolls_back_fourth_root_with_event_roots(monkeypatch) -> None:
     ordered = PersistentBPlusTree("ordered", leaf_capacity=2, fanout=3)
     event_ids = PersistentBPlusTree("mapping", leaf_capacity=2, fanout=3)
