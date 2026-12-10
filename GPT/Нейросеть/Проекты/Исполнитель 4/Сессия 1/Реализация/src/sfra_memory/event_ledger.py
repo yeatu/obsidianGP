@@ -677,6 +677,162 @@ class EventLedgerCommitPlan:
     message: str
 
 
+
+
+def _payload_chunk_manifest(
+    record: Mapping[str, Any],
+    record_kind: str | None,
+) -> tuple[str, int, str, list[dict[str, Any]]] | None:
+    """Validate a supported payload manifest and return namespace, size, digest and parts."""
+    if record_kind == "interaction_record":
+        manifest_key = "transcript_payload"
+        expected_media_type = "application/vnd.sfra.interaction-entries+json"
+        if manifest_key not in record:
+            if not isinstance(record.get("entries"), list):
+                raise EventLedgerIndexError("inline interaction entries are invalid")
+            return None
+        manifest = record.get(manifest_key)
+        if record.get("entries") != []:
+            raise EventLedgerIndexError("chunked interaction also contains inline transcript entries")
+        namespace = "interactions"
+    elif record_kind == "computation_artifact":
+        manifest_key = "payload"
+        expected_media_type = None
+        manifest = record.get(manifest_key)
+        namespace = "artifacts"
+    else:
+        return None
+
+    if not isinstance(manifest, Mapping) or set(manifest) != {"media_type", "sha256", "byte_size", "parts"}:
+        raise EventLedgerIndexError("payload manifest is invalid")
+    media_type = manifest.get("media_type")
+    total_size = manifest.get("byte_size")
+    total_digest = manifest.get("sha256")
+    parts = manifest.get("parts")
+    if (
+        not isinstance(media_type, str)
+        or not media_type
+        or (expected_media_type is not None and media_type != expected_media_type)
+        or type(total_size) is not int
+        or not 1 <= total_size <= MAX_EVENT_PAYLOAD_BYTES
+        or not isinstance(total_digest, str)
+        or not SHA256_REF_RE.fullmatch(total_digest)
+        or not isinstance(parts, list)
+        or not parts
+        or len(parts) > MAX_EVENT_PAYLOAD_PARTS
+    ):
+        raise EventLedgerIndexError("payload manifest is invalid or outside configured bounds")
+
+    validated_parts: list[dict[str, Any]] = []
+    expected_prefix = f"memory/v1/{namespace}/chunks/"
+    for part in parts:
+        if not isinstance(part, Mapping) or set(part) != {"path", "sha256", "byte_size"}:
+            raise EventLedgerIndexError("payload chunk descriptor is invalid")
+        digest = part.get("sha256")
+        byte_size = part.get("byte_size")
+        expected_path = (
+            expected_prefix + digest.split(":", 1)[1] + ".bin"
+            if isinstance(digest, str) and SHA256_REF_RE.fullmatch(digest)
+            else None
+        )
+        if (
+            expected_path is None
+            or part.get("path") != expected_path
+            or type(byte_size) is not int
+            or not 1 <= byte_size <= MAX_EVENT_PAYLOAD_CHUNK_BYTES
+        ):
+            raise EventLedgerIndexError("payload chunk path or size is invalid")
+        validated_parts.append(
+            {"path": expected_path, "sha256": digest, "byte_size": byte_size}
+        )
+    return namespace, total_size, total_digest, validated_parts
+
+
+def _prepare_payload_chunk_refs(
+    record: Mapping[str, Any],
+    *,
+    record_kind: str | None,
+    pair: "EventLedgerIndexPair",
+    expected_head_sha: str,
+    additional_blobs: Mapping[str, bytes],
+) -> list[tuple[str, str]]:
+    """Verify a new manifest against new/existing bytes and produce unique index refs."""
+    parsed = _payload_chunk_manifest(record, record_kind)
+    if parsed is None:
+        if additional_blobs:
+            raise EventLedgerIndexError("event contains chunk blobs without a supported payload manifest")
+        return []
+
+    namespace, total_size, total_digest, parts = parsed
+    new_paths: dict[str, str] = {}
+    refs: dict[str, tuple[str, str]] = {}
+    for part in parts:
+        digest = part["sha256"]
+        path = part["path"]
+        key = payload_chunk_key(namespace, digest)
+        refs[key] = (namespace, digest)
+        existing = pair.payload_chunks.get(key)
+        if existing is None:
+            new_paths[path] = digest
+        elif existing != digest:
+            raise EventLedgerIndexError("existing payload chunk index identity conflicts with the manifest")
+
+    if set(additional_blobs) != set(new_paths):
+        raise EventLedgerIndexError(
+            "atomic chunk update set must contain exactly the newly referenced payload chunks"
+        )
+
+    if pair.payload_chunks._read_port is None or pair.commit_sha != expected_head_sha:
+        if parts:
+            raise EventLedgerIndexError("payload chunk reuse requires a persisted exact-commit reader")
+
+    read_port = pair.payload_chunks._read_port
+    streaming_reader = getattr(read_port, "read_file_streaming", None) if read_port is not None else None
+    read_exact = streaming_reader if callable(streaming_reader) else (
+        read_port.read_file if read_port is not None else None
+    )
+    running_hash = hashlib.sha256()
+    transcript_bytes = bytearray() if namespace == "interactions" else None
+    observed_total = 0
+    for part in parts:
+        path = part["path"]
+        digest = part["sha256"]
+        chunk = additional_blobs.get(path)
+        if chunk is None:
+            if not callable(read_exact):
+                raise EventLedgerIndexError("existing payload chunk cannot be read at the exact commit")
+            chunk = read_exact(expected_head_sha, path)
+        if (
+            chunk is None
+            or len(chunk) != part["byte_size"]
+            or len(chunk) > MAX_EVENT_PAYLOAD_CHUNK_BYTES
+            or content_digest(chunk) != digest
+        ):
+            raise EventLedgerIndexError("payload chunk bytes do not match the manifest")
+        observed_total += len(chunk)
+        if observed_total > total_size or observed_total > MAX_EVENT_PAYLOAD_BYTES:
+            raise EventLedgerIndexError("payload chunk aggregate exceeds its declared size")
+        running_hash.update(chunk)
+        if transcript_bytes is not None:
+            transcript_bytes.extend(chunk)
+
+    if observed_total != total_size or f"sha256:{running_hash.hexdigest()}" != total_digest:
+        raise EventLedgerIndexError("payload chunks do not match the aggregate manifest digest/size")
+
+    if transcript_bytes is not None:
+        try:
+            entries = json.loads(bytes(transcript_bytes).decode("utf-8", errors="strict"))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            raise EventLedgerIndexError("chunked interaction transcript is not valid UTF-8 JSON") from None
+        if (
+            not isinstance(entries, list)
+            or any(not isinstance(item, dict) for item in entries)
+            or canonical_json_bytes(entries) != bytes(transcript_bytes)
+        ):
+            raise EventLedgerIndexError("chunked interaction transcript is not canonical JSON entries")
+
+    return sorted(refs.values())
+
 def prepare_event_ledger_commit(
     pair: "EventLedgerIndexPair",
     *,
@@ -708,7 +864,7 @@ def prepare_event_ledger_commit(
     payload_sha = event["payload_sha256"]
     if not isinstance(payload_object_bytes, bytes) or not payload_object_bytes:
         raise EventLedgerIndexError("event payload object must be non-empty canonical JSON")
-    _strict_json_object(payload_object_bytes, "event payload object")
+    payload_record = _strict_json_object(payload_object_bytes, "event payload object")
     if content_digest(payload_object_bytes) != payload_sha:
         raise EventLedgerIndexError("event payload object does not match its SHA-256 reference")
 
@@ -755,7 +911,15 @@ def prepare_event_ledger_commit(
             raise EventLedgerIndexError("additional event chunk path does not match its content digest")
         validated_extras[extra_path] = extra_bytes
 
-    if not pair.append(event_id, event_sha):
+    record_kind = event.get("metadata", {}).get("record_kind")
+    chunk_refs = _prepare_payload_chunk_refs(
+        payload_record,
+        record_kind=record_kind,
+        pair=pair,
+        expected_head_sha=expected_head_sha,
+        additional_blobs=validated_extras,
+    )
+    if not pair.append(event_id, event_sha, chunk_refs=chunk_refs):
         raise EventLedgerIndexError("new event unexpectedly resolved as an idempotent replay")
 
     updates = pair.pending_updates()
