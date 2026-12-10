@@ -998,6 +998,13 @@ def make_v2_fake_port(port=None):
     catalogue_indexes = {}
     for family in families:
         _ordered, _membership, root_bytes = build_catalogue_indexes([])
+        # Seed the exact initial commit with both empty leaf nodes and the
+        # family root descriptor. The lazy writer reads those immutable blobs
+        # by digest before it can path-copy them.
+        for tree in (_ordered, _membership):
+            for node_digest, node_bytes in tree.nodes.items():
+                node_path = INDEX_NODE_PATH_PREFIX + node_digest.split(":", 1)[1] + ".json"
+                snapshot[node_path] = node_bytes
         root_sha = content_digest(root_bytes)
         root_path = (
             f"memory/v1/catalogue/index-roots/{family}/sha256/"
