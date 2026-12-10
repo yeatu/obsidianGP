@@ -715,8 +715,12 @@ class CatalogueIndexPair:
         port: "CatalogueIndexReadPort",
         commit_sha: str,
         root_bytes: bytes,
+        *,
+        read_path_streaming: bool = False,
     ) -> "CatalogueIndexPair":
         """Open a lazy append view over a persisted immutable pair of roots."""
+        if type(read_path_streaming) is not bool:
+            raise CatalogueIndexError("streaming-read flag must be boolean")
         reader = PersistentCatalogueIndexReader(port, commit_sha, root_bytes)
         ordered = PersistentBPlusTree.from_persisted_root(
             "ordered",
@@ -726,6 +730,7 @@ class CatalogueIndexPair:
             port=port,
             commit_sha=commit_sha,
             node_path_prefix=INDEX_NODE_PATH_PREFIX,
+            read_path_streaming=read_path_streaming,
         )
         membership = PersistentBPlusTree.from_persisted_root(
             "membership",
@@ -735,6 +740,7 @@ class CatalogueIndexPair:
             port=port,
             commit_sha=commit_sha,
             node_path_prefix=INDEX_NODE_PATH_PREFIX,
+            read_path_streaming=read_path_streaming,
         )
         return cls(ordered, membership)
 
