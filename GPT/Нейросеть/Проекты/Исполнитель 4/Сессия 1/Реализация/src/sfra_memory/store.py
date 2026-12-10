@@ -26,6 +26,14 @@ from .event_ledger import (
     payload_chunk_key,
     prepare_event_ledger_commit,
 )
+from .facet_assignment_lineage import (
+    FACET_ASSIGNMENT_LINEAGE_HEAD_PATH,
+    FACET_ASSIGNMENT_LINEAGE_HEAD_FORMAT,
+    FacetAssignmentLineageError,
+    FacetAssignmentLineageIndex,
+    validate_cardinality_one_assignment,
+    validate_facet_assignment_lineage_head,
+)
 from .facet_engine import (
     FacetValidationError,
     validate_assignment_review_transition,
@@ -123,7 +131,14 @@ class MemoryStore:
             raise MemoryStoreError(f"{label} must contain a JSON object")
         return value
 
-    def _schema_validate(self, head: str, schema_name: str, record: dict[str, Any]) -> None:
+    def _schema_validate(
+        self,
+        head: str,
+        schema_name: str,
+        record: dict[str, Any],
+        *,
+        validate_facet_semantics: bool = True,
+    ) -> None:
         path = f"{MEMORY_ROOT}schemas/{schema_name}"
         streaming_reader = getattr(self.port, "read_file_streaming", None)
         raw_schema = (
@@ -140,8 +155,216 @@ class MemoryStore:
         except (SchemaError, ValidationError, TypeError, ValueError) as exc:
             # Do not echo record values or potentially sensitive content.
             raise MemorySchemaError(f"record failed validation against {schema_name}: {type(exc).__name__}") from None
-        if schema_name == "facet-assignment.schema.json":
+        if schema_name == "facet-assignment.schema.json" and validate_facet_semantics:
             self._validate_facet_assignment(head, record)
+
+    def _read_exact_candidate_file(self, head: str, path: str) -> bytes | None:
+        streaming_reader = getattr(self.port, "read_file_streaming", None)
+        if callable(streaming_reader):
+            return streaming_reader(head, path)
+        return self.port.read_file(head, path)
+
+    @staticmethod
+    def _clear_event_pair_caches(event_pair: EventLedgerIndexPair) -> None:
+        for tree in (
+            event_pair.ordered,
+            event_pair.event_ids,
+            event_pair.event_digests,
+            event_pair.payload_chunks,
+        ):
+            tree.nodes.clear()
+            tree.refs.clear()
+
+    def _candidate_event_history_has_facet_assignments(
+        self,
+        head: str,
+        event_pair: EventLedgerIndexPair,
+    ) -> bool:
+        """Search a pre-sidecar candidate ledger pagewise before first assignment bootstrap."""
+        page_size = 128
+        for start in range(0, event_pair.event_count, page_size):
+            found = False
+            for sequence, digest in event_pair.page(start, page_size):
+                raw = self._read_exact_candidate_file(head, event_record_path(digest))
+                if (
+                    not isinstance(raw, bytes)
+                    or content_digest(raw) != digest
+                ):
+                    raise MemoryStoreError(
+                        f"candidate event history record {sequence} is missing or corrupt"
+                    )
+                event = self._json_object(raw, "candidate historical event")
+                if canonical_json_bytes(event) != raw:
+                    raise MemoryStoreError("candidate historical event is not canonical")
+                if event.get("metadata", {}).get("record_kind") == "facet_assignment":
+                    found = True
+            self._clear_event_pair_caches(event_pair)
+            if found:
+                return True
+        return False
+
+    def _load_candidate_facet_assignment_lineage(
+        self,
+        head: str,
+        event_pair: EventLedgerIndexPair,
+        *,
+        incoming_record_kind: str,
+    ) -> FacetAssignmentLineageIndex | None:
+        """Open the exact-commit companion sidecar or bootstrap it for the first assignment."""
+        raw_head = self._read_exact_candidate_file(
+            head,
+            FACET_ASSIGNMENT_LINEAGE_HEAD_PATH,
+        )
+        if raw_head is None:
+            if incoming_record_kind != "facet_assignment":
+                return None
+            if self._candidate_event_history_has_facet_assignments(head, event_pair):
+                raise MemoryStoreError(
+                    "candidate assignment history exists without its required lineage sidecar"
+                )
+            try:
+                return FacetAssignmentLineageIndex.create_empty(commit_sha=head)
+            except FacetAssignmentLineageError as exc:
+                raise MemoryStoreError(
+                    f"candidate facet-assignment lineage bootstrap failed: {exc}"
+                ) from None
+
+        if event_pair.root_sha is None:
+            raise MemoryStoreError(
+                "facet-assignment lineage sidecar exists without a persisted EventLedger v2 root"
+            )
+        try:
+            sidecar_head = validate_facet_assignment_lineage_head(
+                raw_head,
+                expected_event_count=event_pair.event_count,
+                expected_event_ledger_root_sha256=event_pair.root_sha,
+            )
+            root_bytes = self._read_exact_candidate_file(
+                head,
+                sidecar_head["lineage_root_path"],
+            )
+            if (
+                not isinstance(root_bytes, bytes)
+                or content_digest(root_bytes) != sidecar_head["lineage_root_sha256"]
+            ):
+                raise FacetAssignmentLineageError(
+                    "facet-assignment lineage root is missing or corrupt"
+                )
+            index = FacetAssignmentLineageIndex.from_root_descriptor(
+                self.port,
+                head,
+                root_bytes,
+            )
+            if index.assignment_event_count != sidecar_head["assignment_event_count"]:
+                raise FacetAssignmentLineageError(
+                    "facet-assignment lineage HEAD count disagrees with its root"
+                )
+            return index
+        except FacetAssignmentLineageError as exc:
+            raise MemoryStoreError(
+                f"candidate facet-assignment lineage sidecar failed exact-head validation: {exc}"
+            ) from None
+
+    def _read_candidate_assignment_object(
+        self,
+        head: str,
+        digest: str,
+        *,
+        expected_assignment_id: str | None = None,
+    ) -> dict[str, Any]:
+        if not isinstance(digest, str) or not re.fullmatch(r"sha256:[0-9a-f]{64}", digest):
+            raise MemoryStoreError("candidate assignment reference digest is invalid")
+        path = f"{MEMORY_ROOT}objects/sha256/{digest.split(':', 1)[1]}.json"
+        raw = self._read_exact_candidate_file(head, path)
+        if not isinstance(raw, bytes) or content_digest(raw) != digest:
+            raise MemoryStoreError("candidate assignment object is missing or corrupt")
+        assignment = self._json_object(raw, "candidate assignment object")
+        if (
+            canonical_json_bytes(assignment) != raw
+            or assignment.get("format") != "sfra.facet-assignment.v1"
+            or assignment.get("assignment_id") != logical_record_id(assignment, "assignment_id")
+            or (expected_assignment_id is not None and assignment.get("assignment_id") != expected_assignment_id)
+        ):
+            raise MemoryStoreError("candidate assignment object identity or canonical bytes are invalid")
+        self._schema_validate(
+            head,
+            "facet-assignment.schema.json",
+            assignment,
+            validate_facet_semantics=False,
+        )
+        return assignment
+
+    def _validate_candidate_facet_assignment_append(
+        self,
+        head: str,
+        catalogue: Mapping[str, Any],
+        lineage: FacetAssignmentLineageIndex,
+        assignment: Mapping[str, Any],
+        *,
+        actor_type: str,
+        actor_id: str,
+        event_created_at: str,
+        next_sequence: int,
+    ) -> bool:
+        """Validate one candidate assignment through bounded sidecar point reads, never a v1 list scan."""
+        try:
+            taxonomy = self._read_current_taxonomy(
+                head,
+                self._taxonomy_ref(catalogue),
+            )
+            validate_facet_assignment(
+                assignment,
+                taxonomy,
+                existing_assignments=(),
+            )
+            facet_id = assignment.get("facet_id")
+            facet = next(
+                (item for item in taxonomy.get("facets", []) if item.get("facet_id") == facet_id),
+                None,
+            )
+            if not isinstance(facet, Mapping):
+                raise FacetValidationError("assignment facet does not exist in the current taxonomy")
+            cardinality_one = facet.get("cardinality") == "one"
+
+            if cardinality_one:
+                validate_cardinality_one_assignment(
+                    lineage,
+                    assignment,
+                    cardinality_one=True,
+                    load_assignment=lambda digest: self._read_candidate_assignment_object(
+                        head,
+                        digest,
+                    ),
+                )
+
+            if assignment.get("state") in {"confirmed", "rejected", "disputed"}:
+                predecessor_id = assignment.get("supersedes")
+                predecessor_ref = lineage.get_assignment_reference(predecessor_id)
+                if predecessor_ref is None or predecessor_ref.sequence >= next_sequence:
+                    raise FacetValidationError(
+                        "facet review must supersede an existing earlier proposed assignment"
+                    )
+                predecessor = self._read_candidate_assignment_object(
+                    head,
+                    predecessor_ref.assignment_sha256,
+                    expected_assignment_id=predecessor_id,
+                )
+                if lineage.get_reviewed_successor_reference(predecessor_id) is not None:
+                    raise FacetValidationError(
+                        "a proposed assignment can have only one reviewed successor"
+                    )
+                validate_assignment_review_transition(
+                    assignment,
+                    [predecessor],
+                    actor_type=actor_type,
+                    actor_id=actor_id,
+                    event_created_at=event_created_at,
+                )
+            return cardinality_one
+        except (FacetValidationError, FacetAssignmentLineageError) as exc:
+            raise MemorySchemaError(
+                f"candidate facet assignment failed taxonomy, cardinality or review validation: {type(exc).__name__}"
+            ) from None
 
     def _validate_facet_assignment(self, head: str, record: dict[str, Any]) -> None:
         catalogue_path = f"{MEMORY_ROOT}catalogue/current.json"
@@ -979,7 +1202,12 @@ class MemoryStore:
             # New writes are fully schema- and taxonomy-validated. Exact replays
             # above are safe because the immutable event and stored bytes match
             # the canonical incoming payload byte-for-byte.
-            self._schema_validate(head, schema_name, supplied)
+            self._schema_validate(
+                head,
+                schema_name,
+                supplied,
+                validate_facet_semantics=(record_kind != "facet_assignment"),
+            )
             for extra_path, extra_payload in extra_objects.items():
                 observed_extra = self.port.read_file(head, extra_path)
                 if observed_extra is not None and observed_extra != extra_payload:
@@ -1100,9 +1328,9 @@ class MemoryStore:
         on the v1 writer until their order-sensitive review contracts and the
         v2 Auditor are integrated. The live v1 append path is unchanged.
         """
-        if record_kind not in {"knowledge_record", "interaction_record", "computation_artifact"}:
+        if record_kind not in {"knowledge_record", "interaction_record", "computation_artifact", "facet_assignment"}:
             raise ValueError(
-                "v2 writer currently supports knowledge_record, interaction_record, and computation_artifact only"
+                "v2 writer supports knowledge_record, interaction_record, computation_artifact, and facet_assignment only"
             )
         if not isinstance(event_id, str) or not _EVENT_ID_RE.fullmatch(event_id):
             raise ValueError("event_id must be a stable 1-128 character idempotency key")
@@ -1120,6 +1348,7 @@ class MemoryStore:
         expected_target_type = {
             "interaction_record": "interaction",
             "computation_artifact": "artifact",
+            "facet_assignment": "facet_assignment",
         }.get(record_kind)
         if expected_target_type is not None and target_type != expected_target_type:
             raise ValueError(f"{record_kind} events require target_type={expected_target_type!r}")
@@ -1137,6 +1366,8 @@ class MemoryStore:
             )
         ):
             event_type = "decision_recorded"
+        elif record_kind == "facet_assignment" and record.get("state") != "proposed":
+            event_type = "facet_assignment_reviewed"
         else:
             event_type = default_event_type
 
@@ -1457,6 +1688,12 @@ class MemoryStore:
             if event_pair.event_count != sequence_now:
                 raise MemoryStoreError("catalogue generation and v2 event-ledger sequence diverged")
 
+            lineage_index = self._load_candidate_facet_assignment_lineage(
+                head,
+                event_pair,
+                incoming_record_kind=record_kind,
+            )
+
             indexes = catalogue.get("catalogue_indexes")
             if not isinstance(indexes, Mapping) or set(indexes) != family_names:
                 raise MemoryStoreError("v2 catalogue index roots are missing or malformed")
@@ -1567,6 +1804,7 @@ class MemoryStore:
                         event_bytes=prior_event_bytes,
                         payload_object_bytes=object_bytes,
                         additional_blobs={},
+                        facet_assignment_lineage=lineage_index,
                     )
                     if replay_plan is not None:
                         raise MemoryStoreError("existing event ID did not resolve to an exact ledger replay")
@@ -1586,6 +1824,22 @@ class MemoryStore:
                 )
 
             sequence = event_pair.event_count + 1
+            facet_assignment_cardinality_one: bool | None = None
+            if record_kind == "facet_assignment":
+                if lineage_index is None:
+                    raise MemoryStoreError(
+                        "candidate facet assignment cannot append without its lineage sidecar"
+                    )
+                facet_assignment_cardinality_one = self._validate_candidate_facet_assignment_append(
+                    head,
+                    catalogue,
+                    lineage_index,
+                    supplied,
+                    actor_type=actor_type,
+                    actor_id=actor_id,
+                    event_created_at=created_at,
+                    next_sequence=sequence,
+                )
             previous_event_sha = event_pair.ordered.get(event_pair.event_count - 1) if event_pair.event_count else None
             event = {
                 "format": "sfra.memory.event.v1",
@@ -1624,6 +1878,8 @@ class MemoryStore:
                     event_bytes=event_bytes,
                     payload_object_bytes=object_bytes,
                     additional_blobs=new_chunk_blobs,
+                    facet_assignment_lineage=lineage_index,
+                    facet_assignment_cardinality_one=facet_assignment_cardinality_one,
                 )
             except EventLedgerIdempotencyConflict as exc:
                 raise IdempotencyConflict(str(exc)) from None
