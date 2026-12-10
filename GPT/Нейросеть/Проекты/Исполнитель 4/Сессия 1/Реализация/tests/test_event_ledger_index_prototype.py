@@ -5,7 +5,7 @@ import json
 import pytest
 
 from sfra_memory.canonical import content_digest
-from sfra_memory.catalogue_index import CatalogueIndexError, CatalogueIndexReadPort, MAX_BLOB_BYTES, PersistentBPlusTree
+from sfra_memory.catalogue_index import CatalogueIndexError, CatalogueIndexReadPort, MAX_BLOB_BYTES, PersistentBPlusTree, encode_cursor
 from sfra_memory.event_ledger import (
     EVENT_LEDGER_FORMAT,
     EVENT_LEDGER_NODE_PATH_PREFIX,
@@ -253,6 +253,9 @@ def test_event_ledger_cursor_rejects_wrong_commit_or_root() -> None:
         decode_cursor(token, expected_commit_sha="f" * 40, expected_root_sha=loaded.root_sha)
     with pytest.raises(CatalogueIndexError):
         decode_cursor(token, expected_commit_sha="e" * 40, expected_root_sha=event_sha(777))
+    forged_out_of_range = encode_cursor("e" * 40, loaded.root_sha, loaded.event_count + 1)
+    with pytest.raises(EventLedgerIndexError, match="outside the persisted snapshot"):
+        loaded.page_from_cursor(forged_out_of_range, 5)
 
 
 def test_million_event_ledger_fixture_has_bounded_three_root_storage() -> None:
