@@ -38,6 +38,7 @@ EVENT_SEQUENCE_DOMAIN = b"sfra.memory.event-sequence.v1\x00"
 EVENT_LEDGER_FORMAT = "sfra.memory.event-ledger-index.v2"
 EVENT_LEDGER_NODE_PATH_PREFIX = "memory/v1/ledger/v2/index-nodes/sha256/"
 EVENT_LEDGER_ROOT_PATH_PREFIX = "memory/v1/ledger/v2/index-roots/sha256/"
+EVENT_RECORD_PATH_PREFIX = "memory/v1/ledger/v2/event-records/sha256/"
 
 
 class EventLedgerIndexError(ValueError):
@@ -96,6 +97,13 @@ def event_ledger_root_path(digest: str) -> str:
     if not isinstance(digest, str) or not SHA256_REF_RE.fullmatch(digest):
         raise EventLedgerIndexError("event-ledger root identity is invalid")
     return EVENT_LEDGER_ROOT_PATH_PREFIX + digest.split(":", 1)[1] + ".json"
+
+
+def event_record_path(digest: str) -> str:
+    """Return the immutable content-addressed path for the event JSON bytes."""
+    if not isinstance(digest, str) or not SHA256_REF_RE.fullmatch(digest):
+        raise EventLedgerIndexError("event record identity is invalid")
+    return EVENT_RECORD_PATH_PREFIX + digest.split(":", 1)[1] + ".json"
 
 
 def _node_ref(value: Any, label: str, *, kind: str, total: int) -> NodeRef:
@@ -191,6 +199,7 @@ class EventLedgerIndexPair:
         required = {
             "event_digest_key",
             "event_digest_root",
+            "event_record_path",
             "event_id_index_root",
             "event_id_key",
             "event_count",
@@ -218,6 +227,7 @@ class EventLedgerIndexPair:
             or root.get("ordering") != "append-sequence-ascending-v1"
             or root.get("event_id_key") != "sha256(domain-separated-event-id-v1)"
             or root.get("event_digest_key") != "sha256(event-digest-to-sequence-v1)"
+            or root.get("event_record_path") != "sha256-content-addressed-event-json-v1"
         ):
             raise EventLedgerIndexError("event-ledger root descriptor is malformed")
 
@@ -415,6 +425,7 @@ class EventLedgerIndexPair:
                 "event_count": self.event_count,
                 "event_digest_key": "sha256(event-digest-to-sequence-v1)",
                 "event_digest_root": self.event_digests.root.as_json(),
+                "event_record_path": "sha256-content-addressed-event-json-v1",
                 "event_id_index_root": self.event_ids.root.as_json(),
                 "event_id_key": "sha256(domain-separated-event-id-v1)",
                 "fanout": self.ordered.fanout,
