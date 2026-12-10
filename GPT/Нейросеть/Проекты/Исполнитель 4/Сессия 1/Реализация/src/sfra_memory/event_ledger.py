@@ -20,7 +20,7 @@ import re
 from datetime import datetime
 from dataclasses import dataclass
 from types import MappingProxyType
-from typing import Any, Mapping, Sequence
+from typing import Any, Callable, Mapping, Sequence
 
 from .canonical import canonical_json_bytes, content_digest
 from .catalogue_index import (
@@ -973,6 +973,8 @@ class EventLedgerStreamAuditResult:
     event_record_file_count: int | None = None
     orphan_event_record_count: int | None = None
     payload_chunks_verified: int = 0
+    payload_chunk_file_count: int | None = None
+    orphan_payload_chunk_file_count: int | None = None
 
 
 class EventLedgerStreamAuditError(EventLedgerIndexError):
@@ -988,6 +990,7 @@ def _verify_event_payload_chunks(
     record_kind: str,
     commit_sha: str,
     read_file,
+    verify_chunk: Callable[[str, str], None] | None = None,
 ) -> int:
     """Verify one record's chunk manifest with bounded per-record memory."""
     if record_kind == "interaction_record":
@@ -1055,6 +1058,8 @@ def _verify_event_payload_chunks(
             or not 1 <= byte_size <= MAX_EVENT_PAYLOAD_CHUNK_BYTES
         ):
             raise EventLedgerStreamAuditError("payload chunk path or size is invalid")
+        if verify_chunk is not None:
+            verify_chunk(namespace, digest)
         chunk = read_file(commit_sha, expected_path)
         if (
             chunk is None
@@ -1097,6 +1102,7 @@ def audit_event_ledger_stream(
     *,
     page_size: int = MAX_PAGE_ENTRIES,
     scan_orphan_event_records: bool = False,
+    scan_orphan_payload_chunks: bool = False,
 ) -> EventLedgerStreamAuditResult:
     """Audit every indexed event at one exact commit without materializing the ledger.
 
@@ -1108,12 +1114,12 @@ def audit_event_ledger_stream(
     Tree-node caches are cleared after every page so memory use does not grow
     with ledger length.
 
-    Set scan_orphan_event_records=True when the port also provides
-    iter_paths(commit_sha, prefix). The audit then streams the event-record
-    directory and checks each filename against the event-digest index without
-    collecting all paths. This still does not scan orphan index nodes, validate
-    all referenced binary chunks, replay taxonomy chronology, or replace the
-    production v1 MemoryAuditor.
+    Set scan_orphan_event_records and/or scan_orphan_payload_chunks when the
+    port provides iter_paths(commit_sha, prefix). Both scans stream their
+    namespace and perform bounded point lookups without collecting all paths.
+    Chunk manifests are verified against the fourth payload-chunk index. This
+    still does not scan orphan index nodes, replay taxonomy chronology, or
+    replace the production v1 MemoryAuditor.
     """
     if not isinstance(commit_sha, str) or not GIT_SHA_RE.fullmatch(commit_sha):
         raise EventLedgerStreamAuditError("event-ledger audit commit SHA is invalid")
@@ -1202,7 +1208,7 @@ def audit_event_ledger_stream(
 
     # A root descriptor is tiny. All tree nodes must be fetched lazily from this
     # exact commit, not retained from index construction or root validation.
-    for tree in (pair.ordered, pair.event_ids, pair.event_digests):
+    for tree in (pair.ordered, pair.event_ids, pair.event_digests, pair.payload_chunks):
         tree.nodes.clear()
         tree.refs.clear()
 
@@ -1288,11 +1294,20 @@ def audit_event_ledger_stream(
                 )
             ):
                 raise EventLedgerStreamAuditError("event payload record type or logical identity does not match its event target")
+            def verify_chunk_reference(namespace: str, digest: str) -> None:
+                try:
+                    pair.verify_payload_chunk(namespace, digest)
+                except EventLedgerIndexError as exc:
+                    raise EventLedgerStreamAuditError(
+                        f"payload chunk reference index membership failed: {exc}"
+                    ) from exc
+
             payload_chunks_verified += _verify_event_payload_chunks(
                 payload_record,
                 record_kind=record_kind,
                 commit_sha=commit_sha,
                 read_file=read_exact_file,
+                verify_chunk=verify_chunk_reference,
             )
 
             previous_event_sha = event_sha
@@ -1343,7 +1358,7 @@ def audit_event_ledger_stream(
                 else:
                     indexed_event_file_count += 1
                 if event_record_file_count % page_size == 0:
-                    for tree in (pair.ordered, pair.event_ids, pair.event_digests):
+                    for tree in (pair.ordered, pair.event_ids, pair.event_digests, pair.payload_chunks):
                         tree.nodes.clear()
                         tree.refs.clear()
         except EventLedgerStreamAuditError:
@@ -1360,6 +1375,63 @@ def audit_event_ledger_stream(
                 f"event-record directory contains {orphan_event_record_count} unindexed orphan file(s)"
             )
 
+    payload_chunk_file_count: int | None = None
+    orphan_payload_chunk_file_count: int | None = None
+    if scan_orphan_payload_chunks:
+        iter_paths = getattr(port, "iter_paths", None)
+        if not callable(iter_paths):
+            raise EventLedgerStreamAuditError(
+                "orphan payload-chunk scan requires a port with exact-commit iter_paths()"
+            )
+        payload_chunk_file_count = 0
+        orphan_payload_chunk_file_count = 0
+        indexed_payload_chunk_file_count = 0
+        try:
+            for namespace in ("interactions", "artifacts"):
+                prefix = f"memory/v1/{namespace}/chunks/"
+                for path in iter_paths(commit_sha, prefix):
+                    if not isinstance(path, str) or not path.startswith(prefix):
+                        raise EventLedgerStreamAuditError(
+                            "payload chunk path iterator returned a path outside its namespace"
+                        )
+                    filename = path[len(prefix):]
+                    if not re.fullmatch(r"[0-9a-f]{64}\\.bin", filename):
+                        raise EventLedgerStreamAuditError(
+                            "payload chunk directory contains a non-content-addressed filename"
+                        )
+                    digest = "sha256:" + filename[:-4]
+                    payload_chunk_file_count += 1
+                    chunk = read_exact_file(commit_sha, path)
+                    if (
+                        chunk is None
+                        or not 1 <= len(chunk) <= MAX_EVENT_PAYLOAD_CHUNK_BYTES
+                        or content_digest(chunk) != digest
+                    ):
+                        raise EventLedgerStreamAuditError(
+                            "payload chunk file is missing, oversized or corrupt"
+                        )
+                    if pair.payload_chunks.get(payload_chunk_key(namespace, digest)) != digest:
+                        orphan_payload_chunk_file_count += 1
+                    else:
+                        indexed_payload_chunk_file_count += 1
+                    if payload_chunk_file_count % page_size == 0:
+                        for tree in (pair.ordered, pair.event_ids, pair.event_digests, pair.payload_chunks):
+                            tree.nodes.clear()
+                            tree.refs.clear()
+        except EventLedgerStreamAuditError:
+            raise
+        except Exception as exc:
+            raise EventLedgerStreamAuditError("streaming payload-chunk path enumeration failed") from exc
+
+        if indexed_payload_chunk_file_count != pair.payload_chunk_count:
+            raise EventLedgerStreamAuditError(
+                "payload chunk directory counts do not match the payload chunk reference index"
+            )
+        if orphan_payload_chunk_file_count:
+            raise EventLedgerStreamAuditError(
+                f"payload chunk directories contain {orphan_payload_chunk_file_count} unindexed orphan file(s)"
+            )
+
     return EventLedgerStreamAuditResult(
         commit_sha=commit_sha,
         root_sha256=head["root_sha256"],
@@ -1369,6 +1441,8 @@ def audit_event_ledger_stream(
         event_record_file_count=event_record_file_count,
         orphan_event_record_count=orphan_event_record_count,
         payload_chunks_verified=payload_chunks_verified,
+        payload_chunk_file_count=payload_chunk_file_count,
+        orphan_payload_chunk_file_count=orphan_payload_chunk_file_count,
     )
 
 
