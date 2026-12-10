@@ -694,19 +694,27 @@ class CatalogueIndexPair:
         if self.membership.get(digest) is not None:
             return False
 
-        self.ordered._begin_transaction()
-        self.membership._begin_transaction()
+        ordered_started = False
+        membership_started = False
         try:
+            self.ordered._begin_transaction()
+            ordered_started = True
+            self.membership._begin_transaction()
+            membership_started = True
             sequence = self.ordered.root.count
             ordered_root = self.ordered._planned_root(sequence, digest)
             membership_root = self.membership._planned_root(digest, digest)
         except Exception:
-            self.ordered._rollback_transaction()
-            self.membership._rollback_transaction()
+            if membership_started:
+                self.membership._rollback_transaction()
+            if ordered_started:
+                self.ordered._rollback_transaction()
             raise
         finally:
-            self.ordered._finish_transaction()
-            self.membership._finish_transaction()
+            if membership_started:
+                self.membership._finish_transaction()
+            if ordered_started:
+                self.ordered._finish_transaction()
 
         self.ordered.root = ordered_root
         self.membership.root = membership_root
