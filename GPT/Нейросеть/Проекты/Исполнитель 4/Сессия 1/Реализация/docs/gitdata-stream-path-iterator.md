@@ -31,7 +31,8 @@ This removes the global 250,000-total-path ceiling for callers that consume the 
 
 ## Compatibility and limitations
 
-- Existing `list_paths()`, `read_file()` and `commit_files()` behavior is unchanged; the current full-index read/write adapter still uses its 250,000 total-path ceiling.
+- Existing `list_paths()` and `read_file()` retain their original full-index behavior and 250,000 total-path ceiling.
+- `commit_files()` keeps its existing expected-head, non-force fast-forward and atomic update semantics, but its post-commit byte-for-byte read-back now uses `read_file_streaming()` for each changed path. The write/read-back path therefore no longer builds the complete path dictionary.
 - This PR does not switch the production MemoryAuditor to `iter_paths()`.
 - The event-ledger streaming auditor remains a synthetic standalone primitive; orphan-event/index discovery and end-to-end integration are not yet claimed.
 - No live branch data, memory objects, events, catalogue, permissions, workflows, source/Vault/`ГП/` content or W1 behavior are changed.
@@ -42,6 +43,8 @@ This removes the global 250,000-total-path ceiling for callers that consume the 
 
 Small direct-tree responses are cached by immutable tree SHA, with a 512 KiB per-response admission limit and a 4 MiB total serialized-byte budget. Large directory responses are not cached. `iter_paths()` uses the same bounded direct-tree reader/cache.
 
-The synthetic v2 event-ledger Reader and streaming Auditor opt into this method when the port provides it. Their tests make `_tree_index` fail immediately during the audit, proving that HEAD, root, index nodes, event JSON and payload-object reads use direct exact-path traversal. Test-only ports without the optional method fall back to their ordinary `read_file()`.
+The synthetic v2 event-ledger Reader and streaming Auditor opt into this method. Their tests make `_tree_index` fail during the entire audit, proving that HEAD, root, index nodes, event JSON and payload-object reads use direct exact-path traversal. Test-only ports without the optional method fall back to their ordinary `read_file()`.
 
-**Remaining limit:** `commit_files()` still performs its post-commit read-back through the legacy `read_file()` path, and `read_file()` itself still constructs the full path index. This PR does not change that write/read-back contract.
+`commit_files()` now also uses exact-path reads for its post-commit byte-for-byte verification of every changed path. The expected parent check, blob/tree/commit construction, `force:false` ref update and read-back equality contract are unchanged.
+
+**Remaining limit:** the public legacy `read_file()` and sorted `list_paths()` methods still build the complete path index and retain the total 250,000-path ceiling. Callers that need streaming reads or enumeration must use `read_file_streaming()` and `iter_paths()`.
