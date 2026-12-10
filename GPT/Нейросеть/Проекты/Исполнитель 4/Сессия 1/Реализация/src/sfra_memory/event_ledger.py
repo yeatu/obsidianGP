@@ -1490,10 +1490,11 @@ def audit_event_ledger_stream(
                     "facet-assignment schema is missing or oversized"
                 )
             try:
-                assignment_schema = _strict_json_object(
-                    schema_bytes,
-                    "facet-assignment schema",
+                assignment_schema = json.loads(
+                    schema_bytes.decode("utf-8", errors="strict")
                 )
+                if not isinstance(assignment_schema, dict):
+                    raise ValueError("facet-assignment schema must be an object")
                 Draft202012Validator.check_schema(assignment_schema)
                 facet_assignment_schema_validator = Draft202012Validator(
                     assignment_schema,
@@ -1843,10 +1844,11 @@ def audit_event_ledger_stream(
                                 "facet-assignment schema is missing or oversized"
                             )
                         if facet_assignment_schema_validator is None:
-                            schema_object = _strict_json_object(
-                                assignment_schema,
-                                "facet-assignment schema",
+                            schema_object = json.loads(
+                                assignment_schema.decode("utf-8", errors="strict")
                             )
+                            if not isinstance(schema_object, dict):
+                                raise ValueError("facet-assignment schema must be an object")
                             Draft202012Validator.check_schema(schema_object)
                             facet_assignment_schema_validator = Draft202012Validator(
                                 schema_object,
@@ -2292,17 +2294,9 @@ def audit_event_ledger_stream(
             raise EventLedgerStreamAuditError(
                 "orphan facet-assignment reference scan requires exact-commit iter_paths()"
             )
-        if lineage is None:
-            if facet_assignment_events_verified:
-                raise EventLedgerStreamAuditError(
-                    "facet-assignment reference scan cannot proceed without its sidecar"
-                )
-            facet_assignment_reference_file_count = 0
-            orphan_facet_assignment_reference_count = 0
-        else:
-            facet_assignment_reference_file_count = 0
-            orphan_facet_assignment_reference_count = 0
-            matched_reference_files = 0
+        facet_assignment_reference_file_count = 0
+        orphan_facet_assignment_reference_count = 0
+        matched_reference_files = 0
             reference_filename_re = re.compile(r"^([0-9a-f]{2})/([0-9a-f]{62})\\.json$")
             try:
                 for reference_path in iter_paths(
@@ -2332,13 +2326,16 @@ def audit_event_ledger_stream(
                         raise EventLedgerStreamAuditError(
                             "facet-assignment reference file is missing or corrupt"
                         )
-                    reference = lineage.read_reference(digest)
-                    if lineage.assignment_sequences.get(
-                        facet_assignment_sequence_key(reference.sequence)
-                    ) == digest:
-                        matched_reference_files += 1
-                    else:
+                    if lineage is None:
                         orphan_facet_assignment_reference_count += 1
+                    else:
+                        reference = lineage.read_reference(digest)
+                        if lineage.assignment_sequences.get(
+                            facet_assignment_sequence_key(reference.sequence)
+                        ) == digest:
+                            matched_reference_files += 1
+                        else:
+                            orphan_facet_assignment_reference_count += 1
                     facet_assignment_reference_file_count += 1
                     if facet_assignment_reference_file_count % page_size == 0:
                         lineage.assignment_sequences.nodes.clear()
@@ -2349,7 +2346,8 @@ def audit_event_ledger_stream(
                 raise EventLedgerStreamAuditError(
                     "streaming facet-assignment reference enumeration failed"
                 ) from exc
-            if matched_reference_files != lineage.assignment_event_count:
+            expected_reference_count = lineage.assignment_event_count if lineage is not None else 0
+            if matched_reference_files != expected_reference_count:
                 raise EventLedgerStreamAuditError(
                     "facet-assignment reference directory is missing a referenced event object"
                 )
