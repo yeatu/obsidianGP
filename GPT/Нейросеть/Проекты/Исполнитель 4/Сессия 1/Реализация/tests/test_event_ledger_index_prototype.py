@@ -802,3 +802,22 @@ def test_streaming_event_ledger_auditor_accepts_empty_ledger_and_rejects_invalid
 
     with pytest.raises(EventLedgerStreamAuditError, match="page size"):
         audit_event_ledger_stream(port, port.head, page_size=MAX_PAGE_ENTRIES + 1)
+
+
+def test_streaming_event_ledger_auditor_rejects_oversized_head_and_payload_blobs() -> None:
+    from sfra_memory.event_ledger import audit_event_ledger_stream
+
+    port, _root = make_empty_atomic_ledger_port()
+    exact_head = port.head
+    port.snapshots[exact_head][EVENT_LEDGER_HEAD_PATH] = b" " * (MAX_BLOB_BYTES + 1)
+    with pytest.raises(EventLedgerStreamAuditError, match="HEAD exceeds"):
+        audit_event_ledger_stream(port, exact_head, page_size=1)
+
+    port, _root = make_empty_atomic_ledger_port()
+    _commit, event_bytes = append_synthetic_event(port, 1)
+    exact_head = port.head
+    event = json.loads(event_bytes)
+    payload_path = EVENT_OBJECT_PATH_PREFIX + event["payload_sha256"].split(":", 1)[1] + ".json"
+    port.snapshots[exact_head][payload_path] = b"x" * (MAX_BLOB_BYTES + 1)
+    with pytest.raises(EventLedgerStreamAuditError, match="payload object exceeds"):
+        audit_event_ledger_stream(port, exact_head, page_size=1)
