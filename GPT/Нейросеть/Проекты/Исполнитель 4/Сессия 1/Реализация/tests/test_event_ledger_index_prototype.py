@@ -93,7 +93,8 @@ def test_event_ledger_append_is_atomic_idempotent_and_preserves_order() -> None:
     ordered = PersistentBPlusTree("ordered", leaf_capacity=4, fanout=3)
     event_ids = PersistentBPlusTree("mapping", leaf_capacity=4, fanout=3)
     event_digests = PersistentBPlusTree("mapping", leaf_capacity=4, fanout=3)
-    pair = EventLedgerIndexPair(ordered, event_ids, event_digests)
+    payload_chunks = PersistentBPlusTree("mapping", leaf_capacity=4, fanout=3)
+    pair = EventLedgerIndexPair(ordered, event_ids, event_digests, payload_chunks)
 
     rows = [(synthetic_id(i), event_sha(i + 1)) for i in range(40)]
     for event_id, digest in rows:
@@ -119,16 +120,23 @@ def test_event_ledger_rolls_back_all_roots_if_second_mapping_fails(monkeypatch) 
     ordered = PersistentBPlusTree("ordered", leaf_capacity=2, fanout=3)
     event_ids = PersistentBPlusTree("mapping", leaf_capacity=2, fanout=3)
     event_digests = PersistentBPlusTree("mapping", leaf_capacity=2, fanout=3)
-    pair = EventLedgerIndexPair(ordered, event_ids, event_digests)
+    payload_chunks = PersistentBPlusTree("mapping", leaf_capacity=2, fanout=3)
+    pair = EventLedgerIndexPair(ordered, event_ids, event_digests, payload_chunks)
     for i in range(8):
         pair.append(synthetic_id(i), event_sha(i + 1))
 
-    root_refs = (ordered.root, event_ids.root, event_digests.root)
-    node_sets = (set(ordered.nodes), set(event_ids.nodes), set(event_digests.nodes))
+    root_refs = (ordered.root, event_ids.root, event_digests.root, payload_chunks.root)
+    node_sets = (
+        set(ordered.nodes),
+        set(event_ids.nodes),
+        set(event_digests.nodes),
+        set(payload_chunks.nodes),
+    )
     created_sets = (
         set(ordered.created_nodes),
         set(event_ids.created_nodes),
         set(event_digests.created_nodes),
+        set(payload_chunks.created_nodes),
     )
 
     def fail_second_index(*_args, **_kwargs):
@@ -138,31 +146,42 @@ def test_event_ledger_rolls_back_all_roots_if_second_mapping_fails(monkeypatch) 
     with pytest.raises(CatalogueIndexError, match="injected event-ID index failure"):
         pair.append("event-rollback", event_sha(1000))
 
-    assert (ordered.root, event_ids.root, event_digests.root) == root_refs
-    assert (set(ordered.nodes), set(event_ids.nodes), set(event_digests.nodes)) == node_sets
+    assert (ordered.root, event_ids.root, event_digests.root, payload_chunks.root) == root_refs
+    assert (
+        set(ordered.nodes),
+        set(event_ids.nodes),
+        set(event_digests.nodes),
+        set(payload_chunks.nodes),
+    ) == node_sets
     assert (
         set(ordered.created_nodes),
         set(event_ids.created_nodes),
         set(event_digests.created_nodes),
+        set(payload_chunks.created_nodes),
     ) == created_sets
-    assert all(tree._transaction_created is None for tree in (ordered, event_ids, event_digests))
+    assert all(
+        tree._transaction_created is None
+        for tree in (ordered, event_ids, event_digests, payload_chunks)
+    )
 
 
 def test_event_ledger_keeps_a_preexisting_transaction_owned_by_its_caller() -> None:
     ordered = PersistentBPlusTree("ordered")
     event_ids = PersistentBPlusTree("mapping")
     event_digests = PersistentBPlusTree("mapping")
-    pair = EventLedgerIndexPair(ordered, event_ids, event_digests)
+    payload_chunks = PersistentBPlusTree("mapping")
+    pair = EventLedgerIndexPair(ordered, event_ids, event_digests, payload_chunks)
     event_ids._begin_transaction()
-    roots = (ordered.root, event_ids.root, event_digests.root)
+    roots = (ordered.root, event_ids.root, event_digests.root, payload_chunks.root)
 
     with pytest.raises(CatalogueIndexError, match="nested index mutation"):
         pair.append("event-while-busy", event_sha(1))
 
-    assert (ordered.root, event_ids.root, event_digests.root) == roots
+    assert (ordered.root, event_ids.root, event_digests.root, payload_chunks.root) == roots
     assert ordered._transaction_created is None
     assert event_ids._transaction_created == []
     assert event_digests._transaction_created is None
+    assert payload_chunks._transaction_created is None
     event_ids._finish_transaction()
 
 
@@ -298,7 +317,8 @@ def test_million_event_ledger_fixture_has_bounded_three_root_storage() -> None:
         leaf_capacity=1024,
         fanout=128,
     )
-    pair = EventLedgerIndexPair(ordered, event_ids, event_digests)
+    payload_chunks = PersistentBPlusTree.bulk_load("mapping", (), leaf_capacity=1024, fanout=128)
+    pair = EventLedgerIndexPair(ordered, event_ids, event_digests, payload_chunks)
     root = pair.root_descriptor()
 
     assert pair.event_count == count
