@@ -1163,7 +1163,7 @@ class MemoryStore:
             streaming_reader = getattr(self.port, "read_file_streaming", None)
             if callable(streaming_reader):
                 return streaming_reader(head, path)
-            return read_exact(head, path)
+            return self.port.read_file(head, path)
 
         def validate_payload_chunks(head: str) -> None:
             expected_paths: set[str] = set()
@@ -1645,6 +1645,6 @@ class MemoryStore:
             actor_type=actor_type,
             actor_id=actor_id,
             created_at=created_at,
-            target_type="computation_artifact",
+            target_type="artifact",
             additional_objects=extra_objects,
         )
