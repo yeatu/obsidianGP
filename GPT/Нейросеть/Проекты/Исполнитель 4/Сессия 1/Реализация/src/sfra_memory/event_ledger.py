@@ -1319,7 +1319,7 @@ def audit_event_ledger_stream(
         next_cursor = page.get("next_cursor")
         # Drop all lazily fetched tree nodes before the next page. The cursor
         # itself is pinned to the exact commit/root and does not depend on cache.
-        for tree in (pair.ordered, pair.event_ids, pair.event_digests):
+        for tree in (pair.ordered, pair.event_ids, pair.event_digests, pair.payload_chunks):
             tree.nodes.clear()
             tree.refs.clear()
 
