@@ -14,6 +14,7 @@ each event can be checked with three point lookups at one pinned commit.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 from datetime import datetime
@@ -45,6 +46,9 @@ EVENT_RECORD_PATH_PREFIX = "memory/v1/ledger/v2/event-records/sha256/"
 _EVENT_RECORD_FILENAME_RE = re.compile(r"^([0-9a-f]{2})/([0-9a-f]{62})\.json$")
 EVENT_LEDGER_HEAD_PATH = "memory/v1/ledger/v2/HEAD.json"
 EVENT_OBJECT_PATH_PREFIX = "memory/v1/ledger/v2/event-objects/sha256/"
+MAX_EVENT_PAYLOAD_BYTES = 20 * 1024 * 1024
+MAX_EVENT_PAYLOAD_PARTS = 50_000
+MAX_EVENT_PAYLOAD_CHUNK_BYTES = MAX_BLOB_BYTES
 _EVENT_CHUNK_PATH_RE = re.compile(
     r"^memory/v1/(?:artifacts|interactions)/chunks/[0-9a-f]{64}\.bin$"
 )
@@ -682,10 +686,123 @@ class EventLedgerStreamAuditResult:
     last_event_sha256: str | None
     event_record_file_count: int | None = None
     orphan_event_record_count: int | None = None
+    payload_chunks_verified: int = 0
 
 
 class EventLedgerStreamAuditError(EventLedgerIndexError):
     """An exact-commit event ledger failed streaming integrity validation."""
+
+
+
+
+
+def _verify_event_payload_chunks(
+    record: Mapping[str, Any],
+    *,
+    record_kind: str,
+    commit_sha: str,
+    read_file,
+) -> int:
+    """Verify one record's chunk manifest with bounded per-record memory."""
+    if record_kind == "interaction_record":
+        manifest_key = "transcript_payload"
+        expected_media_type = "application/vnd.sfra.interaction-entries+json"
+        manifest = record.get(manifest_key)
+        if manifest is None:
+            if not isinstance(record.get("entries"), list):
+                raise EventLedgerStreamAuditError("inline interaction entries are invalid")
+            return 0
+        if record.get("entries") != []:
+            raise EventLedgerStreamAuditError("chunked interaction also contains inline transcript entries")
+    elif record_kind == "computation_artifact":
+        manifest_key = "payload"
+        expected_media_type = None
+        manifest = record.get(manifest_key)
+        if not isinstance(manifest, Mapping):
+            raise EventLedgerStreamAuditError("computation artifact payload manifest is missing")
+    else:
+        return 0
+
+    if not isinstance(manifest, Mapping):
+        raise EventLedgerStreamAuditError("payload manifest is invalid")
+    if set(manifest) != {"media_type", "sha256", "byte_size", "parts"}:
+        raise EventLedgerStreamAuditError("payload manifest fields are malformed")
+    media_type = manifest.get("media_type")
+    total_size = manifest.get("byte_size")
+    total_digest = manifest.get("sha256")
+    parts = manifest.get("parts")
+    if (
+        not isinstance(media_type, str)
+        or not media_type
+        or (expected_media_type is not None and media_type != expected_media_type)
+        or type(total_size) is not int
+        or not 1 <= total_size <= MAX_EVENT_PAYLOAD_BYTES
+        or not isinstance(total_digest, str)
+        or not SHA256_REF_RE.fullmatch(total_digest)
+        or not isinstance(parts, list)
+        or not parts
+        or len(parts) > MAX_EVENT_PAYLOAD_PARTS
+    ):
+        raise EventLedgerStreamAuditError("payload manifest is invalid or outside configured bounds")
+
+    if record_kind == "interaction_record":
+        namespace = "interactions"
+    else:
+        namespace = "artifacts"
+    expected_prefix = f"memory/v1/{namespace}/chunks/"
+    running_hash = hashlib.sha256()
+    transcript_bytes = bytearray() if record_kind == "interaction_record" else None
+    observed_total = 0
+    verified_parts = 0
+    for part in parts:
+        if not isinstance(part, Mapping) or set(part) != {"path", "sha256", "byte_size"}:
+            raise EventLedgerStreamAuditError("payload chunk descriptor is invalid")
+        digest = part.get("sha256")
+        path = part.get("path")
+        byte_size = part.get("byte_size")
+        if not isinstance(digest, str) or not SHA256_REF_RE.fullmatch(digest):
+            raise EventLedgerStreamAuditError("payload chunk digest is invalid")
+        expected_path = expected_prefix + digest.split(":", 1)[1] + ".bin"
+        if (
+            path != expected_path
+            or type(byte_size) is not int
+            or not 1 <= byte_size <= MAX_EVENT_PAYLOAD_CHUNK_BYTES
+        ):
+            raise EventLedgerStreamAuditError("payload chunk path or size is invalid")
+        chunk = read_file(commit_sha, expected_path)
+        if (
+            chunk is None
+            or len(chunk) != byte_size
+            or content_digest(chunk) != digest
+        ):
+            raise EventLedgerStreamAuditError("payload chunk integrity verification failed")
+        observed_total += len(chunk)
+        if observed_total > total_size or observed_total > MAX_EVENT_PAYLOAD_BYTES:
+            raise EventLedgerStreamAuditError("payload chunk total exceeds its declared bound")
+        running_hash.update(chunk)
+        if transcript_bytes is not None:
+            transcript_bytes.extend(chunk)
+        verified_parts += 1
+
+    if (
+        observed_total != total_size
+        or f"sha256:{running_hash.hexdigest()}" != total_digest
+    ):
+        raise EventLedgerStreamAuditError("complete payload digest or size verification failed")
+
+    if transcript_bytes is not None:
+        try:
+            entries = json.loads(bytes(transcript_bytes).decode("utf-8", errors="strict"))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            raise EventLedgerStreamAuditError("chunked interaction transcript is not valid UTF-8 JSON") from None
+        if (
+            not isinstance(entries, list)
+            or any(not isinstance(item, dict) for item in entries)
+            or canonical_json_bytes(entries) != bytes(transcript_bytes)
+        ):
+            raise EventLedgerStreamAuditError("chunked interaction transcript is not a canonical array of entry objects")
+    return verified_parts
+
 
 
 def audit_event_ledger_stream(
@@ -700,8 +817,10 @@ def audit_event_ledger_stream(
     The audit retains one bounded page, one event and one payload object at a
     time. It verifies event bytes/digests, strict event envelopes, contiguous
     sequence numbers, the previous-event hash chain, three index memberships,
-    and each event's canonical payload object. Tree-node caches are cleared
-    after every page so memory use does not grow with ledger length.
+    and each event's canonical payload object. Interaction/artifact payload
+    manifests are checked one chunk at a time, with a 20 MiB per-record bound.
+    Tree-node caches are cleared after every page so memory use does not grow
+    with ledger length.
 
     Set scan_orphan_event_records=True when the port also provides
     iter_paths(commit_sha, prefix). The audit then streams the event-record
@@ -808,6 +927,7 @@ def audit_event_ledger_stream(
     last_event_id_key: str | None = None
     last_previous_sha: str | None = None
     page_count = 0
+    payload_chunks_verified = 0
 
     while next_cursor is not None:
         try:
@@ -854,9 +974,16 @@ def audit_event_ledger_stream(
             if content_digest(payload_bytes) != payload_sha:
                 raise EventLedgerStreamAuditError(f"event record {sequence} payload object digest mismatch")
             try:
-                _strict_json_object(payload_bytes, "event payload object")
+                payload_record = _strict_json_object(payload_bytes, "event payload object")
             except EventLedgerIndexError as exc:
                 raise EventLedgerStreamAuditError(f"event record {sequence} payload object is invalid: {exc}") from exc
+            record_kind = event.get("metadata", {}).get("record_kind")
+            payload_chunks_verified += _verify_event_payload_chunks(
+                payload_record,
+                record_kind=record_kind,
+                commit_sha=commit_sha,
+                read_file=read_exact_file,
+            )
 
             previous_event_sha = event_sha
             last_event_sha = event_sha
@@ -931,6 +1058,7 @@ def audit_event_ledger_stream(
         last_event_sha256=last_event_sha,
         event_record_file_count=event_record_file_count,
         orphan_event_record_count=orphan_event_record_count,
+        payload_chunks_verified=payload_chunks_verified,
     )
 
 
