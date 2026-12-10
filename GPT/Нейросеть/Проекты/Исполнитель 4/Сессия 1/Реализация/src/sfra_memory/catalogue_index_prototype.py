@@ -778,8 +778,17 @@ class PersistentCatalogueIndexReader:
         if self.ordered_root.count != self.record_count or self.membership_root.count != self.record_count:
             raise CatalogueIndexError("catalogue index root counts disagree")
         if self.record_count:
-            if self.ordered_root.minimum != 0 or self.ordered_root.maximum != self.record_count - 1:
+            if (
+                type(self.ordered_root.minimum) is not int
+                or type(self.ordered_root.maximum) is not int
+                or self.ordered_root.minimum != 0
+                or self.ordered_root.maximum != self.record_count - 1
+            ):
                 raise CatalogueIndexError("ordered root range disagrees with its record count")
+            _validate_ref(self.membership_root.minimum)
+            _validate_ref(self.membership_root.maximum)
+            if self.membership_root.minimum > self.membership_root.maximum:
+                raise CatalogueIndexError("membership root range is invalid")
         else:
             if (self.ordered_root.minimum, self.ordered_root.maximum) != (0, 0):
                 raise CatalogueIndexError("empty ordered root range is invalid")
@@ -869,6 +878,25 @@ class PersistentCatalogueIndexReader:
                 raise CatalogueIndexError("index internal node fanout is invalid")
             child_refs = [self._parse_ref(child, "child") for child in children]
             total = 0
+            for child in child_refs:
+                if child.count < 1:
+                    raise CatalogueIndexError("index child count must be positive")
+                if kind == "ordered":
+                    if (
+                        type(child.minimum) is not int
+                        or type(child.maximum) is not int
+                        or child.minimum < 0
+                        or child.maximum < child.minimum
+                    ):
+                        raise CatalogueIndexError("ordered child range descriptor is invalid")
+                elif (
+                    not isinstance(child.minimum, str)
+                    or not isinstance(child.maximum, str)
+                    or not SHA256_REF_RE.fullmatch(child.minimum)
+                    or not SHA256_REF_RE.fullmatch(child.maximum)
+                    or child.minimum > child.maximum
+                ):
+                    raise CatalogueIndexError("membership child range descriptor is invalid")
             for previous, child in zip(child_refs, child_refs[1:]):
                 if kind == "ordered":
                     if (
@@ -892,8 +920,6 @@ class PersistentCatalogueIndexReader:
                 ):
                     raise CatalogueIndexError("membership child ranges are invalid or overlapping")
             for child in child_refs:
-                if child.count < 1:
-                    raise CatalogueIndexError("index child count must be positive")
                 total += child.count
             actual = NodeRef(ref.sha256, child_refs[0].minimum, child_refs[-1].maximum, total)
         if actual != ref:
@@ -909,7 +935,9 @@ class PersistentCatalogueIndexReader:
             or not 1 <= limit <= self.max_page_entries
         ):
             raise CatalogueIndexError("catalogue page bounds are invalid")
-        if start >= self.record_count:
+        if start > self.record_count:
+            raise CatalogueIndexError("catalogue page start exceeds the record count")
+        if start == self.record_count:
             return []
         out: list[tuple[int, str]] = []
         self._collect_page(self.ordered_root, start, limit, out, is_root=True)
@@ -964,6 +992,8 @@ class PersistentCatalogueIndexReader:
 
     def cursor(self, next_sequence: int) -> str:
         """Create a continuation token pinned to this exact commit and root descriptor."""
+        if type(next_sequence) is not int or not 0 <= next_sequence <= self.record_count:
+            raise CatalogueIndexError("cursor sequence is outside the catalogue record count")
         return encode_cursor(self.commit_sha, self.root_sha, next_sequence)
 
     def page_from_cursor(self, token: str, limit: int) -> dict[str, Any]:
