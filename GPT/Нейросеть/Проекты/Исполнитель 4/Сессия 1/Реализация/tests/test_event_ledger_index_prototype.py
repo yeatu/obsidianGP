@@ -7,6 +7,11 @@ import pytest
 from sfra_memory.canonical import canonical_json_bytes, content_digest
 from sfra_memory.catalogue_index import CatalogueIndexError, CatalogueIndexReadPort, MAX_BLOB_BYTES, MAX_PAGE_ENTRIES, PersistentBPlusTree, encode_cursor
 from sfra_memory.github_gitdata import BranchConflict, MEMORY_BRANCH
+from sfra_memory.facet_assignment_lineage import (
+    FACET_ASSIGNMENT_LINEAGE_HEAD_PATH,
+    FacetAssignmentLineageIndex,
+    validate_facet_assignment_lineage_head,
+)
 from sfra_memory.event_ledger import (
     EVENT_LEDGER_FORMAT,
     EVENT_LEDGER_HEAD_PATH,
@@ -1648,3 +1653,187 @@ def test_streaming_audit_detects_missing_indexed_payload_chunk_file() -> None:
             page_size=1,
             scan_orphan_payload_chunks=True,
         )
+
+
+def make_candidate_assignment_payload(number: int = 1) -> bytes:
+    assignment_id = content_digest(f"assignment-{number}".encode("ascii"))
+    return canonical_json_bytes(
+        {
+            "format": "sfra.facet-assignment.v1",
+            "schema_version": 1,
+            "assignment_id": assignment_id,
+            "taxonomy": {"taxonomy_id": "sfra.core", "version": 1},
+            "target": {"target_type": "entity", "target_id": f"entity-{number}"},
+            "facet_id": "role",
+            "state": "proposed",
+            "origin": "assistant",
+            "created_at": "2026-12-10T00:00:00Z",
+            "value": "author",
+            "review": None,
+        }
+    )
+
+
+def make_candidate_assignment_event(
+    payload: bytes,
+    *,
+    number: int,
+    sequence: int,
+    previous_event_sha: str | None,
+) -> bytes:
+    record = json.loads(payload)
+    return canonical_json_bytes(
+        {
+            "format": "sfra.memory.event.v1",
+            "schema_version": 1,
+            "event_id": f"facet-assignment-{number}",
+            "sequence": sequence,
+            "event_type": "facet_assignment_proposed",
+            "created_at": "2026-12-10T00:00:00Z",
+            "actor": {"actor_type": "assistant", "actor_id": "synthetic-runner"},
+            "target": {
+                "target_type": "facet_assignment",
+                "target_id": record["assignment_id"],
+            },
+            "payload_sha256": content_digest(payload),
+            "previous_event_sha256": previous_event_sha,
+            "metadata": {"record_kind": "facet_assignment"},
+        }
+    )
+
+
+def load_lineage_from_port(port: AtomicEventLedgerPort) -> FacetAssignmentLineageIndex:
+    from sfra_memory.facet_assignment_lineage import (
+        FACET_ASSIGNMENT_LINEAGE_HEAD_PATH,
+    )
+
+    head_bytes = port.read_file(port.head, FACET_ASSIGNMENT_LINEAGE_HEAD_PATH)
+    assert head_bytes is not None
+    sidecar_head = json.loads(head_bytes)
+    root_bytes = port.read_file(port.head, sidecar_head["lineage_root_path"])
+    assert root_bytes is not None
+    return FacetAssignmentLineageIndex.from_root_descriptor(port, port.head, root_bytes)
+
+
+def test_event_ledger_and_lineage_sidecar_publish_atomically_and_refresh_anchor() -> None:
+    port, root_bytes = make_empty_atomic_ledger_port()
+    pair = EventLedgerIndexPair.from_root_descriptor(port, port.head, root_bytes)
+    lineage = FacetAssignmentLineageIndex.create_empty(commit_sha=port.head)
+    payload1 = make_candidate_assignment_payload(1)
+    event1 = make_candidate_assignment_event(
+        payload1,
+        number=1,
+        sequence=1,
+        previous_event_sha=None,
+    )
+    assignment1 = json.loads(payload1)
+    plan1 = prepare_event_ledger_commit(
+        pair,
+        expected_head_sha=port.head,
+        event_bytes=event1,
+        payload_object_bytes=payload1,
+        facet_assignment_lineage=lineage,
+        facet_assignment_cardinality_one=True,
+    )
+    assert plan1 is not None
+    event_head1 = json.loads(plan1.updates[EVENT_LEDGER_HEAD_PATH])
+    sidecar_head1 = validate_facet_assignment_lineage_head(
+        plan1.updates[FACET_ASSIGNMENT_LINEAGE_HEAD_PATH],
+        expected_event_count=1,
+        expected_event_ledger_root_sha256=event_head1["root_sha256"],
+    )
+    assert sidecar_head1["assignment_event_count"] == 1
+    assert any(path.startswith("memory/v1/ledger/facet-assignment-lineage/v1/index-nodes/") for path in plan1.updates)
+    assert any(path.startswith("memory/v1/ledger/facet-assignment-lineage/v1/assignment-refs/") for path in plan1.updates)
+    assert lineage.assignment_event_count == 1
+
+    commit1 = port.commit_files(
+        plan1.updates,
+        expected_head=plan1.expected_head_sha,
+        message=plan1.message,
+        branch=MEMORY_BRANCH,
+    )
+    pair1 = load_pair_from_atomic_port(port)
+
+    # A non-assignment append must refresh the sidecar anchor, even when all four
+    # assignment roots are unchanged.
+    lineage1 = load_lineage_from_port(port)
+    payload2 = event_payload(2)
+    event2 = event_record(
+        synthetic_id(2),
+        2,
+        content_digest(payload2),
+        content_digest(event1),
+    )
+    plan2 = prepare_event_ledger_commit(
+        pair1,
+        expected_head_sha=commit1,
+        event_bytes=event2,
+        payload_object_bytes=payload2,
+        facet_assignment_lineage=lineage1,
+    )
+    assert plan2 is not None
+    event_head2 = json.loads(plan2.updates[EVENT_LEDGER_HEAD_PATH])
+    sidecar_head2 = validate_facet_assignment_lineage_head(
+        plan2.updates[FACET_ASSIGNMENT_LINEAGE_HEAD_PATH],
+        expected_event_count=2,
+        expected_event_ledger_root_sha256=event_head2["root_sha256"],
+    )
+    assert sidecar_head2["assignment_event_count"] == 1
+    commit2 = port.commit_files(
+        plan2.updates,
+        expected_head=plan2.expected_head_sha,
+        message=plan2.message,
+        branch=MEMORY_BRANCH,
+    )
+    persisted_lineage = load_lineage_from_port(port)
+    assert persisted_lineage.assignment_event_count == 1
+    assert persisted_lineage.verify_assignment_event(
+        sequence=1,
+        event_sha256=content_digest(event1),
+        assignment_sha256=content_digest(payload1),
+        assignment_id=assignment1["assignment_id"],
+    ).sequence == 1
+
+    # Exact event replay is a no-op only when its sidecar membership is present.
+    persisted_pair = load_pair_from_atomic_port(port)
+    assert prepare_event_ledger_commit(
+        persisted_pair,
+        expected_head_sha=commit2,
+        event_bytes=event1,
+        payload_object_bytes=payload1,
+        facet_assignment_lineage=persisted_lineage,
+        facet_assignment_cardinality_one=True,
+    ) is None
+    assert port.commit_count == 2
+
+
+def test_assignment_event_requires_sidecar_and_exact_base_commit() -> None:
+    port, root_bytes = make_empty_atomic_ledger_port()
+    pair = EventLedgerIndexPair.from_root_descriptor(port, port.head, root_bytes)
+    payload = make_candidate_assignment_payload(1)
+    event = make_candidate_assignment_event(
+        payload,
+        number=1,
+        sequence=1,
+        previous_event_sha=None,
+    )
+    with pytest.raises(EventLedgerIndexError, match="requires a companion lineage sidecar"):
+        prepare_event_ledger_commit(
+            pair,
+            expected_head_sha=port.head,
+            event_bytes=event,
+            payload_object_bytes=payload,
+        )
+
+    stale_lineage = FacetAssignmentLineageIndex.create_empty(commit_sha="b" * 40)
+    with pytest.raises(EventLedgerIndexError, match="not pinned to the exact expected commit"):
+        prepare_event_ledger_commit(
+            pair,
+            expected_head_sha=port.head,
+            event_bytes=event,
+            payload_object_bytes=payload,
+            facet_assignment_lineage=stale_lineage,
+            facet_assignment_cardinality_one=False,
+        )
+
