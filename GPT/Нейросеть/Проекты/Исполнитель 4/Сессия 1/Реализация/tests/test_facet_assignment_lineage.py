@@ -128,6 +128,7 @@ def test_empty_sidecar_round_trips_through_exact_commit_reader() -> None:
     assert reopened.assignment_id_count == 0
     assert reopened.reviewed_successor_count == 0
     assert reopened.cardinality_group_count == 0
+    assert reopened.last_assignment_event_sequence is None
     assert reopened.root_descriptor() == root_bytes
 
 
@@ -152,6 +153,7 @@ def test_append_and_lookup_assignment_event_and_reference_blob() -> None:
         assignment_id=assignment_id,
     )
     assert reference.sequence == 11
+    assert index.last_assignment_event_sequence == 11
     assert reference.event_sha256 == event_sha
     assert reference.assignment_sha256 == assignment_sha
     assert index.get_assignment_reference(assignment_id) == reference
@@ -171,6 +173,7 @@ def test_append_and_lookup_assignment_event_and_reference_blob() -> None:
         assignment_sha256=assignment_sha,
         assignment_id=assignment_id,
     ) == reference
+    assert reopened.last_assignment_event_sequence == 11
 
 
 def test_same_immutable_assignment_under_another_event_id_is_not_a_second_logical_id() -> None:
@@ -288,6 +291,35 @@ def test_proposed_assignment_has_only_one_reviewed_successor_even_for_same_child
         )
     assert index.reviewed_successor_count == 1
     assert index.assignment_event_count == 2
+
+
+
+def test_sequence_order_and_predecessor_existence_are_enforced() -> None:
+    index = make_index()
+    parent_id = sha(b"parent-id")
+    index.append_assignment_event(
+        sequence=6,
+        event_sha256=sha(b"parent-event"),
+        assignment_sha256=sha(b"parent-object"),
+        assignment_id=parent_id,
+    )
+    with pytest.raises(FacetAssignmentLineageConflict, match="strictly increasing"):
+        index.append_assignment_event(
+            sequence=5,
+            event_sha256=sha(b"out-of-order-event"),
+            assignment_sha256=sha(b"out-of-order-object"),
+            assignment_id=sha(b"other-id"),
+        )
+    with pytest.raises(FacetAssignmentLineageConflict, match="predecessor is missing"):
+        index.append_assignment_event(
+            sequence=9,
+            event_sha256=sha(b"orphan-review-event"),
+            assignment_sha256=sha(b"orphan-review-object"),
+            assignment_id=sha(b"orphan-review-id"),
+            predecessor_assignment_id=sha(b"missing-parent-id"),
+        )
+    assert index.assignment_event_count == 1
+    assert index.last_assignment_event_sequence == 6
 
 
 def test_cardinality_one_representative_preserves_v1_value_equality_and_grouping() -> None:
