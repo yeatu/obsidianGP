@@ -7,7 +7,7 @@ import json
 import pytest
 
 from sfra_memory.canonical import canonical_json_bytes, content_digest
-from sfra_memory.catalogue_index_prototype import (
+from sfra_memory.catalogue_index import (
     CatalogueIndexError,
     CatalogueIndexPair,
     INDEX_NODE_PATH_PREFIX,
