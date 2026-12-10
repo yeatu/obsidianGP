@@ -1038,6 +1038,30 @@ def make_v2_fake_port(port=None):
     return port
 
 
+def test_v2_writer_uses_streaming_exact_path_reads_for_persisted_index_nodes():
+    port = make_v2_fake_port()
+    calls = []
+    original_read_file = port.read_file
+
+    def read_file_streaming(commit_sha, path):
+        calls.append((commit_sha, path))
+        return original_read_file(commit_sha, path)
+
+    port.read_file_streaming = read_file_streaming
+    result = MemoryStore(port).append_record_v2(
+        sample_interaction(),
+        record_kind="interaction_record",
+        event_id="session-26-streaming-index-read",
+        actor_type="user",
+        actor_id="owner",
+        created_at="2026-12-09T12:00:00Z",
+        target_type="interaction",
+    )
+
+    assert result.sequence == 1
+    assert any(path.startswith(INDEX_NODE_PATH_PREFIX) for _, path in calls)
+
+
 def test_v2_writer_commits_record_event_ledger_nodes_and_root_atomically():
     port = make_v2_fake_port()
     store = MemoryStore(port)
