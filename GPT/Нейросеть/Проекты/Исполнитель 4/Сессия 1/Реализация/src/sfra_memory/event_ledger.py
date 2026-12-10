@@ -332,6 +332,7 @@ class EventLedgerIndexPair:
             commit_sha=commit_sha,
             node_path_prefix=EVENT_LEDGER_NODE_PATH_PREFIX,
             node_path_sharded=True,
+            read_path_streaming=True,
         )
         event_ids = PersistentBPlusTree.from_persisted_root(
             "mapping",
@@ -716,7 +717,11 @@ def audit_event_ledger_stream(
     ):
         raise EventLedgerStreamAuditError("event-ledger audit page size is outside the bounded range")
 
-    head_bytes = port.read_file(commit_sha, EVENT_LEDGER_HEAD_PATH)
+    read_exact_file = getattr(port, "read_file_streaming", None)
+    if not callable(read_exact_file):
+        read_exact_file = port.read_file
+
+    head_bytes = read_exact_file(commit_sha, EVENT_LEDGER_HEAD_PATH)
     if head_bytes is None:
         raise EventLedgerStreamAuditError("candidate v2 event-ledger HEAD is missing")
     if len(head_bytes) > MAX_BLOB_BYTES:
@@ -773,7 +778,7 @@ def audit_event_ledger_stream(
         ):
             raise EventLedgerStreamAuditError("event-ledger HEAD previous-event digest is invalid")
 
-    root_bytes = port.read_file(commit_sha, head["root_path"])
+    root_bytes = read_exact_file(commit_sha, head["root_path"])
     if root_bytes is None:
         raise EventLedgerStreamAuditError("candidate v2 event-ledger root descriptor is missing")
     if len(root_bytes) > MAX_BLOB_BYTES:
@@ -818,7 +823,7 @@ def audit_event_ledger_stream(
             if not isinstance(event_sha, str) or not SHA256_REF_RE.fullmatch(event_sha):
                 raise EventLedgerStreamAuditError("event-ledger page contains an invalid event digest")
 
-            event_bytes = port.read_file(commit_sha, event_record_path(event_sha))
+            event_bytes = read_exact_file(commit_sha, event_record_path(event_sha))
             if event_bytes is None:
                 raise EventLedgerStreamAuditError(f"event record {sequence} is missing at its digest path")
             if content_digest(event_bytes) != event_sha:
@@ -839,7 +844,7 @@ def audit_event_ledger_stream(
 
             payload_sha = event["payload_sha256"]
             payload_path = event_payload_object_path(payload_sha)
-            payload_bytes = port.read_file(commit_sha, payload_path)
+            payload_bytes = read_exact_file(commit_sha, payload_path)
             if payload_bytes is None:
                 raise EventLedgerStreamAuditError(f"event record {sequence} payload object is missing")
             if len(payload_bytes) > MAX_BLOB_BYTES:
