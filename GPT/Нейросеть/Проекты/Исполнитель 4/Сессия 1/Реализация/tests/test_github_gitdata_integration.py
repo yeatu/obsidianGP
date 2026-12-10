@@ -790,6 +790,18 @@ def test_event_ledger_end_to_end_uses_real_gitdata_adapter_and_streaming_orphan_
     assert root_doc == empty_root
     loaded = EventLedgerIndexPair.from_root_descriptor(port, snapshot_head, root_doc)
 
+    transcript = canonical_json_bytes(
+        [{
+            "entry_id": "adapter-e2e-turn",
+            "entry_type": "message",
+            "created_at": "2026-12-10T14:00:00Z",
+            "speaker_id": "owner",
+            "content": "roundtrip through actual GitDataPort",
+            "content_format": "plain_text",
+        }]
+    )
+    transcript_sha = content_digest(transcript)
+    chunk_path = "memory/v1/interactions/chunks/" + transcript_sha.split(":", 1)[1] + ".bin"
     payload = canonical_json_bytes(
         {
             "format": "sfra.interaction-record.v1",
@@ -797,7 +809,16 @@ def test_event_ledger_end_to_end_uses_real_gitdata_adapter_and_streaming_orphan_
             "interaction_id": "adapter-e2e",
             "record_key": "adapter-e2e",
             "entries": [],
-            "value": "roundtrip through actual GitDataPort",
+            "transcript_payload": {
+                "media_type": "application/vnd.sfra.interaction-entries+json",
+                "sha256": transcript_sha,
+                "byte_size": len(transcript),
+                "parts": [{
+                    "path": chunk_path,
+                    "sha256": transcript_sha,
+                    "byte_size": len(transcript),
+                }],
+            },
         }
     )
     event_bytes = canonical_json_bytes(
@@ -820,6 +841,7 @@ def test_event_ledger_end_to_end_uses_real_gitdata_adapter_and_streaming_orphan_
         expected_head_sha=snapshot_head,
         event_bytes=event_bytes,
         payload_object_bytes=payload,
+        additional_blobs={chunk_path: transcript},
     )
     assert plan is not None
 
@@ -846,6 +868,7 @@ def test_event_ledger_end_to_end_uses_real_gitdata_adapter_and_streaming_orphan_
         event_head,
         page_size=1,
         scan_orphan_event_records=True,
+        scan_orphan_payload_chunks=True,
     )
     assert result.commit_sha == event_head
     assert result.event_count == 1
@@ -853,6 +876,9 @@ def test_event_ledger_end_to_end_uses_real_gitdata_adapter_and_streaming_orphan_
     assert result.last_event_sha256 == plan.event_sha256
     assert result.event_record_file_count == 1
     assert result.orphan_event_record_count == 0
+    assert result.payload_chunks_verified == 1
+    assert result.payload_chunk_file_count == 1
+    assert result.orphan_payload_chunk_file_count == 0
     assert port._tree_cache == {}
     assert port._tree_entry_cache_bytes <= 4 * 1024 * 1024
 
