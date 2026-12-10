@@ -809,7 +809,7 @@ def test_event_ledger_end_to_end_uses_real_gitdata_adapter_and_streaming_orphan_
             "event_type": "interaction_record_added",
             "created_at": "2026-12-10T14:00:00Z",
             "actor": {"actor_type": "assistant", "actor_id": "synthetic-runner"},
-            "target": {"target_type": "interaction_record", "target_id": "adapter-e2e"},
+            "target": {"target_type": "interaction", "target_id": "adapter-e2e"},
             "payload_sha256": content_digest(payload),
             "previous_event_sha256": None,
             "metadata": {"record_kind": "interaction_record"},
