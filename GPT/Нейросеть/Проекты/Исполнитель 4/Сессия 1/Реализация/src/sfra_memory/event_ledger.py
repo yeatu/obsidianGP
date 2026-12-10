@@ -44,6 +44,19 @@ EVENT_LEDGER_NODE_PATH_PREFIX = "memory/v1/ledger/v2/index-nodes/sha256/"
 EVENT_LEDGER_ROOT_PATH_PREFIX = "memory/v1/ledger/v2/index-roots/sha256/"
 EVENT_RECORD_PATH_PREFIX = "memory/v1/ledger/v2/event-records/sha256/"
 _EVENT_RECORD_FILENAME_RE = re.compile(r"^([0-9a-f]{2})/([0-9a-f]{62})\.json$")
+_EVENT_TYPES_BY_RECORD_KIND = {
+    "knowledge_record": {"knowledge_record_added"},
+    "interaction_record": {"interaction_record_added", "decision_recorded"},
+    "computation_artifact": {"computation_artifact_added"},
+    "facet_assignment": {"facet_assignment_proposed", "facet_assignment_reviewed"},
+}
+_EVENT_RECORD_ID_FIELDS = {
+    "knowledge_record": ("sfra.knowledge-record.v1", "record_id"),
+    "interaction_record": ("sfra.interaction-record.v1", "interaction_id"),
+    "computation_artifact": ("sfra.computation-artifact.v1", "artifact_id"),
+    "facet_assignment": ("sfra.facet-assignment.v1", "assignment_id"),
+}
+
 EVENT_LEDGER_HEAD_PATH = "memory/v1/ledger/v2/HEAD.json"
 EVENT_OBJECT_PATH_PREFIX = "memory/v1/ledger/v2/event-objects/sha256/"
 MAX_EVENT_PAYLOAD_BYTES = 20 * 1024 * 1024
@@ -978,6 +991,26 @@ def audit_event_ledger_stream(
             except EventLedgerIndexError as exc:
                 raise EventLedgerStreamAuditError(f"event record {sequence} payload object is invalid: {exc}") from exc
             record_kind = event.get("metadata", {}).get("record_kind")
+            event_type = event.get("event_type")
+            if record_kind not in _EVENT_TYPES_BY_RECORD_KIND:
+                if event_type in {"facet_taxonomy_proposed", "facet_taxonomy_activated"}:
+                    raise EventLedgerStreamAuditError("candidate v2 streaming audit does not yet support taxonomy events")
+                raise EventLedgerStreamAuditError("event record_kind is missing or unsupported")
+            if event_type not in _EVENT_TYPES_BY_RECORD_KIND[record_kind]:
+                raise EventLedgerStreamAuditError("event type is inconsistent with its record kind")
+            expected_format, id_field = _EVENT_RECORD_ID_FIELDS[record_kind]
+            target = event.get("target")
+            logical_id = payload_record.get(id_field)
+            if (
+                payload_record.get("format") != expected_format
+                or type(payload_record.get("schema_version")) is not int
+                or payload_record.get("schema_version") != 1
+                or not isinstance(logical_id, str)
+                or not logical_id
+                or not isinstance(target, dict)
+                or target.get("target_id") != logical_id
+            ):
+                raise EventLedgerStreamAuditError("event payload record type or logical identity does not match its event target")
             payload_chunks_verified += _verify_event_payload_chunks(
                 payload_record,
                 record_kind=record_kind,
