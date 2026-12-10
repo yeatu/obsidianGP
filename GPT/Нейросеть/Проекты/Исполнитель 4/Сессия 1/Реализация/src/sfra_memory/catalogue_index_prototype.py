@@ -167,12 +167,23 @@ class PersistentBPlusTree:
         value = json.loads(raw.decode("utf-8"))
         if canonical_json_bytes(value) != raw:
             raise CatalogueIndexError("index node is not canonical JSON")
+        if not isinstance(value, dict):
+            raise CatalogueIndexError("index node envelope is malformed")
+        is_leaf = value.get("leaf")
+        expected_fields = {
+            "entries" if is_leaf is True else "children",
+            "format",
+            "kind",
+            "leaf",
+            "schema_version",
+        }
         if (
-            not isinstance(value, dict)
+            set(value) != expected_fields
             or value.get("format") != FORMAT_NODE
+            or type(value.get("schema_version")) is not int
             or value.get("schema_version") != 2
             or value.get("kind") != self.kind
-            or type(value.get("leaf")) is not bool
+            or type(is_leaf) is not bool
         ):
             raise CatalogueIndexError("index node envelope is malformed")
         return value
@@ -438,7 +449,7 @@ class PersistentBPlusTree:
                 children: list[NodeRef] = []
                 total = 0
                 for item in children_json:
-                    if not isinstance(item, dict):
+                    if not isinstance(item, dict) or set(item) != {"count", "max", "min", "sha256"}:
                         raise CatalogueIndexError("index child descriptor is malformed")
                     child = NodeRef(item.get("sha256"), item.get("min"), item.get("max"), item.get("count"))
                     if (
