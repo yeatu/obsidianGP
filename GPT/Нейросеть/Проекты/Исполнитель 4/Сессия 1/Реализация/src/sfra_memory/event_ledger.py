@@ -24,7 +24,11 @@ from dataclasses import dataclass
 from types import MappingProxyType
 from typing import Any, Callable, Mapping, Sequence
 
+from jsonschema import Draft202012Validator, FormatChecker, SchemaError, ValidationError
+
 from .canonical import canonical_json_bytes, content_digest
+from .facet_engine import FacetValidationError, validate_taxonomy
+from .github_gitdata import MEMORY_ROOT
 from .catalogue_index import (
     CatalogueIndexError,
     CatalogueIndexReadPort,
@@ -47,6 +51,13 @@ EVENT_LEDGER_NODE_PATH_PREFIX = "memory/v1/ledger/v2/index-nodes/sha256/"
 EVENT_LEDGER_ROOT_PATH_PREFIX = "memory/v1/ledger/v2/index-roots/sha256/"
 EVENT_RECORD_PATH_PREFIX = "memory/v1/ledger/v2/event-records/sha256/"
 _EVENT_RECORD_FILENAME_RE = re.compile(r"^([0-9a-f]{2})/([0-9a-f]{62})\.json$")
+TAXONOMY_EVENT_TYPES = frozenset({"facet_taxonomy_proposed", "facet_taxonomy_activated"})
+TAXONOMY_INITIAL_PATH = "memory/v1/taxonomy/core-v1.json"
+TAXONOMY_SCHEMA_PATH = "memory/v1/schemas/facet-taxonomy.schema.json"
+MAX_TAXONOMY_SNAPSHOTS = 1_000
+_TAXONOMY_SNAPSHOT_RE = re.compile(
+    r"^memory/v1/taxonomy/([a-z0-9][a-z0-9._-]{0,127})-v([1-9][0-9]*)-(review|active)-([0-9a-f]{64})\.json$"
+)
 _EVENT_TYPES_BY_RECORD_KIND = {
     "knowledge_record": {"knowledge_record_added"},
     "interaction_record": {"interaction_record_added", "decision_recorded"},
@@ -983,6 +994,9 @@ class EventLedgerStreamAuditResult:
     payload_chunks_verified: int = 0
     payload_chunk_file_count: int | None = None
     orphan_payload_chunk_file_count: int | None = None
+    taxonomy_snapshots_verified: int = 0
+    taxonomy_snapshot_file_count: int | None = None
+    orphan_taxonomy_snapshot_count: int | None = None
 
 
 class EventLedgerStreamAuditError(EventLedgerIndexError):
@@ -1111,6 +1125,7 @@ def audit_event_ledger_stream(
     page_size: int = MAX_PAGE_ENTRIES,
     scan_orphan_event_records: bool = False,
     scan_orphan_payload_chunks: bool = False,
+    scan_orphan_taxonomy_snapshots: bool = False,
 ) -> EventLedgerStreamAuditResult:
     """Audit every indexed event at one exact commit without materializing the ledger.
 
@@ -1122,12 +1137,12 @@ def audit_event_ledger_stream(
     Tree-node caches are cleared after every page so memory use does not grow
     with ledger length.
 
-    Set scan_orphan_event_records and/or scan_orphan_payload_chunks when the
-    port provides iter_paths(commit_sha, prefix). Both scans stream their
-    namespace and perform bounded point lookups without collecting all paths.
-    Chunk manifests are verified against the fourth payload-chunk index. This
-    still does not scan orphan index nodes, replay taxonomy chronology, or
-    replace the production v1 MemoryAuditor.
+    Set the orphan-scan flags when the port provides iter_paths(commit_sha,
+    prefix). Each scan streams its namespace and performs bounded point
+    lookups. Taxonomy proposal/activation snapshots are replayed in event
+    order against the initial taxonomy and final catalogue pointer. Facet
+    assignment review lineage and historical B+ root reachability remain
+    separate acceptance work; this is not the production v1 MemoryAuditor.
     """
     if not isinstance(commit_sha, str) or not GIT_SHA_RE.fullmatch(commit_sha):
         raise EventLedgerStreamAuditError("event-ledger audit commit SHA is invalid")
@@ -1228,6 +1243,120 @@ def audit_event_ledger_stream(
     last_previous_sha: str | None = None
     page_count = 0
     payload_chunks_verified = 0
+    taxonomy_schema_validator: Any | None = None
+    timeline_taxonomy: dict[str, Any] | None = None
+    timeline_taxonomy_digest: str | None = None
+    timeline_taxonomy_path: str | None = None
+    taxonomy_snapshot_paths: set[str] = set()
+    taxonomy_snapshots_verified = 0
+    taxonomy_snapshot_file_count: int | None = None
+    orphan_taxonomy_snapshot_count: int | None = None
+    last_event_id: str | None = None
+    last_event_created_at: str | None = None
+
+    def ensure_taxonomy_timeline() -> None:
+        nonlocal taxonomy_schema_validator
+        nonlocal timeline_taxonomy, timeline_taxonomy_digest, timeline_taxonomy_path
+        nonlocal taxonomy_snapshots_verified
+
+        if timeline_taxonomy is not None:
+            return
+        schema_bytes = read_exact_file(commit_sha, TAXONOMY_SCHEMA_PATH)
+        if schema_bytes is None or len(schema_bytes) > MAX_BLOB_BYTES:
+            raise EventLedgerStreamAuditError("facet taxonomy schema is missing or oversized")
+        try:
+            schema = json.loads(schema_bytes.decode("utf-8", errors="strict"))
+            Draft202012Validator.check_schema(schema)
+            taxonomy_schema_validator = Draft202012Validator(
+                schema,
+                format_checker=FormatChecker(),
+            )
+        except (UnicodeDecodeError, json.JSONDecodeError, SchemaError, TypeError, ValueError):
+            raise EventLedgerStreamAuditError("facet taxonomy schema is invalid") from None
+
+        initial_bytes = read_exact_file(commit_sha, TAXONOMY_INITIAL_PATH)
+        if initial_bytes is None or len(initial_bytes) > MAX_BLOB_BYTES:
+            raise EventLedgerStreamAuditError("initial facet taxonomy snapshot is missing or oversized")
+        try:
+            initial = json.loads(initial_bytes.decode("utf-8", errors="strict"))
+            if not isinstance(initial, dict):
+                raise ValueError("taxonomy snapshot must be an object")
+            taxonomy_schema_validator.validate(initial)
+            validate_taxonomy(initial)
+        except (UnicodeDecodeError, json.JSONDecodeError, ValidationError, FacetValidationError, ValueError):
+            raise EventLedgerStreamAuditError(
+                "initial facet taxonomy snapshot failed schema or hierarchy validation"
+            ) from None
+        if (
+            initial.get("taxonomy_id") != "sfra.core"
+            or type(initial.get("version")) is not int
+            or initial.get("version") != 1
+            or initial.get("status") != "draft"
+            or initial.get("parent_taxonomy") is not None
+        ):
+            raise EventLedgerStreamAuditError(
+                "initial facet taxonomy snapshot is not the canonical sfra.core v1 draft"
+            )
+        timeline_taxonomy = initial
+        timeline_taxonomy_digest = content_digest(initial_bytes)
+        timeline_taxonomy_path = TAXONOMY_INITIAL_PATH
+        taxonomy_snapshot_paths.add(TAXONOMY_INITIAL_PATH)
+        taxonomy_snapshots_verified = 1
+
+    def read_taxonomy_snapshot(
+        snapshot_path: str,
+        payload_digest: str,
+        taxonomy_id: str,
+        version: int,
+        status: str,
+    ) -> tuple[dict[str, Any], bytes]:
+        if not isinstance(snapshot_path, str):
+            raise EventLedgerStreamAuditError("taxonomy event snapshot path is missing")
+        match = _TAXONOMY_SNAPSHOT_RE.fullmatch(snapshot_path)
+        if (
+            match is None
+            or match.group(1) != taxonomy_id
+            or int(match.group(2)) != version
+            or match.group(3) != status
+            or match.group(4) != payload_digest.split(":", 1)[1]
+        ):
+            raise EventLedgerStreamAuditError(
+                "taxonomy event metadata does not bind its canonical snapshot path"
+            )
+        raw = read_exact_file(commit_sha, snapshot_path)
+        if raw is None or len(raw) > MAX_BLOB_BYTES or content_digest(raw) != payload_digest:
+            raise EventLedgerStreamAuditError(
+                "taxonomy event payload snapshot is missing, oversized or corrupt"
+            )
+        try:
+            snapshot = json.loads(raw.decode("utf-8", errors="strict"))
+            if not isinstance(snapshot, dict):
+                raise ValueError("taxonomy snapshot must be an object")
+            assert taxonomy_schema_validator is not None
+            taxonomy_schema_validator.validate(snapshot)
+            validate_taxonomy(snapshot)
+        except (UnicodeDecodeError, json.JSONDecodeError, ValidationError, FacetValidationError, AssertionError, ValueError):
+            raise EventLedgerStreamAuditError(
+                "taxonomy event snapshot failed schema or hierarchy validation"
+            ) from None
+        if (
+            snapshot.get("taxonomy_id") != taxonomy_id
+            or type(snapshot.get("version")) is not int
+            or snapshot.get("version") != version
+            or snapshot.get("status") != status
+        ):
+            raise EventLedgerStreamAuditError(
+                "taxonomy snapshot identity differs from its event metadata"
+            )
+        if snapshot_path in taxonomy_snapshot_paths:
+            raise EventLedgerStreamAuditError(
+                "taxonomy event reuses an already referenced snapshot path"
+            )
+        if len(taxonomy_snapshot_paths) >= MAX_TAXONOMY_SNAPSHOTS:
+            raise EventLedgerStreamAuditError(
+                "taxonomy snapshot history exceeds its bounded audit limit"
+            )
+        return snapshot, raw
 
     while next_cursor is not None:
         try:
@@ -1257,71 +1386,201 @@ def audit_event_ledger_stream(
 
             if event["sequence"] != sequence:
                 raise EventLedgerStreamAuditError(f"event record {sequence} embeds a different sequence")
-            record_kind = event.get("metadata", {}).get("record_kind")
+            metadata = event.get("metadata")
             event_type = event.get("event_type")
-            if not isinstance(record_kind, str) or record_kind not in _EVENT_TYPES_BY_RECORD_KIND:
-                if event_type in {"facet_taxonomy_proposed", "facet_taxonomy_activated"}:
-                    raise EventLedgerStreamAuditError("candidate v2 streaming audit does not yet support taxonomy events")
-                raise EventLedgerStreamAuditError("event record_kind is missing or unsupported")
-            if event_type not in _EVENT_TYPES_BY_RECORD_KIND[record_kind]:
-                raise EventLedgerStreamAuditError("event type is inconsistent with its record kind")
+            if not isinstance(metadata, Mapping):
+                raise EventLedgerStreamAuditError("event metadata is invalid")
             if event.get("previous_event_sha256") != previous_event_sha:
                 raise EventLedgerStreamAuditError(f"event record {sequence} breaks the previous-event hash chain")
             try:
                 pair.verify_event(event["event_id"], event_sha, sequence)
             except EventLedgerIndexError as exc:
-                raise EventLedgerStreamAuditError(f"event record {sequence} index membership failed: {exc}") from exc
+                raise EventLedgerStreamAuditError(
+                    f"event record {sequence} index membership failed: {exc}"
+                ) from exc
 
             payload_sha = event["payload_sha256"]
-            payload_path = event_payload_object_path(payload_sha)
-            payload_bytes = read_exact_file(commit_sha, payload_path)
-            if payload_bytes is None:
-                raise EventLedgerStreamAuditError(f"event record {sequence} payload object is missing")
-            if len(payload_bytes) > MAX_BLOB_BYTES:
-                raise EventLedgerStreamAuditError(f"event record {sequence} payload object exceeds the Git blob size limit")
-            if content_digest(payload_bytes) != payload_sha:
-                raise EventLedgerStreamAuditError(f"event record {sequence} payload object digest mismatch")
-            try:
-                payload_record = _strict_json_object(payload_bytes, "event payload object")
-            except EventLedgerIndexError as exc:
-                raise EventLedgerStreamAuditError(f"event record {sequence} payload object is invalid: {exc}") from exc
-            expected_format, id_field = _EVENT_RECORD_ID_FIELDS[record_kind]
-            target = event.get("target")
-            logical_id = payload_record.get(id_field)
-            if (
-                payload_record.get("format") != expected_format
-                or type(payload_record.get("schema_version")) is not int
-                or payload_record.get("schema_version") != 1
-                or not isinstance(logical_id, str)
-                or not logical_id
-                or not isinstance(target, dict)
-                or target.get("target_id") != logical_id
-                or (
-                    record_kind in _EVENT_TARGET_TYPES_BY_RECORD_KIND
-                    and target.get("target_type") != _EVENT_TARGET_TYPES_BY_RECORD_KIND[record_kind]
+            if event_type in TAXONOMY_EVENT_TYPES:
+                ensure_taxonomy_timeline()
+                taxonomy_id = metadata.get("taxonomy_id")
+                version = metadata.get("version")
+                status = "review" if event_type == "facet_taxonomy_proposed" else "active"
+                expected_metadata_fields = {"status", "taxonomy_id", "taxonomy_path", "version"}
+                if event_type == "facet_taxonomy_activated":
+                    expected_metadata_fields.update({"reviewer", "reviewed_at"})
+                if (
+                    set(metadata) != expected_metadata_fields
+                    or not isinstance(taxonomy_id, str)
+                    or type(version) is not int
+                    or version < 1
+                    or metadata.get("status") != status
+                ):
+                    raise EventLedgerStreamAuditError(
+                        "taxonomy event metadata fields or identity are malformed"
+                    )
+                snapshot_path = metadata.get("taxonomy_path")
+                snapshot, snapshot_bytes = read_taxonomy_snapshot(
+                    snapshot_path,
+                    payload_sha,
+                    taxonomy_id,
+                    version,
+                    status,
                 )
-            ):
-                raise EventLedgerStreamAuditError("event payload record type or logical identity does not match its event target")
-            def verify_chunk_reference(namespace: str, digest: str) -> None:
+                target = event.get("target")
+                if (
+                    not isinstance(target, Mapping)
+                    or set(target) != {"target_id", "target_type"}
+                    or target.get("target_type") != "facet_taxonomy"
+                    or target.get("target_id") != f"{taxonomy_id}@v{version}"
+                ):
+                    raise EventLedgerStreamAuditError(
+                        "taxonomy event target does not match its version"
+                    )
+                payload_path = event_payload_object_path(payload_sha)
+                payload_bytes = read_exact_file(commit_sha, payload_path)
+                if (
+                    payload_bytes is None
+                    or len(payload_bytes) > MAX_BLOB_BYTES
+                    or content_digest(payload_bytes) != payload_sha
+                    or payload_bytes != snapshot_bytes
+                ):
+                    raise EventLedgerStreamAuditError(
+                        "taxonomy event payload object differs from its immutable snapshot"
+                    )
+
+                if event_type == "facet_taxonomy_proposed":
+                    parent = snapshot.get("parent_taxonomy")
+                    actor = event.get("actor")
+                    if (
+                        not isinstance(actor, Mapping)
+                        or actor.get("actor_type") != "user"
+                        or not isinstance(actor.get("actor_id"), str)
+                        or not actor.get("actor_id")
+                        or snapshot.get("created_at") != event.get("created_at")
+                        or snapshot.get("review") is not None
+                        or not isinstance(parent, Mapping)
+                        or timeline_taxonomy.get("status") not in {"draft", "active"}
+                        or taxonomy_id != timeline_taxonomy.get("taxonomy_id")
+                        or version != timeline_taxonomy.get("version") + 1
+                        or parent.get("taxonomy_id") != timeline_taxonomy.get("taxonomy_id")
+                        or parent.get("version") != timeline_taxonomy.get("version")
+                        or parent.get("sha256") != timeline_taxonomy_digest
+                    ):
+                        raise EventLedgerStreamAuditError(
+                            "taxonomy proposal does not extend the exact preceding taxonomy snapshot"
+                        )
+                else:
+                    prior_parent = timeline_taxonomy.get("parent_taxonomy")
+                    new_parent = snapshot.get("parent_taxonomy")
+                    review = snapshot.get("review")
+                    actor = event.get("actor")
+                    reviewer = metadata.get("reviewer")
+                    reviewed_at = metadata.get("reviewed_at")
+                    if (
+                        not isinstance(actor, Mapping)
+                        or actor.get("actor_type") != "user"
+                        or not isinstance(reviewer, str)
+                        or not reviewer
+                        or actor.get("actor_id") != reviewer
+                        or not isinstance(reviewed_at, str)
+                        or reviewed_at != event.get("created_at")
+                        or timeline_taxonomy.get("status") != "review"
+                        or taxonomy_id != timeline_taxonomy.get("taxonomy_id")
+                        or version != timeline_taxonomy.get("version")
+                        or not isinstance(review, Mapping)
+                        or not isinstance(prior_parent, Mapping)
+                        or not isinstance(new_parent, Mapping)
+                        or dict(prior_parent) != dict(new_parent)
+                        or review.get("reviewer") != reviewer
+                        or review.get("reviewed_at") != reviewed_at
+                        or review.get("outcome") != "approved"
+                    ):
+                        raise EventLedgerStreamAuditError(
+                            "taxonomy activation does not review the exact preceding review snapshot"
+                        )
+
+                timeline_taxonomy = snapshot
+                timeline_taxonomy_digest = payload_sha
+                timeline_taxonomy_path = snapshot_path
+                taxonomy_snapshot_paths.add(snapshot_path)
+                taxonomy_snapshots_verified += 1
+            else:
+                record_kind = metadata.get("record_kind")
+                if not isinstance(record_kind, str) or record_kind not in _EVENT_TYPES_BY_RECORD_KIND:
+                    raise EventLedgerStreamAuditError(
+                        "event record_kind is missing or unsupported"
+                    )
+                if event_type not in _EVENT_TYPES_BY_RECORD_KIND[record_kind]:
+                    raise EventLedgerStreamAuditError(
+                        "event type is inconsistent with its record kind"
+                    )
+                if record_kind == "facet_assignment":
+                    raise EventLedgerStreamAuditError(
+                        "candidate v2 streaming audit does not yet support facet-assignment review lineage"
+                    )
+
+                payload_path = event_payload_object_path(payload_sha)
+                payload_bytes = read_exact_file(commit_sha, payload_path)
+                if payload_bytes is None:
+                    raise EventLedgerStreamAuditError(
+                        f"event record {sequence} payload object is missing"
+                    )
+                if len(payload_bytes) > MAX_BLOB_BYTES:
+                    raise EventLedgerStreamAuditError(
+                        f"event record {sequence} payload object exceeds the Git blob size limit"
+                    )
+                if content_digest(payload_bytes) != payload_sha:
+                    raise EventLedgerStreamAuditError(
+                        f"event record {sequence} payload object digest mismatch"
+                    )
                 try:
-                    pair.verify_payload_chunk(namespace, digest)
+                    payload_record = _strict_json_object(payload_bytes, "event payload object")
                 except EventLedgerIndexError as exc:
                     raise EventLedgerStreamAuditError(
-                        f"payload chunk reference index membership failed: {exc}"
+                        f"event record {sequence} payload object is invalid: {exc}"
                     ) from exc
+                expected_format, id_field = _EVENT_RECORD_ID_FIELDS[record_kind]
+                target = event.get("target")
+                logical_id = payload_record.get(id_field)
+                if (
+                    payload_record.get("format") != expected_format
+                    or type(payload_record.get("schema_version")) is not int
+                    or payload_record.get("schema_version") != 1
+                    or not isinstance(logical_id, str)
+                    or not logical_id
+                    or not isinstance(target, dict)
+                    or target.get("target_id") != logical_id
+                    or (
+                        record_kind in _EVENT_TARGET_TYPES_BY_RECORD_KIND
+                        and target.get("target_type") != _EVENT_TARGET_TYPES_BY_RECORD_KIND[record_kind]
+                    )
+                ):
+                    raise EventLedgerStreamAuditError(
+                        "event payload record type or logical identity does not match its event target"
+                    )
 
-            payload_chunks_verified += _verify_event_payload_chunks(
-                payload_record,
-                record_kind=record_kind,
-                commit_sha=commit_sha,
-                read_file=read_exact_file,
-                verify_chunk=verify_chunk_reference,
-            )
+                def verify_chunk_reference(namespace: str, digest: str) -> None:
+                    try:
+                        pair.verify_payload_chunk(namespace, digest)
+                    except EventLedgerIndexError as exc:
+                        raise EventLedgerStreamAuditError(
+                            f"payload chunk reference index membership failed: {exc}"
+                        ) from exc
+
+                payload_chunks_verified += _verify_event_payload_chunks(
+                    payload_record,
+                    record_kind=record_kind,
+                    commit_sha=commit_sha,
+                    read_file=read_exact_file,
+                    verify_chunk=verify_chunk_reference,
+                )
 
             previous_event_sha = event_sha
             last_event_sha = event_sha
             last_event_id_key = event_id_key(event["event_id"])
             last_previous_sha = event.get("previous_event_sha256")
+            last_event_id = event["event_id"]
+            last_event_created_at = event["created_at"]
             expected_sequence += 1
 
         next_cursor = page.get("next_cursor")
@@ -1339,6 +1598,102 @@ def audit_event_ledger_stream(
         or last_previous_sha != head.get("previous_event_sha256")
     ):
         raise EventLedgerStreamAuditError("event-ledger HEAD tail metadata does not match the streamed final event")
+
+    if scan_orphan_taxonomy_snapshots:
+        ensure_taxonomy_timeline()
+
+    if timeline_taxonomy is not None:
+        catalogue_bytes = read_exact_file(
+            commit_sha,
+            "memory/v1/catalogue/current.json",
+        )
+        if catalogue_bytes is None or len(catalogue_bytes) > MAX_BLOB_BYTES:
+            raise EventLedgerStreamAuditError(
+                "candidate v2 catalogue is missing or oversized for taxonomy chronology"
+            )
+        try:
+            catalogue = _strict_json_object(catalogue_bytes, "candidate v2 catalogue")
+        except EventLedgerIndexError as exc:
+            raise EventLedgerStreamAuditError(
+                f"candidate v2 catalogue is invalid: {exc}"
+            ) from exc
+        if (
+            catalogue.get("format") != "sfra.memory.catalogue.v2"
+            or type(catalogue.get("schema_version")) is not int
+            or catalogue.get("schema_version") != 2
+            or catalogue.get("branch") != "sfra-memory"
+            or catalogue.get("root") != "memory/v1"
+            or catalogue.get("generation") != event_count
+        ):
+            raise EventLedgerStreamAuditError(
+                "candidate v2 catalogue identity or generation diverges from the event ledger"
+            )
+        if event_count == 0:
+            if catalogue.get("event_head") is not None or catalogue.get("updated_at") is not None:
+                raise EventLedgerStreamAuditError("empty catalogue has non-empty event metadata")
+        else:
+            expected_catalogue_head = {
+                "sequence": event_count,
+                "event_id": last_event_id,
+                "event_sha256": last_event_sha,
+            }
+            if (
+                catalogue.get("event_head") != expected_catalogue_head
+                or catalogue.get("updated_at") != last_event_created_at
+            ):
+                raise EventLedgerStreamAuditError(
+                    "catalogue event head or timestamp differs from the final event"
+                )
+        taxonomy_ref = catalogue.get("taxonomy")
+        if (
+            not isinstance(taxonomy_ref, Mapping)
+            or taxonomy_ref.get("taxonomy_id") != timeline_taxonomy.get("taxonomy_id")
+            or taxonomy_ref.get("version") != timeline_taxonomy.get("version")
+            or taxonomy_ref.get("status") != timeline_taxonomy.get("status")
+            or taxonomy_ref.get("path") != timeline_taxonomy_path
+            or taxonomy_ref.get("sha256") != timeline_taxonomy_digest
+        ):
+            raise EventLedgerStreamAuditError(
+                "catalogue taxonomy pointer does not match the final taxonomy event state"
+            )
+
+    taxonomy_snapshot_file_count: int | None = None
+    orphan_taxonomy_snapshot_count: int | None = None
+    if scan_orphan_taxonomy_snapshots:
+        iter_paths = getattr(port, "iter_paths", None)
+        if not callable(iter_paths):
+            raise EventLedgerStreamAuditError(
+                "orphan taxonomy snapshot scan requires a port with exact-commit iter_paths()"
+            )
+        taxonomy_snapshot_file_count = 0
+        orphan_taxonomy_snapshot_count = 0
+        matched_taxonomy_snapshot_count = 0
+        prefix = f"{MEMORY_ROOT}taxonomy/"
+        try:
+            for path in iter_paths(commit_sha, prefix):
+                if not isinstance(path, str) or not path.startswith(prefix):
+                    raise EventLedgerStreamAuditError(
+                        "taxonomy path iterator returned a path outside its prefix"
+                    )
+                taxonomy_snapshot_file_count += 1
+                if path in taxonomy_snapshot_paths:
+                    matched_taxonomy_snapshot_count += 1
+                else:
+                    orphan_taxonomy_snapshot_count += 1
+        except EventLedgerStreamAuditError:
+            raise
+        except Exception as exc:
+            raise EventLedgerStreamAuditError(
+                "streaming taxonomy path enumeration failed"
+            ) from exc
+        if matched_taxonomy_snapshot_count != len(taxonomy_snapshot_paths):
+            raise EventLedgerStreamAuditError(
+                "taxonomy directory is missing a referenced historical snapshot"
+            )
+        if orphan_taxonomy_snapshot_count:
+            raise EventLedgerStreamAuditError(
+                f"taxonomy directory contains {orphan_taxonomy_snapshot_count} orphan snapshot file(s)"
+            )
 
     event_record_file_count: int | None = None
     orphan_event_record_count: int | None = None
@@ -1451,6 +1806,9 @@ def audit_event_ledger_stream(
         payload_chunks_verified=payload_chunks_verified,
         payload_chunk_file_count=payload_chunk_file_count,
         orphan_payload_chunk_file_count=orphan_payload_chunk_file_count,
+        taxonomy_snapshots_verified=taxonomy_snapshots_verified,
+        taxonomy_snapshot_file_count=taxonomy_snapshot_file_count,
+        orphan_taxonomy_snapshot_count=orphan_taxonomy_snapshot_count,
     )
 
 

@@ -38,7 +38,7 @@ For each event record already being streamed from the sequence index, the Audito
 - `event_id_index.get(event_id_key(event_id)) == event_sha256`
 - `event_digest_index.get(event_sha256) == event_sequence_key(sequence)`
 
-This checks the event's sequence, unique ID and unique digest with three bounded lookups. A complete Auditor must still verify the event bytes, schema, previous-event hash, object, payload chunks, taxonomy chronology and exact snapshot completeness. These index primitives do not by themselves constitute a full integrity audit.
+This checks the event's sequence, unique ID and unique digest with three bounded lookups. The streaming audit additionally verifies event bytes, schema, previous-event hash, record payloads, chunk references and taxonomy proposal/activation chronology. Facet-assignment review lineage and historical B+ root reachability remain separate audit requirements. These index primitives do not by themselves constitute a full integrity audit.
 
 ## Synthetic acceptance
 
@@ -91,7 +91,7 @@ After each page, the in-process node caches for all four trees are cleared. The 
 
 Synthetic tests cover multiple bounded pages, exact-commit-only reads, empty ledgers, missing event records, payload digest corruption, broken previous-event chains, and mismatched HEAD tail metadata.
 
-**Explicit coverage boundary:** this prototype does not enumerate the full Git tree to discover orphan event records or orphan index nodes, validate every associated binary payload chunk, replay taxonomy transitions, or replace the production v1 Auditor. Those remain required before any production event-ledger migration or activation. The exact-commit read port may itself still use a bounded complete Git path index; end-to-end path traversal cost is tracked separately in #666.
+**Explicit coverage boundary:** the candidate audit streams event records, payload-chunk directories and (when requested) taxonomy snapshots without a global path dictionary. It does not yet prove historical B+ node/root reachability or facet-assignment review/supersedes lineage, and it does not replace the production v1 Auditor. The exact-commit read port's path traversal and the flat chunk-directory direct-entry limit remain separate scaling constraints. No production event-ledger migration or activation is authorized by this prototype.
 
 ## Sharded v2 content-addressed paths
 
@@ -124,7 +124,7 @@ The audit reports `payload_chunks_verified`. Inline interaction records must con
 **Orphan chunk coverage:** the optional fourth-root reconciliation described below checks actual files against the chunk-reference index without a global set. It remains bounded by the current flat chunk-directory direct-entry limit.
 
 
-The streaming audit validates event-to-record kind, schema format/version and logical target identity for Knowledge, Interaction, Computation Artifact and Facet Assignment records. It verifies chunk manifests for Interaction/Artifact records. Taxonomy proposal/activation event replay is explicitly rejected as unsupported by this prototype rather than treated as a generic object; taxonomy chronology remains a separate open requirement.
+The streaming audit validates event-to-record kind, schema format/version and logical target identity for Knowledge, Interaction and Computation Artifact records. Facet-assignment events fail closed until bounded review/supersedes lineage validation is implemented. Interaction/Artifact chunk manifests are checked against the fourth index. Taxonomy proposal/activation events are replayed in sequence: proposals must extend the exact preceding snapshot digest and next version; activation must review that exact review snapshot with matching reviewer, timestamp and approved outcome. The final catalogue taxonomy pointer is checked against the resulting timeline, and an optional taxonomy-directory stream detects orphan snapshot files.
 
 
 ## Fourth B+ index: payload chunk references
@@ -143,4 +143,4 @@ The event append path updates the sequence, event-ID, event-digest and chunk-ref
 
 The scan fails on any unindexed chunk file. It also compares the count of indexed files with the fourth root's `payload_chunk_count`, detecting stale references whose files are missing. The per-record manifest pass separately checks that each referenced chunk's digest, part size and aggregate payload digest match. The result reports `payload_chunk_file_count` and `orphan_payload_chunk_file_count`.
 
-**Resource boundary:** the current Store chunk paths remain the existing flat `chunks/<64-hex>.bin` layout. Store's current chunk-count ceiling is 50,000, below the Git tree iterator's 250,000 direct-entry ceiling. A single chunk directory above the direct-entry limit still fails closed and would require a separately versioned sharded chunk-path layout. Historical B+ nodes/root reachability and taxonomy event chronology remain outside this prototype.
+**Resource boundary:** the current Store chunk paths remain the existing flat `chunks/<64-hex>.bin` layout. Store's current chunk-count ceiling is 50,000, below the Git tree iterator's 250,000 direct-entry ceiling. A single chunk directory above the direct-entry limit still fails closed and would require a separately versioned sharded chunk-path layout. Historical B+ node/root reachability and facet-assignment review lineage remain outside this prototype.

@@ -1135,7 +1135,8 @@ def test_event_writer_rejects_wrong_combined_chunk_manifest_digest() -> None:
         )
 
 
-def test_streaming_event_audit_rejects_payload_identity_and_unsupported_taxonomy_event() -> None:
+
+def test_streaming_event_audit_rejects_record_payload_identity_mismatch():
     port, _root = make_empty_atomic_ledger_port()
     bad_record = {
         "format": "sfra.interaction-record.v1",
@@ -1152,33 +1153,331 @@ def test_streaming_event_audit_rejects_payload_identity_and_unsupported_taxonomy
     with pytest.raises(EventLedgerStreamAuditError, match="logical identity"):
         audit_event_ledger_stream(port, port.head, page_size=1)
 
-    port, _root = make_empty_atomic_ledger_port()
-    pair = load_pair_from_atomic_port(port)
-    payload = event_payload(1)
-    event_bytes = event_record(
-        "taxonomy-candidate",
-        1,
-        content_digest(payload),
-        None,
-        record_kind=None,
-        event_type="facet_taxonomy_proposed",
+
+def candidate_taxonomy_schema() -> dict[str, object]:
+    return {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "required": [
+            "format", "schema_version", "taxonomy_id", "version", "status", "facets",
+        ],
+        "properties": {
+            "format": {"const": "sfra.facet-taxonomy.v1"},
+            "schema_version": {"const": 1},
+            "taxonomy_id": {"type": "string"},
+            "version": {"type": "integer", "minimum": 1},
+            "status": {"enum": ["draft", "review", "active", "retired"]},
+            "created_at": {"type": "string", "format": "date-time"},
+            "parent_taxonomy": {"type": ["object", "null"]},
+            "description": {"type": "string"},
+            "review": {"type": "object"},
+            "facets": {"type": "array"},
+        },
+    }
+
+
+def candidate_core_taxonomy() -> dict[str, object]:
+    return {
+        "format": "sfra.facet-taxonomy.v1",
+        "schema_version": 1,
+        "taxonomy_id": "sfra.core",
+        "version": 1,
+        "status": "draft",
+        "created_at": "2026-12-10T00:00:00Z",
+        "parent_taxonomy": None,
+        "description": "Synthetic candidate taxonomy chronology fixture.",
+        "facets": [{
+            "facet_id": "subject",
+            "parent_id": None,
+            "label": "Subject",
+            "definition": "The subject of a record.",
+            "kind": "classification",
+            "value_type": "controlled",
+            "values": [{"value_id": "subject.person", "label": "Person"}],
+            "applies_to": ["interaction"],
+            "cardinality": "many",
+        }],
+    }
+
+
+def seed_candidate_taxonomy_catalogue(port: AtomicEventLedgerPort) -> tuple[dict[str, object], str]:
+    initial = candidate_core_taxonomy()
+    initial_bytes = canonical_json_bytes(initial)
+    initial_digest = content_digest(initial_bytes)
+    files = port.snapshots[port.head]
+    files["memory/v1/taxonomy/core-v1.json"] = initial_bytes
+    files["memory/v1/schemas/facet-taxonomy.schema.json"] = canonical_json_bytes(
+        candidate_taxonomy_schema()
     )
+    files["memory/v1/catalogue/current.json"] = canonical_json_bytes({
+        "format": "sfra.memory.catalogue.v2",
+        "schema_version": 2,
+        "generation": 0,
+        "branch": MEMORY_BRANCH,
+        "root": "memory/v1",
+        "taxonomy": {
+            "taxonomy_id": "sfra.core",
+            "version": 1,
+            "path": "memory/v1/taxonomy/core-v1.json",
+            "sha256": initial_digest,
+            "status": "draft",
+        },
+        "source_snapshots": [],
+        "catalogue_indexes": {},
+        "event_head": None,
+        "updated_at": None,
+    })
+    return initial, initial_digest
+
+
+def append_candidate_taxonomy_event(
+    port: AtomicEventLedgerPort,
+    snapshot: dict[str, object],
+    *,
+    event_id: str,
+    event_type: str,
+    created_at: str,
+    reviewer: str | None = None,
+    reviewed_at: str | None = None,
+    actor_id: str = "yeatu",
+) -> str:
+    from sfra_memory.event_ledger import prepare_event_ledger_commit
+
+    pair = load_pair_from_atomic_port(port)
+    snapshot_bytes = canonical_json_bytes(snapshot)
+    snapshot_digest = content_digest(snapshot_bytes)
+    taxonomy_id = snapshot["taxonomy_id"]
+    version = snapshot["version"]
+    status = snapshot["status"]
+    snapshot_path = (
+        f"memory/v1/taxonomy/{taxonomy_id}-v{version}-{status}-"
+        f"{snapshot_digest.split(':', 1)[1]}.json"
+    )
+    metadata = {
+        "taxonomy_id": taxonomy_id,
+        "version": version,
+        "status": status,
+        "taxonomy_path": snapshot_path,
+    }
+    if event_type == "facet_taxonomy_activated":
+        metadata.update({"reviewer": reviewer, "reviewed_at": reviewed_at})
+    event = {
+        "format": "sfra.memory.event.v1",
+        "schema_version": 1,
+        "event_id": event_id,
+        "sequence": pair.event_count + 1,
+        "event_type": event_type,
+        "created_at": created_at,
+        "actor": {"actor_type": "user", "actor_id": actor_id},
+        "target": {
+            "target_type": "facet_taxonomy",
+            "target_id": f"{taxonomy_id}@v{version}",
+        },
+        "payload_sha256": snapshot_digest,
+        "previous_event_sha256": (
+            pair.ordered.get(pair.event_count - 1) if pair.event_count else None
+        ),
+        "metadata": metadata,
+    }
+    event_bytes = canonical_json_bytes(event)
     plan = prepare_event_ledger_commit(
         pair,
         expected_head_sha=port.head,
         event_bytes=event_bytes,
-        payload_object_bytes=payload,
+        payload_object_bytes=snapshot_bytes,
     )
     assert plan is not None
-    port.commit_files(
-        plan.updates,
+    updates = dict(plan.updates)
+    updates[snapshot_path] = snapshot_bytes
+    catalogue = json.loads(port.read_file(port.head, "memory/v1/catalogue/current.json"))
+    catalogue.update({
+        "generation": plan.sequence,
+        "event_head": {
+            "sequence": plan.sequence,
+            "event_id": event_id,
+            "event_sha256": plan.event_sha256,
+        },
+        "updated_at": created_at,
+        "taxonomy": {
+            "taxonomy_id": taxonomy_id,
+            "version": version,
+            "path": snapshot_path,
+            "sha256": snapshot_digest,
+            "status": status,
+        },
+    })
+    updates["memory/v1/catalogue/current.json"] = canonical_json_bytes(catalogue)
+    return port.commit_files(
+        updates,
         expected_head=plan.expected_head_sha,
         message=plan.message,
         branch=MEMORY_BRANCH,
     )
-    with pytest.raises(EventLedgerStreamAuditError, match="does not yet support taxonomy events"):
+
+
+def make_valid_candidate_taxonomy_history() -> AtomicEventLedgerPort:
+    port, _root = make_empty_atomic_ledger_port()
+    initial, initial_digest = seed_candidate_taxonomy_catalogue(port)
+    created_at = "2026-12-10T10:00:00Z"
+    proposed = dict(initial)
+    proposed.update({
+        "version": 2,
+        "status": "review",
+        "created_at": created_at,
+        "parent_taxonomy": {
+            "taxonomy_id": "sfra.core",
+            "version": 1,
+            "sha256": initial_digest,
+        },
+        "description": "Synthetic review proposal.",
+    })
+    append_candidate_taxonomy_event(
+        port,
+        proposed,
+        event_id="taxonomy-proposal-v2",
+        event_type="facet_taxonomy_proposed",
+        created_at=created_at,
+    )
+    activation_time = "2026-12-10T10:15:00Z"
+    activated = dict(proposed)
+    activated.update({
+        "status": "active",
+        "review": {
+            "reviewer": "yeatu",
+            "reviewed_at": activation_time,
+            "outcome": "approved",
+        },
+    })
+    append_candidate_taxonomy_event(
+        port,
+        activated,
+        event_id="taxonomy-activation-v2",
+        event_type="facet_taxonomy_activated",
+        created_at=activation_time,
+        reviewer="yeatu",
+        reviewed_at=activation_time,
+    )
+    return port
+
+
+def test_streaming_event_audit_replays_taxonomy_proposal_activation_and_snapshot_reachability():
+    port = make_valid_candidate_taxonomy_history()
+    report = audit_event_ledger_stream(
+        port,
+        port.head,
+        page_size=1,
+        scan_orphan_event_records=True,
+        scan_orphan_taxonomy_snapshots=True,
+    )
+    assert report.event_count == 2
+    assert report.taxonomy_snapshots_verified == 3
+    assert report.taxonomy_snapshot_file_count == 3
+    assert report.orphan_taxonomy_snapshot_count == 0
+    assert report.event_record_file_count == 2
+    assert report.orphan_event_record_count == 0
+
+
+def test_streaming_event_audit_rejects_taxonomy_proposal_with_wrong_parent_digest():
+    port, _root = make_empty_atomic_ledger_port()
+    initial, _digest = seed_candidate_taxonomy_catalogue(port)
+    proposed = dict(initial)
+    proposed.update({
+        "version": 2,
+        "status": "review",
+        "created_at": "2026-12-10T10:00:00Z",
+        "parent_taxonomy": {
+            "taxonomy_id": "sfra.core",
+            "version": 1,
+            "sha256": event_sha(999),
+        },
+    })
+    append_candidate_taxonomy_event(
+        port,
+        proposed,
+        event_id="taxonomy-proposal-wrong-parent",
+        event_type="facet_taxonomy_proposed",
+        created_at="2026-12-10T10:00:00Z",
+    )
+    with pytest.raises(EventLedgerStreamAuditError, match="exact preceding taxonomy snapshot"):
         audit_event_ledger_stream(port, port.head, page_size=1)
 
+
+def test_streaming_event_audit_rejects_taxonomy_activation_by_a_different_reviewer():
+    port, _root = make_empty_atomic_ledger_port()
+    initial, initial_digest = seed_candidate_taxonomy_catalogue(port)
+    proposal_time = "2026-12-10T10:00:00Z"
+    proposed = dict(initial)
+    proposed.update({
+        "version": 2,
+        "status": "review",
+        "created_at": proposal_time,
+        "parent_taxonomy": {
+            "taxonomy_id": "sfra.core",
+            "version": 1,
+            "sha256": initial_digest,
+        },
+    })
+    append_candidate_taxonomy_event(
+        port,
+        proposed,
+        event_id="taxonomy-proposal-reviewer-test",
+        event_type="facet_taxonomy_proposed",
+        created_at=proposal_time,
+    )
+    activation_time = "2026-12-10T10:15:00Z"
+    activated = dict(proposed)
+    activated.update({
+        "status": "active",
+        "review": {
+            "reviewer": "yeatu",
+            "reviewed_at": activation_time,
+            "outcome": "approved",
+        },
+    })
+    append_candidate_taxonomy_event(
+        port,
+        activated,
+        event_id="taxonomy-activation-reviewer-test",
+        event_type="facet_taxonomy_activated",
+        created_at=activation_time,
+        reviewer="yeatu",
+        reviewed_at=activation_time,
+        actor_id="different-user",
+    )
+    with pytest.raises(EventLedgerStreamAuditError, match="exact preceding review snapshot"):
+        audit_event_ledger_stream(port, port.head, page_size=1)
+
+
+def test_streaming_event_audit_rejects_catalogue_taxonomy_pointer_that_skips_history():
+    port = make_valid_candidate_taxonomy_history()
+    catalogue = json.loads(port.snapshots[port.head]["memory/v1/catalogue/current.json"])
+    catalogue["taxonomy"]["version"] = 3
+    port.snapshots[port.head]["memory/v1/catalogue/current.json"] = canonical_json_bytes(catalogue)
+    with pytest.raises(EventLedgerStreamAuditError, match="catalogue taxonomy pointer"):
+        audit_event_ledger_stream(port, port.head, page_size=1)
+
+
+def test_streaming_event_audit_detects_orphan_taxonomy_snapshots():
+    port = make_valid_candidate_taxonomy_history()
+    orphan = candidate_core_taxonomy()
+    orphan["version"] = 99
+    orphan["status"] = "review"
+    orphan_bytes = canonical_json_bytes(orphan)
+    orphan_digest = content_digest(orphan_bytes).split(":", 1)[1]
+    orphan_path = (
+        f"memory/v1/taxonomy/sfra.core-v99-review-{orphan_digest}.json"
+    )
+    port.snapshots[port.head][orphan_path] = orphan_bytes
+    with pytest.raises(EventLedgerStreamAuditError, match="1 orphan snapshot"):
+        audit_event_ledger_stream(
+            port,
+            port.head,
+            page_size=1,
+            scan_orphan_taxonomy_snapshots=True,
+        )
+
+
+def test_streaming_event_audit_rejects_unsupported_record_kind() -> None:
     port, _root = make_empty_atomic_ledger_port()
     pair = load_pair_from_atomic_port(port)
     payload = event_payload(1)
@@ -1205,7 +1504,6 @@ def test_streaming_event_audit_rejects_payload_identity_and_unsupported_taxonomy
     )
     with pytest.raises(EventLedgerStreamAuditError, match="record_kind is missing or unsupported"):
         audit_event_ledger_stream(port, port.head, page_size=1)
-
 
 
 def test_payload_chunk_reference_index_is_namespaced_and_deduplicated() -> None:
