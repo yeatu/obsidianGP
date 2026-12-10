@@ -1170,7 +1170,7 @@ def candidate_taxonomy_schema() -> dict[str, object]:
             "created_at": {"type": "string", "format": "date-time"},
             "parent_taxonomy": {"type": ["object", "null"]},
             "description": {"type": "string"},
-            "review": {"type": ["object", "null"]},
+            "review": {"type": "object"},
             "facets": {"type": "array"},
         },
     }
@@ -1330,7 +1330,6 @@ def make_valid_candidate_taxonomy_history() -> AtomicEventLedgerPort:
             "sha256": initial_digest,
         },
         "description": "Synthetic review proposal.",
-        "review": None,
     })
     append_candidate_taxonomy_event(
         port,
@@ -1391,7 +1390,6 @@ def test_streaming_event_audit_rejects_taxonomy_proposal_with_wrong_parent_diges
             "version": 1,
             "sha256": event_sha(999),
         },
-        "review": None,
     })
     append_candidate_taxonomy_event(
         port,
@@ -1418,7 +1416,6 @@ def test_streaming_event_audit_rejects_taxonomy_activation_by_a_different_review
             "version": 1,
             "sha256": initial_digest,
         },
-        "review": None,
     })
     append_candidate_taxonomy_event(
         port,
