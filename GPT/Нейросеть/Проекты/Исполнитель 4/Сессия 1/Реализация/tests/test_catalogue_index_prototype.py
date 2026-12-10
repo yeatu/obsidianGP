@@ -1,0 +1,352 @@
+from __future__ import annotations
+
+import base64
+import hashlib
+import json
+
+import pytest
+
+from sfra_memory.canonical import canonical_json_bytes, content_digest
+from sfra_memory.catalogue_index_prototype import (
+    CatalogueIndexError,
+    CatalogueIndexPrototype,
+    MAX_BLOB_BYTES,
+    NodeRef,
+    PersistentBPlusTree,
+    build_prototype_indexes,
+    decode_cursor,
+    encode_cursor,
+)
+
+
+def digest_for(number: int) -> str:
+    return "sha256:" + hashlib.sha256(f"synthetic-catalogue-entry:{number}".encode()).hexdigest()
+
+
+def test_empty_and_single_entry_roots_are_bounded_and_well_formed() -> None:
+    ordered, membership, root_bytes = build_prototype_indexes([])
+    root = json.loads(root_bytes)
+
+    assert root["record_count"] == 0
+    assert ordered.root.count == 0
+    assert membership.root.count == 0
+    assert len(root_bytes) < 64 * 1024
+    assert max(map(len, ordered.nodes.values())) < 64 * 1024
+    assert max(map(len, membership.nodes.values())) < 64 * 1024
+
+    only = digest_for(1)
+    ordered, membership, root_bytes = build_prototype_indexes([only])
+    assert ordered.page(0, 10) == [(0, only)]
+    assert membership.get(only) == only
+    assert json.loads(root_bytes)["record_count"] == 1
+
+
+def test_ordered_bulk_load_rejects_sequence_gaps() -> None:
+    with pytest.raises(CatalogueIndexError, match="contiguous"):
+        PersistentBPlusTree.bulk_load("ordered", [(0, digest_for(0)), (2, digest_for(2))])
+
+
+def test_duplicate_digest_membership_is_rejected_before_tree_construction() -> None:
+    digest = digest_for(1)
+    with pytest.raises(CatalogueIndexError, match="duplicate"):
+        build_prototype_indexes([digest, digest])
+
+
+def test_membership_and_order_trees_preserve_distinct_semantics() -> None:
+    values = [digest_for(i) for i in range(513)]
+    ordered, membership, _ = build_prototype_indexes(values)
+
+    assert ordered.page(0, 3) == [(0, values[0]), (1, values[1]), (2, values[2])]
+    assert ordered.page(254, 5) == [(i, values[i]) for i in range(254, 259)]
+    assert ordered.page(511, 10) == [(511, values[511]), (512, values[512])]
+    with pytest.raises(CatalogueIndexError, match="bounded page size"):
+        ordered.page(0, 257)
+    assert membership.get(values[257]) == values[257]
+    assert membership.get(digest_for(9000)) is None
+    assert ordered.root.count == membership.root.count == 513
+    # This is the same invariant required by facet-assignment supersedes chains:
+    # the append sequence remains stable across a leaf boundary.
+    assert ordered.page(255, 3) == [(255, values[255]), (256, values[256]), (257, values[257])]
+
+
+
+def test_paired_append_is_atomic_unique_and_preserves_append_order() -> None:
+    ordered = PersistentBPlusTree("ordered", leaf_capacity=2, fanout=3)
+    membership = PersistentBPlusTree("membership", leaf_capacity=2, fanout=3)
+    index = CatalogueIndexPrototype(ordered, membership)
+
+    ordered_history = [ordered.root.sha256]
+    membership_history = [membership.root.sha256]
+    values = [digest_for(i) for i in range(25)]
+    for value in values:
+        assert index.append(value) is True
+        ordered_history.append(ordered.root.sha256)
+        membership_history.append(membership.root.sha256)
+
+    before_ordered = ordered.root.sha256
+    before_membership = membership.root.sha256
+    before_count = ordered.root.count
+    assert index.append(values[7]) is False
+    assert ordered.root.sha256 == before_ordered
+    assert membership.root.sha256 == before_membership
+    assert ordered.root.count == membership.root.count == before_count
+    assert ordered.page(0, 30) == list(enumerate(values))
+    assert membership.get(values[7]) == values[7]
+    assert ordered.validate().count == membership.validate().count == len(values)
+    assert index.validate() == len(values)
+    assert ordered.reachable_node_hashes(ordered_history) == set(ordered.nodes)
+    assert membership.reachable_node_hashes(membership_history) == set(membership.nodes)
+    assert json.loads(index.root_descriptor())["record_count"] == len(values)
+
+
+def test_paired_append_rolls_back_both_index_paths_on_second_tree_failure(monkeypatch) -> None:
+    ordered = PersistentBPlusTree("ordered", leaf_capacity=2, fanout=3)
+    membership = PersistentBPlusTree("membership", leaf_capacity=2, fanout=3)
+    index = CatalogueIndexPrototype(ordered, membership)
+    for number in range(8):
+        index.append(digest_for(number))
+
+    ordered_root = ordered.root
+    membership_root = membership.root
+    ordered_nodes = set(ordered.nodes)
+    membership_nodes = set(membership.nodes)
+
+    def fail_membership_insert(*_args, **_kwargs):
+        raise CatalogueIndexError("synthetic membership write failure")
+
+    monkeypatch.setattr(membership, "_planned_root", fail_membership_insert)
+    with pytest.raises(CatalogueIndexError, match="synthetic membership write failure"):
+        index.append(digest_for(100))
+
+    assert ordered.root == ordered_root
+    assert membership.root == membership_root
+    assert set(ordered.nodes) == ordered_nodes
+    assert set(membership.nodes) == membership_nodes
+
+    monkeypatch.undo()
+    assert index.append(digest_for(100)) is True
+    assert index.validate() == 9
+
+
+def test_fanout_and_fanout_squared_boundaries_produce_balanced_roots() -> None:
+    leaf_capacity = 4
+    fanout = 3
+    sizes = [0, 1, leaf_capacity, leaf_capacity + 1, fanout * leaf_capacity,
+             fanout * leaf_capacity + 1, fanout**2 * leaf_capacity,
+             fanout**2 * leaf_capacity + 1]
+
+    for size in sizes:
+        values = [digest_for(i) for i in range(size)]
+        ordered, membership, root_bytes = build_prototype_indexes(
+            values, leaf_capacity=leaf_capacity, fanout=fanout
+        )
+        descriptor = json.loads(root_bytes)
+        assert ordered.root.count == membership.root.count == size
+        assert descriptor["record_count"] == size
+        assert ordered.height <= 3
+        assert membership.height <= 3
+        assert ordered.validate().count == membership.validate().count == size
+        assert max(map(len, ordered.nodes.values())) < 64 * 1024
+        assert max(map(len, membership.nodes.values())) < 64 * 1024
+
+
+def test_path_copy_splits_keep_previous_roots_and_exact_replay_is_idempotent() -> None:
+    tree = PersistentBPlusTree("ordered", leaf_capacity=2, fanout=3)
+    history: list[str] = [tree.root.sha256]
+
+    for sequence in range(40):
+        assert tree.append(digest_for(sequence)) is True
+        history.append(tree.root.sha256)
+
+    with pytest.raises(CatalogueIndexError, match="sequence gap"):
+        tree.insert(42, digest_for(42))
+
+    current_root = tree.root
+    before_nodes = len(tree.nodes)
+    assert tree.insert(39, digest_for(39)) is False
+    assert len(tree.nodes) == before_nodes
+    with pytest.raises(CatalogueIndexError, match="two values"):
+        tree.insert(39, digest_for(999))
+
+    old_root = history[8]
+    assert old_root in tree.nodes
+    reachable = tree.reachable_node_hashes(history)
+    assert reachable == set(tree.nodes)
+    for historical_root in history:
+        assert tree.validate(historical_root).count <= tree.root.count
+    assert tree.root == current_root
+    assert tree.page(0, 40) == [(i, digest_for(i)) for i in range(40)]
+
+
+def test_recursive_root_split_and_path_copy_work_with_membership_tree() -> None:
+    tree = PersistentBPlusTree("membership", leaf_capacity=2, fanout=3)
+    for sequence in range(80):
+        digest = digest_for(sequence)
+        assert tree.insert(digest, digest)
+    assert tree.height >= 4
+    for sequence in (0, 1, 17, 41, 79):
+        digest = digest_for(sequence)
+        assert tree.get(digest) == digest
+    assert tree.get(digest_for(1000)) is None
+    assert tree.validate().count == 80
+
+
+def test_integrity_validation_fails_closed_on_missing_or_modified_nodes() -> None:
+    values = [digest_for(i) for i in range(300)]
+    missing_tree = PersistentBPlusTree.bulk_load("ordered", enumerate(values))
+    root_node = json.loads(missing_tree.nodes[missing_tree.root.sha256])
+    child_sha = root_node["children"][0]["sha256"]
+    missing_tree.nodes.pop(child_sha)
+    with pytest.raises(CatalogueIndexError, match="missing or corrupt"):
+        missing_tree.validate()
+
+    modified_tree = PersistentBPlusTree.bulk_load("membership", ((value, value) for value in sorted(values)))
+    modified_tree.nodes[modified_tree.root.sha256] += b" "
+    with pytest.raises(CatalogueIndexError, match="missing or corrupt"):
+        modified_tree.validate()
+
+
+def test_cursor_is_bound_to_exact_memory_commit_and_catalogue_root() -> None:
+    commit_a = "a" * 40
+    root_a = "sha256:" + "b" * 64
+    token = encode_cursor(commit_a, root_a, 256)
+
+    assert decode_cursor(token, expected_commit_sha=commit_a, expected_root_sha=root_a) == 256
+    with pytest.raises(CatalogueIndexError, match="exact memory commit"):
+        decode_cursor(token, expected_commit_sha="c" * 40, expected_root_sha=root_a)
+    with pytest.raises(CatalogueIndexError, match="exact memory commit"):
+        decode_cursor(token, expected_commit_sha=commit_a, expected_root_sha="sha256:" + "d" * 64)
+    with pytest.raises(CatalogueIndexError):
+        decode_cursor("not-a-cursor", expected_commit_sha=commit_a, expected_root_sha=root_a)
+
+
+def test_one_million_synthetic_entries_keep_every_blob_and_root_bounded() -> None:
+    count = 1_000_000
+    values = [f"sha256:{number:064x}" for number in range(count)]
+    ordered, membership, root_bytes = build_prototype_indexes(values)
+    descriptor = json.loads(root_bytes)
+
+    max_ordered_node = max(map(len, ordered.nodes.values()))
+    max_membership_node = max(map(len, membership.nodes.values()))
+    assert descriptor["record_count"] == count
+    assert ordered.root.count == membership.root.count == count
+    assert ordered.height == membership.height == 2
+    # Structural recursive validation is covered on boundary fixtures above.
+    # The million-entry proof focuses on bounded height, node count, page size,
+    # exact membership lookup and serialized node/root byte limits.
+    assert len(ordered.nodes) < 4_100
+    assert len(membership.nodes) < 4_100
+    assert max_ordered_node < 64 * 1024
+    assert max_membership_node < 64 * 1024
+    assert max_ordered_node < MAX_BLOB_BYTES
+    assert max_membership_node < MAX_BLOB_BYTES
+    assert len(root_bytes) < 64 * 1024
+    assert ordered.page(count - 7, 10) == [
+        (number, values[number]) for number in range(count - 7, count)
+    ]
+    assert membership.get(values[count // 2]) == values[count // 2]
+
+
+
+def test_cursor_rejects_duplicate_keys_noncanonical_json_padding_and_extensions() -> None:
+    commit_sha = "a" * 40
+    root_sha = "sha256:" + "b" * 64
+    payload = {
+        "format": "sfra.memory.catalogue-cursor.v2",
+        "memory_commit_sha": commit_sha,
+        "next_sequence": 256,
+        "root_sha256": root_sha,
+        "schema_version": 2,
+    }
+
+    def encode_raw(raw: bytes) -> str:
+        return base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
+
+    duplicate_keys = (
+        b'{"format":"sfra.memory.catalogue-cursor.v2",'
+        b'"format":"sfra.memory.catalogue-cursor.v2"}'
+    )
+    with pytest.raises(CatalogueIndexError, match="malformed"):
+        decode_cursor(
+            encode_raw(duplicate_keys),
+            expected_commit_sha=commit_sha,
+            expected_root_sha=root_sha,
+        )
+
+    noncanonical_json = json.dumps(payload, sort_keys=True).encode("utf-8")
+    with pytest.raises(CatalogueIndexError, match="exact memory commit"):
+        decode_cursor(
+            encode_raw(noncanonical_json),
+            expected_commit_sha=commit_sha,
+            expected_root_sha=root_sha,
+        )
+
+    extended_payload = dict(payload, unexpected_extension="must-not-be-ignored")
+    extended_json = json.dumps(
+        extended_payload, sort_keys=True, separators=(",", ":")
+    ).encode("utf-8")
+    with pytest.raises(CatalogueIndexError, match="exact memory commit"):
+        decode_cursor(
+            encode_raw(extended_json),
+            expected_commit_sha=commit_sha,
+            expected_root_sha=root_sha,
+        )
+
+    padded_payload = dict(payload, next_sequence=1)
+    canonical_json = json.dumps(
+        padded_payload, sort_keys=True, separators=(",", ":")
+    ).encode("utf-8")
+    padded_token = base64.urlsafe_b64encode(canonical_json).decode("ascii")
+    assert padded_token.endswith("=")
+    assert padded_token != encode_raw(canonical_json)
+    with pytest.raises(CatalogueIndexError, match="exact memory commit"):
+        decode_cursor(
+            padded_token,
+            expected_commit_sha=commit_sha,
+            expected_root_sha=root_sha,
+        )
+
+
+
+def test_index_nodes_and_child_descriptors_reject_unknown_fields_and_loose_types() -> None:
+    leaf_tree = PersistentBPlusTree("ordered")
+    leaf_payload = json.loads(leaf_tree.nodes[leaf_tree.root.sha256])
+    leaf_payload["unexpected"] = "extension"
+    raw = canonical_json_bytes(leaf_payload)
+    digest = content_digest(raw)
+    leaf_ref = NodeRef(digest, leaf_tree.root.minimum, leaf_tree.root.maximum, leaf_tree.root.count)
+    leaf_tree.nodes[digest] = raw
+    leaf_tree.refs[digest] = leaf_ref
+    leaf_tree.root = leaf_ref
+    with pytest.raises(CatalogueIndexError, match="envelope is malformed"):
+        leaf_tree.validate()
+
+    loose_version_tree = PersistentBPlusTree("membership")
+    loose_version = json.loads(loose_version_tree.nodes[loose_version_tree.root.sha256])
+    loose_version["schema_version"] = 2.0
+    raw = canonical_json_bytes(loose_version)
+    digest = content_digest(raw)
+    version_ref = NodeRef(digest, loose_version_tree.root.minimum, loose_version_tree.root.maximum, 0)
+    loose_version_tree.nodes[digest] = raw
+    loose_version_tree.refs[digest] = version_ref
+    loose_version_tree.root = version_ref
+    with pytest.raises(CatalogueIndexError, match="envelope is malformed"):
+        loose_version_tree.validate()
+
+    values = [digest_for(number) for number in range(20)]
+    internal_tree = PersistentBPlusTree.bulk_load("ordered", enumerate(values), leaf_capacity=2, fanout=3)
+    internal_payload = json.loads(internal_tree.nodes[internal_tree.root.sha256])
+    internal_payload["children"][0]["unexpected"] = "extension"
+    raw = canonical_json_bytes(internal_payload)
+    digest = content_digest(raw)
+    internal_ref = NodeRef(
+        digest,
+        internal_tree.root.minimum,
+        internal_tree.root.maximum,
+        internal_tree.root.count,
+    )
+    internal_tree.nodes[digest] = raw
+    internal_tree.refs[digest] = internal_ref
+    internal_tree.root = internal_ref
+    with pytest.raises(CatalogueIndexError, match="child descriptor is malformed"):
+        internal_tree.validate()
