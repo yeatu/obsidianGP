@@ -63,7 +63,7 @@ The sidecar HEAD is canonical JSON with exact fields:
 - `lineage_root_path` and `lineage_root_sha256`
 - `assignment_event_count`
 
-The root descriptor has exact versioned fields, the four root references, four counts, key algorithms and node bounds. It does not modify EventLedger v2.
+The root descriptor has exact versioned fields, the four root references, four counts, key algorithms, node bounds and `last_assignment_event_sequence`. Since the B+ sequence key is hashed, this explicit numeric tail enforces strictly increasing assignment-event sequence numbers and lets the Auditor compare the final indexed assignment event with the stream. It does not modify EventLedger v2.
 
 When there are no assignment events, the sidecar may be absent. The first assignment append must create the empty-to-populated sidecar and publish its HEAD in the same expected-head commit as the EventLedger v2 event/root/HEAD, record object and catalogue root. Once the sidecar exists, **every later EventLedger append**, including non-assignment events, must refresh its HEAD to anchor the new exact EventLedger root and event count in that same commit. An audit that sees assignment events without a matching sidecar, or a sidecar HEAD anchored to a different EventLedger root/count, fails closed.
 
@@ -80,6 +80,7 @@ After its event pass, the Auditor will stream each mapping root and reconcile en
 - Four-root sidecar mapping index with transactional path-copy append.
 - Domain-separated keys for event sequence, assignment ID, predecessor ID and cardinality group.
 - Content-addressed per-event reference descriptors containing the integer sequence.
+- Persisted last assignment-event sequence, strict append monotonicity, prior-ID sequence checks and missing-predecessor rejection.
 - Duplicate immutable assignment IDs are permitted across distinct events; different objects under one ID are rejected.
 - A predecessor's second reviewed successor is rejected.
 - Cardinality-one representative lookup and v1-compatible Python value comparison.
