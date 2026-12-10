@@ -23,6 +23,8 @@ from sfra_memory.event_ledger import (
     event_record_path,
     event_sequence_key,
     prepare_event_ledger_commit,
+    audit_event_ledger_stream,
+    EventLedgerStreamAuditError,
 )
 
 
@@ -377,6 +379,7 @@ class AtomicEventLedgerPort:
         self.snapshots = {initial_head: dict(initial_files)}
         self.commit_count = 0
         self.commits: list[dict[str, object]] = []
+        self.read_calls: list[tuple[str, str]] = []
 
     def branch_head(self, branch: str = MEMORY_BRANCH) -> str:
         if branch != MEMORY_BRANCH:
@@ -384,6 +387,7 @@ class AtomicEventLedgerPort:
         return self.head
 
     def read_file(self, commit_sha: str, path: str) -> bytes | None:
+        self.read_calls.append((commit_sha, path))
         return self.snapshots.get(commit_sha, {}).get(path)
 
     def commit_files(
@@ -636,3 +640,173 @@ def test_synthetic_atomic_commit_rejects_stale_head_then_rebuilds_and_retries() 
     final_head = json.loads(port.read_file(commit2, EVENT_LEDGER_HEAD_PATH))
     assert final_head["sequence"] == final_head["event_count"] == 2
     assert final_head["previous_event_sha256"] == event1_sha
+
+
+
+def append_synthetic_event(
+    port: AtomicEventLedgerPort,
+    number: int,
+) -> tuple[str, bytes]:
+    pair = load_pair_from_atomic_port(port)
+    payload = event_payload(number)
+    previous_sha = None
+    if pair.event_count:
+        previous_sha = pair.ordered.get(pair.event_count - 1)
+    event_bytes = event_record(
+        synthetic_id(number),
+        pair.event_count + 1,
+        content_digest(payload),
+        previous_sha,
+    )
+    plan = prepare_event_ledger_commit(
+        pair,
+        expected_head_sha=port.head,
+        event_bytes=event_bytes,
+        payload_object_bytes=payload,
+    )
+    assert plan is not None
+    new_head = port.commit_files(
+        plan.updates,
+        expected_head=plan.expected_head_sha,
+        message=plan.message,
+        branch=MEMORY_BRANCH,
+    )
+    return new_head, event_bytes
+
+
+def test_streaming_event_ledger_auditor_reads_exact_commit_in_bounded_pages() -> None:
+    from sfra_memory.event_ledger import audit_event_ledger_stream
+
+    port, _root = make_empty_atomic_ledger_port()
+    for number in range(1, 8):
+        append_synthetic_event(port, number)
+    exact_head = port.head
+    port.read_calls.clear()
+
+    result = audit_event_ledger_stream(port, exact_head, page_size=2)
+
+    assert result.commit_sha == exact_head
+    assert result.event_count == 7
+    assert result.page_count == 4
+    assert result.last_event_sha256 == content_digest(event_record(
+        synthetic_id(7),
+        7,
+        content_digest(event_payload(7)),
+        content_digest(event_record(
+            synthetic_id(6),
+            6,
+            content_digest(event_payload(6)),
+            content_digest(event_record(
+                synthetic_id(5),
+                5,
+                content_digest(event_payload(5)),
+                content_digest(event_record(
+                    synthetic_id(4),
+                    4,
+                    content_digest(event_payload(4)),
+                    content_digest(event_record(
+                        synthetic_id(3),
+                        3,
+                        content_digest(event_payload(3)),
+                        content_digest(event_record(
+                            synthetic_id(2),
+                            2,
+                            content_digest(event_payload(2)),
+                            content_digest(event_record(
+                                synthetic_id(1),
+                                1,
+                                content_digest(event_payload(1)),
+                                None,
+                            )),
+                        )),
+                    )),
+                )),
+            )),
+        )),
+    ))
+    assert port.read_calls
+    assert {commit for commit, _path in port.read_calls} == {exact_head}
+    # Pages of two events: the ordered index is fetched for four separate pages.
+    ordered_paths = [
+        path for _commit, path in port.read_calls
+        if path.startswith(EVENT_LEDGER_NODE_PATH_PREFIX)
+    ]
+    assert len(ordered_paths) >= result.page_count
+
+
+def test_streaming_event_ledger_auditor_rejects_missing_corrupt_event_and_payload() -> None:
+    from sfra_memory.event_ledger import audit_event_ledger_stream
+
+    port, _root = make_empty_atomic_ledger_port()
+    _, event_bytes = append_synthetic_event(port, 1)
+    exact_head = port.head
+    event_sha = content_digest(event_bytes)
+    event_path = event_record_path(event_sha)
+
+    # Missing immutable event JSON is detected at the exact digest path.
+    del port.snapshots[exact_head][event_path]
+    with pytest.raises(EventLedgerStreamAuditError, match="event record 1 is missing"):
+        audit_event_ledger_stream(port, exact_head, page_size=1)
+
+    # Restore the exact event and corrupt the content-addressed payload object.
+    port.snapshots[exact_head][event_path] = event_bytes
+    event = json.loads(event_bytes)
+    payload_path = EVENT_OBJECT_PATH_PREFIX + event["payload_sha256"].split(":", 1)[1] + ".json"
+    port.snapshots[exact_head][payload_path] = b'{"tampered":true}'
+    with pytest.raises(EventLedgerStreamAuditError, match="payload object digest mismatch"):
+        audit_event_ledger_stream(port, exact_head, page_size=1)
+
+
+def test_streaming_event_ledger_auditor_rejects_broken_previous_event_chain() -> None:
+    from sfra_memory.event_ledger import (
+        EVENT_LEDGER_HEAD_PATH,
+        audit_event_ledger_stream,
+    )
+
+    event1_payload = event_payload(1)
+    event2_payload = event_payload(2)
+    event1 = event_record(
+        synthetic_id(1), 1, content_digest(event1_payload), None
+    )
+    # Deliberately point event 2 to the wrong prior digest; the indexes themselves
+    # remain structurally consistent, so the Auditor must catch the event chain.
+    event2 = event_record(
+        synthetic_id(2), 2, content_digest(event2_payload), event_sha(999)
+    )
+    event1_sha = content_digest(event1)
+    event2_sha = content_digest(event2)
+    pair, root_bytes = build_event_ledger_indexes(
+        [(synthetic_id(1), event1_sha), (synthetic_id(2), event2_sha)]
+    )
+    root_sha = content_digest(root_bytes)
+    files = pair.pending_updates()
+    files[event_record_path(event1_sha)] = event1
+    files[event_record_path(event2_sha)] = event2
+    files[
+        EVENT_OBJECT_PATH_PREFIX + content_digest(event1_payload).split(":", 1)[1] + ".json"
+    ] = event1_payload
+    files[
+        EVENT_OBJECT_PATH_PREFIX + content_digest(event2_payload).split(":", 1)[1] + ".json"
+    ] = event2_payload
+    files[EVENT_LEDGER_HEAD_PATH] = canonical_json_bytes(
+        {
+            "format": "sfra.memory.event-ledger-head.v2",
+            "schema_version": 2,
+            "sequence": 2,
+            "event_count": 2,
+            "event_id_key": event_id_key(synthetic_id(2)),
+            "event_sha256": event2_sha,
+            "previous_event_sha256": event_sha(999),
+            "root_path": event_ledger_root_path(root_sha),
+            "root_sha256": root_sha,
+        }
+    )
+    initial_head = "c" * 40
+    port = AtomicEventLedgerPort(initial_head, files)
+
+    with pytest.raises(EventLedgerStreamAuditError, match="breaks the previous-event hash chain"):
+        audit_event_ledger_stream(port, initial_head, page_size=1)
+
+
+def test_streaming_event_ledger_auditor_rejects_wrong_head_tail_metadata() -> None:
+    from sfra_memory.event_ledger import audit_event_ledger_stream
