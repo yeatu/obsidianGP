@@ -22,8 +22,8 @@ MAX_BLOB_BYTES = 512 * 1024
 # global path-count ceiling; MAX_TREE_ENTRIES applies to one directory response only.
 MAX_TREE_ENTRIES = 250_000
 MAX_PENDING_TREE_NODES = 8_192
-MAX_CACHEABLE_DIRECT_TREE_ENTRIES = 4_096
-MAX_CACHED_TREE_ENTRY_COUNT = 65_536
+MAX_CACHEABLE_DIRECT_TREE_RESPONSE_BYTES = 512 * 1024
+MAX_CACHED_TREE_ENTRY_BYTES = 4 * 1024 * 1024
 _MAX_GET_ATTEMPTS = 3
 _RETRYABLE_GET_STATUS = frozenset({429, 500, 502, 503, 504})
 
@@ -64,8 +64,10 @@ class GitHubGitDataPort:
         self._tree_cache_limit = 4
         # Small non-recursive tree responses are safe to cache by immutable tree SHA.
         # The entry-count budget bounds this cache independently of repository size.
-        self._tree_entry_cache: OrderedDict[str, tuple[dict[str, Any], ...]] = OrderedDict()
-        self._tree_entry_cache_count = 0
+        self._tree_entry_cache: OrderedDict[
+            str, tuple[tuple[dict[str, Any], ...], int]
+        ] = OrderedDict()
+        self._tree_entry_cache_bytes = 0
 
     def _request(self, method: str, route: str, payload: Mapping[str, Any] | None = None) -> dict[str, Any]:
         body = None if payload is None else json.dumps(payload, separators=(",", ":")).encode("utf-8")
@@ -233,7 +235,7 @@ class GitHubGitDataPort:
         cached = self._tree_entry_cache.get(tree_sha)
         if cached is not None:
             self._tree_entry_cache.move_to_end(tree_sha)
-            return list(cached)
+            return list(cached[0])
         tree = self._request("GET", f"{self._repo_api}/git/trees/{tree_sha}")
         if tree.get("truncated") is True:
             raise GitDataError("memory subtree response was truncated")
@@ -258,17 +260,20 @@ class GitHubGitDataPort:
             if name in seen_names:
                 raise GitDataError("GitHub returned duplicate names in a memory subtree")
             seen_names.add(name)
-        if len(entries) <= MAX_CACHEABLE_DIRECT_TREE_ENTRIES:
+        response_size = len(
+            json.dumps(entries, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+        )
+        if response_size <= MAX_CACHEABLE_DIRECT_TREE_RESPONSE_BYTES:
             frozen = tuple(entries)
             while (
                 self._tree_entry_cache
-                and self._tree_entry_cache_count + len(frozen) > MAX_CACHED_TREE_ENTRY_COUNT
+                and self._tree_entry_cache_bytes + response_size > MAX_CACHED_TREE_ENTRY_BYTES
             ):
-                _evicted_sha, evicted = self._tree_entry_cache.popitem(last=False)
-                self._tree_entry_cache_count -= len(evicted)
-            if len(frozen) <= MAX_CACHED_TREE_ENTRY_COUNT:
-                self._tree_entry_cache[tree_sha] = frozen
-                self._tree_entry_cache_count += len(frozen)
+                _evicted_sha, (_evicted_entries, evicted_bytes) = self._tree_entry_cache.popitem(last=False)
+                self._tree_entry_cache_bytes -= evicted_bytes
+            if response_size <= MAX_CACHED_TREE_ENTRY_BYTES:
+                self._tree_entry_cache[tree_sha] = (frozen, response_size)
+                self._tree_entry_cache_bytes += response_size
         return entries
 
     def iter_paths(self, commit_sha: str, prefix: str = MEMORY_ROOT) -> Iterator[str]:
