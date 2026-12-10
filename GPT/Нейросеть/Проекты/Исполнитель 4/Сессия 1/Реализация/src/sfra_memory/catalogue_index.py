@@ -1,14 +1,15 @@
-"""Synthetic-only prototype of a bounded, immutable v2 catalogue index.
+"""Bounded immutable index primitives for the versioned SFRA memory catalogue.
 
-This module is deliberately not wired into MemoryReader, MemoryStore, or
-MemoryAuditor. It is an RFC proof harness for two persistent B+ trees:
+The module defines canonical content-addressed B+ tree nodes, a paired
+append-order/membership index, exact-commit page reads, and commit-bound
+cursors. The current v2 storage contract remains under RFC review; callers
+must not switch live catalogue formats or migrate memory data until that
+contract and the matching Store/Auditor integration are separately accepted.
 
-* an append-order tree keyed by monotonic sequence number; and
-* a membership tree keyed by the object SHA-256 reference.
-
-The exact root is intended to be pinned by a memory commit. Callers must keep
-prior root descriptors reachable from the append-only event history so that
-old immutable path-copy nodes are not misclassified as orphans.
+The append-order tree preserves sequence-sensitive facet supersession
+semantics. The membership tree represents unique catalogue membership.
+Historical root descriptors must remain reachable from the append-only
+event history so immutable path-copy nodes are not misclassified as orphans.
 """
 
 from __future__ import annotations
@@ -514,7 +515,7 @@ class PersistentBPlusTree:
         return reachable
 
 
-class CatalogueIndexPrototype:
+class CatalogueIndexPair:
     """Pair the ordered stream and unique membership index as one draft update.
 
     The wrapper plans both immutable paths before publishing either new root,
@@ -598,7 +599,7 @@ class CatalogueIndexPrototype:
         return root
 
 
-def build_prototype_indexes(
+def build_catalogue_indexes(
     digests: Sequence[str],
     *,
     leaf_capacity: int = 256,
@@ -624,7 +625,7 @@ def build_prototype_indexes(
         leaf_capacity=leaf_capacity,
         fanout=fanout,
     )
-    index = CatalogueIndexPrototype(ordered, membership)
+    index = CatalogueIndexPair(ordered, membership)
     return ordered, membership, index.root_descriptor()
 
 
