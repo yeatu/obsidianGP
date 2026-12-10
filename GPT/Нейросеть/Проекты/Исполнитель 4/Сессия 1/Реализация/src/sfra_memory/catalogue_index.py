@@ -29,6 +29,7 @@ GIT_SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 FORMAT_NODE = "sfra.memory.catalogue-index-node.v2"
 FORMAT_ROOT = "sfra.memory.catalogue-index-root.v2"
 FORMAT_CURSOR = "sfra.memory.catalogue-cursor.v2"
+INDEX_NODE_PATH_PREFIX = "memory/v1/catalogue/index-nodes/sha256/"
 MAX_PAGE_ENTRIES = 256
 
 
