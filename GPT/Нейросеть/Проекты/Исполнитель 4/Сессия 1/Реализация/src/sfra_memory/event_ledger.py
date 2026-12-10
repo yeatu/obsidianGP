@@ -84,6 +84,20 @@ def event_sequence_key(sequence: int) -> str:
     return content_digest(EVENT_SEQUENCE_DOMAIN + str(sequence).encode("ascii"))
 
 
+def event_ledger_node_path(digest: str) -> str:
+    """Return the fixed content-addressed path for one immutable ledger index node."""
+    if not isinstance(digest, str) or not SHA256_REF_RE.fullmatch(digest):
+        raise EventLedgerIndexError("event-ledger node identity is invalid")
+    return EVENT_LEDGER_NODE_PATH_PREFIX + digest.split(":", 1)[1] + ".json"
+
+
+def event_ledger_root_path(digest: str) -> str:
+    """Return the fixed content-addressed path for one immutable ledger root descriptor."""
+    if not isinstance(digest, str) or not SHA256_REF_RE.fullmatch(digest):
+        raise EventLedgerIndexError("event-ledger root identity is invalid")
+    return EVENT_LEDGER_ROOT_PATH_PREFIX + digest.split(":", 1)[1] + ".json"
+
+
 def _node_ref(value: Any, label: str, *, kind: str, total: int) -> NodeRef:
     if not isinstance(value, dict) or set(value) != {"count", "max", "min", "sha256"}:
         raise EventLedgerIndexError(f"{label} descriptor is malformed")
@@ -373,6 +387,22 @@ class EventLedgerIndexPair:
                 raise EventLedgerIndexError("event-digest index does not match the ordered event stream")
             expected += 1
         return counts[0]
+
+    def pending_updates(self) -> dict[str, bytes]:
+        """Return immutable node blobs plus the root descriptor for one atomic commit.
+
+        Callers merge this mapping with event/object/ledger-head/catalogue updates
+        and commit the complete set against one expected memory-branch head.
+        This helper does not contact GitHub or publish anything.
+        """
+        updates = {
+            event_ledger_node_path(digest): raw
+            for digest, raw in self.created_nodes.items()
+        }
+        root_bytes = self.root_descriptor()
+        root_digest = content_digest(root_bytes)
+        updates[event_ledger_root_path(root_digest)] = root_bytes
+        return updates
 
     def root_descriptor(self) -> bytes:
         """Serialize the bounded root descriptor that a versioned ledger head references."""
