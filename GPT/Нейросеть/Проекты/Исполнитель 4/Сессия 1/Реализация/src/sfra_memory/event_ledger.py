@@ -1490,10 +1490,11 @@ def audit_event_ledger_stream(
                     "facet-assignment schema is missing or oversized"
                 )
             try:
-                assignment_schema = _strict_json_object(
-                    schema_bytes,
-                    "facet-assignment schema",
+                assignment_schema = json.loads(
+                    schema_bytes.decode("utf-8", errors="strict")
                 )
+                if not isinstance(assignment_schema, dict):
+                    raise ValueError("facet-assignment schema must be an object")
                 Draft202012Validator.check_schema(assignment_schema)
                 facet_assignment_schema_validator = Draft202012Validator(
                     assignment_schema,
@@ -1843,10 +1844,11 @@ def audit_event_ledger_stream(
                                 "facet-assignment schema is missing or oversized"
                             )
                         if facet_assignment_schema_validator is None:
-                            schema_object = _strict_json_object(
-                                assignment_schema,
-                                "facet-assignment schema",
+                            schema_object = json.loads(
+                                assignment_schema.decode("utf-8", errors="strict")
                             )
+                            if not isinstance(schema_object, dict):
+                                raise ValueError("facet-assignment schema must be an object")
                             Draft202012Validator.check_schema(schema_object)
                             facet_assignment_schema_validator = Draft202012Validator(
                                 schema_object,
@@ -2024,6 +2026,159 @@ def audit_event_ledger_stream(
         raise EventLedgerStreamAuditError(
             "facet-assignment lineage sidecar contains entries but the event stream has no assignment events"
         )
+
+    if lineage is not None:
+        def clear_lineage_caches() -> None:
+            for tree in (
+                lineage.assignment_sequences,
+                lineage.assignment_ids,
+                lineage.reviewed_successors,
+                lineage.cardinality_groups,
+            ):
+                tree.nodes.clear()
+                tree.refs.clear()
+
+        sequence_entries = 0
+        maximum_assignment_sequence = 0
+        try:
+            for sequence_key, reference_sha in lineage.iter_assignment_sequence_items():
+                reference = lineage.read_reference(reference_sha)
+                if (
+                    sequence_key != facet_assignment_sequence_key(reference.sequence)
+                    or reference.sequence > event_count
+                ):
+                    raise EventLedgerStreamAuditError(
+                        "assignment sequence root has a malformed or future mapping"
+                    )
+                indexed_event_sha = pair.ordered.get(reference.sequence - 1)
+                if indexed_event_sha != reference.event_sha256:
+                    raise EventLedgerStreamAuditError(
+                        "assignment sequence mapping does not resolve to the EventLedger order root"
+                    )
+                event_raw = read_exact_file(
+                    commit_sha,
+                    event_record_path(reference.event_sha256),
+                )
+                if event_raw is None or content_digest(event_raw) != reference.event_sha256:
+                    raise EventLedgerStreamAuditError(
+                        "assignment sequence mapping points to a missing or corrupt event record"
+                    )
+                indexed_event = _validated_event_record(event_raw)
+                if (
+                    indexed_event.get("sequence") != reference.sequence
+                    or indexed_event.get("metadata", {}).get("record_kind") != "facet_assignment"
+                    or indexed_event.get("payload_sha256") != reference.assignment_sha256
+                ):
+                    raise EventLedgerStreamAuditError(
+                        "assignment sequence mapping points to a non-assignment or different payload event"
+                    )
+                sequence_entries += 1
+                maximum_assignment_sequence = max(maximum_assignment_sequence, reference.sequence)
+                if sequence_entries % page_size == 0:
+                    clear_lineage_caches()
+            if (
+                sequence_entries != lineage.assignment_event_count
+                or sequence_entries != facet_assignment_events_verified
+                or maximum_assignment_sequence != lineage.last_assignment_event_sequence
+            ):
+                raise EventLedgerStreamAuditError(
+                    "assignment sequence root count or numeric tail does not reconcile with the event stream"
+                )
+
+            id_entries = 0
+            for assignment_key, reference_sha in lineage.iter_assignment_id_items():
+                reference = lineage.read_reference(reference_sha)
+                assignment = read_assignment_object(reference.assignment_sha256)
+                assignment_id = assignment.get("assignment_id")
+                if (
+                    not isinstance(assignment_id, str)
+                    or assignment_key != facet_assignment_id_key(assignment_id)
+                    or lineage.assignment_sequences.get(
+                        facet_assignment_sequence_key(reference.sequence)
+                    ) != reference_sha
+                ):
+                    raise EventLedgerStreamAuditError(
+                        "assignment-ID root contains an orphan or mis-keyed reference"
+                    )
+                id_entries += 1
+                if id_entries % page_size == 0:
+                    clear_lineage_caches()
+            if id_entries != lineage.assignment_id_count or id_entries != facet_assignment_id_entries_verified:
+                raise EventLedgerStreamAuditError(
+                    "assignment-ID root count does not reconcile with first assignment occurrences"
+                )
+
+            successor_entries = 0
+            for predecessor_key, reference_sha in lineage.iter_reviewed_successor_items():
+                reference = lineage.read_reference(reference_sha)
+                child = read_assignment_object(reference.assignment_sha256)
+                predecessor_id = child.get("supersedes")
+                if (
+                    child.get("state") not in {"confirmed", "rejected", "disputed"}
+                    or not isinstance(predecessor_id, str)
+                    or predecessor_key != facet_assignment_predecessor_key(predecessor_id)
+                    or lineage.assignment_sequences.get(
+                        facet_assignment_sequence_key(reference.sequence)
+                    ) != reference_sha
+                ):
+                    raise EventLedgerStreamAuditError(
+                        "reviewed-successor root contains an orphan or mis-keyed reference"
+                    )
+                predecessor_reference = lineage.get_assignment_reference(predecessor_id)
+                if (
+                    predecessor_reference is None
+                    or predecessor_reference.sequence >= reference.sequence
+                ):
+                    raise EventLedgerStreamAuditError(
+                        "reviewed-successor root points to a missing or non-prior predecessor"
+                    )
+                successor_entries += 1
+                if successor_entries % page_size == 0:
+                    clear_lineage_caches()
+            if (
+                successor_entries != lineage.reviewed_successor_count
+                or successor_entries != facet_assignment_reviews_verified
+            ):
+                raise EventLedgerStreamAuditError(
+                    "reviewed-successor root count does not reconcile with review events"
+                )
+
+            group_entries = 0
+            for group_key, reference_sha in lineage.iter_cardinality_group_items():
+                reference = lineage.read_reference(reference_sha)
+                representative = read_assignment_object(reference.assignment_sha256)
+                target = representative.get("target")
+                if (
+                    not isinstance(target, Mapping)
+                    or representative.get("state") not in {"proposed", "confirmed", "disputed"}
+                    or group_key != facet_assignment_cardinality_group_key(
+                        target.get("target_type"),
+                        target.get("target_id"),
+                        representative.get("facet_id"),
+                    )
+                    or lineage.assignment_sequences.get(
+                        facet_assignment_sequence_key(reference.sequence)
+                    ) != reference_sha
+                ):
+                    raise EventLedgerStreamAuditError(
+                        "cardinality representative root contains an orphan or mis-keyed reference"
+                    )
+                group_entries += 1
+                if group_entries % page_size == 0:
+                    clear_lineage_caches()
+            if (
+                group_entries != lineage.cardinality_group_count
+                or group_entries != facet_assignment_cardinality_groups_verified
+            ):
+                raise EventLedgerStreamAuditError(
+                    "cardinality representative root count does not reconcile with event-time taxonomy"
+                )
+        except EventLedgerStreamAuditError:
+            raise
+        except (FacetAssignmentLineageError, EventLedgerIndexError) as exc:
+            raise EventLedgerStreamAuditError(
+                f"facet-assignment lineage root reconciliation failed: {exc}"
+            ) from exc
     if (
         last_event_sha != head.get("event_sha256")
         or last_event_id_key != head.get("event_id_key")
@@ -2125,6 +2280,79 @@ def audit_event_ledger_stream(
         if orphan_taxonomy_snapshot_count:
             raise EventLedgerStreamAuditError(
                 f"taxonomy directory contains {orphan_taxonomy_snapshot_count} orphan snapshot file(s)"
+            )
+
+    facet_assignment_reference_file_count: int | None = None
+    orphan_facet_assignment_reference_count: int | None = None
+    if scan_orphan_facet_assignment_references:
+        iter_paths = getattr(port, "iter_paths", None)
+        if not callable(iter_paths):
+            raise EventLedgerStreamAuditError(
+                "orphan facet-assignment reference scan requires exact-commit iter_paths()"
+            )
+        facet_assignment_reference_file_count = 0
+        orphan_facet_assignment_reference_count = 0
+        matched_reference_files = 0
+        reference_filename_re = re.compile(r"^([0-9a-f]{2})/([0-9a-f]{62})\.json$")
+        try:
+            for reference_path in iter_paths(
+                commit_sha,
+                FACET_ASSIGNMENT_LINEAGE_REF_PATH_PREFIX,
+            ):
+                if (
+                    not isinstance(reference_path, str)
+                    or not reference_path.startswith(FACET_ASSIGNMENT_LINEAGE_REF_PATH_PREFIX)
+                ):
+                    raise EventLedgerStreamAuditError(
+                        "facet-assignment reference iterator returned a path outside its prefix"
+                    )
+                filename = reference_path[len(FACET_ASSIGNMENT_LINEAGE_REF_PATH_PREFIX):]
+                match = reference_filename_re.fullmatch(filename)
+                if match is None:
+                    raise EventLedgerStreamAuditError(
+                        "facet-assignment reference directory contains a non-sharded filename"
+                    )
+                digest = "sha256:" + match.group(1) + match.group(2)
+                raw_reference = read_exact_file(commit_sha, reference_path)
+                if (
+                    raw_reference is None
+                    or len(raw_reference) > MAX_BLOB_BYTES
+                    or content_digest(raw_reference) != digest
+                ):
+                    raise EventLedgerStreamAuditError(
+                        "facet-assignment reference file is missing or corrupt"
+                    )
+                if lineage is None:
+                    orphan_facet_assignment_reference_count += 1
+                else:
+                    reference = lineage.read_reference(digest)
+                    if lineage.assignment_sequences.get(
+                        facet_assignment_sequence_key(reference.sequence)
+                    ) == digest:
+                        matched_reference_files += 1
+                    else:
+                        orphan_facet_assignment_reference_count += 1
+                facet_assignment_reference_file_count += 1
+                if (
+                    lineage is not None
+                    and facet_assignment_reference_file_count % page_size == 0
+                ):
+                    lineage.assignment_sequences.nodes.clear()
+                    lineage.assignment_sequences.refs.clear()
+        except EventLedgerStreamAuditError:
+            raise
+        except Exception as exc:
+            raise EventLedgerStreamAuditError(
+                "streaming facet-assignment reference enumeration failed"
+            ) from exc
+        expected_reference_count = lineage.assignment_event_count if lineage is not None else 0
+        if matched_reference_files != expected_reference_count:
+            raise EventLedgerStreamAuditError(
+                "facet-assignment reference directory is missing a referenced event object"
+            )
+        if orphan_facet_assignment_reference_count:
+            raise EventLedgerStreamAuditError(
+                f"facet-assignment reference directory contains {orphan_facet_assignment_reference_count} orphan file(s)"
             )
 
     event_record_file_count: int | None = None
@@ -2245,6 +2473,8 @@ def audit_event_ledger_stream(
         facet_assignment_reviews_verified=facet_assignment_reviews_verified,
         facet_assignment_id_entries_verified=facet_assignment_id_entries_verified,
         facet_assignment_cardinality_groups_verified=facet_assignment_cardinality_groups_verified,
+        facet_assignment_reference_file_count=facet_assignment_reference_file_count,
+        orphan_facet_assignment_reference_count=orphan_facet_assignment_reference_count,
     )
 
 
