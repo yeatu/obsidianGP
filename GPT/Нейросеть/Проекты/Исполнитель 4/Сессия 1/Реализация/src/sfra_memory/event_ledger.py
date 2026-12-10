@@ -79,6 +79,76 @@ def _strict_json_object(raw: bytes, label: str) -> dict[str, Any]:
     return value
 
 
+
+
+
+def _validated_event_record(raw: bytes) -> dict[str, Any]:
+    """Validate the strict canonical v1 event envelope shared by planner and auditor."""
+    if not isinstance(raw, bytes) or not raw or len(raw) > MAX_BLOB_BYTES:
+        raise EventLedgerIndexError("event JSON must be non-empty and within the Git blob size limit")
+    event = _strict_json_object(raw, "event record")
+    required_fields = {
+        "actor",
+        "created_at",
+        "event_id",
+        "event_type",
+        "format",
+        "metadata",
+        "payload_sha256",
+        "previous_event_sha256",
+        "schema_version",
+        "sequence",
+        "target",
+    }
+    if (
+        set(event) != required_fields
+        or event.get("format") != "sfra.memory.event.v1"
+        or type(event.get("schema_version")) is not int
+        or event["schema_version"] != 1
+        or not isinstance(event.get("event_type"), str)
+        or not event["event_type"]
+        or not isinstance(event.get("created_at"), str)
+        or not event["created_at"]
+        or not isinstance(event.get("metadata"), dict)
+    ):
+        raise EventLedgerIndexError("event record does not match the strict v1 event envelope")
+    try:
+        created_at = datetime.fromisoformat(event["created_at"].replace("Z", "+00:00"))
+    except ValueError:
+        raise EventLedgerIndexError("event created_at must be a timezone-aware ISO-8601 timestamp") from None
+    if created_at.tzinfo is None or created_at.utcoffset() is None:
+        raise EventLedgerIndexError("event created_at must be a timezone-aware ISO-8601 timestamp")
+
+    event_id_key(event.get("event_id"))
+    payload_sha = event.get("payload_sha256")
+    if not isinstance(payload_sha, str) or not SHA256_REF_RE.fullmatch(payload_sha):
+        raise EventLedgerIndexError("event payload SHA-256 is invalid")
+    actor = event.get("actor")
+    target = event.get("target")
+    if (
+        not isinstance(actor, dict)
+        or set(actor) != {"actor_id", "actor_type"}
+        or actor.get("actor_type") not in {"user", "assistant", "system", "tool"}
+        or not isinstance(actor.get("actor_id"), str)
+        or not actor["actor_id"]
+        or not isinstance(target, dict)
+        or set(target) != {"target_id", "target_type"}
+        or not isinstance(target.get("target_type"), str)
+        or not target["target_type"]
+        or not isinstance(target.get("target_id"), str)
+        or not target["target_id"]
+    ):
+        raise EventLedgerIndexError("event actor or target identity is malformed")
+    if type(event.get("sequence")) is not int or event["sequence"] < 1:
+        raise EventLedgerIndexError("event sequence must be a positive integer")
+    previous = event.get("previous_event_sha256")
+    if previous is not None and (
+        not isinstance(previous, str) or not SHA256_REF_RE.fullmatch(previous)
+    ):
+        raise EventLedgerIndexError("event previous-event digest is invalid")
+    return event
+
+
 def event_id_key(event_id: str) -> str:
     """Return an opaque, domain-separated SHA-256 key for a stable event ID."""
     if not isinstance(event_id, str) or not EVENT_ID_RE.fullmatch(event_id):
@@ -491,69 +561,16 @@ def prepare_event_ledger_commit(
         raise EventLedgerIndexError("event-ledger pair is not pinned to the exact expected commit")
     if pair.root_sha is None or content_digest(pair.root_descriptor()) != pair.root_sha:
         raise EventLedgerIndexError("event-ledger pair contains unpersisted draft roots; reload the exact commit")
-    if not isinstance(event_bytes, bytes) or not event_bytes or len(event_bytes) > MAX_BLOB_BYTES:
-        raise EventLedgerIndexError("event JSON must be non-empty and within the Git blob size limit")
-    event = _strict_json_object(event_bytes, "event record")
-    required_fields = {
-        "actor",
-        "created_at",
-        "event_id",
-        "event_type",
-        "format",
-        "metadata",
-        "payload_sha256",
-        "previous_event_sha256",
-        "schema_version",
-        "sequence",
-        "target",
-    }
-    if (
-        set(event) != required_fields
-        or event.get("format") != "sfra.memory.event.v1"
-        or type(event.get("schema_version")) is not int
-        or event["schema_version"] != 1
-        or not isinstance(event.get("event_type"), str)
-        or not event["event_type"]
-        or not isinstance(event.get("created_at"), str)
-        or not event["created_at"]
-        or not isinstance(event.get("metadata"), dict)
-    ):
-        raise EventLedgerIndexError("event record does not match the strict v1 event envelope")
-    try:
-        created_at = datetime.fromisoformat(event["created_at"].replace("Z", "+00:00"))
-    except ValueError:
-        raise EventLedgerIndexError("event created_at must be a timezone-aware ISO-8601 timestamp") from None
-    if created_at.tzinfo is None or created_at.utcoffset() is None:
-        raise EventLedgerIndexError("event created_at must be a timezone-aware ISO-8601 timestamp")
-
-    event_id = event.get("event_id")
+    event = _validated_event_record(event_bytes)
+    event_id = event["event_id"]
     id_key = event_id_key(event_id)
     event_sha = content_digest(event_bytes)
-    payload_sha = event.get("payload_sha256")
-    if not isinstance(payload_sha, str) or not SHA256_REF_RE.fullmatch(payload_sha):
-        raise EventLedgerIndexError("event payload SHA-256 is invalid")
+    payload_sha = event["payload_sha256"]
     if not isinstance(payload_object_bytes, bytes) or not payload_object_bytes:
         raise EventLedgerIndexError("event payload object must be non-empty canonical JSON")
     _strict_json_object(payload_object_bytes, "event payload object")
     if content_digest(payload_object_bytes) != payload_sha:
         raise EventLedgerIndexError("event payload object does not match its SHA-256 reference")
-
-    actor = event.get("actor")
-    target = event.get("target")
-    if (
-        not isinstance(actor, dict)
-        or set(actor) != {"actor_id", "actor_type"}
-        or actor.get("actor_type") not in {"user", "assistant", "system", "tool"}
-        or not isinstance(actor.get("actor_id"), str)
-        or not actor["actor_id"]
-        or not isinstance(target, dict)
-        or set(target) != {"target_id", "target_type"}
-        or not isinstance(target.get("target_type"), str)
-        or not target["target_type"]
-        or not isinstance(target.get("target_id"), str)
-        or not target["target_id"]
-    ):
-        raise EventLedgerIndexError("event actor or target identity is malformed")
 
     prior_digest = pair.event_ids.get(id_key)
     if prior_digest is not None:
@@ -634,6 +651,226 @@ def prepare_event_ledger_commit(
         root_sha256=root_sha,
         updates=MappingProxyType(dict(updates)),
         message=f"SFRA event-ledger v2: append sequence {sequence} {event_sha.split(':', 1)[1][:12]}",
+    )
+
+
+
+
+
+@dataclass(frozen=True)
+class EventLedgerStreamAuditResult:
+    """Bounded summary returned after a complete exact-commit event stream audit."""
+
+    commit_sha: str
+    root_sha256: str
+    event_count: int
+    page_count: int
+    last_event_sha256: str | None
+
+
+class EventLedgerStreamAuditError(EventLedgerIndexError):
+    """An exact-commit event ledger failed streaming integrity validation."""
+
+
+def audit_event_ledger_stream(
+    port: CatalogueIndexReadPort,
+    commit_sha: str,
+    *,
+    page_size: int = MAX_PAGE_ENTRIES,
+) -> EventLedgerStreamAuditResult:
+    """Audit every indexed event at one exact commit without materializing the ledger.
+
+    The audit retains one bounded page, one event and one payload object at a
+    time. It verifies event bytes/digests, strict event envelopes, contiguous
+    sequence numbers, the previous-event hash chain, three index memberships,
+    and each event's canonical payload object. Tree-node caches are cleared
+    after every page so memory use does not grow with ledger length.
+
+    This prototype deliberately does not claim to scan for orphan event files,
+    validate all referenced binary chunks, replay taxonomy chronology, or
+    replace the production v1 MemoryAuditor.
+    """
+    if not isinstance(commit_sha, str) or not GIT_SHA_RE.fullmatch(commit_sha):
+        raise EventLedgerStreamAuditError("event-ledger audit commit SHA is invalid")
+    if (
+        type(page_size) is not int
+        or page_size < 1
+        or page_size > MAX_PAGE_ENTRIES
+    ):
+        raise EventLedgerStreamAuditError("event-ledger audit page size is outside the bounded range")
+
+    head_bytes = port.read_file(commit_sha, EVENT_LEDGER_HEAD_PATH)
+    if head_bytes is None:
+        raise EventLedgerStreamAuditError("candidate v2 event-ledger HEAD is missing")
+    if len(head_bytes) > MAX_BLOB_BYTES:
+        raise EventLedgerStreamAuditError("candidate v2 event-ledger HEAD exceeds the Git blob size limit")
+    try:
+        head = _strict_json_object(head_bytes, "event-ledger HEAD")
+    except EventLedgerIndexError as exc:
+        raise EventLedgerStreamAuditError(str(exc)) from exc
+
+    required_head_fields = {
+        "event_count",
+        "event_id_key",
+        "event_sha256",
+        "format",
+        "previous_event_sha256",
+        "root_path",
+        "root_sha256",
+        "schema_version",
+        "sequence",
+    }
+    event_count = head.get("event_count")
+    if (
+        set(head) != required_head_fields
+        or head.get("format") != "sfra.memory.event-ledger-head.v2"
+        or type(head.get("schema_version")) is not int
+        or head["schema_version"] != 2
+        or type(event_count) is not int
+        or event_count < 0
+        or type(head.get("sequence")) is not int
+        or head["sequence"] != event_count
+        or not isinstance(head.get("root_sha256"), str)
+        or not SHA256_REF_RE.fullmatch(head["root_sha256"])
+        or head.get("root_path") != event_ledger_root_path(head["root_sha256"])
+    ):
+        raise EventLedgerStreamAuditError("candidate v2 event-ledger HEAD descriptor is malformed")
+
+    if event_count == 0:
+        if any(
+            head.get(field) is not None
+            for field in ("event_id_key", "event_sha256", "previous_event_sha256")
+        ):
+            raise EventLedgerStreamAuditError("empty event ledger has non-empty tail metadata")
+    else:
+        if (
+            not isinstance(head.get("event_id_key"), str)
+            or not SHA256_REF_RE.fullmatch(head["event_id_key"])
+            or not isinstance(head.get("event_sha256"), str)
+            or not SHA256_REF_RE.fullmatch(head["event_sha256"])
+        ):
+            raise EventLedgerStreamAuditError("non-empty event ledger has invalid tail identity")
+        previous_tail = head.get("previous_event_sha256")
+        if previous_tail is not None and (
+            not isinstance(previous_tail, str) or not SHA256_REF_RE.fullmatch(previous_tail)
+        ):
+            raise EventLedgerStreamAuditError("event-ledger HEAD previous-event digest is invalid")
+
+    root_bytes = port.read_file(commit_sha, head["root_path"])
+    if root_bytes is None:
+        raise EventLedgerStreamAuditError("candidate v2 event-ledger root descriptor is missing")
+    if len(root_bytes) > MAX_BLOB_BYTES:
+        raise EventLedgerStreamAuditError("candidate v2 event-ledger root descriptor exceeds the Git blob size limit")
+    if content_digest(root_bytes) != head["root_sha256"]:
+        raise EventLedgerStreamAuditError("candidate v2 event-ledger root digest does not match HEAD")
+
+    try:
+        pair = EventLedgerIndexPair.from_root_descriptor(port, commit_sha, root_bytes)
+    except EventLedgerIndexError as exc:
+        raise EventLedgerStreamAuditError(f"event-ledger root cannot be opened: {exc}") from exc
+    if pair.event_count != event_count:
+        raise EventLedgerStreamAuditError("event-ledger HEAD count disagrees with its three index roots")
+
+    # A root descriptor is tiny. All tree nodes must be fetched lazily from this
+    # exact commit, not retained from index construction or root validation.
+    for tree in (pair.ordered, pair.event_ids, pair.event_digests):
+        tree.nodes.clear()
+        tree.refs.clear()
+
+    if event_count == 0:
+        return EventLedgerStreamAuditResult(
+            commit_sha=commit_sha,
+            root_sha256=head["root_sha256"],
+            event_count=0,
+            page_count=0,
+            last_event_sha256=None,
+        )
+
+    next_cursor: str | None = pair.cursor(0)
+    expected_sequence = 1
+    previous_event_sha: str | None = None
+    last_event_sha: str | None = None
+    last_event_id_key: str | None = None
+    last_previous_sha: str | None = None
+    page_count = 0
+
+    while next_cursor is not None:
+        try:
+            page = pair.page_from_cursor(next_cursor, page_size)
+        except EventLedgerIndexError as exc:
+            raise EventLedgerStreamAuditError(f"event-ledger page read failed: {exc}") from exc
+        items = page.get("items")
+        if not isinstance(items, list) or not items or len(items) > page_size:
+            raise EventLedgerStreamAuditError("event-ledger page is empty or exceeds its bound")
+        page_count += 1
+
+        for sequence, event_sha in items:
+            if sequence != expected_sequence:
+                raise EventLedgerStreamAuditError("event-ledger page sequence is not contiguous")
+            if not isinstance(event_sha, str) or not SHA256_REF_RE.fullmatch(event_sha):
+                raise EventLedgerStreamAuditError("event-ledger page contains an invalid event digest")
+
+            event_bytes = port.read_file(commit_sha, event_record_path(event_sha))
+            if event_bytes is None:
+                raise EventLedgerStreamAuditError(f"event record {sequence} is missing at its digest path")
+            if content_digest(event_bytes) != event_sha:
+                raise EventLedgerStreamAuditError(f"event record {sequence} digest mismatch")
+            try:
+                event = _validated_event_record(event_bytes)
+            except EventLedgerIndexError as exc:
+                raise EventLedgerStreamAuditError(f"event record {sequence} failed validation: {exc}") from exc
+
+            if event["sequence"] != sequence:
+                raise EventLedgerStreamAuditError(f"event record {sequence} embeds a different sequence")
+            if event.get("previous_event_sha256") != previous_event_sha:
+                raise EventLedgerStreamAuditError(f"event record {sequence} breaks the previous-event hash chain")
+            try:
+                pair.verify_event(event["event_id"], event_sha, sequence)
+            except EventLedgerIndexError as exc:
+                raise EventLedgerStreamAuditError(f"event record {sequence} index membership failed: {exc}") from exc
+
+            payload_sha = event["payload_sha256"]
+            payload_path = EVENT_OBJECT_PATH_PREFIX + payload_sha.split(":", 1)[1] + ".json"
+            payload_bytes = port.read_file(commit_sha, payload_path)
+            if payload_bytes is None:
+                raise EventLedgerStreamAuditError(f"event record {sequence} payload object is missing")
+            if len(payload_bytes) > MAX_BLOB_BYTES:
+                raise EventLedgerStreamAuditError(f"event record {sequence} payload object exceeds the Git blob size limit")
+            if content_digest(payload_bytes) != payload_sha:
+                raise EventLedgerStreamAuditError(f"event record {sequence} payload object digest mismatch")
+            try:
+                _strict_json_object(payload_bytes, "event payload object")
+            except EventLedgerIndexError as exc:
+                raise EventLedgerStreamAuditError(f"event record {sequence} payload object is invalid: {exc}") from exc
+
+            previous_event_sha = event_sha
+            last_event_sha = event_sha
+            last_event_id_key = event_id_key(event["event_id"])
+            last_previous_sha = event.get("previous_event_sha256")
+            expected_sequence += 1
+
+        next_cursor = page.get("next_cursor")
+        # Drop all lazily fetched tree nodes before the next page. The cursor
+        # itself is pinned to the exact commit/root and does not depend on cache.
+        for tree in (pair.ordered, pair.event_ids, pair.event_digests):
+            tree.nodes.clear()
+            tree.refs.clear()
+
+    if expected_sequence != event_count + 1:
+        raise EventLedgerStreamAuditError("event-ledger stream ended before the declared event count")
+    if (
+        last_event_sha != head.get("event_sha256")
+        or last_event_id_key != head.get("event_id_key")
+        or last_previous_sha != head.get("previous_event_sha256")
+    ):
+        raise EventLedgerStreamAuditError("event-ledger HEAD tail metadata does not match the streamed final event")
+
+    return EventLedgerStreamAuditResult(
+        commit_sha=commit_sha,
+        root_sha256=head["root_sha256"],
+        event_count=event_count,
+        page_count=page_count,
+        last_event_sha256=last_event_sha,
     )
 
 
