@@ -77,8 +77,8 @@ class PersistentBPlusTree:
         leaf_capacity: int = 256,
         fanout: int = 128,
     ) -> None:
-        if kind not in {"ordered", "membership"}:
-            raise ValueError("kind must be 'ordered' or 'membership'")
+        if kind not in {"ordered", "membership", "mapping"}:
+            raise ValueError("kind must be 'ordered', 'membership' or 'mapping'")
         if type(leaf_capacity) is not int or leaf_capacity < 2:
             raise ValueError("leaf_capacity must be an integer >= 2")
         if type(fanout) is not int or fanout < 2:
@@ -200,16 +200,19 @@ class PersistentBPlusTree:
                 raise CatalogueIndexError("index leaf entry count is invalid")
             previous: int | str | None = None
             for entry in entries:
-                if self.kind == "ordered":
-                    if not isinstance(entry, list) or len(entry) != 2:
-                        raise CatalogueIndexError("ordered leaf entry is malformed")
-                    key, item_digest = entry
-                    if type(key) is not int or key < 0:
-                        raise CatalogueIndexError("ordered leaf sequence is invalid")
-                    _validate_ref(item_digest)
-                else:
+                if self.kind == "membership":
                     key = entry
                     _validate_ref(key)
+                else:
+                    if not isinstance(entry, list) or len(entry) != 2:
+                        raise CatalogueIndexError(f"{self.kind} leaf entry is malformed")
+                    key, item_digest = entry
+                    if self.kind == "ordered":
+                        if type(key) is not int or key < 0:
+                            raise CatalogueIndexError("ordered leaf sequence is invalid")
+                    else:
+                        _validate_ref(key)
+                    _validate_ref(item_digest)
                 if previous is not None and key <= previous:
                     raise CatalogueIndexError("index leaf keys are not strictly ordered")
                 if self.kind == "ordered" and previous is not None and key != previous + 1:
@@ -259,7 +262,7 @@ class PersistentBPlusTree:
                         or not SHA256_REF_RE.fullmatch(child.maximum)
                         or child.minimum > child.maximum
                     ):
-                        raise CatalogueIndexError("membership child range descriptor is invalid")
+                        raise CatalogueIndexError(f"{self.kind} child range descriptor is invalid")
                 if children:
                     previous_child = children[-1]
                     if self.kind == "ordered":
@@ -364,13 +367,18 @@ class PersistentBPlusTree:
             if key > self.root.count:
                 raise CatalogueIndexError("ordered index append would create a sequence gap")
             _validate_ref(value)
-        else:
+        elif self.kind == "membership":
             if not isinstance(key, str):
                 raise CatalogueIndexError("membership index keys must be strings")
             _validate_ref(key)
             _validate_ref(value)
             if key != value:
                 raise CatalogueIndexError("membership index key and value must be the same digest")
+        else:
+            if not isinstance(key, str):
+                raise CatalogueIndexError("mapping index keys must be SHA-256 references")
+            _validate_ref(key)
+            _validate_ref(value)
         before = self.root.sha256
         self.root = self._planned_root(key, value)
         return self.root.sha256 != before
@@ -477,13 +485,18 @@ class PersistentBPlusTree:
                     raise CatalogueIndexError("ordered bulk-load sequences must be contiguous from zero")
                 expected_sequence += 1
                 _validate_ref(value)
-            else:
+            elif kind == "membership":
                 if not isinstance(key, str):
                     raise CatalogueIndexError("membership index keys must be strings")
                 _validate_ref(key)
                 _validate_ref(value)
                 if key != value:
                     raise CatalogueIndexError("membership index key and value must be the same digest")
+            else:
+                if not isinstance(key, str):
+                    raise CatalogueIndexError("mapping index keys must be SHA-256 references")
+                _validate_ref(key)
+                _validate_ref(value)
             if seen and key <= previous:
                 raise CatalogueIndexError("bulk-load keys must be strictly increasing and unique")
             seen = True
@@ -536,16 +549,19 @@ class PersistentBPlusTree:
                     raise CatalogueIndexError("index leaf entry count is invalid")
                 previous: int | str | None = None
                 for item in entries:
-                    if self.kind == "ordered":
-                        if not isinstance(item, list) or len(item) != 2:
-                            raise CatalogueIndexError("ordered index leaf entry is malformed")
-                        key, value = item
-                        if type(key) is not int or key < 0:
-                            raise CatalogueIndexError("ordered leaf key is invalid")
-                        _validate_ref(value)
-                    else:
+                    if self.kind == "membership":
                         key = item
                         _validate_ref(key)
+                    else:
+                        if not isinstance(item, list) or len(item) != 2:
+                            raise CatalogueIndexError(f"{self.kind} index leaf entry is malformed")
+                        key, value = item
+                        if self.kind == "ordered":
+                            if type(key) is not int or key < 0:
+                                raise CatalogueIndexError("ordered leaf key is invalid")
+                        else:
+                            _validate_ref(key)
+                        _validate_ref(value)
                     if previous is not None and key <= previous:
                         raise CatalogueIndexError("index leaf keys are not strictly ordered")
                     if self.kind == "ordered" and previous is not None and key != previous + 1:
