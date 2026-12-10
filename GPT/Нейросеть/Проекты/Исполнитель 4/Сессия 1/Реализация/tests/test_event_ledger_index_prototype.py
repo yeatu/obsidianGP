@@ -165,6 +165,11 @@ def test_event_ledger_root_roundtrip_reads_only_exact_snapshot_nodes() -> None:
     assert loaded.event_count == 90
     assert loaded.validate() == 90
 
+    # Validation intentionally filled the in-process cache; clear it to prove
+    # the bounded page lookup performs exact-commit reads from the supplied port.
+    for tree in (loaded.ordered, loaded.event_ids, loaded.event_digests):
+        tree.nodes.clear()
+        tree.refs.clear()
     port.calls.clear()
     assert loaded.page(40, 7) == [
         (sequence, rows[sequence - 1][1])
