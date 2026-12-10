@@ -1,0 +1,1010 @@
+"""Bounded immutable index primitives for the versioned SFRA memory catalogue.
+
+The module defines canonical content-addressed B+ tree nodes, a paired
+append-order/membership index, exact-commit page reads, and commit-bound
+cursors. The current v2 storage contract remains under RFC review; callers
+must not switch live catalogue formats or migrate memory data until that
+contract and the matching Store/Auditor integration are separately accepted.
+
+The append-order tree preserves sequence-sensitive facet supersession
+semantics. The membership tree represents unique catalogue membership.
+Historical root descriptors must remain reachable from the append-only
+event history so immutable path-copy nodes are not misclassified as orphans.
+"""
+
+from __future__ import annotations
+
+import base64
+import bisect
+import json
+import re
+from dataclasses import dataclass
+from typing import Any, Iterable, Iterator, Sequence
+
+from .canonical import canonical_json_bytes, content_digest
+from .github_gitdata import MAX_BLOB_BYTES
+
+SHA256_REF_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
+GIT_SHA_RE = re.compile(r"^[0-9a-f]{40}$")
+FORMAT_NODE = "sfra.memory.catalogue-index-node.v2"
+FORMAT_ROOT = "sfra.memory.catalogue-index-root.v2"
+FORMAT_CURSOR = "sfra.memory.catalogue-cursor.v2"
+MAX_PAGE_ENTRIES = 256
+
+
+class CatalogueIndexError(ValueError):
+    """An index identity, ordering, size, or cursor invariant failed."""
+
+
+def _digest(data: bytes) -> str:
+    return content_digest(data)
+
+
+def _validate_ref(value: str) -> None:
+    if not isinstance(value, str) or not SHA256_REF_RE.fullmatch(value):
+        raise CatalogueIndexError("catalogue entry must be a full sha256:<64-hex> reference")
+
+
+@dataclass(frozen=True)
+class NodeRef:
+    sha256: str
+    minimum: int | str
+    maximum: int | str
+    count: int
+
+    def as_json(self) -> dict[str, Any]:
+        return {
+            "count": self.count,
+            "max": self.maximum,
+            "min": self.minimum,
+            "sha256": self.sha256,
+        }
+
+
+class PersistentBPlusTree:
+    """Content-addressed B+ tree with bounded nodes and path-copy insertion.
+
+    Each insertion creates only the leaf-to-root path, plus at most one
+    sibling per level when a split propagates. Earlier roots remain valid.
+    ``nodes`` intentionally retains all created immutable nodes so a test can
+    prove that historical roots still resolve.
+    """
+
+    def __init__(
+        self,
+        kind: str,
+        *,
+        leaf_capacity: int = 256,
+        fanout: int = 128,
+    ) -> None:
+        if kind not in {"ordered", "membership"}:
+            raise ValueError("kind must be 'ordered' or 'membership'")
+        if type(leaf_capacity) is not int or leaf_capacity < 2:
+            raise ValueError("leaf_capacity must be an integer >= 2")
+        if type(fanout) is not int or fanout < 2:
+            raise ValueError("fanout must be an integer >= 2")
+        self.kind = kind
+        self.leaf_capacity = leaf_capacity
+        self.fanout = fanout
+        self.nodes: dict[str, bytes] = {}
+        self.refs: dict[str, NodeRef] = {}
+        self._transaction_created: list[str] | None = None
+        self.root = self._store_leaf([])
+
+    def _store(self, payload: dict[str, Any], minimum: int | str, maximum: int | str, count: int) -> NodeRef:
+        raw = canonical_json_bytes(payload)
+        if len(raw) > MAX_BLOB_BYTES:
+            raise CatalogueIndexError("serialized index node exceeds the Git blob size limit")
+        sha = _digest(raw)
+        if sha not in self.nodes:
+            self.nodes[sha] = raw
+            if self._transaction_created is not None:
+                self._transaction_created.append(sha)
+        ref = NodeRef(sha, minimum, maximum, count)
+        self.refs[sha] = ref
+        return ref
+
+    def _begin_transaction(self) -> None:
+        if self._transaction_created is not None:
+            raise CatalogueIndexError("nested index mutation transactions are not supported")
+        self._transaction_created = []
+
+    def _rollback_transaction(self) -> None:
+        if self._transaction_created is None:
+            return
+        for sha in self._transaction_created:
+            self.nodes.pop(sha, None)
+            self.refs.pop(sha, None)
+
+    def _finish_transaction(self) -> None:
+        self._transaction_created = None
+
+    def _store_leaf(self, entries: Sequence[Any]) -> NodeRef:
+        if self.kind == "membership":
+            normalized = [entry if isinstance(entry, str) else entry[0] for entry in entries]
+        else:
+            normalized = [[entry[0], entry[1]] for entry in entries]
+        if normalized:
+            minimum = normalized[0] if self.kind == "membership" else normalized[0][0]
+            maximum = normalized[-1] if self.kind == "membership" else normalized[-1][0]
+        else:
+            minimum = maximum = 0 if self.kind == "ordered" else ""
+        return self._store(
+            {
+                "entries": normalized,
+                "format": FORMAT_NODE,
+                "kind": self.kind,
+                "leaf": True,
+                "schema_version": 2,
+            },
+            minimum,
+            maximum,
+            len(normalized),
+        )
+
+    def _store_internal(self, children: Sequence[NodeRef]) -> NodeRef:
+        if not children or len(children) > self.fanout:
+            raise CatalogueIndexError("internal node fanout is outside the configured bounds")
+        for previous, current in zip(children, children[1:]):
+            if previous.maximum >= current.minimum:
+                raise CatalogueIndexError("child key ranges overlap or are not strictly ordered")
+        return self._store(
+            {
+                "children": [child.as_json() for child in children],
+                "format": FORMAT_NODE,
+                "kind": self.kind,
+                "leaf": False,
+                "schema_version": 2,
+            },
+            children[0].minimum,
+            children[-1].maximum,
+            sum(child.count for child in children),
+        )
+
+    def _load(self, ref: NodeRef) -> dict[str, Any]:
+        raw = self.nodes.get(ref.sha256)
+        if raw is None or _digest(raw) != ref.sha256:
+            raise CatalogueIndexError("referenced immutable index node is missing or corrupt")
+        value = json.loads(raw.decode("utf-8"))
+        if canonical_json_bytes(value) != raw:
+            raise CatalogueIndexError("index node is not canonical JSON")
+        if not isinstance(value, dict):
+            raise CatalogueIndexError("index node envelope is malformed")
+        is_leaf = value.get("leaf")
+        expected_fields = {
+            "entries" if is_leaf is True else "children",
+            "format",
+            "kind",
+            "leaf",
+            "schema_version",
+        }
+        if (
+            set(value) != expected_fields
+            or value.get("format") != FORMAT_NODE
+            or type(value.get("schema_version")) is not int
+            or value.get("schema_version") != 2
+            or value.get("kind") != self.kind
+            or type(is_leaf) is not bool
+        ):
+            raise CatalogueIndexError("index node envelope is malformed")
+        return value
+
+    def _insert(self, ref: NodeRef, key: int | str, value: str) -> list[NodeRef]:
+        node = self._load(ref)
+        if node["leaf"]:
+            entries = node["entries"]
+            keys = entries if self.kind == "membership" else [item[0] for item in entries]
+            at = bisect.bisect_left(keys, key)
+            if at < len(entries) and keys[at] == key:
+                existing_value = entries[at] if self.kind == "membership" else entries[at][1]
+                if existing_value == value:
+                    return [ref]  # exact replay is idempotent
+                raise CatalogueIndexError("a catalogue index key cannot map to two values")
+            item = key if self.kind == "membership" else [key, value]
+            updated = entries[:at] + [item] + entries[at:]
+            if len(updated) <= self.leaf_capacity:
+                return [self._store_leaf(updated)]
+            middle = len(updated) // 2
+            return [self._store_leaf(updated[:middle]), self._store_leaf(updated[middle:])]
+
+        children = [
+            NodeRef(item["sha256"], item["min"], item["max"], item["count"])
+            for item in node["children"]
+        ]
+        maxima = [child.maximum for child in children]
+        at = bisect.bisect_left(maxima, key)
+        if at == len(children):
+            at -= 1
+        replacement = self._insert(children[at], key, value)
+        updated_children = children[:at] + replacement + children[at + 1:]
+        if len(updated_children) <= self.fanout:
+            return [self._store_internal(updated_children)]
+        middle = len(updated_children) // 2
+        return [
+            self._store_internal(updated_children[:middle]),
+            self._store_internal(updated_children[middle:]),
+        ]
+
+    def append(self, value: str) -> bool:
+        """Append a new digest at the next sequence; exact earlier replay is idempotent."""
+        if self.kind != "ordered":
+            raise CatalogueIndexError("append is supported only by the ordered index")
+        _validate_ref(value)
+        return self.insert(self.root.count, value)
+
+    def _planned_root(self, key: int | str, value: str) -> NodeRef:
+        result = self._insert(self.root, key, value)
+        return result[0] if len(result) == 1 else self._store_internal(result)
+
+    def insert(self, key: int | str, value: str) -> bool:
+        """Insert one key/value pair; return False for an exact replay."""
+        if self.kind == "ordered":
+            if type(key) is not int or key < 0:
+                raise CatalogueIndexError("ordered index keys must be non-negative integer sequences")
+            if key > self.root.count:
+                raise CatalogueIndexError("ordered index append would create a sequence gap")
+            _validate_ref(value)
+        else:
+            if not isinstance(key, str):
+                raise CatalogueIndexError("membership index keys must be strings")
+            _validate_ref(key)
+            _validate_ref(value)
+            if key != value:
+                raise CatalogueIndexError("membership index key and value must be the same digest")
+        before = self.root.sha256
+        self.root = self._planned_root(key, value)
+        return self.root.sha256 != before
+
+    def get(self, key: int | str) -> str | None:
+        ref = self.root
+        while True:
+            node = self._load(ref)
+            if node["leaf"]:
+                entries = node["entries"]
+                keys = entries if self.kind == "membership" else [item[0] for item in entries]
+                at = bisect.bisect_left(keys, key)
+                if at < len(keys) and keys[at] == key:
+                    return entries[at] if self.kind == "membership" else entries[at][1]
+                return None
+            children = [
+                NodeRef(item["sha256"], item["min"], item["max"], item["count"])
+                for item in node["children"]
+            ]
+            maxima = [child.maximum for child in children]
+            at = bisect.bisect_left(maxima, key)
+            if at == len(children) or key < children[at].minimum:
+                return None
+            ref = children[at]
+
+    def iter_items(self) -> Iterator[tuple[int | str, str]]:
+        """Stream all leaf entries in key order without repeated root lookups."""
+        pending = [self.root]
+        while pending:
+            ref = pending.pop()
+            node = self._load(ref)
+            if node["leaf"]:
+                if self.kind == "membership":
+                    for digest in node["entries"]:
+                        yield digest, digest
+                else:
+                    for key, value in node["entries"]:
+                        yield key, value
+            else:
+                children = [
+                    NodeRef(item["sha256"], item["min"], item["max"], item["count"])
+                    for item in node["children"]
+                ]
+                pending.extend(reversed(children))
+
+    def page(self, start: int, limit: int) -> list[tuple[int | str, str]]:
+        """Read a bounded page from the ordered tree by zero-based ordinal."""
+        if self.kind != "ordered":
+            raise CatalogueIndexError("page reads are supported only by the ordered index")
+        if (
+            type(start) is not int
+            or start < 0
+            or type(limit) is not int
+            or limit < 1
+            or limit > MAX_PAGE_ENTRIES
+        ):
+            raise CatalogueIndexError("page start/limit are invalid or exceed the bounded page size")
+        result: list[tuple[int | str, str]] = []
+        self._collect(self.root, start, limit, result)
+        return result
+
+    def _collect(self, ref: NodeRef, skip: int, remaining: int, out: list[tuple[int | str, str]]) -> None:
+        if remaining <= 0 or skip >= ref.count:
+            return
+        node = self._load(ref)
+        if node["leaf"]:
+            for key, value in node["entries"][skip:skip + remaining]:
+                out.append((key, value))
+            return
+        for child_data in node["children"]:
+            child = NodeRef(child_data["sha256"], child_data["min"], child_data["max"], child_data["count"])
+            if skip >= child.count:
+                skip -= child.count
+                continue
+            take_before = len(out)
+            self._collect(child, skip, remaining, out)
+            added = len(out) - take_before
+            remaining -= added
+            skip = 0
+            if remaining <= 0:
+                return
+
+    @classmethod
+    def bulk_load(
+        cls,
+        kind: str,
+        items: Iterable[tuple[int | str, str]],
+        *,
+        leaf_capacity: int = 256,
+        fanout: int = 128,
+    ) -> "PersistentBPlusTree":
+        """Build a balanced tree from strictly increasing keys in linear time."""
+        tree = cls(kind, leaf_capacity=leaf_capacity, fanout=fanout)
+        leaves: list[NodeRef] = []
+        chunk: list[tuple[int | str, str]] = []
+        previous: int | str | None = None
+        seen = False
+        expected_sequence = 0
+        for key, value in items:
+            if kind == "ordered":
+                if type(key) is not int or key < 0:
+                    raise CatalogueIndexError("ordered index keys must be non-negative integer sequences")
+                if key != expected_sequence:
+                    raise CatalogueIndexError("ordered bulk-load sequences must be contiguous from zero")
+                expected_sequence += 1
+                _validate_ref(value)
+            else:
+                if not isinstance(key, str):
+                    raise CatalogueIndexError("membership index keys must be strings")
+                _validate_ref(key)
+                _validate_ref(value)
+                if key != value:
+                    raise CatalogueIndexError("membership index key and value must be the same digest")
+            if seen and key <= previous:
+                raise CatalogueIndexError("bulk-load keys must be strictly increasing and unique")
+            seen = True
+            previous = key
+            chunk.append((key, value))
+            if len(chunk) == leaf_capacity:
+                leaves.append(tree._store_leaf(chunk))
+                chunk = []
+        if chunk or not leaves:
+            leaves.append(tree._store_leaf(chunk))
+
+        level = leaves
+        while len(level) > 1:
+            next_level: list[NodeRef] = []
+            group_count = (len(level) + fanout - 1) // fanout
+            base_size, remainder = divmod(len(level), group_count)
+            offset = 0
+            for group_index in range(group_count):
+                group_size = base_size + (1 if group_index < remainder else 0)
+                next_level.append(tree._store_internal(level[offset:offset + group_size]))
+                offset += group_size
+            level = next_level
+        tree.root = level[0]
+        return tree
+
+    @property
+    def height(self) -> int:
+        height = 0
+        ref = self.root
+        while True:
+            node = self._load(ref)
+            if node["leaf"]:
+                return height
+            first = node["children"][0]
+            ref = NodeRef(first["sha256"], first["min"], first["max"], first["count"])
+            height += 1
+
+    def validate(self, root_sha: str | None = None) -> NodeRef:
+        """Verify hashes, node envelopes, ordering, ranges, fanout, and counts."""
+        root_hash = self.root.sha256 if root_sha is None else root_sha
+        root_ref = self.refs.get(root_hash)
+        if root_ref is None:
+            raise CatalogueIndexError("requested index root is missing")
+
+        def visit(ref: NodeRef, *, is_root: bool) -> NodeRef:
+            node = self._load(ref)
+            if node["leaf"]:
+                entries = node.get("entries")
+                if not isinstance(entries, list) or len(entries) > self.leaf_capacity:
+                    raise CatalogueIndexError("index leaf entry count is invalid")
+                previous: int | str | None = None
+                for item in entries:
+                    if self.kind == "ordered":
+                        if not isinstance(item, list) or len(item) != 2:
+                            raise CatalogueIndexError("ordered index leaf entry is malformed")
+                        key, value = item
+                        if type(key) is not int or key < 0:
+                            raise CatalogueIndexError("ordered leaf key is invalid")
+                        _validate_ref(value)
+                    else:
+                        key = item
+                        _validate_ref(key)
+                    if previous is not None and key <= previous:
+                        raise CatalogueIndexError("index leaf keys are not strictly ordered")
+                    if self.kind == "ordered" and previous is not None and key != previous + 1:
+                        raise CatalogueIndexError("ordered leaf sequences are not contiguous")
+                    previous = key
+                if entries:
+                    if self.kind == "membership":
+                        minimum, maximum = entries[0], entries[-1]
+                    else:
+                        minimum, maximum = entries[0][0], entries[-1][0]
+                else:
+                    if not is_root:
+                        raise CatalogueIndexError("non-root index leaf is empty")
+                    minimum = maximum = 0 if self.kind == "ordered" else ""
+                actual = NodeRef(ref.sha256, minimum, maximum, len(entries))
+            else:
+                children_json = node.get("children")
+                if not isinstance(children_json, list) or len(children_json) > self.fanout:
+                    raise CatalogueIndexError("index internal fanout is invalid")
+                if is_root and len(children_json) < 2:
+                    raise CatalogueIndexError("index root must have at least two children")
+                children: list[NodeRef] = []
+                total = 0
+                for item in children_json:
+                    if not isinstance(item, dict) or set(item) != {"count", "max", "min", "sha256"}:
+                        raise CatalogueIndexError("index child descriptor is malformed")
+                    child = NodeRef(item.get("sha256"), item.get("min"), item.get("max"), item.get("count"))
+                    if (
+                        not isinstance(child.sha256, str)
+                        or not SHA256_REF_RE.fullmatch(child.sha256)
+                        or type(child.count) is not int
+                        or child.count < 1
+                    ):
+                        raise CatalogueIndexError("index child identity/count is invalid")
+                    if self.kind == "ordered":
+                        if (
+                            type(child.minimum) is not int
+                            or type(child.maximum) is not int
+                            or child.minimum < 0
+                            or child.maximum < child.minimum
+                        ):
+                            raise CatalogueIndexError("ordered child range is invalid")
+                    elif (
+                        not isinstance(child.minimum, str)
+                        or not isinstance(child.maximum, str)
+                        or not SHA256_REF_RE.fullmatch(child.minimum)
+                        or not SHA256_REF_RE.fullmatch(child.maximum)
+                        or child.minimum > child.maximum
+                    ):
+                        raise CatalogueIndexError("membership child range is invalid")
+                    actual_child = visit(child, is_root=False)
+                    if actual_child != child:
+                        raise CatalogueIndexError("index child descriptor disagrees with its immutable node")
+                    if children:
+                        previous_child = children[-1]
+                        if self.kind == "ordered":
+                            if previous_child.maximum + 1 != child.minimum:
+                                raise CatalogueIndexError("ordered child ranges are not contiguous")
+                        elif previous_child.maximum >= child.minimum:
+                            raise CatalogueIndexError("membership child ranges overlap")
+                    children.append(child)
+                    total += child.count
+                if not children:
+                    raise CatalogueIndexError("index internal node has no children")
+                actual = NodeRef(ref.sha256, children[0].minimum, children[-1].maximum, total)
+            if actual != ref:
+                raise CatalogueIndexError("index node descriptor count/range mismatch")
+            return actual
+
+        return visit(root_ref, is_root=True)
+
+    def reachable_node_hashes(self, roots: Sequence[str] | None = None) -> set[str]:
+        """Return hashes reachable from current or explicitly retained historical roots."""
+        pending = [self.root.sha256] if roots is None else list(roots)
+        reachable: set[str] = set()
+        while pending:
+            sha = pending.pop()
+            if sha in reachable:
+                continue
+            raw = self.nodes.get(sha)
+            if raw is None or _digest(raw) != sha:
+                raise CatalogueIndexError("historical root references a missing or corrupt node")
+            reachable.add(sha)
+            node = json.loads(raw.decode("utf-8"))
+            if node.get("leaf") is False:
+                pending.extend(item["sha256"] for item in node.get("children", []))
+        return reachable
+
+
+class CatalogueIndexPair:
+    """Pair the ordered stream and unique membership index as one draft update.
+
+    The wrapper plans both immutable paths before publishing either new root,
+    mirroring the all-or-nothing catalogue/event commit boundary.
+    """
+
+    def __init__(self, ordered: PersistentBPlusTree, membership: PersistentBPlusTree) -> None:
+        if ordered.kind != "ordered" or membership.kind != "membership":
+            raise CatalogueIndexError("catalogue index requires ordered and membership trees")
+        if (
+            ordered.leaf_capacity != membership.leaf_capacity
+            or ordered.fanout != membership.fanout
+        ):
+            raise CatalogueIndexError("paired catalogue trees must use identical node bounds")
+        if ordered.root.count != membership.root.count:
+            raise CatalogueIndexError("ordered and membership indexes have different entry counts")
+        self.ordered = ordered
+        self.membership = membership
+
+    def append(self, digest: str) -> bool:
+        _validate_ref(digest)
+        if self.membership.get(digest) is not None:
+            return False
+
+        self.ordered._begin_transaction()
+        self.membership._begin_transaction()
+        try:
+            sequence = self.ordered.root.count
+            ordered_root = self.ordered._planned_root(sequence, digest)
+            membership_root = self.membership._planned_root(digest, digest)
+        except Exception:
+            self.ordered._rollback_transaction()
+            self.membership._rollback_transaction()
+            raise
+        finally:
+            self.ordered._finish_transaction()
+            self.membership._finish_transaction()
+
+        self.ordered.root = ordered_root
+        self.membership.root = membership_root
+        return True
+
+    def validate(self) -> int:
+        """Verify both roots and prove every ordered digest has one membership entry."""
+        ordered_count = self.ordered.validate().count
+        membership_count = self.membership.validate().count
+        if ordered_count != membership_count:
+            raise CatalogueIndexError("ordered and membership index counts disagree")
+        membership_digests = {digest for digest, _value in self.membership.iter_items()}
+        if len(membership_digests) != membership_count:
+            raise CatalogueIndexError("membership index contains duplicate digest keys")
+        expected_sequence = 0
+        for sequence, digest in self.ordered.iter_items():
+            if sequence != expected_sequence:
+                raise CatalogueIndexError("ordered index sequence is not contiguous")
+            if digest not in membership_digests:
+                raise CatalogueIndexError("ordered entry is missing from the membership index")
+            membership_digests.remove(digest)
+            expected_sequence += 1
+        if membership_digests:
+            raise CatalogueIndexError("membership index contains entries absent from the ordered index")
+        return ordered_count
+
+    def root_descriptor(self) -> bytes:
+        root = canonical_json_bytes(
+            {
+                "format": FORMAT_ROOT,
+                "fanout": self.ordered.fanout,
+                "leaf_capacity": self.ordered.leaf_capacity,
+                "membership_key": "object-sha256-ascending-v1",
+                "membership_root": self.membership.root.as_json(),
+                "max_page_entries": MAX_PAGE_ENTRIES,
+                "ordering": "append-sequence-ascending-v1",
+                "ordered_root": self.ordered.root.as_json(),
+                "record_count": self.ordered.root.count,
+                "schema_version": 2,
+            }
+        )
+        if len(root) > MAX_BLOB_BYTES:
+            raise CatalogueIndexError("catalogue root descriptor exceeds the Git blob size limit")
+        return root
+
+
+def build_catalogue_indexes(
+    digests: Sequence[str],
+    *,
+    leaf_capacity: int = 256,
+    fanout: int = 128,
+) -> tuple[PersistentBPlusTree, PersistentBPlusTree, bytes]:
+    """Build the append-order and uniqueness indexes for synthetic SHA refs."""
+    if not isinstance(digests, Sequence):
+        raise CatalogueIndexError("digests must be a finite sequence")
+    if any(not isinstance(item, str) or not SHA256_REF_RE.fullmatch(item) for item in digests):
+        raise CatalogueIndexError("catalogue contains an invalid object SHA-256 reference")
+    if len(set(digests)) != len(digests):
+        raise CatalogueIndexError("catalogue contains duplicate object SHA-256 references")
+
+    ordered = PersistentBPlusTree.bulk_load(
+        "ordered",
+        ((sequence, digest) for sequence, digest in enumerate(digests)),
+        leaf_capacity=leaf_capacity,
+        fanout=fanout,
+    )
+    membership = PersistentBPlusTree.bulk_load(
+        "membership",
+        ((digest, digest) for digest in sorted(digests)),
+        leaf_capacity=leaf_capacity,
+        fanout=fanout,
+    )
+    index = CatalogueIndexPair(ordered, membership)
+    return ordered, membership, index.root_descriptor()
+
+
+def encode_cursor(commit_sha: str, root_sha: str, next_sequence: int) -> str:
+    if not isinstance(commit_sha, str) or not GIT_SHA_RE.fullmatch(commit_sha):
+        raise CatalogueIndexError("cursor commit SHA is invalid")
+    if not isinstance(root_sha, str) or not SHA256_REF_RE.fullmatch(root_sha):
+        raise CatalogueIndexError("cursor root SHA is invalid")
+    if type(next_sequence) is not int or next_sequence < 0:
+        raise CatalogueIndexError("cursor sequence is invalid")
+    payload = canonical_json_bytes(
+        {
+            "format": FORMAT_CURSOR,
+            "memory_commit_sha": commit_sha,
+            "next_sequence": next_sequence,
+            "root_sha256": root_sha,
+            "schema_version": 2,
+        }
+    )
+    return base64.urlsafe_b64encode(payload).decode("ascii").rstrip("=")
+
+
+def decode_cursor(token: str, *, expected_commit_sha: str, expected_root_sha: str) -> int:
+    if not isinstance(expected_commit_sha, str) or not GIT_SHA_RE.fullmatch(expected_commit_sha):
+        raise CatalogueIndexError("expected cursor commit SHA is invalid")
+    if not isinstance(expected_root_sha, str) or not SHA256_REF_RE.fullmatch(expected_root_sha):
+        raise CatalogueIndexError("expected cursor root SHA is invalid")
+    if not isinstance(token, str) or not token:
+        raise CatalogueIndexError("cursor token is empty")
+    def reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        result: dict[str, Any] = {}
+        for key, value in pairs:
+            if key in result:
+                raise ValueError("duplicate cursor key")
+            result[key] = value
+        return result
+
+    try:
+        padding = "=" * (-len(token) % 4)
+        raw = base64.b64decode(token + padding, altchars=b"-_", validate=True)
+        value = json.loads(raw.decode("utf-8"), object_pairs_hook=reject_duplicate_keys)
+    except (ValueError, UnicodeDecodeError, json.JSONDecodeError):
+        raise CatalogueIndexError("cursor token is malformed") from None
+
+    # Require one canonical base64url representation and canonical UTF-8 JSON.
+    # This prevents alternate encodings and hidden extension fields in cursors.
+    if (
+        base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=") != token
+        or not isinstance(value, dict)
+        or canonical_json_bytes(value) != raw
+        or set(value) != {
+            "format",
+            "memory_commit_sha",
+            "next_sequence",
+            "root_sha256",
+            "schema_version",
+        }
+        or value.get("format") != FORMAT_CURSOR
+        or value.get("schema_version") != 2
+        or value.get("memory_commit_sha") != expected_commit_sha
+        or value.get("root_sha256") != expected_root_sha
+        or type(value.get("next_sequence")) is not int
+        or value["next_sequence"] < 0
+    ):
+        raise CatalogueIndexError("cursor does not belong to the exact memory commit and index root")
+    return value["next_sequence"]
+
+
+INDEX_NODE_PATH_PREFIX = "memory/v1/catalogue/index/sha256/"
+
+
+def _strict_json_object(raw: bytes, label: str) -> dict[str, Any]:
+    def reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        result: dict[str, Any] = {}
+        for key, value in pairs:
+            if key in result:
+                raise ValueError("duplicate JSON key")
+            result[key] = value
+        return result
+
+    try:
+        value = json.loads(raw.decode("utf-8", errors="strict"), object_pairs_hook=reject_duplicate_keys)
+    except (UnicodeDecodeError, json.JSONDecodeError, ValueError):
+        raise CatalogueIndexError(f"{label} is not valid unambiguous UTF-8 JSON") from None
+    if not isinstance(value, dict) or canonical_json_bytes(value) != raw:
+        raise CatalogueIndexError(f"{label} is not a canonical JSON object")
+    return value
+
+
+class CatalogueIndexReadPort:
+    """Structural protocol for an exact-commit, read-only GitDataPort."""
+
+    def read_file(self, commit_sha: str, path: str) -> bytes | None:
+        raise NotImplementedError
+
+
+class PersistentCatalogueIndexReader:
+    """Read bounded v2 catalogue pages from one immutable Git commit.
+
+    The root descriptor is supplied from the catalogue already read at
+    commit_sha. Each requested tree node is fetched by its content digest from
+    the same commit. Page reads do not load preceding payload objects or
+    materialize the complete index.
+    """
+
+    def __init__(self, port: CatalogueIndexReadPort, commit_sha: str, root_bytes: bytes) -> None:
+        if not isinstance(commit_sha, str) or not GIT_SHA_RE.fullmatch(commit_sha):
+            raise CatalogueIndexError("memory commit SHA is invalid")
+        if not isinstance(root_bytes, bytes) or not root_bytes or len(root_bytes) > MAX_BLOB_BYTES:
+            raise CatalogueIndexError("catalogue index root is empty or exceeds the Git blob size limit")
+        root = _strict_json_object(root_bytes, "catalogue index root")
+        required = {
+            "fanout",
+            "format",
+            "leaf_capacity",
+            "membership_key",
+            "membership_root",
+            "max_page_entries",
+            "ordering",
+            "ordered_root",
+            "record_count",
+            "schema_version",
+        }
+        if (
+            set(root) != required
+            or root.get("format") != FORMAT_ROOT
+            or type(root.get("schema_version")) is not int
+            or root.get("schema_version") != 2
+            or type(root.get("fanout")) is not int
+            or root["fanout"] < 2
+            or type(root.get("leaf_capacity")) is not int
+            or root["leaf_capacity"] < 2
+            or type(root.get("max_page_entries")) is not int
+            or not 1 <= root["max_page_entries"] <= MAX_PAGE_ENTRIES
+            or type(root.get("record_count")) is not int
+            or root["record_count"] < 0
+            or root.get("membership_key") != "object-sha256-ascending-v1"
+            or root.get("ordering") != "append-sequence-ascending-v1"
+        ):
+            raise CatalogueIndexError("catalogue index root descriptor is malformed")
+        self.port = port
+        self.commit_sha = commit_sha
+        self.root_bytes = root_bytes
+        self.root_sha = _digest(root_bytes)
+        self.fanout = root["fanout"]
+        self.leaf_capacity = root["leaf_capacity"]
+        self.max_page_entries = root["max_page_entries"]
+        self.record_count = root["record_count"]
+        self.ordered_root = self._parse_ref(root["ordered_root"], "ordered root")
+        self.membership_root = self._parse_ref(root["membership_root"], "membership root")
+        if self.ordered_root.count != self.record_count or self.membership_root.count != self.record_count:
+            raise CatalogueIndexError("catalogue index root counts disagree")
+        if self.record_count:
+            if (
+                type(self.ordered_root.minimum) is not int
+                or type(self.ordered_root.maximum) is not int
+                or self.ordered_root.minimum != 0
+                or self.ordered_root.maximum != self.record_count - 1
+            ):
+                raise CatalogueIndexError("ordered root range disagrees with its record count")
+            _validate_ref(self.membership_root.minimum)
+            _validate_ref(self.membership_root.maximum)
+            if self.membership_root.minimum > self.membership_root.maximum:
+                raise CatalogueIndexError("membership root range is invalid")
+        else:
+            if (self.ordered_root.minimum, self.ordered_root.maximum) != (0, 0):
+                raise CatalogueIndexError("empty ordered root range is invalid")
+            if (self.membership_root.minimum, self.membership_root.maximum) != ("", ""):
+                raise CatalogueIndexError("empty membership root range is invalid")
+
+    @staticmethod
+    def _parse_ref(value: Any, label: str) -> NodeRef:
+        if not isinstance(value, dict) or set(value) != {"count", "max", "min", "sha256"}:
+            raise CatalogueIndexError(f"{label} descriptor is malformed")
+        ref = NodeRef(value["sha256"], value["min"], value["max"], value["count"])
+        if (
+            not isinstance(ref.sha256, str)
+            or not SHA256_REF_RE.fullmatch(ref.sha256)
+            or type(ref.count) is not int
+            or ref.count < 0
+        ):
+            raise CatalogueIndexError(f"{label} identity/count is invalid")
+        return ref
+
+    def _read_node(self, ref: NodeRef, kind: str, *, is_root: bool = False) -> dict[str, Any]:
+        if kind not in {"ordered", "membership"}:
+            raise CatalogueIndexError("requested catalogue index kind is invalid")
+        hex_digest = ref.sha256.split(":", 1)[1]
+        path = f"{INDEX_NODE_PATH_PREFIX}{hex_digest}.json"
+        if not path.startswith(INDEX_NODE_PATH_PREFIX) or ".." in path.split("/"):
+            raise CatalogueIndexError("index node path escaped the fixed index prefix")
+        raw = self.port.read_file(self.commit_sha, path)
+        if not isinstance(raw, bytes) or not raw or len(raw) > MAX_BLOB_BYTES:
+            raise CatalogueIndexError("referenced index node is missing or exceeds the Git blob limit")
+        if _digest(raw) != ref.sha256:
+            raise CatalogueIndexError("referenced index node digest verification failed")
+        node = _strict_json_object(raw, "catalogue index node")
+        leaf = node.get("leaf")
+        expected_fields = {
+            "entries" if leaf is True else "children",
+            "format",
+            "kind",
+            "leaf",
+            "schema_version",
+        }
+        if (
+            set(node) != expected_fields
+            or node.get("format") != FORMAT_NODE
+            or type(node.get("schema_version")) is not int
+            or node.get("schema_version") != 2
+            or node.get("kind") != kind
+            or type(leaf) is not bool
+        ):
+            raise CatalogueIndexError("index node envelope is malformed")
+
+        if leaf:
+            entries = node["entries"]
+            if not isinstance(entries, list) or len(entries) > self.leaf_capacity:
+                raise CatalogueIndexError("index leaf entry count is invalid")
+            previous: int | str | None = None
+            for item in entries:
+                if kind == "ordered":
+                    if not isinstance(item, list) or len(item) != 2:
+                        raise CatalogueIndexError("ordered leaf entry is malformed")
+                    key, value = item
+                    if type(key) is not int or key < 0:
+                        raise CatalogueIndexError("ordered leaf sequence is invalid")
+                    _validate_ref(value)
+                else:
+                    key = item
+                    _validate_ref(key)
+                if previous is not None and key <= previous:
+                    raise CatalogueIndexError("index leaf keys are not strictly ordered")
+                if kind == "ordered" and previous is not None and key != previous + 1:
+                    raise CatalogueIndexError("ordered leaf sequence is not contiguous")
+                previous = key
+            if entries:
+                minimum, maximum = (
+                    (entries[0], entries[-1])
+                    if kind == "membership"
+                    else (entries[0][0], entries[-1][0])
+                )
+            else:
+                if not is_root:
+                    raise CatalogueIndexError("non-root index leaf is empty")
+                minimum, maximum = ((0, 0) if kind == "ordered" else ("", ""))
+            actual = NodeRef(ref.sha256, minimum, maximum, len(entries))
+        else:
+            children = node["children"]
+            if not isinstance(children, list) or not 2 <= len(children) <= self.fanout:
+                raise CatalogueIndexError("index internal node fanout is invalid")
+            child_refs = [self._parse_ref(child, "child") for child in children]
+            total = 0
+            for child in child_refs:
+                if child.count < 1:
+                    raise CatalogueIndexError("index child count must be positive")
+                if kind == "ordered":
+                    if (
+                        type(child.minimum) is not int
+                        or type(child.maximum) is not int
+                        or child.minimum < 0
+                        or child.maximum < child.minimum
+                    ):
+                        raise CatalogueIndexError("ordered child range descriptor is invalid")
+                elif (
+                    not isinstance(child.minimum, str)
+                    or not isinstance(child.maximum, str)
+                    or not SHA256_REF_RE.fullmatch(child.minimum)
+                    or not SHA256_REF_RE.fullmatch(child.maximum)
+                    or child.minimum > child.maximum
+                ):
+                    raise CatalogueIndexError("membership child range descriptor is invalid")
+            for previous, child in zip(child_refs, child_refs[1:]):
+                if kind == "ordered":
+                    if (
+                        type(previous.minimum) is not int
+                        or type(previous.maximum) is not int
+                        or type(child.minimum) is not int
+                        or type(child.maximum) is not int
+                        or previous.maximum + 1 != child.minimum
+                    ):
+                        raise CatalogueIndexError("ordered child ranges are invalid or non-contiguous")
+                elif (
+                    not isinstance(previous.minimum, str)
+                    or not isinstance(previous.maximum, str)
+                    or not isinstance(child.minimum, str)
+                    or not isinstance(child.maximum, str)
+                    or not SHA256_REF_RE.fullmatch(previous.minimum)
+                    or not SHA256_REF_RE.fullmatch(previous.maximum)
+                    or not SHA256_REF_RE.fullmatch(child.minimum)
+                    or not SHA256_REF_RE.fullmatch(child.maximum)
+                    or previous.maximum >= child.minimum
+                ):
+                    raise CatalogueIndexError("membership child ranges are invalid or overlapping")
+            for child in child_refs:
+                total += child.count
+            actual = NodeRef(ref.sha256, child_refs[0].minimum, child_refs[-1].maximum, total)
+        if actual != ref:
+            raise CatalogueIndexError("index node count/range disagrees with its parent descriptor")
+        return node
+
+    def page(self, start: int, limit: int) -> list[tuple[int, str]]:
+        """Read at most limit ordered references from this exact commit."""
+        if (
+            type(start) is not int
+            or start < 0
+            or type(limit) is not int
+            or not 1 <= limit <= self.max_page_entries
+        ):
+            raise CatalogueIndexError("catalogue page bounds are invalid")
+        if start > self.record_count:
+            raise CatalogueIndexError("catalogue page start exceeds the record count")
+        if start == self.record_count:
+            return []
+        out: list[tuple[int, str]] = []
+        self._collect_page(self.ordered_root, start, limit, out, is_root=True)
+        return out
+
+    def _collect_page(
+        self,
+        ref: NodeRef,
+        skip: int,
+        remaining: int,
+        out: list[tuple[int, str]],
+        *,
+        is_root: bool = False,
+    ) -> None:
+        if remaining <= 0 or skip >= ref.count:
+            return
+        node = self._read_node(ref, "ordered", is_root=is_root)
+        if node["leaf"]:
+            for sequence, digest in node["entries"][skip:skip + remaining]:
+                out.append((sequence, digest))
+            return
+        for child in node["children"]:
+            child_ref = self._parse_ref(child, "child")
+            if skip >= child_ref.count:
+                skip -= child_ref.count
+                continue
+            before = len(out)
+            self._collect_page(child_ref, skip, remaining, out)
+            remaining -= len(out) - before
+            skip = 0
+            if remaining <= 0:
+                return
+
+    def contains(self, digest: str) -> bool:
+        """Check membership by following one root-to-leaf path at the pinned commit."""
+        _validate_ref(digest)
+        ref = self.membership_root
+        is_root = True
+        while True:
+            node = self._read_node(ref, "membership", is_root=is_root)
+            if node["leaf"]:
+                keys = node["entries"]
+                at = bisect.bisect_left(keys, digest)
+                return at < len(keys) and keys[at] == digest
+            child_refs = [self._parse_ref(child, "child") for child in node["children"]]
+            maxima = [child.maximum for child in child_refs]
+            at = bisect.bisect_left(maxima, digest)
+            if at == len(child_refs) or digest < child_refs[at].minimum:
+                return False
+            ref = child_refs[at]
+            is_root = False
+
+    def cursor(self, next_sequence: int) -> str:
+        """Create a continuation token pinned to this exact commit and root descriptor."""
+        if type(next_sequence) is not int or not 0 <= next_sequence <= self.record_count:
+            raise CatalogueIndexError("cursor sequence is outside the catalogue record count")
+        return encode_cursor(self.commit_sha, self.root_sha, next_sequence)
+
+    def page_from_cursor(self, token: str, limit: int) -> dict[str, Any]:
+        """Read one page and return a cursor for the same exact memory snapshot."""
+        start = decode_cursor(
+            token,
+            expected_commit_sha=self.commit_sha,
+            expected_root_sha=self.root_sha,
+        )
+        items = self.page(start, limit)
+        next_sequence = start + len(items)
+        next_token = self.cursor(next_sequence) if next_sequence < self.record_count else None
+        return {"items": items, "next_cursor": next_token}
