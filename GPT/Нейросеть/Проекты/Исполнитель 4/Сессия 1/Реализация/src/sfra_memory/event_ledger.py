@@ -79,6 +79,76 @@ def _strict_json_object(raw: bytes, label: str) -> dict[str, Any]:
     return value
 
 
+
+
+
+def _validated_event_record(raw: bytes) -> dict[str, Any]:
+    """Validate the strict canonical v1 event envelope shared by planner and auditor."""
+    if not isinstance(raw, bytes) or not raw or len(raw) > MAX_BLOB_BYTES:
+        raise EventLedgerIndexError("event JSON must be non-empty and within the Git blob size limit")
+    event = _strict_json_object(raw, "event record")
+    required_fields = {
+        "actor",
+        "created_at",
+        "event_id",
+        "event_type",
+        "format",
+        "metadata",
+        "payload_sha256",
+        "previous_event_sha256",
+        "schema_version",
+        "sequence",
+        "target",
+    }
+    if (
+        set(event) != required_fields
+        or event.get("format") != "sfra.memory.event.v1"
+        or type(event.get("schema_version")) is not int
+        or event["schema_version"] != 1
+        or not isinstance(event.get("event_type"), str)
+        or not event["event_type"]
+        or not isinstance(event.get("created_at"), str)
+        or not event["created_at"]
+        or not isinstance(event.get("metadata"), dict)
+    ):
+        raise EventLedgerIndexError("event record does not match the strict v1 event envelope")
+    try:
+        created_at = datetime.fromisoformat(event["created_at"].replace("Z", "+00:00"))
+    except ValueError:
+        raise EventLedgerIndexError("event created_at must be a timezone-aware ISO-8601 timestamp") from None
+    if created_at.tzinfo is None or created_at.utcoffset() is None:
+        raise EventLedgerIndexError("event created_at must be a timezone-aware ISO-8601 timestamp")
+
+    event_id_key(event.get("event_id"))
+    payload_sha = event.get("payload_sha256")
+    if not isinstance(payload_sha, str) or not SHA256_REF_RE.fullmatch(payload_sha):
+        raise EventLedgerIndexError("event payload SHA-256 is invalid")
+    actor = event.get("actor")
+    target = event.get("target")
+    if (
+        not isinstance(actor, dict)
+        or set(actor) != {"actor_id", "actor_type"}
+        or actor.get("actor_type") not in {"user", "assistant", "system", "tool"}
+        or not isinstance(actor.get("actor_id"), str)
+        or not actor["actor_id"]
+        or not isinstance(target, dict)
+        or set(target) != {"target_id", "target_type"}
+        or not isinstance(target.get("target_type"), str)
+        or not target["target_type"]
+        or not isinstance(target.get("target_id"), str)
+        or not target["target_id"]
+    ):
+        raise EventLedgerIndexError("event actor or target identity is malformed")
+    if type(event.get("sequence")) is not int or event["sequence"] < 1:
+        raise EventLedgerIndexError("event sequence must be a positive integer")
+    previous = event.get("previous_event_sha256")
+    if previous is not None and (
+        not isinstance(previous, str) or not SHA256_REF_RE.fullmatch(previous)
+    ):
+        raise EventLedgerIndexError("event previous-event digest is invalid")
+    return event
+
+
 def event_id_key(event_id: str) -> str:
     """Return an opaque, domain-separated SHA-256 key for a stable event ID."""
     if not isinstance(event_id, str) or not EVENT_ID_RE.fullmatch(event_id):
@@ -491,69 +561,16 @@ def prepare_event_ledger_commit(
         raise EventLedgerIndexError("event-ledger pair is not pinned to the exact expected commit")
     if pair.root_sha is None or content_digest(pair.root_descriptor()) != pair.root_sha:
         raise EventLedgerIndexError("event-ledger pair contains unpersisted draft roots; reload the exact commit")
-    if not isinstance(event_bytes, bytes) or not event_bytes or len(event_bytes) > MAX_BLOB_BYTES:
-        raise EventLedgerIndexError("event JSON must be non-empty and within the Git blob size limit")
-    event = _strict_json_object(event_bytes, "event record")
-    required_fields = {
-        "actor",
-        "created_at",
-        "event_id",
-        "event_type",
-        "format",
-        "metadata",
-        "payload_sha256",
-        "previous_event_sha256",
-        "schema_version",
-        "sequence",
-        "target",
-    }
-    if (
-        set(event) != required_fields
-        or event.get("format") != "sfra.memory.event.v1"
-        or type(event.get("schema_version")) is not int
-        or event["schema_version"] != 1
-        or not isinstance(event.get("event_type"), str)
-        or not event["event_type"]
-        or not isinstance(event.get("created_at"), str)
-        or not event["created_at"]
-        or not isinstance(event.get("metadata"), dict)
-    ):
-        raise EventLedgerIndexError("event record does not match the strict v1 event envelope")
-    try:
-        created_at = datetime.fromisoformat(event["created_at"].replace("Z", "+00:00"))
-    except ValueError:
-        raise EventLedgerIndexError("event created_at must be a timezone-aware ISO-8601 timestamp") from None
-    if created_at.tzinfo is None or created_at.utcoffset() is None:
-        raise EventLedgerIndexError("event created_at must be a timezone-aware ISO-8601 timestamp")
-
-    event_id = event.get("event_id")
+    event = _validated_event_record(event_bytes)
+    event_id = event["event_id"]
     id_key = event_id_key(event_id)
     event_sha = content_digest(event_bytes)
-    payload_sha = event.get("payload_sha256")
-    if not isinstance(payload_sha, str) or not SHA256_REF_RE.fullmatch(payload_sha):
-        raise EventLedgerIndexError("event payload SHA-256 is invalid")
+    payload_sha = event["payload_sha256"]
     if not isinstance(payload_object_bytes, bytes) or not payload_object_bytes:
         raise EventLedgerIndexError("event payload object must be non-empty canonical JSON")
     _strict_json_object(payload_object_bytes, "event payload object")
     if content_digest(payload_object_bytes) != payload_sha:
         raise EventLedgerIndexError("event payload object does not match its SHA-256 reference")
-
-    actor = event.get("actor")
-    target = event.get("target")
-    if (
-        not isinstance(actor, dict)
-        or set(actor) != {"actor_id", "actor_type"}
-        or actor.get("actor_type") not in {"user", "assistant", "system", "tool"}
-        or not isinstance(actor.get("actor_id"), str)
-        or not actor["actor_id"]
-        or not isinstance(target, dict)
-        or set(target) != {"target_id", "target_type"}
-        or not isinstance(target.get("target_type"), str)
-        or not target["target_type"]
-        or not isinstance(target.get("target_id"), str)
-        or not target["target_id"]
-    ):
-        raise EventLedgerIndexError("event actor or target identity is malformed")
 
     prior_digest = pair.event_ids.get(id_key)
     if prior_digest is not None:
