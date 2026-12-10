@@ -28,6 +28,7 @@ from jsonschema import Draft202012Validator, FormatChecker, SchemaError, Validat
 
 from .canonical import canonical_json_bytes, content_digest
 from .facet_engine import FacetValidationError, validate_taxonomy
+from .github_gitdata import MEMORY_ROOT
 from .catalogue_index import (
     CatalogueIndexError,
     CatalogueIndexReadPort,
