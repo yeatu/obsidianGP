@@ -434,3 +434,17 @@ def test_sidecar_head_is_bound_to_exact_event_ledger_root_and_count() -> None:
             expected_event_count=24,
             expected_event_ledger_root_sha256=event_root_sha,
         )
+
+    future_index = make_index()
+    future_index.append_assignment_event(
+        sequence=24,
+        event_sha256=sha(b"future-event"),
+        assignment_sha256=sha(b"future-assignment"),
+        assignment_id=sha(b"future-assignment-id"),
+    )
+    with pytest.raises(FacetAssignmentLineageError, match="tail is inconsistent"):
+        build_facet_assignment_lineage_head(
+            event_count=23,
+            event_ledger_root_sha256=event_root_sha,
+            lineage_root_bytes=future_index.root_descriptor(),
+        )
