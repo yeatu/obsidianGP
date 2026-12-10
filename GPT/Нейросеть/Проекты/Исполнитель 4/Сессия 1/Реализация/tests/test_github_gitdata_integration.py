@@ -271,6 +271,8 @@ def test_gitdata_tree_cache_is_bounded_to_four_exact_commits(monkeypatch):
         assert port.read_file(commit_sha, "memory/v1/absent.json") is None
     assert len(port._tree_cache) == 4
     assert f"{20:040x}" not in port._tree_cache
+    assert len(port._commit_tree_cache) == 4
+    assert f"{20:040x}" not in port._commit_tree_cache
 
 
 
@@ -730,11 +732,16 @@ def test_gitdata_read_file_streaming_avoids_full_path_index(monkeypatch):
     )
 
     assert port.read_file_streaming(commit_sha, path) == content
+    calls_after_first_read = len(fake.calls)
     assert port.read_file_streaming(
         commit_sha,
         "memory/v1/ledger/v2/event-records/sha256/ab/" + "d" * 62 + ".json",
     ) is None
+    # Commit->tree identity and each small immutable directory response are
+    # reused; the second lookup needs no additional HTTP requests.
+    assert len(fake.calls) == calls_after_first_read
     assert port._tree_cache == {}
+    assert port._commit_tree_cache == {commit_sha: fake.commits[commit_sha]["tree"]}
     assert port._tree_entry_cache_bytes <= 4 * 1024 * 1024
 
 def test_event_ledger_end_to_end_uses_real_gitdata_adapter_and_streaming_orphan_audit(monkeypatch):
