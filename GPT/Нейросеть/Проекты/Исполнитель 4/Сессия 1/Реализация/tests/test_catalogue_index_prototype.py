@@ -290,10 +290,12 @@ def test_cursor_rejects_duplicate_keys_noncanonical_json_padding_and_extensions(
             expected_root_sha=root_sha,
         )
 
+    padded_payload = dict(payload, next_sequence=1)
     canonical_json = json.dumps(
-        payload, sort_keys=True, separators=(",", ":")
+        padded_payload, sort_keys=True, separators=(",", ":")
     ).encode("utf-8")
     padded_token = base64.urlsafe_b64encode(canonical_json).decode("ascii")
+    assert padded_token.endswith("=")
     assert padded_token != encode_raw(canonical_json)
     with pytest.raises(CatalogueIndexError, match="exact memory commit"):
         decode_cursor(
