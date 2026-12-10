@@ -5,7 +5,7 @@ import json
 import pytest
 
 from sfra_memory.canonical import canonical_json_bytes, content_digest
-from sfra_memory.catalogue_index import CatalogueIndexError, CatalogueIndexReadPort, MAX_BLOB_BYTES, PersistentBPlusTree, encode_cursor
+from sfra_memory.catalogue_index import CatalogueIndexError, CatalogueIndexReadPort, MAX_BLOB_BYTES, MAX_PAGE_ENTRIES, PersistentBPlusTree, encode_cursor
 from sfra_memory.github_gitdata import BranchConflict, MEMORY_BRANCH
 from sfra_memory.event_ledger import (
     EVENT_LEDGER_FORMAT,
