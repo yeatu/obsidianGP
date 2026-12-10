@@ -3,7 +3,6 @@ import io
 import json
 from urllib.error import HTTPError
 from urllib.parse import urlparse
-from importlib.resources import files as resource_files
 
 import pytest
 
@@ -926,11 +925,33 @@ def test_memory_store_append_and_four_root_event_ledger_are_one_gitdata_commit(m
             "event_sha256": None,
             "previous_event_sha256": None,
         }),
-        (
-            f"{MEMORY_ROOT}schemas/interaction-record.schema.json"
-        ): resource_files("sfra_memory").joinpath(
-            "schemas", "interaction-record.schema.json"
-        ).read_bytes(),
+        f"{MEMORY_ROOT}schemas/interaction-record.schema.json": canonical_json_bytes({
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "type": "object",
+            "required": [
+                "format",
+                "schema_version",
+                "session_id",
+                "sequence",
+                "capture_mode",
+                "created_at",
+                "participants",
+                "entries",
+                "state",
+            ],
+            "properties": {
+                "format": {"const": "sfra.interaction-record.v1"},
+                "schema_version": {"const": 1},
+                "interaction_id": {"type": "string"},
+                "session_id": {"type": "string", "minLength": 1},
+                "sequence": {"type": "integer", "minimum": 1},
+                "capture_mode": {"enum": ["full_transcript"]},
+                "created_at": {"type": "string", "format": "date-time"},
+                "participants": {"type": "array", "minItems": 1},
+                "entries": {"type": "array", "minItems": 1},
+                "state": {"enum": ["open", "closed", "superseded", "archived"]},
+            },
+        }),
     }
     for family in families:
         ordered, membership, root_bytes = build_catalogue_indexes([])
