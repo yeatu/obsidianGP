@@ -7,7 +7,14 @@ import re
 from collections.abc import Mapping, Sequence
 from typing import Any
 
-from .canonical import content_digest, logical_record_id
+from .canonical import canonical_json_bytes, content_digest, logical_record_id
+from .catalogue_index import (
+    CatalogueIndexError,
+    MAX_PAGE_ENTRIES,
+    PersistentCatalogueIndexReader,
+    decode_cursor,
+    encode_cursor,
+)
 from .facet_engine import (
     FacetValidationError,
     filter_candidates_by_facets,
@@ -62,7 +69,12 @@ class MemoryReader:
             raise MemoryReadError(f"{label} must be a JSON object")
         return value
 
-    def _snapshot(self, commit_sha: str | None = None) -> tuple[str, dict[str, Any]]:
+    def _snapshot(
+        self,
+        commit_sha: str | None = None,
+        *,
+        allow_v2: bool = False,
+    ) -> tuple[str, dict[str, Any]]:
         head = commit_sha or self.port.branch_head(MEMORY_BRANCH)
         if not isinstance(head, str) or not _GIT_SHA_RE.fullmatch(head):
             raise MemoryReadError("memory commit identity is invalid")
@@ -72,7 +84,140 @@ class MemoryReader:
         catalogue = self._json_object(raw, "memory catalogue")
         if catalogue.get("branch") != MEMORY_BRANCH or catalogue.get("root") != "memory/v1":
             raise MemoryReadError("memory catalogue branch/root identity mismatch")
-        return head, catalogue
+        catalogue_format = catalogue.get("format")
+        schema_version = catalogue.get("schema_version")
+        if catalogue_format == "sfra.memory.catalogue.v1" and type(schema_version) is int and schema_version == 1:
+            return head, catalogue
+        if (
+            allow_v2
+            and catalogue_format == "sfra.memory.catalogue.v2"
+            and type(schema_version) is int
+            and schema_version == 2
+        ):
+            return head, catalogue
+        if catalogue_format == "sfra.memory.catalogue.v2":
+            raise MemoryReadError("v2 catalogue requires the bounded page API; legacy full-list reads are disabled")
+        raise MemoryReadError("memory catalogue format/version is unsupported or inconsistent")
+
+    def read_catalogue_page(
+        self,
+        family: str,
+        *,
+        cursor: str | None = None,
+        limit: int = 128,
+        commit_sha: str | None = None,
+    ) -> dict[str, Any]:
+        """Read a bounded reference page from one exact v1 or candidate v2 snapshot.
+
+        v1 keeps its existing flat-array contract and size ceilings. Candidate
+        v2 snapshots resolve one family root and read only the required
+        content-addressed B+ tree nodes. This page API does not switch the
+        existing record-family methods or authorize a live v2 migration.
+        """
+        families = {
+            "knowledge_records": _MAX_KNOWLEDGE_RECORDS,
+            "interaction_records": _MAX_INTERACTION_RECORDS,
+            "facet_assignments": _MAX_FACET_ASSIGNMENTS,
+            "computation_artifacts": _MAX_COMPUTATION_ARTIFACTS,
+        }
+        if family not in families:
+            raise MemoryReadError("catalogue page family is unsupported")
+        if type(limit) is not int or not 1 <= limit <= MAX_PAGE_ENTRIES:
+            raise MemoryReadError(f"catalogue page limit must be between 1 and {MAX_PAGE_ENTRIES}")
+        if cursor is not None and (not isinstance(cursor, str) or not cursor):
+            raise MemoryReadError("catalogue page cursor is invalid")
+
+        head, catalogue = self._snapshot(commit_sha, allow_v2=True)
+        catalogue_format = catalogue["format"]
+        if catalogue_format == "sfra.memory.catalogue.v1":
+            references = catalogue.get(family)
+            if not isinstance(references, list) or len(references) > families[family]:
+                raise MemoryReadError(f"v1 catalogue {family} is invalid or exceeds its legacy bound")
+            if any(not isinstance(item, str) or not _SHA256_RE.fullmatch(item) for item in references):
+                raise MemoryReadError(f"v1 catalogue {family} contains an invalid digest reference")
+            if len(set(references)) != len(references):
+                raise MemoryReadError(f"v1 catalogue {family} contains duplicate references")
+            root_sha = content_digest(canonical_json_bytes({
+                "family": family,
+                "format": "sfra.memory.catalogue-page.v1",
+                "references": references,
+            }))
+            try:
+                start = 0 if cursor is None else decode_cursor(
+                    cursor,
+                    expected_commit_sha=head,
+                    expected_root_sha=root_sha,
+                )
+            except CatalogueIndexError:
+                raise MemoryReadError("catalogue cursor is invalid for this exact v1 snapshot") from None
+            if start > len(references):
+                raise MemoryReadError("catalogue cursor position exceeds the v1 catalogue family size")
+            end = min(start + limit, len(references))
+            next_cursor = encode_cursor(head, root_sha, end) if end < len(references) else None
+            items = references[start:end]
+        else:
+            indexes = catalogue.get("catalogue_indexes")
+            if not isinstance(indexes, Mapping) or set(indexes) != set(families):
+                raise MemoryReadError("v2 catalogue index root map is missing or malformed")
+            pointer = indexes.get(family)
+            if not isinstance(pointer, Mapping) or set(pointer) != {"count", "path", "sha256"}:
+                raise MemoryReadError("v2 catalogue family root pointer is malformed")
+            root_digest = pointer.get("sha256")
+            count = pointer.get("count")
+            root_path = pointer.get("path")
+            if (
+                not isinstance(root_digest, str)
+                or not _SHA256_RE.fullmatch(root_digest)
+                or type(count) is not int
+                or count < 0
+                or not isinstance(root_path, str)
+                or root_path != (
+                    f"{MEMORY_ROOT}catalogue/index-roots/{family}/sha256/"
+                    f"{root_digest.split(':', 1)[1]}.json"
+                )
+            ):
+                raise MemoryReadError("v2 catalogue family root identity/path/count is invalid")
+            root_bytes = self.port.read_file(head, root_path)
+            if root_bytes is None or content_digest(root_bytes) != root_digest:
+                raise MemoryReadError("v2 catalogue family root is missing or has a digest mismatch")
+            try:
+                index_reader = PersistentCatalogueIndexReader(self.port, head, root_bytes)
+                if index_reader.record_count != count:
+                    raise MemoryReadError("v2 catalogue family root count differs from its pointer")
+                if cursor is None:
+                    start = 0
+                    items = index_reader.page(start, limit)
+                    next_sequence = start + len(items)
+                    next_cursor = (
+                        index_reader.cursor(next_sequence)
+                        if next_sequence < index_reader.record_count else None
+                    )
+                else:
+                    page = index_reader.page_from_cursor(cursor, limit)
+                    items = page["items"]
+                    next_cursor = page["next_cursor"]
+            except CatalogueIndexError:
+                raise MemoryReadError("v2 catalogue page failed index integrity or cursor validation") from None
+            if any(not isinstance(item, tuple) or len(item) != 2 for item in items):
+                raise MemoryReadError("v2 catalogue page returned malformed sequence entries")
+            if any(
+                type(sequence) is not int
+                or not isinstance(digest, str)
+                or not _SHA256_RE.fullmatch(digest)
+                for sequence, digest in items
+            ):
+                raise MemoryReadError("v2 catalogue page contains an invalid reference")
+            items = [digest for _sequence, digest in items]
+
+        return {
+            "format": "sfra.catalogue-page-result.v1",
+            "memory_branch": MEMORY_BRANCH,
+            "memory_commit_sha": head,
+            "catalogue_format": catalogue_format,
+            "family": family,
+            "items": items,
+            "next_cursor": next_cursor,
+        }
 
     def _load_object(self, head: str, object_sha256: str) -> dict[str, Any]:
         if not isinstance(object_sha256, str) or not _SHA256_RE.fullmatch(object_sha256):
