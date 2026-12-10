@@ -1320,19 +1320,162 @@ def test_v2_writer_rejects_noncanonical_target_type_for_chunked_artifact():
     assert len(port.snapshots) == 1
 
 
-def test_v2_writer_rejects_facet_assignments_until_ordered_review_validation_is_integrated():
+def test_v2_writer_schema_validates_facet_assignment_candidates_before_append():
     port = make_v2_fake_port()
-    with pytest.raises(ValueError, match="supports knowledge_record"):
+    with pytest.raises(MemorySchemaError, match="required schema is missing: facet-assignment.schema.json"):
         MemoryStore(port).append_record_v2(
             {},
             record_kind="facet_assignment",
-            event_id="facet-review-1",
+            event_id="facet-review-invalid",
             actor_type="user",
             actor_id="owner",
             created_at="2026-12-09T12:00:00Z",
             target_type="facet_assignment",
         )
     assert len(port.snapshots) == 1
+
+
+def candidate_assignment_taxonomy() -> dict:
+    return {
+        "format": "sfra.facet-taxonomy.v1",
+        "schema_version": 1,
+        "taxonomy_id": "sfra.core",
+        "version": 1,
+        "status": "active",
+        "created_at": "2026-12-09T09:00:00Z",
+        "parent_taxonomy": None,
+        "description": "Synthetic active taxonomy for candidate assignment lineage.",
+        "review": {
+            "reviewer": "owner",
+            "reviewed_at": "2026-12-09T09:30:00Z",
+            "outcome": "approved",
+        },
+        "facets": [{
+            "facet_id": "artifact.kind",
+            "parent_id": None,
+            "label": "Artifact kind",
+            "definition": "The kind of a computation artifact.",
+            "kind": "classification",
+            "value_type": "controlled",
+            "values": [
+                {"value_id": "artifact.kind.one", "label": "One"},
+                {"value_id": "artifact.kind.two", "label": "Two"},
+            ],
+            "applies_to": ["artifact"],
+            "cardinality": "one",
+        }],
+    }
+
+
+def seed_candidate_assignment_environment(port: FakeGitDataPort) -> str:
+    snapshot = port.snapshots[port.head]
+    taxonomy = candidate_assignment_taxonomy()
+    taxonomy_raw = canonical_json_bytes(taxonomy)
+    taxonomy_sha = content_digest(taxonomy_raw)
+    taxonomy_path = "memory/v1/taxonomy/core-v1.json"
+    snapshot[taxonomy_path] = taxonomy_raw
+    snapshot["memory/v1/schemas/facet-taxonomy.schema.json"] = canonical_json_bytes({
+        "type": "object",
+        "required": ["format", "schema_version", "taxonomy_id", "version", "status", "created_at", "parent_taxonomy", "description", "facets", "review"],
+        "properties": {
+            "format": {"const": "sfra.facet-taxonomy.v1"},
+            "schema_version": {"const": 1},
+            "taxonomy_id": {"type": "string"},
+            "version": {"type": "integer", "minimum": 1},
+            "status": {"enum": ["draft", "review", "active", "retired"]},
+            "created_at": {"type": "string", "format": "date-time"},
+            "parent_taxonomy": {"type": ["object", "null"]},
+            "description": {"type": "string"},
+            "facets": {"type": "array", "items": {"type": "object"}},
+            "review": {"type": ["object", "null"]},
+        },
+    })
+    snapshot["memory/v1/schemas/facet-assignment.schema.json"] = canonical_json_bytes({
+        "type": "object",
+        "required": [
+            "format", "schema_version", "assignment_id", "target", "taxonomy",
+            "facet_id", "value", "state", "origin", "confidence", "created_at",
+            "valid_from", "valid_until", "supersedes", "evidence", "review",
+        ],
+        "properties": {
+            "format": {"const": "sfra.facet-assignment.v1"},
+            "schema_version": {"const": 1},
+            "assignment_id": {"type": "string", "pattern": "^sha256:[0-9a-f]{64}$"},
+            "target": {
+                "type": "object",
+                "required": ["target_type", "target_id", "content_hash", "source_commit_sha"],
+                "properties": {
+                    "target_type": {"const": "artifact"},
+                    "target_id": {"type": "string"},
+                    "content_hash": {"type": "string", "pattern": "^sha256:[0-9a-f]{64}$"},
+                    "source_commit_sha": {"type": "string", "pattern": "^[0-9a-f]{40}$"},
+                },
+            },
+            "taxonomy": {
+                "type": "object",
+                "required": ["taxonomy_id", "version", "taxonomy_sha256"],
+                "properties": {
+                    "taxonomy_id": {"type": "string"},
+                    "version": {"type": "integer", "minimum": 1},
+                    "taxonomy_sha256": {"type": "string", "pattern": "^sha256:[0-9a-f]{64}$"},
+                },
+            },
+            "facet_id": {"type": "string"},
+            "value": {"type": "string"},
+            "state": {"enum": ["proposed", "confirmed", "rejected", "disputed", "superseded"]},
+            "origin": {"enum": ["model", "rule", "user", "reviewer"]},
+            "confidence": {"type": "number", "minimum": 0, "maximum": 1},
+            "created_at": {"type": "string", "format": "date-time"},
+            "valid_from": {"type": ["string", "null"]},
+            "valid_until": {"type": ["string", "null"]},
+            "supersedes": {"type": ["string", "null"]},
+            "evidence": {"type": "array"},
+            "review": {"type": ["object", "null"]},
+        },
+    })
+    catalogue = json.loads(snapshot[CATALOGUE])
+    catalogue["taxonomy"] = {
+        "taxonomy_id": "sfra.core",
+        "version": 1,
+        "path": taxonomy_path,
+        "sha256": taxonomy_sha,
+        "status": "active",
+    }
+    snapshot[CATALOGUE] = canonical_json_bytes(catalogue)
+    return taxonomy_sha
+
+
+def make_candidate_assignment(value="artifact.kind.one", *, state="proposed", origin="model",
+                              created_at="2026-12-09T10:00:00Z", supersedes=None,
+                              review=None):
+    record = {
+        "format": "sfra.facet-assignment.v1",
+        "schema_version": 1,
+        "target": {
+            "target_type": "artifact",
+            "target_id": "artifact-1",
+            "content_hash": "sha256:" + "e" * 64,
+            "source_commit_sha": "a" * 40,
+        },
+        "taxonomy": {
+            "taxonomy_id": "sfra.core",
+            "version": 1,
+            "taxonomy_sha256": None,
+        },
+        "facet_id": "artifact.kind",
+        "value": value,
+        "state": state,
+        "origin": origin,
+        "confidence": 0.99,
+        "created_at": created_at,
+        "valid_from": None,
+        "valid_until": None,
+        "supersedes": supersedes,
+        "evidence": [{"evidence_type": "rule", "reference": "synthetic-fixture"}],
+        "review": review,
+    }
+    record["assignment_id"] = logical_record_id(record, "assignment_id")
+    return record
 
 
 def test_v2_writer_rejects_entity_registry_records_until_cross_reference_validation_is_integrated():
@@ -1592,3 +1735,176 @@ def test_v2_idempotent_replay_requires_identical_event_metadata():
             target_type="interaction",
         )
     assert len(port.snapshots) == 2
+
+
+def test_v2_writer_appends_assignment_proposal_and_review_with_bounded_lineage() -> None:
+    from sfra_memory.facet_assignment_lineage import (
+        FACET_ASSIGNMENT_LINEAGE_HEAD_PATH,
+        FacetAssignmentLineageIndex,
+    )
+
+    port = make_v2_fake_port()
+    taxonomy_sha = seed_candidate_assignment_environment(port)
+    store = MemoryStore(port)
+    proposal = make_candidate_assignment()
+    proposal["taxonomy"]["taxonomy_sha256"] = taxonomy_sha
+    proposal["assignment_id"] = logical_record_id(proposal, "assignment_id")
+
+    proposed = store.append_record_v2(
+        proposal,
+        record_kind="facet_assignment",
+        event_id="facet-proposal-1",
+        actor_type="assistant",
+        actor_id="model",
+        created_at=proposal["created_at"],
+        target_type="facet_assignment",
+    )
+    first_snapshot = port.snapshots[proposed.commit_sha]
+    assert proposed.sequence == 1
+    assert first_snapshot[proposed.object_path] == canonical_json_bytes(proposal)
+    assert FACET_ASSIGNMENT_LINEAGE_HEAD_PATH in first_snapshot
+    first_lineage_head = json.loads(first_snapshot[FACET_ASSIGNMENT_LINEAGE_HEAD_PATH])
+    first_v2_head = json.loads(first_snapshot[EVENT_LEDGER_HEAD_PATH])
+    assert first_lineage_head["event_count"] == 1
+    assert first_lineage_head["event_ledger_root_sha256"] == first_v2_head["root_sha256"]
+
+    review_time = "2026-12-09T10:15:00Z"
+    confirmed = dict(proposal)
+    confirmed.update({
+        "state": "confirmed",
+        "origin": "reviewer",
+        "created_at": review_time,
+        "supersedes": proposal["assignment_id"],
+        "review": {
+            "reviewer": "owner",
+            "reviewed_at": review_time,
+            "outcome": "confirmed",
+        },
+    })
+    confirmed["assignment_id"] = logical_record_id(confirmed, "assignment_id")
+    reviewed = store.append_record_v2(
+        confirmed,
+        record_kind="facet_assignment",
+        event_id="facet-review-1",
+        actor_type="user",
+        actor_id="owner",
+        created_at=review_time,
+        target_type="facet_assignment",
+    )
+    second_snapshot = port.snapshots[reviewed.commit_sha]
+    assert reviewed.sequence == 2
+    assert json.loads(second_snapshot[event_record_path(reviewed.event_sha256)])["event_type"] == "facet_assignment_reviewed"
+    sidecar_head = json.loads(second_snapshot[FACET_ASSIGNMENT_LINEAGE_HEAD_PATH])
+    v2_head = json.loads(second_snapshot[EVENT_LEDGER_HEAD_PATH])
+    assert sidecar_head["event_count"] == 2
+    assert sidecar_head["assignment_event_count"] == 2
+    assert sidecar_head["event_ledger_root_sha256"] == v2_head["root_sha256"]
+
+    lineage_root = second_snapshot[sidecar_head["lineage_root_path"]]
+    lineage = FacetAssignmentLineageIndex.from_root_descriptor(port, reviewed.commit_sha, lineage_root)
+    successor = lineage.get_reviewed_successor_reference(proposal["assignment_id"])
+    assert successor is not None
+    assert successor.assignment_sha256 == reviewed.object_sha256
+    assert successor.sequence == 2
+
+
+def test_v2_writer_rejects_cardinality_conflict_and_second_review_successor() -> None:
+    port = make_v2_fake_port()
+    taxonomy_sha = seed_candidate_assignment_environment(port)
+    store = MemoryStore(port)
+    proposal = make_candidate_assignment()
+    proposal["taxonomy"]["taxonomy_sha256"] = taxonomy_sha
+    proposal["assignment_id"] = logical_record_id(proposal, "assignment_id")
+    first = store.append_record_v2(
+        proposal,
+        record_kind="facet_assignment",
+        event_id="facet-cardinality-1",
+        actor_type="assistant",
+        actor_id="model",
+        created_at=proposal["created_at"],
+        target_type="facet_assignment",
+    )
+
+    conflicting = make_candidate_assignment("artifact.kind.two", created_at="2026-12-09T10:05:00Z")
+    conflicting["taxonomy"]["taxonomy_sha256"] = taxonomy_sha
+    conflicting["assignment_id"] = logical_record_id(conflicting, "assignment_id")
+    with pytest.raises(MemorySchemaError, match="candidate facet assignment failed"):
+        store.append_record_v2(
+            conflicting,
+            record_kind="facet_assignment",
+            event_id="facet-cardinality-conflict",
+            actor_type="assistant",
+            actor_id="model",
+            created_at=conflicting["created_at"],
+            target_type="facet_assignment",
+        )
+
+    review_time = "2026-12-09T10:15:00Z"
+    def review_child(state, timestamp, event_id):
+        child = dict(proposal)
+        child.update({
+            "state": state,
+            "origin": "reviewer",
+            "created_at": timestamp,
+            "supersedes": proposal["assignment_id"],
+            "review": {
+                "reviewer": "owner",
+                "reviewed_at": timestamp,
+                "outcome": state,
+            },
+        })
+        child["assignment_id"] = logical_record_id(child, "assignment_id")
+        return store.append_record_v2(
+            child,
+            record_kind="facet_assignment",
+            event_id=event_id,
+            actor_type="user",
+            actor_id="owner",
+            created_at=timestamp,
+            target_type="facet_assignment",
+        )
+
+    first_review = review_child("confirmed", review_time, "facet-review-first-child")
+    assert first_review.sequence == 2
+    with pytest.raises(MemorySchemaError, match="candidate facet assignment failed"):
+        review_child("rejected", "2026-12-09T10:16:00Z", "facet-review-second-child")
+    assert len(port.snapshots) == 3
+
+
+def test_v2_writer_refreshes_existing_sidecar_anchor_for_non_assignment_append() -> None:
+    from sfra_memory.facet_assignment_lineage import FACET_ASSIGNMENT_LINEAGE_HEAD_PATH
+
+    port = make_v2_fake_port()
+    taxonomy_sha = seed_candidate_assignment_environment(port)
+    store = MemoryStore(port)
+    proposal = make_candidate_assignment()
+    proposal["taxonomy"]["taxonomy_sha256"] = taxonomy_sha
+    proposal["assignment_id"] = logical_record_id(proposal, "assignment_id")
+    first = store.append_record_v2(
+        proposal,
+        record_kind="facet_assignment",
+        event_id="facet-proposal-before-interaction",
+        actor_type="assistant",
+        actor_id="model",
+        created_at=proposal["created_at"],
+        target_type="facet_assignment",
+    )
+    second = store.append_record_v2(
+        sample_interaction("ordinary event after assignment sidecar bootstrap"),
+        record_kind="interaction_record",
+        event_id="interaction-after-facet-sidecar",
+        actor_type="user",
+        actor_id="owner",
+        created_at="2026-12-09T10:30:00Z",
+        target_type="interaction",
+    )
+    snapshot = port.snapshots[second.commit_sha]
+    sidecar_head = json.loads(snapshot[FACET_ASSIGNMENT_LINEAGE_HEAD_PATH])
+    event_head = json.loads(snapshot[EVENT_LEDGER_HEAD_PATH])
+    assert second.sequence == 2
+    assert sidecar_head["event_count"] == 2
+    assert sidecar_head["assignment_event_count"] == 1
+    assert sidecar_head["event_ledger_root_sha256"] == event_head["root_sha256"]
+    assert sidecar_head["event_ledger_root_sha256"] != json.loads(
+        port.snapshots[first.commit_sha][EVENT_LEDGER_HEAD_PATH]
+    )["root_sha256"]
