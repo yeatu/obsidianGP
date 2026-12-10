@@ -657,8 +657,20 @@ def decode_cursor(token: str, *, expected_commit_sha: str, expected_root_sha: st
         value = json.loads(raw.decode("utf-8"), object_pairs_hook=reject_duplicate_keys)
     except (ValueError, UnicodeDecodeError, json.JSONDecodeError):
         raise CatalogueIndexError("cursor token is malformed") from None
+
+    # Require one canonical base64url representation and canonical UTF-8 JSON.
+    # This prevents alternate encodings and hidden extension fields in cursors.
     if (
-        not isinstance(value, dict)
+        base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=") != token
+        or not isinstance(value, dict)
+        or canonical_json_bytes(value) != raw
+        or set(value) != {
+            "format",
+            "memory_commit_sha",
+            "next_sequence",
+            "root_sha256",
+            "schema_version",
+        }
         or value.get("format") != FORMAT_CURSOR
         or value.get("schema_version") != 2
         or value.get("memory_commit_sha") != expected_commit_sha
