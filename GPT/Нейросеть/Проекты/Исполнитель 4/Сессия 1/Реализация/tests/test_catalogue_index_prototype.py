@@ -596,3 +596,35 @@ def test_lazy_pair_second_tree_failure_rolls_back_only_new_path_copy_nodes(monke
     assert pair.ordered.root == ordered_root
     assert pair.membership.root == membership_root
     assert pair.created_nodes == {}
+
+
+def test_pair_cleanup_when_membership_transaction_is_already_open() -> None:
+    ordered = PersistentBPlusTree("ordered", leaf_capacity=4, fanout=3)
+    membership = PersistentBPlusTree("membership", leaf_capacity=4, fanout=3)
+    index = CatalogueIndexPrototype(ordered, membership)
+    membership._begin_transaction()
+    ordered_root = ordered.root
+    membership_root = membership.root
+
+    with pytest.raises(CatalogueIndexError, match="nested index mutation"):
+        index.append(digest_for(777))
+
+    assert ordered.root == ordered_root
+    assert membership.root == membership_root
+    assert ordered._transaction_created is None
+    # The pre-existing membership transaction belongs to its caller and stays open.
+    assert membership._transaction_created == []
+    membership._finish_transaction()
+
+
+def test_validation_wraps_malformed_but_content_addressed_json() -> None:
+    tree = PersistentBPlusTree("ordered")
+    malformed = b'{"not-json":'
+    malformed_sha = content_digest(malformed)
+    malformed_ref = NodeRef(malformed_sha, 0, 0, 0)
+    tree.nodes[malformed_sha] = malformed
+    tree.refs[malformed_sha] = malformed_ref
+    tree.root = malformed_ref
+
+    with pytest.raises(CatalogueIndexError, match="not valid canonical UTF-8 JSON"):
+        tree.validate()
