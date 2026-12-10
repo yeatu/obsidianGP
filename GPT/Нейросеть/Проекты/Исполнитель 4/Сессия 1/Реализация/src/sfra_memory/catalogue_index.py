@@ -174,8 +174,10 @@ class PersistentBPlusTree:
         requested_path: str | None = None
         if raw is None and self._read_port is not None and self._read_commit_sha is not None:
             digest_hex = ref.sha256.split(":", 1)[1]
-            shard = f"{digest_hex[:2]}/" if self._read_node_path_sharded else ""
-            requested_path = self._read_node_path_prefix + shard + digest_hex + ".json"
+            if self._read_node_path_sharded:
+                requested_path = self._read_node_path_prefix + digest_hex[:2] + "/" + digest_hex[2:] + ".json"
+            else:
+                requested_path = self._read_node_path_prefix + digest_hex + ".json"
             raw = self._read_port.read_file(self._read_commit_sha, requested_path)
             if raw is not None:
                 self.nodes[ref.sha256] = raw
