@@ -26,16 +26,28 @@ from typing import Any, Callable, Mapping, Sequence
 
 from jsonschema import Draft202012Validator, FormatChecker, SchemaError, ValidationError
 
-from .canonical import canonical_json_bytes, content_digest
-from .facet_engine import FacetValidationError, validate_taxonomy
+from .canonical import canonical_json_bytes, content_digest, logical_record_id
+from .facet_engine import (
+    FacetValidationError,
+    validate_assignment_review_transition,
+    validate_facet_assignment,
+    validate_taxonomy,
+)
 from .facet_assignment_lineage import (
+    FACET_ASSIGNMENT_LINEAGE_HEAD_PATH,
+    FACET_ASSIGNMENT_LINEAGE_REF_PATH_PREFIX,
     FacetAssignmentLineageError,
     FacetAssignmentLineageIndex,
-    FACET_ASSIGNMENT_LINEAGE_HEAD_PATH,
     build_facet_assignment_lineage_head,
     cardinality_group_key_for_assignment,
+    facet_assignment_cardinality_group_key,
+    facet_assignment_id_key,
     facet_assignment_lineage_node_path,
     facet_assignment_lineage_root_path,
+    facet_assignment_predecessor_key,
+    facet_assignment_sequence_key,
+    validate_cardinality_one_assignment,
+    validate_facet_assignment_lineage_head,
 )
 from .github_gitdata import MEMORY_ROOT
 from .catalogue_index import (
@@ -63,6 +75,7 @@ _EVENT_RECORD_FILENAME_RE = re.compile(r"^([0-9a-f]{2})/([0-9a-f]{62})\.json$")
 TAXONOMY_EVENT_TYPES = frozenset({"facet_taxonomy_proposed", "facet_taxonomy_activated"})
 TAXONOMY_INITIAL_PATH = "memory/v1/taxonomy/core-v1.json"
 TAXONOMY_SCHEMA_PATH = "memory/v1/schemas/facet-taxonomy.schema.json"
+FACET_ASSIGNMENT_SCHEMA_PATH = "memory/v1/schemas/facet-assignment.schema.json"
 MAX_TAXONOMY_SNAPSHOTS = 1_000
 _TAXONOMY_SNAPSHOT_RE = re.compile(
     r"^memory/v1/taxonomy/([a-z0-9][a-z0-9._-]{0,127})-v([1-9][0-9]*)-(review|active)-([0-9a-f]{64})\.json$"
@@ -82,6 +95,7 @@ _EVENT_RECORD_ID_FIELDS = {
 _EVENT_TARGET_TYPES_BY_RECORD_KIND = {
     "interaction_record": "interaction",
     "computation_artifact": "artifact",
+    "facet_assignment": "facet_assignment",
 }
 
 EVENT_LEDGER_HEAD_PATH = "memory/v1/ledger/v2/HEAD.json"
@@ -1110,6 +1124,12 @@ class EventLedgerStreamAuditResult:
     taxonomy_snapshots_verified: int = 0
     taxonomy_snapshot_file_count: int | None = None
     orphan_taxonomy_snapshot_count: int | None = None
+    facet_assignment_events_verified: int = 0
+    facet_assignment_reviews_verified: int = 0
+    facet_assignment_id_entries_verified: int = 0
+    facet_assignment_cardinality_groups_verified: int = 0
+    facet_assignment_reference_file_count: int | None = None
+    orphan_facet_assignment_reference_count: int | None = None
 
 
 class EventLedgerStreamAuditError(EventLedgerIndexError):
@@ -1239,6 +1259,7 @@ def audit_event_ledger_stream(
     scan_orphan_event_records: bool = False,
     scan_orphan_payload_chunks: bool = False,
     scan_orphan_taxonomy_snapshots: bool = False,
+    scan_orphan_facet_assignment_references: bool = False,
 ) -> EventLedgerStreamAuditResult:
     """Audit every indexed event at one exact commit without materializing the ledger.
 
@@ -1254,8 +1275,9 @@ def audit_event_ledger_stream(
     prefix). Each scan streams its namespace and performs bounded point
     lookups. Taxonomy proposal/activation snapshots are replayed in event
     order against the initial taxonomy and final catalogue pointer. Facet
-    assignment review lineage and historical B+ root reachability remain
-    separate acceptance work; this is not the production v1 MemoryAuditor.
+    assignment proposals, review transitions, cardinality-one constraints and
+    all four companion-index roots are reconciled without a process-wide
+    assignment set. This is not the production v1 MemoryAuditor.
     """
     if not isinstance(commit_sha, str) or not GIT_SHA_RE.fullmatch(commit_sha):
         raise EventLedgerStreamAuditError("event-ledger audit commit SHA is invalid")
@@ -1348,6 +1370,61 @@ def audit_event_ledger_stream(
         tree.nodes.clear()
         tree.refs.clear()
 
+    lineage: FacetAssignmentLineageIndex | None = None
+    lineage_head: dict[str, Any] | None = None
+    lineage_head_bytes = read_exact_file(commit_sha, FACET_ASSIGNMENT_LINEAGE_HEAD_PATH)
+    if lineage_head_bytes is not None:
+        try:
+            lineage_head = validate_facet_assignment_lineage_head(
+                lineage_head_bytes,
+                expected_event_count=event_count,
+                expected_event_ledger_root_sha256=head["root_sha256"],
+            )
+            lineage_root_bytes = read_exact_file(commit_sha, lineage_head["lineage_root_path"])
+            if (
+                lineage_root_bytes is None
+                or len(lineage_root_bytes) > MAX_BLOB_BYTES
+                or content_digest(lineage_root_bytes) != lineage_head["lineage_root_sha256"]
+            ):
+                raise FacetAssignmentLineageError(
+                    "facet-assignment lineage root is missing, oversized or corrupt"
+                )
+            lineage = FacetAssignmentLineageIndex.from_root_descriptor(
+                port,
+                commit_sha,
+                lineage_root_bytes,
+            )
+            if (
+                lineage.assignment_event_count != lineage_head["assignment_event_count"]
+                or lineage.assignment_event_count > event_count
+                or (
+                    lineage.assignment_event_count == 0
+                    and lineage.last_assignment_event_sequence is not None
+                )
+                or (
+                    lineage.assignment_event_count > 0
+                    and (
+                        lineage.last_assignment_event_sequence is None
+                        or lineage.last_assignment_event_sequence > event_count
+                    )
+                )
+            ):
+                raise FacetAssignmentLineageError(
+                    "facet-assignment lineage root counts or sequence tail disagree with HEAD"
+                )
+            for tree in (
+                lineage.assignment_sequences,
+                lineage.assignment_ids,
+                lineage.reviewed_successors,
+                lineage.cardinality_groups,
+            ):
+                tree.nodes.clear()
+                tree.refs.clear()
+        except FacetAssignmentLineageError as exc:
+            raise EventLedgerStreamAuditError(
+                f"facet-assignment lineage HEAD/root validation failed: {exc}"
+            ) from exc
+
     next_cursor: str | None = pair.cursor(0) if event_count else None
     expected_sequence = 1
     previous_event_sha: str | None = None
@@ -1356,6 +1433,12 @@ def audit_event_ledger_stream(
     last_previous_sha: str | None = None
     page_count = 0
     payload_chunks_verified = 0
+    facet_assignment_events_verified = 0
+    facet_assignment_reviews_verified = 0
+    facet_assignment_id_entries_verified = 0
+    facet_assignment_cardinality_groups_verified = 0
+    last_facet_assignment_sequence: int | None = None
+    facet_assignment_schema_validator: Any | None = None
     taxonomy_schema_validator: Any | None = None
     timeline_taxonomy: dict[str, Any] | None = None
     timeline_taxonomy_digest: str | None = None
@@ -1366,6 +1449,67 @@ def audit_event_ledger_stream(
     orphan_taxonomy_snapshot_count: int | None = None
     last_event_id: str | None = None
     last_event_created_at: str | None = None
+
+    def read_assignment_object(
+        digest: str,
+        *,
+        expected_assignment_id: str | None = None,
+    ) -> dict[str, Any]:
+        nonlocal facet_assignment_schema_validator
+        if not isinstance(digest, str) or not SHA256_REF_RE.fullmatch(digest):
+            raise EventLedgerStreamAuditError("facet-assignment object digest is invalid")
+        path = event_payload_object_path(digest)
+        raw = read_exact_file(commit_sha, path)
+        if raw is None or len(raw) > MAX_BLOB_BYTES or content_digest(raw) != digest:
+            raise EventLedgerStreamAuditError(
+                "facet-assignment payload object is missing, oversized or corrupt"
+            )
+        try:
+            value = _strict_json_object(raw, "facet-assignment payload object")
+        except EventLedgerIndexError as exc:
+            raise EventLedgerStreamAuditError(str(exc)) from exc
+        logical_id = value.get("assignment_id")
+        if (
+            value.get("format") != "sfra.facet-assignment.v1"
+            or type(value.get("schema_version")) is not int
+            or value.get("schema_version") != 1
+            or not isinstance(logical_id, str)
+            or logical_id != logical_record_id(value, "assignment_id")
+            or (
+                expected_assignment_id is not None
+                and logical_id != expected_assignment_id
+            )
+        ):
+            raise EventLedgerStreamAuditError(
+                "facet-assignment immutable object identity is invalid"
+            )
+        if facet_assignment_schema_validator is None:
+            schema_bytes = read_exact_file(commit_sha, FACET_ASSIGNMENT_SCHEMA_PATH)
+            if schema_bytes is None or len(schema_bytes) > MAX_BLOB_BYTES:
+                raise EventLedgerStreamAuditError(
+                    "facet-assignment schema is missing or oversized"
+                )
+            try:
+                assignment_schema = _strict_json_object(
+                    schema_bytes,
+                    "facet-assignment schema",
+                )
+                Draft202012Validator.check_schema(assignment_schema)
+                facet_assignment_schema_validator = Draft202012Validator(
+                    assignment_schema,
+                    format_checker=FormatChecker(),
+                )
+            except (EventLedgerIndexError, SchemaError, TypeError, ValueError) as exc:
+                raise EventLedgerStreamAuditError(
+                    f"facet-assignment schema is invalid: {type(exc).__name__}"
+                ) from exc
+        try:
+            facet_assignment_schema_validator.validate(value)
+        except ValidationError as exc:
+            raise EventLedgerStreamAuditError(
+                f"facet-assignment immutable object failed schema validation: {type(exc).__name__}"
+            ) from exc
+        return value
 
     def ensure_taxonomy_timeline() -> None:
         nonlocal taxonomy_schema_validator
@@ -1627,11 +1771,6 @@ def audit_event_ledger_stream(
                     raise EventLedgerStreamAuditError(
                         "event type is inconsistent with its record kind"
                     )
-                if record_kind == "facet_assignment":
-                    raise EventLedgerStreamAuditError(
-                        "candidate v2 streaming audit does not yet support facet-assignment review lineage"
-                    )
-
                 payload_path = event_payload_object_path(payload_sha)
                 payload_bytes = read_exact_file(commit_sha, payload_path)
                 if payload_bytes is None:
@@ -1688,6 +1827,167 @@ def audit_event_ledger_stream(
                     verify_chunk=verify_chunk_reference,
                 )
 
+                if record_kind == "facet_assignment":
+                    if lineage is None:
+                        raise EventLedgerStreamAuditError(
+                            "facet-assignment event exists without its required companion lineage sidecar"
+                        )
+                    ensure_taxonomy_timeline()
+                    try:
+                        assignment_schema = read_exact_file(
+                            commit_sha,
+                            FACET_ASSIGNMENT_SCHEMA_PATH,
+                        )
+                        if assignment_schema is None or len(assignment_schema) > MAX_BLOB_BYTES:
+                            raise EventLedgerStreamAuditError(
+                                "facet-assignment schema is missing or oversized"
+                            )
+                        if facet_assignment_schema_validator is None:
+                            schema_object = _strict_json_object(
+                                assignment_schema,
+                                "facet-assignment schema",
+                            )
+                            Draft202012Validator.check_schema(schema_object)
+                            facet_assignment_schema_validator = Draft202012Validator(
+                                schema_object,
+                                format_checker=FormatChecker(),
+                            )
+                        facet_assignment_schema_validator.validate(payload_record)
+                        validate_facet_assignment(
+                            payload_record,
+                            timeline_taxonomy,
+                            existing_assignments=(),
+                        )
+                    except EventLedgerStreamAuditError:
+                        raise
+                    except (EventLedgerIndexError, SchemaError, ValidationError, FacetValidationError, TypeError, ValueError) as exc:
+                        raise EventLedgerStreamAuditError(
+                            f"facet-assignment event {sequence} failed schema/taxonomy validation: {type(exc).__name__}"
+                        ) from exc
+
+                    assignment_id = payload_record.get("assignment_id")
+                    taxonomy_ref = payload_record.get("taxonomy")
+                    if (
+                        not isinstance(assignment_id, str)
+                        or assignment_id != logical_record_id(payload_record, "assignment_id")
+                        or not isinstance(taxonomy_ref, Mapping)
+                        or taxonomy_ref.get("taxonomy_sha256") != timeline_taxonomy_digest
+                    ):
+                        raise EventLedgerStreamAuditError(
+                            "facet-assignment payload logical ID or exact taxonomy digest is invalid"
+                        )
+                    try:
+                        assignment_reference = lineage.verify_assignment_event(
+                            sequence=sequence,
+                            event_sha256=event_sha,
+                            assignment_sha256=payload_sha,
+                            assignment_id=assignment_id,
+                        )
+                        reference_sha = lineage.assignment_sequences.get(
+                            facet_assignment_sequence_key(sequence)
+                        )
+                        if reference_sha != content_digest(assignment_reference.to_bytes()):
+                            raise FacetAssignmentLineageError(
+                                "sequence root does not point at the canonical assignment reference"
+                            )
+                        first_id_reference = lineage.get_assignment_reference(assignment_id)
+                        if (
+                            first_id_reference is None
+                            or first_id_reference.assignment_sha256 != payload_sha
+                            or first_id_reference.sequence > sequence
+                        ):
+                            raise FacetAssignmentLineageError(
+                                "assignment-ID root does not resolve to its first immutable object"
+                            )
+                        if first_id_reference.sequence == sequence:
+                            facet_assignment_id_entries_verified += 1
+                    except FacetAssignmentLineageError as exc:
+                        raise EventLedgerStreamAuditError(
+                            f"facet-assignment event {sequence} lineage membership failed: {exc}"
+                        ) from exc
+
+                    facet = next(
+                        (
+                            item for item in timeline_taxonomy.get("facets", [])
+                            if item.get("facet_id") == payload_record.get("facet_id")
+                        ),
+                        None,
+                    )
+                    if not isinstance(facet, Mapping):
+                        raise EventLedgerStreamAuditError(
+                            "facet-assignment event references a facet absent from its event-time taxonomy"
+                        )
+                    cardinality_one = facet.get("cardinality") == "one"
+                    try:
+                        group_key = cardinality_group_key_for_assignment(
+                            payload_record,
+                            cardinality_one=cardinality_one,
+                        )
+                        if group_key is not None:
+                            representative = lineage.get_cardinality_representative(group_key)
+                            if representative is None or representative.sequence > sequence:
+                                raise FacetAssignmentLineageError(
+                                    "cardinality-one assignment has no prior indexed representative"
+                                )
+                            if representative.sequence == sequence:
+                                if representative.assignment_sha256 != payload_sha:
+                                    raise FacetAssignmentLineageError(
+                                        "first cardinality representative does not match its event"
+                                    )
+                                facet_assignment_cardinality_groups_verified += 1
+                            else:
+                                validate_cardinality_one_assignment(
+                                    lineage,
+                                    payload_record,
+                                    cardinality_one=True,
+                                    load_assignment=lambda digest: read_assignment_object(digest),
+                                )
+                    except FacetAssignmentLineageError as exc:
+                        raise EventLedgerStreamAuditError(
+                            f"facet-assignment event {sequence} cardinality lineage failed: {exc}"
+                        ) from exc
+
+                    assignment_state = payload_record.get("state")
+                    if assignment_state in {"confirmed", "rejected", "disputed"}:
+                        predecessor_id = payload_record.get("supersedes")
+                        predecessor_reference = lineage.get_assignment_reference(predecessor_id)
+                        if (
+                            predecessor_reference is None
+                            or predecessor_reference.sequence >= sequence
+                        ):
+                            raise EventLedgerStreamAuditError(
+                                "facet review predecessor is missing or not earlier than its decision"
+                            )
+                        predecessor = read_assignment_object(
+                            predecessor_reference.assignment_sha256,
+                            expected_assignment_id=predecessor_id,
+                        )
+                        actor = event.get("actor")
+                        if not isinstance(actor, Mapping):
+                            raise EventLedgerStreamAuditError(
+                                "facet review event actor identity is invalid"
+                            )
+                        try:
+                            validate_assignment_review_transition(
+                                payload_record,
+                                [predecessor],
+                                actor_type=actor.get("actor_type"),
+                                actor_id=actor.get("actor_id"),
+                                event_created_at=event.get("created_at"),
+                            )
+                        except FacetValidationError as exc:
+                            raise EventLedgerStreamAuditError(
+                                f"facet review event {sequence} has invalid provenance or predecessor: {exc}"
+                            ) from exc
+                        if lineage.get_reviewed_successor_reference(predecessor_id) != assignment_reference:
+                            raise EventLedgerStreamAuditError(
+                                "reviewed assignment is not the exact unique successor indexed for its predecessor"
+                            )
+                        facet_assignment_reviews_verified += 1
+
+                    facet_assignment_events_verified += 1
+                    last_facet_assignment_sequence = sequence
+
             previous_event_sha = event_sha
             last_event_sha = event_sha
             last_event_id_key = event_id_key(event["event_id"])
@@ -1705,6 +2005,25 @@ def audit_event_ledger_stream(
 
     if expected_sequence != event_count + 1:
         raise EventLedgerStreamAuditError("event-ledger stream ended before the declared event count")
+    if facet_assignment_events_verified:
+        if lineage is None:
+            raise EventLedgerStreamAuditError(
+                "facet-assignment events are present but the companion lineage sidecar is missing"
+            )
+        if (
+            lineage.assignment_event_count != facet_assignment_events_verified
+            or lineage.last_assignment_event_sequence != last_facet_assignment_sequence
+            or lineage.assignment_id_count != facet_assignment_id_entries_verified
+            or lineage.reviewed_successor_count != facet_assignment_reviews_verified
+            or lineage.cardinality_group_count != facet_assignment_cardinality_groups_verified
+        ):
+            raise EventLedgerStreamAuditError(
+                "facet-assignment lineage root counts do not reconcile with streamed events"
+            )
+    elif lineage is not None and lineage.assignment_event_count != 0:
+        raise EventLedgerStreamAuditError(
+            "facet-assignment lineage sidecar contains entries but the event stream has no assignment events"
+        )
     if (
         last_event_sha != head.get("event_sha256")
         or last_event_id_key != head.get("event_id_key")
@@ -1922,6 +2241,10 @@ def audit_event_ledger_stream(
         taxonomy_snapshots_verified=taxonomy_snapshots_verified,
         taxonomy_snapshot_file_count=taxonomy_snapshot_file_count,
         orphan_taxonomy_snapshot_count=orphan_taxonomy_snapshot_count,
+        facet_assignment_events_verified=facet_assignment_events_verified,
+        facet_assignment_reviews_verified=facet_assignment_reviews_verified,
+        facet_assignment_id_entries_verified=facet_assignment_id_entries_verified,
+        facet_assignment_cardinality_groups_verified=facet_assignment_cardinality_groups_verified,
     )
 
 
