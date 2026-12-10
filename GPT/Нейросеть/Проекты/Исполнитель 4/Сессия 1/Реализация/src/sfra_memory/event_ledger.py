@@ -702,6 +702,8 @@ def audit_event_ledger_stream(
     head_bytes = port.read_file(commit_sha, EVENT_LEDGER_HEAD_PATH)
     if head_bytes is None:
         raise EventLedgerStreamAuditError("candidate v2 event-ledger HEAD is missing")
+    if len(head_bytes) > MAX_BLOB_BYTES:
+        raise EventLedgerStreamAuditError("candidate v2 event-ledger HEAD exceeds the Git blob size limit")
     try:
         head = _strict_json_object(head_bytes, "event-ledger HEAD")
     except EventLedgerIndexError as exc:
@@ -757,6 +759,8 @@ def audit_event_ledger_stream(
     root_bytes = port.read_file(commit_sha, head["root_path"])
     if root_bytes is None:
         raise EventLedgerStreamAuditError("candidate v2 event-ledger root descriptor is missing")
+    if len(root_bytes) > MAX_BLOB_BYTES:
+        raise EventLedgerStreamAuditError("candidate v2 event-ledger root descriptor exceeds the Git blob size limit")
     if content_digest(root_bytes) != head["root_sha256"]:
         raise EventLedgerStreamAuditError("candidate v2 event-ledger root digest does not match HEAD")
 
@@ -830,6 +834,8 @@ def audit_event_ledger_stream(
             payload_bytes = port.read_file(commit_sha, payload_path)
             if payload_bytes is None:
                 raise EventLedgerStreamAuditError(f"event record {sequence} payload object is missing")
+            if len(payload_bytes) > MAX_BLOB_BYTES:
+                raise EventLedgerStreamAuditError(f"event record {sequence} payload object exceeds the Git blob size limit")
             if content_digest(payload_bytes) != payload_sha:
                 raise EventLedgerStreamAuditError(f"event record {sequence} payload object digest mismatch")
             try:
