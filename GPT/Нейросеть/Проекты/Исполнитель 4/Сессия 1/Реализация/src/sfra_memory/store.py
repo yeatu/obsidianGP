@@ -13,6 +13,19 @@ from jsonschema import Draft202012Validator, FormatChecker, SchemaError, Validat
 
 from .canonical import canonical_json_bytes, content_digest, logical_record_id
 from .catalogue_index import CatalogueIndexError, CatalogueIndexPair, INDEX_NODE_PATH_PREFIX
+from .event_ledger import (
+    EVENT_LEDGER_HEAD_PATH,
+    EventIdempotencyConflict as EventLedgerIdempotencyConflict,
+    EventLedgerIndexError,
+    EventLedgerIndexPair,
+    empty_event_ledger_pair_for_commit,
+    event_id_key,
+    event_payload_object_path,
+    event_record_path,
+    event_ledger_root_path,
+    payload_chunk_key,
+    prepare_event_ledger_commit,
+)
 from .facet_engine import (
     FacetValidationError,
     validate_assignment_review_transition,
@@ -1135,7 +1148,6 @@ class MemoryStore:
             raise MemoryStoreError("record exceeds the single-object size limit")
         object_sha = content_digest(object_bytes)
         object_path = f"{MEMORY_ROOT}objects/sha256/{object_sha.split(':', 1)[1]}.json"
-        event_path = f"{MEMORY_ROOT}events/{event_id}.json"
 
         if additional_objects is not None and not isinstance(additional_objects, Mapping):
             raise ValueError("additional_objects must be a path-to-bytes mapping")
@@ -1283,47 +1295,6 @@ class MemoryStore:
 
         for _attempt in range(self.max_retries):
             head = self.port.branch_head(MEMORY_BRANCH)
-            prior_event = read_exact(head, event_path)
-            if prior_event is not None:
-                event = self._json_object(prior_event, "existing event")
-                if (
-                    canonical_json_bytes(event) != prior_event
-                    or event.get("format") != "sfra.memory.event.v1"
-                    or type(event.get("schema_version")) is not int
-                    or event.get("schema_version") != 1
-                    or event.get("event_id") != event_id
-                    or type(event.get("sequence")) is not int
-                    or event.get("sequence") < 1
-                ):
-                    raise MemoryStoreError("idempotent event identity or canonical form is invalid")
-                if (
-                    event.get("payload_sha256") != object_sha
-                    or event.get("event_type") != event_type
-                    or event.get("created_at") != created_at
-                    or event.get("actor") != {"actor_type": actor_type, "actor_id": actor_id}
-                    or event.get("target") != {"target_type": target_type, "target_id": computed_logical_id}
-                    or event.get("metadata") != {"record_kind": record_kind}
-                ):
-                    raise IdempotencyConflict("event_id already belongs to a different payload or event metadata")
-                observed_object = read_exact(head, object_path)
-                if observed_object != object_bytes:
-                    raise MemoryStoreError("idempotent event points to a missing or inconsistent object")
-                for extra_path, extra_payload in extra_objects.items():
-                    if read_exact(head, extra_path) != extra_payload:
-                        raise MemoryStoreError("idempotent event points to a missing or inconsistent chunk")
-                validate_payload_chunks(head)
-                return AppendResult(
-                    branch=MEMORY_BRANCH,
-                    commit_sha=head,
-                    logical_id=computed_logical_id,
-                    object_sha256=object_sha,
-                    object_path=object_path,
-                    event_id=event_id,
-                    event_sha256=content_digest(prior_event),
-                    sequence=int(event["sequence"]),
-                    idempotent_replay=True,
-                )
-
             self._schema_validate(head, schema_name, supplied)
             for extra_path, extra_payload in extra_objects.items():
                 observed_extra = read_exact(head, extra_path)
@@ -1332,11 +1303,9 @@ class MemoryStore:
             validate_payload_chunks(head)
 
             catalogue_raw = read_exact(head, catalogue_path)
-            ledger_raw = read_exact(head, ledger_path)
-            if catalogue_raw is None or ledger_raw is None:
-                raise MemoryStoreError("memory catalogue or event head is missing")
+            if catalogue_raw is None:
+                raise MemoryStoreError("memory catalogue is missing")
             catalogue = self._json_object(catalogue_raw, "catalogue")
-            ledger = self._json_object(ledger_raw, "event head")
             if (
                 catalogue.get("format") != "sfra.memory.catalogue.v2"
                 or type(catalogue.get("schema_version")) is not int
@@ -1354,65 +1323,134 @@ class MemoryStore:
                     f"catalogue failed validation against catalogue-v2.schema.json: {type(exc).__name__}"
                 ) from None
 
-            sequence_now = ledger.get("sequence")
-            if type(sequence_now) is not int or sequence_now < 0 or catalogue.get("generation") != sequence_now:
-                raise MemoryStoreError("catalogue generation and event sequence diverged")
-            if (
-                ledger.get("format") != "sfra.memory.event-head.v1"
-                or type(ledger.get("schema_version")) is not int
-                or ledger.get("schema_version") != 1
-            ):
-                raise MemoryStoreError("candidate v2 writer requires a valid v1 event-head ledger")
+            sequence_now = catalogue.get("generation")
             catalogue_event_head = catalogue.get("event_head")
-            if sequence_now == 0:
+            if type(sequence_now) is not int or sequence_now < 0:
+                raise MemoryStoreError("catalogue generation is invalid")
+
+            event_ledger_head_raw = read_exact(head, EVENT_LEDGER_HEAD_PATH)
+            if event_ledger_head_raw is None:
+                # The first candidate v2 append may bootstrap an empty four-root
+                # ledger in this same commit. A non-empty v1 ledger must never
+                # be silently adopted or migrated by this writer.
+                legacy_head_raw = read_exact(head, ledger_path)
+                legacy_head = (
+                    self._json_object(legacy_head_raw, "legacy event head")
+                    if legacy_head_raw is not None
+                    else None
+                )
                 if (
-                    catalogue_event_head is not None
-                    or ledger.get("event_sha256") is not None
-                    or ledger.get("event_id") is not None
-                    or ledger.get("previous_event_sha256") is not None
+                    sequence_now != 0
+                    or catalogue_event_head is not None
+                    or not isinstance(legacy_head, Mapping)
+                    or set(legacy_head) != {
+                        "event_id",
+                        "event_sha256",
+                        "format",
+                        "previous_event_sha256",
+                        "schema_version",
+                        "sequence",
+                    }
+                    or legacy_head.get("format") != "sfra.memory.event-head.v1"
+                    or type(legacy_head.get("schema_version")) is not int
+                    or legacy_head.get("schema_version") != 1
+                    or type(legacy_head.get("sequence")) is not int
+                    or legacy_head.get("sequence") != 0
+                    or legacy_head.get("event_id") is not None
+                    or legacy_head.get("event_sha256") is not None
+                    or legacy_head.get("previous_event_sha256") is not None
                 ):
-                    raise MemoryStoreError("empty event ledger and catalogue event head disagree")
+                    raise MemoryStoreError(
+                        "v2 event ledger is missing; only a verified empty candidate catalogue may bootstrap it"
+                    )
+                event_pair = empty_event_ledger_pair_for_commit(self.port, head)
             else:
-                previous_event_id = ledger.get("event_id")
-                previous_event_digest = ledger.get("event_sha256")
-                previous_link_digest = ledger.get("previous_event_sha256")
+                event_ledger_head = self._json_object(event_ledger_head_raw, "v2 event-ledger HEAD")
+                required_head_fields = {
+                    "event_count",
+                    "event_id_key",
+                    "event_sha256",
+                    "format",
+                    "previous_event_sha256",
+                    "root_path",
+                    "root_sha256",
+                    "schema_version",
+                    "sequence",
+                }
+                event_count = event_ledger_head.get("event_count")
+                event_sequence = event_ledger_head.get("sequence")
+                event_sha = event_ledger_head.get("event_sha256")
+                root_sha = event_ledger_head.get("root_sha256")
+                previous_event_sha = event_ledger_head.get("previous_event_sha256")
                 if (
-                    not isinstance(catalogue_event_head, Mapping)
-                    or catalogue_event_head.get("sequence") != sequence_now
-                    or catalogue_event_head.get("event_id") != previous_event_id
-                    or catalogue_event_head.get("event_sha256") != previous_event_digest
-                    or not isinstance(previous_event_id, str)
-                    or not _EVENT_ID_RE.fullmatch(previous_event_id)
-                    or not isinstance(previous_event_digest, str)
-                    or not re.fullmatch(r"^sha256:[0-9a-f]{64}$", previous_event_digest)
+                    set(event_ledger_head) != required_head_fields
+                    or event_ledger_head.get("format") != "sfra.memory.event-ledger-head.v2"
+                    or type(event_ledger_head.get("schema_version")) is not int
+                    or event_ledger_head.get("schema_version") != 2
+                    or type(event_count) is not int
+                    or event_count < 1
+                    or type(event_sequence) is not int
+                    or event_sequence != event_count
+                    or event_sequence != sequence_now
+                    or not isinstance(event_ledger_head.get("event_id_key"), str)
+                    or not re.fullmatch(r"^sha256:[0-9a-f]{64}$", event_ledger_head["event_id_key"])
+                    or not isinstance(event_sha, str)
+                    or not re.fullmatch(r"^sha256:[0-9a-f]{64}$", event_sha)
                     or (
-                        previous_link_digest is not None
+                        previous_event_sha is not None
                         and (
-                            not isinstance(previous_link_digest, str)
-                            or not re.fullmatch(r"^sha256:[0-9a-f]{64}$", previous_link_digest)
+                            not isinstance(previous_event_sha, str)
+                            or not re.fullmatch(r"^sha256:[0-9a-f]{64}$", previous_event_sha)
                         )
                     )
+                    or not isinstance(root_sha, str)
+                    or not re.fullmatch(r"^sha256:[0-9a-f]{64}$", root_sha)
+                    or event_ledger_head.get("root_path") != event_ledger_root_path(root_sha)
                 ):
-                    raise MemoryStoreError("catalogue event head and event ledger disagree")
-                previous_event_path = f"{MEMORY_ROOT}events/{previous_event_id}.json"
-                previous_event_bytes = read_exact(head, previous_event_path)
+                    raise MemoryStoreError("v2 event-ledger HEAD is malformed or diverges from catalogue generation")
+
+                root_bytes = read_exact(head, event_ledger_head["root_path"])
+                if root_bytes is None or content_digest(root_bytes) != root_sha:
+                    raise MemoryStoreError("v2 event-ledger root descriptor is missing or corrupt")
+                try:
+                    event_pair = EventLedgerIndexPair.from_root_descriptor(self.port, head, root_bytes)
+                    if event_pair.event_count != event_count:
+                        raise MemoryStoreError("v2 event-ledger root count disagrees with HEAD")
+                    tail_event_bytes = read_exact(head, event_record_path(event_sha))
+                    if (
+                        not isinstance(tail_event_bytes, bytes)
+                        or content_digest(tail_event_bytes) != event_sha
+                    ):
+                        raise MemoryStoreError("v2 event-ledger tail record is missing or corrupt")
+                    tail_event = self._json_object(tail_event_bytes, "v2 event-ledger tail event")
+                    tail_event_id = tail_event.get("event_id")
+                    if (
+                        canonical_json_bytes(tail_event) != tail_event_bytes
+                        or tail_event.get("format") != "sfra.memory.event.v1"
+                        or type(tail_event.get("schema_version")) is not int
+                        or tail_event.get("schema_version") != 1
+                        or type(tail_event.get("sequence")) is not int
+                        or tail_event.get("sequence") != event_count
+                        or not isinstance(tail_event_id, str)
+                        or event_id_key(tail_event_id) != event_ledger_head["event_id_key"]
+                        or tail_event.get("previous_event_sha256") != previous_event_sha
+                    ):
+                        raise MemoryStoreError("v2 event-ledger tail event does not match HEAD")
+                    event_pair.verify_event(tail_event_id, event_sha, event_count)
+                except EventLedgerIndexError as exc:
+                    raise MemoryStoreError(f"v2 event-ledger validation failed: {exc}") from None
+
                 if (
-                    not isinstance(previous_event_bytes, bytes)
-                    or content_digest(previous_event_bytes) != previous_event_digest
+                    not isinstance(catalogue_event_head, Mapping)
+                    or set(catalogue_event_head) != {"event_id", "event_sha256", "sequence"}
+                    or catalogue_event_head.get("sequence") != event_count
+                    or catalogue_event_head.get("event_id") != tail_event_id
+                    or catalogue_event_head.get("event_sha256") != event_sha
                 ):
-                    raise MemoryStoreError("current event ledger references a missing or corrupt tail event")
-                previous_event = self._json_object(previous_event_bytes, "previous event")
-                if (
-                    canonical_json_bytes(previous_event) != previous_event_bytes
-                    or previous_event.get("format") != "sfra.memory.event.v1"
-                    or type(previous_event.get("schema_version")) is not int
-                    or previous_event.get("schema_version") != 1
-                    or previous_event.get("event_id") != previous_event_id
-                    or previous_event.get("sequence") != sequence_now
-                    or previous_event.get("previous_event_sha256") != previous_link_digest
-                    or previous_event.get("payload_sha256") is None
-                ):
-                    raise MemoryStoreError("current event ledger tail record is inconsistent")
+                    raise MemoryStoreError("catalogue event head and v2 event ledger disagree")
+
+            if event_pair.event_count != sequence_now:
+                raise MemoryStoreError("catalogue generation and v2 event-ledger sequence diverged")
 
             indexes = catalogue.get("catalogue_indexes")
             if not isinstance(indexes, Mapping) or set(indexes) != family_names:
@@ -1473,8 +1511,77 @@ class MemoryStore:
             if existing_object is not None and existing_object != object_bytes:
                 raise MemoryStoreError("content-addressed object path collision")
 
-            sequence = sequence_now + 1
-            previous_event_sha = ledger.get("event_sha256")
+            prior_event_key = event_id_key(event_id)
+            prior_event_sha = event_pair.event_ids.get(prior_event_key)
+            if prior_event_sha is not None:
+                prior_event_bytes = read_exact(head, event_record_path(prior_event_sha))
+                if (
+                    not isinstance(prior_event_bytes, bytes)
+                    or content_digest(prior_event_bytes) != prior_event_sha
+                ):
+                    raise MemoryStoreError("idempotent event record is missing or corrupt")
+                prior_event = self._json_object(prior_event_bytes, "existing v2 event")
+                if (
+                    canonical_json_bytes(prior_event) != prior_event_bytes
+                    or prior_event.get("format") != "sfra.memory.event.v1"
+                    or type(prior_event.get("schema_version")) is not int
+                    or prior_event.get("schema_version") != 1
+                    or prior_event.get("event_id") != event_id
+                    or type(prior_event.get("sequence")) is not int
+                    or prior_event.get("sequence") < 1
+                ):
+                    raise MemoryStoreError("idempotent event identity or canonical form is invalid")
+                if (
+                    prior_event.get("payload_sha256") != object_sha
+                    or prior_event.get("event_type") != event_type
+                    or prior_event.get("created_at") != created_at
+                    or prior_event.get("actor") != {"actor_type": actor_type, "actor_id": actor_id}
+                    or prior_event.get("target") != {"target_type": target_type, "target_id": computed_logical_id}
+                    or prior_event.get("metadata") != {"record_kind": record_kind}
+                ):
+                    raise IdempotencyConflict("event_id already belongs to a different payload or event metadata")
+
+                observed_object = read_exact(head, object_path)
+                observed_event_payload = read_exact(head, event_payload_object_path(object_sha))
+                if observed_object != object_bytes or observed_event_payload != object_bytes:
+                    raise MemoryStoreError("idempotent event points to a missing or inconsistent payload object")
+                for extra_path, extra_payload in extra_objects.items():
+                    if read_exact(head, extra_path) != extra_payload:
+                        raise MemoryStoreError("idempotent event points to a missing or inconsistent chunk")
+                validate_payload_chunks(head)
+                try:
+                    if record_kind == "interaction_record" and isinstance(supplied.get("transcript_payload"), Mapping):
+                        for part in supplied["transcript_payload"]["parts"]:
+                            event_pair.verify_payload_chunk("interactions", part["sha256"])
+                    elif record_kind == "computation_artifact":
+                        for part in supplied["payload"]["parts"]:
+                            event_pair.verify_payload_chunk("artifacts", part["sha256"])
+                    replay_plan = prepare_event_ledger_commit(
+                        event_pair,
+                        expected_head_sha=head,
+                        event_bytes=prior_event_bytes,
+                        payload_object_bytes=object_bytes,
+                        additional_blobs={},
+                    )
+                    if replay_plan is not None:
+                        raise MemoryStoreError("existing event ID did not resolve to an exact ledger replay")
+                except EventLedgerIndexError as exc:
+                    raise MemoryStoreError(f"idempotent event-ledger validation failed: {exc}") from None
+
+                return AppendResult(
+                    branch=MEMORY_BRANCH,
+                    commit_sha=head,
+                    logical_id=computed_logical_id,
+                    object_sha256=object_sha,
+                    object_path=object_path,
+                    event_id=event_id,
+                    event_sha256=prior_event_sha,
+                    sequence=int(prior_event["sequence"]),
+                    idempotent_replay=True,
+                )
+
+            sequence = event_pair.event_count + 1
+            previous_event_sha = event_pair.ordered.get(event_pair.event_count - 1) if event_pair.event_count else None
             event = {
                 "format": "sfra.memory.event.v1",
                 "schema_version": 1,
@@ -1489,15 +1596,49 @@ class MemoryStore:
                 "metadata": {"record_kind": record_kind},
             }
             event_bytes = canonical_json_bytes(event)
-            event_sha = content_digest(event_bytes)
-            head_data = {
-                "format": "sfra.memory.event-head.v1",
-                "schema_version": 1,
-                "sequence": sequence,
-                "event_id": event_id,
-                "event_sha256": event_sha,
-                "previous_event_sha256": previous_event_sha,
-            }
+
+            new_chunk_blobs: dict[str, bytes] = {}
+            for chunk_path, chunk_bytes in extra_objects.items():
+                namespace = (
+                    "interactions"
+                    if chunk_path.startswith("memory/v1/interactions/chunks/")
+                    else "artifacts"
+                )
+                chunk_digest = content_digest(chunk_bytes)
+                chunk_key = payload_chunk_key(namespace, chunk_digest)
+                indexed_digest = event_pair.payload_chunks.get(chunk_key)
+                if indexed_digest is None:
+                    new_chunk_blobs[chunk_path] = chunk_bytes
+                elif indexed_digest != chunk_digest:
+                    raise MemoryStoreError("payload chunk index identity conflicts with content-addressed bytes")
+
+            try:
+                event_plan = prepare_event_ledger_commit(
+                    event_pair,
+                    expected_head_sha=head,
+                    event_bytes=event_bytes,
+                    payload_object_bytes=object_bytes,
+                    additional_blobs=new_chunk_blobs,
+                )
+            except EventLedgerIdempotencyConflict as exc:
+                raise IdempotencyConflict(str(exc)) from None
+            except EventLedgerIndexError as exc:
+                raise MemoryStoreError(f"v2 event-ledger append planning failed: {exc}") from None
+            if event_plan is None:
+                raise MemoryStoreError("new event unexpectedly resolved as an idempotent replay")
+
+            try:
+                if record_kind == "interaction_record" and isinstance(supplied.get("transcript_payload"), Mapping):
+                    for part in supplied["transcript_payload"]["parts"]:
+                        event_pair.verify_payload_chunk("interactions", part["sha256"])
+                elif record_kind == "computation_artifact":
+                    for part in supplied["payload"]["parts"]:
+                        event_pair.verify_payload_chunk("artifacts", part["sha256"])
+            except EventLedgerIndexError as exc:
+                raise MemoryStoreError(f"new payload chunk references were not indexed: {exc}") from None
+
+            sequence = event_plan.sequence
+            event_sha = event_plan.event_sha256
 
             catalogue["catalogue_indexes"] = dict(indexes)
             catalogue["catalogue_indexes"][catalogue_key] = pointer_update
@@ -1509,16 +1650,14 @@ class MemoryStore:
             }
             catalogue["updated_at"] = created_at
 
-            updates = dict(extra_objects)
+            updates = dict(event_plan.updates)
             updates[object_path] = object_bytes
-            updates[event_path] = event_bytes
-            updates[ledger_path] = canonical_json_bytes(head_data)
             updates[catalogue_path] = canonical_json_bytes(catalogue)
 
             if index_changed:
                 updates[new_root_path] = new_root_bytes
                 for node_digest, node_bytes in index_pair.created_nodes.items():
-                    node_path = INDEX_NODE_PATH_PREFIX + node_digest.split(":", 1)[1] + ".json"
+                    node_path = INDEX_NODE_PATH_PREFIX + node_digest.split(":")[1] + ".json"
                     existing_node = read_exact(head, node_path)
                     if existing_node is not None and existing_node != node_bytes:
                         raise MemoryStoreError("content-addressed index node path collision")
