@@ -9,14 +9,14 @@ import pytest
 from sfra_memory.canonical import canonical_json_bytes, content_digest
 from sfra_memory.catalogue_index_prototype import (
     CatalogueIndexError,
-    CatalogueIndexPrototype,
+    CatalogueIndexPair,
     INDEX_NODE_PATH_PREFIX,
     PersistentCatalogueIndexReader,
     MAX_BLOB_BYTES,
     MAX_PAGE_ENTRIES,
     NodeRef,
     PersistentBPlusTree,
-    build_prototype_indexes,
+    build_catalogue_indexes,
     decode_cursor,
     encode_cursor,
 )
@@ -27,7 +27,7 @@ def digest_for(number: int) -> str:
 
 
 def test_empty_and_single_entry_roots_are_bounded_and_well_formed() -> None:
-    ordered, membership, root_bytes = build_prototype_indexes([])
+    ordered, membership, root_bytes = build_catalogue_indexes([])
     root = json.loads(root_bytes)
 
     assert root["record_count"] == 0
@@ -38,7 +38,7 @@ def test_empty_and_single_entry_roots_are_bounded_and_well_formed() -> None:
     assert max(map(len, membership.nodes.values())) < 64 * 1024
 
     only = digest_for(1)
-    ordered, membership, root_bytes = build_prototype_indexes([only])
+    ordered, membership, root_bytes = build_catalogue_indexes([only])
     assert ordered.page(0, 10) == [(0, only)]
     assert membership.get(only) == only
     assert json.loads(root_bytes)["record_count"] == 1
@@ -52,12 +52,12 @@ def test_ordered_bulk_load_rejects_sequence_gaps() -> None:
 def test_duplicate_digest_membership_is_rejected_before_tree_construction() -> None:
     digest = digest_for(1)
     with pytest.raises(CatalogueIndexError, match="duplicate"):
-        build_prototype_indexes([digest, digest])
+        build_catalogue_indexes([digest, digest])
 
 
 def test_membership_and_order_trees_preserve_distinct_semantics() -> None:
     values = [digest_for(i) for i in range(513)]
-    ordered, membership, _ = build_prototype_indexes(values)
+    ordered, membership, _ = build_catalogue_indexes(values)
 
     assert ordered.page(0, 3) == [(0, values[0]), (1, values[1]), (2, values[2])]
     assert ordered.page(254, 5) == [(i, values[i]) for i in range(254, 259)]
@@ -76,7 +76,7 @@ def test_membership_and_order_trees_preserve_distinct_semantics() -> None:
 def test_paired_append_is_atomic_unique_and_preserves_append_order() -> None:
     ordered = PersistentBPlusTree("ordered", leaf_capacity=2, fanout=3)
     membership = PersistentBPlusTree("membership", leaf_capacity=2, fanout=3)
-    index = CatalogueIndexPrototype(ordered, membership)
+    index = CatalogueIndexPair(ordered, membership)
 
     ordered_history = [ordered.root.sha256]
     membership_history = [membership.root.sha256]
@@ -105,7 +105,7 @@ def test_paired_append_is_atomic_unique_and_preserves_append_order() -> None:
 def test_paired_append_rolls_back_both_index_paths_on_second_tree_failure(monkeypatch) -> None:
     ordered = PersistentBPlusTree("ordered", leaf_capacity=2, fanout=3)
     membership = PersistentBPlusTree("membership", leaf_capacity=2, fanout=3)
-    index = CatalogueIndexPrototype(ordered, membership)
+    index = CatalogueIndexPair(ordered, membership)
     for number in range(8):
         index.append(digest_for(number))
 
@@ -140,7 +140,7 @@ def test_fanout_and_fanout_squared_boundaries_produce_balanced_roots() -> None:
 
     for size in sizes:
         values = [digest_for(i) for i in range(size)]
-        ordered, membership, root_bytes = build_prototype_indexes(
+        ordered, membership, root_bytes = build_catalogue_indexes(
             values, leaf_capacity=leaf_capacity, fanout=fanout
         )
         descriptor = json.loads(root_bytes)
@@ -226,7 +226,7 @@ def test_cursor_is_bound_to_exact_memory_commit_and_catalogue_root() -> None:
 def test_one_million_synthetic_entries_keep_every_blob_and_root_bounded() -> None:
     count = 1_000_000
     values = [f"sha256:{number:064x}" for number in range(count)]
-    ordered, membership, root_bytes = build_prototype_indexes(values)
+    ordered, membership, root_bytes = build_catalogue_indexes(values)
     descriptor = json.loads(root_bytes)
 
     max_ordered_node = max(map(len, ordered.nodes.values()))
@@ -367,7 +367,7 @@ class InMemoryPinnedReadPort:
 
 def make_pinned_reader(count: int = 100):
     values = [digest_for(number) for number in range(count)]
-    ordered, membership, root_bytes = build_prototype_indexes(
+    ordered, membership, root_bytes = build_catalogue_indexes(
         values, leaf_capacity=8, fanout=8
     )
     files: dict[str, bytes] = {}
@@ -461,7 +461,7 @@ def test_pinned_reader_rejects_root_extensions_and_unbounded_page_requests() -> 
 
 
 def test_empty_pinned_index_returns_no_pages_and_no_membership() -> None:
-    _ordered, _membership, root_bytes = build_prototype_indexes([])
+    _ordered, _membership, root_bytes = build_catalogue_indexes([])
     files: dict[str, bytes] = {}
     for tree in (_ordered, _membership):
         for digest, raw in tree.nodes.items():
@@ -480,7 +480,7 @@ def test_empty_pinned_index_returns_no_pages_and_no_membership() -> None:
 
 def test_pinned_reader_rejects_invalid_child_ranges_before_following_them() -> None:
     values = [digest_for(number) for number in range(40)]
-    ordered, membership, root_bytes = build_prototype_indexes(
+    ordered, membership, root_bytes = build_catalogue_indexes(
         values, leaf_capacity=4, fanout=4
     )
     files: dict[str, bytes] = {}
