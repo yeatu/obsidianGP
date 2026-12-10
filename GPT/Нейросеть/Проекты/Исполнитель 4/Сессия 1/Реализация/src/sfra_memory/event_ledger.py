@@ -42,9 +42,9 @@ EVENT_LEDGER_FORMAT = "sfra.memory.event-ledger-index.v2"
 EVENT_LEDGER_NODE_PATH_PREFIX = "memory/v1/ledger/v2/index-nodes/sha256/"
 EVENT_LEDGER_ROOT_PATH_PREFIX = "memory/v1/ledger/v2/index-roots/sha256/"
 EVENT_RECORD_PATH_PREFIX = "memory/v1/ledger/v2/event-records/sha256/"
-_EVENT_RECORD_FILENAME_RE = re.compile(r"^([0-9a-f]{64})\.json$")
+_EVENT_RECORD_FILENAME_RE = re.compile(r"^([0-9a-f]{2})/([0-9a-f]{62})\.json$")
 EVENT_LEDGER_HEAD_PATH = "memory/v1/ledger/v2/HEAD.json"
-EVENT_OBJECT_PATH_PREFIX = "memory/v1/objects/sha256/"
+EVENT_OBJECT_PATH_PREFIX = "memory/v1/ledger/v2/event-objects/sha256/"
 _EVENT_CHUNK_PATH_RE = re.compile(
     r"^memory/v1/(?:artifacts|interactions)/chunks/[0-9a-f]{64}\.bin$"
 )
@@ -164,25 +164,32 @@ def event_sequence_key(sequence: int) -> str:
     return content_digest(EVENT_SEQUENCE_DOMAIN + str(sequence).encode("ascii"))
 
 
-def event_ledger_node_path(digest: str) -> str:
-    """Return the fixed content-addressed path for one immutable ledger index node."""
+def _sharded_digest_path(prefix: str, digest: str, suffix: str = ".json") -> str:
+    """Build a two-hex directory shard path for a full SHA-256 reference."""
     if not isinstance(digest, str) or not SHA256_REF_RE.fullmatch(digest):
-        raise EventLedgerIndexError("event-ledger node identity is invalid")
-    return EVENT_LEDGER_NODE_PATH_PREFIX + digest.split(":", 1)[1] + ".json"
+        raise EventLedgerIndexError("content-addressed path identity is invalid")
+    hex_digest = digest.split(":", 1)[1]
+    return prefix + hex_digest[:2] + "/" + hex_digest[2:] + suffix
+
+
+def event_ledger_node_path(digest: str) -> str:
+    """Return the sharded immutable path for one ledger index node."""
+    return _sharded_digest_path(EVENT_LEDGER_NODE_PATH_PREFIX, digest)
 
 
 def event_ledger_root_path(digest: str) -> str:
-    """Return the fixed content-addressed path for one immutable ledger root descriptor."""
-    if not isinstance(digest, str) or not SHA256_REF_RE.fullmatch(digest):
-        raise EventLedgerIndexError("event-ledger root identity is invalid")
-    return EVENT_LEDGER_ROOT_PATH_PREFIX + digest.split(":", 1)[1] + ".json"
+    """Return the sharded immutable path for one ledger root descriptor."""
+    return _sharded_digest_path(EVENT_LEDGER_ROOT_PATH_PREFIX, digest)
 
 
 def event_record_path(digest: str) -> str:
-    """Return the immutable content-addressed path for the event JSON bytes."""
-    if not isinstance(digest, str) or not SHA256_REF_RE.fullmatch(digest):
-        raise EventLedgerIndexError("event record identity is invalid")
-    return EVENT_RECORD_PATH_PREFIX + digest.split(":", 1)[1] + ".json"
+    """Return the sharded immutable path for the event JSON bytes."""
+    return _sharded_digest_path(EVENT_RECORD_PATH_PREFIX, digest)
+
+
+def event_payload_object_path(digest: str) -> str:
+    """Return the sharded immutable path for an event's payload object."""
+    return _sharded_digest_path(EVENT_OBJECT_PATH_PREFIX, digest)
 
 
 def _node_ref(value: Any, label: str, *, kind: str, total: int) -> NodeRef:
@@ -324,6 +331,7 @@ class EventLedgerIndexPair:
             port=port,
             commit_sha=commit_sha,
             node_path_prefix=EVENT_LEDGER_NODE_PATH_PREFIX,
+            node_path_sharded=True,
         )
         event_ids = PersistentBPlusTree.from_persisted_root(
             "mapping",
@@ -333,6 +341,7 @@ class EventLedgerIndexPair:
             port=port,
             commit_sha=commit_sha,
             node_path_prefix=EVENT_LEDGER_NODE_PATH_PREFIX,
+            node_path_sharded=True,
         )
         event_digests = PersistentBPlusTree.from_persisted_root(
             "mapping",
@@ -342,6 +351,7 @@ class EventLedgerIndexPair:
             port=port,
             commit_sha=commit_sha,
             node_path_prefix=EVENT_LEDGER_NODE_PATH_PREFIX,
+            node_path_sharded=True,
         )
         return cls(
             ordered,
@@ -603,7 +613,7 @@ def prepare_event_ledger_commit(
     if event.get("previous_event_sha256") != previous_event_sha:
         raise EventLedgerIndexError("event previous-event digest does not match the current ledger tail")
 
-    object_path = EVENT_OBJECT_PATH_PREFIX + payload_sha.split(":", 1)[1] + ".json"
+    object_path = event_payload_object_path(payload_sha)
     extras = dict(additional_blobs or {})
     validated_extras: dict[str, bytes] = {}
     for extra_path, extra_bytes in extras.items():
@@ -828,7 +838,7 @@ def audit_event_ledger_stream(
                 raise EventLedgerStreamAuditError(f"event record {sequence} index membership failed: {exc}") from exc
 
             payload_sha = event["payload_sha256"]
-            payload_path = EVENT_OBJECT_PATH_PREFIX + payload_sha.split(":", 1)[1] + ".json"
+            payload_path = event_payload_object_path(payload_sha)
             payload_bytes = port.read_file(commit_sha, payload_path)
             if payload_bytes is None:
                 raise EventLedgerStreamAuditError(f"event record {sequence} payload object is missing")
@@ -881,8 +891,8 @@ def audit_event_ledger_stream(
                 filename = path[len(EVENT_RECORD_PATH_PREFIX):]
                 match = _EVENT_RECORD_FILENAME_RE.fullmatch(filename)
                 if match is None:
-                    raise EventLedgerStreamAuditError("event-record directory contains a non-digest filename")
-                event_sha = "sha256:" + match.group(1)
+                    raise EventLedgerStreamAuditError("event-record directory contains a non-sharded digest filename")
+                event_sha = "sha256:" + match.group(1) + match.group(2)
                 event_record_file_count += 1
                 if pair.event_digests.get(event_sha) is None:
                     orphan_event_record_count += 1
