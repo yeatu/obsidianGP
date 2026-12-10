@@ -1086,12 +1086,27 @@ class MemoryStore:
             raise ValueError(
                 "v2 writer currently supports knowledge_record, interaction_record, and computation_artifact only"
             )
-        if not _EVENT_ID_RE.fullmatch(event_id or ""):
+        if not isinstance(event_id, str) or not _EVENT_ID_RE.fullmatch(event_id):
             raise ValueError("event_id must be a stable 1-128 character idempotency key")
-        if actor_type not in {"user", "assistant", "system", "tool"} or not actor_id:
+        if (
+            not isinstance(actor_type, str)
+            or actor_type not in {"user", "assistant", "system", "tool"}
+            or not isinstance(actor_id, str)
+            or not actor_id
+        ):
             raise ValueError("actor identity is invalid")
+        if not isinstance(record, Mapping):
+            raise ValueError("record must be a mapping")
         if not isinstance(target_type, str) or not target_type:
             raise ValueError("target_type is required")
+        expected_target_type = {
+            "interaction_record": "interaction",
+            "computation_artifact": "artifact",
+        }.get(record_kind)
+        if expected_target_type is not None and target_type != expected_target_type:
+            raise ValueError(f"{record_kind} events require target_type={expected_target_type!r}")
+        if not isinstance(created_at, str):
+            raise ValueError("created_at must be an ISO-8601 string")
 
         self._parse_time(created_at)
         id_field, schema_name, catalogue_key, default_event_type = _ID_FIELDS[record_kind]
@@ -1122,6 +1137,8 @@ class MemoryStore:
         object_path = f"{MEMORY_ROOT}objects/sha256/{object_sha.split(':', 1)[1]}.json"
         event_path = f"{MEMORY_ROOT}events/{event_id}.json"
 
+        if additional_objects is not None and not isinstance(additional_objects, Mapping):
+            raise ValueError("additional_objects must be a path-to-bytes mapping")
         extra_objects = dict(additional_objects or {})
         for extra_path, extra_payload in extra_objects.items():
             if not isinstance(extra_path, str) or not re.fullmatch(
@@ -1141,6 +1158,12 @@ class MemoryStore:
             )
             if extra_path != expected_chunk_path:
                 raise ValueError("artifact chunk path does not match its SHA-256 content identity")
+
+        def read_exact(head: str, path: str) -> bytes | None:
+            streaming_reader = getattr(self.port, "read_file_streaming", None)
+            if callable(streaming_reader):
+                return streaming_reader(head, path)
+            return read_exact(head, path)
 
         def validate_payload_chunks(head: str) -> None:
             expected_paths: set[str] = set()
@@ -1180,7 +1203,7 @@ class MemoryStore:
                         expected_paths.add(expected_path)
                         chunk = extra_objects.get(expected_path)
                         if chunk is None:
-                            chunk = self.port.read_file(head, expected_path)
+                            chunk = read_exact(head, expected_path)
                         if (
                             not isinstance(chunk, bytes)
                             or len(chunk) != part["byte_size"]
@@ -1228,7 +1251,7 @@ class MemoryStore:
                     expected_paths.add(expected_path)
                     chunk = extra_objects.get(expected_path)
                     if chunk is None:
-                        chunk = self.port.read_file(head, expected_path)
+                        chunk = read_exact(head, expected_path)
                     if (
                         not isinstance(chunk, bytes)
                         or len(chunk) != part["byte_size"]
@@ -1260,7 +1283,7 @@ class MemoryStore:
 
         for _attempt in range(self.max_retries):
             head = self.port.branch_head(MEMORY_BRANCH)
-            prior_event = self.port.read_file(head, event_path)
+            prior_event = read_exact(head, event_path)
             if prior_event is not None:
                 event = self._json_object(prior_event, "existing event")
                 if (
@@ -1282,11 +1305,11 @@ class MemoryStore:
                     or event.get("metadata") != {"record_kind": record_kind}
                 ):
                     raise IdempotencyConflict("event_id already belongs to a different payload or event metadata")
-                observed_object = self.port.read_file(head, object_path)
+                observed_object = read_exact(head, object_path)
                 if observed_object != object_bytes:
                     raise MemoryStoreError("idempotent event points to a missing or inconsistent object")
                 for extra_path, extra_payload in extra_objects.items():
-                    if self.port.read_file(head, extra_path) != extra_payload:
+                    if read_exact(head, extra_path) != extra_payload:
                         raise MemoryStoreError("idempotent event points to a missing or inconsistent chunk")
                 validate_payload_chunks(head)
                 return AppendResult(
@@ -1303,13 +1326,13 @@ class MemoryStore:
 
             self._schema_validate(head, schema_name, supplied)
             for extra_path, extra_payload in extra_objects.items():
-                observed_extra = self.port.read_file(head, extra_path)
+                observed_extra = read_exact(head, extra_path)
                 if observed_extra is not None and observed_extra != extra_payload:
                     raise MemoryStoreError("content-addressed artifact chunk collision")
             validate_payload_chunks(head)
 
-            catalogue_raw = self.port.read_file(head, catalogue_path)
-            ledger_raw = self.port.read_file(head, ledger_path)
+            catalogue_raw = read_exact(head, catalogue_path)
+            ledger_raw = read_exact(head, ledger_path)
             if catalogue_raw is None or ledger_raw is None:
                 raise MemoryStoreError("memory catalogue or event head is missing")
             catalogue = self._json_object(catalogue_raw, "catalogue")
@@ -1372,7 +1395,7 @@ class MemoryStore:
                 ):
                     raise MemoryStoreError("catalogue event head and event ledger disagree")
                 previous_event_path = f"{MEMORY_ROOT}events/{previous_event_id}.json"
-                previous_event_bytes = self.port.read_file(head, previous_event_path)
+                previous_event_bytes = read_exact(head, previous_event_path)
                 if (
                     not isinstance(previous_event_bytes, bytes)
                     or content_digest(previous_event_bytes) != previous_event_digest
@@ -1411,7 +1434,7 @@ class MemoryStore:
                 )
             ):
                 raise MemoryStoreError(f"v2 catalogue root pointer for {catalogue_key} is invalid")
-            root_bytes = self.port.read_file(head, root_path)
+            root_bytes = read_exact(head, root_path)
             if root_bytes is None or content_digest(root_bytes) != root_digest:
                 raise MemoryStoreError("v2 catalogue index root is missing or corrupt")
 
@@ -1430,7 +1453,7 @@ class MemoryStore:
                     f"{MEMORY_ROOT}catalogue/index-roots/{catalogue_key}/sha256/"
                     f"{new_root_digest.split(':', 1)[1]}.json"
                 )
-                existing_root = self.port.read_file(head, new_root_path)
+                existing_root = read_exact(head, new_root_path)
                 if existing_root is not None and existing_root != new_root_bytes:
                     raise MemoryStoreError("content-addressed catalogue root path collision")
                 pointer_update = {
@@ -1441,7 +1464,7 @@ class MemoryStore:
             else:
                 pointer_update = dict(pointer)
 
-            existing_object = self.port.read_file(head, object_path)
+            existing_object = read_exact(head, object_path)
             if existing_object is not None and existing_object != object_bytes:
                 raise MemoryStoreError("content-addressed object path collision")
 
@@ -1491,7 +1514,7 @@ class MemoryStore:
                 updates[new_root_path] = new_root_bytes
                 for node_digest, node_bytes in index_pair.created_nodes.items():
                     node_path = INDEX_NODE_PATH_PREFIX + node_digest.split(":", 1)[1] + ".json"
-                    existing_node = self.port.read_file(head, node_path)
+                    existing_node = read_exact(head, node_path)
                     if existing_node is not None and existing_node != node_bytes:
                         raise MemoryStoreError("content-addressed index node path collision")
                     updates[node_path] = node_bytes
