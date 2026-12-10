@@ -380,6 +380,7 @@ class AtomicEventLedgerPort:
         self.commit_count = 0
         self.commits: list[dict[str, object]] = []
         self.read_calls: list[tuple[str, str]] = []
+        self.path_scan_calls: list[tuple[str, str]] = []
 
     def branch_head(self, branch: str = MEMORY_BRANCH) -> str:
         if branch != MEMORY_BRANCH:
@@ -389,6 +390,15 @@ class AtomicEventLedgerPort:
     def read_file(self, commit_sha: str, path: str) -> bytes | None:
         self.read_calls.append((commit_sha, path))
         return self.snapshots.get(commit_sha, {}).get(path)
+
+    def iter_paths(self, commit_sha: str, prefix: str):
+        self.path_scan_calls.append((commit_sha, prefix))
+        snapshot = self.snapshots.get(commit_sha)
+        if snapshot is None:
+            raise ValueError("unknown immutable commit")
+        for path in sorted(snapshot):
+            if path.startswith(prefix):
+                yield path
 
     def commit_files(
         self,
@@ -684,13 +694,23 @@ def test_streaming_event_ledger_auditor_reads_exact_commit_in_bounded_pages() ->
     exact_head = port.head
     port.read_calls.clear()
 
-    result = audit_event_ledger_stream(port, exact_head, page_size=2)
+    result = audit_event_ledger_stream(
+        port,
+        exact_head,
+        page_size=2,
+        scan_orphan_event_records=True,
+    )
 
     assert result.commit_sha == exact_head
     assert result.event_count == 7
     assert result.page_count == 4
     assert last_event_bytes is not None
     assert result.last_event_sha256 == content_digest(last_event_bytes)
+    assert result.event_record_file_count == 7
+    assert result.orphan_event_record_count == 0
+    assert port.path_scan_calls == [
+        (exact_head, "memory/v1/ledger/v2/event-records/sha256/")
+    ]
     assert port.read_calls
     assert {commit for commit, _path in port.read_calls} == {exact_head}
     # Pages of two events: the ordered index is fetched for four separate pages.
@@ -821,3 +841,46 @@ def test_streaming_event_ledger_auditor_rejects_oversized_head_and_payload_blobs
     port.snapshots[exact_head][payload_path] = b"x" * (MAX_BLOB_BYTES + 1)
     with pytest.raises(EventLedgerStreamAuditError, match="payload object exceeds"):
         audit_event_ledger_stream(port, exact_head, page_size=1)
+
+
+
+def test_streaming_event_ledger_auditor_detects_orphan_event_record_files() -> None:
+    from sfra_memory.event_ledger import audit_event_ledger_stream
+
+    port, _root = make_empty_atomic_ledger_port()
+    _commit, event_bytes = append_synthetic_event(port, 1)
+    exact_head = port.head
+
+    orphan_payload = event_payload(777)
+    orphan_bytes = event_record(
+        "orphan-event-777",
+        777,
+        content_digest(orphan_payload),
+        content_digest(event_bytes),
+    )
+    orphan_sha = content_digest(orphan_bytes)
+    port.snapshots[exact_head][event_record_path(orphan_sha)] = orphan_bytes
+
+    with pytest.raises(EventLedgerStreamAuditError, match="1 unindexed orphan"):
+        audit_event_ledger_stream(
+            port,
+            exact_head,
+            page_size=1,
+            scan_orphan_event_records=True,
+        )
+
+
+def test_empty_stream_audit_can_scan_event_record_directory() -> None:
+    from sfra_memory.event_ledger import audit_event_ledger_stream
+
+    port, _root = make_empty_atomic_ledger_port()
+    result = audit_event_ledger_stream(
+        port,
+        port.head,
+        page_size=1,
+        scan_orphan_event_records=True,
+    )
+    assert result.event_count == 0
+    assert result.page_count == 0
+    assert result.event_record_file_count == 0
+    assert result.orphan_event_record_count == 0
