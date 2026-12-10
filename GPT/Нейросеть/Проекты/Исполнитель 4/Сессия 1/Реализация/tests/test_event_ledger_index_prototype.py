@@ -346,8 +346,9 @@ def test_event_record_path_is_digest_addressed() -> None:
 def event_payload(number: int) -> bytes:
     return canonical_json_bytes(
         {
-            "format": "synthetic.event-payload.v1",
+            "format": "sfra.interaction-record.v1",
             "schema_version": 1,
+            "interaction_id": f"interaction-{number}",
             "record_key": f"payload-{number:04d}",
             "entries": [],
             "value": f"synthetic payload {number}",
@@ -375,7 +376,7 @@ def event_record(
             "actor": {"actor_type": "assistant", "actor_id": "synthetic-runner"},
             "target": {
                 "target_type": "artifact" if record_kind == "computation_artifact" else "interaction_record",
-                "target_id": f"interaction-{sequence}",
+                "target_id": f"artifact-{sequence}" if record_kind == "computation_artifact" else f"interaction-{sequence}",
             },
             "payload_sha256": payload_sha,
             "previous_event_sha256": previous_event_sha,
@@ -973,6 +974,8 @@ def interaction_chunk_record(number: int) -> tuple[dict[str, object], str, bytes
         "schema_version": 1,
         "interaction_id": f"interaction-{number}",
         "entries": [],
+        "record_key": f"payload-{number:04d}",
+        "value": f"synthetic payload {number}",
         "transcript_payload": {
             "media_type": "application/vnd.sfra.interaction-entries+json",
             "sha256": digest,
