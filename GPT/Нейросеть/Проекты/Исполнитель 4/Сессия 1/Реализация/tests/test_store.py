@@ -4,6 +4,7 @@ import sqlite3
 import pytest
 
 from sfra_memory.canonical import canonical_json_bytes, content_digest, logical_record_id
+from sfra_memory.catalogue_index import INDEX_NODE_PATH_PREFIX, build_catalogue_indexes
 from sfra_memory.capture import (
     build_b1_context_pack_request,
     build_e1_index_snapshot_request,
@@ -982,3 +983,247 @@ def test_exact_idempotent_replay_does_not_require_revalidating_immutable_schema(
     assert replay.idempotent_replay is True
     assert replay.object_sha256 == first.object_sha256
     assert port.commits == 1
+
+
+
+def make_v2_fake_port():
+    port = FakeGitDataPort()
+    snapshot = port.snapshots[HEAD_1]
+    families = (
+        "knowledge_records",
+        "interaction_records",
+        "facet_assignments",
+        "computation_artifacts",
+    )
+    catalogue_indexes = {}
+    for family in families:
+        _ordered, _membership, root_bytes = build_catalogue_indexes([])
+        root_sha = content_digest(root_bytes)
+        root_path = (
+            f"memory/v1/catalogue/index-roots/{family}/sha256/"
+            f"{root_sha.split(':', 1)[1]}.json"
+        )
+        snapshot[root_path] = root_bytes
+        catalogue_indexes[family] = {
+            "path": root_path,
+            "sha256": root_sha,
+            "count": 0,
+        }
+
+    snapshot[CATALOGUE] = canonical_json_bytes({
+        "format": "sfra.memory.catalogue.v2",
+        "schema_version": 2,
+        "generation": 0,
+        "branch": BRANCH,
+        "root": "memory/v1",
+        "taxonomy": {
+            "taxonomy_id": "sfra.core",
+            "version": 1,
+            "path": "memory/v1/taxonomy/core-v1.json",
+            "sha256": None,
+            "status": "draft",
+        },
+        "source_snapshots": [],
+        "catalogue_indexes": catalogue_indexes,
+        "event_head": None,
+        "updated_at": None,
+    })
+    return port
+
+
+def test_v2_writer_commits_record_event_ledger_nodes_and_root_atomically():
+    port = make_v2_fake_port()
+    store = MemoryStore(port)
+
+    result = store.append_record_v2(
+        sample_interaction(),
+        record_kind="interaction_record",
+        event_id="session-27-turn-1",
+        actor_type="user",
+        actor_id="owner",
+        created_at="2026-12-09T12:00:00Z",
+        target_type="interaction",
+    )
+
+    assert result.sequence == 1
+    assert result.idempotent_replay is False
+    assert port.commits == 1
+    snapshot = port.snapshots[result.commit_sha]
+    assert result.object_path in snapshot
+    assert "memory/v1/events/session-27-turn-1.json" in snapshot
+    assert LEDGER in snapshot
+    assert CATALOGUE in snapshot
+    catalogue = json.loads(snapshot[CATALOGUE])
+    assert catalogue["format"] == "sfra.memory.catalogue.v2"
+    assert catalogue["generation"] == 1
+    assert catalogue["event_head"]["sequence"] == 1
+    pointer = catalogue["catalogue_indexes"]["interaction_records"]
+    assert pointer["count"] == 1
+    assert pointer["path"] in snapshot
+    assert pointer["sha256"] == content_digest(snapshot[pointer["path"]])
+    assert any(path.startswith(INDEX_NODE_PATH_PREFIX) for path in snapshot)
+    assert json.loads(snapshot[LEDGER])["event_sha256"] == result.event_sha256
+
+    page = MemoryReader(port).read_catalogue_page(
+        "interaction_records",
+        limit=10,
+        commit_sha=result.commit_sha,
+    )
+    assert page["items"] == [result.object_sha256]
+    assert page["next_cursor"] is None
+
+
+def test_v2_writer_idempotent_replay_does_not_add_another_commit():
+    port = make_v2_fake_port()
+    store = MemoryStore(port)
+    args = dict(
+        record=sample_interaction(),
+        record_kind="interaction_record",
+        event_id="session-27-turn-1",
+        actor_type="user",
+        actor_id="owner",
+        created_at="2026-12-09T12:00:00Z",
+        target_type="interaction",
+    )
+    first = store.append_record_v2(**args)
+    second = store.append_record_v2(**args)
+
+    assert second.idempotent_replay is True
+    assert second.commit_sha == first.commit_sha
+    assert second.object_sha256 == first.object_sha256
+    assert port.commits == 1
+
+
+def test_v2_writer_rejects_event_id_reuse_with_different_payload():
+    port = make_v2_fake_port()
+    store = MemoryStore(port)
+    args = dict(
+        record_kind="interaction_record",
+        event_id="session-27-turn-1",
+        actor_type="user",
+        actor_id="owner",
+        created_at="2026-12-09T12:00:00Z",
+        target_type="interaction",
+    )
+    store.append_record_v2(record=sample_interaction(), **args)
+    with pytest.raises(IdempotencyConflict):
+        store.append_record_v2(record=sample_interaction("changed"), **args)
+    assert port.commits == 1
+
+
+def test_v2_writer_keeps_membership_unique_when_same_record_has_another_event():
+    port = make_v2_fake_port()
+    store = MemoryStore(port)
+    args = dict(
+        record=sample_interaction(),
+        record_kind="interaction_record",
+        actor_type="user",
+        actor_id="owner",
+        created_at="2026-12-09T12:00:00Z",
+        target_type="interaction",
+    )
+    first = store.append_record_v2(event_id="session-27-turn-1", **args)
+    first_catalogue = json.loads(port.snapshots[first.commit_sha][CATALOGUE])
+    first_root = first_catalogue["catalogue_indexes"]["interaction_records"]
+
+    second = store.append_record_v2(event_id="session-27-turn-2", **args)
+    second_catalogue = json.loads(port.snapshots[second.commit_sha][CATALOGUE])
+    second_root = second_catalogue["catalogue_indexes"]["interaction_records"]
+
+    assert second.sequence == 2
+    assert port.commits == 2
+    assert first_root == second_root
+    assert second_catalogue["generation"] == 2
+    assert second_catalogue["event_head"]["sequence"] == 2
+    assert MemoryReader(port).read_catalogue_page(
+        "interaction_records", limit=10, commit_sha=second.commit_sha
+    )["items"] == [first.object_sha256]
+
+
+def test_v2_writer_retries_a_fast_forward_conflict_from_a_fresh_exact_head():
+    class ConflictOncePort(FakeGitDataPort):
+        def __init__(self):
+            super().__init__()
+            self.fail_once = True
+
+        def commit_files(self, updates, *, expected_head, message, branch=BRANCH):
+            if self.fail_once:
+                self.fail_once = False
+                raise BranchConflict("synthetic expected-head race")
+            return super().commit_files(
+                updates,
+                expected_head=expected_head,
+                message=message,
+                branch=branch,
+            )
+
+    port = make_v2_fake_port()
+    port.__class__ = ConflictOncePort
+    port.fail_once = True
+    result = MemoryStore(port).append_record_v2(
+        sample_interaction(),
+        record_kind="interaction_record",
+        event_id="session-27-turn-1",
+        actor_type="user",
+        actor_id="owner",
+        created_at="2026-12-09T12:00:00Z",
+        target_type="interaction",
+    )
+    assert result.sequence == 1
+    assert port.commits == 1
+
+
+def test_v2_writer_rejects_facet_assignments_until_ordered_review_validation_is_integrated():
+    port = make_v2_fake_port()
+    with pytest.raises(ValueError, match="supports knowledge_record"):
+        MemoryStore(port).append_record_v2(
+            {},
+            record_kind="facet_assignment",
+            event_id="facet-review-1",
+            actor_type="user",
+            actor_id="owner",
+            created_at="2026-12-09T12:00:00Z",
+            target_type="facet_assignment",
+        )
+    assert port.commits == 0
+
+
+def test_v2_writer_rejects_entity_registry_records_until_cross_reference_validation_is_integrated():
+    port = make_v2_fake_port()
+    entity = {
+        "format": "sfra.knowledge-record.v1",
+        "schema_version": 1,
+        "record_kind": "entity",
+    }
+    with pytest.raises(ValueError, match="entity/relation writes"):
+        MemoryStore(port).append_record_v2(
+            entity,
+            record_kind="knowledge_record",
+            event_id="entity-1",
+            actor_type="user",
+            actor_id="owner",
+            created_at="2026-12-09T12:00:00Z",
+            target_type="knowledge",
+        )
+    assert port.commits == 0
+
+
+def test_v2_writer_does_not_mutate_branch_when_catalogue_schema_is_invalid():
+    port = make_v2_fake_port()
+    catalogue = json.loads(port.snapshots[HEAD_1][CATALOGUE])
+    catalogue["unexpected"] = True
+    port.snapshots[HEAD_1][CATALOGUE] = canonical_json_bytes(catalogue)
+    before = port.head
+
+    with pytest.raises(MemorySchemaError, match="catalogue-v2.schema.json"):
+        MemoryStore(port).append_record_v2(
+            sample_interaction(),
+            record_kind="interaction_record",
+            event_id="session-27-turn-1",
+            actor_type="user",
+            actor_id="owner",
+            created_at="2026-12-09T12:00:00Z",
+            target_type="interaction",
+        )
+    assert port.head == before
+    assert port.commits == 0
