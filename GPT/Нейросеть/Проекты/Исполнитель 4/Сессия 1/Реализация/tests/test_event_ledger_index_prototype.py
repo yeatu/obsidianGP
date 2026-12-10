@@ -837,7 +837,7 @@ def test_streaming_event_ledger_auditor_rejects_oversized_head_and_payload_blobs
     _commit, event_bytes = append_synthetic_event(port, 1)
     exact_head = port.head
     event = json.loads(event_bytes)
-    payload_path = EVENT_OBJECT_PATH_PREFIX + event["payload_sha256"].split(":", 1)[1] + ".json"
+    payload_path = event_payload_object_path(event["payload_sha256"])
     port.snapshots[exact_head][payload_path] = b"x" * (MAX_BLOB_BYTES + 1)
     with pytest.raises(EventLedgerStreamAuditError, match="payload object exceeds"):
         audit_event_ledger_stream(port, exact_head, page_size=1)
