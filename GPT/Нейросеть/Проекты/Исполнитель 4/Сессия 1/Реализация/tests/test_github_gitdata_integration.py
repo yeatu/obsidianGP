@@ -795,6 +795,7 @@ def test_event_ledger_end_to_end_uses_real_gitdata_adapter_and_streaming_orphan_
             "format": "synthetic.event-payload.v1",
             "schema_version": 1,
             "record_key": "adapter-e2e",
+            "entries": [],
             "value": "roundtrip through actual GitDataPort",
         }
     )
