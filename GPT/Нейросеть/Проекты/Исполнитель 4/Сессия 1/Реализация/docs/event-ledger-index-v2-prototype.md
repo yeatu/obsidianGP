@@ -57,3 +57,18 @@ Leaf capacity and fan-out are candidate benchmark settings only. Worst-case meta
 - No event files or event objects have been created by these tests outside synthetic in-memory fixtures.
 - The existing v1 event ledger and Auditor remain authoritative and unchanged.
 - Production activation, event migration and a full streaming Auditor remain separate acceptance steps under #666.
+
+
+## Synthetic atomic commit planning
+
+`prepare_event_ledger_commit()` builds a complete update plan for one append without committing it. It validates the canonical v1 event envelope, event ID, next sequence, previous-event digest, payload object SHA-256, and optional content-addressed transcript/artifact chunks. It then appends the three index roots in memory and returns an immutable plan containing:
+
+- the exact expected Git parent SHA;
+- immutable event JSON at the event-digest path;
+- the canonical payload object and any validated chunk blobs;
+- all newly reachable B+ tree nodes and the content-addressed root descriptor;
+- the new candidate-only `memory/v1/ledger/v2/HEAD.json` pointer.
+
+The planner performs no network calls and has no Git ref mutation. A synthetic in-memory GitDataPort test applies the whole map as one expected-head commit. It proves that a competing plan built on the same old parent receives a non-fast-forward conflict with no partial file updates; after reopening the new exact head, a rebuilt second-event plan advances sequence and previous-event hash correctly.
+
+The candidate HEAD path is separate from the authoritative v1 `memory/v1/ledger/HEAD.json`. The existing Store and Auditor do not read or write it. Real GitDataPort integration and production activation remain separate, explicitly gated work.
