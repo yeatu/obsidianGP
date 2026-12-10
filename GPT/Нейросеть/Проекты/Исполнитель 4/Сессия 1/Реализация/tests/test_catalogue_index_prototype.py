@@ -502,3 +502,91 @@ def test_pinned_reader_rejects_invalid_child_ranges_before_following_them() -> N
     reader = PersistentCatalogueIndexReader(port, "d" * 40, malformed_root_bytes)
     with pytest.raises(CatalogueIndexError, match="ordered child range descriptor is invalid"):
         reader.page(0, 1)
+
+
+
+def make_persisted_index_port(values: list[str]):
+    from sfra_memory.catalogue_index import CatalogueIndexReadPort
+
+    class Port(CatalogueIndexReadPort):
+        def __init__(self, files: dict[str, bytes]) -> None:
+            self.files = dict(files)
+            self.calls: list[tuple[str, str]] = []
+
+        def read_file(self, commit_sha: str, path: str) -> bytes | None:
+            self.calls.append((commit_sha, path))
+            return self.files.get(path)
+
+    ordered, membership, root_bytes = build_catalogue_indexes(values, leaf_capacity=16, fanout=8)
+    files: dict[str, bytes] = {}
+    for tree in (ordered, membership):
+        for node_digest, node_bytes in tree.nodes.items():
+            files[INDEX_NODE_PATH_PREFIX + node_digest.split(":", 1)[1] + ".json"] = node_bytes
+    port = Port(files)
+    return port, ordered, membership, root_bytes
+
+
+def test_lazy_pair_append_reads_only_touched_paths_and_emits_only_new_nodes():
+    values = [digest_for(number) for number in range(10_000)]
+    port, old_ordered, old_membership, old_root = make_persisted_index_port(values)
+    pair = CatalogueIndexPair.from_root_descriptor(port, "a" * 40, old_root)
+    port.calls.clear()
+
+    appended = digest_for(100_001)
+    assert pair.append(appended) is True
+    node_reads = [
+        path for commit, path in port.calls
+        if commit == "a" * 40 and path.startswith(INDEX_NODE_PATH_PREFIX)
+    ]
+    assert 0 < len(node_reads) <= 8
+    assert len(node_reads) < (len(old_ordered.nodes) + len(old_membership.nodes)) // 100
+    assert pair.ordered.root.count == pair.membership.root.count == 10_001
+    assert pair.ordered.page(9_999, 2) == [(9_999, values[-1]), (10_000, appended)]
+    assert pair.membership.get(appended) == appended
+
+    new_nodes = pair.created_nodes
+    assert new_nodes
+    assert len(new_nodes) <= 8
+    assert set(new_nodes).isdisjoint(old_ordered.nodes)
+    assert set(new_nodes).isdisjoint(old_membership.nodes)
+
+    new_root = pair.root_descriptor()
+    new_root_reader = PersistentCatalogueIndexReader(port, "b" * 40, new_root)
+    port.calls.clear()
+    assert new_root_reader.page(9_999, 2) == [(9_999, values[-1]), (10_000, appended)]
+    assert new_root_reader.contains(appended) is True
+    assert {commit for commit, _path in port.calls} == {"b" * 40}
+
+
+def test_lazy_pair_duplicate_replay_creates_no_nodes_and_does_not_rewrite_roots():
+    values = [digest_for(number) for number in range(300)]
+    port, _ordered, _membership, root_bytes = make_persisted_index_port(values)
+    pair = CatalogueIndexPair.from_root_descriptor(port, "c" * 40, root_bytes)
+    ordered_root = pair.ordered.root
+    membership_root = pair.membership.root
+    port.calls.clear()
+
+    assert pair.append(values[42]) is False
+    assert pair.ordered.root == ordered_root
+    assert pair.membership.root == membership_root
+    assert pair.created_nodes == {}
+    assert all(path.startswith(INDEX_NODE_PATH_PREFIX) for _commit, path in port.calls)
+
+
+def test_lazy_pair_second_tree_failure_rolls_back_only_new_path_copy_nodes(monkeypatch):
+    values = [digest_for(number) for number in range(500)]
+    port, _ordered, _membership, root_bytes = make_persisted_index_port(values)
+    pair = CatalogueIndexPair.from_root_descriptor(port, "d" * 40, root_bytes)
+    ordered_root = pair.ordered.root
+    membership_root = pair.membership.root
+
+    def fail_membership(*_args, **_kwargs):
+        raise CatalogueIndexError("injected second-tree failure")
+
+    monkeypatch.setattr(pair.membership, "_planned_root", fail_membership)
+    with pytest.raises(CatalogueIndexError, match="injected second-tree failure"):
+        pair.append(digest_for(5000))
+
+    assert pair.ordered.root == ordered_root
+    assert pair.membership.root == membership_root
+    assert pair.created_nodes == {}
