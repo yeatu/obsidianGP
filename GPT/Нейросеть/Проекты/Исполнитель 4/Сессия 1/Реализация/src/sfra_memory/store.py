@@ -1439,7 +1439,12 @@ class MemoryStore:
                 raise MemoryStoreError("v2 catalogue index root is missing or corrupt")
 
             try:
-                index_pair = CatalogueIndexPair.from_root_descriptor(self.port, head, root_bytes)
+                index_pair = CatalogueIndexPair.from_root_descriptor(
+                    self.port,
+                    head,
+                    root_bytes,
+                    read_path_streaming=callable(getattr(self.port, "read_file_streaming", None)),
+                )
                 if index_pair.ordered.root.count != root_count:
                     raise MemoryStoreError("v2 catalogue root pointer count mismatch")
                 index_changed = index_pair.append(object_sha)
