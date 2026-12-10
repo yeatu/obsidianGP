@@ -18,10 +18,11 @@ All three trees share node bounds. A path-copy append plans the three replacemen
 
 - Index nodes: `memory/v1/ledger/v2/index-nodes/sha256/<node-sha256>.json`
 - Content-addressed root descriptors: `memory/v1/ledger/v2/index-roots/sha256/<root-sha256>.json`
+- Immutable event JSON records: `memory/v1/ledger/v2/event-records/sha256/<event-sha256>.json`
 
-The bounded root descriptor carries the three roots, entry count, tree version, ordering semantics, domain-separated key semantics, page maximum and leaf/fan-out parameters. It is read at one exact memory commit. Index nodes are fetched from that same commit only.
+The bounded root descriptor carries the three roots, entry count, tree version, ordering semantics, domain-separated key semantics, the content-addressed event-record layout, page maximum and leaf/fan-out parameters. It is read at one exact memory commit. Index nodes are fetched from that same commit only.
 
-`EventLedgerIndexPair.pending_updates()` returns only newly created reachable node blobs plus the new root descriptor. A future writer must merge these updates with the event object, event file, ledger head and catalogue pointer, then commit the complete update set with the same expected-head non-force fast-forward operation. The helper itself performs no network calls and makes no writes.
+`EventLedgerIndexPair.pending_updates()` returns only newly created reachable node blobs plus the new root descriptor. A future writer must write the immutable event JSON at its event-digest path and merge it with these updates, the ledger head and catalogue pointer, then commit the complete update set with the same expected-head non-force fast-forward operation. The helper itself performs no network calls and makes no writes.
 
 Read cursors bind the exact memory commit SHA, root descriptor digest and next zero-based page ordinal. A cursor cannot be reused against another commit or root.
 
