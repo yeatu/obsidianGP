@@ -13,6 +13,7 @@ from sfra_memory.catalogue_index_prototype import (
     INDEX_NODE_PATH_PREFIX,
     PersistentCatalogueIndexReader,
     MAX_BLOB_BYTES,
+    MAX_PAGE_ENTRIES,
     NodeRef,
     PersistentBPlusTree,
     build_prototype_indexes,
