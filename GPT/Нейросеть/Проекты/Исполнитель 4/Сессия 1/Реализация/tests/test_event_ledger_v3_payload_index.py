@@ -388,3 +388,59 @@ def test_v3_root_marker_identifies_sha256_reference_not_descriptor_document_form
     assert location["format"] == "sfra.memory.payload-chunk-location.v1"
     assert fields["payload_chunk_value"] != location["format"]
 
+def test_v3_payload_map_iterates_all_location_references_with_bounded_node_cache() -> None:
+    entries = []
+    expected = {}
+    for number in range(260):
+        namespace = "interactions" if number % 2 == 0 else "artifacts"
+        digest = content_digest(f"synthetic-v3-chunk:{number}".encode("ascii"))
+        scheme = FLAT_SHA256_V1 if number % 3 == 0 else SHA256_PREFIX_2_V1
+        entries.append((namespace, digest, scheme))
+        location_value = build_payload_chunk_location_value(namespace, digest, scheme)
+        expected[payload_chunk_key(namespace, digest)] = content_digest(
+            location_value.encode("utf-8")
+        )
+
+    port, root_bytes, _descriptor_refs = make_v3_snapshot(entries)
+    index = EventLedgerPayloadChunkIndex.from_root_descriptor(
+        port,
+        COMMIT_SHA,
+        root_bytes,
+    )
+
+    assert index.location_reference_count == len(entries)
+    observed = []
+    for item in index.iter_location_references():
+        # The generator clears lazy B+ nodes before each yielded leaf item.
+        assert index._payload_chunks.nodes == {}
+        assert index._payload_chunks.refs == {}
+        observed.append(item)
+
+    assert dict(observed) == expected
+    assert len(observed) == len(entries)
+    assert index._payload_chunks.nodes == {}
+    assert index._payload_chunks.refs == {}
+
+
+def test_v2_payload_index_rejects_v3_location_reference_iteration() -> None:
+    namespace = "interactions"
+    digest = "sha256:" + "d" * 64
+    port, root_bytes = make_v2_snapshot(namespace, digest)
+    index = EventLedgerPayloadChunkIndex.from_root_descriptor(
+        port,
+        COMMIT_SHA,
+        root_bytes,
+    )
+
+    with pytest.raises(
+        EventLedgerPayloadIndexError,
+        match="requires an EventLedger v3 payload map",
+    ):
+        list(index.iter_location_references())
+
+    with pytest.raises(
+        EventLedgerPayloadIndexError,
+        match="requires an EventLedger v3 payload map",
+    ):
+        _ = index.location_reference_count
+

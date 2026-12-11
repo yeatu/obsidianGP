@@ -479,24 +479,40 @@ class PersistentBPlusTree:
                 return None
             ref = children[at]
 
-    def iter_items(self) -> Iterator[tuple[int | str, str]]:
-        """Stream all leaf entries in key order without repeated root lookups."""
+    def iter_items(
+        self,
+        *,
+        clear_cache_after_node: bool = False,
+    ) -> Iterator[tuple[int | str, str]]:
+        """Stream ordered leaf entries, optionally clearing lazy node caches.
+
+        With cache clearing enabled, node metadata is copied into a bounded
+        traversal stack or the current bounded leaf batch before the caches
+        are cleared. The default preserves historical cache-retaining behavior.
+        """
+        if type(clear_cache_after_node) is not bool:
+            raise CatalogueIndexError("clear_cache_after_node must be a boolean")
         pending = [self.root]
         while pending:
             ref = pending.pop()
             node = self._load(ref)
             if node["leaf"]:
                 if self.kind == "membership":
-                    for digest in node["entries"]:
-                        yield digest, digest
+                    entries = tuple((digest, digest) for digest in node["entries"])
                 else:
-                    for key, value in node["entries"]:
-                        yield key, value
+                    entries = tuple((key, value) for key, value in node["entries"])
+                if clear_cache_after_node:
+                    self.nodes.clear()
+                    self.refs.clear()
+                yield from entries
             else:
-                children = [
+                children = tuple(
                     NodeRef(item["sha256"], item["min"], item["max"], item["count"])
                     for item in node["children"]
-                ]
+                )
+                if clear_cache_after_node:
+                    self.nodes.clear()
+                    self.refs.clear()
                 pending.extend(reversed(children))
 
     def page(self, start: int, limit: int) -> list[tuple[int | str, str]]:
