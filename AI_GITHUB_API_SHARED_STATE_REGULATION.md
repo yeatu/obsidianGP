@@ -2,7 +2,7 @@
 
 **Репозиторий:** `yeatu/obsidianGP`  
 **Статус:** новый рабочий регламент  
-**Версия:** 1.0  
+**Версия:** 1.1  
 **Назначение:** обязательная инструкция для всех отдельных чатов ChatGPT, участвующих в разработке проекта.
 
 ## 1. Цель и основные принципы
@@ -46,23 +46,42 @@ GitHub API-квота является общим ограниченным ре�
 Структура:
 
 ```text
-/obsidianGP/
-  shared-state/
-    README.md
-    schema.md
-    events/
-      commits/
-      pull-requests/
-      ci-runs/
-      issues/
-      branches/
-      api-health/
-    snapshots/
+/obsidianGP/shared-state/
+├── events/
+│   ├── commits/
+│   ├── pull-requests/
+│   ├── ci-runs/
+│   ├── issues/
+│   ├── branches/
+│   ├── api-health/
+│   ├── audits/
+│   └── work-cycles/
+└── snapshots/
 ```
 
-**Важно:** папки с названием `obsidianGP-shared-state` не существует и искать её не нужно. Также `events/` и `snapshots/` находятся не непосредственно в `/obsidianGP/`, а на один уровень глубже: `/obsidianGP/shared-state/events/` и `/obsidianGP/shared-state/snapshots/`.
+**Полные пути, которые необходимо использовать:**
+
+| Назначение | Абсолютный путь Dropbox |
+| --- | --- |
+| Корень общего хранилища | `/obsidianGP/shared-state/` |
+| Все события | `/obsidianGP/shared-state/events/` |
+| Коммиты | `/obsidianGP/shared-state/events/commits/` |
+| Pull Requests | `/obsidianGP/shared-state/events/pull-requests/` |
+| CI и workflow runs | `/obsidianGP/shared-state/events/ci-runs/` |
+| Issues | `/obsidianGP/shared-state/events/issues/` |
+| Ветки | `/obsidianGP/shared-state/events/branches/` |
+| Rate limit и доступность API | `/obsidianGP/shared-state/events/api-health/` |
+| Аудиты и результаты проверок | `/obsidianGP/shared-state/events/audits/` |
+| Сводки рабочих циклов | `/obsidianGP/shared-state/events/work-cycles/` |
+| Производные снимки состояния | `/obsidianGP/shared-state/snapshots/` |
+
+Эти каталоги уже созданы и проверены в Dropbox. Имена путей регистронезависимы в Dropbox, но во всех инструкциях следует использовать именно написание выше.
+
+**Важно:** папки с названием `obsidianGP-shared-state` не существует и искать её не нужно. Также `events/` и `/obsidianGP/shared-state/snapshots/` находятся не непосредственно в `/obsidianGP/`, а на один уровень глубже: `/obsidianGP/shared-state/events/` и `/obsidianGP/shared-state/snapshots/`.
 
 Точный путь в Dropbox фиксируется при первичной настройке и затем одинаково используется всеми чатами. Не создавать отдельные конкурирующие папки или независимые копии журнала.
+
+**Правило размещения:** новую запись сохранять в соответствующую тематическую папку из таблицы выше. Не сохранять рабочие записи непосредственно в корень `/obsidianGP/shared-state/events/`, если для них предусмотрен тематический каталог. Если тип события не подходит ни к одной категории, сначала использовать `/obsidianGP/shared-state/events/audits/` только для результатов аудита; для прочих событий зафиксировать необходимость новой категории в регламенте, не создавать произвольную папку самостоятельно.
 
 ## 3. Журнал событий вместо одного общего изменяемого файла
 
@@ -72,10 +91,13 @@ GitHub API-квота является общим ограниченным ре�
 
 Примеры:
 
-- сведения о новом коммите публикуются в `events/commits/`;
-- обновление состояния PR публикуется в `events/pull-requests/`;
-- завершённый запуск CI публикуется в `events/ci-runs/`;
-- сведения об ограничениях GitHub API публикуются в `events/api-health/`.
+- сведения о новом коммите публикуются в `/obsidianGP/shared-state/events/commits/`;
+- обновление состояния PR публикуется в `/obsidianGP/shared-state/events/pull-requests/`;
+- завершённый запуск CI публикуется в `/obsidianGP/shared-state/events/ci-runs/`;
+- изменения Issue публикуются в `/obsidianGP/shared-state/events/issues/`;
+- результаты аудитов публикуются в `/obsidianGP/shared-state/events/audits/`;
+- сводки рабочих циклов публикуются в `/obsidianGP/shared-state/events/work-cycles/`;
+- сведения об ограничениях GitHub API публикуются в `/obsidianGP/shared-state/events/api-health/`.
 
 Каждое имя файла должно быть уникальным. Рекомендуемый формат:
 
@@ -161,8 +183,9 @@ YYYYMMDDTHHmmssZ_<publisher-id>_<event-key>.md
 - состояние PR и значимые изменения его метаданных;
 - результаты CI с workflow run ID и точным SHA;
 - существенные изменения Issue;
-- результаты аудитов и проверок, которые могут быть полезны другим чатам;
-- состояние ограничений GitHub API и ошибки синхронизации.
+- результаты аудитов и проверок, которые могут быть полезны другим чатам: `/obsidianGP/shared-state/events/audits/`;
+- сводки рабочих циклов: `/obsidianGP/shared-state/events/work-cycles/`;
+- состояние ограничений GitHub API и ошибки синхронизации: `/obsidianGP/shared-state/events/api-health/`.
 
 Не публиковать каждое промежуточное действие, весь текст переписки или дублирующие сведения без новой информации.
 
@@ -192,7 +215,7 @@ YYYYMMDDTHHmmssZ_<publisher-id>_<event-key>.md
 
 ## 8. Актуальность и построение снимков
 
-Журнал событий является общим источником опубликованных наблюдений. Снимки в `snapshots/` являются производными представлениями и могут собираться любым чатом под свою задачу.
+Журнал событий является общим источником опубликованных наблюдений. Снимки в `/obsidianGP/shared-state/snapshots/` являются производными представлениями и могут собираться любым чатом под свою задачу.
 
 Правила:
 
@@ -247,7 +270,7 @@ YYYYMMDDTHHmmssZ_<publisher-id>_<event-key>.md
 2. Не запускать автоматические и циклические повторы.
 3. Не пытаться обходить ограничение сменой аккаунтов или токенов.
 4. Зафиксировать время, текст ошибки, request ID и доступные сведения о сбросе квоты.
-5. Опубликовать событие в `events/api-health/`, если Dropbox доступен.
+5. Опубликовать событие в `/obsidianGP/shared-state/events/api-health/`, если Dropbox доступен.
 6. Продолжить независимую локальную работу на уже полученных данных.
 7. Сохранить очередь задач, которым требуется GitHub.
 8. Возобновлять запросы после подтверждённого восстановления квоты.
@@ -294,7 +317,7 @@ Dropbox также является внешним сервисом, поэто�
 
 **Перед работой:**
 
-1. Проверить доступность общего хранилища и раздела `api-health/`.
+1. Проверить доступность общего хранилища и раздела `/obsidianGP/shared-state/events/api-health/`.
 2. Прочитать записи по своей текущей задаче.
 3. Проверить SHA, идентификаторы и время получения исходных данных.
 4. Определить недостающую информацию.
