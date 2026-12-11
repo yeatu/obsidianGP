@@ -1873,12 +1873,14 @@ def audit_event_ledger_stream(
                 if record_kind != "facet_assignment":
                     # Facet assignments have their own event-time taxonomy schema
                     # and lineage checks below; do not route them through record schemas.
-                    try:
-                        load_record_schema(record_kind).validate(payload_record)
-                    except (ValidationError, TypeError):
-                        raise EventLedgerStreamAuditError(
-                            f"event payload {record_kind} failed its exact-commit versioned schema"
-                        ) from None
+                    if record_kind != "facet_assignment":
+                        validator = load_record_schema(record_kind)
+                        try:
+                            validator.validate(payload_record)
+                        except (ValidationError, TypeError):
+                            raise EventLedgerStreamAuditError(
+                                f"event payload {record_kind} failed its exact-commit versioned schema"
+                            ) from None
 
                 def verify_chunk_reference(namespace: str, digest: str) -> None:
                     try:
