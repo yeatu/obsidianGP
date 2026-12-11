@@ -529,21 +529,30 @@ def _read_exact(
     network_backed: bool,
 ) -> bytes | None:
     budgeted_reader = getattr(port, "read_file_streaming_with_budget", None)
-    if callable(budgeted_reader):
-        return budgeted_reader(
-            commit_sha,
-            path,
-            tree_get_budget=tree_get_budget,
-        )
-    if network_backed:
+    try:
+        if callable(budgeted_reader):
+            return budgeted_reader(
+                commit_sha,
+                path,
+                tree_get_budget=tree_get_budget,
+            )
+        if network_backed:
+            raise HistoricalIndexAuditError(
+                "network-backed historical root-anchor reads require "
+                "read_file_streaming_with_budget()"
+            )
+        reader = getattr(port, "read_file_streaming", None)
+        if not callable(reader):
+            reader = port.read_file
+        return reader(commit_sha, path)
+    except HistoricalIndexAuditError:
+        raise
+    except Exception:
+        # Keep Git-data transport and shared-budget failures inside the public
+        # read-only historical-audit error boundary.
         raise HistoricalIndexAuditError(
-            "network-backed historical root-anchor reads require "
-            "read_file_streaming_with_budget()"
-        )
-    reader = getattr(port, "read_file_streaming", None)
-    if not callable(reader):
-        reader = port.read_file
-    return reader(commit_sha, path)
+            "historical exact-commit root-anchor read failed"
+        ) from None
 
 
 def _verify_current_root_anchors(
