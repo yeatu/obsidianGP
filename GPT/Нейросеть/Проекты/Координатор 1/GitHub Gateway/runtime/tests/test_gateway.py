@@ -69,21 +69,140 @@ class GatewayTests(unittest.IsolatedAsyncioTestCase):
             "params": {},
             "principal_scope": "test-client",
             "resource_type": "pull_request",
-            "resource_id": "yeatu/obsidianGP#781",
+            "resource_id": "yeatu/obsidiangp#781",
         }
         args.update(overrides)
         return await self.service.get_json(**args)
 
-    async def test_owner_deadline_cannot_exceed_lease_ttl(self):
-        with self.assertRaisesRegex(ValueError, "no longer than lease_ttl"):
-            GatewayService(
-                self.store,
-                self.transport,
-                allowed_repositories={"yeatu/obsidianGP"},
-                lease_ttl=1.0,
-                heartbeat_interval=0.1,
-                owner_total_timeout=1.1,
-            )
+    async def test_owner_deadline_can_exceed_lease_ttl_with_heartbeat(self):
+        service = GatewayService(
+            self.store,
+            self.transport,
+            allowed_repositories={"yeatu/obsidianGP"},
+            lease_ttl=1.0,
+            heartbeat_interval=0.1,
+            owner_total_timeout=1.1,
+        )
+        self.assertEqual(service.owner_total_timeout, 1.1)
+        self.assertEqual(service.lease_ttl, 1.0)
+
+    async def test_owner_deadline_must_be_finite_and_positive(self):
+        for invalid in (0, -1, float("inf"), float("nan"), True):
+            with self.subTest(value=invalid):
+                with self.assertRaisesRegex(ValueError, "finite positive"):
+                    GatewayService(
+                        self.store,
+                        self.transport,
+                        allowed_repositories={"yeatu/obsidianGP"},
+                        owner_total_timeout=invalid,
+                    )
+
+    async def test_all_service_timing_values_reject_nonfinite_nonpositive_and_bool(self):
+        timing_fields = (
+            "lease_ttl",
+            "heartbeat_interval",
+            "upstream_timeout",
+            "wait_timeout",
+            "poll_interval",
+            "backoff_base_seconds",
+            "backoff_cap_seconds",
+            "owner_total_timeout",
+            "secondary_backoff_base_seconds",
+            "secondary_backoff_cap_seconds",
+            "terminal_workflow_ttl_seconds",
+        )
+        invalid_values = (
+            float("nan"),
+            float("inf"),
+            float("-inf"),
+            True,
+            False,
+            0,
+            -1,
+            10**10000,
+        )
+        for field in timing_fields:
+            for invalid in invalid_values:
+                with self.subTest(field=field, value=invalid):
+                    with self.assertRaisesRegex(ValueError, "finite positive"):
+                        GatewayService(
+                            self.store,
+                            self.transport,
+                            allowed_repositories={"yeatu/obsidianGP"},
+                            **{field: invalid},
+                        )
+
+    async def test_ttl_policy_rejects_nonfinite_nonpositive_and_bool_values(self):
+        invalid_values = (
+            float("nan"),
+            float("inf"),
+            float("-inf"),
+            True,
+            False,
+            0,
+            -1,
+        )
+        for invalid in invalid_values:
+            with self.subTest(value=invalid):
+                with self.assertRaisesRegex(ValueError, "finite positive"):
+                    GatewayService(
+                        self.store,
+                        self.transport,
+                        allowed_repositories={"yeatu/obsidianGP"},
+                        ttl_policy={"repository": invalid},
+                    )
+
+    async def test_max_upstream_attempts_requires_an_integer_not_a_boolean(self):
+        for invalid in (True, False, 1.5, "2", 0, 4):
+            with self.subTest(value=invalid):
+                with self.assertRaisesRegex(ValueError, "integer between 1 and 3"):
+                    GatewayService(
+                        self.store,
+                        self.transport,
+                        allowed_repositories={"yeatu/obsidianGP"},
+                        max_upstream_attempts=invalid,
+                    )
+
+    async def test_ttl_policy_requires_a_mapping_with_named_resources(self):
+        for invalid in (42, "repository", [("repository", 15.0)]):
+            with self.subTest(value=invalid):
+                with self.assertRaisesRegex(ValueError, "must be a mapping"):
+                    GatewayService(
+                        self.store,
+                        self.transport,
+                        allowed_repositories={"yeatu/obsidianGP"},
+                        ttl_policy=invalid,
+                    )
+
+        for invalid in ({1: 15.0}, {"": 15.0}):
+            with self.subTest(value=invalid):
+                with self.assertRaisesRegex(ValueError, "resource names"):
+                    GatewayService(
+                        self.store,
+                        self.transport,
+                        allowed_repositories={"yeatu/obsidianGP"},
+                        ttl_policy=invalid,
+                    )
+
+    async def test_service_timing_relations_are_preserved_after_normalization(self):
+        invalid_kwargs = (
+            {"lease_ttl": 1.0, "heartbeat_interval": 1.0},
+            {"backoff_base_seconds": 1.0, "backoff_cap_seconds": 0.5},
+            {"secondary_backoff_base_seconds": 59.0},
+            {
+                "secondary_backoff_base_seconds": 120.0,
+                "secondary_backoff_cap_seconds": 60.0,
+            },
+        )
+        for kwargs in invalid_kwargs:
+            with self.subTest(kwargs=kwargs):
+                with self.assertRaises(ValueError):
+                    GatewayService(
+                        self.store,
+                        self.transport,
+                        allowed_repositories={"yeatu/obsidianGP"},
+                        **kwargs,
+                    )
 
     async def test_twenty_concurrent_misses_issue_one_upstream_get(self):
         self.transport.delay = 0.06
@@ -149,6 +268,46 @@ class GatewayTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result.data, {"ok": "recovered"})
         self.assertEqual(self.transport.calls, 2)
 
+    async def test_transient_retry_delay_never_exceeds_configured_cap(self):
+        self.service.backoff_base_seconds = 0.4
+        self.service.backoff_cap_seconds = 0.4
+        self.service.random_source = lambda: 1.0
+        self.assertEqual(self.service._transient_retry_delay(10), 0.4)
+
+    async def test_retry_backoff_renews_lease_for_waiting_caller(self):
+        first_response_returned = asyncio.Event()
+        original_get = self.transport.get
+
+        async def signaled_get(path, params, headers, *, timeout_seconds=None):
+            response = await original_get(
+                path, params, headers, timeout_seconds=timeout_seconds
+            )
+            if self.transport.calls == 1:
+                first_response_returned.set()
+            return response
+
+        self.transport.get = signaled_get
+        self.transport.responses = [
+            HttpResponse(503, {"message": "temporary"}, {}),
+            HttpResponse(200, {"ok": "after-retry"}, {}),
+        ]
+        self.service.max_upstream_attempts = 2
+        self.service.backoff_base_seconds = 0.4
+        self.service.backoff_cap_seconds = 0.4
+        self.service.random_source = lambda: 1.0
+
+        owner = asyncio.create_task(self.call())
+        await asyncio.wait_for(first_response_returned.wait(), timeout=0.5)
+        # Longer than the initial lease TTL. The retrying owner must renew it.
+        await asyncio.sleep(0.22)
+        waiter = asyncio.create_task(self.call())
+
+        owner_result, waiter_result = await asyncio.gather(owner, waiter)
+        self.assertEqual(owner_result.data, {"ok": "after-retry"})
+        self.assertEqual(waiter_result.data, {"ok": "after-retry"})
+        self.assertEqual(self.transport.calls, 2)
+        self.assertIn(waiter_result.cache_status, {"hit", "coalesced"})
+
     async def test_retry_budget_is_capped_and_final_error_keeps_request_id(self):
         import sqlite3
 
@@ -207,7 +366,7 @@ class GatewayTests(unittest.IsolatedAsyncioTestCase):
             await self.call(
                 path="/repos/yeatu/obsidianGP/commits/deadbeef",
                 resource_type="commit",
-                resource_id="yeatu/obsidianGP@deadbeef",
+                resource_id="yeatu/obsidiangp@deadbeef",
             )
         self.assertEqual(self.transport.calls, 0)
 
@@ -230,7 +389,7 @@ class GatewayTests(unittest.IsolatedAsyncioTestCase):
                 params={},
                 principal_scope="test-client",
                 resource_type="pull_request",
-                resource_id="yeatu/obsidianGP#781",
+                resource_id="yeatu/obsidiangp#781",
             )
         )
         results = await asyncio.gather(first, second)
@@ -251,7 +410,7 @@ class GatewayTests(unittest.IsolatedAsyncioTestCase):
                 params={},
                 principal_scope="test-client",
                 resource_type="commit",
-                resource_id="yeatu/obsidianGP@" + "d" * 40,
+                resource_id="yeatu/obsidiangp@" + "d" * 40,
             )
         )
         results = await asyncio.wait_for(asyncio.gather(first, second), timeout=1.0)
@@ -272,6 +431,7 @@ class GatewayTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_upstream_timeout_is_a_hard_owner_deadline_and_releases_lease(self):
         self.service.upstream_timeout = 0.025
+        self.service.max_upstream_attempts = 1
         self.transport.delay = 0.5
         with self.assertRaises(GatewayTimeout):
             await self.call()
@@ -283,33 +443,50 @@ class GatewayTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.transport.calls, 2)
 
     async def test_sqlite_lock_contention_does_not_block_event_loop_or_heartbeat(self):
-        self.store.busy_timeout_ms = 300
-        self.service.lease_ttl = 0.25
-        self.service.heartbeat_interval = 0.02
-        self.service.upstream_timeout = 1.0
-        self.transport.delay = 0.65
+        # Keep the writer lock much shorter than the current lease, while the
+        # upstream request lasts across more than one lease interval.
+        self.store.busy_timeout_ms = 500
+        self.service.lease_ttl = 0.75
+        self.service.heartbeat_interval = 0.05
+        self.service.upstream_timeout = 2.0
+        self.service.wait_timeout = 3.0
+        self.transport.delay = 1.35
 
         owner = asyncio.create_task(self.call())
-        deadline = asyncio.get_running_loop().time() + 0.5
-        while self.transport.calls == 0 and asyncio.get_running_loop().time() < deadline:
-            await asyncio.sleep(0.005)
-        self.assertEqual(self.transport.calls, 1)
-
-        connection = sqlite3.connect(self.store.path, timeout=0.1, isolation_level=None)
+        connection = None
         try:
+            deadline = asyncio.get_running_loop().time() + 0.5
+            while (
+                self.transport.calls == 0
+                and asyncio.get_running_loop().time() < deadline
+            ):
+                await asyncio.sleep(0.005)
+            self.assertEqual(self.transport.calls, 1)
+
+            connection = sqlite3.connect(
+                self.store.path,
+                timeout=0.1,
+                isolation_level=None,
+            )
             initial_expiry = connection.execute(
                 "SELECT expires_at FROM request_leases"
             ).fetchone()[0]
             connection.execute("BEGIN IMMEDIATE")
 
+            # SQLite is contended, but its busy wait runs in a worker thread and
+            # must not suspend the asyncio loop that owns the request tasks.
             started = asyncio.get_running_loop().time()
-            await asyncio.sleep(0.10)
+            ticks = 0
+            for _ in range(10):
+                await asyncio.sleep(0.005)
+                ticks += 1
             elapsed = asyncio.get_running_loop().time() - started
+            self.assertEqual(ticks, 10)
             self.assertLess(elapsed, 0.20)
 
             connection.execute("ROLLBACK")
 
-            renewal_deadline = asyncio.get_running_loop().time() + 0.25
+            renewal_deadline = asyncio.get_running_loop().time() + 0.5
             renewed_expiry = initial_expiry
             while (
                 renewed_expiry <= initial_expiry
@@ -327,19 +504,22 @@ class GatewayTests(unittest.IsolatedAsyncioTestCase):
             waiter = asyncio.create_task(self.call())
             owner_result, waiter_result = await asyncio.wait_for(
                 asyncio.gather(owner, waiter),
-                timeout=1.5,
+                timeout=2.5,
+            )
+            self.assertEqual(self.transport.calls, 1)
+            self.assertEqual(owner_result.data, waiter_result.data)
+            self.assertEqual(
+                {owner_result.cache_status, waiter_result.cache_status},
+                {"miss", "coalesced"},
             )
         finally:
-            if connection.in_transaction:
-                connection.execute("ROLLBACK")
-            connection.close()
-
-        self.assertEqual(self.transport.calls, 1)
-        self.assertEqual(owner_result.data, waiter_result.data)
-        self.assertEqual(
-            {owner_result.cache_status, waiter_result.cache_status},
-            {"miss", "coalesced"},
-        )
+            if connection is not None:
+                if connection.in_transaction:
+                    connection.execute("ROLLBACK")
+                connection.close()
+            if not owner.done():
+                owner.cancel()
+                await asyncio.gather(owner, return_exceptions=True)
 
     async def test_oversized_upstream_body_is_not_cached_and_keeps_request_id(self):
         self.service.max_response_bytes = 256
@@ -367,7 +547,7 @@ class GatewayTests(unittest.IsolatedAsyncioTestCase):
                     principal_scope="test-client",
                     credential_scope=self.service.credential_scope,
                     resource_type="pull_request",
-                    resource_id="yeatu/obsidianGP#781",
+                    resource_id="yeatu/obsidiangp#781",
                 )
             )
         )
@@ -403,7 +583,11 @@ class GatewayTests(unittest.IsolatedAsyncioTestCase):
     async def test_open_circuit_serves_fresh_but_not_expired_cache(self):
         self.service.ttl_policy["pull_request"] = 0.02
         await self.call()
-        self.store.open_circuit("test-client", "core", time.time() + 60)
+        self.store.open_circuit(
+            self.service.credential_scope,
+            "core",
+            time.time() + 60,
+        )
         self.service.ttl_policy["pull_request"] = 30
         fresh = await self.call()
         self.assertEqual(fresh.cache_status, "hit")
@@ -456,10 +640,10 @@ class GatewayTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(ValueError):
             await self.call(
                 resource_type="commit",
-                resource_id="yeatu/obsidianGP@deadbeef",
+                resource_id="yeatu/obsidiangp@deadbeef",
             )
         with self.assertRaises(ValueError):
-            await self.call(resource_id="yeatu/obsidianGP#782")
+            await self.call(resource_id="yeatu/obsidiangp#782")
         self.assertEqual(self.transport.calls, 0)
 
     async def test_mutable_pull_request_file_endpoint_is_rejected(self):
@@ -468,7 +652,7 @@ class GatewayTests(unittest.IsolatedAsyncioTestCase):
                 path="/repos/yeatu/obsidianGP/pulls/781/files",
                 params={"page": 1},
                 resource_type="pull_request_files",
-                resource_id="yeatu/obsidianGP#781/files",
+                resource_id="yeatu/obsidiangp#781/files",
                 head_sha="a" * 40,
             )
         self.assertEqual(self.transport.calls, 0)
@@ -477,7 +661,7 @@ class GatewayTests(unittest.IsolatedAsyncioTestCase):
         base_sha = "a" * 40
         head_sha = "b" * 40
         path = f"/repos/yeatu/obsidianGP/compare/{base_sha}...{head_sha}"
-        resource_id = f"yeatu/obsidianGP@compare:{base_sha}...{head_sha}"
+        resource_id = f"yeatu/obsidiangp@compare:{base_sha}...{head_sha}"
         result = await self.call(
             path=path,
             resource_type="pull_request_files",
@@ -493,7 +677,7 @@ class GatewayTests(unittest.IsolatedAsyncioTestCase):
         base_sha = "a" * 40
         path_head = "b" * 40
         path = f"/repos/yeatu/obsidianGP/compare/{base_sha}...{path_head}"
-        resource_id = f"yeatu/obsidianGP@compare:{base_sha}...{path_head}"
+        resource_id = f"yeatu/obsidiangp@compare:{base_sha}...{path_head}"
         with self.assertRaises(ValueError):
             await self.call(
                 path=path,
@@ -513,7 +697,7 @@ class GatewayTests(unittest.IsolatedAsyncioTestCase):
         base_sha = "a" * 40
         head_sha = "b" * 40
         path = f"/repos/yeatu/obsidianGP/compare/{base_sha}...{head_sha}"
-        resource_id = f"yeatu/obsidianGP@compare:{base_sha}...{head_sha}"
+        resource_id = f"yeatu/obsidiangp@compare:{base_sha}...{head_sha}"
         self.transport.responses = [
             HttpResponse(200, {"files": [{} for _ in range(300)]}, {})
         ]
@@ -530,7 +714,7 @@ class GatewayTests(unittest.IsolatedAsyncioTestCase):
             await self.call(
                 path="/repos/yeatu/obsidianGP/actions/runs/123/jobs",
                 resource_type="workflow_jobs",
-                resource_id="yeatu/obsidianGP/actions/runs/123/jobs",
+                resource_id="yeatu/obsidiangp/actions/runs/123/jobs",
                 head_sha="a" * 40,
             )
         self.assertEqual(self.transport.calls, 0)
@@ -539,10 +723,10 @@ class GatewayTests(unittest.IsolatedAsyncioTestCase):
         result = await self.call(
             path="/repos/yeatu/obsidianGP/actions/runs/123/jobs",
             resource_type="workflow_jobs",
-            resource_id="yeatu/obsidianGP/actions/runs/123/jobs",
+            resource_id="yeatu/obsidiangp/actions/runs/123/jobs",
         )
         self.assertIsNone(result.head_sha)
-        self.assertEqual(result.resource_id, "yeatu/obsidianGP/actions/runs/123/jobs")
+        self.assertEqual(result.resource_id, "yeatu/obsidiangp/actions/runs/123/jobs")
 
     async def test_terminal_workflow_run_uses_ten_minute_cache_ttl(self):
         sha = "c" * 40
@@ -553,7 +737,7 @@ class GatewayTests(unittest.IsolatedAsyncioTestCase):
             path="/repos/yeatu/obsidianGP/actions/runs",
             params={"head_sha": sha, "event": "pull_request"},
             resource_type="workflow_runs",
-            resource_id="yeatu/obsidianGP/actions/runs",
+            resource_id="yeatu/obsidiangp/actions/runs",
             head_sha=sha,
         )
         entry = self.store.get_cache(result.request_fingerprint)
@@ -568,7 +752,7 @@ class GatewayTests(unittest.IsolatedAsyncioTestCase):
             path="/repos/yeatu/obsidianGP/actions/runs",
             params={"head_sha": sha, "event": "pull_request"},
             resource_type="workflow_runs",
-            resource_id="yeatu/obsidianGP/actions/runs",
+            resource_id="yeatu/obsidiangp/actions/runs",
             head_sha=sha,
         )
         entry = self.store.get_cache(result.request_fingerprint)
@@ -581,7 +765,7 @@ class GatewayTests(unittest.IsolatedAsyncioTestCase):
         result = await self.call(
             path="/repos/yeatu/obsidianGP/actions/runs/123/jobs",
             resource_type="workflow_jobs",
-            resource_id="yeatu/obsidianGP/actions/runs/123/jobs",
+            resource_id="yeatu/obsidiangp/actions/runs/123/jobs",
         )
         entry = self.store.get_cache(result.request_fingerprint)
         self.assertAlmostEqual(entry["expires_at"] - entry["fetched_at"], 600.0, delta=0.1)
@@ -592,7 +776,7 @@ class GatewayTests(unittest.IsolatedAsyncioTestCase):
             path="/repos/yeatu/obsidianGP/actions/runs",
             params={"head_sha": sha, "event": "pull_request"},
             resource_type="workflow_runs",
-            resource_id="yeatu/obsidianGP/actions/runs",
+            resource_id="yeatu/obsidiangp/actions/runs",
             head_sha=sha,
         )
         self.assertEqual(result.head_sha, sha)
@@ -604,14 +788,14 @@ class GatewayTests(unittest.IsolatedAsyncioTestCase):
                 path="/repos/yeatu/obsidianGP/actions/runs",
                 params={"event": "pull_request"},
                 resource_type="workflow_runs",
-                resource_id="yeatu/obsidianGP/actions/runs",
+                resource_id="yeatu/obsidiangp/actions/runs",
             )
         with self.assertRaises(ValueError):
             await self.call(
                 path="/repos/yeatu/obsidianGP/actions/runs",
                 params={"head_sha": "a" * 40, "event": "pull_request"},
                 resource_type="workflow_runs",
-                resource_id="yeatu/obsidianGP/actions/runs",
+                resource_id="yeatu/obsidiangp/actions/runs",
                 head_sha="b" * 40,
             )
         self.assertEqual(self.transport.calls, 0)
@@ -633,7 +817,7 @@ class GatewayTests(unittest.IsolatedAsyncioTestCase):
                 with self.assertRaises(ValueError):
                     await self.call(path=f"/repos/yeatu/obsidianGP/branches/{branch_name}",
                                     resource_type="branch",
-                                    resource_id=f"yeatu/obsidianGP@{branch_name}")
+                                    resource_id=f"yeatu/obsidiangp@{branch_name}")
         self.assertEqual(self.transport.calls, 0)
 
     async def test_query_parameter_keys_must_be_strings(self):
@@ -642,7 +826,7 @@ class GatewayTests(unittest.IsolatedAsyncioTestCase):
                 path="/repos/yeatu/obsidianGP/actions/runs",
                 params={1: "pull_request"},
                 resource_type="workflow_runs",
-                resource_id="yeatu/obsidianGP/actions/runs",
+                resource_id="yeatu/obsidiangp/actions/runs",
             )
         self.assertEqual(self.transport.calls, 0)
 
@@ -652,7 +836,7 @@ class GatewayTests(unittest.IsolatedAsyncioTestCase):
                 path="/repos/yeatu/obsidianGP/actions/runs",
                 params={"event": "workflow_dispatch"},
                 resource_type="workflow_runs",
-                resource_id="yeatu/obsidianGP/actions/runs",
+                resource_id="yeatu/obsidiangp/actions/runs",
             )
         self.assertEqual(self.transport.calls, 0)
 
@@ -668,14 +852,14 @@ class GatewayTests(unittest.IsolatedAsyncioTestCase):
             "accept": "application/vnd.github+json",
             "allowlist_identity": ["yeatu/obsidianGP"],
             "resource_type": "pull_request_files",
-            "resource_id": f"yeatu/obsidianGP@compare:{base_sha}...{head_sha}",
+            "resource_id": f"yeatu/obsidiangp@compare:{base_sha}...{head_sha}",
             "base_sha": base_sha,
             "head_sha": head_sha,
         }
         a = request_fingerprint(**common, principal_scope="client-a")
         b = request_fingerprint(**{**common, "base_sha": "c" * 40,
                                    "path": f"/repos/yeatu/obsidianGP/compare/{'c' * 40}...{head_sha}",
-                                   "resource_id": f"yeatu/obsidianGP@compare:{'c' * 40}...{head_sha}"},
+                                   "resource_id": f"yeatu/obsidiangp@compare:{'c' * 40}...{head_sha}"},
                                  principal_scope="client-a")
         c = request_fingerprint(**common, principal_scope="client-b")
         d = request_fingerprint(**common, principal_scope="client-a",

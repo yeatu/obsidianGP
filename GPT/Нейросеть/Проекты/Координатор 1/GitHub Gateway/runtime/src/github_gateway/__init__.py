@@ -1,6 +1,7 @@
 """Read-only GitHub Gateway core."""
 
 from .transport import GitHubApiTransport, TokenProvider
+from .mcp_server import build_mcp_server
 
 from .gateway import (
     GatewayError,
@@ -16,6 +17,7 @@ from .gateway import (
 
 __all__ = [
     "GatewayError",
+    "build_mcp_server",
     "GitHubApiTransport",
     "TokenProvider",
     "GatewayResult",
