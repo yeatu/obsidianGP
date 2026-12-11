@@ -8,6 +8,7 @@ descriptor blobs without retaining a commit-wide Python set.
 """
 from __future__ import annotations
 
+from contextlib import nullcontext
 from dataclasses import dataclass
 import json
 import re
@@ -193,21 +194,9 @@ def _iter_descriptor_entries(port: Any, commit_sha: str):
             "descriptor audit adapter exposes an incomplete blob-entry streaming interface"
         )
     if has_iterator:
-        budget_factory = getattr(port, "new_tree_get_budget", None)
-        if callable(budget_factory):
-            try:
-                tree_budget = budget_factory(scope="v3 payload location descriptor directory inventory")
-                yield from iterator(
-                    commit_sha,
-                    PAYLOAD_CHUNK_LOCATION_OBJECT_PATH_PREFIX,
-                    tree_get_budget=tree_budget,
-                )
-            except TypeError as exc:
-                raise PayloadLocationObjectAuditError(
-                    "descriptor inventory adapter cannot apply its bounded Git Tree GET budget"
-                ) from exc
-        else:
-            yield from iterator(commit_sha, PAYLOAD_CHUNK_LOCATION_OBJECT_PATH_PREFIX)
+        # GitHubGitDataPort's context budget is shared with the B+ node reader
+        # while the map references and descriptor directory are both streamed.
+        yield from iterator(commit_sha, PAYLOAD_CHUNK_LOCATION_OBJECT_PATH_PREFIX)
         return
 
     paths = getattr(port, "iter_paths", None)
@@ -247,6 +236,27 @@ def audit_payload_location_descriptor_objects(
             "descriptor inventory requires a v3 payload index pinned to the audited commit"
         )
 
+    budget_factory = getattr(port, "new_tree_get_budget", None)
+    budget_context_factory = getattr(port, "use_tree_get_budget", None)
+    has_budget_factory = callable(budget_factory)
+    has_budget_context = callable(budget_context_factory)
+    if has_budget_factory != has_budget_context:
+        raise PayloadLocationObjectAuditError(
+            "descriptor audit adapter exposes an incomplete shared Tree GET budget capability"
+        )
+    if has_budget_factory:
+        try:
+            tree_budget = budget_factory(
+                scope="v3 payload map references and descriptor directory inventory"
+            )
+            tree_budget_context = budget_context_factory(tree_budget)
+        except Exception as exc:
+            raise PayloadLocationObjectAuditError(
+                f"descriptor audit Tree GET budget cannot be created: {exc}"
+            ) from exc
+    else:
+        tree_budget_context = nullcontext()
+
     temporary_directory = tempfile.TemporaryDirectory(prefix="sfra-v3-location-audit-")
     database_path = f"{temporary_directory.name}/location-references.sqlite3"
     connection = sqlite3.connect(database_path)
@@ -274,186 +284,188 @@ def audit_payload_location_descriptor_objects(
     )
 
     try:
-        reference_count = 0
-        for map_key, descriptor_sha in payload_index.iter_location_references():
-            if (
-                not isinstance(map_key, str)
-                or not SHA256_REF_RE.fullmatch(map_key)
-                or not isinstance(descriptor_sha, str)
-                or not SHA256_REF_RE.fullmatch(descriptor_sha)
-            ):
-                raise PayloadLocationObjectAuditError(
-                    "v3 payload map contains a malformed descriptor reference"
-                )
-            try:
-                connection.execute(
-                    "INSERT INTO expected_references(descriptor_sha256, map_key) VALUES (?, ?)",
-                    (descriptor_sha, map_key),
-                )
-            except sqlite3.IntegrityError as exc:
-                raise PayloadLocationObjectAuditError(
-                    "v3 payload map contains duplicate descriptor-object references"
-                ) from exc
-            reference_count += 1
-        connection.commit()
-        if reference_count != payload_index.location_reference_count:
-            raise PayloadLocationObjectAuditError(
-                "streamed descriptor reference count disagrees with the v3 fourth-root"
-            )
-
-        file_count = 0
-        orphan_count = 0
-        referenced_count = 0
-        total_bytes = 0
-        shard_counts = [0] * 256
-        blob_reader = getattr(port, "read_blob_entry", None)
-        exact_reader = getattr(port, "read_file_streaming", None)
-        if not callable(exact_reader):
-            exact_reader = getattr(port, "read_file", None)
-
-        for item in _iter_descriptor_entries(port, commit_sha):
-            file_count += 1
-            if consume_inventory_item is not None:
-                consume_inventory_item("payload location descriptors")
-
-            if callable(blob_reader):
-                entry = item
-                path = getattr(entry, "path", None)
+        with tree_budget_context:
+            reference_count = 0
+            for map_key, descriptor_sha in payload_index.iter_location_references():
                 if (
-                    getattr(entry, "commit_sha", None) != commit_sha
-                    or not isinstance(path, str)
+                    not isinstance(map_key, str)
+                    or not SHA256_REF_RE.fullmatch(map_key)
+                    or not isinstance(descriptor_sha, str)
+                    or not SHA256_REF_RE.fullmatch(descriptor_sha)
                 ):
                     raise PayloadLocationObjectAuditError(
-                        "descriptor blob entry is not pinned to the audited commit"
+                        "v3 payload map contains a malformed descriptor reference"
                     )
-                declared_size = getattr(entry, "size", None)
-                if declared_size is not None and (
-                    type(declared_size) is not int
-                    or not 1 <= declared_size <= MAX_PAYLOAD_CHUNK_LOCATION_OBJECT_BYTES
+                try:
+                    connection.execute(
+                        "INSERT INTO expected_references(descriptor_sha256, map_key) VALUES (?, ?)",
+                        (descriptor_sha, map_key),
+                    )
+                except sqlite3.IntegrityError as exc:
+                    raise PayloadLocationObjectAuditError(
+                        "v3 payload map contains duplicate descriptor-object references"
+                    ) from exc
+                reference_count += 1
+            connection.commit()
+            if reference_count != payload_index.location_reference_count:
+                raise PayloadLocationObjectAuditError(
+                    "streamed descriptor reference count disagrees with the v3 fourth-root"
+                )
+
+            file_count = 0
+            orphan_count = 0
+            referenced_count = 0
+            total_bytes = 0
+            shard_counts = [0] * 256
+            blob_reader = getattr(port, "read_blob_entry", None)
+            exact_reader = getattr(port, "read_file_streaming", None)
+            if not callable(exact_reader):
+                exact_reader = getattr(port, "read_file", None)
+
+            for item in _iter_descriptor_entries(port, commit_sha):
+                file_count += 1
+                if consume_inventory_item is not None:
+                    consume_inventory_item("payload location descriptors")
+
+                if callable(blob_reader):
+                    entry = item
+                    path = getattr(entry, "path", None)
+                    if (
+                        getattr(entry, "commit_sha", None) != commit_sha
+                        or not isinstance(path, str)
+                    ):
+                        raise PayloadLocationObjectAuditError(
+                            "descriptor blob entry is not pinned to the audited commit"
+                        )
+                    declared_size = getattr(entry, "size", None)
+                    if declared_size is not None and (
+                        type(declared_size) is not int
+                        or not 1 <= declared_size <= MAX_PAYLOAD_CHUNK_LOCATION_OBJECT_BYTES
+                    ):
+                        raise PayloadLocationObjectAuditError(
+                            "descriptor blob entry size is invalid or exceeds its 4 KiB ceiling"
+                        )
+                else:
+                    entry = None
+                    path = item
+                    declared_size = None
+
+                descriptor_sha, shard_index = _descriptor_sha_from_path(path)
+                shard_counts[shard_index] += 1
+                if shard_counts[shard_index] > MAX_FILES_PER_PREFIX_SHARD:
+                    raise PayloadLocationObjectAuditError(
+                        "payload location descriptor prefix shard exceeds its configured "
+                        f"{MAX_FILES_PER_PREFIX_SHARD}-file limit"
+                    )
+
+                expected = connection.execute(
+                    "SELECT map_key FROM expected_references WHERE descriptor_sha256 = ?",
+                    (descriptor_sha,),
+                ).fetchone()
+                if expected is None:
+                    orphan_count += 1
+                    continue
+
+                if callable(blob_reader):
+                    raw = blob_reader(entry)
+                else:
+                    if not callable(exact_reader):
+                        raise PayloadLocationObjectAuditError(
+                            "descriptor audit adapter has no exact-commit blob reader"
+                        )
+                    raw = exact_reader(commit_sha, path)
+                if (
+                    not isinstance(raw, bytes)
+                    or not raw
+                    or len(raw) > MAX_PAYLOAD_CHUNK_LOCATION_OBJECT_BYTES
+                    or (declared_size is not None and len(raw) != declared_size)
+                    or content_digest(raw) != descriptor_sha
                 ):
                     raise PayloadLocationObjectAuditError(
-                        "descriptor blob entry size is invalid or exceeds its 4 KiB ceiling"
+                        "referenced payload location descriptor is missing, oversized or corrupt"
                     )
-            else:
-                entry = None
-                path = item
-                declared_size = None
 
-            descriptor_sha, shard_index = _descriptor_sha_from_path(path)
-            shard_counts[shard_index] += 1
-            if shard_counts[shard_index] > MAX_FILES_PER_PREFIX_SHARD:
-                raise PayloadLocationObjectAuditError(
-                    "payload location descriptor prefix shard exceeds its configured "
-                    f"{MAX_FILES_PER_PREFIX_SHARD}-file limit"
-                )
-
-            expected = connection.execute(
-                "SELECT map_key FROM expected_references WHERE descriptor_sha256 = ?",
-                (descriptor_sha,),
-            ).fetchone()
-            if expected is None:
-                orphan_count += 1
-                continue
-
-            if callable(blob_reader):
-                raw = blob_reader(entry)
-            else:
-                if not callable(exact_reader):
+                chunk_sha, path_scheme = _strict_descriptor_fields(raw)
+                map_key = expected[0]
+                matching_namespaces = [
+                    namespace
+                    for namespace in sorted(PAYLOAD_CHUNK_NAMESPACES)
+                    if payload_chunk_key(namespace, chunk_sha) == map_key
+                ]
+                if len(matching_namespaces) != 1:
                     raise PayloadLocationObjectAuditError(
-                        "descriptor audit adapter has no exact-commit blob reader"
+                        "payload location descriptor does not match its external namespace+digest map key"
                     )
-                raw = exact_reader(commit_sha, path)
-            if (
-                not isinstance(raw, bytes)
-                or not raw
-                or len(raw) > MAX_PAYLOAD_CHUNK_LOCATION_OBJECT_BYTES
-                or (declared_size is not None and len(raw) != declared_size)
-                or content_digest(raw) != descriptor_sha
-            ):
-                raise PayloadLocationObjectAuditError(
-                    "referenced payload location descriptor is missing, oversized or corrupt"
-                )
+                namespace = matching_namespaces[0]
+                try:
+                    location_object = parse_payload_chunk_location_object(
+                        raw,
+                        expected_object_sha256=descriptor_sha,
+                        namespace=namespace,
+                        chunk_sha256=chunk_sha,
+                    )
+                except PayloadChunkLocationObjectError as exc:
+                    raise PayloadLocationObjectAuditError(
+                        f"referenced payload location descriptor failed exact-key validation: {exc}"
+                    ) from exc
+                location = location_object.location
 
-            chunk_sha, path_scheme = _strict_descriptor_fields(raw)
-            map_key = expected[0]
-            matching_namespaces = [
-                namespace
-                for namespace in sorted(PAYLOAD_CHUNK_NAMESPACES)
-                if payload_chunk_key(namespace, chunk_sha) == map_key
-            ]
-            if len(matching_namespaces) != 1:
-                raise PayloadLocationObjectAuditError(
-                    "payload location descriptor does not match its external namespace+digest map key"
-                )
-            namespace = matching_namespaces[0]
-            try:
-                location_object = parse_payload_chunk_location_object(
-                    raw,
-                    expected_object_sha256=descriptor_sha,
-                    namespace=namespace,
-                    chunk_sha256=chunk_sha,
-                )
-            except PayloadChunkLocationObjectError as exc:
-                raise PayloadLocationObjectAuditError(
-                    f"referenced payload location descriptor failed exact-key validation: {exc}"
-                ) from exc
-            location = location_object.location
-
-            try:
+                try:
+                    connection.execute(
+                        """
+                        INSERT INTO verified_locations(
+                            map_key, descriptor_sha256, path_scheme, path
+                        ) VALUES (?, ?, ?, ?)
+                        """,
+                        (
+                            map_key,
+                            descriptor_sha,
+                            location.path_scheme,
+                            location.path,
+                        ),
+                    )
+                except sqlite3.IntegrityError as exc:
+                    raise PayloadLocationObjectAuditError(
+                        "v3 descriptor references do not resolve to unique namespace+digest locations"
+                    ) from exc
                 connection.execute(
-                    """
-                    INSERT INTO verified_locations(
-                        map_key, descriptor_sha256, path_scheme, path
-                    ) VALUES (?, ?, ?, ?)
-                    """,
-                    (
-                        map_key,
-                        descriptor_sha,
-                        location.path_scheme,
-                        location.path,
-                    ),
+                    "DELETE FROM expected_references WHERE descriptor_sha256 = ?",
+                    (descriptor_sha,),
                 )
-            except sqlite3.IntegrityError as exc:
+                referenced_count += 1
+                total_bytes += len(raw)
+                if referenced_count % 256 == 0:
+                    connection.commit()
+
+            missing_count = connection.execute(
+                "SELECT COUNT(*) FROM expected_references"
+            ).fetchone()[0]
+            connection.commit()
+            if missing_count:
                 raise PayloadLocationObjectAuditError(
-                    "v3 descriptor references do not resolve to unique namespace+digest locations"
-                ) from exc
-            connection.execute(
-                "DELETE FROM expected_references WHERE descriptor_sha256 = ?",
-                (descriptor_sha,),
-            )
-            referenced_count += 1
-            total_bytes += len(raw)
-            if referenced_count % 256 == 0:
-                connection.commit()
+                    f"v3 payload map references {missing_count} missing location descriptor object(s)"
+                )
+            if orphan_count:
+                raise PayloadLocationObjectAuditError(
+                    f"v3 descriptor directory contains {orphan_count} unreferenced descriptor object(s)"
+                )
+            if referenced_count != reference_count or file_count != reference_count:
+                raise PayloadLocationObjectAuditError(
+                    "v3 descriptor directory count does not match the fourth-root reference count"
+                )
 
-        missing_count = connection.execute(
-            "SELECT COUNT(*) FROM expected_references"
-        ).fetchone()[0]
-        connection.commit()
-        if missing_count:
-            raise PayloadLocationObjectAuditError(
-                f"v3 payload map references {missing_count} missing location descriptor object(s)"
-            )
-        if orphan_count:
-            raise PayloadLocationObjectAuditError(
-                f"v3 descriptor directory contains {orphan_count} unreferenced descriptor object(s)"
-            )
-        if referenced_count != reference_count or file_count != reference_count:
-            raise PayloadLocationObjectAuditError(
-                "v3 descriptor directory count does not match the fourth-root reference count"
+            return PayloadLocationDescriptorInventory(
+                temporary_directory,
+                connection,
+                PayloadLocationObjectAuditSummary(
+                    commit_sha=commit_sha,
+                    descriptor_file_count=file_count,
+                    referenced_descriptor_count=referenced_count,
+                    orphan_descriptor_count=orphan_count,
+                    descriptor_bytes_verified=total_bytes,
+                ),
             )
 
-        return PayloadLocationDescriptorInventory(
-            temporary_directory,
-            connection,
-            PayloadLocationObjectAuditSummary(
-                commit_sha=commit_sha,
-                descriptor_file_count=file_count,
-                referenced_descriptor_count=referenced_count,
-                orphan_descriptor_count=orphan_count,
-                descriptor_bytes_verified=total_bytes,
-            ),
-        )
     except Exception:
         connection.close()
         temporary_directory.cleanup()
