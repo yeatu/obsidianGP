@@ -2955,7 +2955,6 @@ def test_streaming_event_audit_forged_later_cursor_position_cannot_skip_prefix()
 
 
 @pytest.mark.parametrize("max_work_pages", [1, 2])
-@pytest.mark.parametrize("max_work_pages", [1, 2])
 def test_streaming_event_audit_rejects_work_budget_that_cannot_complete_replay(
     max_work_pages: int,
 ) -> None:
