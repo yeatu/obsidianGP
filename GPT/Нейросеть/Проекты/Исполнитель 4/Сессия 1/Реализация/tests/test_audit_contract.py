@@ -128,6 +128,28 @@ def test_event_ledger_profile_digest_binds_cursor_budgets_and_scan_options() -> 
 
 
 def test_phase_item_cap_must_fit_within_global_inventory_cap() -> None:
+    # A resumable phase needs room in the aggregate cap to replay its saved
+    # prefix and still advance at least one new item on the next invocation.
+    with pytest.raises(
+        AuditContractError,
+        match="max_phase_items_per_invocation",
+    ):
+        AuditProfile.for_event_ledger_stream(
+            page_size=1,
+            max_items_per_invocation=10,
+            max_phase_items_per_invocation=10,
+            scan_orphan_event_records=True,
+        )
+
+    progress_profile = AuditProfile.for_event_ledger_stream(
+        page_size=1,
+        max_items_per_invocation=10,
+        max_phase_items_per_invocation=9,
+        scan_orphan_event_records=True,
+    )
+    assert progress_profile.max_phase_items_per_invocation == 9
+    assert progress_profile.max_items_per_invocation == 10
+
     with pytest.raises(
         AuditContractError,
         match="max_phase_items_per_invocation",
