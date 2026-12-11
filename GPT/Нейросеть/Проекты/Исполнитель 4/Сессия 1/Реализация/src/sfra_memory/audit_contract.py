@@ -155,16 +155,11 @@ class AuditProfile:
             raise AuditContractError(
                 "page_size cannot exceed max_items_per_invocation"
             )
-        # The forward allowance is deliberately smaller than the total
-        # replay+forward work ceiling by default. A caller may choose a lower
-        # value, but never a value larger than the total work budget.
+        # This optional allowance is required for resumable inventory phases,
+        # but remains null for legacy one-shot audits until their runtime path
+        # opts into the separate forward/replay accounting contract.
         new_inventory_limit = self.max_new_inventory_items_per_invocation
-        if new_inventory_limit is None:
-            new_inventory_limit = min(
-                MAX_AUDIT_NEW_INVENTORY_ITEMS_PER_INVOCATION,
-                self.max_items_per_invocation,
-            )
-        elif (
+        if new_inventory_limit is not None and (
             type(new_inventory_limit) is not int
             or not 1 <= new_inventory_limit <= min(
                 MAX_AUDIT_NEW_INVENTORY_ITEMS_PER_INVOCATION,
@@ -172,14 +167,9 @@ class AuditProfile:
             )
         ):
             raise AuditContractError(
-                "max_new_inventory_items_per_invocation must be an integer in "
+                "max_new_inventory_items_per_invocation must be null or an integer in "
                 f"[1, {min(MAX_AUDIT_NEW_INVENTORY_ITEMS_PER_INVOCATION, self.max_items_per_invocation)}]"
             )
-        object.__setattr__(
-            self,
-            "max_new_inventory_items_per_invocation",
-            new_inventory_limit,
-        )
         event_page_bounds = (
             (
                 "max_event_pages_per_invocation",
