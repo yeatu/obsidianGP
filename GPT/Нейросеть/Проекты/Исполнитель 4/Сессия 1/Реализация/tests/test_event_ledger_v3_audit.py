@@ -678,3 +678,60 @@ def test_public_auditor_fails_closed_on_corrupt_chunk_in_v3_manifest_event() -> 
             page_size=1,
         )
 
+def test_public_auditor_rejects_corrupt_v3_descriptor_before_chunk_bytes() -> None:
+    from sfra_memory.event_ledger import audit_event_ledger_stream
+    from sfra_memory.store import MemoryStore
+    from test_store_v3 import _append_args, _candidate_port, _chunked_interaction
+
+    port = _candidate_port()
+    record, chunks = _chunked_interaction(path_scheme=SHA256_PREFIX_2_V1)
+    appended = MemoryStore(port).append_record_v3(
+        **_append_args("auditor-v3-corrupt-location-descriptor", record, chunks)
+    )
+
+    original_snapshot = port.snapshots[appended.commit_sha]
+    descriptor_paths = [
+        path
+        for path in original_snapshot
+        if path.startswith("memory/v1/ledger/v3/payload-chunk-locations/sha256/")
+    ]
+    assert descriptor_paths
+    descriptor_path = descriptor_paths[0]
+    original_descriptor = original_snapshot[descriptor_path]
+    corrupt_descriptor = b'{"format":"corrupt-location-descriptor"}'
+    corrupt_commit = port.commit_files(
+        {descriptor_path: corrupt_descriptor},
+        expected_head=appended.commit_sha,
+        message="Synthetic corrupt EventLedger v3 location descriptor in child commit",
+    )
+
+    # The descriptor corruption belongs to a new immutable commit. The Store
+    # append's original snapshot continues to contain the content-addressed blob.
+    assert port.snapshots[appended.commit_sha][descriptor_path] == original_descriptor
+    assert port.snapshots[corrupt_commit][descriptor_path] == corrupt_descriptor
+
+    reads: list[tuple[str, str]] = []
+    original_read = port.read_file_streaming
+
+    def tracked_read(commit_sha: str, path: str) -> bytes | None:
+        reads.append((commit_sha, path))
+        return original_read(commit_sha, path)
+
+    port.read_file_streaming = tracked_read
+
+    with pytest.raises(
+        EventLedgerStreamAuditError,
+        match="payload chunk location index or descriptor is invalid",
+    ):
+        audit_event_ledger_stream(
+            port,
+            corrupt_commit,
+            page_size=1,
+        )
+
+    assert (corrupt_commit, descriptor_path) in reads
+    assert not any(
+        commit_sha == corrupt_commit and path in chunks
+        for commit_sha, path in reads
+    )
+
