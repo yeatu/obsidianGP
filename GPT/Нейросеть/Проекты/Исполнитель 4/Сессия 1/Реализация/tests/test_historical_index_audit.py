@@ -769,3 +769,34 @@ def test_historical_audit_rejects_catalogue_shards_over_the_configured_file_limi
     )
     with pytest.raises(HistoricalIndexAuditError, match="shard exceeds"):
         audit_historical_index_nodes(port, PINNED_COMMIT)
+
+
+def test_historical_audit_detects_concrete_github_adapter_before_any_request(monkeypatch) -> None:
+    from sfra_memory.github_gitdata import GitHubGitDataPort
+
+    port = GitHubGitDataPort("yeatu/obsidianGP", "synthetic-test-token")
+    requests: list[str] = []
+
+    def reject_request(*args, **kwargs):
+        route = str(args[1] if len(args) > 1 else "unknown")
+        requests.append(route)
+        raise AssertionError("historical adapter capability preflight must precede GitHub I/O")
+
+    # Concrete adapter identity must take precedence over false optional marker
+    # attributes. Removing only the budget-aware reader creates a deliberately
+    # incomplete network capability without performing any real HTTP request.
+    port.network_backed = False
+    port.is_network_backed = False
+    port.read_file_streaming_with_budget = None
+    monkeypatch.setattr(port, "_request", reject_request)
+
+    with pytest.raises(
+        HistoricalIndexAuditError,
+        match=(
+            "network-backed historical index audit requires iter_file_entries\\(\\), "
+            "read_blob_entry\\(\\) and read_file_streaming_with_budget\\(\\)"
+        ),
+    ):
+        audit_historical_index_nodes(port, PINNED_COMMIT)
+
+    assert requests == []
