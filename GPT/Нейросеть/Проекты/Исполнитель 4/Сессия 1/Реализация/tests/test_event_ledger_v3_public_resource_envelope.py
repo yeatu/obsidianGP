@@ -7,12 +7,12 @@ from types import SimpleNamespace
 
 from sfra_memory.canonical import canonical_json_bytes, content_digest
 from sfra_memory.event_ledger import audit_event_ledger_stream
-from sfra_memory.event_ledger_v3_writer_index import _unused  # type: ignore[attr-defined]
 from sfra_memory.github_gitdata import (
     GitTreeRequestBudget,
     MAX_BLOB_BYTES,
     MAX_PAYLOAD_CHUNK_NAMESPACE_TREE_GETS,
     MAX_PAYLOAD_LOCATION_DESCRIPTOR_TREE_GETS,
+    MAX_V3_PAYLOAD_AUDIT_TREE_GETS,
 )
 from sfra_memory.payload_chunk_manifest import (
     PayloadChunkManifestPart,
@@ -70,7 +70,7 @@ class StreamingPublicAuditPort:
 
     @staticmethod
     def _git_blob_sha(raw: bytes) -> str:
-        header = f"blob {len(raw)}\\x00".encode("ascii")
+        header = b"blob " + str(len(raw)).encode("ascii") + bytes([0])
         return hashlib.sha1(header + raw).hexdigest()
 
     def _bind_budget(self, budget: GitTreeRequestBudget) -> None:
@@ -232,10 +232,6 @@ def _build_public_v3_snapshot(chunk_count: int) -> tuple[str, dict[str, bytes]]:
 def _measure_public_audit(chunk_count: int) -> PublicAuditMeasurement:
     commit_sha, files = _build_public_v3_snapshot(chunk_count)
     port = StreamingPublicAuditPort(commit_sha, files)
-    budget = GitTreeRequestBudget(
-        4_096,
-        purpose="synthetic public EventLedger v3 resource-envelope audit",
-    )
     if tracemalloc.is_tracing():
         raise RuntimeError("public Auditor resource test requires exclusive tracemalloc ownership")
 
@@ -263,8 +259,8 @@ def _measure_public_audit(chunk_count: int) -> PublicAuditMeasurement:
     assert port._max_active_entries == 1
     assert port._active_entries == 0
     assert port._invocation_budget is not None
-    assert port._invocation_budget.limit == 4_096
-    assert port._invocation_budget.used == budget.used == 0
+    assert port._invocation_budget.limit == MAX_V3_PAYLOAD_AUDIT_TREE_GETS
+    assert port._invocation_budget.used == 0
     assert set(port._walk_budgets) == {
         "memory/v1/ledger/v3/payload-chunk-locations/sha256/",
         "memory/v1/interactions/chunks/",
