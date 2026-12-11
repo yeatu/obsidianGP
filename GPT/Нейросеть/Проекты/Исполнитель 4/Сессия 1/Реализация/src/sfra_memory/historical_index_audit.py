@@ -755,8 +755,12 @@ def audit_historical_index_nodes(
                                     tree_namespace,
                                     tree,
                                     max_pending_nodes=max_pending_nodes,
-                                    max_reachable_nodes=max_reachable_nodes,
+                                    max_reachable_nodes=max_reachable_nodes - reachable_node_count,
                                 )
+                                if reachable_node_count > max_reachable_nodes:
+                                    raise HistoricalIndexAuditError(
+                                        "historical B+ traversal exceeded its total reachable-node bound"
+                                    )
                             root_counts[root_type] += 1
                             if sum(root_counts.values()) > max_root_descriptors:
                                 raise HistoricalIndexAuditError(
