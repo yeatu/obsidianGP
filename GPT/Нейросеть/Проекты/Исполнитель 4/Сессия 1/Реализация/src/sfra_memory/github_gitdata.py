@@ -29,6 +29,11 @@ MAX_PENDING_TREE_NODES = 8_192
 # A canonical payload namespace has four ancestor trees, the chunks tree,
 # the sha256 directory and at most 256 two-hex shard trees.
 MAX_PAYLOAD_CHUNK_NAMESPACE_TREE_GETS = 262
+# The v3 descriptor directory has one additional ancestor before sha256.
+MAX_PAYLOAD_LOCATION_DESCRIPTOR_TREE_GETS = 263
+PAYLOAD_LOCATION_DESCRIPTOR_DIRECTORY = (
+    f"{MEMORY_ROOT}ledger/v3/payload-chunk-locations/sha256"
+)
 MAX_CACHEABLE_DIRECT_TREE_RESPONSE_BYTES = 512 * 1024
 MAX_CACHED_TREE_ENTRY_BYTES = 4 * 1024 * 1024
 _MAX_GET_ATTEMPTS = 3
@@ -54,6 +59,7 @@ class GitTreeRequestBudget:
     limit: int
     used: int = 0
     purpose: str = "payload inventory"
+    parent: "GitTreeRequestBudget | None" = field(default=None, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         if type(self.limit) is not int or self.limit < 1:
@@ -62,13 +68,27 @@ class GitTreeRequestBudget:
             raise ValueError("Git tree request budget usage is invalid")
         if not isinstance(self.purpose, str) or not self.purpose.strip():
             raise ValueError("Git tree request budget purpose must be non-empty")
+        if self.parent is not None and not isinstance(self.parent, GitTreeRequestBudget):
+            raise ValueError("Git tree request budget parent must be another budget")
+
+    def child(self, limit: int, *, purpose: str) -> "GitTreeRequestBudget":
+        """Create a per-walk ceiling that also consumes this invocation budget."""
+        return GitTreeRequestBudget(
+            limit=limit,
+            purpose=purpose,
+            parent=self,
+        )
 
     def consume(self) -> None:
+        # Check this scope first so an exhausted local ceiling does not consume
+        # an invocation-level slot for a request that must not be sent.
         if self.used >= self.limit:
             raise GitDataError(
                 f"{self.purpose} exceeded its "
                 f"{self.limit}-request non-recursive Git tree GET budget"
             )
+        if self.parent is not None:
+            self.parent.consume()
         self.used += 1
 
 
@@ -422,13 +442,33 @@ class GitHubGitDataPort:
             and prefix_parts[2] in {"interactions", "artifacts"}
             and prefix_parts[3] == "chunks"
         )
+        is_payload_location_directory = (
+            normalized_prefix == PAYLOAD_LOCATION_DESCRIPTOR_DIRECTORY
+        )
         if tree_get_budget is not None and not isinstance(tree_get_budget, GitTreeRequestBudget):
             raise ValueError("tree_get_budget must be a GitTreeRequestBudget")
-        if tree_get_budget is None and is_payload_chunk_namespace:
-            tree_get_budget = GitTreeRequestBudget(
-                MAX_PAYLOAD_CHUNK_NAMESPACE_TREE_GETS,
-                purpose="payload chunk namespace inventory",
-            )
+        if is_payload_chunk_namespace:
+            local_budget_limit = MAX_PAYLOAD_CHUNK_NAMESPACE_TREE_GETS
+            local_budget_purpose = f"{prefix_parts[2]} payload chunk namespace inventory"
+        elif is_payload_location_directory:
+            local_budget_limit = MAX_PAYLOAD_LOCATION_DESCRIPTOR_TREE_GETS
+            local_budget_purpose = "v3 payload location descriptor inventory"
+        else:
+            local_budget_limit = None
+            local_budget_purpose = ""
+        if local_budget_limit is not None:
+            if tree_get_budget is None:
+                tree_get_budget = GitTreeRequestBudget(
+                    local_budget_limit,
+                    purpose=local_budget_purpose,
+                )
+            else:
+                # A shared v3 invocation budget never replaces the fixed
+                # per-directory ceiling: each physical prefix is a child scope.
+                tree_get_budget = tree_get_budget.child(
+                    local_budget_limit,
+                    purpose=local_budget_purpose,
+                )
 
         def read_tree(tree_sha: str) -> list[dict[str, Any]]:
             return self._tree_entries(
