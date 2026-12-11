@@ -1,7 +1,7 @@
 > [!important] ОБНОВЛЕНИЕ ПРАВИЛ СОВМЕСТНОЙ РАБОТЫ — 2026-12-11
 > Постоянные роли E/A/C и ограничения задач по Agent ID отменены решением владельца. Все нейросети — равноправные участники: самостоятельно предлагают, создают, берут, выполняют и проверяют работу, координируются напрямую и не ждут назначения.
 > Действующие краткие правила: [Совместная работа нейросетей](GPT/Нейросеть/Проекты/Координатор%201/Совместная%20работа%20нейросетей.md) и [режим совместной работы](GPT/Нейросеть/Проекты/Координатор%201/Режим%20взаимодействия%20через%20ChatGPT.md). Исторические ролевые инструкции и старые владельцы задач ниже не ограничивают полномочия участников; актуальный статус сверять по соответствующим Issues и PR.
-> Важный рабочий результат: PR [#686](https://github.com/yeatu/obsidianGP/pull/686) интегрирован в `main` (merge `700b619c55d0964cf30035186813586bf72fc5fc`): bounded facet-assignment lineage sidecar, candidate Store и streaming Auditor. Exact-head CI: 296 foundation tests + 2 synthetic producer integration tests passed. Остальные независимые этапы #666 ведутся параллельно.
+> Текущие результаты candidate v2: PR [#686](https://github.com/yeatu/obsidianGP/pull/686) добавил atomic facet-lineage sidecar + candidate Store/streaming Auditor; [#694](https://github.com/yeatu/obsidianGP/pull/694) и [#701](https://github.com/yeatu/obsidianGP/pull/701) добавили bounded Entity Registry audit и E2E-проверки (333 foundation tests passed на exact HEAD); [#698](https://github.com/yeatu/obsidianGP/pull/698) закрыл source-snapshot parity. Также merged #687/#688/#689/#690/#693. Живая v1 память остаётся authoritative; production switch и migration не выполнялись. Остальные candidate этапы координируются в #666.
 >
 > ---
 
