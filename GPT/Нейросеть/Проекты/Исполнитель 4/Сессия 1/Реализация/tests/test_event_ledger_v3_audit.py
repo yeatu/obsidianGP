@@ -507,6 +507,16 @@ def test_public_auditor_verifies_v3_chunked_event_and_physical_inventory() -> No
         **_append_args("auditor-v3-public-interaction", record, chunks)
     )
 
+    descriptor_prefix = "memory/v1/ledger/v3/payload-chunk-locations/sha256/"
+    descriptor_reads: list[tuple[str, str]] = []
+    original_read = port.read_file_streaming
+
+    def track_descriptor_reads(commit_sha: str, path: str) -> bytes | None:
+        if path.startswith(descriptor_prefix):
+            descriptor_reads.append((commit_sha, path))
+        return original_read(commit_sha, path)
+
+    port.read_file_streaming = track_descriptor_reads
     report = audit_event_ledger_stream(
         port,
         result.commit_sha,
@@ -522,6 +532,8 @@ def test_public_auditor_verifies_v3_chunked_event_and_physical_inventory() -> No
     assert report.orphan_payload_chunk_file_count == 0
     assert report.payload_chunk_descriptor_file_count == len(chunks)
     assert report.orphan_payload_chunk_descriptor_count == 0
+    assert len(descriptor_reads) == len(chunks)
+    assert all(commit_sha == result.commit_sha for commit_sha, _path in descriptor_reads)
 
 
 def test_public_auditor_rejects_duplicate_v3_chunk_at_unindexed_flat_location() -> None:
