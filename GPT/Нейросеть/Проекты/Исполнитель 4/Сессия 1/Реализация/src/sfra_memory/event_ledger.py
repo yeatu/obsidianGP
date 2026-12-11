@@ -68,6 +68,12 @@ from .payload_chunk_manifest import (
     parse_payload_chunk_manifest,
     verify_payload_chunk_manifest,
 )
+from .payload_chunks import (
+    FLAT_SHA256_V1,
+    MAX_FILES_PER_PREFIX_SHARD,
+    PayloadChunkPathError,
+    parse_payload_chunk_inventory_path,
+)
 from .catalogue_index import (
     CatalogueIndexError,
     CatalogueIndexReadPort,
@@ -1421,9 +1427,11 @@ def _open_event_ledger_audit_indexes(
             commit_sha,
             canonical_json_bytes(legacy_view),
         )
-        # Cursor and snapshot identity must bind to the persisted v3 root, not
-        # the temporary v2 compatibility view used to open the other roots.
-        pair.root_sha = content_digest(root_bytes)
+        # Keep pair.root_sha anchored to the canonical temporary v2 compatibility
+        # descriptor passed to EventLedgerIndexPair.from_root_descriptor(). This
+        # is the internal B+ page-cursor identity only. The outer Mode A audit
+        # cursor separately binds the persisted v3 root through HEAD.root_sha256,
+        # HEAD blob digest, exact commit, profile and page size.
         return pair, payload_index
     except EventLedgerStreamAuditError:
         raise
@@ -1484,7 +1492,9 @@ def audit_event_ledger_stream(
     the replayed prefix. max_items_per_invocation is a shared ceiling across all
     requested terminal directory/object inventory scans; it counts each enumerated
     file once before content hydration and is bound into the canonical profile and
-    resume cursor. Mode A cursors carry only a phase position
+    resume cursor. Payload chunk inventory accepts canonical legacy flat paths and
+    two-hex sharded paths, enforces the 20,000-file shard bound, and prefers exact
+    Git blob-entry reads when the port exposes them. Mode A cursors carry only a phase position
     and exact snapshot/profile bindings. Every resume replays the prefix from
     sequence zero; cursor contents never authorize skipping earlier events.
 
@@ -2540,7 +2550,9 @@ def audit_event_ledger_stream(
         next_cursor = page.get("next_cursor")
         # Drop all lazily fetched tree nodes before the next page. The cursor
         # itself is pinned to the exact commit/root and does not depend on cache.
-        clear_audit_index_caches()
+        for tree in (pair.ordered, pair.event_ids, pair.event_digests, pair.payload_chunks):
+            tree.nodes.clear()
+            tree.refs.clear()
 
         advance_limit_reached = max_pages is not None and new_pages_this_call >= max_pages
         work_limit_reached = max_work_pages is not None and page_count >= max_work_pages
@@ -2974,7 +2986,9 @@ def audit_event_ledger_stream(
                 else:
                     indexed_event_file_count += 1
                 if event_record_file_count % page_size == 0:
-                    clear_audit_index_caches()
+                    for tree in (pair.ordered, pair.event_ids, pair.event_digests, pair.payload_chunks):
+                        tree.nodes.clear()
+                        tree.refs.clear()
         except EventLedgerStreamAuditError:
             raise
         except Exception as exc:
@@ -2992,10 +3006,21 @@ def audit_event_ledger_stream(
     payload_chunk_file_count: int | None = None
     orphan_payload_chunk_file_count: int | None = None
     if scan_orphan_payload_chunks:
-        iter_paths = getattr(port, "iter_paths", None)
-        if not callable(iter_paths):
+        iter_file_entries = getattr(port, "iter_file_entries", None)
+        read_blob_entry = getattr(port, "read_blob_entry", None)
+        has_file_entries = callable(iter_file_entries)
+        has_blob_reader = callable(read_blob_entry)
+        if has_file_entries != has_blob_reader:
             raise EventLedgerStreamAuditError(
-                "orphan payload-chunk scan requires a port with exact-commit iter_paths()"
+                "payload chunk exact-commit blob capability must expose "
+                "iter_file_entries() and read_blob_entry() together"
+            )
+        use_blob_entries = has_file_entries and has_blob_reader
+        iter_paths = getattr(port, "iter_paths", None)
+        if not use_blob_entries and not callable(iter_paths):
+            raise EventLedgerStreamAuditError(
+                "orphan payload-chunk scan requires exact-commit iter_file_entries()/read_blob_entry() "
+                "or iter_paths() support"
             )
         payload_chunk_file_count = 0
         orphan_payload_chunk_file_count = 0
@@ -3003,46 +3028,101 @@ def audit_event_ledger_stream(
         try:
             for namespace in ("interactions", "artifacts"):
                 prefix = f"memory/v1/{namespace}/chunks/"
-                for path in iter_paths(commit_sha, prefix):
-                    if not isinstance(path, str) or not path.startswith(prefix):
-                        raise EventLedgerStreamAuditError(
-                            "payload chunk path iterator returned a path outside its namespace"
+                # Fixed counters enforce the 256-way physical layout bound without
+                # retaining a corpus-sized set of paths or digests.
+                shard_counts = [0] * 256
+                inventory = (
+                    iter_file_entries(commit_sha, prefix)
+                    if use_blob_entries
+                    else iter_paths(commit_sha, prefix)
+                )
+                for item in inventory:
+                    if use_blob_entries:
+                        entry = item
+                        path = getattr(entry, "path", None)
+                        if (
+                            getattr(entry, "commit_sha", None) != commit_sha
+                            or not isinstance(path, str)
+                        ):
+                            raise EventLedgerStreamAuditError(
+                                "payload chunk blob-entry descriptor is not pinned to the audited commit"
+                            )
+                        declared_size = getattr(entry, "size", None)
+                        if declared_size is not None and (
+                            type(declared_size) is not int
+                            or not 1 <= declared_size <= MAX_EVENT_PAYLOAD_CHUNK_BYTES
+                        ):
+                            raise EventLedgerStreamAuditError(
+                                "payload chunk blob-entry size is invalid or oversized"
+                            )
+                    else:
+                        entry = None
+                        path = item
+                        declared_size = None
+                    try:
+                        digest, _path_scheme, shard_index = parse_payload_chunk_inventory_path(
+                            path,
+                            namespace=namespace,
                         )
-                    filename = path[len(prefix):]
-                    if not re.fullmatch(r"[0-9a-f]{64}\.bin", filename):
+                    except PayloadChunkPathError as exc:
                         raise EventLedgerStreamAuditError(
-                            "payload chunk directory contains a non-content-addressed filename"
-                        )
+                            f"payload chunk directory contains a non-canonical physical path: {exc}"
+                        ) from exc
+
+                    if shard_index is not None:
+                        shard_counts[shard_index] += 1
+                        if shard_counts[shard_index] > MAX_FILES_PER_PREFIX_SHARD:
+                            raise EventLedgerStreamAuditError(
+                                "payload chunk prefix shard exceeds its configured "
+                                f"{MAX_FILES_PER_PREFIX_SHARD}-file limit"
+                            )
+
                     consume_inventory_item("payload chunks")
-                    digest = "sha256:" + filename[:-4]
                     payload_chunk_file_count += 1
-                    chunk = read_exact_file(commit_sha, path)
+                    chunk = (
+                        read_blob_entry(entry)
+                        if use_blob_entries
+                        else read_exact_file(commit_sha, path)
+                    )
                     if (
-                        chunk is None
+                        not isinstance(chunk, bytes)
                         or not 1 <= len(chunk) <= MAX_EVENT_PAYLOAD_CHUNK_BYTES
+                        or (
+                            use_blob_entries
+                            and declared_size is not None
+                            and len(chunk) != declared_size
+                        )
                         or content_digest(chunk) != digest
                     ):
                         raise EventLedgerStreamAuditError(
                             "payload chunk file is missing, oversized or corrupt"
                         )
-                    if pair.payload_chunks.get(payload_chunk_key(namespace, digest)) != digest:
+                    # A v2 digest-only root has no path-scheme/location value.
+                    # Its Reader contract therefore resolves only the legacy flat
+                    # location; a sharded physical path is not certified by a digest hit.
+                    if (
+                        _path_scheme != FLAT_SHA256_V1
+                        or pair.payload_chunks.get(payload_chunk_key(namespace, digest)) != digest
+                    ):
                         orphan_payload_chunk_file_count += 1
                     else:
                         indexed_payload_chunk_file_count += 1
                     if payload_chunk_file_count % page_size == 0:
-                        clear_audit_index_caches()
+                        for tree in (pair.ordered, pair.event_ids, pair.event_digests, pair.payload_chunks):
+                            tree.nodes.clear()
+                            tree.refs.clear()
         except EventLedgerStreamAuditError:
             raise
         except Exception as exc:
             raise EventLedgerStreamAuditError("streaming payload-chunk path enumeration failed") from exc
 
-        if indexed_payload_chunk_file_count != pair.payload_chunk_count:
-            raise EventLedgerStreamAuditError(
-                "payload chunk directory counts do not match the payload chunk reference index"
-            )
         if orphan_payload_chunk_file_count:
             raise EventLedgerStreamAuditError(
                 f"payload chunk directories contain {orphan_payload_chunk_file_count} unindexed orphan file(s)"
+            )
+        if indexed_payload_chunk_file_count != pair.payload_chunk_count:
+            raise EventLedgerStreamAuditError(
+                "payload chunk directory counts do not match the payload chunk reference index"
             )
 
     try:
