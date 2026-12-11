@@ -1342,7 +1342,19 @@ def _verify_event_payload_chunks(
                 "payload manifest path or scheme disagrees with its exact EventLedger location"
             )
         chunk = read_file(commit_sha, location.path)
-        if transcript_bytes is not None and isinstance(chunk, bytes):
+        if (
+            not isinstance(chunk, bytes)
+            or len(chunk) != part.byte_size
+            or not 1 <= len(chunk) <= MAX_EVENT_PAYLOAD_CHUNK_BYTES
+        ):
+            raise EventLedgerStreamAuditError(
+                "payload chunk is missing, oversized or inconsistent with its declared part size"
+            )
+        if content_digest(chunk) != part.sha256:
+            raise EventLedgerStreamAuditError(
+                "payload chunk content digest does not match its exact location-map key"
+            )
+        if transcript_bytes is not None:
             transcript_bytes.extend(chunk)
         return chunk
 
@@ -1626,11 +1638,11 @@ def audit_event_ledger_stream(
 
     root_bytes = read_exact_file(commit_sha, head["root_path"])
     if root_bytes is None:
-        raise EventLedgerStreamAuditError("candidate v2 event-ledger root descriptor is missing")
+        raise EventLedgerStreamAuditError("candidate EventLedger root descriptor is missing")
     if len(root_bytes) > MAX_BLOB_BYTES:
-        raise EventLedgerStreamAuditError("candidate v2 event-ledger root descriptor exceeds the Git blob size limit")
+        raise EventLedgerStreamAuditError("candidate EventLedger root descriptor exceeds the Git blob size limit")
     if content_digest(root_bytes) != head["root_sha256"]:
-        raise EventLedgerStreamAuditError("candidate v2 event-ledger root digest does not match HEAD")
+        raise EventLedgerStreamAuditError("candidate EventLedger root digest does not match HEAD")
 
     pair, payload_index = _open_event_ledger_audit_indexes(
         port,
@@ -2549,9 +2561,7 @@ def audit_event_ledger_stream(
         next_cursor = page.get("next_cursor")
         # Drop all lazily fetched tree nodes before the next page. The cursor
         # itself is pinned to the exact commit/root and does not depend on cache.
-        for tree in (pair.ordered, pair.event_ids, pair.event_digests, pair.payload_chunks):
-            tree.nodes.clear()
-            tree.refs.clear()
+        clear_audit_index_caches()
 
         advance_limit_reached = max_pages is not None and new_pages_this_call >= max_pages
         work_limit_reached = max_work_pages is not None and page_count >= max_work_pages
