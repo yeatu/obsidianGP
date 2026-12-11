@@ -9,7 +9,7 @@ key before its exact physical path is returned.
 from __future__ import annotations
 
 import json
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
 from typing import Any
 
@@ -149,6 +149,28 @@ class EventLedgerPayloadChunkIndex:
         self.commit_sha = commit_sha
         self.schema_version = schema_version
         self._payload_chunks = payload_chunks
+        self._verified_locations: Mapping[str, ResolvedPayloadChunkLocation] | None = None
+
+    def install_verified_locations(
+        self,
+        locations: Mapping[str, ResolvedPayloadChunkLocation],
+    ) -> None:
+        """Install immutable descriptor results verified by an exact-commit directory scan.
+
+        The Auditor streams the descriptor-object directory once, validates
+        every referenced descriptor against the B+ map, and installs this
+        bounded cache. Subsequent event and physical-inventory lookups avoid
+        repeating exact-path Tree walks for the same descriptor blobs.
+        """
+        if self.schema_version != 3:
+            raise EventLedgerPayloadIndexError(
+                "verified location cache requires an EventLedger v3 payload map"
+            )
+        if not isinstance(locations, Mapping):
+            raise EventLedgerPayloadIndexError(
+                "verified location inventory must be a mapping"
+            )
+        self._verified_locations = locations
 
     @classmethod
     def from_root_descriptor(
@@ -286,6 +308,13 @@ class EventLedgerPayloadChunkIndex:
         """
         try:
             key = payload_chunk_key(namespace, digest)
+        except ValueError as exc:
+            raise EventLedgerPayloadIndexError(
+                f"payload-chunk index lookup is invalid: {exc}"
+            ) from exc
+        if self._verified_locations is not None:
+            return self._verified_locations.get(key)
+        try:
             value = self._payload_chunks.get(key)
         except Exception as exc:
             raise EventLedgerPayloadIndexError(
