@@ -49,10 +49,10 @@ def _validate_ref(value: str) -> None:
 
 
 def catalogue_index_node_path(digest: str, *, sharded: bool = True) -> str:
-    """Return the canonical path for one catalogue node.
+    """Return the canonical path for one immutable catalogue B+ node.
 
-    New nodes use 256 one-byte SHA-256 prefix shards. Flat paths remain
-    readable for immutable roots written before sharding.
+    New nodes use two two-hex directory shards. sharded=False is reserved
+    for reading legacy flat nodes from immutable roots written before sharding.
     """
     _validate_ref(digest)
     if type(sharded) is not bool:
@@ -60,7 +60,15 @@ def catalogue_index_node_path(digest: str, *, sharded: bool = True) -> str:
     hex_digest = digest.split(":", 1)[1]
     if not sharded:
         return INDEX_NODE_PATH_PREFIX + hex_digest + ".json"
-    return INDEX_NODE_PATH_PREFIX + hex_digest[:2] + "/" + hex_digest[2:] + ".json"
+    return (
+        INDEX_NODE_PATH_PREFIX
+        + hex_digest[:2]
+        + "/"
+        + hex_digest[2:4]
+        + "/"
+        + hex_digest[4:]
+        + ".json"
+    )
 
 
 @dataclass(frozen=True)
@@ -194,8 +202,21 @@ class PersistentBPlusTree:
         requested_path: str | None = None
         if raw is None and self._read_port is not None and self._read_commit_sha is not None:
             digest_hex = ref.sha256.split(":", 1)[1]
-            if self._read_node_path_sharded:
-                requested_path = self._read_node_path_prefix + digest_hex[:2] + "/" + digest_hex[2:] + ".json"
+            if (
+                self._read_node_path_sharded
+                and self._read_node_path_prefix == INDEX_NODE_PATH_PREFIX
+            ):
+                requested_path = catalogue_index_node_path(ref.sha256, sharded=True)
+            elif self._read_node_path_sharded:
+                # EventLedger and lineage trees retain their established
+                # one-level digest prefix sharding.
+                requested_path = (
+                    self._read_node_path_prefix
+                    + digest_hex[:2]
+                    + "/"
+                    + digest_hex[2:]
+                    + ".json"
+                )
             else:
                 requested_path = self._read_node_path_prefix + digest_hex + ".json"
             streaming_reader = (
@@ -212,16 +233,31 @@ class PersistentBPlusTree:
                 and self._read_node_path_sharded
                 and self._read_node_path_prefix == INDEX_NODE_PATH_PREFIX
             ):
+                # The previous catalogue layout used one digest directory.
+                # Keep it readable while new path copies use two directories.
+                requested_path = (
+                    self._read_node_path_prefix
+                    + digest_hex[:2]
+                    + "/"
+                    + digest_hex[2:]
+                    + ".json"
+                )
+                raw = (
+                    streaming_reader(self._read_commit_sha, requested_path)
+                    if callable(streaming_reader)
+                    else self._read_port.read_file(self._read_commit_sha, requested_path)
+                )
+            if (
+                raw is None
+                and self._read_node_path_sharded
+                and self._read_node_path_prefix == INDEX_NODE_PATH_PREFIX
+            ):
                 requested_path = catalogue_index_node_path(ref.sha256, sharded=False)
                 raw = (
                     streaming_reader(self._read_commit_sha, requested_path)
                     if callable(streaming_reader)
                     else self._read_port.read_file(self._read_commit_sha, requested_path)
                 )
-                # A flat root identifies a wholly pre-sharding graph. Avoid a
-                # failed sharded-path lookup for every descendant of that root.
-                if raw is not None and ref.sha256 == self.root.sha256:
-                    self._read_node_path_sharded = False
             if raw is not None:
                 self.nodes[ref.sha256] = raw
         if raw is None:
@@ -1123,12 +1159,25 @@ class PersistentCatalogueIndexReader:
 
         raw = read_exact(path)
         if raw is None and self._node_path_sharded_by_kind[kind]:
+            # Read the previous one-level sharded layout before trying
+            # pre-sharding flat paths. Mixed immutable graphs are valid after
+            # path-copy updates, so this fallback is per node, not per root.
+            digest_hex = ref.sha256.split(":", 1)[1]
+            legacy_sharded_path = (
+                INDEX_NODE_PATH_PREFIX
+                + digest_hex[:2]
+                + "/"
+                + digest_hex[2:]
+                + ".json"
+            )
+            raw = read_exact(legacy_sharded_path)
+            if raw is not None:
+                path = legacy_sharded_path
+        if raw is None and self._node_path_sharded_by_kind[kind]:
             legacy_path = catalogue_index_node_path(ref.sha256, sharded=False)
             raw = read_exact(legacy_path)
             if raw is not None:
                 path = legacy_path
-                if is_root:
-                    self._node_path_sharded_by_kind[kind] = False
         if not isinstance(raw, bytes) or not raw or len(raw) > MAX_BLOB_BYTES:
             raise CatalogueIndexError("referenced index node is missing or exceeds the Git blob limit")
         if _digest(raw) != ref.sha256:
