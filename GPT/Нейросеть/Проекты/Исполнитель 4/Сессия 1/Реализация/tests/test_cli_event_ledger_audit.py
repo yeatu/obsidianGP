@@ -107,6 +107,7 @@ def test_candidate_event_audit_cli_defaults_to_no_optional_tree_scans(monkeypatc
     ]) == 0
 
     output = capsys.readouterr()
+    report = json.loads(output.out)
     assert output.err == ""
     assert calls[0]["commit_sha"] == PINNED_SHA
     assert calls[0]["page_size"] == 256
