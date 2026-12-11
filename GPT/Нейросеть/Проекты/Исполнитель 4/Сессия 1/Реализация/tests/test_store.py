@@ -4,6 +4,10 @@ import sqlite3
 import pytest
 
 from sfra_memory.canonical import canonical_json_bytes, content_digest, logical_record_id
+from sfra_memory.event_ledger_payload_index import EventLedgerPayloadChunkIndex
+from sfra_memory.payload_chunk_location_objects import build_payload_chunk_location_object
+from sfra_memory.payload_chunk_manifest import PAYLOAD_CHUNK_MANIFEST_V2_FORMAT
+from sfra_memory.payload_chunks import FLAT_SHA256_V1, SHA256_PREFIX_2_V1, payload_chunk_path
 from sfra_memory.catalogue_index import (
     INDEX_NODE_PATH_PREFIX,
     catalogue_index_node_path,
@@ -2389,3 +2393,118 @@ def test_v2_writer_keeps_new_nodes_in_the_existing_one_level_sharded_layout():
         commit_sha=result.commit_sha,
     )
     assert page["items"] == [result.object_sha256]
+
+
+def _v3_chunked_interaction(path_scheme=SHA256_PREFIX_2_V1):
+    entries = [{
+        "entry_id": "v3-turn-1",
+        "entry_type": "message",
+        "created_at": "2026-12-11T12:00:00Z",
+        "speaker_id": "owner",
+        "content": "Synthetic EventLedger v3 Store append.",
+        "content_format": "plain_text",
+    }]
+    payload = canonical_json_bytes(entries)
+    digest = content_digest(payload)
+    path = payload_chunk_path("interactions", digest, path_scheme)
+    record = sample_interaction()
+    record["entries"] = []
+    record["transcript_payload"] = {
+        "format": PAYLOAD_CHUNK_MANIFEST_V2_FORMAT,
+        "schema_version": 2,
+        "media_type": "application/vnd.sfra.interaction-entries+json",
+        "sha256": digest,
+        "byte_size": len(payload),
+        "parts": [{
+            "path": path, "sha256": digest, "byte_size": len(payload), "path_scheme": path_scheme,
+        }],
+    }
+    return record, payload, path, digest
+
+
+def test_v3_store_commits_location_descriptors_chunks_event_and_catalogue_atomically():
+    port = make_v2_fake_port()
+    store = MemoryStore(port)
+    record, payload, chunk_path, chunk_sha = _v3_chunked_interaction()
+    args = {
+        "record": record, "record_kind": "interaction_record",
+        "event_id": "v3-session-27-turn-1", "actor_type": "user", "actor_id": "owner",
+        "created_at": "2026-12-11T12:00:00Z", "target_type": "interaction",
+        "additional_objects": {chunk_path: payload},
+    }
+    result = store.append_record_v3(**args)
+    assert result.sequence == 1
+    assert result.idempotent_replay is False
+    assert len(port.snapshots) == 2
+    snapshot = port.snapshots[result.commit_sha]
+    assert chunk_path in snapshot
+    assert snapshot[result.object_path] == canonical_json_bytes({
+        **record, "interaction_id": logical_record_id(record, "interaction_id"),
+    })
+    assert event_record_path(result.event_sha256) in snapshot
+    assert snapshot[event_payload_object_path(result.object_sha256)] == snapshot[result.object_path]
+    head = json.loads(snapshot[EVENT_LEDGER_HEAD_PATH])
+    assert head["sequence"] == head["event_count"] == 1
+    root_raw = snapshot[head["root_path"]]
+    root = json.loads(root_raw)
+    assert root["format"] == "sfra.memory.event-ledger.v3"
+    assert root["schema_version"] == 3
+    assert root["payload_chunk_value"] == "sha256(payload-location-descriptor-object-v1)"
+    descriptor = build_payload_chunk_location_object("interactions", chunk_sha, SHA256_PREFIX_2_V1)
+    assert snapshot[descriptor.path] == descriptor.raw
+    payload_index = EventLedgerPayloadChunkIndex.from_root_descriptor(port, result.commit_sha, root_raw)
+    resolved = payload_index.resolve("interactions", chunk_sha)
+    assert resolved is not None
+    assert resolved.schema_version == 3
+    assert resolved.path == chunk_path
+    assert resolved.path_scheme == SHA256_PREFIX_2_V1
+    assert resolved.location_descriptor_sha256 == descriptor.sha256
+    catalogue = json.loads(snapshot[CATALOGUE])
+    assert catalogue["generation"] == 1
+    assert catalogue["event_head"]["event_sha256"] == result.event_sha256
+    assert json.loads(snapshot[LEDGER])["sequence"] == 0
+    replay = store.append_record_v3(**args)
+    assert replay.idempotent_replay is True
+    assert replay.commit_sha == result.commit_sha
+    assert len(port.snapshots) == 2
+
+
+def test_v3_store_rejects_rebinding_existing_chunk_to_another_path_scheme():
+    port = make_v2_fake_port()
+    store = MemoryStore(port)
+    record, payload, sharded_path, _digest = _v3_chunked_interaction(SHA256_PREFIX_2_V1)
+    first = store.append_record_v3(
+        record, record_kind="interaction_record", event_id="v3-location-binding-1",
+        actor_type="user", actor_id="owner", created_at="2026-12-11T12:00:00Z",
+        target_type="interaction", additional_objects={sharded_path: payload},
+    )
+    before = port.head
+    flat_record, payload, flat_path, _digest = _v3_chunked_interaction(FLAT_SHA256_V1)
+    with pytest.raises(MemoryStoreError, match="different immutable location"):
+        store.append_record_v3(
+            flat_record, record_kind="interaction_record", event_id="v3-location-binding-2",
+            actor_type="user", actor_id="owner", created_at="2026-12-11T12:01:00Z",
+            target_type="interaction", additional_objects={flat_path: payload},
+        )
+    assert port.head == before == first.commit_sha
+    assert len(port.snapshots) == 2
+
+
+def test_v3_store_refuses_implicit_migration_of_a_populated_v2_event_ledger():
+    port = make_v2_fake_port()
+    store = MemoryStore(port)
+    existing = store.append_record_v2(
+        sample_interaction(), record_kind="interaction_record", event_id="v2-existing-before-v3",
+        actor_type="user", actor_id="owner", created_at="2026-12-11T12:00:00Z",
+        target_type="interaction",
+    )
+    before = port.head
+    record, payload, chunk_path, _digest = _v3_chunked_interaction()
+    with pytest.raises(MemoryStoreError, match="v2 roots are read-only"):
+        store.append_record_v3(
+            record, record_kind="interaction_record", event_id="v3-must-not-migrate-v2",
+            actor_type="user", actor_id="owner", created_at="2026-12-11T12:01:00Z",
+            target_type="interaction", additional_objects={chunk_path: payload},
+        )
+    assert port.head == before == existing.commit_sha
+    assert len(port.snapshots) == 2

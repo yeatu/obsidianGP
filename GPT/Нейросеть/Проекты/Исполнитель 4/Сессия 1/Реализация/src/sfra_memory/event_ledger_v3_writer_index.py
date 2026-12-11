@@ -21,6 +21,7 @@ from .event_ledger import (
     SHA256_REF_RE,
     EventLedgerIndexError,
     EventLedgerIndexPair,
+    event_id_key,
     empty_event_ledger_pair_for_commit,
     event_ledger_root_path,
     payload_chunk_key,
@@ -138,6 +139,36 @@ class EventLedgerV3IndexWriter:
     @property
     def root_sha256(self) -> str | None:
         return self._pair.root_sha
+
+    def event_digest_for_id(self, event_id: str) -> str | None:
+        """Return the immutable event digest bound to an event ID in this exact draft."""
+        try:
+            return self._pair.event_ids.get(event_id_key(event_id))
+        except (EventLedgerIndexError, TypeError, ValueError) as exc:
+            raise EventLedgerV3WriterError(f"v3 event-ID lookup failed: {exc}") from exc
+
+    def event_digest_at_sequence(self, sequence: int) -> str | None:
+        """Return the event digest at a one-based append sequence."""
+        if type(sequence) is not int or not 1 <= sequence <= self.event_count:
+            raise EventLedgerV3WriterError("v3 event sequence is outside the current ledger")
+        try:
+            return self._pair.ordered.get(sequence - 1)
+        except (EventLedgerIndexError, TypeError, ValueError) as exc:
+            raise EventLedgerV3WriterError(f"v3 ordered-event lookup failed: {exc}") from exc
+
+    def verify_event(self, event_id: str, event_sha256: str, sequence: int) -> None:
+        """Verify the event-ID, digest and ordered-sequence bindings together."""
+        try:
+            self._pair.verify_event(event_id, event_sha256, sequence)
+        except (EventLedgerIndexError, TypeError, ValueError) as exc:
+            raise EventLedgerV3WriterError(f"v3 event binding verification failed: {exc}") from exc
+
+    def payload_location_descriptor_sha256(self, namespace: str, chunk_sha256: str) -> str | None:
+        """Return the descriptor reference for one namespace-qualified payload chunk."""
+        try:
+            return self._pair.payload_chunks.get(payload_chunk_key(namespace, chunk_sha256))
+        except (EventLedgerIndexError, TypeError, ValueError) as exc:
+            raise EventLedgerV3WriterError(f"v3 payload-location lookup failed: {exc}") from exc
 
     @property
     def event_count(self) -> int:

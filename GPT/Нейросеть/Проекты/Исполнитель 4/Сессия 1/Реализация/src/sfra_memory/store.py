@@ -2133,6 +2133,33 @@ class MemoryStore:
         raise BranchConflict("memory branch changed during each bounded v2 write attempt")
 
 
+    def append_record_v3(
+        self,
+        record: Mapping[str, Any],
+        *,
+        record_kind: str,
+        event_id: str,
+        actor_type: str,
+        actor_id: str,
+        created_at: str,
+        target_type: str,
+        additional_objects: Mapping[str, bytes] | None = None,
+    ) -> AppendResult:
+        """Append an interaction/artifact to the isolated candidate EventLedger v3 path."""
+        from .event_ledger_v3_store import append_record_v3
+
+        return append_record_v3(
+            self,
+            record,
+            record_kind=record_kind,
+            event_id=event_id,
+            actor_type=actor_type,
+            actor_id=actor_id,
+            created_at=created_at,
+            target_type=target_type,
+            additional_objects=additional_objects,
+        )
+
     def append_interaction_record_v2(
         self,
         record: Mapping[str, Any],
