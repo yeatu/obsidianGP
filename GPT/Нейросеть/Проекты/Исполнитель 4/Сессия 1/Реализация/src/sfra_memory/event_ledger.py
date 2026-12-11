@@ -36,6 +36,12 @@ from .audit_contract import (
     build_audit_report,
     validate_audit_report,
 )
+from .audit_resume_cursor import (
+    AUDIT_RESUME_CURSOR_PREFIX,
+    AuditResumeCursor,
+    AuditResumeCursorError,
+    build_audit_replay_plan,
+)
 from .facet_engine import (
     FacetValidationError,
     validate_assignment_review_transition,
@@ -1199,6 +1205,8 @@ class EventLedgerStreamAuditResult:
     audit_profile_sha256: str | None = None
     audit_report: dict[str, Any] | None = None
     inventory_items_scanned: int = 0
+    resume_phase: str | None = None
+    verified_phase_items: int | None = None
 
 
 class EventLedgerStreamAuditError(EventLedgerIndexError):
@@ -1515,9 +1523,11 @@ def audit_event_ledger_stream(
     scan_orphan_facet_assignment_references: bool = False,
     scan_catalogue_objects: bool = False,
     resume_cursor: str | None = None,
+    phase_resume_cursor: str | None = None,
     max_pages: int | None = None,
     max_work_pages: int | None = None,
     max_items_per_invocation: int = MAX_AUDIT_ITEMS_PER_INVOCATION,
+    max_phase_items_per_invocation: int | None = None,
 ) -> EventLedgerStreamAuditResult:
     """Audit every indexed event at one exact commit without materializing the ledger.
 
@@ -1601,6 +1611,7 @@ def audit_event_ledger_stream(
             max_pages=max_pages,
             max_work_pages=max_work_pages,
             max_items_per_invocation=max_items_per_invocation,
+            max_phase_items_per_invocation=max_phase_items_per_invocation,
             scan_orphan_event_records=scan_orphan_event_records,
             scan_orphan_payload_chunks=scan_orphan_payload_chunks,
             scan_orphan_taxonomy_snapshots=scan_orphan_taxonomy_snapshots,
@@ -1610,6 +1621,32 @@ def audit_event_ledger_stream(
     except AuditContractError as exc:
         raise EventLedgerStreamAuditError(f"invalid event-ledger audit profile: {exc}") from exc
     audit_profile_sha256 = audit_profile.sha256
+
+    if resume_cursor is not None and phase_resume_cursor is not None:
+        raise EventLedgerStreamAuditError(
+            "event-page and phase-aware audit cursors cannot be used together"
+        )
+    if phase_resume_cursor is not None and max_phase_items_per_invocation is None:
+        raise EventLedgerStreamAuditError(
+            "phase-aware audit resume requires the same profile-bound "
+            "max_phase_items_per_invocation value"
+        )
+    if max_phase_items_per_invocation is not None and (
+        not scan_orphan_event_records
+        or scan_orphan_payload_chunks
+        or scan_orphan_taxonomy_snapshots
+        or scan_orphan_facet_assignment_references
+        or scan_catalogue_objects
+    ):
+        raise EventLedgerStreamAuditError(
+            "phase-aware continuation currently supports only the "
+            "orphan_event_records terminal phase"
+        )
+    if max_phase_items_per_invocation is not None and max_work_pages is None:
+        raise EventLedgerStreamAuditError(
+            "phase-aware continuation requires a finite max_work_pages value "
+            "to bound exact-prefix EventLedger replay"
+        )
 
     read_exact_file = getattr(port, "read_file_streaming", None)
     if not callable(read_exact_file):
@@ -1844,7 +1881,16 @@ def audit_event_ledger_stream(
         inventory_items_scanned += 1
 
     resume_position = 0
-    if resume_cursor is not None:
+    phase_cursor_token = (
+        resume_cursor
+        if isinstance(resume_cursor, str)
+        and resume_cursor.startswith(AUDIT_RESUME_CURSOR_PREFIX)
+        else None
+    )
+    if resume_cursor is not None and phase_cursor_token is None:
+        # Backward compatibility: accept the previous event-only cursor
+        # envelope, but emit the canonical snapshot-bound cursor on the next
+        # partial result.
         cursor = _decode_event_ledger_audit_cursor(resume_cursor)
         cursor_fields = {
             "format",
@@ -2049,6 +2095,35 @@ def audit_event_ledger_stream(
             f"event-ledger audit snapshot/profile binding failed: {exc}"
         ) from exc
 
+    if phase_cursor_token is not None:
+        try:
+            phase_cursor = AuditResumeCursor.decode(
+                phase_cursor_token,
+                expected_profile=audit_profile,
+                expected_snapshot=audit_snapshot,
+                expected_event_count=event_count,
+            )
+            replay_plan = build_audit_replay_plan(
+                audit_profile,
+                phase_cursor,
+                snapshot=audit_snapshot,
+                event_count=event_count,
+            )
+        except AuditResumeCursorError as exc:
+            raise EventLedgerStreamAuditError(
+                f"canonical audit resume cursor is invalid: {exc}"
+            ) from exc
+        if (
+            phase_cursor.phase != "events"
+            or len(replay_plan) != 1
+            or replay_plan[0].phase != "events"
+            or replay_plan[0].stop_after_items != phase_cursor.phase_position
+        ):
+            raise EventLedgerStreamAuditError(
+                "this EventLedger runtime currently supports canonical events-phase cursors only"
+            )
+        resume_position = phase_cursor.phase_position
+
     def build_report(
         completed_phases: Sequence[str],
         phase_counts: Mapping[str, Mapping[str, int]] | None = None,
@@ -2071,6 +2146,53 @@ def audit_event_ledger_stream(
     # before replaying events or starting terminal directory scans. Empty
     # completion is a valid contiguous prefix of every audit profile.
     build_report(())
+
+    terminal_phase_cursor: AuditResumeCursor | None = None
+    if phase_resume_cursor is not None:
+        try:
+            terminal_phase_cursor = AuditResumeCursor.decode(
+                phase_resume_cursor,
+                expected_profile=audit_profile,
+                expected_snapshot=audit_snapshot,
+                expected_event_count=event_count,
+            )
+            if terminal_phase_cursor.phase != "orphan_event_records":
+                raise AuditResumeCursorError(
+                    "this runtime slice supports only the orphan_event_records phase"
+                )
+            replay_plan = build_audit_replay_plan(
+                audit_profile,
+                terminal_phase_cursor,
+                snapshot=audit_snapshot,
+                event_count=event_count,
+            )
+            if (
+                not replay_plan
+                or replay_plan[-1].phase != "orphan_event_records"
+                or replay_plan[-1].stop_after_items != terminal_phase_cursor.phase_position
+            ):
+                raise AuditResumeCursorError(
+                    "phase-aware cursor produced an unexpected replay plan"
+                )
+        except AuditResumeCursorError as exc:
+            raise EventLedgerStreamAuditError(
+                f"phase-aware audit cursor is invalid: {exc}"
+            ) from exc
+    elif max_phase_items_per_invocation is not None:
+        # Fail before event-page reads when the full prerequisite replay cannot
+        # fit the profile's own work/forward-page caps.
+        try:
+            AuditResumeCursor.create(
+                audit_profile,
+                audit_snapshot,
+                event_count=event_count,
+                phase="orphan_event_records",
+                phase_position=0,
+            )
+        except AuditResumeCursorError as exc:
+            raise EventLedgerStreamAuditError(
+                f"phase-aware audit profile is not replay-feasible: {exc}"
+            ) from exc
 
     # Resume always restarts at the first event. phase_position is a replay
     # target only; it never becomes an index seek or a trusted skip point.
@@ -2748,22 +2870,18 @@ def audit_event_ledger_stream(
                 raise EventLedgerStreamAuditError(
                     "audit work budget cannot replay the emitted cursor prefix and verify a new page"
                 )
-            cursor_payload = {
-                "format": _AUDIT_CURSOR_FORMAT,
-                "schema_version": 1,
-                "repository": _AUDIT_CURSOR_REPOSITORY,
-                "memory_commit_sha": commit_sha,
-                "event_head_sha256": content_digest(head_bytes),
-                "event_root_sha256": head["root_sha256"],
-                "event_count": event_count,
-                "auditor_contract": audit_profile.auditor_contract,
-                "audit_profile_sha256": audit_profile_sha256,
-                "page_size": page_size,
-                "phase": "events",
-                "phase_position": phase_position,
-                "checkpoint_mode": "replay",
-            }
-            encoded_cursor = _encode_event_ledger_audit_cursor(cursor_payload)
+            try:
+                encoded_cursor = AuditResumeCursor.create(
+                    audit_profile,
+                    audit_snapshot,
+                    event_count=event_count,
+                    phase="events",
+                    phase_position=phase_position,
+                ).encode()
+            except AuditResumeCursorError as exc:
+                raise EventLedgerStreamAuditError(
+                    f"canonical EventLedger resume cursor cannot be emitted: {exc}"
+                ) from exc
             return EventLedgerStreamAuditResult(
                 commit_sha=commit_sha,
                 root_sha256=head["root_sha256"],
@@ -3126,6 +3244,13 @@ def audit_event_ledger_stream(
                 f"facet-assignment reference directory contains {orphan_facet_assignment_reference_count} orphan file(s)"
             )
 
+    try:
+        entity_registry_summary = entity_registry_audit.validate()
+    except EntityRegistryStreamAuditError as exc:
+        raise EventLedgerStreamAuditError(
+            f"candidate Entity Registry revision/endpoint audit failed: {exc}"
+        ) from exc
+
     event_record_file_count: int | None = None
     orphan_event_record_count: int | None = None
     if scan_orphan_event_records:
@@ -3137,14 +3262,27 @@ def audit_event_ledger_stream(
         event_record_file_count = 0
         orphan_event_record_count = 0
         indexed_event_file_count = 0
+        phase_prefix_position = (
+            0 if terminal_phase_cursor is None else terminal_phase_cursor.phase_position
+        )
+        phase_new_items = 0
+        phase_iterator = iter(iter_paths(commit_sha, EVENT_RECORD_PATH_PREFIX))
         try:
-            for path in iter_paths(commit_sha, EVENT_RECORD_PATH_PREFIX):
+            while True:
+                try:
+                    path = next(phase_iterator)
+                except StopIteration:
+                    break
                 if not isinstance(path, str) or not path.startswith(EVENT_RECORD_PATH_PREFIX):
-                    raise EventLedgerStreamAuditError("event-record path iterator returned a path outside its prefix")
+                    raise EventLedgerStreamAuditError(
+                        "event-record path iterator returned a path outside its prefix"
+                    )
                 filename = path[len(EVENT_RECORD_PATH_PREFIX):]
                 match = _EVENT_RECORD_FILENAME_RE.fullmatch(filename)
                 if match is None:
-                    raise EventLedgerStreamAuditError("event-record directory contains a non-sharded digest filename")
+                    raise EventLedgerStreamAuditError(
+                        "event-record directory contains a non-sharded digest filename"
+                    )
                 consume_inventory_item("event records")
                 event_sha = "sha256:" + match.group(1) + match.group(2)
                 event_record_file_count += 1
@@ -3154,11 +3292,93 @@ def audit_event_ledger_stream(
                     indexed_event_file_count += 1
                 if event_record_file_count % page_size == 0:
                     clear_audit_index_caches()
+
+                # Mode A does not skip the saved prefix. Every resume walks
+                # from the exact phase root and re-validates every prior item.
+                if (
+                    max_phase_items_per_invocation is not None
+                    and event_record_file_count > phase_prefix_position
+                ):
+                    phase_new_items += 1
+                    if phase_new_items >= max_phase_items_per_invocation:
+                        if orphan_event_record_count:
+                            raise EventLedgerStreamAuditError(
+                                f"event-record directory contains {orphan_event_record_count} "
+                                "unindexed orphan file(s)"
+                            )
+                        # A batch boundary is not proof that the directory has
+                        # a suffix. Probe one path so an inventory whose size is
+                        # exactly divisible by the phase cap completes in this
+                        # invocation instead of emitting a useless replay token.
+                        # The probe is not validated or counted as processed;
+                        # the next invocation replays from the exact phase root.
+                        try:
+                            next(phase_iterator)
+                        except StopIteration:
+                            break
+                        # The next invocation replays every event manifest part
+                        # and this entire saved event-record prefix before it may
+                        # process another forward batch. Reserve that whole batch
+                        # now; a single free item is not enough to guarantee progress.
+                        if (
+                            inventory_items_scanned
+                            + max_phase_items_per_invocation
+                            > max_items_per_invocation
+                        ):
+                            raise EventLedgerStreamAuditError(
+                                "orphan event-record phase cannot replay its saved prefix "
+                                "and process the full next forward batch within the global "
+                                "inventory budget"
+                            )
+                        phase_token = AuditResumeCursor.create(
+                            audit_profile,
+                            audit_snapshot,
+                            event_count=event_count,
+                            phase="orphan_event_records",
+                            phase_position=event_record_file_count,
+                        ).encode()
+                        return EventLedgerStreamAuditResult(
+                            commit_sha=commit_sha,
+                            root_sha256=head["root_sha256"],
+                            event_count=event_count,
+                            page_count=page_count,
+                            last_event_sha256=last_event_sha,
+                            event_record_file_count=event_record_file_count,
+                            # The unscanned suffix may contain orphan files.
+                            orphan_event_record_count=None,
+                            payload_chunks_verified=payload_chunks_verified,
+                            taxonomy_snapshots_verified=taxonomy_snapshots_verified,
+                            facet_assignment_events_verified=facet_assignment_events_verified,
+                            facet_assignment_reviews_verified=facet_assignment_reviews_verified,
+                            facet_assignment_id_entries_verified=facet_assignment_id_entries_verified,
+                            facet_assignment_cardinality_groups_verified=facet_assignment_cardinality_groups_verified,
+                            entity_revisions_verified=entity_registry_summary["entity_revision_count"],
+                            entities_verified=entity_registry_summary["entity_count"],
+                            relation_revisions_verified=entity_registry_summary["relation_revision_count"],
+                            relations_verified=entity_registry_summary["relation_count"],
+                            complete=False,
+                            verified_event_count=event_count,
+                            next_cursor=phase_token,
+                            replayed_page_count=replayed_page_count,
+                            audit_profile_sha256=audit_profile_sha256,
+                            audit_report=build_report(
+                                audit_profile.required_phases[:3]
+                            ),
+                            inventory_items_scanned=inventory_items_scanned,
+                            resume_phase="orphan_event_records",
+                            verified_phase_items=event_record_file_count,
+                        )
         except EventLedgerStreamAuditError:
             raise
         except Exception as exc:
-            raise EventLedgerStreamAuditError("streaming event-record path enumeration failed") from exc
+            raise EventLedgerStreamAuditError(
+                "streaming event-record path enumeration failed"
+            ) from exc
 
+        if terminal_phase_cursor is not None and event_record_file_count < terminal_phase_cursor.phase_position:
+            raise EventLedgerStreamAuditError(
+                "phase-aware audit cursor position exceeds the exact-commit event-record inventory"
+            )
         if indexed_event_file_count != event_count:
             raise EventLedgerStreamAuditError(
                 "event-record directory count does not match indexed event count"
@@ -3340,13 +3560,6 @@ def audit_event_ledger_stream(
             raise EventLedgerStreamAuditError(
                 "payload chunk directory counts do not match the payload chunk reference index"
             )
-
-    try:
-        entity_registry_summary = entity_registry_audit.validate()
-    except EntityRegistryStreamAuditError as exc:
-        raise EventLedgerStreamAuditError(
-            f"candidate Entity Registry revision/endpoint audit failed: {exc}"
-        ) from exc
 
     catalogue_object_summary = None
     if scan_catalogue_objects:

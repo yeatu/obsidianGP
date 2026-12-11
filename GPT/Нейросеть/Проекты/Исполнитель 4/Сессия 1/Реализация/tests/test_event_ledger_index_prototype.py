@@ -9,8 +9,16 @@ import pytest
 import sfra_memory.event_ledger as event_ledger_module
 
 from sfra_memory.canonical import canonical_json_bytes, content_digest, logical_record_id
-from sfra_memory.audit_contract import serialize_audit_report
-from sfra_memory.audit_contract import AuditProfile
+from sfra_memory.audit_contract import (
+    AuditProfile,
+    AuditSnapshot,
+    serialize_audit_report,
+)
+from sfra_memory.audit_resume_cursor import (
+    AUDIT_RESUME_CURSOR_FORMAT,
+    AUDIT_RESUME_CURSOR_PREFIX,
+    AuditResumeCursor,
+)
 from sfra_memory.catalogue_index import (
     CatalogueIndexError,
     CatalogueIndexReadPort,
@@ -3008,6 +3016,127 @@ def test_streaming_event_audit_rejects_non_boolean_catalogue_object_scan_flag(sc
         )
 
 
+def test_streaming_event_audit_accepts_legacy_cursor_and_upgrades_to_canonical_cursor() -> None:
+    port, _root = make_empty_atomic_ledger_port()
+    for number in range(1, 6):
+        append_synthetic_event(port, number)
+
+    profile = AuditProfile.for_event_ledger_stream(
+        page_size=2,
+        max_pages=1,
+        max_work_pages=3,
+        scan_orphan_event_records=True,
+    )
+    partial = audit_event_ledger_stream(
+        port,
+        port.head,
+        page_size=2,
+        scan_orphan_event_records=True,
+        max_pages=1,
+        max_work_pages=3,
+    )
+    assert partial.next_cursor is not None
+    assert partial.audit_report is not None
+    snapshot = AuditSnapshot(**partial.audit_report["snapshot"])
+    canonical_cursor = AuditResumeCursor.decode(
+        partial.next_cursor,
+        expected_profile=profile,
+        expected_snapshot=snapshot,
+        expected_event_count=5,
+    )
+
+    # Encode the same replay target in the previous event-only cursor format.
+    legacy_payload = {
+        "format": "sfra.memory.audit-cursor.v1",
+        "schema_version": 1,
+        "repository": snapshot.repository,
+        "memory_commit_sha": snapshot.memory_commit_sha,
+        "event_head_sha256": snapshot.event_head_sha256,
+        "event_root_sha256": snapshot.event_root_sha256,
+        "event_count": canonical_cursor.event_count,
+        "auditor_contract": canonical_cursor.auditor_contract,
+        "audit_profile_sha256": canonical_cursor.audit_profile_sha256,
+        "page_size": canonical_cursor.page_size,
+        "phase": canonical_cursor.phase,
+        "phase_position": canonical_cursor.phase_position,
+        "checkpoint_mode": canonical_cursor.checkpoint_mode,
+    }
+    legacy_token = "sfra.memory.audit-cursor.v1:" + base64.urlsafe_b64encode(
+        canonical_json_bytes(legacy_payload)
+    ).decode("ascii").rstrip("=")
+
+    resumed = audit_event_ledger_stream(
+        port,
+        port.head,
+        page_size=2,
+        scan_orphan_event_records=True,
+        resume_cursor=legacy_token,
+        max_pages=1,
+        max_work_pages=3,
+    )
+
+    assert resumed.complete is False
+    assert resumed.next_cursor is not None
+    assert resumed.next_cursor.startswith(AUDIT_RESUME_CURSOR_PREFIX)
+    upgraded = AuditResumeCursor.decode(
+        resumed.next_cursor,
+        expected_profile=profile,
+        expected_snapshot=snapshot,
+        expected_event_count=5,
+    )
+    assert upgraded.phase == "events"
+    assert upgraded.phase_position == 4
+    assert resumed.replayed_page_count == 1
+
+
+def test_event_ledger_runtime_rejects_unintegrated_later_phase_cursor_before_event_reads() -> None:
+    port, _root = make_empty_atomic_ledger_port()
+    append_synthetic_event(port, 1)
+    append_synthetic_event(port, 2)
+
+    profile = AuditProfile.for_event_ledger_stream(
+        page_size=1,
+        scan_orphan_event_records=True,
+    )
+    partial = audit_event_ledger_stream(
+        port,
+        port.head,
+        page_size=1,
+        scan_orphan_event_records=True,
+        max_pages=1,
+    )
+    assert partial.audit_report is not None
+    snapshot = AuditSnapshot(**partial.audit_report["snapshot"])
+    later_phase_cursor = AuditResumeCursor.create(
+        profile,
+        snapshot,
+        event_count=2,
+        phase="orphan_event_records",
+        phase_position=0,
+    )
+    port.read_calls.clear()
+
+    with pytest.raises(
+        EventLedgerStreamAuditError,
+        match="canonical events-phase cursors only",
+    ):
+        audit_event_ledger_stream(
+            port,
+            port.head,
+            page_size=1,
+            scan_orphan_event_records=True,
+            resume_cursor=later_phase_cursor.encode(),
+        )
+
+    # The phase cursor is rejected after exact snapshot preflight but before
+    # any EventLedger event-record replay; later inventory continuation is not
+    # silently treated as implemented by the event-only runtime.
+    assert not any(
+        path.startswith(EVENT_RECORD_PATH_PREFIX)
+        for _commit_sha, path in port.read_calls
+    )
+
+
 def test_streaming_event_audit_forged_later_cursor_position_cannot_skip_prefix() -> None:
     port, _root = make_empty_atomic_ledger_port()
     for number in range(1, 6):
@@ -3020,7 +3149,7 @@ def test_streaming_event_audit_forged_later_cursor_position_cannot_skip_prefix()
     )
     assert partial.next_cursor is not None
 
-    cursor_prefix = "sfra.memory.audit-cursor.v1:"
+    cursor_prefix = AUDIT_RESUME_CURSOR_PREFIX
     encoded = partial.next_cursor.removeprefix(cursor_prefix)
     raw = base64.urlsafe_b64decode(encoded + ("=" * ((4 - len(encoded) % 4) % 4)))
     cursor = json.loads(raw.decode("utf-8"))
@@ -3101,9 +3230,15 @@ def test_streaming_event_audit_cursor_uses_the_canonical_audit_profile(scan_opti
 
     assert partial.complete is False
     assert partial.next_cursor is not None
-    encoded = partial.next_cursor.removeprefix("sfra.memory.audit-cursor.v1:")
+    encoded = partial.next_cursor.removeprefix(AUDIT_RESUME_CURSOR_PREFIX)
     raw = base64.urlsafe_b64decode(encoded + ("=" * ((4 - len(encoded) % 4) % 4)))
     cursor = json.loads(raw.decode("utf-8"))
+    assert cursor["format"] == AUDIT_RESUME_CURSOR_FORMAT
+    assert cursor["schema_version"] == 1
+    assert cursor["checkpoint_mode"] == "replay"
+    assert cursor["phase"] == "events"
+    assert cursor["phase_position"] == 1
+    assert cursor["snapshot"] == partial.audit_report["snapshot"]
     assert cursor["audit_profile_sha256"] == profile.sha256
     assert cursor["auditor_contract"] == profile.auditor_contract
     assert "catalogue_objects" in profile.required_phases if scan_options.get("scan_catalogue_objects") else "catalogue_objects" not in profile.required_phases
@@ -3687,3 +3822,300 @@ def test_streaming_audit_enforces_per_shard_limit_before_excess_blob_read(monkey
     assert (port.head, first_path) in port.read_calls
     assert (port.head, second_path) not in port.read_calls
 
+
+def test_streaming_audit_completes_terminal_inventory_at_exact_batch_boundary() -> None:
+    port, _root = make_empty_atomic_ledger_port()
+    for number in range(1, 3):
+        append_synthetic_event(port, number)
+
+    result = audit_event_ledger_stream(
+        port,
+        port.head,
+        page_size=2,
+        scan_orphan_event_records=True,
+        max_work_pages=1,
+        max_items_per_invocation=10,
+        max_phase_items_per_invocation=2,
+    )
+
+    # Hitting the phase cap on the final file must not emit a cursor for an
+    # empty suffix. The exact inventory is complete in this invocation.
+    assert result.complete is True
+    assert result.next_cursor is None
+    assert result.resume_phase is None
+    assert result.verified_phase_items is None
+    assert result.event_record_file_count == 2
+    assert result.orphan_event_record_count == 0
+    assert result.inventory_items_scanned == 2
+
+
+def test_streaming_audit_resumes_terminal_event_record_inventory_phase() -> None:
+    port, _root = make_empty_atomic_ledger_port()
+    for number in range(1, 6):
+        append_synthetic_event(port, number)
+
+    full = audit_event_ledger_stream(
+        port,
+        port.head,
+        page_size=2,
+        scan_orphan_event_records=True,
+        max_items_per_invocation=10,
+    )
+    assert full.complete is True
+    assert full.event_record_file_count == 5
+
+    # The baseline one-shot audit is not part of the per-invocation cursor
+    # measurements below. Keep the counters local to each partial/resume call.
+    port.read_calls.clear()
+    port.path_scan_calls.clear()
+
+    common = {
+        "page_size": 2,
+        "scan_orphan_event_records": True,
+        "max_work_pages": 3,
+        "max_items_per_invocation": 10,
+        "max_phase_items_per_invocation": 2,
+    }
+    exact_commit = port.head
+    first = audit_event_ledger_stream(port, exact_commit, **common)
+    assert first.complete is False
+    assert first.verified_event_count == first.event_count == 5
+    assert first.event_record_file_count == 2
+    assert first.orphan_event_record_count is None
+    # The Entity Registry predecessor must be complete before a terminal
+    # inventory cursor is returned; the partial result never skips that audit.
+    assert first.entity_revisions_verified is not None
+    assert first.entities_verified is not None
+    assert first.relation_revisions_verified is not None
+    assert first.relations_verified is not None
+    assert first.resume_phase == "orphan_event_records"
+    assert first.verified_phase_items == 2
+    assert first.next_cursor is not None
+    assert first.audit_report is not None
+    assert first.audit_report["phase_coverage"]["completed"] == [
+        "events",
+        "index_reconciliation",
+        "catalogue_taxonomy_reconciliation",
+    ]
+    assert first.audit_report["phase_coverage"]["incomplete"] == [
+        "orphan_event_records"
+    ]
+    assert first.audit_report["phase_counters"]["orphan_event_records"] is None
+    encoded = first.next_cursor.removeprefix("sfra.memory.audit-resume-cursor.v1:")
+    first_raw = base64.urlsafe_b64decode(
+        encoded + ("=" * ((4 - len(encoded) % 4) % 4))
+    )
+    first_payload = json.loads(first_raw.decode("utf-8"))
+    assert first_payload["phase"] == "orphan_event_records"
+    assert first_payload["phase_position"] == 2
+    first_event_reads = [
+        path for commit, path in port.read_calls
+        if commit == exact_commit and path.startswith(EVENT_RECORD_PATH_PREFIX)
+    ]
+    assert len(first_event_reads) == 5
+
+    port.read_calls.clear()
+    second = audit_event_ledger_stream(
+        port,
+        exact_commit,
+        phase_resume_cursor=first.next_cursor,
+        **common,
+    )
+    assert second.complete is False
+    assert second.verified_event_count == 5
+    assert second.event_record_file_count == 4
+    assert second.orphan_event_record_count is None
+    assert second.resume_phase == "orphan_event_records"
+    assert second.verified_phase_items == 4
+    assert second.next_cursor is not None
+    second_event_reads = [
+        path for commit, path in port.read_calls
+        if commit == exact_commit and path.startswith(EVENT_RECORD_PATH_PREFIX)
+    ]
+    # The predecessor event phase is replayed from sequence zero on every
+    # continuation; the inventory phase also replays its saved two-item prefix.
+    assert len(second_event_reads) == 5
+
+    port.read_calls.clear()
+    final = audit_event_ledger_stream(
+        port,
+        exact_commit,
+        phase_resume_cursor=second.next_cursor,
+        **common,
+    )
+    assert final.complete is True
+    assert final.next_cursor is None
+    assert final.resume_phase is None
+    assert final.verified_phase_items is None
+    assert final.event_record_file_count == full.event_record_file_count == 5
+    assert final.orphan_event_record_count == full.orphan_event_record_count == 0
+    assert final.inventory_items_scanned == 5
+    assert final.audit_report is not None
+    assert final.audit_report["completion_status"] == "complete"
+    assert final.audit_report["phase_coverage"]["completed"] == (
+        final.audit_report["audit_profile"]["required_phases"]
+    )
+    final_event_reads = [
+        path for commit, path in port.read_calls
+        if commit == exact_commit and path.startswith(EVENT_RECORD_PATH_PREFIX)
+    ]
+    assert len(final_event_reads) == 5
+    assert port.path_scan_calls[-1] == (exact_commit, EVENT_RECORD_PATH_PREFIX)
+
+
+def test_terminal_event_cursor_reserves_full_next_batch_after_manifest_replay() -> None:
+    port, _root = make_empty_atomic_ledger_port()
+    for number in (1, 2):
+        record, chunk_path, chunk_bytes = interaction_chunk_record(number)
+        append_synthetic_payload_event(
+            port,
+            number=number,
+            record_kind="interaction_record",
+            payload_record=record,
+            chunk_path=chunk_path,
+            chunk_bytes=chunk_bytes,
+        )
+
+    existing_event_paths = sorted(
+        path
+        for path in port.snapshots[port.head]
+        if path.startswith(EVENT_RECORD_PATH_PREFIX)
+    )
+    orphan_digests = (
+        "sha256:" + "f" * 64,
+        "sha256:" + "f" * 63 + "e",
+    )
+    orphan_paths = tuple(event_record_path(digest) for digest in orphan_digests)
+    assert max(existing_event_paths) < min(orphan_paths)
+    port.commit_files(
+        {
+            orphan_paths[0]: b"synthetic orphan event record one",
+            orphan_paths[1]: b"synthetic orphan event record two",
+        },
+        expected_head=port.head,
+        message="Synthetic phase-resume aggregate-budget regression",
+    )
+
+    # Event replay consumes two manifest parts. The first terminal batch
+    # consumes two indexed event-record paths, leaving only one slot in the
+    # aggregate budget. A two-item forward cap cannot be replayed safely:
+    # the next invocation would repeat both manifests and the two-item prefix.
+    with pytest.raises(
+        EventLedgerStreamAuditError,
+        match="cannot replay its saved prefix and process the full next forward batch",
+    ):
+        audit_event_ledger_stream(
+            port,
+            port.head,
+            page_size=2,
+            scan_orphan_event_records=True,
+            max_work_pages=1,
+            max_items_per_invocation=5,
+            max_phase_items_per_invocation=2,
+        )
+
+
+def test_phase_inventory_cursor_rejects_changed_batch_profile_or_snapshot() -> None:
+    port, _root = make_empty_atomic_ledger_port()
+    for number in range(1, 4):
+        append_synthetic_event(port, number)
+
+    common = {
+        "page_size": 1,
+        "scan_orphan_event_records": True,
+        "max_work_pages": 4,
+        "max_items_per_invocation": 10,
+        "max_phase_items_per_invocation": 1,
+    }
+    partial = audit_event_ledger_stream(port, port.head, **common)
+    assert partial.complete is False
+    assert partial.next_cursor is not None
+
+    with pytest.raises(EventLedgerStreamAuditError, match="phase-aware audit cursor"):
+        audit_event_ledger_stream(
+            port,
+            port.head,
+            phase_resume_cursor=partial.next_cursor,
+            **{**common, "max_phase_items_per_invocation": 2},
+        )
+
+    # A Mode A cursor is a replay target for one exact immutable snapshot, not
+    # a continuation token that can migrate to a newer EventLedger HEAD.
+    append_synthetic_event(port, 4)
+    with pytest.raises(EventLedgerStreamAuditError, match="phase-aware audit cursor"):
+        audit_event_ledger_stream(
+            port,
+            port.head,
+            phase_resume_cursor=partial.next_cursor,
+            **common,
+        )
+
+
+def test_phase_inventory_profile_preflights_full_event_replay_before_page_reads() -> None:
+    port, _root = make_empty_atomic_ledger_port()
+    for number in range(1, 4):
+        append_synthetic_event(port, number)
+    exact_commit = port.head
+    port.read_calls.clear()
+    port.path_scan_calls.clear()
+
+    with pytest.raises(
+        EventLedgerStreamAuditError,
+        match="phase-aware audit profile is not replay-feasible.*max_event_pages_per_invocation",
+    ):
+        audit_event_ledger_stream(
+            port,
+            exact_commit,
+            page_size=1,
+            max_pages=2,
+            max_work_pages=3,
+            scan_orphan_event_records=True,
+            max_items_per_invocation=10,
+            max_phase_items_per_invocation=1,
+        )
+
+    # The later terminal phase needs a complete three-page event replay.
+    # Reject the impossible two-page profile before reading an event record
+    # or beginning any terminal inventory enumeration.
+    assert not any(
+        path.startswith(EVENT_RECORD_PATH_PREFIX)
+        for _commit, path in port.read_calls
+    )
+    assert port.path_scan_calls == []
+
+
+def test_phase_inventory_cursor_is_restricted_to_its_current_runtime_slice() -> None:
+    port, _root = make_empty_atomic_ledger_port()
+    with pytest.raises(
+        EventLedgerStreamAuditError,
+        match="currently supports only the orphan_event_records terminal phase",
+    ):
+        audit_event_ledger_stream(
+            port,
+            port.head,
+            max_phase_items_per_invocation=1,
+        )
+
+    with pytest.raises(
+        EventLedgerStreamAuditError,
+        match="finite max_work_pages",
+    ):
+        audit_event_ledger_stream(
+            port,
+            port.head,
+            scan_orphan_event_records=True,
+            max_phase_items_per_invocation=1,
+        )
+
+    with pytest.raises(
+        EventLedgerStreamAuditError,
+        match="cannot be used together",
+    ):
+        audit_event_ledger_stream(
+            port,
+            port.head,
+            scan_orphan_event_records=True,
+            max_phase_items_per_invocation=1,
+            resume_cursor="legacy",
+            phase_resume_cursor="phase",
+        )
