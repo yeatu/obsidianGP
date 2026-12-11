@@ -244,11 +244,21 @@ def test_historical_audit_checks_current_catalogue_root_anchors():
         audit_historical_index_nodes(port, PINNED_COMMIT)
 
 
+def test_historical_audit_enforces_aggregate_node_blob_byte_budget():
+    with pytest.raises(HistoricalIndexAuditError, match="total byte budget"):
+        audit_historical_index_nodes(
+            populated_fixture(),
+            PINNED_COMMIT,
+            max_node_total_bytes=1,
+        )
+
+
 @pytest.mark.parametrize(
     "limits",
     [
         {"max_root_descriptors": 0},
         {"max_node_files": 0},
+        {"max_node_total_bytes": 0},
         {"max_pending_nodes": True},
         {"max_reachable_nodes": 0},
     ],
