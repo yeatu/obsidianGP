@@ -124,11 +124,14 @@ class EventLedgerPayloadChunkIndex:
         commit_sha: str,
         schema_version: int,
         payload_chunks: PersistentBPlusTree,
+        *,
+        tree_get_budget: Any | None = None,
     ) -> None:
         self._port = port
         self.commit_sha = commit_sha
         self.schema_version = schema_version
         self._payload_chunks = payload_chunks
+        self._tree_get_budget = tree_get_budget
 
     @classmethod
     def from_root_descriptor(
@@ -176,7 +179,13 @@ class EventLedgerPayloadChunkIndex:
                 read_path_streaming=True,
                 tree_get_budget=tree_get_budget,
             )
-            return cls(port, commit_sha, 3, tree)
+            return cls(
+                port,
+                commit_sha,
+                3,
+                tree,
+                tree_get_budget=tree_get_budget,
+            )
         except (
             CatalogueIndexError,
             EventLedgerIndexError,
@@ -271,7 +280,19 @@ class EventLedgerPayloadChunkIndex:
             exact_read = getattr(self._port, "read_file", None)
         if not callable(exact_read):
             raise EventLedgerPayloadIndexError("Git-data port has no exact-path file reader")
-        raw = exact_read(self.commit_sha, descriptor_path)
+        try:
+            if self._tree_get_budget is None:
+                raw = exact_read(self.commit_sha, descriptor_path)
+            else:
+                raw = exact_read(
+                    self.commit_sha,
+                    descriptor_path,
+                    tree_get_budget=self._tree_get_budget,
+                )
+        except Exception as exc:
+            raise EventLedgerPayloadIndexError(
+                f"payload location descriptor read failed under the shared Tree GET budget: {exc}"
+            ) from exc
         try:
             location_object = parse_payload_chunk_location_object(
                 raw,
