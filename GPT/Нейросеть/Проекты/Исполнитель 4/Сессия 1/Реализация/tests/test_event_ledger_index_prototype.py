@@ -2886,6 +2886,7 @@ def test_streaming_audit_resumes_terminal_event_record_inventory_phase() -> None
     common = {
         "page_size": 2,
         "scan_orphan_event_records": True,
+        "max_work_pages": 3,
         "max_items_per_invocation": 10,
         "max_phase_items_per_invocation": 2,
     }
@@ -2977,6 +2978,7 @@ def test_phase_inventory_cursor_rejects_changed_batch_profile_or_snapshot() -> N
     common = {
         "page_size": 1,
         "scan_orphan_event_records": True,
+        "max_work_pages": 4,
         "max_items_per_invocation": 10,
         "max_phase_items_per_invocation": 1,
     }
@@ -3013,6 +3015,17 @@ def test_phase_inventory_cursor_is_restricted_to_its_current_runtime_slice() -> 
         audit_event_ledger_stream(
             port,
             port.head,
+            max_phase_items_per_invocation=1,
+        )
+
+    with pytest.raises(
+        EventLedgerStreamAuditError,
+        match="finite max_work_pages",
+    ):
+        audit_event_ledger_stream(
+            port,
+            port.head,
+            scan_orphan_event_records=True,
             max_phase_items_per_invocation=1,
         )
 
