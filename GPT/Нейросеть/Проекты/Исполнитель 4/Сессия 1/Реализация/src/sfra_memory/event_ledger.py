@@ -64,6 +64,7 @@ from .facet_assignment_lineage import (
 )
 from .github_gitdata import MEMORY_ROOT
 from .payload_chunks import (
+    FLAT_SHA256_V1,
     MAX_FILES_PER_PREFIX_SHARD,
     PayloadChunkPathError,
     parse_payload_chunk_inventory_path,
@@ -2906,7 +2907,14 @@ def audit_event_ledger_stream(
     if scan_orphan_payload_chunks:
         iter_file_entries = getattr(port, "iter_file_entries", None)
         read_blob_entry = getattr(port, "read_blob_entry", None)
-        use_blob_entries = callable(iter_file_entries) and callable(read_blob_entry)
+        has_file_entries = callable(iter_file_entries)
+        has_blob_reader = callable(read_blob_entry)
+        if has_file_entries != has_blob_reader:
+            raise EventLedgerStreamAuditError(
+                "payload chunk exact-commit blob capability must expose "
+                "iter_file_entries() and read_blob_entry() together"
+            )
+        use_blob_entries = has_file_entries and has_blob_reader
         iter_paths = getattr(port, "iter_paths", None)
         if not use_blob_entries and not callable(iter_paths):
             raise EventLedgerStreamAuditError(
@@ -2988,7 +2996,13 @@ def audit_event_ledger_stream(
                         raise EventLedgerStreamAuditError(
                             "payload chunk file is missing, oversized or corrupt"
                         )
-                    if pair.payload_chunks.get(payload_chunk_key(namespace, digest)) != digest:
+                    # A v2 digest-only root has no path-scheme/location value.
+                    # Its Reader contract therefore resolves only the legacy flat
+                    # location; a sharded physical path is not certified by a digest hit.
+                    if (
+                        _path_scheme != FLAT_SHA256_V1
+                        or pair.payload_chunks.get(payload_chunk_key(namespace, digest)) != digest
+                    ):
                         orphan_payload_chunk_file_count += 1
                     else:
                         indexed_payload_chunk_file_count += 1
@@ -3001,13 +3015,13 @@ def audit_event_ledger_stream(
         except Exception as exc:
             raise EventLedgerStreamAuditError("streaming payload-chunk path enumeration failed") from exc
 
-        if indexed_payload_chunk_file_count != pair.payload_chunk_count:
-            raise EventLedgerStreamAuditError(
-                "payload chunk directory counts do not match the payload chunk reference index"
-            )
         if orphan_payload_chunk_file_count:
             raise EventLedgerStreamAuditError(
                 f"payload chunk directories contain {orphan_payload_chunk_file_count} unindexed orphan file(s)"
+            )
+        if indexed_payload_chunk_file_count != pair.payload_chunk_count:
+            raise EventLedgerStreamAuditError(
+                "payload chunk directory counts do not match the payload chunk reference index"
             )
 
     try:
