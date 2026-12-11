@@ -438,43 +438,49 @@ def audit_catalogue_object_files(
                     "CREATE TABLE indexed_objects (digest TEXT PRIMARY KEY, family TEXT NOT NULL) WITHOUT ROWID"
                 )
 
-                # Ordered references are streamed in sequence order. The
-                # on-disk primary key proves uniqueness without a Python set.
-                for family in CATALOGUE_FAMILIES:
-                    pair = pairs[family]
-                    expected_sequence = 0
-                    for sequence, digest in pair.ordered.iter_items():
-                        if (
-                            type(sequence) is not int
-                            or sequence != expected_sequence
-                            or not isinstance(digest, str)
-                            or not SHA256_REF_RE.fullmatch(digest)
-                        ):
+                # Lazy B+ child reads can fail after root descriptors open.
+                # Normalize those failures into the public catalogue-audit error.
+                try:
+                    for family in CATALOGUE_FAMILIES:
+                        pair = pairs[family]
+                        expected_sequence = 0
+                        for sequence, digest in pair.ordered.iter_items():
+                            if (
+                                type(sequence) is not int
+                                or sequence != expected_sequence
+                                or not isinstance(digest, str)
+                                or not SHA256_REF_RE.fullmatch(digest)
+                            ):
+                                raise CatalogueObjectAuditError(
+                                    f"candidate v2 {family} ordered index is not a contiguous digest stream"
+                                )
+                            if pair.membership.get(digest) != digest:
+                                raise CatalogueObjectAuditError(
+                                    f"candidate v2 {family} ordered entry is absent from its membership root"
+                                )
+                            try:
+                                connection.execute(
+                                    "INSERT INTO indexed_objects(digest, family) VALUES (?, ?)",
+                                    (digest, family),
+                                )
+                            except sqlite3.IntegrityError:
+                                raise CatalogueObjectAuditError(
+                                    "candidate v2 catalogue contains a duplicate object digest"
+                                ) from None
+                            expected_sequence += 1
+                            if expected_sequence % page_size == 0:
+                                connection.commit()
+                                _clear_pair_caches(pairs)
+                        if expected_sequence != family_counts[family]:
                             raise CatalogueObjectAuditError(
-                                f"candidate v2 {family} ordered index is not a contiguous digest stream"
+                                f"candidate v2 {family} ordered index count disagrees with its root"
                             )
-                        if pair.membership.get(digest) != digest:
-                            raise CatalogueObjectAuditError(
-                                f"candidate v2 {family} ordered entry is absent from its membership root"
-                            )
-                        try:
-                            connection.execute(
-                                "INSERT INTO indexed_objects(digest, family) VALUES (?, ?)",
-                                (digest, family),
-                            )
-                        except sqlite3.IntegrityError:
-                            raise CatalogueObjectAuditError(
-                                "candidate v2 catalogue contains a duplicate object digest"
-                            ) from None
-                        expected_sequence += 1
-                        if expected_sequence % page_size == 0:
-                            connection.commit()
-                            _clear_pair_caches(pairs)
-                    if expected_sequence != family_counts[family]:
-                        raise CatalogueObjectAuditError(
-                            f"candidate v2 {family} ordered index count disagrees with its root"
-                        )
-                    _clear_pair_caches(pairs)
+                        _clear_pair_caches(pairs)
+    
+                except CatalogueIndexError as exc:
+                    raise CatalogueObjectAuditError(
+                        "candidate v2 catalogue B+ index traversal failed"
+                    ) from exc
                 connection.commit()
 
                 # Every physical file must match exactly one catalogue family
