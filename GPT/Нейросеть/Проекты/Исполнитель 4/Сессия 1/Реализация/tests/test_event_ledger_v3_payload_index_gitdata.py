@@ -355,7 +355,7 @@ def test_chunk_inventory_and_descriptor_path_reads_share_one_tree_get_budget(
     port._tree_entry_cache_bytes = 0
     with pytest.raises(
         GitDataError,
-        match="combined v3 payload inventory exceeded its 15-request",
+        match="combined v3 payload inventory exceeded its 14-request",
     ):
         port.read_file_streaming_with_budget(
             COMMIT_SHA,
