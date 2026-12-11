@@ -1,0 +1,342 @@
+from __future__ import annotations
+
+from types import SimpleNamespace
+
+import pytest
+
+import sfra_memory.event_ledger_v3_payload_inventory as inventory_module
+from sfra_memory.canonical import content_digest
+from sfra_memory.event_ledger import EventLedgerStreamAuditError
+from sfra_memory.event_ledger_payload_index import EventLedgerPayloadChunkIndex
+from sfra_memory.event_ledger_v3_payload_inventory import (
+    EventLedgerV3PayloadInventoryError,
+    audit_event_ledger_v3_payload_locations,
+)
+from sfra_memory.payload_chunk_location_objects import (
+    build_payload_chunk_location_object,
+    payload_chunk_location_object_path,
+)
+from sfra_memory.payload_chunks import (
+    FLAT_SHA256_V1,
+    SHA256_PREFIX_2_V1,
+    payload_chunk_path,
+)
+from test_event_ledger_v3_payload_index import COMMIT_SHA, make_v3_snapshot
+
+
+class ExactInventoryPort:
+    def __init__(self, files: dict[str, bytes]) -> None:
+        self.files = dict(files)
+        self.read_calls: list[tuple[str, str]] = []
+        self.entry_scans: list[tuple[str, str]] = []
+        self.blob_reads: list[str] = []
+
+    def read_file_streaming(self, commit_sha: str, path: str) -> bytes | None:
+        if commit_sha != COMMIT_SHA:
+            raise AssertionError("v3 inventory escaped its exact commit")
+        self.read_calls.append((commit_sha, path))
+        return self.files.get(path)
+
+    def read_file(self, commit_sha: str, path: str) -> bytes | None:
+        return self.read_file_streaming(commit_sha, path)
+
+    def iter_paths(self, commit_sha: str, prefix: str):
+        if commit_sha != COMMIT_SHA:
+            raise AssertionError("v3 inventory path scan escaped its exact commit")
+        for path in sorted(self.files):
+            if path.startswith(prefix):
+                yield path
+
+    def iter_file_entries(self, commit_sha: str, prefix: str):
+        if commit_sha != COMMIT_SHA:
+            raise AssertionError("v3 inventory blob scan escaped its exact commit")
+        self.entry_scans.append((commit_sha, prefix))
+        for path in sorted(self.files):
+            if path.startswith(prefix):
+                yield SimpleNamespace(
+                    commit_sha=commit_sha,
+                    path=path,
+                    size=len(self.files[path]),
+                    blob_sha="a" * 40,
+                )
+
+    def read_blob_entry(self, entry):
+        if entry.commit_sha != COMMIT_SHA:
+            raise AssertionError("v3 inventory blob read escaped its exact commit")
+        raw = self.files.get(entry.path)
+        if raw is None or len(raw) != entry.size:
+            raise ValueError("synthetic blob entry is missing or changed")
+        self.blob_reads.append(entry.path)
+        return raw
+
+
+class PathOnlyInventoryPort:
+    """Fallback port with no Git blob-entry capability."""
+
+    def __init__(self, files: dict[str, bytes]) -> None:
+        self.files = dict(files)
+        self.read_calls: list[tuple[str, str]] = []
+        self.path_scans: list[tuple[str, str]] = []
+
+    def read_file_streaming(self, commit_sha: str, path: str) -> bytes | None:
+        if commit_sha != COMMIT_SHA:
+            raise AssertionError("v3 inventory escaped its exact commit")
+        self.read_calls.append((commit_sha, path))
+        return self.files.get(path)
+
+    def iter_paths(self, commit_sha: str, prefix: str):
+        self.path_scans.append((commit_sha, prefix))
+        for path in sorted(self.files):
+            if path.startswith(prefix):
+                yield path
+
+
+def _inventory_fixture(count: int = 4, *, same_namespace: bool = False):
+    entries = []
+    chunks: dict[str, bytes] = {}
+    for number in range(count):
+        namespace = "interactions" if same_namespace or number % 2 == 0 else "artifacts"
+        chunk = f"synthetic-v3-payload-inventory:{number}".encode("ascii")
+        digest = content_digest(chunk)
+        scheme = FLAT_SHA256_V1 if number % 2 == 0 else SHA256_PREFIX_2_V1
+        entries.append((namespace, digest, scheme))
+        chunks[payload_chunk_path(namespace, digest, scheme)] = chunk
+
+    source_port, root_bytes, _refs = make_v3_snapshot(entries)
+    files = dict(source_port.files)
+    files.update(chunks)
+    port = ExactInventoryPort(files)
+    index = EventLedgerPayloadChunkIndex.from_root_descriptor(
+        port,
+        COMMIT_SHA,
+        root_bytes,
+    )
+    return port, index, entries, chunks
+
+
+def test_v3_inventory_reconciles_map_descriptors_and_flat_sharded_chunk_files():
+    port, index, entries, chunks = _inventory_fixture()
+    consumed = []
+
+    result = audit_event_ledger_v3_payload_locations(
+        port,
+        COMMIT_SHA,
+        index,
+        consume_inventory_item=consumed.append,
+    )
+
+    assert result.location_reference_count == len(entries)
+    assert result.location_descriptor_file_count == len(entries)
+    assert result.payload_chunk_file_count == len(chunks)
+    assert consumed.count("payload location descriptors") == len(entries)
+    assert consumed.count("payload chunks") == len(chunks)
+    assert port.entry_scans == [
+        (COMMIT_SHA, "memory/v1/ledger/v3/payload-chunk-locations/sha256/"),
+        (COMMIT_SHA, "memory/v1/interactions/chunks/"),
+        (COMMIT_SHA, "memory/v1/artifacts/chunks/"),
+    ]
+    assert set(port.blob_reads) == set(chunks) | {
+        path
+        for path in port.files
+        if path.startswith("memory/v1/ledger/v3/payload-chunk-locations/sha256/")
+    }
+    assert all(commit == COMMIT_SHA for commit, _path in port.read_calls)
+    assert index._payload_chunks.nodes == {}
+    assert index._payload_chunks.refs == {}
+
+
+def test_v3_inventory_supports_exact_commit_iter_paths_fallback():
+    port, index, entries, chunks = _inventory_fixture()
+    fallback = PathOnlyInventoryPort(port.files)
+
+    result = audit_event_ledger_v3_payload_locations(
+        fallback,
+        COMMIT_SHA,
+        EventLedgerPayloadChunkIndex.from_root_descriptor(
+            fallback,
+            COMMIT_SHA,
+            # Reuse the identical immutable root by reopening it with the fallback port.
+            port.files[next(path for path in port.files if path.startswith(
+                "memory/v1/ledger/v2/index-roots/sha256/"
+            ))],
+        ),
+    )
+
+    assert result.location_reference_count == len(entries)
+    assert result.payload_chunk_file_count == len(chunks)
+    assert len(fallback.path_scans) == 3
+    assert all(commit == COMMIT_SHA for commit, _prefix in fallback.path_scans)
+
+
+def test_v3_inventory_rejects_an_unreferenced_descriptor_object():
+    port, index, _entries, _chunks = _inventory_fixture()
+    orphan_chunk = b"unindexed synthetic v3 chunk"
+    orphan_digest = content_digest(orphan_chunk)
+    orphan = build_payload_chunk_location_object(
+        "interactions",
+        orphan_digest,
+        SHA256_PREFIX_2_V1,
+    )
+    port.files[orphan.path] = orphan.raw
+    port.files[orphan.location.path] = orphan_chunk
+
+    with pytest.raises(
+        EventLedgerV3PayloadInventoryError,
+        match="unreferenced descriptor object",
+    ):
+        audit_event_ledger_v3_payload_locations(port, COMMIT_SHA, index)
+
+
+def test_v3_inventory_rejects_an_unindexed_orphan_chunk_file():
+    port, index, _entries, _chunks = _inventory_fixture()
+    orphan_chunk = b"unindexed synthetic v3 chunk only"
+    orphan_digest = content_digest(orphan_chunk)
+    orphan_path = payload_chunk_path(
+        "artifacts",
+        orphan_digest,
+        SHA256_PREFIX_2_V1,
+    )
+    port.files[orphan_path] = orphan_chunk
+
+    with pytest.raises(
+        EventLedgerV3PayloadInventoryError,
+        match="unindexed orphan file",
+    ):
+        audit_event_ledger_v3_payload_locations(port, COMMIT_SHA, index)
+
+
+def test_v3_inventory_rejects_a_missing_indexed_descriptor():
+    port, index, _entries, _chunks = _inventory_fixture()
+    descriptor_path = next(
+        path
+        for path in port.files
+        if path.startswith("memory/v1/ledger/v3/payload-chunk-locations/sha256/")
+    )
+    del port.files[descriptor_path]
+
+    with pytest.raises(
+        EventLedgerV3PayloadInventoryError,
+        match="missing descriptor object",
+    ):
+        audit_event_ledger_v3_payload_locations(port, COMMIT_SHA, index)
+
+
+def test_v3_inventory_rejects_a_physical_chunk_at_a_different_location():
+    port, index, entries, chunks = _inventory_fixture(count=1, same_namespace=True)
+    namespace, digest, expected_scheme = entries[0]
+    assert expected_scheme == FLAT_SHA256_V1
+    chunk = chunks[payload_chunk_path(namespace, digest, expected_scheme)]
+    alternate_path = payload_chunk_path(namespace, digest, SHA256_PREFIX_2_V1)
+    port.files[alternate_path] = chunk
+
+    with pytest.raises(
+        EventLedgerV3PayloadInventoryError,
+        match="disagrees with its location descriptor",
+    ):
+        audit_event_ledger_v3_payload_locations(port, COMMIT_SHA, index)
+
+
+def test_v3_inventory_enforces_shard_limit_before_reading_excess_descriptor(monkeypatch):
+    candidates = []
+    seen_prefixes = {}
+    for number in range(2_000):
+        chunk = f"same-shard-search:{number}".encode("ascii")
+        digest = content_digest(chunk)
+        descriptor = build_payload_chunk_location_object(
+            "interactions",
+            digest,
+            SHA256_PREFIX_2_V1,
+        )
+        prefix = descriptor.sha256.split(":", 1)[1][:2]
+        candidates.append((chunk, digest, descriptor))
+        if prefix in seen_prefixes:
+            first = seen_prefixes[prefix]
+            selected = (first, candidates[-1])
+            break
+        seen_prefixes[prefix] = candidates[-1]
+    else:
+        raise AssertionError("deterministic fixture search did not find a descriptor shard collision")
+
+    chunks = {}
+    entries = []
+    for chunk, digest, _descriptor in selected:
+        entries.append(("interactions", digest, SHA256_PREFIX_2_V1))
+        chunks[payload_chunk_path("interactions", digest, SHA256_PREFIX_2_V1)] = chunk
+
+    source_port, root_bytes, _refs = make_v3_snapshot(entries)
+    files = dict(source_port.files)
+    files.update(chunks)
+    port = ExactInventoryPort(files)
+    index = EventLedgerPayloadChunkIndex.from_root_descriptor(port, COMMIT_SHA, root_bytes)
+    monkeypatch.setattr(inventory_module, "MAX_FILES_PER_PREFIX_SHARD", 1)
+
+    with pytest.raises(
+        EventLedgerV3PayloadInventoryError,
+        match="descriptor shard exceeds",
+    ):
+        audit_event_ledger_v3_payload_locations(port, COMMIT_SHA, index)
+
+    assert len(port.blob_reads) == 1
+    assert all("/payload-chunk-locations/sha256/" in path for path in port.blob_reads)
+
+
+def test_v3_inventory_budget_stops_before_hydrating_the_excess_chunk():
+    port, index, _entries, chunks = _inventory_fixture(count=2, same_namespace=True)
+    consumed = 0
+
+    def consume(phase: str) -> None:
+        nonlocal consumed
+        consumed += 1
+        if consumed > len(chunks) + 1:
+            raise EventLedgerStreamAuditError("synthetic shared inventory budget exhausted")
+
+    with pytest.raises(
+        EventLedgerStreamAuditError,
+        match="shared inventory budget exhausted",
+    ):
+        audit_event_ledger_v3_payload_locations(
+            port,
+            COMMIT_SHA,
+            index,
+            consume_inventory_item=consume,
+        )
+
+    descriptor_files = {
+        path
+        for path in port.files
+        if path.startswith("memory/v1/ledger/v3/payload-chunk-locations/sha256/")
+    }
+    # Both descriptors and one chunk are read; the next chunk is rejected
+    # by the shared budget before read_blob_entry() is called.
+    assert len(descriptor_files) == 2
+    assert descriptor_files <= set(port.blob_reads)
+    assert len(port.blob_reads) == 3
+
+
+def test_v3_inventory_rejects_an_incomplete_blob_entry_capability():
+    port, index, _entries, _chunks = _inventory_fixture()
+
+    class PartialBlobEntryPort(ExactInventoryPort):
+        read_blob_entry = None
+
+    partial = PartialBlobEntryPort(port.files)
+    with pytest.raises(
+        EventLedgerV3PayloadInventoryError,
+        match="together",
+    ):
+        audit_event_ledger_v3_payload_locations(
+            partial,
+            COMMIT_SHA,
+            EventLedgerPayloadChunkIndex.from_root_descriptor(
+                partial,
+                COMMIT_SHA,
+                index._payload_chunks.root and _root_bytes_from_port(index, port),
+            ),
+        )
+
+
+def _root_bytes_from_port(index, port):
+    from sfra_memory.event_ledger import event_ledger_root_path
+
+    root_sha = index._payload_chunks.root.sha256
+    return port.files[event_ledger_root_path(root_sha)]
