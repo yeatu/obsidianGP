@@ -1690,6 +1690,24 @@ def audit_event_ledger_stream(
         raise EventLedgerStreamAuditError(
             "network-backed EventLedger auditing requires read_file_streaming_with_budget()"
         )
+    if network_backed and scan_orphan_facet_assignment_references:
+        entry_iterator = getattr(port, "iter_file_entries", None)
+        blob_reader = getattr(port, "read_blob_entry", None)
+        has_entry_iterator = callable(entry_iterator)
+        has_blob_reader = callable(blob_reader)
+        if has_entry_iterator != has_blob_reader:
+            raise EventLedgerStreamAuditError(
+                "facet-assignment reference scan requires iter_file_entries() and "
+                "read_blob_entry() together"
+            )
+        if not has_entry_iterator:
+            # The capability check belongs before HEAD/profile preflight. A
+            # path-only network adapter must be rejected without spending API
+            # budget on bootstrap reads or attempting a directory walk.
+            raise EventLedgerStreamAuditError(
+                "network-backed facet-assignment reference scan requires "
+                "iter_file_entries() and read_blob_entry() together"
+            )
 
     def read_bootstrap_file(pinned_commit: str, path: str) -> bytes | None:
         if callable(budgeted_exact_read):
