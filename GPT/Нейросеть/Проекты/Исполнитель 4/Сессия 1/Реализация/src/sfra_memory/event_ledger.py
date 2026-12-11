@@ -33,6 +33,7 @@ from .audit_contract import (
     AuditProfile,
     AuditSnapshot,
     build_audit_report,
+    validate_audit_report,
 )
 from .facet_engine import (
     FacetValidationError,
@@ -1742,12 +1743,14 @@ def audit_event_ledger_stream(
         phase_counts: Mapping[str, Mapping[str, int]] | None = None,
     ) -> dict[str, Any]:
         try:
-            return build_audit_report(
+            report = build_audit_report(
                 audit_profile,
                 audit_snapshot,
                 completed_phases=completed_phases,
                 phase_counts=phase_counts,
             )
+            validate_audit_report(report)
+            return report
         except AuditContractError as exc:
             raise EventLedgerStreamAuditError(
                 f"event-ledger audit report contract failed: {exc}"
