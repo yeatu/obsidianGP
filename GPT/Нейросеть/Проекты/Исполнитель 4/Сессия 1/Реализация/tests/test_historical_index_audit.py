@@ -5,7 +5,11 @@ from typing import Iterator
 import pytest
 
 from sfra_memory.canonical import canonical_json_bytes, content_digest
-from sfra_memory.catalogue_index import INDEX_NODE_PATH_PREFIX
+from sfra_memory.catalogue_index import (
+    INDEX_NODE_PATH_PREFIX,
+    catalogue_index_node_path,
+)
+import sfra_memory.historical_index_audit as historical_index_audit
 from sfra_memory.catalogue_index import CatalogueIndexPair, PersistentBPlusTree
 from sfra_memory.catalogue_object_audit import CATALOGUE_FAMILIES
 from sfra_memory.event_ledger import (
@@ -54,7 +58,7 @@ class FixturePort:
 
 
 def catalogue_node_path(digest: str) -> str:
-    return CATALOGUE_NODE_PREFIX + digest.split(":", 1)[1] + ".json"
+    return catalogue_index_node_path(digest, sharded=True)
 
 
 def add_catalogue_history(files: dict[str, bytes], family: str) -> dict[str, object]:
@@ -242,3 +246,35 @@ def test_historical_audit_checks_current_catalogue_root_anchors():
 def test_historical_audit_rejects_invalid_resource_bounds(limits):
     with pytest.raises(HistoricalIndexAuditError, match="configured bound"):
         audit_historical_index_nodes(populated_fixture(), PINNED_COMMIT, **limits)
+
+
+def test_historical_audit_rejects_catalogue_shards_over_the_configured_file_limit(monkeypatch):
+    port = populated_fixture()
+    shard_counts = {}
+    for path in port.files:
+        if path.startswith(INDEX_NODE_PATH_PREFIX):
+            relative = path[len(INDEX_NODE_PATH_PREFIX):]
+            if "/" in relative:
+                shard = relative.split("/", 1)[0]
+                shard_counts[shard] = shard_counts.get(shard, 0) + 1
+    shard = max(shard_counts, key=shard_counts.get)
+    existing_count = shard_counts[shard]
+
+    # Add one content-addressed orphan into the busiest existing shard. The
+    # inventory limit must fail before traversal/reachability reconciliation.
+    serial = 0
+    while True:
+        raw = canonical_json_bytes({"synthetic_orphan": serial})
+        digest = content_digest(raw)
+        if digest.split(":", 1)[1][:2] == shard:
+            break
+        serial += 1
+    port.files[catalogue_node_path(digest)] = raw
+    monkeypatch.setattr(
+        historical_index_audit,
+        "MAX_CATALOGUE_NODE_FILES_PER_SHARD",
+        existing_count,
+    )
+
+    with pytest.raises(HistoricalIndexAuditError, match="shard exceeds"):
+        audit_historical_index_nodes(port, PINNED_COMMIT)
