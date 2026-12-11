@@ -227,6 +227,35 @@ def test_builds_complete_canonical_report_for_exact_event_ledger_snapshot() -> N
     assert all(commit == COMMIT for commit, _path in port.reads)
 
 
+def test_does_not_require_counters_for_unrequested_taxonomy_phase() -> None:
+    profile = AuditProfile(
+        required_phases=("events", "index_reconciliation"),
+        auditor_contract="sfra.memory.event-ledger-stream-audit.v1",
+    )
+    head_bytes, event_root_sha256 = _event_head()
+    port = FakePort({EVENT_LEDGER_HEAD_PATH: head_bytes})
+    result = SimpleNamespace(
+        commit_sha=COMMIT,
+        root_sha256=event_root_sha256,
+        event_count=EVENT_COUNT,
+        page_count=2,
+        last_event_sha256="sha256:" + "3" * 64,
+        payload_chunks_verified=0,
+        audit_profile_sha256=profile.sha256,
+        complete=True,
+        verified_event_count=EVENT_COUNT,
+        next_cursor=None,
+    )
+
+    report = build_event_ledger_audit_report(port, profile, result)
+
+    assert report["phase_coverage"]["completed"] == [
+        "events",
+        "index_reconciliation",
+    ]
+    assert report["phase_counters"]["catalogue_taxonomy_reconciliation"] is None
+
+
 def test_pins_catalogue_family_roots_and_lineage_roots_when_their_phases_are_selected() -> None:
     profile = AuditProfile.for_event_ledger_stream(
         page_size=16,
