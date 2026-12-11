@@ -1271,7 +1271,8 @@ def test_v2_writer_reloads_after_competing_fast_forward_append():
                     created_at="2026-12-09T12:00:00Z",
                     target_type="interaction",
                 )
-                raise BranchConflict("synthetic competing append won the fast-forward race")
+                # Fall through to the fake adapter's normal expected-head
+                # guard below. It now sees the competitor's newer branch HEAD.
             return super().commit_files(
                 updates,
                 expected_head=expected_head,
