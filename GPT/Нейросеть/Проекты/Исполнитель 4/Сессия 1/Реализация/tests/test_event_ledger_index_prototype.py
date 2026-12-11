@@ -4015,6 +4015,174 @@ def test_terminal_event_cursor_reserves_full_next_batch_after_manifest_replay() 
         )
 
 
+def test_streaming_audit_resumes_terminal_taxonomy_snapshot_inventory_phase() -> None:
+    port = make_valid_candidate_taxonomy_history()
+    exact_commit = port.head
+
+    full = audit_event_ledger_stream(
+        port,
+        exact_commit,
+        page_size=1,
+        scan_orphan_taxonomy_snapshots=True,
+        max_items_per_invocation=10,
+    )
+    assert full.complete is True
+    assert full.taxonomy_snapshots_verified == 3
+    assert full.taxonomy_snapshot_file_count == 3
+    assert full.orphan_taxonomy_snapshot_count == 0
+
+    common = {
+        "page_size": 1,
+        "scan_orphan_taxonomy_snapshots": True,
+        "max_pages": 2,
+        "max_work_pages": 2,
+        "max_items_per_invocation": 10,
+        "max_phase_items_per_invocation": 1,
+    }
+
+    port.read_calls.clear()
+    port.path_scan_calls.clear()
+    first = audit_event_ledger_stream(port, exact_commit, **common)
+    assert first.complete is False
+    assert first.verified_event_count == first.event_count == 2
+    assert first.taxonomy_snapshots_verified == 3
+    assert first.taxonomy_snapshot_file_count == 1
+    assert first.orphan_taxonomy_snapshot_count is None
+    assert first.event_record_file_count is None
+    assert first.orphan_event_record_count is None
+    assert first.resume_phase == "orphan_taxonomy_snapshots"
+    assert first.verified_phase_items == 1
+    assert first.next_cursor is not None
+    assert first.audit_report is not None
+    assert first.audit_report["phase_coverage"]["completed"] == [
+        "events",
+        "index_reconciliation",
+        "catalogue_taxonomy_reconciliation",
+    ]
+    assert first.audit_report["phase_coverage"]["incomplete"] == [
+        "orphan_taxonomy_snapshots"
+    ]
+    assert first.audit_report["phase_counters"]["orphan_taxonomy_snapshots"] is None
+
+    first_payload = AuditResumeCursor.decode(
+        first.next_cursor,
+        expected_profile=AuditProfile.for_event_ledger_stream(
+            page_size=1,
+            max_pages=2,
+            max_work_pages=2,
+            max_items_per_invocation=10,
+            max_phase_items_per_invocation=1,
+            scan_orphan_taxonomy_snapshots=True,
+        ),
+        expected_snapshot=AuditSnapshot(**first.audit_report["snapshot"]),
+        expected_event_count=2,
+    )
+    assert first_payload.phase == "orphan_taxonomy_snapshots"
+    assert first_payload.phase_position == 1
+
+    second = audit_event_ledger_stream(
+        port,
+        exact_commit,
+        phase_resume_cursor=first.next_cursor,
+        **common,
+    )
+    assert second.complete is False
+    assert second.verified_event_count == 2
+    assert second.taxonomy_snapshot_file_count == 2
+    assert second.orphan_taxonomy_snapshot_count is None
+    assert second.resume_phase == "orphan_taxonomy_snapshots"
+    assert second.verified_phase_items == 2
+    assert second.next_cursor is not None
+
+    final = audit_event_ledger_stream(
+        port,
+        exact_commit,
+        phase_resume_cursor=second.next_cursor,
+        **common,
+    )
+    assert final.complete is True
+    assert final.next_cursor is None
+    assert final.resume_phase is None
+    assert final.verified_phase_items is None
+    assert final.taxonomy_snapshots_verified == full.taxonomy_snapshots_verified == 3
+    assert final.taxonomy_snapshot_file_count == full.taxonomy_snapshot_file_count == 3
+    assert final.orphan_taxonomy_snapshot_count == full.orphan_taxonomy_snapshot_count == 0
+    assert final.inventory_items_scanned == 3
+    assert final.audit_report is not None
+    assert final.audit_report["completion_status"] == "complete"
+    assert final.audit_report["phase_coverage"]["completed"] == (
+        final.audit_report["audit_profile"]["required_phases"]
+    )
+    assert port.path_scan_calls[-1] == (
+        exact_commit,
+        f"{MEMORY_ROOT}taxonomy/",
+    )
+
+def test_taxonomy_inventory_cursor_rejects_changed_profile_and_snapshot() -> None:
+    port = make_valid_candidate_taxonomy_history()
+    exact_commit = port.head
+    common = {
+        "page_size": 1,
+        "scan_orphan_taxonomy_snapshots": True,
+        "max_pages": 2,
+        "max_work_pages": 2,
+        "max_items_per_invocation": 10,
+        "max_phase_items_per_invocation": 1,
+    }
+    partial = audit_event_ledger_stream(port, exact_commit, **common)
+    assert partial.complete is False
+    assert partial.next_cursor is not None
+
+    with pytest.raises(EventLedgerStreamAuditError, match="phase-aware audit cursor"):
+        audit_event_ledger_stream(
+            port,
+            exact_commit,
+            phase_resume_cursor=partial.next_cursor,
+            **{**common, "max_phase_items_per_invocation": 2},
+        )
+
+    port.commit_files(
+        {"memory/v1/test-taxonomy-inventory-resume.json": b"synthetic"},
+        expected_head=exact_commit,
+        message="Synthetic unrelated commit for taxonomy inventory cursor binding",
+        branch=MEMORY_BRANCH,
+    )
+    with pytest.raises(EventLedgerStreamAuditError, match="phase-aware audit cursor"):
+        audit_event_ledger_stream(
+            port,
+            port.head,
+            phase_resume_cursor=partial.next_cursor,
+            **common,
+        )
+
+def test_taxonomy_inventory_profile_preflights_full_event_replay_before_directory_scan() -> None:
+    port = make_valid_candidate_taxonomy_history()
+    exact_commit = port.head
+    port.read_calls.clear()
+    port.path_scan_calls.clear()
+
+    with pytest.raises(
+        EventLedgerStreamAuditError,
+        match="phase-aware audit profile is not replay-feasible.*max_event_pages_per_invocation",
+    ):
+        audit_event_ledger_stream(
+            port,
+            exact_commit,
+            page_size=1,
+            max_pages=1,
+            max_work_pages=2,
+            scan_orphan_taxonomy_snapshots=True,
+            max_items_per_invocation=10,
+            max_phase_items_per_invocation=1,
+        )
+
+    assert not any(
+        path.startswith(EVENT_RECORD_PATH_PREFIX)
+        for _commit, path in port.read_calls
+    )
+    assert port.path_scan_calls == []
+
+
 def test_phase_inventory_cursor_rejects_changed_batch_profile_or_snapshot() -> None:
     port, _root = make_empty_atomic_ledger_port()
     for number in range(1, 4):
@@ -4084,15 +4252,27 @@ def test_phase_inventory_profile_preflights_full_event_replay_before_page_reads(
     assert port.path_scan_calls == []
 
 
-def test_phase_inventory_cursor_is_restricted_to_its_current_runtime_slice() -> None:
+def test_phase_inventory_cursor_requires_exactly_one_supported_terminal_phase() -> None:
     port, _root = make_empty_atomic_ledger_port()
     with pytest.raises(
         EventLedgerStreamAuditError,
-        match="currently supports only the orphan_event_records terminal phase",
+        match="exactly one terminal phase",
     ):
         audit_event_ledger_stream(
             port,
             port.head,
+            max_phase_items_per_invocation=1,
+        )
+
+    with pytest.raises(
+        EventLedgerStreamAuditError,
+        match="exactly one terminal phase",
+    ):
+        audit_event_ledger_stream(
+            port,
+            port.head,
+            scan_orphan_event_records=True,
+            scan_orphan_taxonomy_snapshots=True,
             max_phase_items_per_invocation=1,
         )
 
@@ -4103,7 +4283,7 @@ def test_phase_inventory_cursor_is_restricted_to_its_current_runtime_slice() -> 
         audit_event_ledger_stream(
             port,
             port.head,
-            scan_orphan_event_records=True,
+            scan_orphan_taxonomy_snapshots=True,
             max_phase_items_per_invocation=1,
         )
 
@@ -4114,8 +4294,69 @@ def test_phase_inventory_cursor_is_restricted_to_its_current_runtime_slice() -> 
         audit_event_ledger_stream(
             port,
             port.head,
-            scan_orphan_event_records=True,
+            scan_orphan_taxonomy_snapshots=True,
             max_phase_items_per_invocation=1,
             resume_cursor="legacy",
             phase_resume_cursor="phase",
         )
+
+
+def test_taxonomy_inventory_cursor_reserves_full_next_batch_after_manifest_replay() -> None:
+    port, _root = make_valid_candidate_taxonomy_history()
+    # Two manifest parts are consumed during exact-commit EventLedger replay.
+    # The taxonomy inventory then processes two snapshot paths. With five
+    # aggregate slots and a two-item forward cap, replaying both manifests and
+    # both saved taxonomy paths leaves only one slot. The next cursor batch
+    # cannot make the profile-bound forward progress and must not be emitted.
+    for number in (71, 72):
+        record, chunk_path, chunk_bytes = interaction_chunk_record(number)
+        append_synthetic_payload_event(
+            port,
+            number=number,
+            record_kind="interaction_record",
+            payload_record=record,
+            chunk_path=chunk_path,
+            chunk_bytes=chunk_bytes,
+        )
+
+    with pytest.raises(
+        EventLedgerStreamAuditError,
+        match="cannot replay its saved prefix and process the full next forward batch",
+    ):
+        audit_event_ledger_stream(
+            port,
+            port.head,
+            page_size=2,
+            max_pages=4,
+            max_work_pages=4,
+            scan_orphan_taxonomy_snapshots=True,
+            max_items_per_invocation=5,
+            max_phase_items_per_invocation=2,
+        )
+
+
+def test_taxonomy_inventory_completes_at_exact_phase_batch_boundary() -> None:
+    port = make_valid_candidate_taxonomy_history()
+    exact_commit = port.head
+
+    result = audit_event_ledger_stream(
+        port,
+        exact_commit,
+        page_size=1,
+        max_pages=2,
+        max_work_pages=2,
+        max_items_per_invocation=10,
+        max_phase_items_per_invocation=3,
+        scan_orphan_taxonomy_snapshots=True,
+    )
+
+    assert result.complete is True
+    assert result.next_cursor is None
+    assert result.resume_phase is None
+    assert result.verified_phase_items is None
+    assert result.taxonomy_snapshots_verified == 3
+    assert result.taxonomy_snapshot_file_count == 3
+    assert result.orphan_taxonomy_snapshot_count == 0
+    assert result.inventory_items_scanned == 3
+    assert result.audit_report is not None
+    assert result.audit_report["completion_status"] == "complete"
