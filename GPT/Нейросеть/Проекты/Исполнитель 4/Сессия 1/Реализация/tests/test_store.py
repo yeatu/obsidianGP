@@ -1331,6 +1331,154 @@ def test_v2_writer_reloads_after_competing_fast_forward_append():
     assert report.orphan_event_record_count == 0
 
 
+
+def test_v2_writer_concurrent_same_idempotency_key_becomes_exact_replay():
+    event_id = "session-27-concurrent-same-event"
+    record = sample_interaction("identical concurrent idempotency payload")
+
+    class ConcurrentSameEventPort(FakeGitDataPort):
+        def __init__(self):
+            super().__init__()
+            self.inject_competing_append = True
+            self.competing_result = None
+            self.commit_attempts = 0
+
+        def commit_files(self, updates, *, expected_head, message, branch=BRANCH):
+            self.commit_attempts += 1
+            if self.inject_competing_append:
+                self.inject_competing_append = False
+                # The competing writer commits this exact event before the
+                # original writer reaches the adapter's stale-head guard.
+                self.competing_result = MemoryStore(self).append_record_v2(
+                    record,
+                    record_kind="interaction_record",
+                    event_id=event_id,
+                    actor_type="user",
+                    actor_id="owner",
+                    created_at="2026-12-09T12:00:00Z",
+                    target_type="interaction",
+                )
+            return super().commit_files(
+                updates,
+                expected_head=expected_head,
+                message=message,
+                branch=branch,
+            )
+
+    port = make_v2_fake_port(ConcurrentSameEventPort())
+    result = MemoryStore(port).append_record_v2(
+        record,
+        record_kind="interaction_record",
+        event_id=event_id,
+        actor_type="user",
+        actor_id="owner",
+        created_at="2026-12-09T12:00:00Z",
+        target_type="interaction",
+    )
+
+    assert port.competing_result is not None
+    assert port.competing_result.idempotent_replay is False
+    assert port.competing_result.sequence == 1
+    assert result.idempotent_replay is True
+    assert result.sequence == port.competing_result.sequence
+    assert result.commit_sha == port.competing_result.commit_sha == port.head
+    assert result.event_sha256 == port.competing_result.event_sha256
+    assert result.object_sha256 == port.competing_result.object_sha256
+    # One durable winner and one rejected stale-head attempt; no duplicate commit.
+    assert port.commit_attempts == 2
+    assert port.commits == 1
+    assert len(port.snapshots) == 2
+    assert port.force_used is False
+
+    from sfra_memory.event_ledger import audit_event_ledger_stream
+
+    report = audit_event_ledger_stream(
+        port,
+        result.commit_sha,
+        page_size=1,
+        scan_orphan_event_records=True,
+        scan_orphan_payload_chunks=True,
+    )
+    assert report.complete is True
+    assert report.event_count == report.verified_event_count == 1
+    assert report.event_record_file_count == 1
+    assert report.orphan_event_record_count == 0
+
+
+def test_v2_writer_concurrent_idempotency_key_conflict_keeps_winner_only():
+    event_id = "session-27-concurrent-conflicting-event"
+    winning_record = sample_interaction("competing writer wins this idempotency key")
+    losing_record = sample_interaction("stale writer proposes different content")
+
+    class ConcurrentConflictingEventPort(FakeGitDataPort):
+        def __init__(self):
+            super().__init__()
+            self.inject_competing_append = True
+            self.competing_result = None
+            self.commit_attempts = 0
+
+        def commit_files(self, updates, *, expected_head, message, branch=BRANCH):
+            self.commit_attempts += 1
+            if self.inject_competing_append:
+                self.inject_competing_append = False
+                self.competing_result = MemoryStore(self).append_record_v2(
+                    winning_record,
+                    record_kind="interaction_record",
+                    event_id=event_id,
+                    actor_type="user",
+                    actor_id="owner",
+                    created_at="2026-12-09T12:00:00Z",
+                    target_type="interaction",
+                )
+            return super().commit_files(
+                updates,
+                expected_head=expected_head,
+                message=message,
+                branch=branch,
+            )
+
+    port = make_v2_fake_port(ConcurrentConflictingEventPort())
+    with pytest.raises(IdempotencyConflict, match="different payload or event metadata"):
+        MemoryStore(port).append_record_v2(
+            losing_record,
+            record_kind="interaction_record",
+            event_id=event_id,
+            actor_type="user",
+            actor_id="owner",
+            created_at="2026-12-09T12:00:00Z",
+            target_type="interaction",
+        )
+
+    assert port.competing_result is not None
+    assert port.competing_result.idempotent_replay is False
+    assert port.competing_result.sequence == 1
+    assert port.competing_result.commit_sha == port.head
+    assert port.commit_attempts == 2
+    assert port.commits == 1
+    assert len(port.snapshots) == 2
+    assert port.force_used is False
+
+    snapshot = port.snapshots[port.head]
+    persisted_catalogue = json.loads(snapshot[CATALOGUE])
+    assert persisted_catalogue["generation"] == 1
+    assert persisted_catalogue["event_head"]["event_id"] == event_id
+    assert persisted_catalogue["event_head"]["event_sha256"] == port.competing_result.event_sha256
+
+    from sfra_memory.event_ledger import audit_event_ledger_stream
+
+    report = audit_event_ledger_stream(
+        port,
+        port.head,
+        page_size=1,
+        scan_orphan_event_records=True,
+        scan_orphan_payload_chunks=True,
+    )
+    assert report.complete is True
+    assert report.event_count == report.verified_event_count == 1
+    assert report.event_record_file_count == 1
+    assert report.orphan_event_record_count == 0
+
+
 @pytest.mark.parametrize(
     "overrides",
     [
