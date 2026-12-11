@@ -249,6 +249,23 @@ class AuditSnapshot:
         }
 
 
+def _validate_profile_snapshot_binding(
+    profile: AuditProfile,
+    snapshot: AuditSnapshot,
+) -> None:
+    """Require exact root identities for every root-dependent audit phase."""
+    if "catalogue_objects" in profile.required_phases:
+        if snapshot.catalogue_descriptor_sha256 is None:
+            raise AuditContractError(
+                "catalogue_objects phase requires a pinned catalogue descriptor and family roots"
+            )
+    if "orphan_assignment_references" in profile.required_phases:
+        if snapshot.facet_assignment_lineage_head_sha256 is None:
+            raise AuditContractError(
+                "orphan_assignment_references phase requires a pinned lineage HEAD and roots"
+            )
+
+
 def build_audit_report(
     profile: AuditProfile,
     snapshot: AuditSnapshot,
@@ -266,6 +283,7 @@ def build_audit_report(
         raise AuditContractError("profile must be an AuditProfile")
     if not isinstance(snapshot, AuditSnapshot):
         raise AuditContractError("snapshot must be an AuditSnapshot")
+    _validate_profile_snapshot_binding(profile, snapshot)
     if not isinstance(completed_phases, Sequence) or isinstance(
         completed_phases, (str, bytes, bytearray)
     ):
@@ -478,9 +496,10 @@ def validate_audit_report(report: Mapping[str, Any]) -> None:
     if not isinstance(snapshot, Mapping) or set(snapshot) != snapshot_keys:
         raise AuditContractError("report snapshot fields do not match the strict v1 envelope")
     try:
-        AuditSnapshot(**dict(snapshot))
+        parsed_snapshot = AuditSnapshot(**dict(snapshot))
     except TypeError as exc:
         raise AuditContractError("report snapshot fields are malformed") from exc
+    _validate_profile_snapshot_binding(report_profile, parsed_snapshot)
 
 
 def serialize_audit_report(report: Mapping[str, Any]) -> bytes:
