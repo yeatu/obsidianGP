@@ -119,7 +119,7 @@ The one-level path layout bounds direct directory responses and metadata request
 - Reject a second physical copy of the same namespace+digest, even when both copies contain identical bytes.
 - Reject v2 digest-only root descriptors where location descriptors are required; preserve read-only v2 compatibility without silent conversion.
 - Detect missing referenced files, corrupt bytes, wrong filenames, unindexed orphan files and index entries with no physical file.
-- Exercise a shard just below, at, and above MAX_FILES_PER_SHARD=16,384; above-bound behavior must fail closed without building a global path index.
+- Exercise a shard just below, at, and above MAX_FILES_PER_PREFIX_SHARD=20,000; above-bound behavior must fail closed without building a global path index.
 - Assert the two-namespace directory-enumeration budget is no more than about 524 tree reads on a cache-cold exact-commit fixture.
 - Count blob payload reads separately and do not claim O(1) full-audit I/O; validate any future batching/pack design against the Git blob-size ceiling.
 - Verify exact-commit reads when the branch head advances after the audited snapshot is pinned.
