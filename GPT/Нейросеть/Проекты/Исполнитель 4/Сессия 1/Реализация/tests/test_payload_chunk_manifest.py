@@ -483,3 +483,36 @@ def test_manifest_v2_builder_rejects_oversized_sequence_before_iteration() -> No
             parts=OversizedManifestParts(),
         )
 
+
+
+@pytest.mark.parametrize(
+    ("changes", "message"),
+    [
+        ({"namespace": "unknown"}, "metadata is malformed"),
+        ({"media_type": "   "}, "metadata is malformed"),
+        ({"byte_size": 999}, "do not equal the aggregate manifest size"),
+        ({"byte_size": 1}, "exceed the aggregate manifest size"),
+    ],
+)
+def test_manifest_verifier_revalidates_public_dataclass_metadata_before_reads(
+    changes: dict[str, object],
+    message: str,
+) -> None:
+    raw, _content_by_path = _payload_manifest_with_bytes(
+        [("artifacts", SHA256_PREFIX_2_V1, b"checked metadata")]
+    )
+    parsed = parse_payload_chunk_manifest(raw, namespace="artifacts")
+    forged = type(parsed)(
+        version=parsed.version,
+        namespace=changes.get("namespace", parsed.namespace),
+        media_type=changes.get("media_type", parsed.media_type),
+        sha256=parsed.sha256,
+        byte_size=changes.get("byte_size", parsed.byte_size),
+        parts=parsed.parts,
+    )
+
+    with pytest.raises(PayloadChunkManifestError, match=message):
+        verify_payload_chunk_manifest(
+            forged,
+            read_part=lambda _part: pytest.fail("untrusted metadata must fail before exact-commit reads"),
+        )
