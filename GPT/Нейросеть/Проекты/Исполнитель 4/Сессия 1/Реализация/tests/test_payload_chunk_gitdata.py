@@ -12,6 +12,9 @@ from sfra_memory.github_gitdata import (
     GitDataError,
     GitHubGitDataPort,
     MAX_PAYLOAD_CHUNK_NAMESPACE_TREE_GETS,
+    MAX_PAYLOAD_LOCATION_DESCRIPTOR_TREE_GETS,
+    MAX_PAYLOAD_INVENTORY_TREE_GETS,
+    PAYLOAD_LOCATION_DESCRIPTOR_DIRECTORY,
     _TreeGetBudget,
 )
 from sfra_memory.payload_chunks import (
@@ -464,3 +467,111 @@ def test_payload_namespace_tree_budget_counts_retry_attempts_and_ignores_warm_ca
         for method, route, _query in fake.calls
     ) == 2
 
+
+
+
+def test_descriptor_and_two_chunk_namespace_walks_share_one_aggregate_tree_get_budget(
+    monkeypatch,
+) -> None:
+    files: dict[str, bytes] = {}
+    for shard in range(256):
+        tail = f"{shard + 1:062x}"
+        descriptor_path = (
+            f"{PAYLOAD_LOCATION_DESCRIPTOR_DIRECTORY}/{shard:02x}/{tail}.json"
+        )
+        files[descriptor_path] = f"synthetic-descriptor-{shard}".encode("ascii")
+        for namespace in ("interactions", "artifacts"):
+            digest = "sha256:" + f"{shard:02x}" + tail
+            chunk_path = payload_chunk_path(namespace, digest, SHA256_PREFIX_2_V1)
+            files[chunk_path] = f"synthetic-{namespace}-{shard}".encode("ascii")
+
+    fake = ShardedChunkGitHub(files)
+    monkeypatch.setattr("sfra_memory.github_gitdata.urlopen", fake.urlopen)
+    port = GitHubGitDataPort(
+        REPOSITORY,
+        "synthetic-token",
+        api_url="https://api.github.com",
+        timeout=1.0,
+    )
+    monkeypatch.setattr(
+        port,
+        "_tree_index",
+        lambda _sha: pytest.fail("payload inventory must not build a global path index"),
+    )
+
+    budget = port.new_payload_inventory_tree_get_budget()
+    assert budget.limit == MAX_PAYLOAD_INVENTORY_TREE_GETS
+
+    def cold_scan(prefix: str, expected_entries: int) -> None:
+        # Simulate a cold bounded cache between each directory walk. The
+        # request budget must be shared even when common ancestor trees need
+        # to be fetched again after cache eviction.
+        port._tree_entry_cache.clear()
+        port._tree_entry_cache_bytes = 0
+        entries = list(
+            port.iter_file_entries(
+                COMMIT_SHA,
+                prefix,
+                tree_get_budget=budget,
+            )
+        )
+        assert len(entries) == expected_entries
+        assert all(entry.commit_sha == COMMIT_SHA for entry in entries)
+
+    cold_scan(PAYLOAD_LOCATION_DESCRIPTOR_DIRECTORY + "/", 256)
+    assert budget.used == MAX_PAYLOAD_LOCATION_DESCRIPTOR_TREE_GETS
+    cold_scan("memory/v1/interactions/chunks/sha256/", 256)
+    assert budget.used == (
+        MAX_PAYLOAD_LOCATION_DESCRIPTOR_TREE_GETS
+        + MAX_PAYLOAD_CHUNK_NAMESPACE_TREE_GETS
+    )
+    cold_scan("memory/v1/artifacts/chunks/sha256/", 256)
+    assert budget.used == MAX_PAYLOAD_INVENTORY_TREE_GETS
+
+    tree_gets = sum(
+        method == "GET" and "/git/trees/" in route
+        for method, route, _query in fake.calls
+    )
+    assert tree_gets == MAX_PAYLOAD_INVENTORY_TREE_GETS
+
+    # One fewer available slot must reject the last actual GET before it is
+    # sent. Retries count as attempts too because the budget is consumed in
+    # _request immediately before urlopen().
+    limited_fake = ShardedChunkGitHub(files)
+    monkeypatch.setattr("sfra_memory.github_gitdata.urlopen", limited_fake.urlopen)
+    limited_port = GitHubGitDataPort(
+        REPOSITORY,
+        "synthetic-token",
+        api_url="https://api.github.com",
+        timeout=1.0,
+    )
+    limited_budget = limited_port.new_payload_inventory_tree_get_budget()
+    limited_budget.limit = MAX_PAYLOAD_INVENTORY_TREE_GETS - 1
+    for prefix in (
+        PAYLOAD_LOCATION_DESCRIPTOR_DIRECTORY + "/",
+        "memory/v1/interactions/chunks/sha256/",
+    ):
+        limited_port._tree_entry_cache.clear()
+        limited_port._tree_entry_cache_bytes = 0
+        list(
+            limited_port.iter_file_entries(
+                COMMIT_SHA,
+                prefix,
+                tree_get_budget=limited_budget,
+            )
+        )
+    limited_port._tree_entry_cache.clear()
+    limited_port._tree_entry_cache_bytes = 0
+    with pytest.raises(GitDataError, match="786-request non-recursive Git tree GET budget"):
+        list(
+            limited_port.iter_file_entries(
+                COMMIT_SHA,
+                "memory/v1/artifacts/chunks/sha256/",
+                tree_get_budget=limited_budget,
+            )
+        )
+    limited_tree_gets = sum(
+        method == "GET" and "/git/trees/" in route
+        for method, route, _query in limited_fake.calls
+    )
+    assert limited_tree_gets == MAX_PAYLOAD_INVENTORY_TREE_GETS - 1
