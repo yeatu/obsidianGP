@@ -76,7 +76,7 @@ class EventLedgerV3IndexWriter:
             raise EventLedgerV3WriterError("v3 writer commit SHA is invalid")
         try:
             pair = empty_event_ledger_pair_for_commit(port, commit_sha)
-        except EventLedgerIndexError as exc:
+        except (EventLedgerIndexError, CatalogueIndexError) as exc:
             raise EventLedgerV3WriterError(f"empty v3 index bootstrap failed: {exc}") from exc
         if pair.event_count != 0 or pair.payload_chunk_count != 0 or pair.root_sha is not None:
             raise EventLedgerV3WriterError("only a truly empty unpublished EventLedger can bootstrap v3")
@@ -122,6 +122,7 @@ class EventLedgerV3IndexWriter:
             raise
         except (
             EventLedgerIndexError,
+            CatalogueIndexError,
             PayloadChunkRootContractError,
             UnicodeDecodeError,
             json.JSONDecodeError,
@@ -205,26 +206,36 @@ class EventLedgerV3IndexWriter:
         locations = self._normalize_location_refs(chunk_locations)
 
         # Preflight every existing map value before mutating any B+ root.
-        for key, descriptor_sha in locations.items():
-            existing = self._pair.payload_chunks.get(key)
-            if existing is not None and existing != descriptor_sha:
-                raise EventLedgerV3WriterError(
-                    "existing namespace-qualified chunk is bound to a different immutable location"
-                )
+        try:
+            for key, descriptor_sha in locations.items():
+                existing = self._pair.payload_chunks.get(key)
+                if existing is not None and existing != descriptor_sha:
+                    raise EventLedgerV3WriterError(
+                        "existing namespace-qualified chunk is bound to a different immutable location"
+                    )
+        except (CatalogueIndexError, EventLedgerIndexError) as exc:
+            raise EventLedgerV3WriterError(
+                f"v3 payload location index lookup failed: {exc}"
+            ) from exc
 
         try:
             appended = self._pair.append(event_id, event_sha256, chunk_refs=())
-        except EventLedgerIndexError as exc:
+        except (EventLedgerIndexError, CatalogueIndexError) as exc:
             raise EventLedgerV3WriterError(f"v3 event index append failed: {exc}") from exc
 
         if not appended:
             # An idempotent event replay may verify prior locations, but must
             # never silently repair or extend its already-published index entry.
-            for key, descriptor_sha in locations.items():
-                if self._pair.payload_chunks.get(key) != descriptor_sha:
-                    raise EventLedgerV3WriterError(
-                        "idempotent event replay references a missing or different payload location"
-                    )
+            try:
+                for key, descriptor_sha in locations.items():
+                    if self._pair.payload_chunks.get(key) != descriptor_sha:
+                        raise EventLedgerV3WriterError(
+                            "idempotent event replay references a missing or different payload location"
+                        )
+            except (CatalogueIndexError, EventLedgerIndexError) as exc:
+                raise EventLedgerV3WriterError(
+                    f"v3 idempotent payload location lookup failed: {exc}"
+                ) from exc
             return False
 
         try:
@@ -245,7 +256,14 @@ class EventLedgerV3IndexWriter:
             root["schema_version"] = 3
             root["payload_chunk_value"] = PAYLOAD_CHUNK_LOCATION_REF_VALUE_V1
             raw = canonical_json_bytes(root)
-        except (UnicodeDecodeError, json.JSONDecodeError, TypeError, ValueError) as exc:
+        except (
+            CatalogueIndexError,
+            EventLedgerIndexError,
+            UnicodeDecodeError,
+            json.JSONDecodeError,
+            TypeError,
+            ValueError,
+        ) as exc:
             raise EventLedgerV3WriterError(f"v3 EventLedger root serialization failed: {exc}") from exc
         if not raw or len(raw) > min(MAX_ROOT_DESCRIPTOR_BYTES, MAX_BLOB_BYTES):
             raise EventLedgerV3WriterError("v3 EventLedger root exceeds its hard byte limit")
@@ -253,9 +271,14 @@ class EventLedgerV3IndexWriter:
 
     def pending_updates(self) -> dict[str, bytes]:
         """Return changed immutable B+ nodes and the v3 root, without publishing HEAD."""
-        updates = dict(self._pair.pending_updates())
-        v2_root = self._pair.root_descriptor()
-        updates.pop(event_ledger_root_path(content_digest(v2_root)), None)
-        v3_root = self.root_descriptor()
-        updates[event_ledger_root_path(content_digest(v3_root))] = v3_root
-        return updates
+        try:
+            updates = dict(self._pair.pending_updates())
+            v2_root = self._pair.root_descriptor()
+            updates.pop(event_ledger_root_path(content_digest(v2_root)), None)
+            v3_root = self.root_descriptor()
+            updates[event_ledger_root_path(content_digest(v3_root))] = v3_root
+            return updates
+        except (CatalogueIndexError, EventLedgerIndexError) as exc:
+            raise EventLedgerV3WriterError(
+                f"v3 pending index updates could not be serialized: {exc}"
+            ) from exc
