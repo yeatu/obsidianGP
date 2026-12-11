@@ -97,8 +97,14 @@ class BlobEntryFixturePort(FixturePort):
 
 
 def object_bytes(family: str, number: int) -> bytes:
+    formats = {
+        "knowledge_records": "sfra.knowledge-record.v1",
+        "interaction_records": "sfra.interaction-record.v1",
+        "facet_assignments": "sfra.facet-assignment.v1",
+        "computation_artifacts": "sfra.computation-artifact.v1",
+    }
     return canonical_json_bytes({
-        "format": f"sfra.{family}.v1",
+        "format": formats.get(family, f"sfra.{family}.v1"),
         "schema_version": 1,
         "synthetic_id": f"{family}-{number}",
         "value": number,
@@ -234,6 +240,37 @@ def test_audit_catalogue_objects_rejects_duplicate_cross_family_membership() -> 
     })
 
     with pytest.raises(CatalogueObjectAuditError, match="duplicate object digest"):
+        audit_catalogue_object_files(port, PINNED_COMMIT)
+
+
+def test_audit_catalogue_objects_rejects_object_indexed_under_wrong_family() -> None:
+    knowledge_object = object_bytes("knowledge_records", 1)
+    port = build_fixture({
+        "interaction_records": [knowledge_object],
+    })
+
+    with pytest.raises(
+        CatalogueObjectAuditError,
+        match="object type or schema version does not match its indexed interaction_records family",
+    ):
+        audit_catalogue_object_files(port, PINNED_COMMIT)
+
+
+def test_audit_catalogue_objects_rejects_wrong_family_schema_version() -> None:
+    raw = canonical_json_bytes({
+        "format": "sfra.knowledge-record.v1",
+        "schema_version": 2,
+        "synthetic_id": "knowledge-1",
+        "value": 1,
+    })
+    port = build_fixture({
+        "knowledge_records": [raw],
+    })
+
+    with pytest.raises(
+        CatalogueObjectAuditError,
+        match="object type or schema version does not match its indexed knowledge_records family",
+    ):
         audit_catalogue_object_files(port, PINNED_COMMIT)
 
 
