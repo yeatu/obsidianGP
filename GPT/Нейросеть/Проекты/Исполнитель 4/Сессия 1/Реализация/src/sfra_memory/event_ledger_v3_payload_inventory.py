@@ -15,6 +15,7 @@ import tempfile
 from typing import Any, Callable, Mapping
 
 from .canonical import content_digest
+from .audit_contract import MAX_EVENT_LEDGER_V3_PAYLOAD_MAP_REFERENCES
 from .github_gitdata import (
     GitTreeRequestBudget,
     MAX_BLOB_BYTES,
@@ -211,7 +212,7 @@ def audit_event_ledger_v3_payload_locations(
     payload_index: Any,
     *,
     consume_inventory_item: Callable[[str], None] | None = None,
-    max_map_references: int = 100_000,
+    max_map_references: int = MAX_EVENT_LEDGER_V3_PAYLOAD_MAP_REFERENCES,
     max_tree_gets: int = MAX_V3_PAYLOAD_AUDIT_TREE_GETS,
     tree_get_budget: GitTreeRequestBudget | None = None,
     namespace_tree_get_budgets: Mapping[str, GitTreeRequestBudget] | None = None,
