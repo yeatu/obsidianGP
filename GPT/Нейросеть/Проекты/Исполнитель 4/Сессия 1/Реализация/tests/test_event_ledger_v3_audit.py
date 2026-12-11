@@ -1814,7 +1814,7 @@ def test_public_catalogue_object_inventory_preflights_replay_plus_full_indexed_c
         preflight_counts.append(indexed_object_count)
         preflight_total_items(indexed_object_count)
         physical_scans.append((commit_sha, phase_position))
-        assert max_phase_items_per_invocation == 1
+        assert max_phase_items_per_invocation == 2
         remaining = indexed_object_count - phase_position
         batch_count = min(max_phase_items_per_invocation, remaining)
 
