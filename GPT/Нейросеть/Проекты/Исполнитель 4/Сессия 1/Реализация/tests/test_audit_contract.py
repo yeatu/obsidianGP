@@ -411,6 +411,26 @@ def test_serializer_rejects_non_json_report_values() -> None:
         serialize_audit_report({"non_json": object()})
 
 
+def test_profile_digest_binds_the_complete_supported_phase_universe() -> None:
+    profile = AuditProfile()
+    payload = profile.to_payload()
+    assert payload["supported_phases"] == list(SUPPORTED_AUDIT_PHASES)
+    assert "supported_phases" in payload
+
+
+def test_serializer_rejects_report_from_different_supported_phase_universe() -> None:
+    profile = AuditProfile()
+    report = build_audit_report(
+        profile,
+        make_snapshot(),
+        completed_phases=profile.required_phases,
+    )
+    report["audit_profile"]["supported_phases"].remove("catalogue_objects")
+
+    with pytest.raises(AuditContractError, match="supported_phases are unsupported"):
+        serialize_audit_report(report)
+
+
 def test_serializer_rejects_profile_payload_that_does_not_match_its_digest() -> None:
     profile = AuditProfile()
     report = build_audit_report(
