@@ -10,7 +10,9 @@ import pytest
 from sfra_memory.github_gitdata import (
     GitDataError,
     GitHubGitDataPort,
+    MAX_CACHEABLE_DIRECT_TREE_RESPONSE_BYTES,
     MAX_PAYLOAD_CHUNK_NAMESPACE_TREE_GETS,
+    MAX_PAYLOAD_LOCATION_DESCRIPTOR_TREE_GETS,
 )
 from sfra_memory.payload_chunks import (
     MAX_FILES_PER_PREFIX_SHARD,
@@ -286,3 +288,74 @@ def test_one_shard_git_tree_enforces_the_20000_file_boundary(
     )
     assert tree_gets <= 262
     assert blob_gets == 0
+
+def test_v3_descriptor_path_reads_share_a_hard_tree_get_budget(monkeypatch) -> None:
+    descriptor_prefix = (
+        "memory/v1/ledger/v3/payload-chunk-locations/sha256/ab/"
+    )
+    files = {
+        descriptor_prefix + f"{number:062x}.json": b"synthetic descriptor"
+        for number in range(6_000)
+    }
+    fake = ShardedChunkGitHub(files)
+    descriptor_tree_sha = fake.tree_shas[
+        "memory/v1/ledger/v3/payload-chunk-locations/sha256/ab"
+    ]
+    descriptor_tree_response = json.dumps(
+        {"truncated": False, "tree": fake.trees[descriptor_tree_sha]},
+        separators=(",", ":"),
+    ).encode("utf-8")
+    assert len(descriptor_tree_response) > MAX_CACHEABLE_DIRECT_TREE_RESPONSE_BYTES
+
+    monkeypatch.setattr("sfra_memory.github_gitdata.urlopen", fake.urlopen)
+    port = GitHubGitDataPort(
+        REPOSITORY,
+        "synthetic-token",
+        api_url="https://api.github.com",
+        timeout=1.0,
+    )
+    budget = port.new_payload_location_descriptor_tree_get_budget()
+    assert budget.limit == MAX_PAYLOAD_LOCATION_DESCRIPTOR_TREE_GETS == 263
+
+    # The seven shared ancestor trees are cached. The oversized 2-hex shard
+    # response is deliberately not cached, so each distinct descriptor read
+    # would otherwise issue another tree GET for the same shard.
+    for number in range(256):
+        path = descriptor_prefix + f"{number:062x}.json"
+        assert port.read_file_streaming(
+            COMMIT_SHA,
+            path,
+            tree_get_budget=budget,
+        ) == b"synthetic descriptor"
+
+    assert budget.used == MAX_PAYLOAD_LOCATION_DESCRIPTOR_TREE_GETS
+    assert descriptor_tree_sha not in port._tree_entry_cache
+
+    tree_gets_before_rejection = sum(
+        method == "GET" and "/git/trees/" in route
+        for method, route, _query in fake.calls
+    )
+    shard_gets_before_rejection = sum(
+        method == "GET" and route.endswith(f"/git/trees/{descriptor_tree_sha}")
+        for method, route, _query in fake.calls
+    )
+    assert tree_gets_before_rejection == MAX_PAYLOAD_LOCATION_DESCRIPTOR_TREE_GETS
+    assert shard_gets_before_rejection == 256
+
+    # The next path lookup is rejected before another network request.
+    with pytest.raises(
+        GitDataError,
+        match="263-request non-recursive Git tree GET budget",
+    ):
+        port.read_file_streaming(
+            COMMIT_SHA,
+            descriptor_prefix + f"{256:062x}.json",
+            tree_get_budget=budget,
+        )
+
+    tree_gets_after_rejection = sum(
+        method == "GET" and "/git/trees/" in route
+        for method, route, _query in fake.calls
+    )
+    assert tree_gets_after_rejection == tree_gets_before_rejection
+
