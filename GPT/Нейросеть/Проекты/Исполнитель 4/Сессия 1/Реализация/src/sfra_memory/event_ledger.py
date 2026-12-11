@@ -385,6 +385,8 @@ class EventLedgerIndexPair:
         port: CatalogueIndexReadPort,
         commit_sha: str,
         root_bytes: bytes,
+        *,
+        payload_tree_get_budget: GitTreeRequestBudget | None = None,
     ) -> "EventLedgerIndexPair":
         """Open all four roots at one immutable commit without scanning the trees."""
         if not isinstance(commit_sha, str) or not GIT_SHA_RE.fullmatch(commit_sha):
@@ -488,6 +490,7 @@ class EventLedgerIndexPair:
             node_path_prefix=EVENT_LEDGER_NODE_PATH_PREFIX,
             node_path_sharded=True,
             read_path_streaming=True,
+            tree_get_budget=payload_tree_get_budget,
         )
         return cls(
             ordered,
@@ -1441,6 +1444,7 @@ def _open_event_ledger_audit_indexes(
             port,
             commit_sha,
             canonical_json_bytes(legacy_view),
+            payload_tree_get_budget=tree_get_budget,
         )
         # Keep the pair's internal B+ cursor bound to the canonical v2
         # compatibility-view descriptor passed to from_root_descriptor().
