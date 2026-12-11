@@ -21,8 +21,10 @@ from github_gateway.transport import GitHubApiTransport
 class FakeTokenProvider:
     def __init__(self, token="ghs_synthetic_token"):
         self.token = token
+        self.calls = 0
 
     def get_token(self):
+        self.calls += 1
         return self.token
 
 
@@ -110,6 +112,58 @@ class GitHubApiTransportTests(unittest.IsolatedAsyncioTestCase):
             connection_factory=self.factory,
         )
         return response
+
+    async def test_constructor_rejects_invalid_timeout_before_credentials_or_connection(self):
+        invalid_values = (
+            True,
+            False,
+            "2",
+            0,
+            -1,
+            float("nan"),
+            float("inf"),
+            float("-inf"),
+            10**10000,
+        )
+        for invalid in invalid_values:
+            with self.subTest(timeout_seconds=repr(invalid)[:40]):
+                provider = FakeTokenProvider()
+                factory = FakeConnectionFactory([])
+                with self.assertRaisesRegex(ValueError, "finite positive"):
+                    GitHubApiTransport(
+                        token_provider=provider,
+                        credential_scope="test-installation",
+                        allowed_repositories={"yeatu/obsidianGP"},
+                        timeout_seconds=invalid,
+                        connection_factory=factory,
+                    )
+                self.assertEqual(provider.calls, 0)
+                self.assertEqual(factory.connections, [])
+
+    async def test_request_deadline_rejects_invalid_timeout_before_credentials_or_connection(self):
+        self.make_transport()
+        invalid_values = (
+            True,
+            False,
+            "2",
+            0,
+            -1,
+            float("nan"),
+            float("inf"),
+            float("-inf"),
+            10**10000,
+        )
+        for invalid in invalid_values:
+            with self.subTest(timeout_seconds=repr(invalid)[:40]):
+                with self.assertRaisesRegex(ValueError, "finite positive"):
+                    await self.transport.get(
+                        "/repos/yeatu/obsidianGP/pulls/781",
+                        {},
+                        {},
+                        timeout_seconds=invalid,
+                    )
+        self.assertEqual(self.provider.calls, 0)
+        self.assertEqual(self.factory.connections, [])
 
     async def test_get_uses_fixed_https_origin_and_server_owned_bearer_token(self):
         self.make_transport(
