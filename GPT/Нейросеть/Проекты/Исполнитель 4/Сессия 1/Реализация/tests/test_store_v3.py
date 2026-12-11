@@ -872,6 +872,7 @@ def test_v3_interaction_store_reader_auditor_share_exact_commit() -> None:
         page_size=1,
         scan_orphan_event_records=True,
         scan_orphan_payload_chunks=True,
+        scan_catalogue_objects=True,
     )
     assert audited.complete is True
     assert audited.commit_sha == appended.commit_sha
@@ -885,3 +886,10 @@ def test_v3_interaction_store_reader_auditor_share_exact_commit() -> None:
     assert audited.payload_location_inventory_summary["location_reference_count"] == len(manifest_parts)
     assert audited.payload_location_inventory_summary["location_descriptor_file_count"] == len(manifest_parts)
     assert audited.payload_location_inventory_summary["payload_chunk_file_count"] == len(manifest_parts)
+    assert audited.catalogue_object_files_verified == 1
+    assert dict(audited.catalogue_object_family_counts or ()) == {
+        "knowledge_records": 0,
+        "interaction_records": 1,
+        "facet_assignments": 0,
+        "computation_artifacts": 0,
+    }
