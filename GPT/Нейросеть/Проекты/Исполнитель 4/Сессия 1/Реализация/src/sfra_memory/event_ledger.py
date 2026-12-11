@@ -1838,9 +1838,10 @@ def audit_event_ledger_stream(
         if payload_root_contract.schema_version == 3
         else None
     )
-    # Exact-path descriptor resolution and manifest-part reads are separate
-    # namespace workloads. Each namespace gets its own 262-attempt child, while
-    # every attempt still consumes the same invocation-wide parent budget.
+    # Exact-path chunk reads and physical chunk walks share one persistent
+    # 262-attempt child per namespace. Descriptor resolution and the later
+    # descriptor-directory walk share a separate 263-attempt child. Every
+    # child attempt still consumes the same invocation-wide parent budget.
     payload_namespace_tree_get_budgets = (
         {
             namespace: payload_tree_get_budget.child(
