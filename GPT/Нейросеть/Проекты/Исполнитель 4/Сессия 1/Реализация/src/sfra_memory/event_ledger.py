@@ -4315,6 +4315,16 @@ def audit_event_ledger_stream(
                 except EventLedgerStreamAuditError as exc:
                     raise CatalogueObjectAuditError(str(exc)) from exc
 
+            def preflight_catalogue_object_inventory(item_count: int) -> None:
+                required_items = inventory_items_scanned + item_count
+                if required_items > max_items_per_invocation:
+                    raise CatalogueObjectAuditError(
+                        "catalogue object inventory cannot complete under the shared item budget: "
+                        f"{inventory_items_scanned} replay item(s) plus {item_count} indexed object(s) "
+                        f"require {required_items} items, but the selected profile allows "
+                        f"{max_items_per_invocation}"
+                    )
+
             def reserve_catalogue_object_batch(item_count: int) -> None:
                 if inventory_items_scanned + item_count > max_items_per_invocation:
                     raise CatalogueObjectAuditError(
@@ -4335,6 +4345,7 @@ def audit_event_ledger_stream(
                 commit_sha,
                 page_size=page_size,
                 consume_inventory_item=consume_catalogue_object_item,
+                preflight_total_items=preflight_catalogue_object_inventory,
                 phase_position=phase_prefix_position,
                 max_phase_items_per_invocation=(
                     max_phase_items_per_invocation
