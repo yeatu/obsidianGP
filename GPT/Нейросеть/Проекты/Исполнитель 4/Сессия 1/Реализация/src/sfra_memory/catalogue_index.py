@@ -31,17 +31,15 @@ FORMAT_ROOT = "sfra.memory.catalogue-index-root.v2"
 FORMAT_CURSOR = "sfra.memory.catalogue-cursor.v2"
 # Legacy flat layout retained for exact-commit compatibility with existing roots.
 INDEX_NODE_PATH_PREFIX = "memory/v1/catalogue/index-nodes/sha256/"
-INDEX_NODE_SHARD_DEPTH = 5
 MAX_PAGE_ENTRIES = 256
 
 
 def catalogue_index_node_path(digest: str, *, sharded: bool = True) -> str:
     """Return a deterministic bounded-fanout path for one immutable index node.
 
-    New nodes use five single-hex directory levels (16 children per level),
-    keeping every shard-directory fan-out comfortably below the GitDataPort
-    direct-entry limit. The legacy flat layout remains addressable for roots
-    written before path sharding.
+    New nodes use two two-hex directory shards, matching the candidate EventLedger
+    path layout. Each shard directory has at most 256 digest-prefix children;
+    legacy flat paths remain readable for exact-commit compatibility.
     """
     _validate_ref(digest)
     hex_digest = digest.split(":", 1)[1]
@@ -49,9 +47,15 @@ def catalogue_index_node_path(digest: str, *, sharded: bool = True) -> str:
         raise CatalogueIndexError("catalogue index node path mode must be boolean")
     if not sharded:
         return INDEX_NODE_PATH_PREFIX + hex_digest + ".json"
-    shards = "/".join(hex_digest[:INDEX_NODE_SHARD_DEPTH])
-    return INDEX_NODE_PATH_PREFIX + shards + "/" + hex_digest[INDEX_NODE_SHARD_DEPTH:] + ".json"
-
+    return (
+        INDEX_NODE_PATH_PREFIX
+        + hex_digest[:2]
+        + "/"
+        + hex_digest[2:4]
+        + "/"
+        + hex_digest[4:]
+        + ".json"
+    )
 
 class CatalogueIndexError(ValueError):
     """An index identity, ordering, size, or cursor invariant failed."""
