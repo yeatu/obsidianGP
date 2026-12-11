@@ -257,6 +257,15 @@ class AuditResumeCursor:
                 "later-phase audit cursor requires an explicit "
                 "max_new_inventory_items_per_invocation forward budget"
             )
+        if (
+            self.phase != "events"
+            and profile.max_new_inventory_items_per_invocation
+            >= profile.max_items_per_invocation
+        ):
+            raise AuditResumeCursorError(
+                "later-phase audit cursor requires max_items_per_invocation "
+                "to exceed its forward inventory allowance"
+            )
         phase_limit = (
             self.event_count
             if self.phase == "events"
