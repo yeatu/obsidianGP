@@ -181,6 +181,25 @@ GITHUB_TOKEN=... python -m sfra_memory.cli audit --repository yeatu/obsidianGP -
 
 A dedicated read-only GitHub Actions workflow audits each push to `sfra-memory` under `memory/v1/**`; it can also be started manually from the Actions page by selecting the `sfra-memory` branch. Both modes check out the exact event SHA and grant only `contents: read`.
 
+### Read-only EventLedger inventory audit and phase continuation
+
+The candidate-only `audit-event-ledger` command accepts an explicit immutable commit SHA and can reconcile assignment-lineage reference objects without writing to the repository:
+
+```bash
+GITHUB_TOKEN=... python -m sfra_memory.cli audit-event-ledger \
+  --repository yeatu/obsidianGP \
+  --commit-sha <full-candidate-commit-sha> \
+  --scan-orphan-facet-assignment-references \
+  --max-pages 20 \
+  --max-work-pages 20 \
+  --max-items-per-invocation 100000 \
+  --max-phase-items-per-invocation 500
+```
+
+A partial result returns an untrusted `next_cursor`. Resume with the same exact commit, scan flags and numeric budgets, passing the token as `--phase-resume-cursor`. Event-page `--resume-cursor` and terminal-phase `--phase-resume-cursor` are mutually exclusive. A phase cursor is bound to the full audit profile and snapshot; each invocation replays the complete EventLedger prerequisite and re-enumerates the saved assignment-reference prefix from its beginning. The ordinal is never used as an unverified directory seek. Only one terminal inventory phase can be selected for a phase-cursor run.
+
+The inventory validates canonical sharded reference paths and content-addressed bytes against the replayed assignment lineage. It does not activate production ingestion, migrate data, or write to `sfra-memory`; use synthetic candidate commits only unless the owner separately authorizes production work.
+
 ### Read-only retained historical B+ index audit
 
 To verify all retained candidate catalogue, EventLedger v2/v3 and facet-lineage root descriptors at one immutable commit, and reconcile their reachable B+ nodes with the physical node inventory:
