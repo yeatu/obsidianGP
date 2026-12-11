@@ -34,7 +34,7 @@ Install the project in an environment where the GitHub credential is provided se
     export GITHUB_TOKEN=...
     obsidiangp-github-gateway
 
-The server uses stdio only. Set GITHUB_GATEWAY_DB to a persistent local SQLite path when multiple local Gateway processes need to share the same single-flight/cache state; otherwise it uses the current user's local application-data directory. Every process uses the same local principal and credential-scope labels. This is a single-user local trust boundary, not client authentication.
+The server uses stdio only. Set GITHUB_GATEWAY_DB to a persistent local SQLite path when multiple local Gateway processes need to share the same single-flight/cache state; otherwise it uses the current user's local application-data directory. Every process uses the same local principal. The credential-scope label is derived inside the process from a one-way digest of the active token, so token rotation separates authorization-dependent cache entries without storing the token in SQLite. This is a single-user local trust boundary, not client authentication.
 
 The MCP surface exposes only the typed read tools listed in ADR-001 and derives resource identity inside GatewayService. It has no arbitrary URL, token, path, credential-scope, or GitHub write argument. The upstream token is read from the server process environment and is never returned to MCP clients.
 
