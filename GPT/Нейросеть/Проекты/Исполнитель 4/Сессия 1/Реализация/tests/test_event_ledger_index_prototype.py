@@ -4345,6 +4345,36 @@ def test_taxonomy_cursor_reserves_a_full_forward_batch_after_replaying_manifest_
         chunk_bytes=chunk_bytes,
     )
 
+    # This low-level helper writes the EventLedger commit only. Bring the
+    # synthetic candidate catalogue pointer forward in a separate atomic test
+    # commit so the public Auditor sees a valid exact-snapshot generation.
+    pair = load_pair_from_atomic_port(port)
+    final_event_sha = pair.ordered.get(pair.event_count - 1)
+    final_event_raw = port.read_file(
+        port.head,
+        event_record_path(final_event_sha),
+    )
+    assert final_event_raw is not None
+    final_event = json.loads(final_event_raw)
+    catalogue = json.loads(
+        port.read_file(port.head, "memory/v1/catalogue/current.json")
+    )
+    catalogue.update({
+        "generation": pair.event_count,
+        "event_head": {
+            "sequence": final_event["sequence"],
+            "event_id": final_event["event_id"],
+            "event_sha256": final_event_sha,
+        },
+        "updated_at": final_event["created_at"],
+    })
+    port.commit_files(
+        {"memory/v1/catalogue/current.json": canonical_json_bytes(catalogue)},
+        expected_head=port.head,
+        message="Synthetic catalogue generation for payload-bearing taxonomy cursor test",
+        branch=MEMORY_BRANCH,
+    )
+
     # Event replay consumes one shared inventory item for the transcript
     # manifest. The taxonomy pass then consumes two of its three files. One
     # aggregate item remains, but the next taxonomy batch requires two.
