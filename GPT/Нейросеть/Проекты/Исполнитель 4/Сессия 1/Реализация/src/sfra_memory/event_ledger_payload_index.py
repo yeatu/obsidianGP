@@ -124,11 +124,14 @@ class EventLedgerPayloadChunkIndex:
         commit_sha: str,
         schema_version: int,
         payload_chunks: PersistentBPlusTree,
+        *,
+        tree_get_budget: Any | None = None,
     ) -> None:
         self._port = port
         self.commit_sha = commit_sha
         self.schema_version = schema_version
         self._payload_chunks = payload_chunks
+        self._tree_get_budget = tree_get_budget
 
     @classmethod
     def from_root_descriptor(
@@ -136,6 +139,8 @@ class EventLedgerPayloadChunkIndex:
         port: Any,
         commit_sha: str,
         root_bytes: bytes,
+        *,
+        tree_get_budget: Any | None = None,
     ) -> "EventLedgerPayloadChunkIndex":
         """Open only the payload-chunk root at one exact commit.
 
@@ -150,7 +155,13 @@ class EventLedgerPayloadChunkIndex:
             value_contract = parse_payload_chunk_root_value_contract(root_bytes)
             if value_contract.schema_version == 2:
                 pair = EventLedgerIndexPair.from_root_descriptor(port, commit_sha, root_bytes)
-                return cls(port, commit_sha, 2, pair.payload_chunks)
+                return cls(
+                    port,
+                    commit_sha,
+                    2,
+                    pair.payload_chunks,
+                    tree_get_budget=tree_get_budget,
+                )
 
             root = json.loads(root_bytes.decode("utf-8", errors="strict"))
             leaf_capacity, fanout = _validate_v3_root_shape(root)
@@ -173,7 +184,13 @@ class EventLedgerPayloadChunkIndex:
                 node_path_sharded=True,
                 read_path_streaming=True,
             )
-            return cls(port, commit_sha, 3, tree)
+            return cls(
+                port,
+                commit_sha,
+                3,
+                tree,
+                tree_get_budget=tree_get_budget,
+            )
         except (
             CatalogueIndexError,
             EventLedgerIndexError,
@@ -268,7 +285,14 @@ class EventLedgerPayloadChunkIndex:
             exact_read = getattr(self._port, "read_file", None)
         if not callable(exact_read):
             raise EventLedgerPayloadIndexError("Git-data port has no exact-path file reader")
-        raw = exact_read(self.commit_sha, descriptor_path)
+        if self._tree_get_budget is None:
+            raw = exact_read(self.commit_sha, descriptor_path)
+        else:
+            raw = exact_read(
+                self.commit_sha,
+                descriptor_path,
+                tree_get_budget=self._tree_get_budget,
+            )
         try:
             location_object = parse_payload_chunk_location_object(
                 raw,
