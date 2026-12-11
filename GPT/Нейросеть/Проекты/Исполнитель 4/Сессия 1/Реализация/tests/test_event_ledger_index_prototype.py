@@ -2694,7 +2694,7 @@ def test_streaming_event_audit_fails_closed_when_catalogue_is_missing() -> None:
 
     with pytest.raises(
         EventLedgerStreamAuditError,
-        match="catalogue object inventory audit failed: candidate v2 catalogue is missing",
+        match="catalogue_objects phase requires a pinned catalogue descriptor and family roots",
     ):
         audit_event_ledger_stream(
             port,
