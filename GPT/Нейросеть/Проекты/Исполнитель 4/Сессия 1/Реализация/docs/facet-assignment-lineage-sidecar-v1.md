@@ -42,9 +42,9 @@ The B+ mapping key for a sequence is a domain-separated SHA-256 rather than an i
 
 ## Preserved v1 semantics
 
-The index primitives do not replace schema/taxonomy validation. The future candidate Store integration must validate the incoming assignment against the exact taxonomy at the event sequence before it appends any mapping.
+The index primitives do not replace schema/taxonomy validation. The candidate `MemoryStore.append_record_v2` integration validates the incoming assignment against the exact current taxonomy snapshot before the EventLedger planner mutates any sidecar mapping. On the first sidecar bootstrap, the Store scans an older no-sidecar event stream pagewise and refuses bootstrap if assignment events already exist without lineage state.
 
-The future review validator must also resolve the predecessor through the assignment-ID root and require:
+The candidate review validator resolves the predecessor through the assignment-ID root and requires:
 - predecessor exists, is `proposed`, and has no review;
 - exact target object, taxonomy reference, facet ID and value are preserved;
 - `actor_type=user`, reviewer equals actor ID, origin is `reviewer`, review outcome equals the state, and reviewed/assignment/event timestamps match;
@@ -71,9 +71,9 @@ A v2 candidate snapshot with no assignment events and no sidecar remains readabl
 
 ## Audit reconciliation plan
 
-The streaming Auditor will verify each assignment event against the sequence root and its reference descriptor. It will resolve the assignment-ID mapping and ensure the first reference points to the same immutable assignment object. For reviewed events, it will resolve the predecessor and successor references and check sequence ordering plus the exact review transition. Cardinality-one events will resolve the representative object at the pinned commit and apply the v1 value-equality rule.
+The candidate streaming Auditor verifies each assignment event against the sequence root and its reference descriptor. It resolves the assignment-ID mapping and checks that the first reference points to the same immutable assignment object. For reviewed events, it resolves the predecessor and successor references and checks sequence ordering plus exact review provenance. Cardinality-one events resolve the representative object at the pinned commit and apply the v1 value-equality rule.
 
-After its event pass, the Auditor will stream each mapping root and reconcile entries with the sequence root using bounded point lookups. The reference descriptor's numeric sequence makes this possible without a process-wide assignment set. Counts must agree with the streamed assignment-event total. An optional streamed directory scan will detect orphan reference files.
+After the event pass, the Auditor streams each mapping root and reconciles entries with the sequence root using bounded point lookups. The reference descriptor's numeric sequence makes this possible without a process-wide assignment set. Counts must agree with the streamed assignment-event total. The opt-in exact-commit orphan scan verifies every reference file digest/path and rejects both unindexed extra files and missing indexed files.
 
 ## Implemented in this change
 
@@ -85,13 +85,15 @@ After its event pass, the Auditor will stream each mapping root and reconcile en
 - A predecessor's second reviewed successor is rejected.
 - Cardinality-one representative lookup and v1-compatible Python value comparison.
 - Exact-commit root open/read and sidecar HEAD build/validation helpers.
-- Synthetic tests for key separation, strict descriptors, append/read-back, duplicate assignment events, ID collision rollback, single-child rollback, cardinality semantics and EventLedger anchor mismatch.
+- Candidate EventLedger planner integration: every commit after sidecar bootstrap refreshes the sidecar HEAD against the exact new EventLedger v2 root/count; first assignment append publishes the sidecar roots, references, catalogue and event objects atomically.
+- Candidate `MemoryStore.append_record_v2` support for facet-assignment proposal/review, exact taxonomy validation, bounded predecessor/cardinality point lookups and pagewise pre-sidecar history refusal.
+- Candidate streaming Auditor replay of assignment schema/taxonomy, proposal/review provenance, predecessor/successor, cardinality-one rules and all four root reconciliations.
+- Opt-in exact-commit orphan reference-file scan.
+- Synthetic tests for key separation, strict descriptors, append/read-back, duplicate assignment events, ID collision rollback, single-child rollback, cardinality semantics, EventLedger anchor mismatch, proposal/review replay, missing sidecar, orphan refs, atomic HEAD refresh and a real `GitHubGitDataPort` fake-HTTP round trip with `_tree_index()` disabled.
 
-## Not implemented in this change
+## Explicit scope boundary
 
-- No `MemoryStore.append_record_v2` assignment writer integration.
-- No EventLedger v2 commit planner integration or automatic sidecar HEAD refresh.
-- No streaming Auditor assignment-event replay or index-root reconciliation.
 - No live `sfra-memory` writes, v1 Store/Auditor changes, production switch, W1/workflow/settings/permission change, or Vault/source/`ГП/` reads.
-
-Those are separate follow-on acceptance steps. Do not interpret the presence of the sidecar primitives as production authorization.
+- The PR remains synthetic-only and draft until exact-HEAD CI and review acceptance.
+- There is no v1 import, adoption or migration. EventLedger v2 remains byte-contract compatible.
+- The sidecar's presence does not authorize taxonomy decisions or a production switch.
