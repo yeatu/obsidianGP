@@ -236,20 +236,24 @@ def test_auditor_preserves_v2_digest_only_flat_path_resolution() -> None:
     assert (COMMIT, flat_path) in port.calls
 
 
-def test_auditor_refuses_v3_orphan_scan_until_physical_location_reconciliation_exists() -> None:
-    with pytest.raises(EventLedgerStreamAuditError, match="v3 payload location directory reconciliation"):
-        _validate_payload_inventory_mode(
-            SimpleNamespace(schema_version=3),
-            scan_orphan_payload_chunks=True,
-        )
+def test_auditor_accepts_supported_v2_and_v3_physical_inventory_modes() -> None:
     _validate_payload_inventory_mode(
         SimpleNamespace(schema_version=2),
         scan_orphan_payload_chunks=True,
     )
     _validate_payload_inventory_mode(
         SimpleNamespace(schema_version=3),
+        scan_orphan_payload_chunks=True,
+    )
+    _validate_payload_inventory_mode(
+        SimpleNamespace(schema_version=3),
         scan_orphan_payload_chunks=False,
     )
+    with pytest.raises(EventLedgerStreamAuditError, match="explicit EventLedger v2 or v3"):
+        _validate_payload_inventory_mode(
+            SimpleNamespace(schema_version=4),
+            scan_orphan_payload_chunks=True,
+        )
 
 
 def test_payload_index_cache_can_be_cleared_between_bounded_audit_pages() -> None:
@@ -489,4 +493,166 @@ def test_public_auditor_replays_v3_chunked_interaction_through_exact_location_ma
     assert expected_chunk_paths <= actual_exact_reads
     assert expected_descriptor_paths <= actual_exact_reads
     assert all(commit_sha == appended.commit_sha for commit_sha, _path in reads)
+
+def test_public_auditor_verifies_v3_chunked_event_and_physical_inventory() -> None:
+    from sfra_memory.event_ledger import audit_event_ledger_stream
+    from sfra_memory.store import MemoryStore
+    from test_store_v3 import _append_args, _candidate_port, _chunked_interaction
+
+    port = _candidate_port()
+    record, chunks = _chunked_interaction()
+    result = MemoryStore(port).append_record_v3(
+        **_append_args("auditor-v3-public-interaction", record, chunks)
+    )
+
+    report = audit_event_ledger_stream(
+        port,
+        result.commit_sha,
+        page_size=1,
+        scan_orphan_payload_chunks=True,
+    )
+
+    assert report.complete is True
+    assert report.commit_sha == result.commit_sha
+    assert report.event_count == 1
+    assert report.payload_chunks_verified == len(chunks)
+    assert report.payload_chunk_file_count == len(chunks)
+    assert report.orphan_payload_chunk_file_count == 0
+
+
+def test_public_auditor_rejects_duplicate_v3_chunk_at_unindexed_flat_location() -> None:
+    from sfra_memory.event_ledger import audit_event_ledger_stream
+    from sfra_memory.store import MemoryStore
+    from test_store_v3 import _append_args, _candidate_port, _chunked_interaction
+
+    port = _candidate_port()
+    record, chunks = _chunked_interaction()
+    result = MemoryStore(port).append_record_v3(
+        **_append_args("auditor-v3-duplicate-location", record, chunks)
+    )
+    snapshot = port.snapshots[result.commit_sha]
+    stored_record = json.loads(snapshot[result.object_path])
+    part = stored_record["transcript_payload"]["parts"][0]
+    sharded_path = part["path"]
+    flat_path = payload_chunk_path(
+        "interactions",
+        part["sha256"],
+        FLAT_SHA256_V1,
+    )
+    duplicate_commit = port.commit_files(
+        {flat_path: snapshot[sharded_path]},
+        expected_head=result.commit_sha,
+        message="Synthetic duplicate v3 chunk at unindexed flat path",
+    )
+
+    with pytest.raises(EventLedgerStreamAuditError, match="unindexed orphan file"):
+        audit_event_ledger_stream(
+            port,
+            duplicate_commit,
+            page_size=1,
+            scan_orphan_payload_chunks=True,
+        )
+
+
+def _synthetic_payload_tree_port(*, extra_tree_children: int = 0):
+    from sfra_memory.github_gitdata import GitHubGitDataPort
+
+    port = GitHubGitDataPort("yeatu/obsidianGP", "synthetic-test-token")
+    trees: dict[str, list[dict[str, object]]] = {}
+    requests: list[str] = []
+    next_tree_id = 1
+
+    def add_tree(entries: list[dict[str, object]]) -> str:
+        nonlocal next_tree_id
+        identity = f"{next_tree_id:040x}"
+        next_tree_id += 1
+        trees[identity] = entries
+        return identity
+
+    def tree_entry(name: str, sha: str) -> dict[str, object]:
+        return {"path": name, "type": "tree", "mode": "040000", "sha": sha}
+
+    shards = []
+    for shard in range(256):
+        suffix = "1" * 62
+        blob_name = suffix + ".bin"
+        blob_sha = f"{shard + 1:040x}"
+        shard_tree = add_tree([{
+            "path": blob_name,
+            "type": "blob",
+            "mode": "100644",
+            "sha": blob_sha,
+            "size": 1,
+        }])
+        shards.append(tree_entry(f"{shard:02x}", shard_tree))
+
+    sha256_tree = add_tree(shards)
+    chunks_entries = [tree_entry("sha256", sha256_tree)]
+    for index in range(extra_tree_children):
+        overflow_tree = add_tree([])
+        chunks_entries.append(tree_entry(f"unexpected-{index:03d}", overflow_tree))
+    chunks_tree = add_tree(chunks_entries)
+
+    interactions_tree = add_tree([tree_entry("chunks", chunks_tree)])
+    v1_tree = add_tree([tree_entry("interactions", interactions_tree)])
+    memory_tree = add_tree([tree_entry("v1", v1_tree)])
+    root_tree = add_tree([tree_entry("memory", memory_tree)])
+
+    def fake_tree_entries(tree_sha: str):
+        cached = port._tree_entry_cache.get(tree_sha)
+        if cached is not None:
+            port._tree_entry_cache.move_to_end(tree_sha)
+            return list(cached[0])
+        requests.append(tree_sha)
+        entries = trees[tree_sha]
+        # Simulate a chunks-directory response too large for the bounded cache.
+        # Prefix resolution therefore has to fetch it again when the walk starts.
+        if tree_sha != chunks_tree:
+            frozen = tuple(entries)
+            port._tree_entry_cache[tree_sha] = (frozen, 1)
+            port._tree_entry_cache_bytes += 1
+        return entries
+
+    port._commit_tree_sha = lambda _commit_sha: root_tree
+    port._tree_entries = fake_tree_entries
+    return port, requests
+
+
+def test_payload_chunk_tree_inventory_stays_within_262_gets_per_namespace() -> None:
+    from sfra_memory.github_gitdata import (
+        MAX_PAYLOAD_CHUNK_TREE_GETS_PER_NAMESPACE,
+    )
+
+    assert MAX_PAYLOAD_CHUNK_TREE_GETS_PER_NAMESPACE == 262
+    port, requests = _synthetic_payload_tree_port()
+
+    entries = list(
+        port.iter_file_entries(
+            COMMIT,
+            "memory/v1/interactions/chunks/",
+        )
+    )
+
+    assert len(entries) == 256
+    assert len(requests) == MAX_PAYLOAD_CHUNK_TREE_GETS_PER_NAMESPACE
+
+
+def test_payload_chunk_tree_inventory_fails_before_the_263rd_get() -> None:
+    from sfra_memory.github_gitdata import (
+        GitDataError,
+        MAX_PAYLOAD_CHUNK_TREE_GETS_PER_NAMESPACE,
+    )
+
+    port, requests = _synthetic_payload_tree_port(extra_tree_children=1)
+
+    with pytest.raises(GitDataError, match="262-GET tree budget"):
+        list(
+            port.iter_file_entries(
+                COMMIT,
+                "memory/v1/interactions/chunks/",
+            )
+        )
+
+    # The budget is checked before issuing a request that would exceed it.
+    assert len(requests) == MAX_PAYLOAD_CHUNK_TREE_GETS_PER_NAMESPACE
 
