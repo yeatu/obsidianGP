@@ -63,6 +63,8 @@ from .facet_assignment_lineage import (
     validate_facet_assignment_lineage_head,
 )
 from .github_gitdata import (
+    MAX_PAYLOAD_CHUNK_NAMESPACE_TREE_GETS,
+    MAX_V3_PAYLOAD_DESCRIPTOR_TREE_GETS,
     MAX_V3_PAYLOAD_PATH_TREE_GETS,
     MEMORY_ROOT,
     _TreeGetBudget,
