@@ -1386,7 +1386,7 @@ def seed_candidate_taxonomy_catalogue(port: AtomicEventLedgerPort) -> tuple[dict
     files["memory/v1/catalogue/current.json"] = canonical_json_bytes({
         "format": "sfra.memory.catalogue.v2",
         "schema_version": 2,
-        "generation": 0,
+        "generation": generation,
         "branch": MEMORY_BRANCH,
         "root": "memory/v1",
         "taxonomy": {
@@ -2526,6 +2526,8 @@ def synthetic_catalogue_object(family: str, number: int) -> bytes:
 def seed_candidate_v2_catalogue(
     port: AtomicEventLedgerPort,
     objects_by_family: dict[str, list[bytes]] | None = None,
+    *,
+    generation: int = 0,
 ) -> str:
     objects_by_family = objects_by_family or {}
     updates: dict[str, bytes] = {}
@@ -2876,7 +2878,7 @@ def test_streaming_event_audit_cursor_binds_exact_snapshot_and_audit_profile() -
 def test_streaming_event_audit_rejects_non_boolean_catalogue_object_scan_flag(scan_flag) -> None:
     port, _root = make_empty_atomic_ledger_port()
 
-    with pytest.raises(EventLedgerStreamAuditError, match="scan options must be booleans"):
+    with pytest.raises(EventLedgerStreamAuditError, match="catalogue object scan flag must be a boolean"):
         audit_event_ledger_stream(
             port,
             port.head,
@@ -2994,12 +2996,13 @@ def test_streaming_event_audit_cursor_profile_binds_catalogue_object_scan_option
 
 def test_streaming_event_audit_runs_catalogue_scan_only_after_resumed_stream_completes() -> None:
     port, _root = make_empty_atomic_ledger_port()
+    for number in range(1, 4):
+        append_synthetic_event(port, number)
     seed_candidate_v2_catalogue(
         port,
         {"knowledge_records": [synthetic_catalogue_object("knowledge_records", 7)]},
+        generation=3,
     )
-    for number in range(1, 4):
-        append_synthetic_event(port, number)
 
     first = audit_event_ledger_stream(
         port,
