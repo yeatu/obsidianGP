@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import hmac
 import json
 import re
+import secrets
 import time
 from collections import OrderedDict
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Iterator, Mapping
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote
@@ -46,6 +48,7 @@ class GitBlobEntry:
     path: str
     blob_sha: str
     size: int | None = None
+    _signature: str = field(default="", repr=False, compare=False)
 
 
 class GitHubGitDataPort:
@@ -69,6 +72,9 @@ class GitHubGitDataPort:
         self._token = token
         self.api_url = api_url.rstrip("/")
         self.timeout = timeout
+        # Entries are short-lived capabilities: only this adapter instance may
+        # dereference the exact commit/path/blob tuple it emitted.
+        self._blob_entry_signing_key = secrets.token_bytes(32)
         self._repo_api = f"/repos/{repository}"
         # Git trees are immutable by commit SHA. Keep a tiny process-local cache so
         # a batch of reads from one snapshot does not refetch the same full tree.
@@ -297,6 +303,20 @@ class GitHubGitDataPort:
                 self._tree_entry_cache_bytes += response_size
         return entries
 
+    def _blob_entry_signature(
+        self,
+        commit_sha: str,
+        path: str,
+        blob_sha: str,
+        size: int | None,
+    ) -> str:
+        identity = json.dumps(
+            [commit_sha, path, blob_sha, size],
+            separators=(",", ":"),
+            ensure_ascii=False,
+        ).encode("utf-8")
+        return hmac.new(self._blob_entry_signing_key, identity, hashlib.sha256).hexdigest()
+
     def iter_file_entries(
         self,
         commit_sha: str,
@@ -374,6 +394,12 @@ class GitHubGitDataPort:
                     path=full_path,
                     blob_sha=blob_sha,
                     size=blob_size,
+                    _signature=self._blob_entry_signature(
+                        commit_sha,
+                        full_path,
+                        blob_sha,
+                        blob_size,
+                    ),
                 )
 
             pending.extend(reversed(child_trees))
@@ -401,6 +427,17 @@ class GitHubGitDataPort:
             type(entry.size) is not int or entry.size < 0 or entry.size > MAX_BLOB_BYTES
         ):
             raise ValueError("entry blob size is invalid")
+        expected_signature = self._blob_entry_signature(
+            entry.commit_sha,
+            entry.path,
+            entry.blob_sha,
+            entry.size,
+        )
+        if not isinstance(entry._signature, str) or not hmac.compare_digest(
+            entry._signature,
+            expected_signature,
+        ):
+            raise ValueError("blob entry descriptor was not issued by this adapter for these exact fields")
 
         blob = self._request("GET", f"{self._repo_api}/git/blobs/{entry.blob_sha}")
         if blob.get("encoding") != "base64" or not isinstance(blob.get("content"), str):
