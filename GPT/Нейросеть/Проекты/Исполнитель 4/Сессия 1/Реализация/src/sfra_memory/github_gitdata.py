@@ -509,6 +509,21 @@ class GitHubGitDataPort:
         for entry in self.iter_file_entries(commit_sha, prefix):
             yield entry.path
 
+    def iter_paths_with_budget(
+        self,
+        commit_sha: str,
+        prefix: str = MEMORY_ROOT,
+        *,
+        tree_get_budget: _TreeGetBudget,
+    ) -> Iterator[str]:
+        """Stream paths while charging a caller-owned aggregate Tree GET budget."""
+        for entry in self.iter_file_entries_with_budget(
+            commit_sha,
+            prefix,
+            tree_get_budget=tree_get_budget,
+        ):
+            yield entry.path
+
     def read_blob_entry(self, entry: GitBlobEntry) -> bytes:
         """Fetch a blob discovered by iter_file_entries without walking its path again.
 
