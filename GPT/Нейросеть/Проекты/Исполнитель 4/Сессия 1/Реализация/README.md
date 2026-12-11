@@ -200,7 +200,7 @@ The candidate `audit-event-ledger` command exposes two distinct untrusted replay
 - `--resume-cursor` continues the event-page prefix.
 - `--phase-resume-cursor` continues one terminal inventory phase after the full exact-commit EventLedger replay.
 
-Do not pass both cursor options together. Phase continuation requires a finite `--max-work-pages` and a positive `--max-phase-items-per-invocation`. Exactly one terminal phase may be selected per run: `--scan-orphan-event-records`, `--scan-orphan-taxonomy-snapshots`, or `--scan-orphan-facet-assignment-references`. Payload-chunk and catalogue-object inventories remain all-or-fail.
+Do not pass both cursor options together. Phase continuation requires a finite `--max-work-pages` and a positive `--max-phase-items-per-invocation`. Exactly one terminal phase may be selected per run: `--scan-orphan-event-records`, `--scan-orphan-taxonomy-snapshots`, `--scan-orphan-facet-assignment-references`, or `--scan-catalogue-objects`. Payload-chunk inventory remains all-or-fail. Catalogue-object continuation replays every previously verified object from the same exact commit, validates that prefix again, and leaves catalogue-object phase counters unset until the full inventory is reconciled.
 
 Example for the assignment-reference inventory:
 
@@ -231,7 +231,7 @@ GITHUB_TOKEN=... python -m sfra_memory.cli audit-event-ledger \
 
 A phase cursor is an ordinal replay target, not proof of prior verification and not a seek offset. Every invocation replays the complete pinned EventLedger and re-enumerates the saved terminal directory prefix. Partial reports leave that phase's orphan count unset until the full directory has been checked. The CLI does not resolve branch heads; use only an approved candidate commit SHA from `main`, never the authoritative `sfra-memory` branch without separate owner authorization.
 
-For network-backed adapters, all three supported terminal path inventories enumerate immutable Git tree entries with the same invocation-owned Tree GET budget used by the audit. Assignment-reference inventory also hydrates each file through its exact blob entry and checks its content digest. Event-record and taxonomy-snapshot inventories reconcile immutable paths without a second path lookup. The path-only compatibility fallback is restricted to local synthetic/legacy adapters.
+For network-backed adapters, all four supported terminal inventories enumerate immutable Git tree entries with the same invocation-owned Tree GET budget used by the audit. Assignment-reference and catalogue-object inventories also hydrate each file through its exact immutable blob entry and validate its content digest. Event-record and taxonomy-snapshot inventories reconcile immutable paths without a second path lookup. The path-only compatibility fallback is restricted to local synthetic/legacy adapters.
 
 ## Run tests
 
