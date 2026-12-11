@@ -1280,6 +1280,7 @@ def _verify_event_payload_chunks(
     read_file,
     payload_index: Any,
     consume_inventory_item: Any | None = None,
+    namespace_tree_get_budgets: Mapping[str, Any] | None = None,
 ) -> int:
     """Verify versioned chunk manifests against the exact v2/v3 payload map.
 
@@ -1334,8 +1335,17 @@ def _verify_event_payload_chunks(
             # Repeated references therefore consume the same invocation cap as
             # physical descriptor/chunk inventory and cannot amplify reads.
             consume_inventory_item("event payload manifest parts")
+        namespace_tree_get_budget = (
+            None
+            if namespace_tree_get_budgets is None
+            else namespace_tree_get_budgets.get(namespace)
+        )
         try:
-            location = payload_index.resolve(namespace, part.sha256)
+            location = payload_index.resolve(
+                namespace,
+                part.sha256,
+                tree_get_budget=namespace_tree_get_budget,
+            )
         except ValueError as exc:
             raise EventLedgerStreamAuditError(
                 f"payload chunk location index or descriptor is invalid: {exc}"
@@ -1607,6 +1617,7 @@ def audit_event_ledger_stream(
 
     from .github_gitdata import (
         GitTreeRequestBudget,
+        MAX_PAYLOAD_CHUNK_NAMESPACE_TREE_GETS,
         MAX_V3_PAYLOAD_AUDIT_TREE_GETS,
     )
 
@@ -1723,6 +1734,20 @@ def audit_event_ledger_stream(
         if payload_root_contract.schema_version == 3
         else None
     )
+    # Exact-path descriptor resolution and manifest-part reads are separate
+    # namespace workloads. Each namespace gets its own 262-attempt child, while
+    # every attempt still consumes the same invocation-wide parent budget.
+    payload_namespace_tree_get_budgets = (
+        {
+            namespace: payload_tree_get_budget.child(
+                MAX_PAYLOAD_CHUNK_NAMESPACE_TREE_GETS,
+                purpose=f"{namespace} event manifest/descriptor exact-path reads",
+            )
+            for namespace in ("interactions", "artifacts")
+        }
+        if payload_tree_get_budget is not None
+        else {}
+    )
     pair, payload_index = _open_event_ledger_audit_indexes(
         port,
         commit_sha,
@@ -1763,11 +1788,16 @@ def audit_event_ledger_stream(
             raise EventLedgerStreamAuditError(
                 "bounded v3 payload auditing requires read_file_streaming_with_budget()"
             )
+        active_budget = payload_tree_get_budget
+        for namespace in ("interactions", "artifacts"):
+            if path.startswith(f"memory/v1/{namespace}/chunks/"):
+                active_budget = payload_namespace_tree_get_budgets[namespace]
+                break
         try:
             return bounded_reader(
                 pinned_commit,
                 path,
-                tree_get_budget=payload_tree_get_budget,
+                tree_get_budget=active_budget,
             )
         except Exception as exc:
             raise EventLedgerStreamAuditError(
@@ -2483,6 +2513,7 @@ def audit_event_ledger_stream(
                     read_file=read_payload_file,
                     payload_index=payload_index,
                     consume_inventory_item=consume_inventory_item,
+                    namespace_tree_get_budgets=payload_namespace_tree_get_budgets,
                 )
 
                 if record_kind == "computation_artifact":
