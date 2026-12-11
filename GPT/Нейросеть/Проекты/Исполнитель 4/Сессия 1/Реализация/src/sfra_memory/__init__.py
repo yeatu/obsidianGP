@@ -30,6 +30,14 @@ from .payload_chunks import (
     payload_chunk_path,
     validate_payload_chunk_path,
 )
+from .payload_chunk_manifest import (
+    PAYLOAD_CHUNK_MANIFEST_V2_FORMAT,
+    PayloadChunkManifest,
+    PayloadChunkManifestError,
+    PayloadChunkManifestPart,
+    build_payload_chunk_manifest_v2,
+    parse_payload_chunk_manifest,
+)
 
 __all__ = [
     "AppendResult",
@@ -62,6 +70,12 @@ __all__ = [
     "parse_payload_chunk_location_value",
     "payload_chunk_path",
     "validate_payload_chunk_path",
+    "PAYLOAD_CHUNK_MANIFEST_V2_FORMAT",
+    "PayloadChunkManifest",
+    "PayloadChunkManifestError",
+    "PayloadChunkManifestPart",
+    "build_payload_chunk_manifest_v2",
+    "parse_payload_chunk_manifest",
     "MemoryWriteRequestError",
     "process_write_request",
     "canonical_json_bytes",
