@@ -11,7 +11,7 @@ from __future__ import annotations
 import json
 from collections.abc import Iterator
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Callable
 
 from .catalogue_index import (
     CatalogueIndexError,
@@ -129,6 +129,10 @@ class EventLedgerPayloadChunkIndex:
         self.commit_sha = commit_sha
         self.schema_version = schema_version
         self._payload_chunks = payload_chunks
+        self._location_resolver: Callable[
+            [str, str],
+            ResolvedPayloadChunkLocation | None,
+        ] | None = None
 
     @classmethod
     def from_root_descriptor(
@@ -230,8 +234,26 @@ class EventLedgerPayloadChunkIndex:
                 f"EventLedger v3 payload-reference iteration failed: {exc}"
             ) from exc
 
+    def set_location_resolver(
+        self,
+        resolver: Callable[[str, str], ResolvedPayloadChunkLocation | None],
+    ) -> None:
+        """Install an exact-commit, externally staged descriptor lookup.
+
+        The Auditor uses this only after streaming the complete v3 descriptor
+        directory and reconciling it with iter_location_references(). It avoids
+        resolving each descriptor path independently through Git Trees.
+        """
+        if self.schema_version != 3 or not callable(resolver):
+            raise EventLedgerPayloadIndexError(
+                "a staged location resolver requires a callable and an EventLedger v3 map"
+            )
+        self._location_resolver = resolver
+
     def resolve(self, namespace: str, digest: str) -> ResolvedPayloadChunkLocation | None:
         """Resolve a namespace-qualified chunk digest to one exact canonical path."""
+        if self.schema_version == 3 and self._location_resolver is not None:
+            return self._location_resolver(namespace, digest)
         try:
             key = payload_chunk_key(namespace, digest)
             value = self._payload_chunks.get(key)
