@@ -62,7 +62,7 @@ from .facet_assignment_lineage import (
     validate_cardinality_one_assignment,
     validate_facet_assignment_lineage_head,
 )
-from .github_gitdata import MEMORY_ROOT
+from .github_gitdata import GitDataError, MEMORY_ROOT
 from .payload_chunk_manifest import (
     PayloadChunkManifestError,
     parse_payload_chunk_manifest,
@@ -1461,6 +1461,7 @@ def _open_event_ledger_audit_indexes(
         CatalogueIndexError,
         EventLedgerIndexError,
         EventLedgerPayloadIndexError,
+        GitDataError,
         UnicodeDecodeError,
         json.JSONDecodeError,
         RecursionError,
@@ -1585,11 +1586,49 @@ def audit_event_ledger_stream(
         raise EventLedgerStreamAuditError(f"invalid event-ledger audit profile: {exc}") from exc
     audit_profile_sha256 = audit_profile.sha256
 
+    from .event_ledger_payload_contract import parse_payload_chunk_root_value_contract
+    from .github_gitdata import (
+        GitHubGitDataPort,
+        GitTreeRequestBudget,
+        MAX_V3_PAYLOAD_AUDIT_TREE_GETS,
+    )
+
     read_exact_file = getattr(port, "read_file_streaming", None)
     if not callable(read_exact_file):
         read_exact_file = port.read_file
+    budgeted_reader = getattr(port, "read_file_streaming_with_budget", None)
+    network_backed = (
+        isinstance(port, GitHubGitDataPort)
+        or getattr(port, "network_backed", False) is True
+        or getattr(port, "is_network_backed", False) is True
+    )
+    if network_backed and not callable(budgeted_reader):
+        raise EventLedgerStreamAuditError(
+            "network-backed EventLedger auditing requires read_file_streaming_with_budget()"
+        )
 
-    head_bytes = read_exact_file(commit_sha, EVENT_LEDGER_HEAD_PATH)
+    # Start the invocation-wide v3 Tree GET budget before the first exact-path
+    # read. HEAD and root descriptor reads can each walk several uncached trees.
+    bootstrap_tree_get_budget = GitTreeRequestBudget(
+        MAX_V3_PAYLOAD_AUDIT_TREE_GETS,
+        purpose="EventLedger v3 payload audit",
+    )
+
+    def read_bootstrap_file(pinned_commit: str, path: str) -> bytes | None:
+        try:
+            if callable(budgeted_reader):
+                return budgeted_reader(
+                    pinned_commit,
+                    path,
+                    tree_get_budget=bootstrap_tree_get_budget,
+                )
+            return read_exact_file(pinned_commit, path)
+        except Exception as exc:
+            raise EventLedgerStreamAuditError(
+                f"exact-commit EventLedger bootstrap read failed: {exc}"
+            ) from exc
+
+    head_bytes = read_bootstrap_file(commit_sha, EVENT_LEDGER_HEAD_PATH)
     if head_bytes is None:
         raise EventLedgerStreamAuditError("candidate v2 event-ledger HEAD is missing")
     if len(head_bytes) > MAX_BLOB_BYTES:
@@ -1656,7 +1695,7 @@ def audit_event_ledger_stream(
             "replay continuation cannot complete under this profile"
         )
 
-    root_bytes = read_exact_file(commit_sha, head["root_path"])
+    root_bytes = read_bootstrap_file(commit_sha, head["root_path"])
     if root_bytes is None:
         raise EventLedgerStreamAuditError("candidate EventLedger root descriptor is missing")
     if len(root_bytes) > MAX_BLOB_BYTES:
@@ -1664,23 +1703,20 @@ def audit_event_ledger_stream(
     if content_digest(root_bytes) != head["root_sha256"]:
         raise EventLedgerStreamAuditError("candidate EventLedger root digest does not match HEAD")
 
-    from .event_ledger_payload_contract import parse_payload_chunk_root_value_contract
-    from .github_gitdata import (
-        GitTreeRequestBudget,
-        MAX_V3_PAYLOAD_AUDIT_TREE_GETS,
-    )
-
     try:
         payload_root_contract = parse_payload_chunk_root_value_contract(root_bytes)
     except ValueError as exc:
         raise EventLedgerStreamAuditError(
             f"event-ledger payload root contract is invalid: {exc}"
         ) from exc
-    payload_tree_get_budget = (
-        GitTreeRequestBudget(
-            MAX_V3_PAYLOAD_AUDIT_TREE_GETS,
-            purpose="EventLedger v3 payload audit",
+    if payload_root_contract.schema_version == 3 and not callable(budgeted_reader):
+        raise EventLedgerStreamAuditError(
+            "v3 EventLedger auditing requires budget-aware exact-commit reads"
         )
+    # Preserve legacy v2 adapter compatibility, but carry the bootstrap budget
+    # forward unchanged for v3 so all phases share one invocation counter.
+    payload_tree_get_budget = (
+        bootstrap_tree_get_budget
         if payload_root_contract.schema_version == 3
         else None
     )
