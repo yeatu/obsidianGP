@@ -390,6 +390,7 @@ def test_inventory_budget_callback_runs_before_exact_blob_hydration() -> None:
             PINNED_COMMIT,
             page_size=2,
             consume_inventory_item=consume_inventory_item,
+            preflight_total_items=lambda _count: None,
         )
 
     assert consumed == ["catalogue objects", "catalogue objects"]
@@ -599,4 +600,33 @@ def test_audit_catalogue_objects_rejects_partial_blob_entry_capability_before_re
         audit_catalogue_object_files(port, PINNED_COMMIT)
 
     assert port.reads == []
+
+
+def test_catalogue_object_audit_preflights_full_indexed_count_before_directory_scan() -> None:
+    source = populated_fixture()
+    port = BlobEntryFixturePort(source.files)
+    observed_counts: list[int] = []
+
+    def reject_full_inventory(item_count: int) -> None:
+        observed_counts.append(item_count)
+        raise CatalogueObjectAuditError(
+            "catalogue object inventory cannot complete under the shared item budget"
+        )
+
+    with pytest.raises(
+        CatalogueObjectAuditError,
+        match="cannot complete under the shared item budget",
+    ):
+        audit_catalogue_object_files(
+            port,
+            PINNED_COMMIT,
+            consume_inventory_item=lambda _phase: None,
+            preflight_total_items=reject_full_inventory,
+        )
+
+    # The four exact root counts are known, but the physical object directory
+    # must not be opened once the complete replay cost is known to exceed budget.
+    assert observed_counts == [8]
+    assert port.entry_paths == []
+    assert port.blob_reads == []
 
