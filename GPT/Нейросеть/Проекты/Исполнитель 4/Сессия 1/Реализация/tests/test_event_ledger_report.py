@@ -82,8 +82,11 @@ def _catalogue_files() -> tuple[dict[str, bytes], str, dict[str, str]]:
 
     catalogue_bytes = canonical_json_bytes(
         {
+            "branch": "sfra-memory",
             "catalogue_indexes": indexes,
             "format": "sfra.memory.catalogue.v2",
+            "generation": EVENT_COUNT,
+            "root": "memory/v1",
             "schema_version": 2,
         }
     )
