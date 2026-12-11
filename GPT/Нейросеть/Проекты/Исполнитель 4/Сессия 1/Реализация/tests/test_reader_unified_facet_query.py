@@ -422,3 +422,13 @@ def test_newest_candidate_sort_compares_timezone_offsets_as_absolute_time():
     selected = reader_module._sort_candidates_newest([earlier_utc, later_utc])
 
     assert [item["object_sha256"][-1] for item in selected] == ["b", "a"]
+
+@pytest.mark.parametrize(
+    "created_at",
+    ["not-an-iso-timestamp", "2026-12-09T12:00:00"],
+)
+def test_newest_candidate_sort_rejects_invalid_or_timezone_naive_timestamps(created_at: str) -> None:
+    malformed = _knowledge_item(created_at, "a")
+
+    with pytest.raises(MemoryReadError, match="created_at") :
+        reader_module._sort_candidates_newest([malformed])
