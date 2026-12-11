@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from typing import Iterator
 
 import pytest
@@ -144,10 +145,23 @@ def add_event_ledger_v3_root(
         )
 
     for tree in (pair.ordered, pair.event_ids, pair.event_digests, pair.payload_chunks):
-        for digest, raw in tree.created_nodes.items():
+        # Insert-based updates can leave superseded immutable nodes in the
+        # in-memory created-node cache. Retain only the current root's reachable
+        # graph so this physical inventory models a valid persisted snapshot.
+        pending = [tree.root.sha256]
+        seen: set[str] = set()
+        while pending:
+            digest = pending.pop()
+            if digest in seen:
+                continue
+            seen.add(digest)
+            raw = tree.nodes[digest]
             files[event_ledger_root_node_path(digest)] = raw
+            node = json.loads(raw)
+            if node.get("leaf") is False:
+                pending.extend(child["sha256"] for child in node["children"])
 
-    root = __import__("json").loads(v2_root_bytes)
+    root = json.loads(v2_root_bytes)
     root["format"] = EVENT_LEDGER_V3_FORMAT
     root["schema_version"] = 3
     root["payload_chunk_value"] = PAYLOAD_CHUNK_LOCATION_REF_VALUE_V1
