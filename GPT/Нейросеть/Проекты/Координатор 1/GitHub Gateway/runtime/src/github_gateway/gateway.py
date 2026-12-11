@@ -1229,13 +1229,63 @@ class GatewayService:
 
         return now + max(60.0, self.secondary_backoff_base_seconds)
 
+    async def _sleep_with_heartbeat(
+        self, *, fingerprint: str, owner_token: str, delay: float
+    ) -> None:
+        """Keep the single-flight lease alive while an owner waits between retries."""
+        if delay <= 0:
+            return
+
+        stop = asyncio.Event()
+        lease_lost = asyncio.Event()
+
+        async def heartbeat() -> None:
+            while True:
+                try:
+                    await asyncio.wait_for(stop.wait(), timeout=self.heartbeat_interval)
+                    return
+                except asyncio.TimeoutError:
+                    try:
+                        now = self.clock()
+                        renewed = await self._db(
+                            "renew_lease", fingerprint, owner_token, now, now + self.lease_ttl
+                        )
+                    except Exception:
+                        lease_lost.set()
+                        return
+                    if not renewed:
+                        lease_lost.set()
+                        return
+
+        sleep_task = asyncio.create_task(asyncio.sleep(delay))
+        heartbeat_task = asyncio.create_task(heartbeat())
+        lost_task = asyncio.create_task(lease_lost.wait())
+        try:
+            done, _ = await asyncio.wait(
+                {sleep_task, lost_task}, return_when=asyncio.FIRST_COMPLETED
+            )
+            if lost_task in done and lease_lost.is_set():
+                raise LeaseLost("Gateway lease was lost during transient retry backoff")
+            await sleep_task
+            if lease_lost.is_set():
+                raise LeaseLost("Gateway lease was lost during transient retry backoff")
+        finally:
+            stop.set()
+            for task in (heartbeat_task, lost_task):
+                task.cancel()
+            await asyncio.gather(heartbeat_task, lost_task, return_exceptions=True)
+            if not sleep_task.done():
+                sleep_task.cancel()
+                await asyncio.gather(sleep_task, return_exceptions=True)
+
     def _transient_retry_delay(self, attempt_index: int) -> float:
         base = min(
             self.backoff_base_seconds * (2 ** max(0, attempt_index)),
             self.backoff_cap_seconds,
         )
         jitter = min(1.0, max(0.0, float(self.random_source())))
-        return base * (0.5 + jitter)
+        # Apply jitter before the final cap: configured cap means the maximum delay.
+        return min(self.backoff_cap_seconds, base * (0.5 + jitter))
 
     @staticmethod
     def _is_rate_limit(response: HttpResponse) -> bool:
@@ -1317,7 +1367,11 @@ class GatewayService:
                         raise GatewayTimeout(
                             "Gateway owner deadline leaves no time for another upstream attempt"
                         ) from exc
-                    await asyncio.sleep(delay)
+                    await self._sleep_with_heartbeat(
+                        fingerprint=fingerprint,
+                        owner_token=owner_token,
+                        delay=delay,
+                    )
                     continue
 
                 now = self.clock()
@@ -1373,7 +1427,11 @@ class GatewayService:
                             message="GitHub returned a transient server error before the Gateway deadline",
                             upstream_request_id=request_id,
                         )
-                    await asyncio.sleep(delay)
+                    await self._sleep_with_heartbeat(
+                        fingerprint=fingerprint,
+                        owner_token=owner_token,
+                        delay=delay,
+                    )
                     continue
 
                 if response.status_code == 304:
