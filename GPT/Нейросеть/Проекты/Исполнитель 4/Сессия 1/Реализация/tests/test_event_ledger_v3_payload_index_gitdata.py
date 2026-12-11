@@ -528,7 +528,7 @@ def test_multinode_v3_payload_map_reads_obey_their_separate_tree_get_budget(
     monkeypatch.setattr(port, "read_file_streaming_with_budget", cold_cache_read)
     with pytest.raises(
         GitDataError,
-        match="synthetic B+ payload-map node reads exceeded its 10-request",
+        match=r"synthetic B\+ payload-map node reads exceeded its 10-request",
     ):
         list(index.iter_location_references())
 
