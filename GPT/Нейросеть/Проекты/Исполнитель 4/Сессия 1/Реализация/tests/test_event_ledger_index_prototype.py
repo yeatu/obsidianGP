@@ -3813,6 +3813,13 @@ def test_streaming_audit_uses_exact_commit_blob_entries_for_chunk_inventory() ->
     ]
     assert len(port.exact_read_tree_budgets) > 0
     shared_tree_budget = port.exact_read_tree_budgets[0]
+    chunk_budgeted_reads = [
+        (path, budget)
+        for commit, path, budget in port.exact_read_calls
+        if commit == exact_head and path == flat_path
+    ]
+    assert len(chunk_budgeted_reads) == 1
+    chunk_budget = chunk_budgeted_reads[0][1]
     assert all(
         budget is shared_tree_budget
         or (
@@ -3847,13 +3854,6 @@ def test_streaming_audit_uses_exact_commit_blob_entries_for_chunk_inventory() ->
     # namespace child of the invocation-wide budget, not the unmetered v2
     # compatibility reader. This catches regressions hidden by the bootstrap
     # reads above, which already use the invocation parent.
-    chunk_budgeted_reads = [
-        (path, budget)
-        for commit, path, budget in port.exact_read_calls
-        if commit == exact_head and path == flat_path
-    ]
-    assert len(chunk_budgeted_reads) == 1
-    chunk_budget = chunk_budgeted_reads[0][1]
     assert chunk_budget is not shared_tree_budget
     assert chunk_budget.parent is shared_tree_budget
     assert chunk_budget.limit == MAX_PAYLOAD_CHUNK_NAMESPACE_TREE_GETS
