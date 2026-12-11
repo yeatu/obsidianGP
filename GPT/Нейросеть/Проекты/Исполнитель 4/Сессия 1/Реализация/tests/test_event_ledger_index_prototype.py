@@ -382,13 +382,20 @@ def test_event_ledger_ordered_index_bulk_loads_one_million_synthetic_references(
     # Walk all one million entries as a stream. This proves full ordered
     # coverage without materializing the output or retaining an O(N) result.
     scanned = 0
-    for sequence, digest_value in index.iter_items():
+    for sequence, digest_value in index.iter_items(clear_cache_after_node=True):
         assert sequence == scanned
         assert digest_value.startswith("sha256:")
         if sequence in {0, 500_000, event_count - 1}:
             assert digest_value == event_sha(sequence + 1)
+        # Cache clearing occurs before the leaf batch is yielded. The current
+        # bounded leaf tuple is the only retained entry batch; no node cache
+        # accumulates as the million-entry traversal advances.
+        assert not index.nodes
+        assert not index.refs
         scanned += 1
     assert scanned == event_count
+    assert not index.nodes
+    assert not index.refs
 
 
 def test_unpersisted_event_ledger_draft_cannot_issue_or_serve_persisted_cursors() -> None:
