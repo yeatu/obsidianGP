@@ -445,7 +445,11 @@ def test_auditor_verifies_v3_artifact_namespace_and_payload_bytes() -> None:
     )
     artifact_path_budget = invocation_budget.child(
         262,
-        purpose="artifacts event manifest/descriptor exact-path reads",
+        purpose="artifacts manifest chunk reads and physical inventory",
+    )
+    descriptor_path_budget = invocation_budget.child(
+        263,
+        purpose="v3 descriptor exact-path reads and directory inventory",
     )
     pair, payload_index = _open_event_ledger_audit_indexes(
         port,
@@ -471,6 +475,7 @@ def test_auditor_verifies_v3_artifact_namespace_and_payload_bytes() -> None:
         read_file=read_artifact_file,
         payload_index=payload_index,
         namespace_tree_get_budgets={"artifacts": artifact_path_budget},
+        descriptor_tree_get_budget=descriptor_path_budget,
     )
 
     assert pair.event_count == 1
@@ -488,9 +493,16 @@ def test_auditor_verifies_v3_artifact_namespace_and_payload_bytes() -> None:
         path for commit_sha, path in port.calls if commit_sha == COMMIT
     } >= expected_exact_paths
     assert len(exact_reads) == len(parts)
-    assert artifact_path_budget.used == len(parts) * 2
+    assert artifact_path_budget.used == len(parts)
     assert artifact_path_budget.parent is invocation_budget
-    assert invocation_budget.used == parent_used_before_payload + artifact_path_budget.used
+    assert descriptor_path_budget.used == len(parts)
+    assert descriptor_path_budget.parent is invocation_budget
+    assert descriptor_path_budget.limit == 263
+    assert invocation_budget.used == (
+        parent_used_before_payload
+        + artifact_path_budget.used
+        + descriptor_path_budget.used
+    )
 
 def test_public_auditor_replays_v3_chunked_interaction_through_exact_location_map():
     from sfra_memory.event_ledger import audit_event_ledger_stream
