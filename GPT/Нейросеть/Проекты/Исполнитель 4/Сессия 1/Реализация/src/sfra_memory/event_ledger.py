@@ -3282,10 +3282,21 @@ def audit_event_ledger_stream(
     facet_assignment_reference_file_count: int | None = None
     orphan_facet_assignment_reference_count: int | None = None
     if scan_orphan_facet_assignment_references:
-        iter_paths = getattr(port, "iter_paths", None)
-        if not callable(iter_paths):
+        entry_iterator = getattr(port, "iter_file_entries", None)
+        blob_reader = getattr(port, "read_blob_entry", None)
+        has_entry_iterator = callable(entry_iterator)
+        has_blob_reader = callable(blob_reader)
+        if has_entry_iterator != has_blob_reader:
             raise EventLedgerStreamAuditError(
-                "orphan facet-assignment reference scan requires exact-commit iter_paths()"
+                "facet-assignment reference scan requires iter_file_entries() and "
+                "read_blob_entry() together"
+            )
+        use_blob_entries = has_entry_iterator and has_blob_reader
+        iter_paths = getattr(port, "iter_paths", None)
+        if not use_blob_entries and not callable(iter_paths):
+            raise EventLedgerStreamAuditError(
+                "orphan facet-assignment reference scan requires exact-commit "
+                "iter_file_entries()/read_blob_entry() or iter_paths() support"
             )
         facet_assignment_reference_file_count = 0
         orphan_facet_assignment_reference_count = 0
@@ -3297,15 +3308,55 @@ def audit_event_ledger_stream(
             else terminal_phase_cursor.phase_position
         )
         phase_new_items = 0
-        phase_iterator = iter(
-            iter_paths(commit_sha, FACET_ASSIGNMENT_LINEAGE_REF_PATH_PREFIX)
-        )
+        if use_blob_entries:
+            # For v3 this is the same invocation-wide budget already charged
+            # for HEAD/root, payload-map nodes and manifest descriptor reads.
+            # V2 uses that same invocation-owned budget for this physical walk.
+            assignment_reference_tree_get_budget = (
+                payload_tree_get_budget or bootstrap_tree_get_budget
+            )
+            phase_iterator = iter(
+                entry_iterator(
+                    commit_sha,
+                    FACET_ASSIGNMENT_LINEAGE_REF_PATH_PREFIX,
+                    tree_get_budget=assignment_reference_tree_get_budget,
+                )
+            )
+        else:
+            # Compatibility for synthetic/legacy ports with neither half of
+            # the immutable blob-entry API. Never use this when a partial pair
+            # is exposed, because that would silently discard blob identity.
+            phase_iterator = iter(
+                iter_paths(commit_sha, FACET_ASSIGNMENT_LINEAGE_REF_PATH_PREFIX)
+            )
         try:
             while True:
                 try:
-                    reference_path = next(phase_iterator)
+                    inventory_item = next(phase_iterator)
                 except StopIteration:
                     break
+                entry = inventory_item if use_blob_entries else None
+                reference_path = (
+                    getattr(entry, "path", None)
+                    if use_blob_entries
+                    else inventory_item
+                )
+                if use_blob_entries:
+                    declared_size = getattr(entry, "size", None)
+                    if (
+                        getattr(entry, "commit_sha", None) != commit_sha
+                        or not isinstance(reference_path, str)
+                        or (
+                            declared_size is not None
+                            and (
+                                type(declared_size) is not int
+                                or not 1 <= declared_size <= MAX_BLOB_BYTES
+                            )
+                        )
+                    ):
+                        raise EventLedgerStreamAuditError(
+                            "facet-assignment blob entry is invalid or not pinned to the audited commit"
+                        )
                 if (
                     not isinstance(reference_path, str)
                     or not reference_path.startswith(FACET_ASSIGNMENT_LINEAGE_REF_PATH_PREFIX)
@@ -3321,7 +3372,27 @@ def audit_event_ledger_stream(
                     )
                 consume_inventory_item("facet-assignment references")
                 digest = "sha256:" + match.group(1) + match.group(2)
-                raw_reference = read_exact_file(commit_sha, reference_path)
+                if use_blob_entries:
+                    try:
+                        raw_reference = blob_reader(entry)
+                    except Exception as exc:
+                        raise EventLedgerStreamAuditError(
+                            "facet-assignment reference blob entry could not be read"
+                        ) from exc
+                    if (
+                        not isinstance(raw_reference, bytes)
+                        or not raw_reference
+                        or len(raw_reference) > MAX_BLOB_BYTES
+                        or (
+                            declared_size is not None
+                            and len(raw_reference) != declared_size
+                        )
+                    ):
+                        raise EventLedgerStreamAuditError(
+                            "facet-assignment reference blob bytes do not match their exact tree entry"
+                        )
+                else:
+                    raw_reference = read_exact_file(commit_sha, reference_path)
                 if (
                     raw_reference is None
                     or len(raw_reference) > MAX_BLOB_BYTES
