@@ -5246,3 +5246,112 @@ def test_assignment_reference_terminal_cursor_reserves_full_next_batch_after_man
             max_phase_items_per_invocation=1,
         )
 
+
+
+def test_streaming_event_audit_resumes_catalogue_objects_from_exact_prefix() -> None:
+    port, _root = make_empty_atomic_ledger_port()
+    seed_candidate_v2_catalogue(
+        port,
+        {
+            "knowledge_records": [
+                synthetic_catalogue_object("knowledge_records", number)
+                for number in range(1, 4)
+            ],
+        },
+    )
+    common = {
+        "page_size": 1,
+        "max_work_pages": 1,
+        "max_items_per_invocation": 20,
+        "max_phase_items_per_invocation": 1,
+        "scan_catalogue_objects": True,
+    }
+
+    first = audit_event_ledger_stream(port, port.head, **common)
+    assert first.complete is False
+    assert first.resume_phase == "catalogue_objects"
+    assert first.verified_phase_items == 1
+    assert first.catalogue_object_files_verified is None
+    assert first.catalogue_object_bytes_verified is None
+    assert first.next_cursor is not None
+    assert first.audit_report is not None
+    assert first.audit_report["completion_status"] == "partial"
+    assert first.audit_report["phase_coverage"]["completed"] == [
+        "events",
+        "index_reconciliation",
+        "catalogue_taxonomy_reconciliation",
+    ]
+    assert first.audit_report["phase_counters"]["catalogue_objects"] is None
+
+    second = audit_event_ledger_stream(
+        port,
+        port.head,
+        **common,
+        phase_resume_cursor=first.next_cursor,
+    )
+    assert second.complete is False
+    assert second.resume_phase == "catalogue_objects"
+    assert second.verified_phase_items == 2
+    assert second.catalogue_object_files_verified is None
+    assert second.next_cursor is not None
+
+    final = audit_event_ledger_stream(
+        port,
+        port.head,
+        **common,
+        phase_resume_cursor=second.next_cursor,
+    )
+    assert final.complete is True
+    assert final.resume_phase is None
+    assert final.verified_phase_items is None
+    assert final.next_cursor is None
+    assert final.catalogue_object_files_verified == 3
+    assert final.catalogue_object_bytes_verified > 0
+    assert dict(final.catalogue_object_family_counts)["knowledge_records"] == 3
+    assert final.audit_report is not None
+    assert final.audit_report["completion_status"] == "complete"
+    assert "catalogue_objects" in final.audit_report["phase_coverage"]["completed"]
+    assert final.audit_report["phase_counters"]["catalogue_objects"]["object_file_count"] == 3
+
+
+def test_streaming_event_audit_rejects_catalogue_object_cursor_without_next_batch_budget() -> None:
+    port, _root = make_empty_atomic_ledger_port()
+    seed_candidate_v2_catalogue(
+        port,
+        {
+            "knowledge_records": [
+                synthetic_catalogue_object("knowledge_records", number)
+                for number in range(1, 4)
+            ],
+        },
+    )
+    common = {
+        "page_size": 1,
+        "max_work_pages": 1,
+        "max_items_per_invocation": 2,
+        "max_phase_items_per_invocation": 1,
+        "scan_catalogue_objects": True,
+    }
+
+    first = audit_event_ledger_stream(port, port.head, **common)
+    assert first.complete is False
+    assert first.next_cursor is not None
+
+    with pytest.raises(
+        EventLedgerStreamAuditError,
+        match="catalogue object inventory audit failed: catalogue object phase cannot reserve",
+    ):
+        audit_event_ledger_stream(
+            port,
+            port.head,
+            **common,
+            phase_resume_cursor=first.next_cursor,
+        )
+
+    # The second invocation replays the saved first object and hydrates one
+    # new object; it rejects the continuation before reading a third blob.
+    hydrated_objects = [
+        path for _commit, path in port.read_calls
+        if path.startswith(OBJECT_DIRECTORY_PREFIX)
+    ]
+    assert len(hydrated_objects) == 3
