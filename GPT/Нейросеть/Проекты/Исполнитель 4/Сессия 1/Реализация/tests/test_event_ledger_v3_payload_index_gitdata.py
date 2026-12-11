@@ -195,6 +195,15 @@ def test_v3_payload_index_reads_nodes_and_location_blobs_through_real_exact_comm
         COMMIT_SHA,
         root_bytes,
     )
+    map_node_budget = _TreeGetBudget(
+        limit=128,
+        purpose="synthetic v3 payload B+ map-node traversal",
+    )
+    descriptor_path_budget = _TreeGetBudget(
+        limit=MAX_V3_PAYLOAD_DESCRIPTOR_TREE_GETS,
+        purpose="synthetic v3 payload descriptor path reads",
+    )
+    index.set_tree_get_budget(map_node_budget)
 
     expected = [
         ("interactions", "sha256:" + "1" * 64, FLAT_SHA256_V1),
@@ -202,7 +211,11 @@ def test_v3_payload_index_reads_nodes_and_location_blobs_through_real_exact_comm
         ("artifacts", "sha256:" + "3" * 64, SHA256_PREFIX_2_V1),
     ]
     for namespace, digest, scheme in expected:
-        resolved = index.resolve(namespace, digest)
+        resolved = index.resolve(
+            namespace,
+            digest,
+            tree_get_budget=descriptor_path_budget,
+        )
         assert resolved is not None
         assert resolved.path == payload_chunk_path(namespace, digest, scheme)
         assert resolved.path_scheme == scheme
@@ -225,6 +238,10 @@ def test_v3_payload_index_reads_nodes_and_location_blobs_through_real_exact_comm
     ]
 
     assert tree_gets
+    assert map_node_budget.used > 0
+    assert descriptor_path_budget.used > 0
+    assert map_node_budget is not descriptor_path_budget
+    assert map_node_budget.used + descriptor_path_budget.used == len(tree_gets)
     assert all(query != "recursive=1" for _route, query in tree_gets)
     assert len(commit_gets) == 1
     assert commit_gets[0].endswith("/git/commits/" + COMMIT_SHA)
