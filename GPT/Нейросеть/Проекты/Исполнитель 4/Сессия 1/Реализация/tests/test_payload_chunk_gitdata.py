@@ -286,3 +286,70 @@ def test_one_shard_git_tree_enforces_the_20000_file_boundary(
     )
     assert tree_gets <= 262
     assert blob_gets == 0
+
+def test_descriptor_directory_and_exact_path_reads_share_one_tree_get_budget(monkeypatch) -> None:
+    descriptor_path = (
+        "memory/v1/ledger/v3/payload-chunk-locations/sha256/"
+        + "ab/"
+        + "c" * 62
+        + ".json"
+    )
+    descriptor_bytes = b'{"format":"synthetic-location-descriptor"}'
+    fake = ShardedChunkGitHub({descriptor_path: descriptor_bytes})
+    monkeypatch.setattr("sfra_memory.github_gitdata.urlopen", fake.urlopen)
+    port = GitHubGitDataPort(
+        REPOSITORY,
+        "synthetic-token",
+        api_url="https://api.github.com",
+        timeout=1.0,
+    )
+    budget = port.new_tree_get_budget(
+        scope="synthetic descriptor GET budget",
+        limit=8,
+    )
+
+    entries = list(
+        port.iter_file_entries(
+            COMMIT_SHA,
+            "memory/v1/ledger/v3/payload-chunk-locations/sha256/",
+            tree_get_budget=budget,
+        )
+    )
+    assert [entry.path for entry in entries] == [descriptor_path]
+    assert budget.used == 8
+
+    # Force a cold cache after the one directory walk. A later descriptor path
+    # lookup must consume the same budget and be rejected before another URL call.
+    port._tree_entry_cache.clear()
+    port._tree_entry_cache_bytes = 0
+    before = len(fake.calls)
+    with pytest.raises(
+        GitDataError,
+        match="synthetic descriptor GET budget exceeded its 8-request",
+    ):
+        port.read_file_streaming(
+            COMMIT_SHA,
+            descriptor_path,
+            tree_get_budget=budget,
+        )
+
+    tree_gets = sum(
+        method == "GET" and "/git/trees/" in route
+        for method, route, _query in fake.calls
+    )
+    assert tree_gets == 8
+    assert len(fake.calls) == before
+
+
+def test_tree_get_budget_factory_rejects_invalid_scope_or_limit():
+    port = GitHubGitDataPort(
+        REPOSITORY,
+        "synthetic-token",
+        api_url="https://api.github.com",
+        timeout=1.0,
+    )
+    with pytest.raises(ValueError, match="scope/limit is invalid"):
+        port.new_tree_get_budget(scope="", limit=1)
+    with pytest.raises(ValueError, match="scope/limit is invalid"):
+        port.new_tree_get_budget(scope="too-large", limit=263)
+
