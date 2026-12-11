@@ -3094,6 +3094,13 @@ def audit_event_ledger_stream(
     ):
         raise EventLedgerStreamAuditError("event-ledger HEAD tail metadata does not match the streamed final event")
 
+    try:
+        entity_registry_summary = entity_registry_audit.validate()
+    except EntityRegistryStreamAuditError as exc:
+        raise EventLedgerStreamAuditError(
+            f"candidate Entity Registry revision/endpoint audit failed: {exc}"
+        ) from exc
+
     if scan_orphan_taxonomy_snapshots:
         ensure_taxonomy_timeline()
 
