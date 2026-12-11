@@ -379,7 +379,9 @@ class GitHubGitDataPort:
 
         Each result comes directly from the non-recursive Git tree entry that
         was read while walking this pinned commit. Call read_blob_entry(entry)
-        to fetch and verify the blob without resolving the path again.
+        to fetch and verify the blob without resolving the path again. An
+        optional caller-owned tree_get_budget lets a multi-prefix audit share
+        one ceiling across several walks.
         """
         if (
             not isinstance(prefix, str)
