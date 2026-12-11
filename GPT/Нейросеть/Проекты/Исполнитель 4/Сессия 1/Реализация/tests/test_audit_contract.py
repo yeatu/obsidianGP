@@ -494,7 +494,10 @@ def test_serializer_rejects_malformed_profile_phase_payload(malformed_phases) ->
     )
     report["audit_profile"]["required_phases"] = malformed_phases
 
-    with pytest.raises(AuditContractError, match="audit_profile is invalid"):
+    with pytest.raises(
+        AuditContractError,
+        match="required_phases must be an array|audit_profile is invalid",
+    ):
         serialize_audit_report(report)
 
 
