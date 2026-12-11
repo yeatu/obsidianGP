@@ -149,6 +149,7 @@ def test_event_ledger_profile_round_trips_through_report_serialization() -> None
         page_size=32,
         max_pages=2,
         max_work_pages=4,
+        max_phase_items_per_invocation=8,
         scan_orphan_event_records=True,
     )
     report = build_audit_report(
@@ -170,6 +171,7 @@ def test_event_ledger_profile_round_trips_through_report_serialization() -> None
 
     assert isinstance(serialized, bytes)
     assert profile.sha256 in serialized.decode("utf-8")
+    assert report["audit_profile"]["max_phase_items_per_invocation"] == 8
 
 
 @pytest.mark.parametrize(
