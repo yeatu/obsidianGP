@@ -1797,7 +1797,8 @@ def audit_event_ledger_stream(
 
     clear_audit_index_caches()
 
-
+    # One shared item ceiling covers every optional/required inventory phase,
+    # including v3 descriptor-reference and descriptor-object reconciliation.
     resume_position = 0
     if resume_cursor is not None:
         cursor = _decode_event_ledger_audit_cursor(resume_cursor)
