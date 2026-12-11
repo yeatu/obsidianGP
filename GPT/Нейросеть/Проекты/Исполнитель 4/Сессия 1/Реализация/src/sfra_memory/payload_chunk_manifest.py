@@ -93,6 +93,12 @@ def parse_payload_chunk_manifest(
         or max_parts < 1
     ):
         raise PayloadChunkManifestError("payload manifest validation limits must be positive integers")
+    if (
+        max_total_bytes > MAX_PAYLOAD_MANIFEST_BYTES
+        or max_part_bytes > MAX_BLOB_BYTES
+        or max_parts > MAX_PAYLOAD_MANIFEST_PARTS
+    ):
+        raise PayloadChunkManifestError("payload manifest validation limits cannot exceed the hard contract ceilings")
 
     has_version_marker = "format" in manifest or "schema_version" in manifest
     if has_version_marker:
