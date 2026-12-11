@@ -196,7 +196,11 @@ class EventLedgerPayloadChunkIndex:
 
     @property
     def location_reference_count(self) -> int:
-        """Return the exact fourth-root membership count without loading nodes."""
+        """Return the v3 fourth-root descriptor-reference count without loading nodes."""
+        if self.schema_version != 3:
+            raise EventLedgerPayloadIndexError(
+                "location-reference count requires an EventLedger v3 payload map"
+            )
         return self._payload_chunks.root.count
 
     def iter_location_references(self) -> Iterator[tuple[str, str]]:
