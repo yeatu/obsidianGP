@@ -21,7 +21,6 @@ from .catalogue_index import (
     PersistentBPlusTree,
 )
 from .event_ledger import (
-    EVENT_LEDGER_NODE_PATH_PREFIX,
     EventLedgerIndexError,
     EventLedgerIndexPair,
     GIT_SHA_RE,
@@ -31,7 +30,6 @@ from .event_ledger import (
     payload_chunk_key,
 )
 from .event_ledger_payload_contract import (
-    EVENT_LEDGER_V2_FORMAT,
     EVENT_LEDGER_V3_FORMAT,
     PayloadChunkRootContractError,
     parse_payload_chunk_root_value_contract,
@@ -40,7 +38,6 @@ from .github_gitdata import MEMORY_ROOT
 from .payload_chunks import (
     FLAT_SHA256_V1,
     PayloadChunkPathError,
-    PayloadChunkLocation,
     parse_payload_chunk_location_value,
     payload_chunk_path,
 )
