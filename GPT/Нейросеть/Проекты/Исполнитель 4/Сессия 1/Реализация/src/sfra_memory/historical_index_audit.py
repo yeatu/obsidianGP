@@ -417,11 +417,6 @@ def _event_ledger_trees(
         EVENT_LEDGER_V2_FORMAT,
         parse_payload_chunk_root_value_contract,
     )
-    from .event_ledger_payload_index import (
-        EventLedgerPayloadChunkIndex,
-        EventLedgerPayloadIndexError,
-    )
-
     try:
         contract = parse_payload_chunk_root_value_contract(root_bytes)
         if contract.schema_version == 2:
@@ -443,17 +438,13 @@ def _event_ledger_trees(
             )
 
         root = _strict_json_object(root_bytes, "EventLedger v3 root descriptor")
-        payload_index = EventLedgerPayloadChunkIndex.from_root_descriptor(
-            port,
-            commit_sha,
-            root_bytes,
-        )
 
-        # The ordered, event-ID and event-digest roots keep the v2 descriptor
-        # shape. The fourth root is also the same persisted B+ node format,
-        # but its leaf values are descriptor SHA-256 references. This view is
-        # solely for opening the unchanged first three roots; the fourth tree
-        # returned below comes from the v3-aware parser.
+        # The v3 marker has already been checked by the payload value contract.
+        # Its B+ node envelope and all four NodeRefs are unchanged; only the
+        # fourth-root value semantics differ. Open the complete graph once via
+        # the strict common v2 B+ descriptor parser. Mapping leaves accept
+        # SHA-256 values, which is exactly the v3 location-descriptor reference
+        # representation. This avoids resolving the fourth root twice.
         legacy_view = dict(root)
         legacy_view["format"] = EVENT_LEDGER_V2_FORMAT
         legacy_view["schema_version"] = 2
@@ -467,14 +458,13 @@ def _event_ledger_trees(
             pair.ordered,
             pair.event_ids,
             pair.event_digests,
-            payload_index._payload_chunks,
+            pair.payload_chunks,
         ], pair.event_count
     except HistoricalIndexAuditError:
         raise
     except (
         CatalogueIndexError,
         EventLedgerIndexError,
-        EventLedgerPayloadIndexError,
         ValueError,
         TypeError,
     ) as exc:
