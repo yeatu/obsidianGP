@@ -279,11 +279,21 @@ class AuditResumeCursor:
         required_replay_pages = (
             replay_event_items + self.page_size - 1
         ) // self.page_size
+        # A later-phase cursor cannot be reached until the entire event
+        # prerequisite has been replayed in this invocation, so its full page
+        # count must fit the forward-page cap. For an events-phase cursor,
+        # phase_position is cumulative across invocations; max_pages limits
+        # only the new pages advanced by the current call, not that cumulative
+        # replay prefix. The prefix is bounded separately by the work-page cap.
         forward_page_cap = profile.max_event_pages_per_invocation
-        if forward_page_cap is not None and required_replay_pages > forward_page_cap:
+        if (
+            self.phase != "events"
+            and forward_page_cap is not None
+            and required_replay_pages > forward_page_cap
+        ):
             raise AuditResumeCursorError(
-                "audit cursor replay requires "
-                f"{required_replay_pages} event page(s), exceeding "
+                "later-phase audit cursor requires "
+                f"{required_replay_pages} prerequisite event page(s), exceeding "
                 "max_event_pages_per_invocation"
             )
 
