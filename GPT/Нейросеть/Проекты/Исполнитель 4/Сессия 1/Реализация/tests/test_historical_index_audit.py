@@ -616,9 +616,10 @@ def test_historical_audit_enforces_one_shared_tree_get_cap(monkeypatch) -> None:
     assert len(tree_calls) == 1
 
 
-def test_historical_audit_rejects_network_path_only_adapter_before_reads() -> None:
+@pytest.mark.parametrize("marker", ("network_backed", "is_network_backed"))
+def test_historical_audit_rejects_network_path_only_adapter_before_reads(marker: str) -> None:
     port = populated_fixture()
-    port.network_backed = True
+    setattr(port, marker, True)
     path_scans = []
     original_iter_paths = port.iter_paths
 
