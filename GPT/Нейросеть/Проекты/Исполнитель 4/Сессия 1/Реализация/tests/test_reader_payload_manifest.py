@@ -135,6 +135,28 @@ def _seed_interaction(
     return object_digest, record, blobs
 
 
+def _rewrite_interaction(
+    port: ExactCommitReaderPort,
+    record: dict[str, Any],
+) -> str:
+    """Persist a mutated synthetic interaction with a matching logical identity."""
+    record["interaction_id"] = logical_record_id(record, "interaction_id")
+    _rewrite_interaction(port, record)
+    return object_digest
+
+
+def _rewrite_artifact(
+    port: ExactCommitReaderPort,
+    artifact: dict[str, Any],
+) -> str:
+    """Persist a mutated synthetic artifact and return its new object digest."""
+    raw = canonical_json_bytes(artifact)
+    object_digest = content_digest(raw)
+    object_path = f"{MEMORY_ROOT}objects/sha256/{object_digest.split(':', 1)[1]}.json"
+    port.snapshots[PINNED_COMMIT][object_path] = raw
+    return object_digest
+
+
 def _seed_artifact(
     port: ExactCommitReaderPort,
     payload: bytes,
@@ -220,7 +242,7 @@ def test_restore_session_keeps_legacy_v1_flat_transcript_compatible() -> None:
 @pytest.mark.parametrize("version", [1, 2])
 def test_load_artifact_payload_hydrates_supported_manifest_versions(version: int) -> None:
     port = ExactCommitReaderPort()
-    payload = b"synthetic-artifact-payload-" * 100
+    payload = b"A" * 1300 + b"B" * 1400
     schemes = (FLAT_SHA256_V1, SHA256_PREFIX_2_V1) if version == 2 else None
     digest, _artifact, blobs = _seed_artifact(
         port,
@@ -245,11 +267,7 @@ def test_reader_rejects_sharded_path_in_unversioned_v1_before_chunk_read() -> No
     _object_digest, record, blobs = _seed_interaction(port, entries, version=1)
     first = record["transcript_payload"]["parts"][0]
     first["path"] = payload_chunk_path("interactions", first["sha256"], SHA256_PREFIX_2_V1)
-    object_raw = canonical_json_bytes(record)
-    object_digest = content_digest(object_raw)
-    object_path = f"{MEMORY_ROOT}objects/sha256/{object_digest.split(':', 1)[1]}.json"
-    port.snapshots[PINNED_COMMIT][object_path] = object_raw
-    _seed_catalogue(port, interaction_digests=[object_digest])
+    _rewrite_interaction(port, record)
 
     with pytest.raises(MemoryReadError, match="manifest is invalid"):
         MemoryReader(port).restore_session("session-reader-manifest", commit_sha=PINNED_COMMIT)
@@ -267,11 +285,7 @@ def test_reader_rejects_unknown_v2_scheme_before_chunk_read() -> None:
         schemes=(FLAT_SHA256_V1, SHA256_PREFIX_2_V1),
     )
     record["transcript_payload"]["parts"][1]["path_scheme"] = "sha256-prefix-3-v1"
-    raw = canonical_json_bytes(record)
-    object_digest = content_digest(raw)
-    object_path = f"{MEMORY_ROOT}objects/sha256/{object_digest.split(':', 1)[1]}.json"
-    port.snapshots[PINNED_COMMIT][object_path] = raw
-    _seed_catalogue(port, interaction_digests=[object_digest])
+    _rewrite_interaction(port, record)
 
     with pytest.raises(MemoryReadError, match="manifest is invalid"):
         MemoryReader(port).restore_session("session-reader-manifest", commit_sha=PINNED_COMMIT)
@@ -314,3 +328,40 @@ def test_reader_rejects_chunked_transcript_with_nonempty_inline_entries() -> Non
         MemoryReader(port).restore_session("session-reader-manifest", commit_sha=PINNED_COMMIT)
 
     assert not any(path in blobs for _commit, path in port.read_calls)
+
+def test_restore_session_hydrates_chunked_transcript_when_inline_entries_key_is_absent() -> None:
+    port = ExactCommitReaderPort()
+    entries = _sample_entries()
+    _object_digest, record, _blobs = _seed_interaction(port, entries, version=2)
+    del record["entries"]
+    _rewrite_interaction(port, record)
+
+    restored = MemoryReader(port).restore_session(
+        "session-reader-manifest",
+        commit_sha=PINNED_COMMIT,
+    )
+
+    assert restored["records"][0]["entries"] == entries
+
+
+def test_reader_rejects_aggregate_digest_mismatch_after_every_artifact_part_passes() -> None:
+    port = ExactCommitReaderPort()
+    payload = b"A" * 1300 + b"B" * 1400
+    digest, artifact, blobs = _seed_artifact(
+        port,
+        payload,
+        version=2,
+        schemes=(FLAT_SHA256_V1, SHA256_PREFIX_2_V1),
+    )
+    artifact["payload"]["sha256"] = "sha256:" + "0" * 64
+    digest = _rewrite_artifact(port, artifact)
+
+    with pytest.raises(MemoryReadError, match="integrity verification failed"):
+        MemoryReader(port).load_artifact_payload(digest, commit_sha=PINNED_COMMIT)
+
+    verified_part_reads = [
+        path for commit, path in port.read_calls
+        if commit == PINNED_COMMIT and path in blobs
+    ]
+    assert set(verified_part_reads) == set(blobs)
+
