@@ -25,6 +25,7 @@ from sfra_memory.event_ledger_payload_index import (
 from sfra_memory.github_gitdata import (
     GitDataError,
     GitHubGitDataPort,
+    MAX_PAYLOAD_LOCATION_DESCRIPTOR_TREE_GETS,
     MAX_V3_PAYLOAD_PATH_TREE_GETS,
     _TreeGetBudget,
 )
@@ -547,3 +548,124 @@ def test_fixture_git_blob_sha_uses_git_object_header_nul() -> None:
         b"blob " + str(len(content)).encode("ascii") + b"\0" + content
     ).hexdigest()
     assert ExactCommitGitHub._git_blob_sha(content) == expected
+
+def _descriptor_shard_inventory_fixture():
+    descriptor_prefix = (
+        "memory/v1/ledger/v3/payload-chunk-locations/sha256/"
+    )
+    files: dict[str, bytes] = {}
+    for shard in range(256):
+        digest = "sha256:" + f"{shard:02x}" + "1" * 62
+        files[payload_chunk_location_object_path(digest)] = (
+            f'{{"synthetic_descriptor":{shard}}}'.encode("ascii")
+        )
+    return descriptor_prefix, files
+
+
+def test_full_256_shard_descriptor_directory_fits_263_get_budget(monkeypatch) -> None:
+    descriptor_prefix, files = _descriptor_shard_inventory_fixture()
+    fake = ExactCommitGitHub(files)
+    import sfra_memory.github_gitdata as gitdata_module
+
+    monkeypatch.setattr(gitdata_module, "urlopen", fake.urlopen)
+    port = GitHubGitDataPort(REPOSITORY, "synthetic-token", timeout=1.0)
+    budget = _TreeGetBudget(
+        limit=MAX_PAYLOAD_LOCATION_DESCRIPTOR_TREE_GETS,
+        purpose="v3 payload location descriptor reads",
+    )
+
+    entries = list(
+        port.iter_file_entries_with_budget(
+            COMMIT_SHA,
+            descriptor_prefix,
+            tree_get_budget=budget,
+        )
+    )
+    tree_attempts = [
+        route
+        for method, route, _query in fake.calls
+        if method == "GET" and "/git/trees/" in route
+    ]
+
+    assert MAX_PAYLOAD_LOCATION_DESCRIPTOR_TREE_GETS == 263
+    assert MAX_V3_PAYLOAD_PATH_TREE_GETS == (
+        MAX_PAYLOAD_LOCATION_DESCRIPTOR_TREE_GETS
+        + 4 * MAX_PAYLOAD_CHUNK_NAMESPACE_TREE_GETS
+    )
+    assert len(entries) == 256
+    assert {entry.path for entry in entries} == set(files)
+    assert len(tree_attempts) == budget.used == 263
+    assert not any("/git/blobs/" in route for method, route, _ in fake.calls)
+
+
+def test_descriptor_shard_retry_is_charged_and_264th_tree_get_is_blocked(
+    monkeypatch,
+) -> None:
+    descriptor_prefix, files = _descriptor_shard_inventory_fixture()
+    fake = ExactCommitGitHub(files)
+    first_shard = descriptor_prefix.rstrip("/") + "/00"
+    first_shard_route = (
+        f"/repos/{REPOSITORY}/git/trees/"
+        f"{fake.tree_sha_by_path[first_shard]}"
+    )
+    final_shard = descriptor_prefix.rstrip("/") + "/ff"
+    final_shard_route = (
+        f"/repos/{REPOSITORY}/git/trees/"
+        f"{fake.tree_sha_by_path[final_shard]}"
+    )
+    retry_sent = False
+    original_urlopen = fake.urlopen
+
+    def retry_first_shard_once(request, timeout):
+        nonlocal retry_sent
+        parsed = urlparse(request.full_url)
+        if (
+            request.get_method() == "GET"
+            and parsed.path == first_shard_route
+            and not retry_sent
+        ):
+            retry_sent = True
+            fake.calls.append(("GET", parsed.path, parsed.query))
+            raise HTTPError(
+                request.full_url,
+                503,
+                "synthetic descriptor shard retry",
+                hdrs=None,
+                fp=None,
+            )
+        return original_urlopen(request, timeout)
+
+    import sfra_memory.github_gitdata as gitdata_module
+
+    monkeypatch.setattr(gitdata_module, "urlopen", retry_first_shard_once)
+    port = GitHubGitDataPort(REPOSITORY, "synthetic-token", timeout=1.0)
+    budget = _TreeGetBudget(
+        limit=MAX_PAYLOAD_LOCATION_DESCRIPTOR_TREE_GETS,
+        purpose="v3 payload location descriptor reads",
+    )
+
+    entries = []
+    with pytest.raises(
+        GitDataError,
+        match="v3 payload location descriptor reads exceeded its 263-request",
+    ):
+        for entry in port.iter_file_entries_with_budget(
+            COMMIT_SHA,
+            descriptor_prefix,
+            tree_get_budget=budget,
+        ):
+            entries.append(entry)
+
+    tree_attempts = [
+        route
+        for method, route, _query in fake.calls
+        if method == "GET" and "/git/trees/" in route
+    ]
+    assert retry_sent is True
+    assert first_shard_route in tree_attempts
+    assert tree_attempts.count(first_shard_route) == 2
+    assert len(entries) == 255
+    assert budget.used == len(tree_attempts) == 263
+    assert final_shard_route not in tree_attempts
+    assert not any("/git/blobs/" in route for method, route, _ in fake.calls)
+
