@@ -1041,7 +1041,12 @@ class PersistentCatalogueIndexReader:
         path = f"{INDEX_NODE_PATH_PREFIX}{hex_digest}.json"
         if not path.startswith(INDEX_NODE_PATH_PREFIX) or ".." in path.split("/"):
             raise CatalogueIndexError("index node path escaped the fixed index prefix")
-        raw = self.port.read_file(self.commit_sha, path)
+        streaming_reader = getattr(self.port, "read_file_streaming", None)
+        raw = (
+            streaming_reader(self.commit_sha, path)
+            if callable(streaming_reader)
+            else self.port.read_file(self.commit_sha, path)
+        )
         if not isinstance(raw, bytes) or not raw or len(raw) > MAX_BLOB_BYTES:
             raise CatalogueIndexError("referenced index node is missing or exceeds the Git blob limit")
         if _digest(raw) != ref.sha256:
