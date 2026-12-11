@@ -233,4 +233,4 @@ def test_payload_chunk_shard_limit_cannot_be_raised_above_contract() -> None:
             namespace="artifacts",
             max_files_per_shard=MAX_FILES_PER_PREFIX_SHARD + 1,
         )
-\n
+
