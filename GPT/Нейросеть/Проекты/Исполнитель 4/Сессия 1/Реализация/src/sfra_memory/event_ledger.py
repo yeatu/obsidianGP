@@ -1158,6 +1158,9 @@ class EventLedgerStreamAuditResult:
     entities_verified: int = 0
     relation_revisions_verified: int = 0
     relations_verified: int = 0
+    catalogue_object_file_count: int | None = None
+    catalogue_object_total_bytes: int | None = None
+    catalogue_family_counts: tuple[tuple[str, int], ...] | None = None
 
 
 class EventLedgerStreamAuditError(EventLedgerIndexError):
@@ -1288,6 +1291,7 @@ def audit_event_ledger_stream(
     scan_orphan_payload_chunks: bool = False,
     scan_orphan_taxonomy_snapshots: bool = False,
     scan_orphan_facet_assignment_references: bool = False,
+    scan_catalogue_objects: bool = False,
 ) -> EventLedgerStreamAuditResult:
     """Audit every indexed event at one exact commit without materializing the ledger.
 
@@ -1305,8 +1309,13 @@ def audit_event_ledger_stream(
     order against the initial taxonomy and final catalogue pointer. Facet
     assignment proposals, review transitions, cardinality-one constraints and
     all four companion-index roots are reconciled without a process-wide
-    assignment set. This is not the production v1 MemoryAuditor.
+    assignment set. Set scan_catalogue_objects=True to reconcile all four
+    candidate catalogue family roots against the exact object directory using
+    the disk-backed object inventory audit. This is not the production v1
+    MemoryAuditor.
     """
+    if type(scan_catalogue_objects) is not bool:
+        raise EventLedgerStreamAuditError("catalogue-object scan flag must be boolean")
     if not isinstance(commit_sha, str) or not GIT_SHA_RE.fullmatch(commit_sha):
         raise EventLedgerStreamAuditError("event-ledger audit commit SHA is invalid")
     if (
@@ -2561,6 +2570,24 @@ def audit_event_ledger_stream(
             f"candidate Entity Registry revision/endpoint audit failed: {exc}"
         ) from exc
 
+    catalogue_object_summary = None
+    if scan_catalogue_objects:
+        try:
+            from .catalogue_object_audit import (
+                CatalogueObjectAuditError,
+                audit_catalogue_object_files,
+            )
+
+            catalogue_object_summary = audit_catalogue_object_files(
+                port,
+                commit_sha,
+                page_size=page_size,
+            )
+        except CatalogueObjectAuditError as exc:
+            raise EventLedgerStreamAuditError(
+                f"candidate catalogue-object audit failed: {exc}"
+            ) from exc
+
     return EventLedgerStreamAuditResult(
         commit_sha=commit_sha,
         root_sha256=head["root_sha256"],
@@ -2571,6 +2598,18 @@ def audit_event_ledger_stream(
         entities_verified=entity_registry_summary["entity_count"],
         relation_revisions_verified=entity_registry_summary["relation_revision_count"],
         relations_verified=entity_registry_summary["relation_count"],
+        catalogue_object_file_count=(
+            catalogue_object_summary.object_file_count
+            if catalogue_object_summary is not None else None
+        ),
+        catalogue_object_total_bytes=(
+            catalogue_object_summary.object_total_bytes
+            if catalogue_object_summary is not None else None
+        ),
+        catalogue_family_counts=(
+            catalogue_object_summary.family_counts
+            if catalogue_object_summary is not None else None
+        ),
         event_record_file_count=event_record_file_count,
         orphan_event_record_count=orphan_event_record_count,
         payload_chunks_verified=payload_chunks_verified,
