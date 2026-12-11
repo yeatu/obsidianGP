@@ -4061,7 +4061,7 @@ def test_phase_inventory_profile_preflights_full_event_replay_before_page_reads(
 
     with pytest.raises(
         EventLedgerStreamAuditError,
-        match="later-phase audit cursor requires 2 prerequisite event page(s), exceeding max_event_pages_per_invocation",
+        match="phase-aware audit profile is not replay-feasible.*max_event_pages_per_invocation",
     ):
         audit_event_ledger_stream(
             port,
