@@ -94,11 +94,16 @@ def _candidate_created_at(record: Mapping[str, Any]) -> tuple[bool, datetime]:
         return False, datetime.min.replace(tzinfo=timezone.utc)
     try:
         parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
-    except ValueError:
-        raise MemoryReadError("record created_at is not a valid ISO 8601 timestamp") from None
-    if parsed.tzinfo is None or parsed.utcoffset() is None:
-        raise MemoryReadError("record created_at must include a timezone")
-    return True, parsed.astimezone(timezone.utc)
+        if parsed.tzinfo is None or parsed.utcoffset() is None:
+            raise MemoryReadError("record created_at must include a timezone")
+        normalized = parsed.astimezone(timezone.utc)
+    except MemoryReadError:
+        raise
+    except (OverflowError, ValueError):
+        raise MemoryReadError(
+            "record created_at is not a representable timezone-aware ISO 8601 timestamp"
+        ) from None
+    return True, normalized
 
 
 def _sort_candidates_newest(candidates: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
