@@ -1346,8 +1346,10 @@ def audit_event_ledger_stream(
     assignment set. If `scan_catalogue_objects` is enabled, the same exact
     commit's four candidate catalogue membership roots are reconciled against
     the content-addressed object directory using disk-backed bounded bookkeeping.
-    Object-inventory result fields remain `None` when this optional scan is skipped.
-    This is not the production v1 MemoryAuditor.
+    Object-inventory result fields remain `None` when this optional scan is skipped;
+    zero counts mean that the requested scan ran and verified an empty set. The
+    full object-directory pass is proportional to the number of object files,
+    so it remains explicitly opt-in. This is not the production v1 MemoryAuditor.
     """
     if type(scan_catalogue_objects) is not bool:
         raise EventLedgerStreamAuditError("catalogue object scan flag must be a boolean")
