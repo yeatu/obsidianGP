@@ -154,7 +154,7 @@ The one-level path layout bounds direct directory responses and metadata request
 
 ## Implementation status (2026-12-11)
 
-Current main is 885f37c4139c7af395ef115da3f427c5aab25476.
+Current main is c9432e324d6e65a893849aec6960492ac77b1bc5.
 
 Merged building blocks:
 - #750/#757: canonical flat/sharded chunk paths, location primitives, fixed 256-prefix shard layout and shard-boundary tests.
@@ -168,11 +168,13 @@ Merged building blocks:
 - #807: hard 262 actual Git Tree GET attempts per interaction/artifact chunk namespace traversal. Every actual outbound attempt including retries consumes budget before I/O; cache hits consume none.
 - #812: bounded B+ iter_location_references() stream for v3 namespace-key/descriptor-SHA pairs, with per-node cache clearing.
 - #819: physical chunk-file inventory/reconciliation for v2/v3. It validates referenced v3 descriptors at their exact paths and detects missing, corrupt, orphaned, duplicate and unindexed physical chunk files. Exact-head Foundation (48831311226) and Synthetic Producer Integration (48831311205) both passed; merge commit 885f37c4139c7af395ef115da3f427c5aab25476.
+- #822: tests-only validation of the #807 hard request-attempt budget. Exact-head Foundation and Synthetic Producer Integration passed on head `ab59b7dcddf223c6da8dee40b97b128aeeced410`; retry attempts consume budget and warm tree-cache hits do not.
 
 Remaining bounded-inventory work:
 - #819 inventories physical chunk files, not the descriptor-object directory. It verifies descriptors reached through the v3 map, but does not discover unreferenced immutable descriptor blobs.
-- Descriptor reads performed by EventLedgerPayloadChunkIndex.resolve() use exact-path reads. They are not yet included in a shared request-attempt budget spanning descriptor, interaction-chunk and artifact-chunk tree walks. #807's 262 limit applies only to the two payload chunk namespaces.
-- The next phase must stream memory/v1/ledger/v3/payload-chunk-locations/sha256/ through exact-commit blob entries, validate canonical descriptor filenames and bytes, bind each descriptor's decoded namespace/digest back to the v3 map reference, and reject orphan/missing/corrupt descriptors. It must have its own explicit tree-GET cap and share one aggregate per-invocation request budget with both chunk namespaces. Do not claim a global inventory request ceiling until that aggregate is measured under cold-cache and retry conditions.
+- Descriptor reads performed by EventLedgerPayloadChunkIndex.resolve() use exact-path reads. Their shared budget is being addressed by Draft PRs #824 and #827, but neither is accepted. #824 currently has two Foundation assertion failures (732 passed / 2 failed) with Synthetic Producer green; review also identifies a too-small aggregate cap for the worst case across both namespaces, B+ payload-map node reads outside the budget, and fallback paths that may bypass budget-aware adapter methods.
+- #827 proposes a separate 263-attempt exact-path descriptor budget but is stacked on #819 and is not mergeable against current main. Its budget must be reconciled with #824 rather than added as a second uncoordinated counter.
+- Remaining work is to stream memory/v1/ledger/v3/payload-chunk-locations/sha256/ through exact-commit blob entries, validate canonical descriptor filenames/bytes, bind each descriptor's decoded namespace/digest to the v3 map reference, and reject orphan/missing/corrupt descriptors. The aggregate budget must account for descriptor, manifest, B+ map-node and both physical chunk namespace Tree GETs, including retries; cache hits remain free. Do not claim a global inventory request ceiling until cold-cache and retry tests prove the actual outbound-attempt count.
 - Preserve the current 20,000-file per-shard ceiling, shared inventory-item ceiling, exact-commit pinning, v2 flat-only semantics, and fail-closed partial blob capability.
 
 The full cross-phase resumable audit cursor remains separate work. Event-only Mode A replays the verified prefix from sequence zero; it does not attest or resume later descriptor/chunk inventory phases. Mode B remains gated on a separately approved trust anchor, key lifecycle and revocation model.
