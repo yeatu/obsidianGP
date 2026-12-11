@@ -1813,6 +1813,7 @@ def audit_event_ledger_stream(
                 commit_sha,
                 payload_index,
                 consume_inventory_item=consume_inventory_item,
+                max_map_references=max_items_per_invocation,
             )
             descriptor_inventory_summary = descriptor_inventory.summary
             payload_index.set_location_resolver(descriptor_inventory.resolve)
