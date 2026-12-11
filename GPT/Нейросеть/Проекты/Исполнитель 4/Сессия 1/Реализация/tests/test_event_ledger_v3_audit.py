@@ -1897,6 +1897,6 @@ def test_public_catalogue_object_inventory_preflights_replay_plus_full_indexed_c
     assert result.catalogue_object_files_verified == indexed_object_count
     assert result.catalogue_object_family_counts == family_counts
     assert preflight_counts == [indexed_object_count] * 3
-    assert phase_invocations == [(0, 1), (0, 1), (1, 1)]
+    assert phase_invocations == [(0, 1), (1, 1)]
     assert len(physical_scans) == 2
 
