@@ -5851,6 +5851,91 @@ def test_streaming_event_audit_preflights_full_catalogue_inventory_before_cursor
     ]
 
 
+def test_catalogue_object_preflight_accounts_for_replayed_manifest_parts() -> None:
+    port, _root = make_empty_atomic_ledger_port()
+    interaction, chunk_path, chunk_bytes = interaction_chunk_record(1)
+    append_synthetic_payload_event(
+        port,
+        number=1,
+        record_kind="interaction_record",
+        payload_record=interaction,
+        chunk_path=chunk_path,
+        chunk_bytes=chunk_bytes,
+    )
+    seed_candidate_v2_catalogue(
+        port,
+        {
+            "knowledge_records": [
+                synthetic_catalogue_object("knowledge_records", number)
+                for number in range(1, 4)
+            ],
+        },
+        generation=1,
+    )
+    exact_commit = port.head
+    port.path_scan_calls.clear()
+    port.read_calls.clear()
+
+    # One manifest-part occurrence (M=1) plus three indexed objects (N=3)
+    # cannot finish inside a three-item invocation. Reject before the physical
+    # object walk or any saved-prefix cursor can be returned.
+    with pytest.raises(
+        EventLedgerStreamAuditError,
+        match=(
+            r"catalogue object inventory audit failed: catalogue object inventory cannot complete "
+            r"under the shared item budget: 1 replay item\(s\) plus 3 indexed object\(s\) "
+            r"require 4 items, but the selected profile allows 3"
+        ),
+    ):
+        audit_event_ledger_stream(
+            port,
+            exact_commit,
+            page_size=1,
+            max_work_pages=1,
+            max_items_per_invocation=3,
+            max_phase_items_per_invocation=1,
+            scan_catalogue_objects=True,
+        )
+
+    assert not any(
+        prefix == OBJECT_DIRECTORY_PREFIX
+        for _commit, prefix in port.path_scan_calls
+    )
+    assert not any(
+        path.startswith(OBJECT_DIRECTORY_PREFIX)
+        for _commit, path in port.read_calls
+    )
+
+    # The exact four-item M+N lower bound is completable. Each continuation
+    # replays the single manifest part and the saved object prefix, then checks
+    # the next batch reservation against the same invocation ceiling.
+    common = {
+        "page_size": 1,
+        "max_work_pages": 1,
+        "max_items_per_invocation": 4,
+        "max_phase_items_per_invocation": 1,
+        "scan_catalogue_objects": True,
+    }
+    report = audit_event_ledger_stream(port, exact_commit, **common)
+    resumes = 0
+    while not report.complete:
+        assert report.next_cursor is not None
+        report = audit_event_ledger_stream(
+            port,
+            exact_commit,
+            **common,
+            phase_resume_cursor=report.next_cursor,
+        )
+        resumes += 1
+        assert resumes <= 2
+
+    assert resumes == 2
+    assert report.complete is True
+    assert report.next_cursor is None
+    assert report.catalogue_object_files_verified == 3
+    assert report.inventory_items_scanned == 4
+
+
 def test_streaming_event_audit_resumes_catalogue_objects_at_exact_shared_budget() -> None:
     port, _root = make_empty_atomic_ledger_port()
     seed_candidate_v2_catalogue(
