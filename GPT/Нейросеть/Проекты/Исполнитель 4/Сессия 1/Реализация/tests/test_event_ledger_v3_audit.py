@@ -1343,6 +1343,7 @@ def test_public_auditor_resumes_v3_payload_inventory_across_descriptor_and_chunk
 
 
 def test_public_auditor_resumes_v3_payload_inventory_across_artifact_namespace():
+    from sfra_memory.event_ledger import audit_event_ledger_stream
     from sfra_memory.store import MemoryStore
 
     port, _interaction_record, interaction_chunks, _interaction_append = (
