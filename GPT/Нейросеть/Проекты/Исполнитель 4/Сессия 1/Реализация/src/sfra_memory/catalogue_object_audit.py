@@ -35,6 +35,12 @@ CATALOGUE_FAMILIES = (
     "facet_assignments",
     "computation_artifacts",
 )
+CATALOGUE_FAMILY_FORMATS = {
+    "knowledge_records": "sfra.knowledge-record.v1",
+    "interaction_records": "sfra.interaction-record.v1",
+    "facet_assignments": "sfra.facet-assignment.v1",
+    "computation_artifacts": "sfra.computation-artifact.v1",
+}
 
 
 class CatalogueObjectAuditError(RuntimeError):
@@ -269,7 +275,7 @@ def audit_catalogue_object_files(
                             raise CatalogueObjectAuditError(
                                 "candidate object file is missing, oversized or has a digest mismatch"
                             )
-                        _strict_json_object(raw, "candidate content-addressed object")
+                        object_value = _strict_json_object(raw, "candidate content-addressed object")
 
                         matched_families = [
                             family
@@ -281,6 +287,14 @@ def audit_catalogue_object_files(
                                 "candidate object file is orphaned or belongs to multiple catalogue families"
                             )
                         family = matched_families[0]
+                        if (
+                            object_value.get("format") != CATALOGUE_FAMILY_FORMATS[family]
+                            or type(object_value.get("schema_version")) is not int
+                            or object_value.get("schema_version") != 1
+                        ):
+                            raise CatalogueObjectAuditError(
+                                f"candidate object type or schema version does not match its indexed {family} family"
+                            )
                         deleted = connection.execute(
                             "DELETE FROM indexed_objects WHERE digest = ? AND family = ?",
                             (digest, family),
