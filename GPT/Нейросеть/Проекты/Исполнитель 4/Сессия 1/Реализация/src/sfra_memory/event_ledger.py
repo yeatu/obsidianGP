@@ -1435,6 +1435,7 @@ def _verify_event_payload_chunks(
     payload_index: Any,
     consume_inventory_item: Any | None = None,
     namespace_tree_get_budgets: Mapping[str, Any] | None = None,
+    descriptor_tree_get_budget: Any | None = None,
 ) -> int:
     """Verify versioned chunk manifests against the exact v2/v3 payload map.
 
@@ -1493,16 +1494,14 @@ def _verify_event_payload_chunks(
             # Repeated references therefore consume the same invocation cap as
             # physical descriptor/chunk inventory and cannot amplify reads.
             consume_inventory_item("event payload manifest parts")
-        namespace_tree_get_budget = (
-            None
-            if namespace_tree_get_budgets is None
-            else namespace_tree_get_budgets.get(namespace)
-        )
         try:
+            # Descriptor lookups use the dedicated 263-attempt scope.
+            # The subsequent chunk-body read uses the namespace's persistent
+            # 262-attempt scope through read_payload_file().
             location = payload_index.resolve(
                 namespace,
                 part.sha256,
-                tree_get_budget=namespace_tree_get_budget,
+                tree_get_budget=descriptor_tree_get_budget,
             )
         except ValueError as exc:
             raise EventLedgerStreamAuditError(
@@ -2035,9 +2034,10 @@ def audit_event_ledger_stream(
         if payload_root_contract.schema_version == 3 or network_backed
         else None
     )
-    # Exact-path descriptor resolution and manifest-part reads are separate
-    # namespace workloads. Each namespace gets its own 262-attempt child, while
-    # every attempt still consumes the same invocation-wide parent budget.
+    # Manifest chunk-body reads and physical chunk walks share a persistent
+    # 262-attempt child per namespace. Descriptor exact reads and descriptor
+    # directory inventory share a separate 263-attempt child. Every child
+    # still consumes the same invocation-wide parent budget.
     payload_namespace_tree_get_budgets = (
         {
             namespace: payload_tree_get_budget.child(
@@ -2052,7 +2052,7 @@ def audit_event_ledger_stream(
     payload_descriptor_tree_get_budget = (
         payload_tree_get_budget.child(
             MAX_PAYLOAD_LOCATION_DESCRIPTOR_TREE_GETS,
-            purpose="v3 descriptor-directory replay/inventory",
+            purpose="v3 descriptor exact-path reads and directory inventory",
         )
         if payload_tree_get_budget is not None and payload_root_contract.schema_version == 3
         else None
@@ -2957,6 +2957,7 @@ def audit_event_ledger_stream(
                     payload_index=payload_index,
                     consume_inventory_item=consume_inventory_item,
                     namespace_tree_get_budgets=payload_namespace_tree_get_budgets,
+                    descriptor_tree_get_budget=payload_descriptor_tree_get_budget,
                 )
 
                 if record_kind == "computation_artifact":
