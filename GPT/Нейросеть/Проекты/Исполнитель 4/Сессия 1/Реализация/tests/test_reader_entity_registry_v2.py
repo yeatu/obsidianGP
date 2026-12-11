@@ -360,6 +360,33 @@ def test_v2_entity_registry_rejects_revision_predecessor_after_successor():
         MemoryReader(port).list_entity_registry(commit_sha=COMMIT)
 
 
+def test_v2_entity_registry_rejects_reverse_ordered_revision_across_catalogue_pages():
+    root = _entity_record("fixture/person/reverse-order-pages", "Synthetic Root")
+    child = _entity_record(
+        "fixture/person/reverse-order-pages",
+        "Synthetic Child",
+        supersedes=root["record_id"],
+    )
+    unrelated = [
+        _entity_record(
+            f"fixture/person/revision-page-{number:03d}",
+            f"Synthetic Person {number:03d}",
+        )
+        for number in range(127)
+    ]
+    # The successor appears on page one; its predecessor is on page two.
+    port = _registry_port([child, *unrelated, root])
+
+    with pytest.raises(
+        MemoryReadError,
+        match="revision predecessor must appear earlier in the catalogue",
+    ):
+        MemoryReader(port).list_entity_registry(commit_sha=COMMIT)
+
+    assert all(commit_sha == COMMIT for commit_sha, _path in port.calls)
+    assert any(path.startswith(INDEX_NODE_PATH_PREFIX) for _commit, path in port.calls)
+
+
 @pytest.mark.parametrize("record_kind", ["entity", "relation"])
 def test_v2_entity_registry_rejects_unsupported_knowledge_schema_version(record_kind):
     if record_kind == "entity":
