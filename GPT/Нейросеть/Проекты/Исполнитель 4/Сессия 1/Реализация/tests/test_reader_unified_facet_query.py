@@ -413,3 +413,12 @@ def test_query_memory_sorts_legacy_candidates_without_string_timestamps_last(mon
         "sha256:" + "a" * 64,
     ]
 
+def test_newest_candidate_sort_compares_timezone_offsets_as_absolute_time():
+    earlier_utc = _knowledge_item("2026-12-09T12:00:00+02:00", "a")
+    later_utc = _knowledge_item("2026-12-09T09:30:00-01:00", "b")
+
+    # Lexicographic string order puts the +02:00 timestamp first, although it
+    # represents 10:00 UTC and is 30 minutes earlier than the -01:00 timestamp.
+    selected = reader_module._sort_candidates_newest([earlier_utc, later_utc])
+
+    assert [item["object_sha256"][-1] for item in selected] == ["b", "a"]
