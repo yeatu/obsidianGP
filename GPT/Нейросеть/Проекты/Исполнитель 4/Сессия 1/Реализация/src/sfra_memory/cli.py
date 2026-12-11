@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from dataclasses import asdict
 import json
 import os
 from pathlib import Path
@@ -16,6 +17,7 @@ from .capture_pipeline import (
 from .github_gitdata import GitDataError, GitHubGitDataPort
 from .store import MemoryStore, MemoryStoreError
 from .auditor import MemoryAuditError, MemoryAuditor
+from .event_ledger import EventLedgerStreamAuditError, audit_event_ledger_stream
 from .reader import MemoryReadError, MemoryReader
 from .capture import (
     CaptureError,
@@ -50,6 +52,18 @@ def _parser() -> argparse.ArgumentParser:
     audit = commands.add_parser("audit", help="verify one exact sfra-memory snapshot")
     audit.add_argument("--repository", required=True)
     audit.add_argument("--commit-sha")
+
+    event_audit = commands.add_parser(
+        "audit-event-ledger",
+        help="verify one exact candidate v2 EventLedger snapshot (read-only)",
+    )
+    event_audit.add_argument("--repository", required=True)
+    event_audit.add_argument("--commit-sha", required=True, help="full exact commit SHA; branch-head lookup is never used")
+    event_audit.add_argument("--page-size", type=int, default=256)
+    event_audit.add_argument("--scan-orphan-event-records", action="store_true")
+    event_audit.add_argument("--scan-orphan-payload-chunks", action="store_true")
+    event_audit.add_argument("--scan-orphan-taxonomy-snapshots", action="store_true")
+    event_audit.add_argument("--scan-orphan-facet-assignment-references", action="store_true")
 
     preview = commands.add_parser(
         "preview-artifact",
@@ -1372,6 +1386,30 @@ def main(argv: list[str] | None = None) -> int:
     if args.repository != "yeatu/obsidianGP":
         print("SFRA_MEMORY_REPOSITORY_REJECTED", file=sys.stderr)
         return 2
+
+    if args.command == "audit-event-ledger":
+        try:
+            port = GitHubGitDataPort(args.repository, token)
+            report = audit_event_ledger_stream(
+                port,
+                args.commit_sha,
+                page_size=args.page_size,
+                scan_orphan_event_records=args.scan_orphan_event_records,
+                scan_orphan_payload_chunks=args.scan_orphan_payload_chunks,
+                scan_orphan_taxonomy_snapshots=args.scan_orphan_taxonomy_snapshots,
+                scan_orphan_facet_assignment_references=args.scan_orphan_facet_assignment_references,
+            )
+        except (EventLedgerStreamAuditError, GitDataError, OSError, ValueError) as exc:
+            detail = str(exc) if isinstance(
+                exc, (EventLedgerStreamAuditError, GitDataError, ValueError)
+            ) else "operating-system error"
+            print(
+                f"SFRA_MEMORY_EVENT_LEDGER_AUDIT_FAILED [{type(exc).__name__}]: {detail}",
+                file=sys.stderr,
+            )
+            return 1
+        print(json.dumps(asdict(report), sort_keys=True))
+        return 0
 
     if args.command == "audit":
         try:
