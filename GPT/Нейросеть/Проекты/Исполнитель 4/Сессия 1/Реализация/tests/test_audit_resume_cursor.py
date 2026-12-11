@@ -68,11 +68,16 @@ def make_snapshot(
     )
 
 
-def profile_with(*phases: str, max_items: int = 100) -> AuditProfile:
+def profile_with(
+    *phases: str,
+    max_items: int = 100,
+    max_event_work_pages: int | None = None,
+) -> AuditProfile:
     return AuditProfile(
         required_phases=("events", "index_reconciliation", *phases),
         page_size=10,
         max_items_per_invocation=max_items,
+        max_event_work_pages_per_invocation=max_event_work_pages,
     )
 
 
@@ -258,6 +263,82 @@ def test_event_phase_position_is_an_ordinal_bounded_by_event_count() -> None:
             phase="events",
             phase_position=25,
         )
+
+
+def test_events_phase_cursor_cannot_exceed_event_replay_work_page_budget() -> None:
+    profile = AuditProfile(
+        page_size=10,
+        max_items_per_invocation=30,
+        max_event_work_pages_per_invocation=1,
+    )
+    snapshot = make_snapshot()
+
+    with pytest.raises(AuditResumeCursorError, match="max_event_work_pages_per_invocation=1"):
+        AuditResumeCursor.create(
+            profile,
+            snapshot,
+            event_count=30,
+            phase="events",
+            phase_position=20,
+        )
+
+    # Two pages fit the same profile; the cursor still represents replay, not
+    # proof that those pages were previously verified.
+    two_page_profile = AuditProfile(
+        page_size=10,
+        max_items_per_invocation=30,
+        max_event_work_pages_per_invocation=2,
+    )
+    cursor = AuditResumeCursor.create(
+        two_page_profile,
+        snapshot,
+        event_count=30,
+        phase="events",
+        phase_position=20,
+    )
+    assert build_audit_replay_plan(
+        two_page_profile,
+        cursor,
+        snapshot=snapshot,
+        event_count=30,
+    ) == (AuditReplayStep("events", 20),)
+
+
+def test_later_phase_cursor_cannot_require_full_event_replay_over_work_cap() -> None:
+    profile = profile_with(
+        "orphan_event_records",
+        max_items=30,
+        max_event_work_pages=1,
+    )
+    snapshot = make_snapshot()
+
+    with pytest.raises(AuditResumeCursorError, match="requires 3 event page"):
+        AuditResumeCursor.create(
+            profile,
+            snapshot,
+            event_count=30,
+            phase="orphan_event_records",
+            phase_position=0,
+        )
+
+    adequate_profile = profile_with(
+        "orphan_event_records",
+        max_items=30,
+        max_event_work_pages=3,
+    )
+    cursor = AuditResumeCursor.create(
+        adequate_profile,
+        snapshot,
+        event_count=30,
+        phase="orphan_event_records",
+        phase_position=0,
+    )
+    assert build_audit_replay_plan(
+        adequate_profile,
+        cursor,
+        snapshot=snapshot,
+        event_count=30,
+    )[0] == AuditReplayStep("events", None)
 
 
 def test_non_event_phase_position_cannot_exceed_profile_item_budget() -> None:
