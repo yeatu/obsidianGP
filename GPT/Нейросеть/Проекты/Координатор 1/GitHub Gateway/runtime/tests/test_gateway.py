@@ -149,6 +149,46 @@ class GatewayTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result.data, {"ok": "recovered"})
         self.assertEqual(self.transport.calls, 2)
 
+    async def test_transient_retry_delay_never_exceeds_configured_cap(self):
+        self.service.backoff_base_seconds = 0.4
+        self.service.backoff_cap_seconds = 0.4
+        self.service.random_source = lambda: 1.0
+        self.assertEqual(self.service._transient_retry_delay(10), 0.4)
+
+    async def test_retry_backoff_renews_lease_for_waiting_caller(self):
+        first_response_returned = asyncio.Event()
+        original_get = self.transport.get
+
+        async def signaled_get(path, params, headers, *, timeout_seconds=None):
+            response = await original_get(
+                path, params, headers, timeout_seconds=timeout_seconds
+            )
+            if self.transport.calls == 1:
+                first_response_returned.set()
+            return response
+
+        self.transport.get = signaled_get
+        self.transport.responses = [
+            HttpResponse(503, {"message": "temporary"}, {}),
+            HttpResponse(200, {"ok": "after-retry"}, {}),
+        ]
+        self.service.max_upstream_attempts = 2
+        self.service.backoff_base_seconds = 0.4
+        self.service.backoff_cap_seconds = 0.4
+        self.service.random_source = lambda: 1.0
+
+        owner = asyncio.create_task(self.call())
+        await asyncio.wait_for(first_response_returned.wait(), timeout=0.5)
+        # Longer than the initial lease TTL. The retrying owner must renew it.
+        await asyncio.sleep(0.22)
+        waiter = asyncio.create_task(self.call())
+
+        owner_result, waiter_result = await asyncio.gather(owner, waiter)
+        self.assertEqual(owner_result.data, {"ok": "after-retry"})
+        self.assertEqual(waiter_result.data, {"ok": "after-retry"})
+        self.assertEqual(self.transport.calls, 2)
+        self.assertIn(waiter_result.cache_status, {"hit", "coalesced"})
+
     async def test_retry_budget_is_capped_and_final_error_keeps_request_id(self):
         import sqlite3
 
