@@ -62,7 +62,7 @@ from .facet_assignment_lineage import (
     validate_cardinality_one_assignment,
     validate_facet_assignment_lineage_head,
 )
-from .github_gitdata import MEMORY_ROOT
+from .github_gitdata import MEMORY_ROOT, PAYLOAD_LOCATION_DESCRIPTOR_DIRECTORY
 from .payload_chunk_manifest import (
     PayloadChunkManifestError,
     parse_payload_chunk_manifest,
@@ -71,8 +71,15 @@ from .payload_chunk_manifest import (
 from .payload_chunks import (
     FLAT_SHA256_V1,
     MAX_FILES_PER_PREFIX_SHARD,
+    PAYLOAD_CHUNK_LOCATION_FORMAT,
     PayloadChunkPathError,
     parse_payload_chunk_inventory_path,
+)
+from .payload_chunk_location_objects import (
+    MAX_PAYLOAD_CHUNK_LOCATION_OBJECT_BYTES,
+    PayloadChunkLocationObjectError,
+    parse_payload_chunk_location_object,
+    parse_payload_chunk_location_object_inventory_path,
 )
 from .catalogue_index import (
     CatalogueIndexError,
@@ -1170,6 +1177,8 @@ class EventLedgerStreamAuditResult:
     payload_chunks_verified: int = 0
     payload_chunk_file_count: int | None = None
     orphan_payload_chunk_file_count: int | None = None
+    payload_chunk_descriptor_file_count: int | None = None
+    orphan_payload_chunk_descriptor_count: int | None = None
     taxonomy_snapshots_verified: int = 0
     taxonomy_snapshot_file_count: int | None = None
     orphan_taxonomy_snapshot_count: int | None = None
@@ -1684,6 +1693,277 @@ def audit_event_ledger_stream(
 
     clear_audit_index_caches()
 
+    inventory_items_scanned = 0
+
+    def consume_inventory_item(phase: str) -> None:
+        nonlocal inventory_items_scanned
+        if inventory_items_scanned >= max_items_per_invocation:
+            raise EventLedgerStreamAuditError(
+                "event-ledger inventory item budget "
+                f"{max_items_per_invocation} exceeded during {phase}"
+            )
+        inventory_items_scanned += 1
+
+    payload_chunk_descriptor_file_count: int | None = None
+    orphan_payload_chunk_descriptor_count: int | None = None
+    inventory_tree_get_budget = None
+    inventory_blob_entries = False
+    inventory_iter_paths = getattr(port, "iter_paths", None)
+    inventory_iter_file_entries = getattr(port, "iter_file_entries", None)
+    inventory_read_blob_entry = getattr(port, "read_blob_entry", None)
+    has_inventory_entries = callable(inventory_iter_file_entries)
+    has_inventory_blob_reader = callable(inventory_read_blob_entry)
+    if has_inventory_entries != has_inventory_blob_reader:
+        raise EventLedgerStreamAuditError(
+            "payload inventory exact-commit blob capability must expose "
+            "iter_file_entries() and read_blob_entry() together"
+        )
+    inventory_blob_entries = has_inventory_entries and has_inventory_blob_reader
+    if scan_orphan_payload_chunks:
+        if not inventory_blob_entries and not callable(inventory_iter_paths):
+            raise EventLedgerStreamAuditError(
+                "payload inventory requires paired exact-commit blob-entry capability "
+                "or legacy iter_paths()"
+            )
+        if inventory_blob_entries:
+            budget_factory = getattr(port, "new_payload_inventory_tree_get_budget", None)
+            if not callable(budget_factory):
+                raise EventLedgerStreamAuditError(
+                    "exact-commit blob inventory requires one shared bounded tree-GET budget"
+                )
+            try:
+                inventory_tree_get_budget = budget_factory()
+            except Exception as exc:
+                raise EventLedgerStreamAuditError(
+                    f"payload inventory tree-GET budget could not be created: {exc}"
+                ) from exc
+
+        payload_chunk_descriptor_file_count = 0
+        orphan_payload_chunk_descriptor_count = 0
+        descriptor_reference_count = 0
+        references_by_descriptor_sha: dict[str, str] = {}
+        verified_locations: dict[str, Any] = {}
+
+        from .event_ledger_payload_index import (
+            EventLedgerPayloadIndexError,
+            ResolvedPayloadChunkLocation,
+        )
+
+        if payload_index.schema_version == 3:
+            try:
+                descriptor_reference_count = payload_index.location_reference_count
+                if descriptor_reference_count > max_items_per_invocation:
+                    raise EventLedgerStreamAuditError(
+                        "v3 descriptor-reference count exceeds the shared audit inventory item budget"
+                    )
+                for map_key, descriptor_sha in payload_index.iter_location_references():
+                    consume_inventory_item("payload location references")
+                    if (
+                        not isinstance(map_key, str)
+                        or not SHA256_REF_RE.fullmatch(map_key)
+                        or not isinstance(descriptor_sha, str)
+                        or not SHA256_REF_RE.fullmatch(descriptor_sha)
+                    ):
+                        raise EventLedgerStreamAuditError(
+                            "v3 payload map contains a malformed descriptor reference"
+                        )
+                    if descriptor_sha in references_by_descriptor_sha:
+                        raise EventLedgerStreamAuditError(
+                            "v3 payload map contains duplicate descriptor-object references"
+                        )
+                    references_by_descriptor_sha[descriptor_sha] = map_key
+                if len(references_by_descriptor_sha) != descriptor_reference_count:
+                    raise EventLedgerStreamAuditError(
+                        "v3 payload descriptor-reference iteration count does not match its B+ root"
+                    )
+            except EventLedgerStreamAuditError:
+                raise
+            except (EventLedgerPayloadIndexError, ValueError) as exc:
+                raise EventLedgerStreamAuditError(
+                    f"v3 payload descriptor-reference iteration failed: {exc}"
+                ) from exc
+
+        descriptor_prefix = PAYLOAD_LOCATION_DESCRIPTOR_DIRECTORY + "/"
+        descriptor_shard_counts = [0] * 256
+        descriptor_inventory = (
+            inventory_iter_file_entries(
+                commit_sha,
+                descriptor_prefix,
+                tree_get_budget=inventory_tree_get_budget,
+            )
+            if inventory_blob_entries
+            else inventory_iter_paths(commit_sha, descriptor_prefix)
+        )
+        try:
+            for item in descriptor_inventory:
+                if inventory_blob_entries:
+                    entry = item
+                    descriptor_path = getattr(entry, "path", None)
+                    if (
+                        getattr(entry, "commit_sha", None) != commit_sha
+                        or not isinstance(descriptor_path, str)
+                    ):
+                        raise EventLedgerStreamAuditError(
+                            "payload location descriptor blob entry is not pinned to the audited commit"
+                        )
+                    declared_size = getattr(entry, "size", None)
+                    if declared_size is not None and (
+                        type(declared_size) is not int
+                        or not 1 <= declared_size <= MAX_PAYLOAD_CHUNK_LOCATION_OBJECT_BYTES
+                    ):
+                        raise EventLedgerStreamAuditError(
+                            "payload location descriptor blob-entry size is invalid or oversized"
+                        )
+                else:
+                    entry = None
+                    descriptor_path = item
+                    declared_size = None
+
+                try:
+                    descriptor_sha, shard_index = parse_payload_chunk_location_object_inventory_path(
+                        descriptor_path
+                    )
+                except PayloadChunkPathError as exc:
+                    raise EventLedgerStreamAuditError(
+                        f"payload location descriptor directory contains a non-canonical path: {exc}"
+                    ) from exc
+                except PayloadChunkLocationObjectError as exc:
+                    raise EventLedgerStreamAuditError(
+                        f"payload location descriptor directory contains a non-canonical path: {exc}"
+                    ) from exc
+
+                descriptor_shard_counts[shard_index] += 1
+                if descriptor_shard_counts[shard_index] > MAX_FILES_PER_PREFIX_SHARD:
+                    raise EventLedgerStreamAuditError(
+                        "payload location descriptor prefix shard exceeds its configured "
+                        f"{MAX_FILES_PER_PREFIX_SHARD}-file limit"
+                    )
+                consume_inventory_item("payload location descriptors")
+                payload_chunk_descriptor_file_count += 1
+
+                expected_map_key = references_by_descriptor_sha.get(descriptor_sha)
+                if expected_map_key is None:
+                    orphan_payload_chunk_descriptor_count += 1
+                    continue
+
+                raw_descriptor = (
+                    inventory_read_blob_entry(entry)
+                    if inventory_blob_entries
+                    else read_exact_file(commit_sha, descriptor_path)
+                )
+                if (
+                    not isinstance(raw_descriptor, bytes)
+                    or not 1 <= len(raw_descriptor) <= MAX_PAYLOAD_CHUNK_LOCATION_OBJECT_BYTES
+                    or (
+                        declared_size is not None
+                        and len(raw_descriptor) != declared_size
+                    )
+                ):
+                    raise EventLedgerStreamAuditError(
+                        "referenced payload location descriptor is missing, oversized or inconsistent with its tree entry"
+                    )
+                try:
+                    descriptor_value = _strict_json_object(
+                        raw_descriptor,
+                        "EventLedger v3 payload location descriptor",
+                    )
+                    if (
+                        set(descriptor_value) != {"format", "path", "path_scheme", "sha256"}
+                        or descriptor_value.get("format") != PAYLOAD_CHUNK_LOCATION_FORMAT
+                    ):
+                        raise PayloadChunkLocationObjectError(
+                            "descriptor envelope fields or format are invalid"
+                        )
+                    descriptor_path_value = descriptor_value.get("path")
+                    parsed_location = None
+                    for namespace in ("interactions", "artifacts"):
+                        try:
+                            chunk_sha, path_scheme, _chunk_shard = parse_payload_chunk_inventory_path(
+                                descriptor_path_value,
+                                namespace=namespace,
+                            )
+                        except PayloadChunkPathError:
+                            continue
+                        if parsed_location is not None:
+                            raise PayloadChunkLocationObjectError(
+                                "descriptor path ambiguously matches more than one payload namespace"
+                            )
+                        parsed_location = (namespace, chunk_sha, path_scheme)
+                    if parsed_location is None:
+                        raise PayloadChunkLocationObjectError(
+                            "descriptor path is not a canonical interaction or artifact chunk path"
+                        )
+                    namespace, chunk_sha, path_scheme = parsed_location
+                    if (
+                        descriptor_value.get("sha256") != chunk_sha
+                        or descriptor_value.get("path_scheme") != path_scheme
+                    ):
+                        raise PayloadChunkLocationObjectError(
+                            "descriptor digest or path scheme disagrees with its canonical physical path"
+                        )
+                    location_object = parse_payload_chunk_location_object(
+                        raw_descriptor,
+                        expected_object_sha256=descriptor_sha,
+                        namespace=namespace,
+                        chunk_sha256=chunk_sha,
+                    )
+                    expected_key = payload_chunk_key(namespace, chunk_sha)
+                    if expected_key != expected_map_key:
+                        raise PayloadChunkLocationObjectError(
+                            "descriptor namespace+digest does not match its exact B+ map reference"
+                        )
+                    if expected_key in verified_locations:
+                        raise PayloadChunkLocationObjectError(
+                            "multiple descriptor blobs resolve to one namespace+digest key"
+                        )
+                    location = location_object.location
+                    verified_locations[expected_key] = ResolvedPayloadChunkLocation(
+                        schema_version=3,
+                        namespace=location.namespace,
+                        sha256=location.sha256,
+                        path_scheme=location.path_scheme,
+                        path=location.path,
+                        location_descriptor_sha256=descriptor_sha,
+                    )
+                    del references_by_descriptor_sha[descriptor_sha]
+                except EventLedgerIndexError as exc:
+                    raise EventLedgerStreamAuditError(
+                        f"payload location descriptor is malformed or does not match its B+ reference: {exc}"
+                    ) from exc
+                except (PayloadChunkLocationObjectError, EventLedgerPayloadIndexError) as exc:
+                    raise EventLedgerStreamAuditError(
+                        f"payload location descriptor is malformed or does not match its B+ reference: {exc}"
+                    ) from exc
+
+            if orphan_payload_chunk_descriptor_count:
+                raise EventLedgerStreamAuditError(
+                    "v3 payload location descriptor directory contains "
+                    f"{orphan_payload_chunk_descriptor_count} unreferenced orphan blob(s)"
+                )
+            if references_by_descriptor_sha:
+                raise EventLedgerStreamAuditError(
+                    "v3 payload map references "
+                    f"{len(references_by_descriptor_sha)} missing location descriptor blob(s)"
+                )
+            if payload_index.schema_version == 3 and (
+                payload_chunk_descriptor_file_count != descriptor_reference_count
+                or len(verified_locations) != descriptor_reference_count
+            ):
+                raise EventLedgerStreamAuditError(
+                    "v3 descriptor directory file count does not match the payload location-reference index"
+                )
+            if payload_index.schema_version == 2 and payload_chunk_descriptor_file_count:
+                raise EventLedgerStreamAuditError(
+                    "v2 digest-only payload map cannot certify EventLedger v3 location descriptor blobs"
+                )
+            if payload_index.schema_version == 3:
+                payload_index.install_verified_locations(MappingProxyType(verified_locations))
+        except EventLedgerStreamAuditError:
+            raise
+        except Exception as exc:
+            raise EventLedgerStreamAuditError(
+                "streaming payload location descriptor inventory failed"
+            ) from exc
 
     resume_position = 0
     if resume_cursor is not None:
@@ -2852,17 +3132,6 @@ def audit_event_ledger_stream(
             raise EventLedgerStreamAuditError(
                 "catalogue taxonomy pointer does not match the final taxonomy event state"
             )
-
-    inventory_items_scanned = 0
-
-    def consume_inventory_item(phase: str) -> None:
-        nonlocal inventory_items_scanned
-        if inventory_items_scanned >= max_items_per_invocation:
-            raise EventLedgerStreamAuditError(
-                "event-ledger inventory item budget "
-                f"{max_items_per_invocation} exceeded during {phase}"
-            )
-        inventory_items_scanned += 1
 
     taxonomy_snapshot_file_count: int | None = None
     orphan_taxonomy_snapshot_count: int | None = None
