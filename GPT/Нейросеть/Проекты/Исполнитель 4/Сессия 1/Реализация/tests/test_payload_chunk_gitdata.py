@@ -308,30 +308,27 @@ def test_descriptor_directory_and_exact_path_reads_share_one_tree_get_budget(mon
         limit=8,
     )
 
-    entries = list(
-        port.iter_file_entries(
-            COMMIT_SHA,
-            "memory/v1/ledger/v3/payload-chunk-locations/sha256/",
-            tree_get_budget=budget,
+    with port.use_tree_get_budget(budget):
+        entries = list(
+            port.iter_file_entries(
+                COMMIT_SHA,
+                "memory/v1/ledger/v3/payload-chunk-locations/sha256/",
+            )
         )
-    )
-    assert [entry.path for entry in entries] == [descriptor_path]
-    assert budget.used == 8
+        assert [entry.path for entry in entries] == [descriptor_path]
+        assert budget.used == 8
 
-    # Force a cold cache after the one directory walk. A later descriptor path
-    # lookup must consume the same budget and be rejected before another URL call.
-    port._tree_entry_cache.clear()
-    port._tree_entry_cache_bytes = 0
-    before = len(fake.calls)
-    with pytest.raises(
-        GitDataError,
-        match="synthetic descriptor GET budget exceeded its 8-request",
-    ):
-        port.read_file_streaming(
-            COMMIT_SHA,
-            descriptor_path,
-            tree_get_budget=budget,
-        )
+        # B+ node reads and any subsequent exact descriptor path reads in this
+        # context consume the same budget as the immutable directory walk.
+        port._tree_entry_cache.clear()
+        port._tree_entry_cache_bytes = 0
+        before = len(fake.calls)
+        with pytest.raises(
+            GitDataError,
+            match="synthetic descriptor GET budget exceeded its 8-request",
+        ):
+            port.read_file_streaming(COMMIT_SHA, descriptor_path)
+        assert len(fake.calls) == before
 
     tree_gets = sum(
         method == "GET" and "/git/trees/" in route
