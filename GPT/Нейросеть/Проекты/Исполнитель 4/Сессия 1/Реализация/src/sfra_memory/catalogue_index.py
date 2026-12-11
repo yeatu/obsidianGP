@@ -1107,7 +1107,6 @@ class PersistentCatalogueIndexReader:
             raise CatalogueIndexError(
                 "ordered index child count does not match its contiguous sequence range"
             )
-        hex_digest = ref.sha256.split(":", 1)[1]
         path = catalogue_index_node_path(ref.sha256, sharded=True)
         if not path.startswith(INDEX_NODE_PATH_PREFIX) or ".." in path.split("/"):
             raise CatalogueIndexError("index node path escaped the fixed index prefix")
