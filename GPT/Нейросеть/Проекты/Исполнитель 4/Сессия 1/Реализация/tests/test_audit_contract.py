@@ -713,10 +713,11 @@ def test_v3_payload_map_bound_fits_complete_manifest_descriptor_chunk_inventory(
     # A complete valid one-to-one V3 inventory accounts for each unique
     # reference once during manifest replay, once as a descriptor path and
     # once as a physical chunk path. The profile ceiling must admit all three.
+    assert MAX_EVENT_LEDGER_V3_MANIFEST_PART_REFERENCES == 100_000
     assert MAX_EVENT_LEDGER_V3_PAYLOAD_MAP_REFERENCES == 100_000
-    assert (
-        MAX_AUDIT_ITEMS_PER_INVOCATION
-        >= 3 * MAX_EVENT_LEDGER_V3_PAYLOAD_MAP_REFERENCES
+    assert MAX_AUDIT_ITEMS_PER_INVOCATION == (
+        MAX_EVENT_LEDGER_V3_MANIFEST_PART_REFERENCES
+        + 2 * MAX_EVENT_LEDGER_V3_PAYLOAD_MAP_REFERENCES
     )
 
     profile = AuditProfile.for_event_ledger_stream(
