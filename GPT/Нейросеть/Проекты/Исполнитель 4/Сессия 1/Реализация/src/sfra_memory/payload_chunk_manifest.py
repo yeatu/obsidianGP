@@ -341,9 +341,15 @@ def build_payload_chunk_manifest_v2(
     if (
         not isinstance(parts, Sequence)
         or isinstance(parts, (str, bytes))
-        or not parts
     ):
         raise PayloadChunkManifestError("payload manifest parts must be a non-empty sequence of validated part records")
+    part_count = len(parts)
+    if part_count == 0:
+        raise PayloadChunkManifestError("payload manifest parts must be a non-empty sequence of validated part records")
+    if part_count > MAX_PAYLOAD_MANIFEST_PARTS:
+        raise PayloadChunkManifestError(
+            "payload manifest exceeds the maximum part-count bound"
+        )
     if any(not isinstance(part, PayloadChunkManifestPart) for part in parts):
         raise PayloadChunkManifestError("payload manifest parts must be validated part records")
     raw_parts = [
