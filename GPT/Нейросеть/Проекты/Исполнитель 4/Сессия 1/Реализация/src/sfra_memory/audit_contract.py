@@ -37,13 +37,13 @@ SUPPORTED_AUDIT_PHASES = (
 _REQUIRED_BASE_PHASES = ("events", "index_reconciliation")
 
 _CATALOGUE_FAMILIES = (
-    "knowledge",
-    "interactions",
-    "assignments",
+    "knowledge_records",
+    "interaction_records",
+    "facet_assignments",
     "computation_artifacts",
 )
 _LINEAGE_ROOTS = (
-    "sequence",
+    "assignment_event_sequence",
     "assignment_id",
     "reviewed_successor",
     "cardinality_group",
