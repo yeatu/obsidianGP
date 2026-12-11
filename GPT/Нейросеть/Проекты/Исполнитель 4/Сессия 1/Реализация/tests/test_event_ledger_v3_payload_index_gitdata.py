@@ -21,7 +21,7 @@ from sfra_memory.event_ledger_payload_index import (
     EventLedgerPayloadChunkIndex,
     payload_chunk_location_object_path,
 )
-from sfra_memory.github_gitdata import GitHubGitDataPort
+from sfra_memory.github_gitdata import GitDataError, GitHubGitDataPort, _TreeGetBudget
 from sfra_memory.payload_chunks import (
     FLAT_SHA256_V1,
     SHA256_PREFIX_2_V1,
@@ -257,6 +257,61 @@ def test_v3_payload_index_reads_nodes_and_location_blobs_through_real_exact_comm
     observed_blob_shas = [route.rsplit("/", 1)[1] for route in blob_gets]
     assert set(observed_blob_shas) == expected_blob_shas
     assert len(observed_blob_shas) == len(expected_blob_shas)
+
+
+def test_descriptor_path_tree_gets_share_one_hard_budget_across_cache_eviction(
+    monkeypatch,
+) -> None:
+    files, _root_bytes, refs = _make_v3_snapshot()
+    descriptor_sha = next(iter(refs.values()))
+    descriptor_path = payload_chunk_location_object_path(descriptor_sha)
+    fake = ExactCommitGitHub(files)
+    import sfra_memory.github_gitdata as gitdata_module
+
+    monkeypatch.setattr(gitdata_module, "urlopen", fake.urlopen)
+    port = GitHubGitDataPort(REPOSITORY, "synthetic-token", timeout=1.0)
+    budget = _TreeGetBudget(
+        limit=15,
+        purpose="synthetic descriptor path reads",
+    )
+
+    first = port.read_file_streaming_with_budget(
+        COMMIT_SHA,
+        descriptor_path,
+        tree_get_budget=budget,
+    )
+    assert first == files[descriptor_path]
+    first_budget_use = budget.used
+    assert first_budget_use < budget.limit
+
+    # Model an uncached/evicted descriptor shard. The next exact-path read
+    # must charge every actual non-recursive tree GET against the same budget.
+    port._tree_entry_cache.clear()
+    port._tree_entry_cache_bytes = 0
+
+    with pytest.raises(
+        GitDataError,
+        match="synthetic descriptor path reads exceeded its 15-request",
+    ):
+        port.read_file_streaming_with_budget(
+            COMMIT_SHA,
+            descriptor_path,
+            tree_get_budget=budget,
+        )
+
+    tree_gets = [
+        route
+        for method, route, _query in fake.calls
+        if method == "GET" and "/git/trees/" in route
+    ]
+    blob_gets = [
+        route
+        for method, route, _query in fake.calls
+        if method == "GET" and "/git/blobs/" in route
+    ]
+    assert budget.used == budget.limit == 15
+    assert len(tree_gets) == 15
+    assert len(blob_gets) == 1
 
 
 def test_fixture_git_blob_sha_uses_git_object_header_nul() -> None:
