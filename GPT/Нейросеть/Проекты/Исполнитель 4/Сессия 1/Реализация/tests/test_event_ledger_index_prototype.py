@@ -449,6 +449,21 @@ class AtomicEventLedgerPort:
         self.read_calls.append((commit_sha, path))
         return self.snapshots.get(commit_sha, {}).get(path)
 
+    def read_file_streaming(self, commit_sha: str, path: str) -> bytes | None:
+        return self.read_file(commit_sha, path)
+
+    def read_file_streaming_with_budget(
+        self,
+        commit_sha: str,
+        path: str,
+        *,
+        tree_get_budget,
+    ) -> bytes | None:
+        # The in-memory fake has no HTTP Tree GET; charge one deterministic
+        # exact-path unit so the bounded v3 reader contract is exercised.
+        tree_get_budget.consume()
+        return self.read_file_streaming(commit_sha, path)
+
     def iter_paths(self, commit_sha: str, prefix: str):
         self.path_scan_calls.append((commit_sha, prefix))
         snapshot = self.snapshots.get(commit_sha)
@@ -457,6 +472,18 @@ class AtomicEventLedgerPort:
         for path in sorted(snapshot):
             if path.startswith(prefix):
                 yield path
+
+    def iter_paths_with_budget(
+        self,
+        commit_sha: str,
+        prefix: str,
+        *,
+        tree_get_budget,
+    ):
+        # One bounded synthetic directory traversal; subsequent blob reads
+        # are charged separately by read_file_streaming_with_budget().
+        tree_get_budget.consume()
+        yield from self.iter_paths(commit_sha, prefix)
 
     def commit_files(
         self,
@@ -3674,6 +3701,9 @@ def test_streaming_audit_enforces_per_shard_limit_before_excess_blob_read(monkey
 
             def clear_cache(self) -> None:
                 return None
+
+            def bind_node_tree_get_budget(self, tree_get_budget) -> None:
+                self.node_tree_get_budget = tree_get_budget
 
             def resolve(self, namespace: str, digest: str, *, tree_get_budget=None):
                 if namespace == "artifacts" and digest == first_digest:
