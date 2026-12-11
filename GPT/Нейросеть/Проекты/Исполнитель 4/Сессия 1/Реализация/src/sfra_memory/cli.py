@@ -64,6 +64,7 @@ def _parser() -> argparse.ArgumentParser:
     event_audit.add_argument("--scan-orphan-payload-chunks", action="store_true")
     event_audit.add_argument("--scan-orphan-taxonomy-snapshots", action="store_true")
     event_audit.add_argument("--scan-orphan-facet-assignment-references", action="store_true")
+    event_audit.add_argument("--scan-catalogue-objects", action="store_true")
 
     preview = commands.add_parser(
         "preview-artifact",
@@ -1398,6 +1399,7 @@ def main(argv: list[str] | None = None) -> int:
                 scan_orphan_payload_chunks=args.scan_orphan_payload_chunks,
                 scan_orphan_taxonomy_snapshots=args.scan_orphan_taxonomy_snapshots,
                 scan_orphan_facet_assignment_references=args.scan_orphan_facet_assignment_references,
+                scan_catalogue_objects=args.scan_catalogue_objects,
             )
         except (EventLedgerStreamAuditError, GitDataError, OSError, ValueError) as exc:
             detail = str(exc) if isinstance(
