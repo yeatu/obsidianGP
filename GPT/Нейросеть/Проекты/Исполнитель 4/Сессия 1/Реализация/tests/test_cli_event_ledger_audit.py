@@ -24,6 +24,10 @@ class FakeAuditResult:
     catalogue_object_files_verified: int | None = None
     catalogue_object_bytes_verified: int | None = None
     catalogue_object_family_counts: tuple[tuple[str, int], ...] | None = None
+    complete: bool = True
+    verified_event_count: int | None = None
+    next_cursor: str | None = None
+    replayed_page_count: int = 0
 
 
 class FakePort:
@@ -54,6 +58,13 @@ def install(monkeypatch) -> list[dict]:
                 ("facet_assignments", 0),
                 ("computation_artifacts", 1),
             ) if scan_catalogue_objects else None,
+            complete=kwargs.get("max_pages") is None,
+            verified_event_count=2 if kwargs.get("max_pages") is not None else 3,
+            next_cursor=(
+                "sfra.memory.audit-cursor.v1:synthetic"
+                if kwargs.get("max_pages") is not None else None
+            ),
+            replayed_page_count=1 if kwargs.get("resume_cursor") is not None else 0,
         )
 
     monkeypatch.setattr(cli, "audit_event_ledger_stream", run)
@@ -97,6 +108,30 @@ def test_candidate_event_audit_cli_uses_exact_commit_and_forwards_scan_flags(mon
     ]
 
 
+def test_candidate_event_audit_cli_forwards_replay_cursor_and_work_budgets(monkeypatch, capsys):
+    calls = install(monkeypatch)
+    cursor = "sfra.memory.audit-cursor.v1:synthetic"
+
+    assert cli.main([
+        "audit-event-ledger",
+        "--repository", "yeatu/obsidianGP",
+        "--commit-sha", PINNED_SHA,
+        "--resume-cursor", cursor,
+        "--max-pages", "2",
+        "--max-work-pages", "6",
+    ]) == 0
+
+    output = capsys.readouterr()
+    report = json.loads(output.out)
+    assert output.err == ""
+    assert calls[0]["resume_cursor"] == cursor
+    assert calls[0]["max_pages"] == 2
+    assert calls[0]["max_work_pages"] == 6
+    assert report["complete"] is False
+    assert report["verified_event_count"] == 2
+    assert report["next_cursor"] == "sfra.memory.audit-cursor.v1:synthetic"
+
+
 def test_candidate_event_audit_cli_defaults_to_no_optional_tree_scans(monkeypatch, capsys):
     calls = install(monkeypatch)
 
@@ -116,6 +151,9 @@ def test_candidate_event_audit_cli_defaults_to_no_optional_tree_scans(monkeypatc
     assert calls[0]["scan_orphan_taxonomy_snapshots"] is False
     assert calls[0]["scan_orphan_facet_assignment_references"] is False
     assert calls[0]["scan_catalogue_objects"] is False
+    assert calls[0]["resume_cursor"] is None
+    assert calls[0]["max_pages"] is None
+    assert calls[0]["max_work_pages"] is None
     assert report["catalogue_object_files_verified"] is None
     assert report["catalogue_object_bytes_verified"] is None
     assert report["catalogue_object_family_counts"] is None
