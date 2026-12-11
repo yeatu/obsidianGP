@@ -5790,5 +5790,5 @@ def test_network_event_ledger_exact_reads_and_all_index_roots_share_invocation_t
     assert shared_budget.used >= len(read_budgets) + len(walk_budgets)
     assert "memory/v1/catalogue/current.json" in exact_read_paths
     assert "memory/v1/ledger/facet-assignment-lineage/v1/HEAD.json" in exact_read_paths
-    assert any("facet-assignment-lineage" in path and "/nodes/" in path for path in exact_read_paths)
+    assert any("facet-assignment-lineage" in path and "/index-nodes/" in path for path in exact_read_paths)
     assert blob_entry_reads
