@@ -23,6 +23,7 @@ from sfra_memory.capture import (
     write_computation_artifact_to_inbox,
 )
 from sfra_memory.github_gitdata import BranchConflict
+from sfra_memory.entity_registry import entity_id_for, relation_id_for
 from sfra_memory.reader import MemoryReader
 from sfra_memory.store import IdempotencyConflict, MemorySchemaError, MemoryStore, MemoryStoreError
 from sfra_memory.write_request import process_write_request
@@ -1478,24 +1479,432 @@ def make_candidate_assignment(value="artifact.kind.one", *, state="proposed", or
     return record
 
 
-def test_v2_writer_rejects_entity_registry_records_until_cross_reference_validation_is_integrated():
-    port = make_v2_fake_port()
+KNOWLEDGE_SCHEMA_PATH = "memory/v1/schemas/knowledge-record.schema.json"
+ENTITY_CREATED_AT = "2026-12-09T12:00:00Z"
+
+
+def _install_candidate_knowledge_schema(port):
+    """Install a strict synthetic knowledge schema into the fake exact snapshot."""
+    schema = {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "required": [
+            "format", "schema_version", "record_kind", "created_at", "source",
+            "body", "facet_assignments", "provenance", "record_id",
+        ],
+        "properties": {
+            "format": {"const": "sfra.knowledge-record.v1"},
+            "schema_version": {"const": 1},
+            "record_kind": {"enum": ["entity", "relation"]},
+            "created_at": {"type": "string", "format": "date-time"},
+            "source": {"type": "null"},
+            "body": {"type": "object"},
+            "facet_assignments": {"type": "array"},
+            "provenance": {"type": "array"},
+            "record_id": {"type": "string", "pattern": "^sha256:[0-9a-f]{64}$"},
+            "supersedes": {"type": "string", "pattern": "^sha256:[0-9a-f]{64}$"},
+        },
+    }
+    port.snapshots[port.head][KNOWLEDGE_SCHEMA_PATH] = canonical_json_bytes(schema)
+
+
+def _candidate_entity_record(namespace, entity_type, identity_key, label, aliases=(), *, supersedes=None):
+    identity = {
+        "namespace": namespace,
+        "entity_type": entity_type,
+        "identity_key": identity_key,
+    }
     entity = {
+        "entity_id": entity_id_for(**identity),
+        **identity,
+        "preferred_label": label,
+        "aliases": list(aliases),
+    }
+    record = {
         "format": "sfra.knowledge-record.v1",
         "schema_version": 1,
         "record_kind": "entity",
+        "created_at": ENTITY_CREATED_AT,
+        "source": None,
+        "body": {
+            "label": label,
+            "content": "Synthetic candidate entity fixture.",
+            "entity": entity,
+        },
+        "facet_assignments": [],
+        "provenance": [{"origin": "synthetic_fixture"}],
     }
-    with pytest.raises(ValueError, match="entity/relation writes"):
-        MemoryStore(port).append_record_v2(
-            entity,
-            record_kind="knowledge_record",
-            event_id="entity-1",
-            actor_type="user",
-            actor_id="owner",
-            created_at="2026-12-09T12:00:00Z",
-            target_type="knowledge",
+    if supersedes is not None:
+        record["supersedes"] = supersedes
+    record["record_id"] = logical_record_id(record, "record_id")
+    return record
+
+
+def _candidate_relation_record(relation_type, source_entity_id, target_entity_id, qualifiers=None, *, supersedes=None):
+    qualifiers = qualifiers or {}
+    relation = {
+        "relation_id": relation_id_for(
+            relation_type,
+            source_entity_id,
+            target_entity_id,
+            qualifiers,
+        ),
+        "relation_type": relation_type,
+        "source_entity_id": source_entity_id,
+        "target_entity_id": target_entity_id,
+        "qualifiers": qualifiers,
+    }
+    record = {
+        "format": "sfra.knowledge-record.v1",
+        "schema_version": 1,
+        "record_kind": "relation",
+        "created_at": ENTITY_CREATED_AT,
+        "source": None,
+        "body": {
+            "label": f"Synthetic {relation_type} relation",
+            "content": "Synthetic candidate relationship fixture.",
+            "relation": relation,
+        },
+        "facet_assignments": [],
+        "provenance": [{"origin": "synthetic_fixture"}],
+    }
+    if supersedes is not None:
+        record["supersedes"] = supersedes
+    record["record_id"] = logical_record_id(record, "record_id")
+    return record
+
+
+def _append_candidate_entity_record(store, record, event_id, record_kind):
+    return store.append_record_v2(
+        record,
+        record_kind="knowledge_record",
+        event_id=event_id,
+        actor_type="system",
+        actor_id="synthetic-test",
+        created_at=ENTITY_CREATED_AT,
+        target_type=record_kind,
+    )
+
+
+def test_v2_writer_appends_entity_revisions_and_relations_with_exact_endpoint_validation():
+    port = make_v2_fake_port()
+    _install_candidate_knowledge_schema(port)
+    store = MemoryStore(port)
+
+    ada_v1 = _candidate_entity_record(
+        "sfra", "person", "fixture/person/ada", "Synthetic Ada",
+        [{"value": "A. Example", "kind": "short", "language": "en"}],
+    )
+    bob_v1 = _candidate_entity_record(
+        "sfra", "person", "fixture/person/bob", "Synthetic Bob",
+    )
+    ada_id = ada_v1["body"]["entity"]["entity_id"]
+    bob_id = bob_v1["body"]["entity"]["entity_id"]
+
+    first = _append_candidate_entity_record(store, ada_v1, "entity-ada-v1", "entity")
+    second = _append_candidate_entity_record(store, bob_v1, "entity-bob-v1", "entity")
+    ada_v2 = _candidate_entity_record(
+        "sfra", "person", "fixture/person/ada", "Synthetic Ada Lovelace",
+        [
+            {"value": "Synthetic Ada", "kind": "former", "language": "en"},
+            {"value": "A. Example", "kind": "short", "language": "en"},
+        ],
+        supersedes=ada_v1["record_id"],
+    )
+    revised = _append_candidate_entity_record(store, ada_v2, "entity-ada-v2", "entity")
+
+    edge_a_to_b = _candidate_relation_record(
+        "member_of", ada_id, bob_id, {"role": "synthetic"},
+    )
+    edge_b_to_a = _candidate_relation_record(
+        "member_of", bob_id, ada_id, {"role": "synthetic"},
+    )
+    relation_one = _append_candidate_entity_record(
+        store, edge_a_to_b, "relation-ada-bob", "relation",
+    )
+    relation_two = _append_candidate_entity_record(
+        store, edge_b_to_a, "relation-bob-ada", "relation",
+    )
+
+    assert [first.sequence, second.sequence, revised.sequence,
+            relation_one.sequence, relation_two.sequence] == [1, 2, 3, 4, 5]
+    assert len(port.snapshots) == 6
+
+    reader = MemoryReader(port)
+    page = reader.read_catalogue_page(
+        "knowledge_records",
+        limit=16,
+        commit_sha=relation_two.commit_sha,
+    )
+    assert len(page["items"]) == 5
+    records = [
+        reader._load_object(relation_two.commit_sha, digest)
+        for digest in page["items"]
+    ]
+    assert [item["record_kind"] for item in records] == [
+        "entity", "entity", "entity", "relation", "relation",
+    ]
+    assert records[2]["supersedes"] == ada_v1["record_id"]
+    assert records[3]["body"]["relation"]["source_entity_id"] == ada_id
+    assert records[3]["body"]["relation"]["target_entity_id"] == bob_id
+    assert records[4]["body"]["relation"]["source_entity_id"] == bob_id
+    assert records[4]["body"]["relation"]["target_entity_id"] == ada_id
+
+    snapshot = port.snapshots[relation_two.commit_sha]
+    catalogue = json.loads(snapshot[CATALOGUE])
+    assert catalogue["catalogue_indexes"]["knowledge_records"]["count"] == 5
+    event_one = json.loads(snapshot[event_record_path(first.event_sha256)])
+    event_relation = json.loads(snapshot[event_record_path(relation_two.event_sha256)])
+    assert event_one["target"]["target_type"] == "entity"
+    assert event_relation["target"]["target_type"] == "relation"
+    assert event_one["metadata"]["record_kind"] == "knowledge_record"
+
+
+@pytest.mark.parametrize("record_count", [129, 999])
+def test_candidate_entity_registry_append_reads_all_existing_records_in_bounded_pages(record_count):
+    from types import SimpleNamespace
+
+    records = [
+        _candidate_entity_record(
+            "sfra",
+            "person",
+            f"fixture/person/paged-{number:03d}",
+            f"Synthetic Person {number:03d}",
         )
+        for number in range(record_count)
+    ]
+    raw_by_digest = {
+        content_digest(canonical_json_bytes(record)): canonical_json_bytes(record)
+        for record in records
+    }
+    ordered_entries = [
+        (sequence, digest)
+        for sequence, digest in enumerate(raw_by_digest)
+    ]
+    page_calls = []
+
+    class OrderedIndex:
+        def __init__(self):
+            self.nodes = {}
+            self.refs = {}
+
+        def page(self, start, count):
+            page_calls.append((start, count))
+            return ordered_entries[start:start + count]
+
+    class MembershipIndex:
+        def __init__(self):
+            self.nodes = {}
+            self.refs = {}
+
+        def get(self, digest):
+            return digest if digest in raw_by_digest else None
+
+    index_pair = SimpleNamespace(
+        ordered=OrderedIndex(),
+        membership=MembershipIndex(),
+    )
+    incoming = _candidate_relation_record(
+        "member_of",
+        records[0]["body"]["entity"]["entity_id"],
+        records[-1]["body"]["entity"]["entity_id"],
+    )
+    expected_head = "a" * 40
+    read_paths = []
+
+    def read_exact(commit_sha, object_path):
+        assert commit_sha == expected_head
+        read_paths.append(object_path)
+        digest = "sha256:" + object_path.rsplit("/", 1)[1].removesuffix(".json")
+        return raw_by_digest.get(digest)
+
+    MemoryStore(make_v2_fake_port())._validate_candidate_entity_registry_append(
+        expected_head,
+        index_pair,
+        len(records),
+        incoming,
+        read_exact,
+    )
+
+    assert page_calls == [
+        (start, min(128, record_count - start))
+        for start in range(0, record_count, 128)
+    ]
+    assert len(read_paths) == record_count
+    assert index_pair.ordered.nodes == {}
+    assert index_pair.ordered.refs == {}
+    assert index_pair.membership.nodes == {}
+    assert index_pair.membership.refs == {}
+
+
+
+def test_candidate_entity_registry_append_rejects_reverse_ordered_revision_history_across_pages():
+    from types import SimpleNamespace
+
+    root = _candidate_entity_record(
+        "sfra", "person", "fixture/person/reverse-order", "Root",
+    )
+    child = _candidate_entity_record(
+        "sfra", "person", "fixture/person/reverse-order", "Child",
+        supersedes=root["record_id"],
+    )
+    incoming = _candidate_entity_record(
+        "sfra", "person", "fixture/person/reverse-order", "Newest",
+        supersedes=child["record_id"],
+    )
+    # Put the child on page one and its predecessor on page two. The history
+    # is structurally connected, but the EventLedger order is invalid.
+    unrelated = [
+        _candidate_entity_record(
+            "sfra", "person", f"fixture/person/unrelated-{number:03d}",
+            f"Unrelated {number:03d}",
+        )
+        for number in range(127)
+    ]
+    records = [child, *unrelated, root]
+    raw_by_digest = {
+        content_digest(canonical_json_bytes(record)): canonical_json_bytes(record)
+        for record in records
+    }
+    ordered_entries = [
+        (sequence, content_digest(canonical_json_bytes(record)))
+        for sequence, record in enumerate(records)
+    ]
+    page_calls = []
+
+    class OrderedIndex:
+        def __init__(self):
+            self.nodes = {}
+            self.refs = {}
+
+        def page(self, start, count):
+            page_calls.append((start, count))
+            return ordered_entries[start:start + count]
+
+    class MembershipIndex:
+        def __init__(self):
+            self.nodes = {}
+            self.refs = {}
+
+        def get(self, digest):
+            return digest if digest in raw_by_digest else None
+
+    index_pair = SimpleNamespace(
+        ordered=OrderedIndex(),
+        membership=MembershipIndex(),
+    )
+    expected_head = "a" * 40
+
+    def read_exact(commit_sha, object_path):
+        assert commit_sha == expected_head
+        digest = "sha256:" + object_path.rsplit("/", 1)[1].removesuffix(".json")
+        return raw_by_digest.get(digest)
+
+    port = make_v2_fake_port()
+    before_head = port.head
+    before_commits = port.commits
+    with pytest.raises(
+        MemorySchemaError,
+        match="revision predecessor must appear earlier in the EventLedger",
+    ):
+        MemoryStore(port)._validate_candidate_entity_registry_append(
+            expected_head,
+            index_pair,
+            len(records),
+            incoming,
+            read_exact,
+        )
+
+    assert page_calls == [(0, 128), (128, 1)]
+    assert port.head == before_head
+    assert port.commits == before_commits
     assert len(port.snapshots) == 1
+
+
+def test_candidate_entity_registry_append_rejects_the_1001st_knowledge_record_before_reading():
+    store = MemoryStore(make_v2_fake_port())
+    incoming = {"record_kind": "entity"}
+
+    def unexpected_read(*_args, **_kwargs):
+        raise AssertionError("no catalogue page or object read is needed at the hard limit")
+
+    with pytest.raises(
+        MemorySchemaError,
+        match="candidate entity registry exceeds the v1 knowledge-record bound",
+    ):
+        store._validate_candidate_entity_registry_append(
+            "a" * 40,
+            object(),
+            1000,
+            incoming,
+            unexpected_read,
+        )
+
+
+def test_v2_writer_rejects_entity_revision_without_exact_predecessor_without_commit():
+    port = make_v2_fake_port()
+    _install_candidate_knowledge_schema(port)
+    store = MemoryStore(port)
+    first = _candidate_entity_record(
+        "sfra", "person", "fixture/person/no-fork", "Synthetic Person",
+    )
+    _append_candidate_entity_record(store, first, "entity-no-fork-v1", "entity")
+    before = port.head
+    commits_before = port.commits
+
+    invalid = _candidate_entity_record(
+        "sfra", "person", "fixture/person/no-fork", "Changed Without Supersedes",
+    )
+    with pytest.raises(MemorySchemaError, match="candidate entity identity or relation link"):
+        _append_candidate_entity_record(
+            store, invalid, "entity-no-fork-invalid", "entity",
+        )
+
+    assert port.head == before
+    assert port.commits == commits_before
+
+
+def test_v2_writer_rejects_relation_with_missing_endpoint_without_commit():
+    port = make_v2_fake_port()
+    _install_candidate_knowledge_schema(port)
+    store = MemoryStore(port)
+    entity = _candidate_entity_record(
+        "sfra", "person", "fixture/person/existing", "Synthetic Person",
+    )
+    _append_candidate_entity_record(store, entity, "entity-existing", "entity")
+    before = port.head
+    commits_before = port.commits
+
+    missing_id = entity_id_for("sfra", "organization", "fixture/org/missing")
+    relation = _candidate_relation_record(
+        "member_of",
+        entity["body"]["entity"]["entity_id"],
+        missing_id,
+    )
+    with pytest.raises(MemorySchemaError, match="candidate entity identity or relation link"):
+        _append_candidate_entity_record(
+            store, relation, "relation-missing-endpoint", "relation",
+        )
+
+    assert port.head == before
+    assert port.commits == commits_before
+
+
+def test_v2_entity_idempotent_replay_returns_existing_commit_without_rescanning_history():
+    port = make_v2_fake_port()
+    _install_candidate_knowledge_schema(port)
+    store = MemoryStore(port)
+    entity = _candidate_entity_record(
+        "sfra", "person", "fixture/person/replay", "Synthetic Replay",
+    )
+    first = _append_candidate_entity_record(store, entity, "entity-replay", "entity")
+    replay = _append_candidate_entity_record(store, entity, "entity-replay", "entity")
+
+    assert replay.idempotent_replay is True
+    assert replay.commit_sha == first.commit_sha
+    assert replay.object_sha256 == first.object_sha256
+    assert port.commits == 1
+    assert len(port.snapshots) == 2
 
 
 def test_v2_writer_does_not_mutate_branch_when_catalogue_schema_is_invalid():
