@@ -12,6 +12,11 @@ from typing import Any
 from jsonschema import Draft202012Validator, FormatChecker, SchemaError, ValidationError
 
 from .canonical import canonical_json_bytes, content_digest, logical_record_id
+from .payload_chunk_manifest import (
+    PayloadChunkManifestError,
+    parse_payload_chunk_manifest,
+    verify_payload_chunk_manifest,
+)
 from .catalogue_index import (
     CatalogueIndexError,
     MAX_PAGE_ENTRIES,
@@ -31,11 +36,6 @@ from .entity_registry import (
     EntityRegistryValidationError,
     alias_candidates,
     build_entity_registry,
-)
-from .payload_chunk_manifest import (
-    PayloadChunkManifestError,
-    parse_payload_chunk_manifest,
-    verify_payload_chunk_manifest,
 )
 
 _SHA256_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
@@ -106,38 +106,60 @@ class MemoryReader:
             return streaming_reader(commit_sha, path)
         return self.port.read_file(commit_sha, path)
 
-    def _read_verified_payload_manifest(
+    def _read_payload_manifest_bytes(
         self,
-        commit_sha: str,
+        head: str,
         manifest: Mapping[str, Any],
         *,
         namespace: str,
-        expected_media_type: str | None,
-        label: str,
+        expected_media_type: str | None = None,
     ) -> bytes:
-        """Read and verify one versioned manifest from a single pinned commit."""
+        """Validate and hydrate a v1/v2 payload manifest from one exact commit.
+
+        V1 remains flat-path-only. V2 accepts only explicitly declared canonical
+        flat or SHA-256-prefix paths. The verifier reads each part through the
+        exact-commit callback and checks both part and aggregate identities.
+        The caller receives joined bytes only after the complete manifest passes.
+        """
+        chunks: list[bytes] = []
         try:
             parsed = parse_payload_chunk_manifest(
                 manifest,
                 namespace=namespace,
                 expected_media_type=expected_media_type,
             )
+
+            def read_part(part: Any) -> bytes | None:
+                raw = self._read_exact_file(head, part.path)
+                if isinstance(raw, bytes):
+                    chunks.append(raw)
+                return raw
+
+            verification = verify_payload_chunk_manifest(
+                parsed,
+                read_part=read_part,
+            )
         except PayloadChunkManifestError:
-            raise MemoryReadError(f"{label} payload manifest is invalid or unsupported") from None
+            raise MemoryReadError(
+                f"{namespace} payload manifest or chunk integrity verification failed"
+            ) from None
 
-        chunks: list[bytes] = []
-
-        def read_part(part) -> bytes | None:
-            chunk = self._read_exact_file(commit_sha, part.path)
-            if isinstance(chunk, bytes):
-                chunks.append(chunk)
-            return chunk
-
-        try:
-            verify_payload_chunk_manifest(parsed, read_part=read_part)
-        except PayloadChunkManifestError:
-            raise MemoryReadError(f"{label} payload chunk integrity verification failed") from None
-        return b"".join(chunks)
+        if (
+            len(chunks) != verification.verified_parts
+            or sum(len(chunk) for chunk in chunks) != verification.byte_size
+        ):
+            raise MemoryReadError(
+                f"{namespace} payload manifest hydration is incomplete"
+            )
+        combined = b"".join(chunks)
+        if (
+            len(combined) != verification.byte_size
+            or content_digest(combined) != verification.sha256
+        ):
+            raise MemoryReadError(
+                f"{namespace} complete payload integrity verification failed"
+            )
+        return combined
 
     def _snapshot(
         self,
@@ -1196,13 +1218,11 @@ class MemoryReader:
             raise MemoryReadError("chunked interaction also contains inline transcript entries")
         if not isinstance(manifest, Mapping):
             raise MemoryReadError("interaction transcript manifest is invalid")
-
-        combined = self._read_verified_payload_manifest(
+        combined = self._read_payload_manifest_bytes(
             head,
             manifest,
             namespace="interactions",
             expected_media_type="application/vnd.sfra.interaction-entries+json",
-            label="interaction transcript",
         )
         try:
             decoded = json.loads(combined.decode("utf-8", errors="strict"))
@@ -1211,7 +1231,6 @@ class MemoryReader:
         if not isinstance(decoded, list) or any(not isinstance(item, dict) for item in decoded):
             raise MemoryReadError("interaction transcript payload must be an array of entry objects")
         return decoded
-
 
     def restore_session(
         self,
@@ -1752,17 +1771,14 @@ class MemoryReader:
         *,
         commit_sha: str | None = None,
     ) -> bytes:
-        """Read and verify every part of one exact computation-artifact snapshot."""
+        """Read and verify every chunk of one exact computation artifact."""
         head, _ = self._snapshot(commit_sha)
         artifact = self._load_object(head, artifact_sha256)
         payload = artifact.get("payload")
         if not isinstance(payload, Mapping):
             raise MemoryReadError("artifact payload manifest is invalid")
-        return self._read_verified_payload_manifest(
+        return self._read_payload_manifest_bytes(
             head,
             payload,
             namespace="artifacts",
-            expected_media_type=None,
-            label="artifact",
         )
-
