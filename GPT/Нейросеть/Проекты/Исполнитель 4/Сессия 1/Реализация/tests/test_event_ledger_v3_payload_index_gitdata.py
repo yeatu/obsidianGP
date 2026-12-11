@@ -309,8 +309,8 @@ def test_descriptor_path_tree_gets_share_one_hard_budget_across_cache_eviction(
         for method, route, _query in fake.calls
         if method == "GET" and "/git/blobs/" in route
     ]
-    assert budget.used == budget.limit == 15
-    assert len(tree_gets) == 15
+    assert budget.used == budget.limit == 14
+    assert len(tree_gets) == 14
     assert len(blob_gets) == 1
 
 
@@ -335,7 +335,7 @@ def test_chunk_inventory_and_descriptor_path_reads_share_one_tree_get_budget(
     monkeypatch.setattr(gitdata_module, "urlopen", fake.urlopen)
     port = GitHubGitDataPort(REPOSITORY, "synthetic-token", timeout=1.0)
     budget = _TreeGetBudget(
-        limit=15,
+        limit=14,
         purpose="combined v3 payload inventory",
     )
 
