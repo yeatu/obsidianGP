@@ -119,6 +119,7 @@ class GatewayTests(unittest.IsolatedAsyncioTestCase):
             False,
             0,
             -1,
+            10**10000,
         )
         for field in timing_fields:
             for invalid in invalid_values:
@@ -152,7 +153,7 @@ class GatewayTests(unittest.IsolatedAsyncioTestCase):
                     )
 
     async def test_max_upstream_attempts_requires_an_integer_not_a_boolean(self):
-        for invalid in (True, False, 1.5, 0, 4):
+        for invalid in (True, False, 1.5, "2", 0, 4):
             with self.subTest(value=invalid):
                 with self.assertRaisesRegex(ValueError, "integer between 1 and 3"):
                     GatewayService(
