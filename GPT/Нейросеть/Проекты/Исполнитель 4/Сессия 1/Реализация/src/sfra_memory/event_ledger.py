@@ -3292,6 +3292,11 @@ def audit_event_ledger_stream(
                 "read_blob_entry() together"
             )
         use_blob_entries = has_entry_iterator and has_blob_reader
+        if network_backed and not use_blob_entries:
+            raise EventLedgerStreamAuditError(
+                "network-backed facet-assignment reference scan requires "
+                "iter_file_entries() and read_blob_entry() together"
+            )
         iter_paths = getattr(port, "iter_paths", None)
         if not use_blob_entries and not callable(iter_paths):
             raise EventLedgerStreamAuditError(
@@ -3308,28 +3313,28 @@ def audit_event_ledger_stream(
             else terminal_phase_cursor.phase_position
         )
         phase_new_items = 0
-        if use_blob_entries:
-            # For v3 this is the same invocation-wide budget already charged
-            # for HEAD/root, payload-map nodes and manifest descriptor reads.
-            # V2 uses that same invocation-owned budget for this physical walk.
-            assignment_reference_tree_get_budget = (
-                payload_tree_get_budget or bootstrap_tree_get_budget
-            )
-            phase_iterator = iter(
-                entry_iterator(
-                    commit_sha,
-                    FACET_ASSIGNMENT_LINEAGE_REF_PATH_PREFIX,
-                    tree_get_budget=assignment_reference_tree_get_budget,
-                )
-            )
-        else:
-            # Compatibility for synthetic/legacy ports with neither half of
-            # the immutable blob-entry API. Never use this when a partial pair
-            # is exposed, because that would silently discard blob identity.
-            phase_iterator = iter(
-                iter_paths(commit_sha, FACET_ASSIGNMENT_LINEAGE_REF_PATH_PREFIX)
-            )
         try:
+            if use_blob_entries:
+                # For v3 this is the same invocation-wide budget already charged
+                # for HEAD/root, payload-map nodes and manifest descriptor reads.
+                # V2 uses that same invocation-owned budget for this physical walk.
+                assignment_reference_tree_get_budget = (
+                    payload_tree_get_budget or bootstrap_tree_get_budget
+                )
+                phase_iterator = iter(
+                    entry_iterator(
+                        commit_sha,
+                        FACET_ASSIGNMENT_LINEAGE_REF_PATH_PREFIX,
+                        tree_get_budget=assignment_reference_tree_get_budget,
+                    )
+                )
+            else:
+                # Compatibility for synthetic/legacy ports with neither half of
+                # the immutable blob-entry API. Never use this on network-backed
+                # adapters or when a partial pair is exposed.
+                phase_iterator = iter(
+                    iter_paths(commit_sha, FACET_ASSIGNMENT_LINEAGE_REF_PATH_PREFIX)
+                )
             while True:
                 try:
                     inventory_item = next(phase_iterator)
