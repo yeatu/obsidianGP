@@ -2860,6 +2860,18 @@ def test_streaming_event_audit_replays_taxonomy_state_when_resuming() -> None:
     assert resumed.taxonomy_snapshot_file_count == full.taxonomy_snapshot_file_count == 3
     assert resumed.orphan_taxonomy_snapshot_count == full.orphan_taxonomy_snapshot_count == 0
     assert resumed.event_record_file_count == full.event_record_file_count == 2
+    assert resumed.audit_report is not None
+    assert resumed.audit_report["completion_status"] == "complete"
+    assert resumed.audit_report["snapshot"]["event_head_sha256"] is not None
+    # This legacy taxonomy-only fixture has no four-family catalogue roots.
+    # The report must not claim that descriptor is a fully pinned root snapshot.
+    assert resumed.audit_report["snapshot"]["catalogue_descriptor_sha256"] is None
+    assert resumed.audit_report["snapshot"]["catalogue_family_root_sha256"] == {
+        "knowledge_records": None,
+        "interaction_records": None,
+        "facet_assignments": None,
+        "computation_artifacts": None,
+    }
 
 
 def test_streaming_event_audit_cursor_binds_exact_snapshot_and_audit_profile() -> None:
