@@ -3252,12 +3252,32 @@ def test_assignment_reference_cursor_rejects_changed_profile_and_snapshot() -> N
         actor_id="synthetic-model",
         created_at=proposal_time,
     )
+    review_time = "2026-12-10T11:15:00Z"
+    review = make_candidate_assignment_record(
+        taxonomy_digest,
+        state="confirmed",
+        created_at=review_time,
+        supersedes=proposal["assignment_id"],
+        review={
+            "reviewer": "owner",
+            "reviewed_at": review_time,
+            "outcome": "confirmed",
+        },
+    )
+    append_candidate_assignment(
+        port,
+        review,
+        event_id="phase-inventory-reference-binding-review",
+        actor_type="user",
+        actor_id="owner",
+        created_at=review_time,
+    )
 
     common = {
         "page_size": 1,
         "scan_orphan_facet_assignment_references": True,
-        "max_pages": 3,
-        "max_work_pages": 3,
+        "max_pages": 4,
+        "max_work_pages": 4,
         "max_items_per_invocation": 10,
         "max_phase_items_per_invocation": 1,
     }
