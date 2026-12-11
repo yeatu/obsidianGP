@@ -20,7 +20,13 @@ PAYLOAD_CHUNK_KEY_V1 = (
     "sha256(domain-separated-payload-chunk-namespace-and-digest-v1)"
 )
 PAYLOAD_CHUNK_DIGEST_VALUE_V1 = "sha256-digest-v1"
-PAYLOAD_CHUNK_LOCATION_VALUE_V1 = "sfra.memory.payload-chunk-location.v1"
+PAYLOAD_CHUNK_LOCATION_DESCRIPTOR_FORMAT_V1 = "sfra.memory.payload-chunk-location.v1"
+PAYLOAD_CHUNK_LOCATION_REFERENCE_VALUE_V1 = (
+    "sha256-reference-to-" + PAYLOAD_CHUNK_LOCATION_DESCRIPTOR_FORMAT_V1
+)
+# Keep the original Python symbol as a compatibility alias. Its value now
+# names the actual B+ mapping representation, not the descriptor JSON format.
+PAYLOAD_CHUNK_LOCATION_VALUE_V1 = PAYLOAD_CHUNK_LOCATION_REFERENCE_VALUE_V1
 MAX_ROOT_DESCRIPTOR_BYTES = 512 * 1024
 _SHA256_REF_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
 
@@ -39,7 +45,7 @@ class PayloadChunkRootValueContract:
 
     @property
     def uses_exact_locations(self) -> bool:
-        return self.value_format == PAYLOAD_CHUNK_LOCATION_VALUE_V1
+        return self.value_format == PAYLOAD_CHUNK_LOCATION_REFERENCE_VALUE_V1
 
 
 def payload_chunk_root_contract_fields(schema_version: int) -> dict[str, str]:
@@ -56,7 +62,7 @@ def payload_chunk_root_contract_fields(schema_version: int) -> dict[str, str]:
     if schema_version == 3:
         return {
             "payload_chunk_key": PAYLOAD_CHUNK_KEY_V1,
-            "payload_chunk_value": PAYLOAD_CHUNK_LOCATION_VALUE_V1,
+            "payload_chunk_value": PAYLOAD_CHUNK_LOCATION_REFERENCE_VALUE_V1,
         }
     raise PayloadChunkRootContractError("unsupported EventLedger payload-chunk root version")
 
@@ -154,14 +160,14 @@ def parse_payload_chunk_root_value_contract(
         )
 
     if schema_version == 3 and ledger_format == EVENT_LEDGER_V3_FORMAT:
-        if root.get("payload_chunk_value") != PAYLOAD_CHUNK_LOCATION_VALUE_V1:
+        if root.get("payload_chunk_value") != PAYLOAD_CHUNK_LOCATION_REFERENCE_VALUE_V1:
             raise PayloadChunkRootContractError(
                 "EventLedger v3 must explicitly declare the payload-chunk location value format"
             )
         return PayloadChunkRootValueContract(
             schema_version=3,
             key_format=PAYLOAD_CHUNK_KEY_V1,
-            value_format=PAYLOAD_CHUNK_LOCATION_VALUE_V1,
+            value_format=PAYLOAD_CHUNK_LOCATION_REFERENCE_VALUE_V1,
         )
 
     raise PayloadChunkRootContractError(
