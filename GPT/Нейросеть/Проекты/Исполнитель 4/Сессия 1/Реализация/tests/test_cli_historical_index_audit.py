@@ -42,6 +42,7 @@ def test_historical_index_audit_cli_uses_exact_commit_and_prints_json(monkeypatc
                 ("event_ledger", 2),
                 ("facet_lineage", 2),
             ),
+            tree_get_attempts=17,
         )
 
     monkeypatch.setattr(cli, "GitHubGitDataPort", FakePort)
@@ -73,6 +74,7 @@ def test_historical_index_audit_cli_uses_exact_commit_and_prints_json(monkeypatc
             ["event_ledger", 2],
             ["facet_lineage", 2],
         ],
+        "tree_get_attempts": 17,
     }
 
 
