@@ -314,6 +314,64 @@ def test_descriptor_path_tree_gets_share_one_hard_budget_across_cache_eviction(
     assert len(blob_gets) == 1
 
 
+def test_chunk_inventory_and_descriptor_path_reads_share_one_tree_get_budget(
+    monkeypatch,
+) -> None:
+    files, _root_bytes, refs = _make_v3_snapshot()
+    descriptor_sha = next(iter(refs.values()))
+    descriptor_path = payload_chunk_location_object_path(descriptor_sha)
+    chunk_bytes = b"synthetic physical payload chunk"
+    chunk_digest = content_digest(chunk_bytes)
+    chunk_path = payload_chunk_path(
+        "interactions",
+        chunk_digest,
+        SHA256_PREFIX_2_V1,
+    )
+    files[chunk_path] = chunk_bytes
+
+    fake = ExactCommitGitHub(files)
+    import sfra_memory.github_gitdata as gitdata_module
+
+    monkeypatch.setattr(gitdata_module, "urlopen", fake.urlopen)
+    port = GitHubGitDataPort(REPOSITORY, "synthetic-token", timeout=1.0)
+    budget = _TreeGetBudget(
+        limit=15,
+        purpose="combined v3 payload inventory",
+    )
+
+    entries = list(
+        port.iter_file_entries_with_budget(
+            COMMIT_SHA,
+            "memory/v1/interactions/chunks/",
+            tree_get_budget=budget,
+        )
+    )
+    assert [entry.path for entry in entries] == [chunk_path]
+    inventory_tree_gets = budget.used
+    assert 0 < inventory_tree_gets < budget.limit
+
+    # Force the following descriptor path read to traverse its trees again.
+    port._tree_entry_cache.clear()
+    port._tree_entry_cache_bytes = 0
+    with pytest.raises(
+        GitDataError,
+        match="combined v3 payload inventory exceeded its 15-request",
+    ):
+        port.read_file_streaming_with_budget(
+            COMMIT_SHA,
+            descriptor_path,
+            tree_get_budget=budget,
+        )
+
+    tree_gets = [
+        route
+        for method, route, _query in fake.calls
+        if method == "GET" and "/git/trees/" in route
+    ]
+    assert budget.used == budget.limit == 15
+    assert len(tree_gets) == 15
+
+
 def test_fixture_git_blob_sha_uses_git_object_header_nul() -> None:
     content = b"payload"
     expected = hashlib.sha1(
