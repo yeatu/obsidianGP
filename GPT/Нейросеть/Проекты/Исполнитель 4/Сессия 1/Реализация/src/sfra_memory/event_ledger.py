@@ -2923,6 +2923,13 @@ def audit_event_ledger_stream(
                 "catalogue taxonomy pointer does not match the final taxonomy event state"
             )
 
+    try:
+        entity_registry_summary = entity_registry_audit.validate()
+    except EntityRegistryStreamAuditError as exc:
+        raise EventLedgerStreamAuditError(
+            f"candidate Entity Registry revision/endpoint audit failed: {exc}"
+        ) from exc
+
     inventory_items_scanned = 0
 
     def consume_inventory_item(phase: str) -> None:
@@ -3314,13 +3321,6 @@ def audit_event_ledger_stream(
             raise EventLedgerStreamAuditError(
                 "payload chunk directory counts do not match the payload chunk reference index"
             )
-
-    try:
-        entity_registry_summary = entity_registry_audit.validate()
-    except EntityRegistryStreamAuditError as exc:
-        raise EventLedgerStreamAuditError(
-            f"candidate Entity Registry revision/endpoint audit failed: {exc}"
-        ) from exc
 
     catalogue_object_summary = None
     if scan_catalogue_objects:
