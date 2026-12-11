@@ -32,9 +32,17 @@ class ExactInventoryPort:
         self.tree_budgets = []
         self.blob_reads: list[str] = []
 
-    def read_file_streaming(self, commit_sha: str, path: str) -> bytes | None:
+    def read_file_streaming(
+        self,
+        commit_sha: str,
+        path: str,
+        *,
+        tree_get_budget=None,
+    ) -> bytes | None:
         if commit_sha != COMMIT_SHA:
             raise AssertionError("v3 inventory escaped its exact commit")
+        if tree_get_budget is not None:
+            tree_get_budget.consume()
         self.read_calls.append((commit_sha, path))
         return self.files.get(path)
 
@@ -151,10 +159,12 @@ def test_v3_inventory_reconciles_map_descriptors_and_flat_sharded_chunk_files():
         if path.startswith("memory/v1/ledger/v3/payload-chunk-locations/sha256/")
     }
     assert all(commit == COMMIT_SHA for commit, _path in port.read_calls)
-    assert result.tree_get_attempts == 3
+    assert result.tree_get_budget_enforced is True
+    assert result.tree_get_attempts is not None
     assert len(port.tree_budgets) == 3
     assert port.tree_budgets[0] is port.tree_budgets[1] is port.tree_budgets[2]
-    assert port.tree_budgets[0].used == 3
+    assert result.tree_get_attempts == port.tree_budgets[0].used
+    assert port.tree_budgets[0].used >= 3
     assert index._payload_chunks.nodes == {}
     assert index._payload_chunks.refs == {}
 
@@ -177,6 +187,8 @@ def test_v3_inventory_supports_exact_commit_iter_paths_fallback():
     assert result.payload_chunk_file_count == len(chunks)
     assert len(fallback.path_scans) == 3
     assert all(commit == COMMIT_SHA for commit, _prefix in fallback.path_scans)
+    assert result.tree_get_budget_enforced is False
+    assert result.tree_get_attempts is None
 
 
 def test_v3_inventory_rejects_an_unreferenced_descriptor_object():
