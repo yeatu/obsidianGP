@@ -86,6 +86,12 @@ def _validate_catalogue_v2(catalogue: Mapping[str, Any]) -> None:
         raise MemoryReadError("v2 catalogue failed strict schema validation") from None
 
 
+def _candidate_created_at(record: Mapping[str, Any]) -> str:
+    """Return the creation-time sort key, placing legacy records without one last."""
+    value = record.get("created_at")
+    return value if isinstance(value, str) else ""
+
+
 def _sort_candidates_newest(candidates: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
     """Return record candidates in the same deterministic newest-first order used by combined search.
 
@@ -97,7 +103,7 @@ def _sort_candidates_newest(candidates: Sequence[dict[str, Any]]) -> list[dict[s
     return sorted(
         candidates,
         key=lambda item: (
-            item["record"].get("created_at", ""),
+            _candidate_created_at(item["record"]),
             item["object_sha256"],
         ),
         reverse=True,
@@ -1738,10 +1744,7 @@ class MemoryReader:
             artifact = {"object_sha256": digest, "record": record}
             if not has_facet_filter:
                 if matches_base_filters(record, node_refs, interaction_refs):
-                    created_at = record.get("created_at")
-                    if not isinstance(created_at, str):
-                        raise MemoryReadError("computation artifact creation timestamp is invalid")
-                    heap_item = (created_at, digest, artifact)
+                    heap_item = (_candidate_created_at(record), digest, artifact)
                     if len(newest_heap) < limit:
                         heapq.heappush(newest_heap, heap_item)
                     elif heap_item[:2] > newest_heap[0][:2]:
