@@ -1489,6 +1489,7 @@ def audit_event_ledger_stream(
     max_pages: int | None = None,
     max_work_pages: int | None = None,
     max_items_per_invocation: int = MAX_AUDIT_ITEMS_PER_INVOCATION,
+    max_new_inventory_items_per_invocation: int | None = None,
 ) -> EventLedgerStreamAuditResult:
     """Audit every indexed event at one exact commit without materializing the ledger.
 
@@ -1504,10 +1505,11 @@ def audit_event_ledger_stream(
     Tree-node caches are cleared after every page so memory use does not grow
     with ledger length. max_pages limits forward event pages after replay;
     max_work_pages limits all event pages read in this invocation, including
-    the replayed prefix. max_items_per_invocation is a shared ceiling across all
-    requested terminal directory/object inventory scans; it counts each enumerated
-    file once before content hydration and is bound into the canonical profile and
-    resume cursor. Payload chunk inventory accepts canonical legacy flat paths and
+    the replayed prefix. max_items_per_invocation is the total terminal inventory work ceiling,
+    including any replayed prefix. max_new_inventory_items_per_invocation caps
+    newly advanced inventory items independently, so a future Mode A resume can
+    reserve work for replay without consuming its forward allowance. Both values
+    are bound into the canonical profile and resume cursor. Payload chunk inventory accepts canonical legacy flat paths and
     two-hex sharded paths, enforces the 20,000-file shard bound, and prefers exact
     Git blob-entry reads when the port exposes them. Mode A cursors carry only a phase position
     and exact snapshot/profile bindings. Every resume replays the prefix from
@@ -1564,6 +1566,7 @@ def audit_event_ledger_stream(
             max_pages=max_pages,
             max_work_pages=max_work_pages,
             max_items_per_invocation=max_items_per_invocation,
+            max_new_inventory_items_per_invocation=max_new_inventory_items_per_invocation,
             scan_orphan_event_records=scan_orphan_event_records,
             scan_orphan_payload_chunks=scan_orphan_payload_chunks,
             scan_orphan_taxonomy_snapshots=scan_orphan_taxonomy_snapshots,
