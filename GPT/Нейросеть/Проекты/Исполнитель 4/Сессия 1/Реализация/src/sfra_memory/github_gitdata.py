@@ -29,6 +29,11 @@ MAX_PENDING_TREE_NODES = 8_192
 # A canonical payload namespace has four ancestor trees, the chunks tree,
 # the sha256 directory and at most 256 two-hex shard trees.
 MAX_PAYLOAD_CHUNK_NAMESPACE_TREE_GETS = 262
+# The v3 descriptor directory has one additional ancestor before sha256.
+MAX_PAYLOAD_LOCATION_DESCRIPTOR_TREE_GETS = 263
+PAYLOAD_LOCATION_DESCRIPTOR_DIRECTORY = (
+    f"{MEMORY_ROOT}ledger/v3/payload-chunk-locations/sha256"
+)
 MAX_CACHEABLE_DIRECT_TREE_RESPONSE_BYTES = 512 * 1024
 MAX_CACHED_TREE_ENTRY_BYTES = 4 * 1024 * 1024
 _MAX_GET_ATTEMPTS = 3
@@ -44,19 +49,58 @@ class BranchConflict(GitDataError):
 
 
 @dataclass(slots=True)
-class _TreeGetBudget:
-    """Count actual non-recursive Git tree GET attempts for one namespace walk."""
+class GitTreeRequestBudget:
+    """Shared ceiling over actual non-recursive Git tree GET attempts.
+
+    The counter is consumed in the outbound request retry loop, before each
+    network attempt. Cache hits and Git blob-content GETs do not consume it.
+    """
 
     limit: int
     used: int = 0
+    purpose: str = "payload inventory"
+    parent: "GitTreeRequestBudget | None" = field(default=None, repr=False, compare=False)
+
+    def __post_init__(self) -> None:
+        if type(self.limit) is not int or self.limit < 1:
+            raise ValueError("Git tree request budget limit must be a positive integer")
+        if type(self.used) is not int or not 0 <= self.used <= self.limit:
+            raise ValueError("Git tree request budget usage is invalid")
+        if not isinstance(self.purpose, str) or not self.purpose.strip():
+            raise ValueError("Git tree request budget purpose must be non-empty")
+        if self.parent is not None and not isinstance(self.parent, GitTreeRequestBudget):
+            raise ValueError("Git tree request budget parent must be another budget")
+
+    def child(self, limit: int, *, purpose: str) -> "GitTreeRequestBudget":
+        """Create a per-walk ceiling that also consumes this invocation budget."""
+        return GitTreeRequestBudget(
+            limit=limit,
+            purpose=purpose,
+            parent=self,
+        )
 
     def consume(self) -> None:
+        # Check this scope first so an exhausted local ceiling does not consume
+        # an invocation-level slot for a request that must not be sent.
         if self.used >= self.limit:
             raise GitDataError(
-                "payload chunk namespace inventory exceeded its "
+                f"{self.purpose} exceeded its "
                 f"{self.limit}-request non-recursive Git tree GET budget"
             )
+        if self.parent is not None:
+            self.parent.consume()
         self.used += 1
+
+
+# Preserve the older private name for the existing v2 namespace scanner/tests.
+_TreeGetBudget = GitTreeRequestBudget
+
+
+# A v3 inventory invocation shares this cap across payload-map B+ node reads,
+# descriptor resolution, the descriptor directory, and both physical chunk
+# namespace walks. The 787-request layout maximum (263 + 262 + 262) leaves a
+# bounded allowance for B+ node/manifest resolution; overflow fails closed.
+MAX_V3_PAYLOAD_AUDIT_TREE_GETS = 4096
 
 
 @dataclass(frozen=True, slots=True)
@@ -368,6 +412,8 @@ class GitHubGitDataPort:
         self,
         commit_sha: str,
         prefix: str = MEMORY_ROOT,
+        *,
+        tree_get_budget: GitTreeRequestBudget | None = None,
     ) -> Iterator[GitBlobEntry]:
         """Yield path and immutable blob identity below a safe exact-commit prefix.
 
@@ -396,11 +442,33 @@ class GitHubGitDataPort:
             and prefix_parts[2] in {"interactions", "artifacts"}
             and prefix_parts[3] == "chunks"
         )
-        tree_get_budget = (
-            _TreeGetBudget(MAX_PAYLOAD_CHUNK_NAMESPACE_TREE_GETS)
-            if is_payload_chunk_namespace
-            else None
+        is_payload_location_directory = (
+            normalized_prefix == PAYLOAD_LOCATION_DESCRIPTOR_DIRECTORY
         )
+        if tree_get_budget is not None and not isinstance(tree_get_budget, GitTreeRequestBudget):
+            raise ValueError("tree_get_budget must be a GitTreeRequestBudget")
+        if is_payload_chunk_namespace:
+            local_budget_limit = MAX_PAYLOAD_CHUNK_NAMESPACE_TREE_GETS
+            local_budget_purpose = f"{prefix_parts[2]} payload chunk namespace inventory"
+        elif is_payload_location_directory:
+            local_budget_limit = MAX_PAYLOAD_LOCATION_DESCRIPTOR_TREE_GETS
+            local_budget_purpose = "v3 payload location descriptor inventory"
+        else:
+            local_budget_limit = None
+            local_budget_purpose = ""
+        if local_budget_limit is not None:
+            if tree_get_budget is None:
+                tree_get_budget = GitTreeRequestBudget(
+                    local_budget_limit,
+                    purpose=local_budget_purpose,
+                )
+            else:
+                # A shared v3 invocation budget never replaces the fixed
+                # per-directory ceiling: each physical prefix is a child scope.
+                tree_get_budget = tree_get_budget.child(
+                    local_budget_limit,
+                    purpose=local_budget_purpose,
+                )
 
         def read_tree(tree_sha: str) -> list[dict[str, Any]]:
             return self._tree_entries(
@@ -573,17 +641,49 @@ class GitHubGitDataPort:
         return content
 
     def read_file_streaming(self, commit_sha: str, path: str) -> bytes | None:
-        """Read one regular memory blob by walking only its exact path at a pinned commit.
+        """Read one regular memory blob at a pinned commit using ordinary tree reads."""
+        return self._read_file_streaming(
+            commit_sha,
+            path,
+            tree_get_budget=None,
+        )
 
-        Unlike read_file(), this method never constructs the commit-wide path
-        dictionary. Each direct tree response is bounded and small immutable
-        directory responses are cached under a separate global entry budget.
+    def read_file_streaming_with_budget(
+        self,
+        commit_sha: str,
+        path: str,
+        *,
+        tree_get_budget: GitTreeRequestBudget,
+    ) -> bytes | None:
+        """Read an exact path while charging each uncached Tree GET attempt.
+
+        This is the required capability for bounded v3 payload-map and
+        descriptor inventory reads. A caller reuses one budget across B+ node
+        loads, descriptor paths and physical prefix walks.
         """
+        if not isinstance(tree_get_budget, GitTreeRequestBudget):
+            raise ValueError("tree_get_budget must be a GitTreeRequestBudget")
+        return self._read_file_streaming(
+            commit_sha,
+            path,
+            tree_get_budget=tree_get_budget,
+        )
+
+    def _read_file_streaming(
+        self,
+        commit_sha: str,
+        path: str,
+        *,
+        tree_get_budget: GitTreeRequestBudget | None,
+    ) -> bytes | None:
         self._validate_memory_path(path)
         tree_sha = self._commit_tree_sha(commit_sha)
         parts = path.split("/")
         for index, name in enumerate(parts):
-            entries = self._tree_entries(tree_sha)
+            entries = self._tree_entries(
+                tree_sha,
+                tree_get_budget=tree_get_budget,
+            )
             entry = next((item for item in entries if item["path"] == name), None)
             if entry is None:
                 return None

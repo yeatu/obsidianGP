@@ -385,6 +385,8 @@ class EventLedgerIndexPair:
         port: CatalogueIndexReadPort,
         commit_sha: str,
         root_bytes: bytes,
+        *,
+        tree_get_budget: Any | None = None,
     ) -> "EventLedgerIndexPair":
         """Open all four roots at one immutable commit without scanning the trees."""
         if not isinstance(commit_sha, str) or not GIT_SHA_RE.fullmatch(commit_sha):
@@ -455,6 +457,7 @@ class EventLedgerIndexPair:
             node_path_prefix=EVENT_LEDGER_NODE_PATH_PREFIX,
             node_path_sharded=True,
             read_path_streaming=True,
+            tree_get_budget=tree_get_budget,
         )
         event_ids = PersistentBPlusTree.from_persisted_root(
             "mapping",
@@ -466,6 +469,7 @@ class EventLedgerIndexPair:
             node_path_prefix=EVENT_LEDGER_NODE_PATH_PREFIX,
             node_path_sharded=True,
             read_path_streaming=True,
+            tree_get_budget=tree_get_budget,
         )
         event_digests = PersistentBPlusTree.from_persisted_root(
             "mapping",
@@ -477,6 +481,7 @@ class EventLedgerIndexPair:
             node_path_prefix=EVENT_LEDGER_NODE_PATH_PREFIX,
             node_path_sharded=True,
             read_path_streaming=True,
+            tree_get_budget=tree_get_budget,
         )
         payload_chunks = PersistentBPlusTree.from_persisted_root(
             "mapping",
@@ -488,6 +493,7 @@ class EventLedgerIndexPair:
             node_path_prefix=EVENT_LEDGER_NODE_PATH_PREFIX,
             node_path_sharded=True,
             read_path_streaming=True,
+            tree_get_budget=tree_get_budget,
         )
         return cls(
             ordered,
@@ -1273,6 +1279,8 @@ def _verify_event_payload_chunks(
     commit_sha: str,
     read_file,
     payload_index: Any,
+    consume_inventory_item: Any | None = None,
+    namespace_tree_get_budgets: Mapping[str, Any] | None = None,
 ) -> int:
     """Verify versioned chunk manifests against the exact v2/v3 payload map.
 
@@ -1322,8 +1330,22 @@ def _verify_event_payload_chunks(
     transcript_bytes = bytearray() if record_kind == "interaction_record" else None
 
     def read_indexed_part(part) -> bytes | None:
+        if consume_inventory_item is not None:
+            # Charge every manifest part before descriptor or payload reads.
+            # Repeated references therefore consume the same invocation cap as
+            # physical descriptor/chunk inventory and cannot amplify reads.
+            consume_inventory_item("event payload manifest parts")
+        namespace_tree_get_budget = (
+            None
+            if namespace_tree_get_budgets is None
+            else namespace_tree_get_budgets.get(namespace)
+        )
         try:
-            location = payload_index.resolve(namespace, part.sha256)
+            location = payload_index.resolve(
+                namespace,
+                part.sha256,
+                tree_get_budget=namespace_tree_get_budget,
+            )
         except ValueError as exc:
             raise EventLedgerStreamAuditError(
                 f"payload chunk location index or descriptor is invalid: {exc}"
@@ -1393,8 +1415,11 @@ def _open_event_ledger_audit_indexes(
     port: Any,
     commit_sha: str,
     root_bytes: bytes,
+    *,
+    tree_get_budget: Any | None = None,
 ):
     """Open event indexes plus the version-aware payload map at one exact commit."""
+    from .github_gitdata import GitDataError
     from .event_ledger_payload_contract import (
         EVENT_LEDGER_V2_FORMAT,
         parse_payload_chunk_root_value_contract,
@@ -1411,6 +1436,7 @@ def _open_event_ledger_audit_indexes(
                 port,
                 commit_sha,
                 root_bytes,
+                tree_get_budget=tree_get_budget,
             )
             payload_index = EventLedgerPayloadChunkIndex(
                 port,
@@ -1424,6 +1450,7 @@ def _open_event_ledger_audit_indexes(
             port,
             commit_sha,
             root_bytes,
+            tree_get_budget=tree_get_budget,
         )
         root = _strict_json_object(root_bytes, "EventLedger v3 root descriptor")
         legacy_view = dict(root)
@@ -1438,6 +1465,7 @@ def _open_event_ledger_audit_indexes(
             port,
             commit_sha,
             canonical_json_bytes(legacy_view),
+            tree_get_budget=tree_get_budget,
         )
         # Keep the pair's internal B+ cursor bound to the canonical v2
         # compatibility-view descriptor passed to from_root_descriptor().
@@ -1450,6 +1478,7 @@ def _open_event_ledger_audit_indexes(
         CatalogueIndexError,
         EventLedgerIndexError,
         EventLedgerPayloadIndexError,
+        GitDataError,
         UnicodeDecodeError,
         json.JSONDecodeError,
         RecursionError,
@@ -1498,27 +1527,35 @@ def audit_event_ledger_stream(
     and each event's canonical payload object. Interaction/artifact payload
     manifests are checked one chunk at a time, with a 20 MiB per-record bound.
     Physical chunk inventory reconciles flat/sharded chunk files against the
-    exact-commit EventLedger map and validates every descriptor reached by a
-    map reference. It does not enumerate the descriptor-object directory for
-    unreferenced immutable descriptor blobs; that is a separate audit phase.
-    Tree-node caches are cleared after every page so memory use does not grow
-    with ledger length. max_pages limits forward event pages after replay;
-    max_work_pages limits all event pages read in this invocation, including
-    the replayed prefix. max_items_per_invocation is a shared ceiling across all
-    requested terminal directory/object inventory scans; it counts each enumerated
-    file once before content hydration and is bound into the canonical profile and
-    resume cursor. Payload chunk inventory accepts canonical legacy flat paths and
-    two-hex sharded paths, enforces the 20,000-file shard bound, and prefers exact
-    Git blob-entry reads when the port exposes them. Mode A cursors carry only a phase position
-    and exact snapshot/profile bindings. Every resume replays the prefix from
-    sequence zero; cursor contents never authorize skipping earlier events.
+    exact-commit EventLedger map. Under v2 it preserves digest-only semantics
+    and certifies only canonical flat chunk paths. Under v3 it also enumerates
+    the immutable descriptor-object directory, reconciles every descriptor
+    against the fourth-root map, and rejects missing, corrupt, unreferenced or
+    mismatched descriptor blobs as well as missing, corrupt, duplicate or
+    wrong-location chunk files. Tree-node caches are cleared after every page
+    so memory use does not grow with ledger length. max_pages limits forward
+    event pages after replay; max_work_pages limits all event pages read in this
+    invocation, including the replayed prefix. max_items_per_invocation is a
+    shared ceiling across event manifest parts and requested terminal
+    directory/object inventory scans. Each manifest part is charged before its
+    descriptor/chunk reads; each enumerated inventory file is charged once
+    before content hydration. The ceiling is bound into the canonical profile
+    and resume cursor. Payload chunk inventory accepts canonical legacy flat
+    paths and two-hex sharded paths, enforces the 20,000-file shard bound, and
+    prefers exact Git blob-entry reads. Mode A cursors carry only a phase
+    position and exact snapshot/profile bindings. Every resume replays the
+    prefix from sequence zero; cursor contents never authorize skipping earlier events.
 
-    Set the orphan-scan flags when the port provides paired exact-commit
-    iter_file_entries(commit_sha, prefix) and read_blob_entry(entry) methods, or
-    the legacy exact-commit iter_paths(commit_sha, prefix) + read_file fallback.
-    Physical orphan scans reconcile v2 digest-only entries against flat
-    paths and v3 descriptor entries against their exact flat or sharded paths.
-    Every v3 descriptor is resolved from the same pinned commit. Taxonomy
+    For v2 orphan scans, the port may expose paired exact-commit
+    iter_file_entries(commit_sha, prefix) and read_blob_entry(entry), or the
+    legacy exact-commit iter_paths(commit_sha, prefix) + read_file fallback.
+    V3 audits require read_file_streaming_with_budget() for every persisted
+    B+ node and descriptor exact-path read. When v3 physical inventory is
+    requested, the port must additionally expose paired iter_file_entries()
+    and read_blob_entry(); path-only fallback is not accepted. V3 scans the
+    descriptor-object directory and both physical chunk namespaces at the
+    same pinned commit, with per-directory and aggregate Tree GET budgets.
+    Taxonomy
     proposal/activation snapshots are replayed in event
     order against the initial taxonomy and final catalogue pointer. Facet
     assignment proposals, review transitions, cardinality-one constraints and
@@ -1578,7 +1615,49 @@ def audit_event_ledger_stream(
     if not callable(read_exact_file):
         read_exact_file = port.read_file
 
-    head_bytes = read_exact_file(commit_sha, EVENT_LEDGER_HEAD_PATH)
+    from .github_gitdata import (
+        GitHubGitDataPort,
+        GitTreeRequestBudget,
+        MAX_PAYLOAD_CHUNK_NAMESPACE_TREE_GETS,
+        MAX_PAYLOAD_LOCATION_DESCRIPTOR_TREE_GETS,
+        MAX_V3_PAYLOAD_AUDIT_TREE_GETS,
+    )
+
+    # Start the v3 invocation budget before the first exact-commit HEAD read.
+    # HEAD and root path resolution themselves can require multiple uncached
+    # non-recursive Tree GETs, so they belong to the same 4,096-attempt ceiling.
+    bootstrap_tree_get_budget = GitTreeRequestBudget(
+        MAX_V3_PAYLOAD_AUDIT_TREE_GETS,
+        purpose="EventLedger v3 payload audit",
+    )
+    budgeted_exact_read = getattr(port, "read_file_streaming_with_budget", None)
+    network_backed = (
+        isinstance(port, GitHubGitDataPort)
+        or getattr(port, "network_backed", False) is True
+        or getattr(port, "is_network_backed", False) is True
+    )
+    if network_backed and not callable(budgeted_exact_read):
+        # Refuse before HEAD/root path resolution: even bootstrap reads can
+        # issue multiple uncached Tree GETs and must never run unmetered.
+        raise EventLedgerStreamAuditError(
+            "network-backed EventLedger auditing requires read_file_streaming_with_budget()"
+        )
+
+    def read_bootstrap_file(pinned_commit: str, path: str) -> bytes | None:
+        if callable(budgeted_exact_read):
+            try:
+                return budgeted_exact_read(
+                    pinned_commit,
+                    path,
+                    tree_get_budget=bootstrap_tree_get_budget,
+                )
+            except Exception as exc:
+                raise EventLedgerStreamAuditError(
+                    f"bounded exact-commit bootstrap read failed: {exc}"
+                ) from exc
+        return read_exact_file(pinned_commit, path)
+
+    head_bytes = read_bootstrap_file(commit_sha, EVENT_LEDGER_HEAD_PATH)
     if head_bytes is None:
         raise EventLedgerStreamAuditError("candidate v2 event-ledger HEAD is missing")
     if len(head_bytes) > MAX_BLOB_BYTES:
@@ -1645,7 +1724,7 @@ def audit_event_ledger_stream(
             "replay continuation cannot complete under this profile"
         )
 
-    root_bytes = read_exact_file(commit_sha, head["root_path"])
+    root_bytes = read_bootstrap_file(commit_sha, head["root_path"])
     if root_bytes is None:
         raise EventLedgerStreamAuditError("candidate EventLedger root descriptor is missing")
     if len(root_bytes) > MAX_BLOB_BYTES:
@@ -1653,10 +1732,55 @@ def audit_event_ledger_stream(
     if content_digest(root_bytes) != head["root_sha256"]:
         raise EventLedgerStreamAuditError("candidate EventLedger root digest does not match HEAD")
 
+    from .event_ledger_payload_contract import parse_payload_chunk_root_value_contract
+
+    try:
+        payload_root_contract = parse_payload_chunk_root_value_contract(root_bytes)
+    except ValueError as exc:
+        raise EventLedgerStreamAuditError(
+            f"event-ledger payload root contract is invalid: {exc}"
+        ) from exc
+    if (
+        payload_root_contract.schema_version == 3
+        and not callable(budgeted_exact_read)
+    ):
+        raise EventLedgerStreamAuditError(
+            "v3 EventLedger auditing requires read_file_streaming_with_budget()"
+        )
+    # v3 reuses the very same budget already charged for HEAD and root reads.
+    # v2 retains its existing per-namespace inventory contract.
+    payload_tree_get_budget = (
+        bootstrap_tree_get_budget
+        if payload_root_contract.schema_version == 3
+        else None
+    )
+    # Exact-path descriptor resolution and manifest-part reads are separate
+    # namespace workloads. Each namespace gets its own 262-attempt child, while
+    # every attempt still consumes the same invocation-wide parent budget.
+    payload_namespace_tree_get_budgets = (
+        {
+            namespace: payload_tree_get_budget.child(
+                MAX_PAYLOAD_CHUNK_NAMESPACE_TREE_GETS,
+                purpose=f"{namespace} event manifest/descriptor exact-path reads",
+            )
+            for namespace in ("interactions", "artifacts")
+        }
+        if payload_tree_get_budget is not None
+        else {}
+    )
+    payload_descriptor_tree_get_budget = (
+        payload_tree_get_budget.child(
+            MAX_PAYLOAD_LOCATION_DESCRIPTOR_TREE_GETS,
+            purpose="v3 descriptor-directory replay/inventory",
+        )
+        if payload_tree_get_budget is not None
+        else None
+    )
     pair, payload_index = _open_event_ledger_audit_indexes(
         port,
         commit_sha,
         root_bytes,
+        tree_get_budget=payload_tree_get_budget,
     )
     if pair.event_count != event_count:
         raise EventLedgerStreamAuditError("event-ledger HEAD count disagrees with its event index roots")
@@ -1684,6 +1808,40 @@ def audit_event_ledger_stream(
 
     clear_audit_index_caches()
 
+    def read_payload_file(pinned_commit: str, path: str) -> bytes | None:
+        if payload_tree_get_budget is None:
+            return read_exact_file(pinned_commit, path)
+        bounded_reader = getattr(port, "read_file_streaming_with_budget", None)
+        if not callable(bounded_reader):
+            raise EventLedgerStreamAuditError(
+                "bounded v3 payload auditing requires read_file_streaming_with_budget()"
+            )
+        active_budget = payload_tree_get_budget
+        for namespace in ("interactions", "artifacts"):
+            if path.startswith(f"memory/v1/{namespace}/chunks/"):
+                active_budget = payload_namespace_tree_get_budgets[namespace]
+                break
+        try:
+            return bounded_reader(
+                pinned_commit,
+                path,
+                tree_get_budget=active_budget,
+            )
+        except Exception as exc:
+            raise EventLedgerStreamAuditError(
+                f"bounded exact-commit payload read failed: {exc}"
+            ) from exc
+
+    inventory_items_scanned = 0
+
+    def consume_inventory_item(phase: str) -> None:
+        nonlocal inventory_items_scanned
+        if inventory_items_scanned >= max_items_per_invocation:
+            raise EventLedgerStreamAuditError(
+                "event-ledger inventory item budget "
+                f"{max_items_per_invocation} exceeded during {phase}"
+            )
+        inventory_items_scanned += 1
 
     resume_position = 0
     if resume_cursor is not None:
@@ -2380,8 +2538,10 @@ def audit_event_ledger_stream(
                     payload_record,
                     record_kind=record_kind,
                     commit_sha=commit_sha,
-                    read_file=read_exact_file,
+                    read_file=read_payload_file,
                     payload_index=payload_index,
+                    consume_inventory_item=consume_inventory_item,
+                    namespace_tree_get_budgets=payload_namespace_tree_get_budgets,
                 )
 
                 if record_kind == "computation_artifact":
@@ -2853,17 +3013,6 @@ def audit_event_ledger_stream(
                 "catalogue taxonomy pointer does not match the final taxonomy event state"
             )
 
-    inventory_items_scanned = 0
-
-    def consume_inventory_item(phase: str) -> None:
-        nonlocal inventory_items_scanned
-        if inventory_items_scanned >= max_items_per_invocation:
-            raise EventLedgerStreamAuditError(
-                "event-ledger inventory item budget "
-                f"{max_items_per_invocation} exceeded during {phase}"
-            )
-        inventory_items_scanned += 1
-
     taxonomy_snapshot_file_count: int | None = None
     orphan_taxonomy_snapshot_count: int | None = None
     if scan_orphan_taxonomy_snapshots:
@@ -3021,7 +3170,37 @@ def audit_event_ledger_stream(
 
     payload_chunk_file_count: int | None = None
     orphan_payload_chunk_file_count: int | None = None
-    if scan_orphan_payload_chunks:
+    payload_location_inventory_summary: dict[str, int] | None = None
+    if scan_orphan_payload_chunks and payload_index.schema_version == 3:
+        from .event_ledger_v3_payload_inventory import (
+            EventLedgerV3PayloadInventoryError,
+            audit_event_ledger_v3_payload_locations,
+        )
+
+        try:
+            inventory_result = audit_event_ledger_v3_payload_locations(
+                port,
+                commit_sha,
+                payload_index,
+                tree_get_budget=payload_tree_get_budget,
+                namespace_tree_get_budgets=payload_namespace_tree_get_budgets,
+                descriptor_tree_get_budget=payload_descriptor_tree_get_budget,
+                consume_inventory_item=consume_inventory_item,
+            )
+        except EventLedgerV3PayloadInventoryError as exc:
+            raise EventLedgerStreamAuditError(
+                f"v3 payload location inventory audit failed: {exc}"
+            ) from exc
+        payload_chunk_file_count = inventory_result.payload_chunk_file_count
+        orphan_payload_chunk_file_count = 0
+        payload_location_inventory_summary = {
+            "location_reference_count": inventory_result.location_reference_count,
+            "location_descriptor_file_count": inventory_result.location_descriptor_file_count,
+            "payload_chunk_file_count": inventory_result.payload_chunk_file_count,
+            "tree_get_attempts": inventory_result.tree_get_attempts,
+            "blob_entry_reads": inventory_result.blob_entry_reads,
+        }
+    elif scan_orphan_payload_chunks:
         iter_file_entries = getattr(port, "iter_file_entries", None)
         read_blob_entry = getattr(port, "read_blob_entry", None)
         has_file_entries = callable(iter_file_entries)
@@ -3228,6 +3407,10 @@ def audit_event_ledger_stream(
             "file_count": payload_chunk_file_count or 0,
             "orphan_count": orphan_payload_chunk_file_count or 0,
         }
+        if payload_location_inventory_summary is not None:
+            phase_counts["orphan_payload_chunks"].update(
+                payload_location_inventory_summary
+            )
     if scan_orphan_taxonomy_snapshots:
         phase_counts["orphan_taxonomy_snapshots"] = {
             "file_count": taxonomy_snapshot_file_count or 0,

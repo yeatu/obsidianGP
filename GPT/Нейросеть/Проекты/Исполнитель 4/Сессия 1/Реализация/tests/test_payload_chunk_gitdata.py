@@ -11,7 +11,9 @@ import pytest
 from sfra_memory.github_gitdata import (
     GitDataError,
     GitHubGitDataPort,
+    GitTreeRequestBudget,
     MAX_PAYLOAD_CHUNK_NAMESPACE_TREE_GETS,
+    MAX_PAYLOAD_LOCATION_DESCRIPTOR_TREE_GETS,
     _TreeGetBudget,
 )
 from sfra_memory.payload_chunks import (
@@ -463,4 +465,276 @@ def test_payload_namespace_tree_budget_counts_retry_attempts_and_ignores_warm_ca
         method == "GET" and route == tree_route
         for method, route, _query in fake.calls
     ) == 2
+
+def test_shared_audit_budget_does_not_remove_per_namespace_262_get_ceiling(monkeypatch) -> None:
+    files: dict[str, bytes] = {}
+    for shard in range(256):
+        digest = "sha256:" + f"{shard:02x}" + "1" * 62
+        path = payload_chunk_path("interactions", digest, SHA256_PREFIX_2_V1)
+        files[path] = b"synthetic chunk"
+
+    # This extra non-canonical shard makes the directory walk require one
+    # more Tree GET than the fixed 256-way layout permits.
+    files["memory/v1/interactions/chunks/sha256/zz/unexpected.bin"] = b"unexpected"
+
+    fake = ShardedChunkGitHub(files)
+    monkeypatch.setattr("sfra_memory.github_gitdata.urlopen", fake.urlopen)
+    port = GitHubGitDataPort(
+        REPOSITORY,
+        "synthetic-token",
+        api_url="https://api.github.com",
+        timeout=1.0,
+    )
+    invocation_budget = GitTreeRequestBudget(
+        4096,
+        purpose="synthetic whole-audit budget",
+    )
+
+    with pytest.raises(
+        GitDataError,
+        match="interactions payload chunk namespace inventory exceeded its 262-request",
+    ):
+        list(
+            port.iter_file_entries(
+                COMMIT_SHA,
+                "memory/v1/interactions/chunks/",
+                tree_get_budget=invocation_budget,
+            )
+        )
+
+    tree_gets = [
+        call
+        for call in fake.calls
+        if call[0] == "GET" and "/git/trees/" in call[1]
+    ]
+    assert len(tree_gets) == MAX_PAYLOAD_CHUNK_NAMESPACE_TREE_GETS
+    assert invocation_budget.used == MAX_PAYLOAD_CHUNK_NAMESPACE_TREE_GETS
+
+
+def test_shared_audit_budget_preserves_263_get_descriptor_directory_ceiling(monkeypatch) -> None:
+    descriptor_prefix = "memory/v1/ledger/v3/payload-chunk-locations/sha256/"
+    files: dict[str, bytes] = {}
+    for shard in range(256):
+        descriptor_sha = "sha256:" + f"{shard:02x}" + "1" * 62
+        relative = descriptor_sha.split(":", 1)[1]
+        files[f"{descriptor_prefix}{relative[:2]}/{relative[2:]}.json"] = b"descriptor"
+
+    # One non-canonical 257th shard would require a 264th Tree GET.
+    files[f"{descriptor_prefix}zz/unexpected.json"] = b"unexpected"
+    fake = ShardedChunkGitHub(files)
+    monkeypatch.setattr("sfra_memory.github_gitdata.urlopen", fake.urlopen)
+    port = GitHubGitDataPort(
+        REPOSITORY,
+        "synthetic-token",
+        api_url="https://api.github.com",
+        timeout=1.0,
+    )
+    invocation_budget = GitTreeRequestBudget(
+        4096,
+        purpose="synthetic whole-audit budget",
+    )
+
+    with pytest.raises(
+        GitDataError,
+        match="v3 payload location descriptor inventory exceeded its 263-request",
+    ):
+        list(
+            port.iter_file_entries(
+                COMMIT_SHA,
+                descriptor_prefix,
+                tree_get_budget=invocation_budget,
+            )
+        )
+
+    tree_gets = [
+        call
+        for call in fake.calls
+        if call[0] == "GET" and "/git/trees/" in call[1]
+    ]
+    assert len(tree_gets) == MAX_PAYLOAD_LOCATION_DESCRIPTOR_TREE_GETS
+    assert invocation_budget.used == MAX_PAYLOAD_LOCATION_DESCRIPTOR_TREE_GETS
+
+
+def test_manifest_exact_path_reads_share_aggregate_budget_and_keep_per_namespace_ceiling(monkeypatch) -> None:
+    interaction_payload = b"synthetic interaction manifest chunk"
+    artifact_payload = b"synthetic artifact manifest chunk"
+    interaction_digest = "sha256:" + hashlib.sha256(interaction_payload).hexdigest()
+    artifact_digest = "sha256:" + hashlib.sha256(artifact_payload).hexdigest()
+    interaction_path = payload_chunk_path(
+        "interactions",
+        interaction_digest,
+        SHA256_PREFIX_2_V1,
+    )
+    artifact_path = payload_chunk_path(
+        "artifacts",
+        artifact_digest,
+        SHA256_PREFIX_2_V1,
+    )
+    fake = ShardedChunkGitHub(
+        {
+            interaction_path: interaction_payload,
+            artifact_path: artifact_payload,
+        }
+    )
+    monkeypatch.setattr("sfra_memory.github_gitdata.urlopen", fake.urlopen)
+    port = GitHubGitDataPort(
+        REPOSITORY,
+        "synthetic-token",
+        api_url="https://api.github.com",
+        timeout=1.0,
+    )
+    invocation_budget = GitTreeRequestBudget(
+        4096,
+        purpose="synthetic complete v3 audit",
+    )
+    interaction_budget = invocation_budget.child(
+        MAX_PAYLOAD_CHUNK_NAMESPACE_TREE_GETS,
+        purpose="interactions event manifest/descriptor exact-path reads",
+    )
+    artifact_budget = invocation_budget.child(
+        MAX_PAYLOAD_CHUNK_NAMESPACE_TREE_GETS,
+        purpose="artifacts event manifest/descriptor exact-path reads",
+    )
+
+    def clear_non_recursive_tree_cache() -> None:
+        # Make every exact-path read cold. Commit lookup is not a Tree GET.
+        port._tree_entry_cache.clear()
+        port._tree_entry_cache_bytes = 0
+
+    # A sharded chunk path has seven components and therefore seven uncached
+    # non-recursive Tree GETs. Thirty-seven reads consume 259 namespace slots.
+    for _ in range(MAX_PAYLOAD_CHUNK_NAMESPACE_TREE_GETS // 7):
+        clear_non_recursive_tree_cache()
+        assert port.read_file_streaming_with_budget(
+            COMMIT_SHA,
+            interaction_path,
+            tree_get_budget=interaction_budget,
+        ) == interaction_payload
+
+    assert interaction_budget.used == 259
+    clear_non_recursive_tree_cache()
+    with pytest.raises(
+        GitDataError,
+        match="interactions event manifest/descriptor exact-path reads exceeded its 262-request",
+    ):
+        port.read_file_streaming_with_budget(
+            COMMIT_SHA,
+            interaction_path,
+            tree_get_budget=interaction_budget,
+        )
+
+    tree_gets = [
+        call for call in fake.calls
+        if call[0] == "GET" and "/git/trees/" in call[1]
+    ]
+    blob_gets = [
+        call for call in fake.calls
+        if call[0] == "GET" and "/git/blobs/" in call[1]
+    ]
+    assert len(tree_gets) == 262
+    assert len(blob_gets) == 37
+    assert interaction_budget.used == 262
+    assert invocation_budget.used == 262
+
+    # Exhausting interactions must not consume the sibling artifact budget.
+    clear_non_recursive_tree_cache()
+    assert port.read_file_streaming_with_budget(
+        COMMIT_SHA,
+        artifact_path,
+        tree_get_budget=artifact_budget,
+    ) == artifact_payload
+
+    all_tree_gets = [
+        call for call in fake.calls
+        if call[0] == "GET" and "/git/trees/" in call[1]
+    ]
+    all_blob_gets = [
+        call for call in fake.calls
+        if call[0] == "GET" and "/git/blobs/" in call[1]
+    ]
+    assert artifact_budget.parent is invocation_budget
+    assert artifact_budget is not interaction_budget
+    assert artifact_budget.limit == MAX_PAYLOAD_CHUNK_NAMESPACE_TREE_GETS
+    assert artifact_budget.used == 7
+    assert interaction_budget.used == 262
+    assert invocation_budget.used == 269
+    assert len(all_tree_gets) == 269
+    assert len(all_blob_gets) == 38
+
+
+def test_budgeted_exact_path_read_counts_tree_gets_separately_from_blob_get(monkeypatch) -> None:
+    path = "memory/v1/ledger/v3/payload-chunk-locations/sha256/ab/" + "1" * 62 + ".json"
+    payload = b"synthetic descriptor bytes"
+    fake = ShardedChunkGitHub({path: payload})
+    monkeypatch.setattr("sfra_memory.github_gitdata.urlopen", fake.urlopen)
+    port = GitHubGitDataPort(
+        REPOSITORY,
+        "synthetic-token",
+        api_url="https://api.github.com",
+        timeout=1.0,
+    )
+    budget = GitTreeRequestBudget(
+        8,
+        purpose="synthetic exact descriptor read",
+    )
+
+    restored = port.read_file_streaming_with_budget(
+        COMMIT_SHA,
+        path,
+        tree_get_budget=budget,
+    )
+
+    tree_gets = [
+        call for call in fake.calls
+        if call[0] == "GET" and "/git/trees/" in call[1]
+    ]
+    blob_gets = [
+        call for call in fake.calls
+        if call[0] == "GET" and "/git/blobs/" in call[1]
+    ]
+
+    assert restored == payload
+    assert len(tree_gets) == 8
+    assert len(blob_gets) == 1
+    assert budget.used == len(tree_gets)
+    assert budget.used == 8
+
+
+def test_budgeted_exact_path_read_rejects_over_budget_before_blob_get(monkeypatch) -> None:
+    path = "memory/v1/ledger/v3/payload-chunk-locations/sha256/cd/" + "2" * 62 + ".json"
+    payload = b"synthetic descriptor bytes"
+    fake = ShardedChunkGitHub({path: payload})
+    monkeypatch.setattr("sfra_memory.github_gitdata.urlopen", fake.urlopen)
+    port = GitHubGitDataPort(
+        REPOSITORY,
+        "synthetic-token",
+        api_url="https://api.github.com",
+        timeout=1.0,
+    )
+    budget = GitTreeRequestBudget(
+        7,
+        purpose="synthetic exact descriptor read",
+    )
+
+    with pytest.raises(
+        GitDataError,
+        match="synthetic exact descriptor read exceeded its 7-request non-recursive Git tree GET budget",
+    ):
+        port.read_file_streaming_with_budget(
+            COMMIT_SHA,
+            path,
+            tree_get_budget=budget,
+        )
+
+    tree_gets = [
+        call for call in fake.calls
+        if call[0] == "GET" and "/git/trees/" in call[1]
+    ]
+    blob_gets = [
+        call for call in fake.calls
+        if call[0] == "GET" and "/git/blobs/" in call[1]
+    ]
+    assert len(tree_gets) == 7
+    assert blob_gets == []
+    assert budget.used == 7
 

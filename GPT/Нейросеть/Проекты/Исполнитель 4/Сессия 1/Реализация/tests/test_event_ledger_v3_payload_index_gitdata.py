@@ -21,7 +21,7 @@ from sfra_memory.event_ledger_payload_index import (
     EventLedgerPayloadChunkIndex,
     payload_chunk_location_object_path,
 )
-from sfra_memory.github_gitdata import GitHubGitDataPort
+from sfra_memory.github_gitdata import GitDataError, GitHubGitDataPort, GitTreeRequestBudget
 from sfra_memory.payload_chunks import (
     FLAT_SHA256_V1,
     SHA256_PREFIX_2_V1,
@@ -265,3 +265,113 @@ def test_fixture_git_blob_sha_uses_git_object_header_nul() -> None:
         b"blob " + str(len(content)).encode("ascii") + b"\0" + content
     ).hexdigest()
     assert ExactCommitGitHub._git_blob_sha(content) == expected
+
+def test_descriptor_inventory_walk_charges_all_256_shard_tree_gets(monkeypatch) -> None:
+    files: dict[str, bytes] = {}
+    for shard in range(256):
+        descriptor_sha = "sha256:" + f"{shard:02x}" + "d" * 62
+        path = payload_chunk_location_object_path(descriptor_sha)
+        files[path] = f"descriptor:{shard}".encode("ascii")
+
+    fake = ExactCommitGitHub(files)
+    import sfra_memory.github_gitdata as gitdata_module
+
+    monkeypatch.setattr(gitdata_module, "urlopen", fake.urlopen)
+    port = GitHubGitDataPort(
+        REPOSITORY,
+        "synthetic-token",
+        api_url="https://api.github.com",
+        timeout=1.0,
+    )
+    budget = GitTreeRequestBudget(
+        limit=263,
+        purpose="synthetic all-shards descriptor inventory",
+    )
+
+    entries = list(
+        port.iter_file_entries(
+            COMMIT_SHA,
+            "memory/v1/ledger/v3/payload-chunk-locations/sha256/",
+            tree_get_budget=budget,
+        )
+    )
+
+    tree_gets = [
+        route
+        for method, route, _query in fake.calls
+        if method == "GET" and "/git/trees/" in route
+    ]
+    assert len(entries) == 256
+    assert {entry.path for entry in entries} == set(files)
+    assert all(entry.commit_sha == COMMIT_SHA for entry in entries)
+    assert budget.used == len(tree_gets) == 263
+    assert not any("/git/blobs/" in route for method, route, _query in fake.calls)
+
+def test_namespace_exact_path_child_budgets_are_independent_and_compose_parent(monkeypatch) -> None:
+    interaction_path = "memory/v1/interactions/chunks/" + "1" * 64 + ".bin"
+    artifact_path = "memory/v1/artifacts/chunks/" + "2" * 64 + ".bin"
+    fake = ExactCommitGitHub({
+        interaction_path: b"synthetic interaction payload",
+        artifact_path: b"synthetic artifact payload",
+    })
+    import sfra_memory.github_gitdata as gitdata_module
+
+    monkeypatch.setattr(gitdata_module, "urlopen", fake.urlopen)
+    port = GitHubGitDataPort(
+        REPOSITORY,
+        "synthetic-token",
+        api_url="https://api.github.com",
+        timeout=1.0,
+    )
+    invocation_budget = GitTreeRequestBudget(
+        4096,
+        purpose="synthetic v3 invocation",
+    )
+    interaction_budget = invocation_budget.child(
+        262,
+        purpose="interactions event manifest/descriptor exact-path reads",
+    )
+    artifact_budget = invocation_budget.child(
+        262,
+        purpose="artifacts event manifest/descriptor exact-path reads",
+    )
+
+    def exhaust_namespace(path: str, child_budget: GitTreeRequestBudget) -> None:
+        while True:
+            # Force each immutable exact-path read to re-resolve its directory
+            # chain so the boundary is measured in actual outbound Tree GETs.
+            port._tree_entry_cache.clear()
+            port._tree_entry_cache_bytes = 0
+            try:
+                port.read_file_streaming_with_budget(
+                    COMMIT_SHA,
+                    path,
+                    tree_get_budget=child_budget,
+                )
+            except GitDataError:
+                return
+
+    exhaust_namespace(interaction_path, interaction_budget)
+    interaction_tree_gets = [
+        route
+        for method, route, _query in fake.calls
+        if method == "GET" and "/git/trees/" in route
+    ]
+    assert interaction_budget.used == invocation_budget.used == 262
+    assert len(interaction_tree_gets) == 262
+
+    # Exhausting one namespace does not spend the other namespace's child
+    # allowance. Both children still charge the same invocation parent.
+    exhaust_namespace(artifact_path, artifact_budget)
+    all_tree_gets = [
+        route
+        for method, route, _query in fake.calls
+        if method == "GET" and "/git/trees/" in route
+    ]
+    assert interaction_budget.used == 262
+    assert artifact_budget.used == 262
+    assert invocation_budget.used == 524
+    assert len(all_tree_gets) == 524
+    assert interaction_budget.parent is invocation_budget
+    assert artifact_budget.parent is invocation_budget
+
