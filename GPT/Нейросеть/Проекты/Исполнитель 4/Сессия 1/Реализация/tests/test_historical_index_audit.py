@@ -123,7 +123,12 @@ def event_ledger_root_node_path(digest: str) -> str:
     return EVENT_LEDGER_NODE_PATH_PREFIX + hex_digest[:2] + "/" + hex_digest[2:] + ".json"
 
 
-def add_lineage_root(files: dict[str, bytes], event_root_sha: str) -> None:
+def add_lineage_root(
+    files: dict[str, bytes],
+    event_root_sha: str,
+    *,
+    event_count: int,
+) -> None:
     index = FacetAssignmentLineageIndex.create_empty(
         leaf_capacity=2,
         fanout=3,
@@ -139,7 +144,7 @@ def add_lineage_root(files: dict[str, bytes], event_root_sha: str) -> None:
         for digest, raw in tree.created_nodes.items():
             files[facet_assignment_lineage_node_path(digest)] = raw
     files[FACET_ASSIGNMENT_LINEAGE_HEAD_PATH] = build_facet_assignment_lineage_head(
-        event_count=0,
+        event_count=event_count,
         event_ledger_root_sha256=event_root_sha,
         lineage_root_bytes=root_bytes,
     )
@@ -148,13 +153,14 @@ def add_lineage_root(files: dict[str, bytes], event_root_sha: str) -> None:
 
 
 def populated_fixture(events: list[tuple[str, str]] | None = None) -> FixturePort:
+    events = [] if events is None else events
     files: dict[str, bytes] = {}
     indexes = {
         family: add_catalogue_history(files, family)
         for family in CATALOGUE_FAMILIES
     }
     event_root_sha = add_event_ledger_root(files, events)
-    add_lineage_root(files, event_root_sha)
+    add_lineage_root(files, event_root_sha, event_count=len(events))
     files[f"{MEMORY_ROOT}catalogue/current.json"] = canonical_json_bytes({
         "format": "sfra.memory.catalogue.v2",
         "schema_version": 2,
