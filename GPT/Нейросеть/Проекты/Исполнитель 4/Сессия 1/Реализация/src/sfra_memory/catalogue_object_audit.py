@@ -109,6 +109,21 @@ def _clear_pair_caches(pairs: Mapping[str, CatalogueIndexPair]) -> None:
             tree.refs.clear()
 
 
+def _validate_object_directory_path(object_path: object) -> str:
+    if (
+        not isinstance(object_path, str)
+        or not object_path.startswith(OBJECT_DIRECTORY_PREFIX)
+        or not re.fullmatch(
+            r"[0-9a-f]{64}\\.json",
+            object_path[len(OBJECT_DIRECTORY_PREFIX):],
+        )
+    ):
+        raise CatalogueObjectAuditError(
+            "candidate object directory contains an out-of-scope or non-content-addressed path"
+        )
+    return object_path
+
+
 def _iter_object_file_contents(port: CatalogueObjectAuditPort, commit_sha: str):
     """Yield exact-commit object paths and bytes without re-resolving streamed blob paths.
 
@@ -130,9 +145,9 @@ def _iter_object_file_contents(port: CatalogueObjectAuditPort, commit_sha: str):
             object_path = getattr(entry, "path", None)
             blob_sha = getattr(entry, "blob_sha", None)
             size = getattr(entry, "size", None)
+            _validate_object_directory_path(object_path)
             if (
                 entry_commit != commit_sha
-                or not isinstance(object_path, str)
                 or not isinstance(blob_sha, str)
                 or not GIT_SHA_RE.fullmatch(blob_sha)
                 or (
@@ -157,6 +172,7 @@ def _iter_object_file_contents(port: CatalogueObjectAuditPort, commit_sha: str):
             "catalogue object audit requires exact-commit iter_paths() or file-entry streaming"
         )
     for object_path in iter_paths(commit_sha, OBJECT_DIRECTORY_PREFIX):
+        _validate_object_directory_path(object_path)
         yield object_path, _read_exact(port, commit_sha, object_path)
 
 
