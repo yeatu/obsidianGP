@@ -236,20 +236,24 @@ def test_auditor_preserves_v2_digest_only_flat_path_resolution() -> None:
     assert (COMMIT, flat_path) in port.calls
 
 
-def test_auditor_refuses_v3_orphan_scan_until_physical_location_reconciliation_exists() -> None:
-    with pytest.raises(EventLedgerStreamAuditError, match="v3 payload location directory reconciliation"):
-        _validate_payload_inventory_mode(
-            SimpleNamespace(schema_version=3),
-            scan_orphan_payload_chunks=True,
-        )
+def test_auditor_accepts_supported_v2_and_v3_physical_inventory_modes() -> None:
     _validate_payload_inventory_mode(
         SimpleNamespace(schema_version=2),
         scan_orphan_payload_chunks=True,
     )
     _validate_payload_inventory_mode(
         SimpleNamespace(schema_version=3),
+        scan_orphan_payload_chunks=True,
+    )
+    _validate_payload_inventory_mode(
+        SimpleNamespace(schema_version=3),
         scan_orphan_payload_chunks=False,
     )
+    with pytest.raises(EventLedgerStreamAuditError, match="explicit EventLedger v2 or v3"):
+        _validate_payload_inventory_mode(
+            SimpleNamespace(schema_version=4),
+            scan_orphan_payload_chunks=True,
+        )
 
 
 def test_payload_index_cache_can_be_cleared_between_bounded_audit_pages() -> None:
