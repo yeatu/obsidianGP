@@ -16,6 +16,7 @@ reconciliation possible through bounded point lookups at one pinned commit.
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import json
 import re
@@ -106,6 +107,9 @@ _EVENT_TARGET_TYPES_BY_RECORD_KIND = {
 EVENT_LEDGER_HEAD_PATH = "memory/v1/ledger/v2/HEAD.json"
 EVENT_OBJECT_PATH_PREFIX = "memory/v1/ledger/v2/event-objects/sha256/"
 MAX_EVENT_PAYLOAD_BYTES = 20 * 1024 * 1024
+_AUDIT_CURSOR_FORMAT = "sfra.memory.event-ledger-audit-cursor.v1"
+_AUDIT_CURSOR_PREFIX = _AUDIT_CURSOR_FORMAT + ":"
+MAX_AUDIT_CURSOR_BYTES = MAX_BLOB_BYTES
 MAX_EVENT_PAYLOAD_PARTS = 50_000
 MAX_EVENT_PAYLOAD_CHUNK_BYTES = MAX_BLOB_BYTES
 _EVENT_CHUNK_PATH_RE = re.compile(
@@ -1150,13 +1154,63 @@ class EventLedgerStreamAuditResult:
     facet_assignment_cardinality_groups_verified: int = 0
     facet_assignment_reference_file_count: int | None = None
     orphan_facet_assignment_reference_count: int | None = None
+    complete: bool = True
+    verified_event_count: int | None = None
+    next_cursor: str | None = None
 
 
 class EventLedgerStreamAuditError(EventLedgerIndexError):
     """An exact-commit event ledger failed streaming integrity validation."""
 
 
+def _encode_event_ledger_audit_cursor(state: Mapping[str, Any]) -> str:
+    """Encode a bounded continuation token with a corruption-detecting checksum.
 
+    The checksum is not an authentication mechanism. Cursors are continuation
+    state for a trusted audit runner, not signed attestations or a security
+    boundary. A completed audit is only returned after the final page and all
+    end-of-stream reconciliations have run.
+    """
+    if "checksum" in state:
+        raise EventLedgerStreamAuditError("audit cursor state contains a reserved checksum field")
+    payload = dict(state)
+    checksum = content_digest(canonical_json_bytes(payload))
+    payload["checksum"] = checksum
+    raw = canonical_json_bytes(payload)
+    if len(raw) > MAX_AUDIT_CURSOR_BYTES:
+        raise EventLedgerStreamAuditError("audit continuation cursor exceeds its bounded size")
+    encoded = base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
+    return _AUDIT_CURSOR_PREFIX + encoded
+
+
+def _decode_event_ledger_audit_cursor(token: str) -> dict[str, Any]:
+    """Decode a continuation token and reject malformed or altered bytes."""
+    if (
+        not isinstance(token, str)
+        or not token.startswith(_AUDIT_CURSOR_PREFIX)
+        or len(token) > (MAX_AUDIT_CURSOR_BYTES * 2)
+    ):
+        raise EventLedgerStreamAuditError("audit continuation cursor is malformed or oversized")
+    encoded = token[len(_AUDIT_CURSOR_PREFIX):]
+    try:
+        raw = base64.b64decode(
+            encoded + ("=" * ((4 - len(encoded) % 4) % 4)),
+            altchars=b"-_",
+            validate=True,
+        )
+        if len(raw) > MAX_AUDIT_CURSOR_BYTES:
+            raise ValueError("cursor is oversized")
+        payload = _strict_json_object(raw, "event-ledger audit cursor")
+    except (ValueError, EventLedgerIndexError):
+        raise EventLedgerStreamAuditError("audit continuation cursor is malformed") from None
+    checksum = payload.pop("checksum", None)
+    if (
+        not isinstance(checksum, str)
+        or not SHA256_REF_RE.fullmatch(checksum)
+        or checksum != content_digest(canonical_json_bytes(payload))
+    ):
+        raise EventLedgerStreamAuditError("audit continuation cursor checksum is invalid")
+    return payload
 
 
 def _verify_event_payload_chunks(
@@ -1280,6 +1334,8 @@ def audit_event_ledger_stream(
     scan_orphan_payload_chunks: bool = False,
     scan_orphan_taxonomy_snapshots: bool = False,
     scan_orphan_facet_assignment_references: bool = False,
+    resume_cursor: str | None = None,
+    max_pages: int | None = None,
 ) -> EventLedgerStreamAuditResult:
     """Audit every indexed event at one exact commit without materializing the ledger.
 
@@ -1307,6 +1363,17 @@ def audit_event_ledger_stream(
         or page_size > MAX_PAGE_ENTRIES
     ):
         raise EventLedgerStreamAuditError("event-ledger audit page size is outside the bounded range")
+    if max_pages is not None and (type(max_pages) is not int or max_pages < 1):
+        raise EventLedgerStreamAuditError("event-ledger audit max_pages must be a positive integer")
+
+    audit_options = {
+        "scan_orphan_event_records": scan_orphan_event_records,
+        "scan_orphan_payload_chunks": scan_orphan_payload_chunks,
+        "scan_orphan_taxonomy_snapshots": scan_orphan_taxonomy_snapshots,
+        "scan_orphan_facet_assignment_references": scan_orphan_facet_assignment_references,
+    }
+    if any(type(value) is not bool for value in audit_options.values()):
+        raise EventLedgerStreamAuditError("event-ledger audit scan options must be booleans")
 
     read_exact_file = getattr(port, "read_file_streaming", None)
     if not callable(read_exact_file):
@@ -1445,19 +1512,187 @@ def audit_event_ledger_stream(
                 f"facet-assignment lineage HEAD/root validation failed: {exc}"
             ) from exc
 
-    next_cursor: str | None = pair.cursor(0) if event_count else None
-    expected_sequence = 1
-    previous_event_sha: str | None = None
-    last_event_sha: str | None = None
-    last_event_id_key: str | None = None
-    last_previous_sha: str | None = None
-    page_count = 0
-    payload_chunks_verified = 0
-    facet_assignment_events_verified = 0
-    facet_assignment_reviews_verified = 0
-    facet_assignment_id_entries_verified = 0
-    facet_assignment_cardinality_groups_verified = 0
-    last_facet_assignment_sequence: int | None = None
+    resume_state: dict[str, Any] | None = None
+    if resume_cursor is not None:
+        resume_state = _decode_event_ledger_audit_cursor(resume_cursor)
+        required_cursor_fields = {
+            "commit_sha",
+            "event_count",
+            "facet_assignment_cardinality_groups_verified",
+            "facet_assignment_events_verified",
+            "facet_assignment_id_entries_verified",
+            "facet_assignment_reviews_verified",
+            "format",
+            "last_event_created_at",
+            "last_event_id",
+            "last_event_id_key",
+            "last_event_sha256",
+            "last_facet_assignment_sequence",
+            "last_previous_sha256",
+            "next_sequence",
+            "page_count",
+            "payload_chunks_verified",
+            "previous_event_sha256",
+            "root_sha256",
+            "scan_orphan_event_records",
+            "scan_orphan_facet_assignment_references",
+            "scan_orphan_payload_chunks",
+            "scan_orphan_taxonomy_snapshots",
+            "taxonomy_snapshot_paths",
+            "taxonomy_snapshots_verified",
+            "timeline_taxonomy_digest",
+            "timeline_taxonomy_path",
+        }
+        if set(resume_state) != required_cursor_fields:
+            raise EventLedgerStreamAuditError("audit continuation cursor fields are malformed")
+        if (
+            resume_state.get("format") != _AUDIT_CURSOR_FORMAT
+            or resume_state.get("commit_sha") != commit_sha
+            or resume_state.get("root_sha256") != head["root_sha256"]
+            or type(resume_state.get("event_count")) is not int
+            or resume_state["event_count"] != event_count
+            or any(resume_state.get(key) is not value for key, value in audit_options.items())
+        ):
+            raise EventLedgerStreamAuditError(
+                "audit continuation cursor is not bound to this exact commit, root, event count and scan options"
+            )
+
+        expected_sequence = resume_state.get("next_sequence")
+        processed_events = expected_sequence - 1 if type(expected_sequence) is int else -1
+        previous_event_sha = resume_state.get("previous_event_sha256")
+        last_event_sha = resume_state.get("last_event_sha256")
+        last_event_id_key = resume_state.get("last_event_id_key")
+        last_previous_sha = resume_state.get("last_previous_sha256")
+        last_event_id = resume_state.get("last_event_id")
+        last_event_created_at = resume_state.get("last_event_created_at")
+        page_count = resume_state.get("page_count")
+        payload_chunks_verified = resume_state.get("payload_chunks_verified")
+        facet_assignment_events_verified = resume_state.get("facet_assignment_events_verified")
+        facet_assignment_reviews_verified = resume_state.get("facet_assignment_reviews_verified")
+        facet_assignment_id_entries_verified = resume_state.get("facet_assignment_id_entries_verified")
+        facet_assignment_cardinality_groups_verified = resume_state.get("facet_assignment_cardinality_groups_verified")
+        last_facet_assignment_sequence = resume_state.get("last_facet_assignment_sequence")
+        resume_taxonomy_paths = resume_state.get("taxonomy_snapshot_paths")
+        resume_taxonomy_count = resume_state.get("taxonomy_snapshots_verified")
+        resume_timeline_path = resume_state.get("timeline_taxonomy_path")
+        resume_timeline_digest = resume_state.get("timeline_taxonomy_digest")
+
+        integer_fields = (
+            expected_sequence,
+            page_count,
+            payload_chunks_verified,
+            facet_assignment_events_verified,
+            facet_assignment_reviews_verified,
+            facet_assignment_id_entries_verified,
+            facet_assignment_cardinality_groups_verified,
+            resume_taxonomy_count,
+        )
+        if any(type(value) is not int or value < 0 for value in integer_fields):
+            raise EventLedgerStreamAuditError("audit continuation cursor counters are malformed")
+        if (
+            expected_sequence < 2
+            or expected_sequence > event_count
+            or page_count < 1
+            or page_count > processed_events
+            or facet_assignment_events_verified > processed_events
+            or facet_assignment_reviews_verified > facet_assignment_events_verified
+            or facet_assignment_id_entries_verified > facet_assignment_events_verified
+            or facet_assignment_cardinality_groups_verified > facet_assignment_events_verified
+            or payload_chunks_verified > processed_events * MAX_EVENT_PAYLOAD_PARTS
+        ):
+            raise EventLedgerStreamAuditError("audit continuation cursor counters exceed their bounds")
+        if (
+            not isinstance(previous_event_sha, str)
+            or not SHA256_REF_RE.fullmatch(previous_event_sha)
+            or last_event_sha != previous_event_sha
+            or not isinstance(last_event_id_key, str)
+            or not SHA256_REF_RE.fullmatch(last_event_id_key)
+            or (last_previous_sha is not None and (
+                not isinstance(last_previous_sha, str) or not SHA256_REF_RE.fullmatch(last_previous_sha)
+            ))
+            or not isinstance(last_event_id, str)
+            or not isinstance(last_event_created_at, str)
+        ):
+            raise EventLedgerStreamAuditError("audit continuation cursor event-chain state is malformed")
+        if event_id_key(last_event_id) != last_event_id_key:
+            raise EventLedgerStreamAuditError("audit continuation cursor event ID key is inconsistent")
+        if last_facet_assignment_sequence is not None and (
+            type(last_facet_assignment_sequence) is not int
+            or not 1 <= last_facet_assignment_sequence <= processed_events
+        ):
+            raise EventLedgerStreamAuditError("audit continuation cursor assignment sequence is malformed")
+        if (
+            (facet_assignment_events_verified == 0) != (last_facet_assignment_sequence is None)
+            or (facet_assignment_events_verified == 0 and (
+                facet_assignment_reviews_verified
+                or facet_assignment_id_entries_verified
+                or facet_assignment_cardinality_groups_verified
+            ))
+        ):
+            raise EventLedgerStreamAuditError("audit continuation cursor assignment counters are inconsistent")
+        if (
+            not isinstance(resume_taxonomy_paths, list)
+            or len(resume_taxonomy_paths) > MAX_TAXONOMY_SNAPSHOTS
+            or any(not isinstance(path, str) for path in resume_taxonomy_paths)
+            or resume_taxonomy_paths != sorted(set(resume_taxonomy_paths))
+            or resume_taxonomy_count != len(resume_taxonomy_paths)
+        ):
+            raise EventLedgerStreamAuditError("audit continuation cursor taxonomy path state is malformed")
+        if resume_taxonomy_paths:
+            if (
+                TAXONOMY_INITIAL_PATH not in resume_taxonomy_paths
+                or not isinstance(resume_timeline_path, str)
+                or resume_timeline_path not in resume_taxonomy_paths
+                or not isinstance(resume_timeline_digest, str)
+                or not SHA256_REF_RE.fullmatch(resume_timeline_digest)
+            ):
+                raise EventLedgerStreamAuditError("audit continuation cursor taxonomy state is incomplete")
+        elif resume_timeline_path is not None or resume_timeline_digest is not None or resume_taxonomy_count != 0:
+            raise EventLedgerStreamAuditError("audit continuation cursor has taxonomy state without snapshots")
+
+        anchor_sha = pair.ordered.get(expected_sequence - 2)
+        if anchor_sha != last_event_sha:
+            raise EventLedgerStreamAuditError("audit continuation cursor event anchor is not in the exact ordered root")
+        anchor_bytes = read_exact_file(commit_sha, event_record_path(last_event_sha))
+        if anchor_bytes is None or content_digest(anchor_bytes) != last_event_sha:
+            raise EventLedgerStreamAuditError("audit continuation cursor anchor event is missing or corrupt")
+        try:
+            anchor_event = _validated_event_record(anchor_bytes)
+        except EventLedgerIndexError as exc:
+            raise EventLedgerStreamAuditError(
+                f"audit continuation cursor anchor event is invalid: {exc}"
+            ) from exc
+        if (
+            anchor_event.get("sequence") != processed_events
+            or anchor_event.get("event_id") != last_event_id
+            or event_id_key(anchor_event["event_id"]) != last_event_id_key
+            or anchor_event.get("previous_event_sha256") != last_previous_sha
+            or anchor_event.get("created_at") != last_event_created_at
+        ):
+            raise EventLedgerStreamAuditError("audit continuation cursor anchor metadata is inconsistent")
+        next_cursor = pair.cursor(expected_sequence - 1)
+    else:
+        expected_sequence = 1
+        previous_event_sha = None
+        last_event_sha = None
+        last_event_id_key = None
+        last_previous_sha = None
+        last_event_id = None
+        last_event_created_at = None
+        page_count = 0
+        payload_chunks_verified = 0
+        facet_assignment_events_verified = 0
+        facet_assignment_reviews_verified = 0
+        facet_assignment_id_entries_verified = 0
+        facet_assignment_cardinality_groups_verified = 0
+        last_facet_assignment_sequence = None
+        resume_taxonomy_paths = None
+        resume_taxonomy_count = 0
+        resume_timeline_path = None
+        resume_timeline_digest = None
+        next_cursor = pair.cursor(0) if event_count else None
+
+    pages_this_call = 0
     facet_assignment_schema_validator: Any | None = None
     taxonomy_schema_validator: Any | None = None
     timeline_taxonomy: dict[str, Any] | None = None
@@ -1467,8 +1702,6 @@ def audit_event_ledger_stream(
     taxonomy_snapshots_verified = 0
     taxonomy_snapshot_file_count: int | None = None
     orphan_taxonomy_snapshot_count: int | None = None
-    last_event_id: str | None = None
-    last_event_created_at: str | None = None
     record_schema_validators: dict[str, Draft202012Validator] = {}
 
     def load_record_schema(record_kind: str) -> Draft202012Validator:
@@ -1675,6 +1908,42 @@ def audit_event_ledger_stream(
             )
         return snapshot, raw
 
+    if resume_state is not None and resume_taxonomy_paths:
+        ensure_taxonomy_timeline()
+        restored_current_taxonomy: dict[str, Any] | None = None
+        for saved_path in resume_taxonomy_paths:
+            if saved_path == TAXONOMY_INITIAL_PATH:
+                if saved_path == resume_timeline_path:
+                    if content_digest(read_exact_file(commit_sha, saved_path) or b"") != resume_timeline_digest:
+                        raise EventLedgerStreamAuditError("audit continuation cursor initial taxonomy digest is inconsistent")
+                    restored_current_taxonomy = timeline_taxonomy
+                continue
+            match = _TAXONOMY_SNAPSHOT_RE.fullmatch(saved_path)
+            if match is None:
+                raise EventLedgerStreamAuditError("audit continuation cursor contains a non-canonical taxonomy path")
+            saved_digest = "sha256:" + match.group(4)
+            restored_snapshot, _restored_bytes = read_taxonomy_snapshot(
+                saved_path,
+                saved_digest,
+                match.group(1),
+                int(match.group(2)),
+                match.group(3),
+            )
+            taxonomy_snapshot_paths.add(saved_path)
+            taxonomy_snapshots_verified += 1
+            if saved_path == resume_timeline_path:
+                restored_current_taxonomy = restored_snapshot
+        if (
+            taxonomy_snapshot_paths != set(resume_taxonomy_paths)
+            or taxonomy_snapshots_verified != resume_taxonomy_count
+            or resume_timeline_path not in taxonomy_snapshot_paths
+            or restored_current_taxonomy is None
+        ):
+            raise EventLedgerStreamAuditError("audit continuation cursor taxonomy state failed exact-commit restoration")
+        timeline_taxonomy = restored_current_taxonomy
+        timeline_taxonomy_path = resume_timeline_path
+        timeline_taxonomy_digest = resume_timeline_digest
+
     while next_cursor is not None:
         try:
             page = pair.page_from_cursor(next_cursor, page_size)
@@ -1684,6 +1953,7 @@ def audit_event_ledger_stream(
         if not isinstance(items, list) or not items or len(items) > page_size:
             raise EventLedgerStreamAuditError("event-ledger page is empty or exceeds its bound")
         page_count += 1
+        pages_this_call += 1
 
         for sequence, event_sha in items:
             if sequence != expected_sequence:
@@ -2086,6 +2356,50 @@ def audit_event_ledger_stream(
         for tree in (pair.ordered, pair.event_ids, pair.event_digests, pair.payload_chunks):
             tree.nodes.clear()
             tree.refs.clear()
+
+        if max_pages is not None and pages_this_call >= max_pages and next_cursor is not None:
+            cursor_state = {
+                "format": _AUDIT_CURSOR_FORMAT,
+                "commit_sha": commit_sha,
+                "root_sha256": head["root_sha256"],
+                "event_count": event_count,
+                "next_sequence": expected_sequence,
+                "previous_event_sha256": previous_event_sha,
+                "last_event_sha256": last_event_sha,
+                "last_event_id_key": last_event_id_key,
+                "last_previous_sha256": last_previous_sha,
+                "last_event_id": last_event_id,
+                "last_event_created_at": last_event_created_at,
+                "page_count": page_count,
+                "payload_chunks_verified": payload_chunks_verified,
+                "facet_assignment_events_verified": facet_assignment_events_verified,
+                "facet_assignment_reviews_verified": facet_assignment_reviews_verified,
+                "facet_assignment_id_entries_verified": facet_assignment_id_entries_verified,
+                "facet_assignment_cardinality_groups_verified": facet_assignment_cardinality_groups_verified,
+                "last_facet_assignment_sequence": last_facet_assignment_sequence,
+                "taxonomy_snapshots_verified": taxonomy_snapshots_verified,
+                "taxonomy_snapshot_paths": sorted(taxonomy_snapshot_paths),
+                "timeline_taxonomy_path": timeline_taxonomy_path,
+                "timeline_taxonomy_digest": timeline_taxonomy_digest,
+                **audit_options,
+            }
+            encoded_resume_cursor = _encode_event_ledger_audit_cursor(cursor_state)
+            return EventLedgerStreamAuditResult(
+                commit_sha=commit_sha,
+                root_sha256=head["root_sha256"],
+                event_count=event_count,
+                page_count=page_count,
+                last_event_sha256=last_event_sha,
+                payload_chunks_verified=payload_chunks_verified,
+                taxonomy_snapshots_verified=taxonomy_snapshots_verified,
+                facet_assignment_events_verified=facet_assignment_events_verified,
+                facet_assignment_reviews_verified=facet_assignment_reviews_verified,
+                facet_assignment_id_entries_verified=facet_assignment_id_entries_verified,
+                facet_assignment_cardinality_groups_verified=facet_assignment_cardinality_groups_verified,
+                complete=False,
+                verified_event_count=expected_sequence - 1,
+                next_cursor=encoded_resume_cursor,
+            )
 
     if expected_sequence != event_count + 1:
         raise EventLedgerStreamAuditError("event-ledger stream ended before the declared event count")
@@ -2557,6 +2871,9 @@ def audit_event_ledger_stream(
         facet_assignment_cardinality_groups_verified=facet_assignment_cardinality_groups_verified,
         facet_assignment_reference_file_count=facet_assignment_reference_file_count,
         orphan_facet_assignment_reference_count=orphan_facet_assignment_reference_count,
+        complete=True,
+        verified_event_count=event_count,
+        next_cursor=None,
     )
 
 
