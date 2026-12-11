@@ -266,3 +266,45 @@ def test_reader_rejects_aggregate_digest_mismatch_after_part_verification() -> N
 
     expected_paths = [part["path"] for part in manifest["parts"]]
     assert port.calls == [(COMMIT, path) for path in expected_paths]
+
+def test_interaction_reader_rejects_nonempty_inline_entries_when_manifest_is_present() -> None:
+    entries = [{"entry_id": "chunked-1", "role": "assistant", "content": "chunked"}]
+    payload = canonical_json_bytes(entries)
+    manifest, files = v2_manifest("interactions", payload, INTERACTION_MEDIA)
+    port = ExactCommitPort(files)
+    reader = MemoryReader(port)
+
+    with pytest.raises(
+        MemoryReadError,
+        match="chunked interaction also contains inline transcript entries",
+    ):
+        reader._load_interaction_entries(
+            COMMIT,
+            {
+                "entries": [{"entry_id": "inline-conflict", "role": "user", "content": "other"}],
+                "transcript_payload": manifest,
+            },
+        )
+
+    assert port.calls == []
+
+
+def test_interaction_reader_treats_missing_inline_entries_as_empty_for_chunked_manifest() -> None:
+    entries = [
+        {"entry_id": "omitted-1", "role": "user", "content": "missing entries remains compatible"},
+        {"entry_id": "omitted-2", "role": "assistant", "content": "manifest is still authoritative"},
+    ]
+    payload = canonical_json_bytes(entries)
+    manifest, _files = v2_manifest("interactions", payload, INTERACTION_MEDIA)
+    port = ExactCommitPort(_files)
+    reader = MemoryReader(port)
+
+    restored = reader._load_interaction_entries(
+        COMMIT,
+        {"transcript_payload": manifest},
+    )
+
+    assert restored == entries
+    expected_paths = [part["path"] for part in manifest["parts"]]
+    assert port.calls == [(COMMIT, path) for path in expected_paths]
+
