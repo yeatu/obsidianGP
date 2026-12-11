@@ -381,6 +381,28 @@ def test_cursor_accepts_later_phase_at_exact_forward_page_cap_boundary() -> None
     assert plan[0] == AuditReplayStep("events", None)
 
 
+def test_cursor_rejects_work_profile_that_cannot_finish_the_pinned_ledger() -> None:
+    profile = AuditProfile.for_event_ledger_stream(
+        page_size=10,
+        max_pages=1,
+        max_work_pages=3,
+    )
+    # Four total event pages cannot be completed under a fixed three-page
+    # invocation work cap: the final invocation must replay its prefix and
+    # read the final page. Reject before accepting any intermediate cursor.
+    with pytest.raises(
+        AuditResumeCursorError,
+        match="total event page",
+    ):
+        AuditResumeCursor.create(
+            profile,
+            make_snapshot(),
+            event_count=40,
+            phase="events",
+            phase_position=10,
+        )
+
+
 def test_event_phase_cursor_position_accumulates_across_forward_page_invocations() -> None:
     profile = AuditProfile.for_event_ledger_stream(
         page_size=10,
