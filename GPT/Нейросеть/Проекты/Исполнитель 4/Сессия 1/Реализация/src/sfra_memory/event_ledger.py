@@ -3238,14 +3238,29 @@ def audit_event_ledger_stream(
         event_record_file_count = 0
         orphan_event_record_count = 0
         indexed_event_file_count = 0
+        phase_prefix_position = (
+            phase_cursor.phase_position
+            if phase_cursor is not None and phase_cursor.phase == "orphan_event_records"
+            else 0
+        )
+        phase_new_items = 0
+        phase_iterator = iter(iter_paths(commit_sha, EVENT_RECORD_PATH_PREFIX))
         try:
-            for path in iter_paths(commit_sha, EVENT_RECORD_PATH_PREFIX):
+            while True:
+                try:
+                    path = next(phase_iterator)
+                except StopIteration:
+                    break
                 if not isinstance(path, str) or not path.startswith(EVENT_RECORD_PATH_PREFIX):
-                    raise EventLedgerStreamAuditError("event-record path iterator returned a path outside its prefix")
+                    raise EventLedgerStreamAuditError(
+                        "event-record path iterator returned a path outside its prefix"
+                    )
                 filename = path[len(EVENT_RECORD_PATH_PREFIX):]
                 match = _EVENT_RECORD_FILENAME_RE.fullmatch(filename)
                 if match is None:
-                    raise EventLedgerStreamAuditError("event-record directory contains a non-sharded digest filename")
+                    raise EventLedgerStreamAuditError(
+                        "event-record directory contains a non-sharded digest filename"
+                    )
                 consume_inventory_item("event records")
                 event_sha = "sha256:" + match.group(1) + match.group(2)
                 event_record_file_count += 1
@@ -3255,11 +3270,95 @@ def audit_event_ledger_stream(
                     indexed_event_file_count += 1
                 if event_record_file_count % page_size == 0:
                     clear_audit_index_caches()
+
+                # Mode A never seeks to phase_position. Every invocation reads
+                # and validates the complete saved prefix again at this commit.
+                if (
+                    max_phase_items_per_invocation is not None
+                    and event_record_file_count > phase_prefix_position
+                ):
+                    phase_new_items += 1
+                    if phase_new_items >= max_phase_items_per_invocation:
+                        if orphan_event_record_count:
+                            raise EventLedgerStreamAuditError(
+                                f"event-record directory contains {orphan_event_record_count} "
+                                "unindexed orphan file(s)"
+                            )
+
+                        # Determine whether this was an exact end-of-directory
+                        # boundary. A non-empty suffix needs both aggregate
+                        # inventory headroom and another bounded invocation.
+                        try:
+                            next(phase_iterator)
+                        except StopIteration:
+                            break
+
+                        if inventory_items_scanned >= max_items_per_invocation:
+                            raise EventLedgerStreamAuditError(
+                                "orphan event-record phase exceeds the global inventory "
+                                "budget and cannot make bounded Mode A replay progress"
+                            )
+
+                        try:
+                            phase_token = AuditResumeCursor.create(
+                                audit_profile,
+                                audit_snapshot,
+                                event_count=event_count,
+                                phase="orphan_event_records",
+                                phase_position=event_record_file_count,
+                            ).encode()
+                        except AuditResumeCursorError as exc:
+                            raise EventLedgerStreamAuditError(
+                                f"canonical orphan-event inventory cursor cannot be emitted: {exc}"
+                            ) from exc
+                        return EventLedgerStreamAuditResult(
+                            commit_sha=commit_sha,
+                            root_sha256=head["root_sha256"],
+                            event_count=event_count,
+                            page_count=page_count,
+                            last_event_sha256=last_event_sha,
+                            event_record_file_count=event_record_file_count,
+                            # The unscanned suffix can still contain orphan files.
+                            orphan_event_record_count=None,
+                            payload_chunks_verified=payload_chunks_verified,
+                            taxonomy_snapshots_verified=taxonomy_snapshots_verified,
+                            facet_assignment_events_verified=facet_assignment_events_verified,
+                            facet_assignment_reviews_verified=facet_assignment_reviews_verified,
+                            facet_assignment_id_entries_verified=facet_assignment_id_entries_verified,
+                            facet_assignment_cardinality_groups_verified=facet_assignment_cardinality_groups_verified,
+                            entity_revisions_verified=entity_registry_summary["entity_revision_count"],
+                            entities_verified=entity_registry_summary["entity_count"],
+                            relation_revisions_verified=entity_registry_summary["relation_revision_count"],
+                            relations_verified=entity_registry_summary["relation_count"],
+                            complete=False,
+                            verified_event_count=event_count,
+                            next_cursor=phase_token,
+                            replayed_page_count=replayed_page_count,
+                            audit_profile_sha256=audit_profile_sha256,
+                            audit_report=build_report(
+                                audit_profile.required_phases[
+                                    :audit_profile.required_phases.index("orphan_event_records")
+                                ]
+                            ),
+                            inventory_items_scanned=inventory_items_scanned,
+                            resume_phase="orphan_event_records",
+                            verified_phase_items=event_record_file_count,
+                        )
         except EventLedgerStreamAuditError:
             raise
         except Exception as exc:
-            raise EventLedgerStreamAuditError("streaming event-record path enumeration failed") from exc
+            raise EventLedgerStreamAuditError(
+                "streaming event-record path enumeration failed"
+            ) from exc
 
+        if (
+            phase_cursor is not None
+            and phase_cursor.phase == "orphan_event_records"
+            and event_record_file_count < phase_cursor.phase_position
+        ):
+            raise EventLedgerStreamAuditError(
+                "phase-aware audit cursor position exceeds the exact-commit event-record inventory"
+            )
         if indexed_event_file_count != event_count:
             raise EventLedgerStreamAuditError(
                 "event-record directory count does not match indexed event count"
