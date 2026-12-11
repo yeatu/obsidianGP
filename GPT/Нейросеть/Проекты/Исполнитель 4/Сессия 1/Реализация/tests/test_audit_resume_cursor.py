@@ -293,22 +293,80 @@ def test_cursor_rejects_later_phase_when_full_event_replay_exceeds_work_page_cap
         )
 
 
-def test_cursor_rejects_event_prefix_when_replay_exceeds_work_page_cap() -> None:
+def test_cursor_rejects_work_profile_that_cannot_finish_the_pinned_ledger() -> None:
     profile = AuditProfile.for_event_ledger_stream(
         page_size=10,
-        max_work_pages=1,
+        max_pages=1,
+        max_work_pages=3,
     )
+    # Four total event pages cannot be completed under a fixed three-page
+    # invocation work cap: the final invocation must replay its prefix and
+    # read the final page. Reject before accepting any intermediate cursor.
     with pytest.raises(
         AuditResumeCursorError,
-        match="exceeding max_event_work_pages_per_invocation",
+        match="total event page",
     ):
         AuditResumeCursor.create(
             profile,
             make_snapshot(),
+            event_count=40,
+            phase="events",
+            phase_position=10,
+        )
+
+
+def test_event_phase_cursor_position_accumulates_across_forward_page_invocations() -> None:
+    profile = AuditProfile.for_event_ledger_stream(
+        page_size=10,
+        max_pages=1,
+        max_work_pages=3,
+    )
+    snapshot = make_snapshot()
+
+    insufficient_work_profile = AuditProfile.for_event_ledger_stream(
+        page_size=10,
+        max_pages=1,
+        max_work_pages=2,
+    )
+    with pytest.raises(
+        AuditResumeCursorError,
+        match="max_event_work_pages_per_invocation",
+    ):
+        AuditResumeCursor.create(
+            insufficient_work_profile,
+            snapshot,
             event_count=30,
             phase="events",
             phase_position=20,
         )
+
+    # Invocation 1 can advance one new page and emit position 10.
+    first_cursor = AuditResumeCursor.create(
+        profile,
+        snapshot,
+        event_count=30,
+        phase="events",
+        phase_position=10,
+    )
+    assert first_cursor.phase_position == 10
+
+    # Invocation 2 replays that prefix, then advances one additional page.
+    # The cumulative cursor position is 20 even though max_pages remains 1;
+    # replay cost is governed by max_event_work_pages_per_invocation.
+    second_cursor = AuditResumeCursor.create(
+        profile,
+        snapshot,
+        event_count=30,
+        phase="events",
+        phase_position=20,
+    )
+    assert second_cursor.phase_position == 20
+    assert build_audit_replay_plan(
+        profile,
+        second_cursor,
+        snapshot=snapshot,
+        event_count=30,
+    ) == (AuditReplayStep("events", 20),)
 
 
 def test_cursor_accepts_replay_plan_that_fits_work_page_cap() -> None:
