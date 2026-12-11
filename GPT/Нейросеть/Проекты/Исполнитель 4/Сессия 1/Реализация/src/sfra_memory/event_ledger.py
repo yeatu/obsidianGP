@@ -1400,7 +1400,9 @@ def audit_event_ledger_stream(
     the replayed prefix. max_items_per_invocation is a shared ceiling across all
     requested terminal directory/object inventory scans; it counts each enumerated
     file once before content hydration and is bound into the canonical profile and
-    resume cursor. Mode A cursors carry only a phase position
+    resume cursor. Payload chunk inventory accepts canonical legacy flat paths and
+    two-hex sharded paths, enforces the 20,000-file shard bound, and prefers exact
+    Git blob-entry reads when the port exposes them. Mode A cursors carry only a phase position
     and exact snapshot/profile bindings. Every resume replays the prefix from
     sequence zero; cursor contents never authorize skipping earlier events.
 
