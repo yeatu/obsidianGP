@@ -3,11 +3,14 @@ from __future__ import annotations
 import pytest
 
 from sfra_memory.canonical import canonical_json_bytes
+from sfra_memory.payload_chunks import PAYLOAD_CHUNK_LOCATION_FORMAT
 from sfra_memory.event_ledger_payload_contract import (
     EVENT_LEDGER_V2_FORMAT,
     EVENT_LEDGER_V3_FORMAT,
     PAYLOAD_CHUNK_DIGEST_VALUE_V1,
     PAYLOAD_CHUNK_KEY_V1,
+    PAYLOAD_CHUNK_LOCATION_DESCRIPTOR_FORMAT_V1,
+    PAYLOAD_CHUNK_LOCATION_REFERENCE_VALUE_V1,
     PAYLOAD_CHUNK_LOCATION_VALUE_V1,
     PayloadChunkRootContractError,
     parse_payload_chunk_root_value_contract,
@@ -85,14 +88,28 @@ def test_v2_root_cannot_be_reinterpreted_by_adding_a_location_marker() -> None:
         )
 
 
-def test_v3_root_fails_closed_when_location_marker_is_missing_or_wrong() -> None:
+def test_v3_marker_identifies_a_sha256_reference_not_the_descriptor_document() -> None:
+    expected = f"sha256-reference-to-{PAYLOAD_CHUNK_LOCATION_FORMAT}"
+    assert PAYLOAD_CHUNK_LOCATION_DESCRIPTOR_FORMAT_V1 == PAYLOAD_CHUNK_LOCATION_FORMAT
+    assert PAYLOAD_CHUNK_LOCATION_REFERENCE_VALUE_V1 == expected
+    assert PAYLOAD_CHUNK_LOCATION_VALUE_V1 == PAYLOAD_CHUNK_LOCATION_REFERENCE_VALUE_V1
+    assert PAYLOAD_CHUNK_LOCATION_REFERENCE_VALUE_V1 != PAYLOAD_CHUNK_LOCATION_FORMAT
+
+
+@pytest.mark.parametrize(
+    "wrong_marker",
+    [
+        None,
+        PAYLOAD_CHUNK_DIGEST_VALUE_V1,
+        PAYLOAD_CHUNK_LOCATION_FORMAT,
+    ],
+)
+def test_v3_root_fails_closed_when_location_reference_marker_is_missing_or_wrong(
+    wrong_marker: str | None,
+) -> None:
     with pytest.raises(PayloadChunkRootContractError, match="explicitly declare"):
         parse_payload_chunk_root_value_contract(
-            descriptor(3, payload_chunk_value=None)
-        )
-    with pytest.raises(PayloadChunkRootContractError, match="explicitly declare"):
-        parse_payload_chunk_root_value_contract(
-            descriptor(3, payload_chunk_value=PAYLOAD_CHUNK_DIGEST_VALUE_V1)
+            descriptor(3, payload_chunk_value=wrong_marker)
         )
 
 
