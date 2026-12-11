@@ -64,10 +64,18 @@ from .facet_assignment_lineage import (
 )
 from .github_gitdata import (
     MAX_PAYLOAD_CHUNK_NAMESPACE_TREE_GETS,
+    MAX_PAYLOAD_LOCATION_DESCRIPTOR_TREE_GETS,
+    PAYLOAD_LOCATION_DESCRIPTOR_DIRECTORY,
     MAX_V3_PAYLOAD_MAP_NODE_TREE_GETS,
     MAX_V3_PAYLOAD_PATH_TREE_GETS,
     MEMORY_ROOT,
     _TreeGetBudget,
+)
+from .payload_chunk_location_objects import (
+    MAX_PAYLOAD_CHUNK_LOCATION_OBJECT_BYTES,
+    PayloadChunkLocationObjectError,
+    parse_payload_chunk_location_object,
+    parse_payload_chunk_location_object_inventory_path,
 )
 from .payload_chunk_manifest import (
     PayloadChunkManifestError,
@@ -77,6 +85,7 @@ from .payload_chunk_manifest import (
 from .payload_chunks import (
     FLAT_SHA256_V1,
     MAX_FILES_PER_PREFIX_SHARD,
+    PAYLOAD_CHUNK_LOCATION_FORMAT,
     PayloadChunkPathError,
     parse_payload_chunk_inventory_path,
 )
@@ -1178,6 +1187,8 @@ class EventLedgerStreamAuditResult:
     payload_map_node_tree_get_attempts: int | None = None
     payload_chunk_file_count: int | None = None
     orphan_payload_chunk_file_count: int | None = None
+    payload_chunk_descriptor_file_count: int | None = None
+    orphan_payload_chunk_descriptor_count: int | None = None
     taxonomy_snapshots_verified: int = 0
     taxonomy_snapshot_file_count: int | None = None
     orphan_taxonomy_snapshot_count: int | None = None
@@ -1674,10 +1685,10 @@ def audit_event_ledger_stream(
         commit_sha,
         root_bytes,
     )
-    # Five v3 payload path walks each have their own 262-attempt ceiling:
-    # descriptor objects, interaction manifest parts, artifact manifest parts,
-    # and the two physical chunk namespace inventories. Child budgets charge
-    # one aggregate ceiling as well, so no walk can borrow another's allowance.
+    # Five v3 payload path walks share one aggregate ceiling: the descriptor
+    # directory requires 263 cold Tree GET attempts; each of the two manifest
+    # path reads and two physical chunk namespace inventories requires at most
+    # 262. Every child also charges the aggregate parent before outbound I/O.
     payload_path_tree_budget = (
         _TreeGetBudget(
             MAX_V3_PAYLOAD_PATH_TREE_GETS,
@@ -1686,17 +1697,21 @@ def audit_event_ledger_stream(
         if payload_index.schema_version == 3
         else None
     )
-    def make_payload_child_budget(purpose: str) -> _TreeGetBudget | None:
+    def make_payload_child_budget(
+        purpose: str,
+        limit: int = MAX_PAYLOAD_CHUNK_NAMESPACE_TREE_GETS,
+    ) -> _TreeGetBudget | None:
         if payload_path_tree_budget is None:
             return None
         return _TreeGetBudget(
-            MAX_PAYLOAD_CHUNK_NAMESPACE_TREE_GETS,
+            limit,
             purpose=purpose,
             parent=payload_path_tree_budget,
         )
 
     descriptor_object_tree_budget = make_payload_child_budget(
-        "v3 payload location descriptor reads"
+        "v3 payload location descriptor inventory",
+        MAX_PAYLOAD_LOCATION_DESCRIPTOR_TREE_GETS,
     )
     interaction_manifest_tree_budget = make_payload_child_budget(
         "v3 interaction manifest-part path reads"
