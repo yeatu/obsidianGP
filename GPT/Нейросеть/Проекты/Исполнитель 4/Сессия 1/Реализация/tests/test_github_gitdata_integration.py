@@ -1,4 +1,5 @@
 import base64
+import hashlib
 import io
 import json
 from urllib.error import HTTPError
@@ -139,8 +140,10 @@ class FakeGitHubApi:
         if method == "POST" and route.endswith("/git/blobs"):
             payload = json.loads(request.data)
             assert payload["encoding"] == "base64"
-            blob_sha = self._sha()
-            self.blobs[blob_sha] = base64.b64decode(payload["content"], validate=True)
+            blob_content = base64.b64decode(payload["content"], validate=True)
+            git_blob_header = b"blob " + str(len(blob_content)).encode("ascii") + bytes((0,))
+            blob_sha = hashlib.sha1(git_blob_header + blob_content).hexdigest()
+            self.blobs[blob_sha] = blob_content
             return FakeResponse({"sha": blob_sha})
 
         if method == "POST" and route.endswith("/git/trees"):
