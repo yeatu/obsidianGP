@@ -18,7 +18,7 @@ from sfra_memory.catalogue_object_audit import (
     CatalogueObjectAuditError,
     audit_catalogue_object_files,
 )
-from sfra_memory.github_gitdata import MEMORY_BRANCH, MEMORY_ROOT
+from sfra_memory.github_gitdata import GitTreeRequestBudget, MEMORY_BRANCH, MEMORY_ROOT
 
 
 PINNED_COMMIT = "a" * 40
@@ -91,6 +91,8 @@ class BlobEntryFixturePort(FixturePort):
         self.entry_paths: list[str] = []
         self.blob_reads: list[str] = []
         self.object_path_reads: list[str] = []
+        self.entry_tree_budgets: list[object | None] = []
+        self.exact_read_tree_budgets: list[object] = []
 
     def read_file(self, commit_sha: str, path: str) -> bytes | None:
         if path.startswith(OBJECT_DIRECTORY_PREFIX):
@@ -98,7 +100,24 @@ class BlobEntryFixturePort(FixturePort):
             raise AssertionError("object blob must be read by its streamed Git blob entry")
         return super().read_file(commit_sha, path)
 
-    def iter_file_entries(self, commit_sha: str, prefix: str):
+    def read_file_streaming_with_budget(
+        self,
+        commit_sha: str,
+        path: str,
+        *,
+        tree_get_budget: GitTreeRequestBudget,
+    ) -> bytes | None:
+        self.exact_read_tree_budgets.append(tree_get_budget)
+        return self.read_file_streaming(commit_sha, path)
+
+    def iter_file_entries(
+        self,
+        commit_sha: str,
+        prefix: str,
+        *,
+        tree_get_budget: GitTreeRequestBudget | None = None,
+    ):
+        self.entry_tree_budgets.append(tree_get_budget)
         if commit_sha != PINNED_COMMIT:
             raise AssertionError("file-entry iterator escaped its exact commit")
         for index, path in enumerate(sorted(p for p in self.files if p.startswith(prefix))):
@@ -348,6 +367,25 @@ def test_audit_catalogue_objects_uses_blob_entries_without_path_reresolution() -
     assert len(port.blob_reads) == 8
     assert port.object_path_reads == []
     assert set(port.blob_reads) == set(port.entry_paths)
+
+
+def test_audit_catalogue_objects_shares_tree_budget_with_roots_nodes_and_directory_walk() -> None:
+    fixture = populated_fixture()
+    port = BlobEntryFixturePort(fixture.files)
+    budget = GitTreeRequestBudget(128, purpose="catalogue-object-audit-test")
+
+    report = audit_catalogue_object_files(
+        port,
+        PINNED_COMMIT,
+        page_size=2,
+        tree_get_budget=budget,
+    )
+
+    assert report.object_file_count == 8
+    assert port.exact_read_tree_budgets
+    assert all(value is budget for value in port.exact_read_tree_budgets)
+    assert port.entry_tree_budgets == [budget]
+    assert port.object_path_reads == []
 
 
 def test_audit_catalogue_objects_rejects_out_of_scope_blob_entry_before_read() -> None:
