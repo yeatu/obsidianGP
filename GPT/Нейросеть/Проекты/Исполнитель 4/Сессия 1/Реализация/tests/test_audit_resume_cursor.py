@@ -278,6 +278,68 @@ def test_non_event_phase_position_cannot_exceed_profile_item_budget() -> None:
     "phase",
     ["catalogue_objects", "historical_node_reachability", "complete", "Events"],
 )
+
+def test_cursor_rejects_later_phase_when_full_event_replay_exceeds_work_page_cap() -> None:
+    profile = AuditProfile.for_event_ledger_stream(
+        page_size=10,
+        max_work_pages=1,
+        scan_orphan_event_records=True,
+    )
+    with pytest.raises(
+        AuditResumeCursorError,
+        match="exceeding max_event_work_pages_per_invocation",
+    ):
+        AuditResumeCursor.create(
+            profile,
+            make_snapshot(),
+            event_count=30,
+            phase="orphan_event_records",
+            phase_position=0,
+        )
+
+
+def test_cursor_rejects_event_prefix_when_replay_exceeds_work_page_cap() -> None:
+    profile = AuditProfile.for_event_ledger_stream(
+        page_size=10,
+        max_work_pages=1,
+    )
+    with pytest.raises(
+        AuditResumeCursorError,
+        match="exceeding max_event_work_pages_per_invocation",
+    ):
+        AuditResumeCursor.create(
+            profile,
+            make_snapshot(),
+            event_count=30,
+            phase="events",
+            phase_position=20,
+        )
+
+
+def test_cursor_accepts_replay_plan_that_fits_work_page_cap() -> None:
+    profile = AuditProfile.for_event_ledger_stream(
+        page_size=10,
+        max_work_pages=3,
+        scan_orphan_event_records=True,
+    )
+    snapshot = make_snapshot()
+    cursor = AuditResumeCursor.create(
+        profile,
+        snapshot,
+        event_count=30,
+        phase="orphan_event_records",
+        phase_position=0,
+    )
+
+    plan = build_audit_replay_plan(
+        profile,
+        cursor,
+        snapshot=snapshot,
+        event_count=30,
+    )
+
+    assert plan[0] == AuditReplayStep("events", None)
+
 def test_create_rejects_unrequested_or_terminal_phase(phase: str) -> None:
     profile = AuditProfile(page_size=10, max_items_per_invocation=30)
     snapshot = make_snapshot()
