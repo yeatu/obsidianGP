@@ -3170,8 +3170,11 @@ def test_assignment_reference_resume_detects_orphan_in_unscanned_suffix() -> Non
         if path.startswith(FACET_ASSIGNMENT_LINEAGE_REF_PATH_PREFIX)
     )
     assert len(valid_paths) == 1
-    valid_digest = valid_paths[0].removesuffix(".json").rsplit("/", 1)[-1]
-    valid_digest = valid_digest[:2] + valid_digest[2:]
+    valid_relative_path = valid_paths[0][
+        len(FACET_ASSIGNMENT_LINEAGE_REF_PATH_PREFIX):
+    ].removesuffix(".json")
+    valid_shard, valid_suffix = valid_relative_path.split("/", 1)
+    valid_digest = valid_shard + valid_suffix
 
     orphan_raw = b""
     orphan_digest = ""
