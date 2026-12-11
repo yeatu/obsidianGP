@@ -20,7 +20,7 @@ PAYLOAD_CHUNK_KEY_V1 = (
     "sha256(domain-separated-payload-chunk-namespace-and-digest-v1)"
 )
 PAYLOAD_CHUNK_DIGEST_VALUE_V1 = "sha256-digest-v1"
-PAYLOAD_CHUNK_LOCATION_VALUE_V1 = "sfra.memory.payload-chunk-location.v1"
+PAYLOAD_CHUNK_LOCATION_VALUE_V1 = "sha256-reference-to-sfra.memory.payload-chunk-location.v1"
 MAX_ROOT_DESCRIPTOR_BYTES = 512 * 1024
 _SHA256_REF_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
 
