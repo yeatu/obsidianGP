@@ -2705,6 +2705,21 @@ def test_streaming_event_audit_fails_closed_when_catalogue_is_missing() -> None:
 
 
 @pytest.mark.parametrize("scan_flag", [None, 0, 1, "true", []])
+def test_streaming_event_audit_rejects_boolean_catalogue_generation() -> None:
+    port, _root = make_empty_atomic_ledger_port()
+    append_synthetic_event(port, 1)
+    commit_sha = seed_candidate_v2_catalogue(port, generation=1)
+    catalogue = json.loads(port.read_file(commit_sha, CATALOGUE_V2_PATH))
+    catalogue["generation"] = True
+    port.snapshots[commit_sha][CATALOGUE_V2_PATH] = canonical_json_bytes(catalogue)
+
+    with pytest.raises(
+        EventLedgerStreamAuditError,
+        match="candidate v2 catalogue identity or generation diverges from the event ledger",
+    ):
+        audit_event_ledger_stream(port, commit_sha, page_size=1)
+
+
 def test_streaming_event_audit_rejects_non_boolean_catalogue_scan_flag(scan_flag) -> None:
     port, _root = make_empty_atomic_ledger_port()
     commit_sha = seed_candidate_v2_catalogue(port)
