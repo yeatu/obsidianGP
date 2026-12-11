@@ -177,12 +177,9 @@ def test_invalid_entity_identity_descriptor_is_rejected_before_metadata_is_retai
     assert audit.entity_revision_count == 0
 
 
-def test_entity_and_relation_revision_limits_match_v1():
+def test_entity_and_relation_revision_limits_match_v1(monkeypatch):
     entity = entity_record("bounded-entity", "Entity")
-    audit = EntityRegistryStreamAudit()
-    audit.add_knowledge_record(entity)
-
-    stream_audit._MAX_ENTITIES = 1
+    monkeypatch.setattr(stream_audit, "_MAX_ENTITIES", 1)
     limited = EntityRegistryStreamAudit()
     limited.add_knowledge_record(entity)
     another = entity_record("bounded-entity-2", "Other")
