@@ -29,7 +29,9 @@ GIT_SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 FORMAT_NODE = "sfra.memory.catalogue-index-node.v2"
 FORMAT_ROOT = "sfra.memory.catalogue-index-root.v2"
 FORMAT_CURSOR = "sfra.memory.catalogue-cursor.v2"
-INDEX_NODE_PATH_PREFIX = "memory/v1/catalogue/index-nodes/sha256/"
+LEGACY_INDEX_NODE_PATH_PREFIX = "memory/v1/catalogue/index-nodes/sha256/"
+INDEX_NODE_PATH_PREFIX = "memory/v1/catalogue/index/sha256/"
+MAX_CATALOGUE_NODE_FILES_PER_SHARD = 20_000
 MAX_PAGE_ENTRIES = 256
 
 
@@ -44,6 +46,21 @@ def _digest(data: bytes) -> str:
 def _validate_ref(value: str) -> None:
     if not isinstance(value, str) or not SHA256_REF_RE.fullmatch(value):
         raise CatalogueIndexError("catalogue entry must be a full sha256:<64-hex> reference")
+
+
+def catalogue_index_node_path(digest: str, *, sharded: bool = True) -> str:
+    """Return the canonical path for one catalogue node.
+
+    New nodes use 256 one-byte SHA-256 prefix shards. Flat paths remain
+    readable for immutable roots written before sharding.
+    """
+    _validate_ref(digest)
+    if type(sharded) is not bool:
+        raise CatalogueIndexError("catalogue index node path mode must be boolean")
+    hex_digest = digest.split(":", 1)[1]
+    if not sharded:
+        return INDEX_NODE_PATH_PREFIX + hex_digest + ".json"
+    return INDEX_NODE_PATH_PREFIX + hex_digest[:2] + "/" + hex_digest[2:] + ".json"
 
 
 @dataclass(frozen=True)
@@ -188,6 +205,21 @@ class PersistentBPlusTree:
                 raw = streaming_reader(self._read_commit_sha, requested_path)
             else:
                 raw = self._read_port.read_file(self._read_commit_sha, requested_path)
+            if (
+                raw is None
+                and self._read_node_path_sharded
+                and self._read_node_path_prefix == INDEX_NODE_PATH_PREFIX
+            ):
+                requested_path = catalogue_index_node_path(ref.sha256, sharded=False)
+                raw = (
+                    streaming_reader(self._read_commit_sha, requested_path)
+                    if callable(streaming_reader)
+                    else self._read_port.read_file(self._read_commit_sha, requested_path)
+                )
+                # A flat root identifies a wholly pre-sharding graph. Avoid a
+                # failed sharded-path lookup for every descendant of that root.
+                if raw is not None and ref.sha256 == self.root.sha256:
+                    self._read_node_path_sharded = False
             if raw is not None:
                 self.nodes[ref.sha256] = raw
         if raw is None:
@@ -733,6 +765,7 @@ class CatalogueIndexPair:
             port=port,
             commit_sha=commit_sha,
             node_path_prefix=INDEX_NODE_PATH_PREFIX,
+            node_path_sharded=True,
             read_path_streaming=read_path_streaming,
         )
         membership = PersistentBPlusTree.from_persisted_root(
@@ -743,6 +776,7 @@ class CatalogueIndexPair:
             port=port,
             commit_sha=commit_sha,
             node_path_prefix=INDEX_NODE_PATH_PREFIX,
+            node_path_sharded=True,
             read_path_streaming=read_path_streaming,
         )
         return cls(ordered, membership)
@@ -921,9 +955,6 @@ def decode_cursor(token: str, *, expected_commit_sha: str, expected_root_sha: st
     return value["next_sequence"]
 
 
-INDEX_NODE_PATH_PREFIX = "memory/v1/catalogue/index/sha256/"
-
-
 def _strict_json_object(raw: bytes, label: str) -> dict[str, Any]:
     def reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
         result: dict[str, Any] = {}
@@ -1001,6 +1032,7 @@ class PersistentCatalogueIndexReader:
         self.leaf_capacity = root["leaf_capacity"]
         self.max_page_entries = root["max_page_entries"]
         self.record_count = root["record_count"]
+        self._node_path_sharded_by_kind = {"ordered": True, "membership": True}
         self.ordered_root = self._parse_ref(root["ordered_root"], "ordered root")
         self.membership_root = self._parse_ref(root["membership_root"], "membership root")
         if self.ordered_root.count != self.record_count or self.membership_root.count != self.record_count:
@@ -1059,16 +1091,27 @@ class PersistentCatalogueIndexReader:
             raise CatalogueIndexError(
                 "ordered index child count does not match its contiguous sequence range"
             )
-        hex_digest = ref.sha256.split(":", 1)[1]
-        path = f"{INDEX_NODE_PATH_PREFIX}{hex_digest}.json"
+        path = catalogue_index_node_path(
+            ref.sha256,
+            sharded=self._node_path_sharded_by_kind[kind],
+        )
         if not path.startswith(INDEX_NODE_PATH_PREFIX) or ".." in path.split("/"):
             raise CatalogueIndexError("index node path escaped the fixed index prefix")
         streaming_reader = getattr(self.port, "read_file_streaming", None)
-        raw = (
-            streaming_reader(self.commit_sha, path)
-            if callable(streaming_reader)
-            else self.port.read_file(self.commit_sha, path)
-        )
+
+        def read_exact(node_path: str) -> bytes | None:
+            if callable(streaming_reader):
+                return streaming_reader(self.commit_sha, node_path)
+            return self.port.read_file(self.commit_sha, node_path)
+
+        raw = read_exact(path)
+        if raw is None and self._node_path_sharded_by_kind[kind]:
+            legacy_path = catalogue_index_node_path(ref.sha256, sharded=False)
+            raw = read_exact(legacy_path)
+            if raw is not None:
+                path = legacy_path
+                if is_root:
+                    self._node_path_sharded_by_kind[kind] = False
         if not isinstance(raw, bytes) or not raw or len(raw) > MAX_BLOB_BYTES:
             raise CatalogueIndexError("referenced index node is missing or exceeds the Git blob limit")
         if _digest(raw) != ref.sha256:
