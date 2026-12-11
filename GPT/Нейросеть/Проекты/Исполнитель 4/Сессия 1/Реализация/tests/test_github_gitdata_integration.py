@@ -791,6 +791,19 @@ def test_event_ledger_end_to_end_uses_real_gitdata_adapter_and_streaming_orphan_
         }
     )
     initial_updates = empty_pair.pending_updates()
+    initial_updates["memory/v1/schemas/interaction-record.schema.json"] = canonical_json_bytes({
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "required": ["format", "schema_version", "interaction_id", "record_key", "entries"],
+        "properties": {
+            "format": {"const": "sfra.interaction-record.v1"},
+            "schema_version": {"const": 1},
+            "interaction_id": {"type": "string", "minLength": 1},
+            "record_key": {"type": "string", "minLength": 1},
+            "entries": {"type": "array"},
+        },
+        "additionalProperties": True,
+    })
     initial_updates[EVENT_LEDGER_HEAD_PATH] = empty_head
     snapshot_head = port.commit_files(
         initial_updates,
