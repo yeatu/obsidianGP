@@ -1308,7 +1308,7 @@ def test_streaming_event_audit_rejects_missing_and_corrupt_payload_chunks() -> N
     )
     exact_head = port.head
     del port.snapshots[exact_head][chunk_path]
-    with pytest.raises(EventLedgerStreamAuditError, match="chunk integrity"):
+    with pytest.raises(EventLedgerStreamAuditError, match="payload chunk is missing, oversized or inconsistent with its declared part size"):
         audit_event_ledger_stream(port, exact_head, page_size=1)
 
     port, _root = make_empty_atomic_ledger_port()
@@ -1323,7 +1323,7 @@ def test_streaming_event_audit_rejects_missing_and_corrupt_payload_chunks() -> N
     )
     exact_head = port.head
     port.snapshots[exact_head][chunk_path] = b"tampered chunk"
-    with pytest.raises(EventLedgerStreamAuditError, match="chunk integrity"):
+    with pytest.raises(EventLedgerStreamAuditError, match="payload chunk is missing, oversized or inconsistent with its declared part size"):
         audit_event_ledger_stream(port, exact_head, page_size=1)
 
 
@@ -1848,7 +1848,7 @@ def test_streaming_audit_detects_missing_indexed_payload_chunk_file() -> None:
     exact_head = port.head
     del port.snapshots[exact_head][chunk_path]
 
-    with pytest.raises(EventLedgerStreamAuditError, match="integrity verification failed"):
+    with pytest.raises(EventLedgerStreamAuditError, match="payload chunk is missing, oversized or inconsistent with its declared part size"):
         audit_event_ledger_stream(
             port,
             exact_head,
