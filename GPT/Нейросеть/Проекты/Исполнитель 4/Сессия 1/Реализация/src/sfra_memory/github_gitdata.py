@@ -607,18 +607,32 @@ class GitHubGitDataPort:
             raise GitDataError("memory object exceeds the configured blob size limit")
         return content
 
-    def read_file_streaming(self, commit_sha: str, path: str) -> bytes | None:
+    def read_file_streaming(
+        self,
+        commit_sha: str,
+        path: str,
+        *,
+        tree_get_budget: GitTreeRequestBudget | None = None,
+    ) -> bytes | None:
         """Read one regular memory blob by walking only its exact path at a pinned commit.
 
-        Unlike read_file(), this method never constructs the commit-wide path
-        dictionary. Each direct tree response is bounded and small immutable
-        directory responses are cached under a separate global entry budget.
+        A payload auditor may pass its invocation-wide budget so B+ map nodes and
+        exact descriptor reads are charged to the same retry-aware Tree GET cap
+        as descriptor and physical chunk directory walks.
         """
         self._validate_memory_path(path)
+        if tree_get_budget is not None and not isinstance(tree_get_budget, GitTreeRequestBudget):
+            raise ValueError("tree_get_budget must be a GitTreeRequestBudget")
         tree_sha = self._commit_tree_sha(commit_sha)
         parts = path.split("/")
         for index, name in enumerate(parts):
-            entries = self._tree_entries(tree_sha)
+            if tree_get_budget is None:
+                entries = self._tree_entries(tree_sha)
+            else:
+                entries = self._tree_entries(
+                    tree_sha,
+                    tree_get_budget=tree_get_budget,
+                )
             entry = next((item for item in entries if item["path"] == name), None)
             if entry is None:
                 return None
