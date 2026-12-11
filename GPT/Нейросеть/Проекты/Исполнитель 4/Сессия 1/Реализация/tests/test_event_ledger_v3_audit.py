@@ -522,7 +522,9 @@ def test_public_auditor_verifies_v3_chunked_event_and_physical_inventory() -> No
     assert report.orphan_payload_chunk_file_count == 0
 
 
-def test_public_auditor_rejects_duplicate_v3_chunk_at_unindexed_flat_location() -> None:
+def test_public_auditor_rejects_duplicate_v3_chunk_at_unindexed_flat_location(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     from sfra_memory.event_ledger import audit_event_ledger_stream
     from sfra_memory.store import MemoryStore
     from test_store_v3 import _append_args, _candidate_port, _chunked_interaction
@@ -547,6 +549,26 @@ def test_public_auditor_rejects_duplicate_v3_chunk_at_unindexed_flat_location() 
         message="Synthetic duplicate v3 chunk at unindexed flat path",
     )
 
+    blob_reads: list[str] = []
+
+    def iter_file_entries(commit_sha: str, prefix: str):
+        for existing_path, raw in sorted(port.snapshots[commit_sha].items()):
+            if existing_path.startswith(prefix):
+                yield SimpleNamespace(
+                    commit_sha=commit_sha,
+                    path=existing_path,
+                    size=len(raw),
+                )
+
+    def read_blob_entry(entry: SimpleNamespace) -> bytes:
+        blob_reads.append(entry.path)
+        return port.snapshots[entry.commit_sha][entry.path]
+
+    # Exercise the paired fast-path capability so the regression measures
+    # blob hydration directly rather than only path-based fallback reads.
+    monkeypatch.setattr(port, "iter_file_entries", iter_file_entries)
+    monkeypatch.setattr(port, "read_blob_entry", read_blob_entry)
+
     with pytest.raises(EventLedgerStreamAuditError, match="unindexed orphan file"):
         audit_event_ledger_stream(
             port,
@@ -554,6 +576,13 @@ def test_public_auditor_rejects_duplicate_v3_chunk_at_unindexed_flat_location() 
             page_size=1,
             scan_orphan_payload_chunks=True,
         )
+
+    assert flat_path not in blob_reads
+    expected_indexed_paths = {
+        part["path"]
+        for part in stored_record["transcript_payload"]["parts"]
+    }
+    assert set(blob_reads) == expected_indexed_paths
 
 def _append_public_v3_chunked_interaction():
     """Persist one synthetic sharded interaction through the public Store API."""
