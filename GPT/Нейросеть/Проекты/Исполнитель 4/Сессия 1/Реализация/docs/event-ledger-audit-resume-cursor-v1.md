@@ -220,15 +220,15 @@ Merged PR #746 provides `audit_event_ledger_stream(resume_cursor=...)` and `next
 
 Draft PR #833 is the consolidated current candidate for independent v3 descriptor-object inventory and public Auditor integration:
 
-- Current exact HEAD: `444f0db6eb74214d8dc9b42b0d265c57e4bd2f7a`, based on main `c9432e324d6e65a893849aec6960492ac77b1bc5`.
-- Synthetic Producer Integration: in progress, run `48844275459`.
-- Foundation: in progress, run `48844275464`.
+- Current exact HEAD: `a2efef54dff21d8d65640d771d2324e72d4e89b6`, based on main `c9432e324d6e65a893849aec6960492ac77b1bc5`.
+- Synthetic Producer Integration: success, run `48844535344`.
+- Foundation: in progress, run `48844535271`.
 - The 262-request interaction/artifact child budgets and 263-request descriptor-directory child budget are composed with one shared 4,096-request invocation budget.
-- The latest candidate creates that budget before reading EventLedger HEAD/root and reuses it through B+ node reads, event-manifest descriptor/chunk reads and the three terminal inventory walks.
+- The candidate creates that budget before reading EventLedger HEAD/root and reuses it through B+ node reads, event-manifest descriptor/chunk reads and the three terminal inventory walks.
 - Persisted B+ read exhaustion is normalized to `CatalogueIndexError`; descriptor read exhaustion to `EventLedgerPayloadIndexError`; the public opener converts these to `EventLedgerStreamAuditError`.
-- A public cross-phase regression now enables `scan_orphan_payload_chunks=True`, tracks the same budget object through bootstrap, event replay and all three inventory walks, and compares final `tree_get_attempts` telemetry with the shared counter.
+- A public cross-phase regression enables `scan_orphan_payload_chunks=True`, tracks the same budget object through bootstrap, event replay and all three inventory walks, and asserts that final `tree_get_attempts` telemetry equals the shared counter's `used` value.
 
-These are implementation and test changes on a Draft candidate, not an accepted or merged runtime. Keep #833 Draft until Foundation and Synthetic Producer Integration both pass on this exact HEAD and the remaining review is resolved.
+The previously identified bootstrap, error-boundary and cross-phase budget coverage gaps are addressed in this candidate. This is still a Draft PR, not an accepted or merged runtime. Keep #833 Draft until Foundation passes on this exact HEAD and the remaining review is resolved.
 
 The older split #824/#829 branches are predecessor implementation candidates, not the current integration line. #827 is closed as superseded.
 
