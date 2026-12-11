@@ -2895,7 +2895,7 @@ def test_streaming_audit_resumes_terminal_event_record_inventory_phase() -> None
     assert first.complete is False
     assert first.verified_event_count == first.event_count == 5
     assert first.event_record_file_count == 2
-    assert first.orphan_event_record_count == 0
+    assert first.orphan_event_record_count is None
     assert first.resume_phase == "orphan_event_records"
     assert first.verified_phase_items == 2
     assert first.next_cursor is not None
@@ -2932,6 +2932,7 @@ def test_streaming_audit_resumes_terminal_event_record_inventory_phase() -> None
     assert second.complete is False
     assert second.verified_event_count == 5
     assert second.event_record_file_count == 4
+    assert second.orphan_event_record_count is None
     assert second.resume_phase == "orphan_event_records"
     assert second.verified_phase_items == 4
     assert second.next_cursor is not None
