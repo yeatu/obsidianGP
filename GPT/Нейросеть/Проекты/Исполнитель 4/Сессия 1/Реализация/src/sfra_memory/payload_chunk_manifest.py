@@ -240,6 +240,47 @@ def verify_payload_chunk_manifest(
     ):
         raise PayloadChunkManifestError("parsed payload manifest metadata is malformed")
 
+    raw_parts: list[dict[str, Any]] = []
+    for part in manifest.parts:
+        if not isinstance(part, PayloadChunkManifestPart):
+            raise PayloadChunkManifestError("parsed payload manifest contains an invalid part record")
+        raw_part: dict[str, Any] = {
+            "path": part.path,
+            "sha256": part.sha256,
+            "byte_size": part.byte_size,
+        }
+        if manifest.version == 2:
+            raw_part["path_scheme"] = part.path_scheme
+        raw_parts.append(raw_part)
+
+    if manifest.version == 1:
+        raw_manifest: dict[str, Any] = {
+            "media_type": manifest.media_type,
+            "sha256": manifest.sha256,
+            "byte_size": manifest.byte_size,
+            "parts": raw_parts,
+        }
+    else:
+        raw_manifest = {
+            "format": PAYLOAD_CHUNK_MANIFEST_V2_FORMAT,
+            "schema_version": 2,
+            "media_type": manifest.media_type,
+            "sha256": manifest.sha256,
+            "byte_size": manifest.byte_size,
+            "parts": raw_parts,
+        }
+
+    # Public dataclass constructors are not a trust boundary. Re-run the
+    # complete metadata contract before invoking the exact-commit byte reader;
+    # this also enforces v1-flat-only and duplicate path/digest rejection.
+    manifest = parse_payload_chunk_manifest(
+        raw_manifest,
+        namespace=manifest.namespace,
+        max_total_bytes=MAX_PAYLOAD_MANIFEST_BYTES,
+        max_part_bytes=MAX_BLOB_BYTES,
+        max_parts=MAX_PAYLOAD_MANIFEST_PARTS,
+    )
+
     running_hash = hashlib.sha256()
     observed_total = 0
     for part in manifest.parts:
