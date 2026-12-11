@@ -505,7 +505,11 @@ def validate_audit_report(report: Mapping[str, Any]) -> None:
         "schema_version",
         "supported_phases",
     }
-    if not isinstance(profile_payload, Mapping) or set(profile_payload) != profile_keys:
+    phase_profile_keys = profile_keys | {"max_phase_items_per_invocation"}
+    if not isinstance(profile_payload, Mapping) or set(profile_payload) not in (
+        profile_keys,
+        phase_profile_keys,
+    ):
         raise AuditContractError("report audit_profile does not match the strict v1 profile")
     if profile_payload.get("format") != AUDIT_PROFILE_FORMAT:
         raise AuditContractError("report audit_profile format is unsupported")
@@ -532,6 +536,9 @@ def validate_audit_report(report: Mapping[str, Any]) -> None:
             max_event_work_pages_per_invocation=profile_payload[
                 "max_event_work_pages_per_invocation"
             ],
+            max_phase_items_per_invocation=profile_payload.get(
+                "max_phase_items_per_invocation"
+            ),
             auditor_contract=profile_payload["auditor_contract"],
             path_traversal_contract=profile_payload["path_traversal_contract"],
         )
