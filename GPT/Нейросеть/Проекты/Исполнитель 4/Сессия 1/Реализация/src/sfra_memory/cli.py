@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import sys
 
+from .audit_contract import MAX_AUDIT_ITEMS_PER_INVOCATION
 from .capture_pipeline import (
     build_capture_from_producers,
     stage_capture_bundle,
@@ -72,6 +73,12 @@ def _parser() -> argparse.ArgumentParser:
     event_audit.add_argument("--resume-cursor", help="untrusted Mode A replay cursor returned by a partial audit")
     event_audit.add_argument("--max-pages", type=int, help="maximum new event pages to verify in this invocation")
     event_audit.add_argument("--max-work-pages", type=int, help="maximum event pages to read in this invocation, including replay")
+    event_audit.add_argument(
+        "--max-items-per-invocation",
+        type=int,
+        default=MAX_AUDIT_ITEMS_PER_INVOCATION,
+        help="shared maximum number of files across requested terminal inventory scans",
+    )
 
     preview = commands.add_parser(
         "preview-artifact",
@@ -1410,6 +1417,7 @@ def main(argv: list[str] | None = None) -> int:
                 resume_cursor=args.resume_cursor,
                 max_pages=args.max_pages,
                 max_work_pages=args.max_work_pages,
+                max_items_per_invocation=args.max_items_per_invocation,
             )
         except (EventLedgerStreamAuditError, GitDataError, OSError, ValueError) as exc:
             detail = str(exc) if isinstance(
