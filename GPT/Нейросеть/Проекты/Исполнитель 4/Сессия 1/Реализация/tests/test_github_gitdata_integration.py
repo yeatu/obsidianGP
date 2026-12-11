@@ -30,6 +30,7 @@ from sfra_memory.github_gitdata import (
     MEMORY_ROOT,
 )
 from sfra_memory.store import MemoryStore
+from sfra_memory.reader import MemoryReader
 
 
 class FakeResponse:
@@ -1314,4 +1315,119 @@ def test_facet_assignment_sidecar_round_trips_through_real_gitdata_adapter_witho
     assert len(patches) == 2
     assert all(json.loads(call[3])["force"] is False for call in patches)
 
+def test_memory_reader_v2_catalogue_pages_use_streaming_exact_path_reads(monkeypatch):
+    fake = FakeGitHubApi()
+    port = make_port(monkeypatch, fake)
+
+    families = (
+        "knowledge_records",
+        "interaction_records",
+        "facet_assignments",
+        "computation_artifacts",
+    )
+    expected = {
+        "knowledge_records": [
+            "sha256:" + f"{number:064x}"
+            for number in range(1, 38)
+        ],
+        "interaction_records": [],
+        "facet_assignments": [],
+        "computation_artifacts": [],
+    }
+    catalogue_indexes = {}
+    seed_updates = {}
+
+    for family in families:
+        ordered, membership, root_bytes = build_catalogue_indexes(
+            expected[family],
+            leaf_capacity=4,
+            fanout=4,
+        )
+        root_digest = content_digest(root_bytes)
+        root_path = (
+            f"{MEMORY_ROOT}catalogue/index-roots/{family}/sha256/"
+            f"{root_digest.split(':', 1)[1]}.json"
+        )
+        seed_updates[root_path] = root_bytes
+        catalogue_indexes[family] = {
+            "path": root_path,
+            "sha256": root_digest,
+            "count": len(expected[family]),
+        }
+        for tree in (ordered, membership):
+            for node_digest, node_bytes in tree.nodes.items():
+                node_path = (
+                    INDEX_NODE_PATH_PREFIX
+                    + node_digest.split(":", 1)[1]
+                    + ".json"
+                )
+                prior = seed_updates.get(node_path)
+                assert prior is None or prior == node_bytes
+                seed_updates[node_path] = node_bytes
+
+    seed_updates[f"{MEMORY_ROOT}catalogue/current.json"] = canonical_json_bytes({
+        "format": "sfra.memory.catalogue.v2",
+        "schema_version": 2,
+        "generation": 37,
+        "branch": MEMORY_BRANCH,
+        "root": "memory/v1",
+        "taxonomy": {
+            "taxonomy_id": "sfra.core",
+            "version": 1,
+            "path": f"{MEMORY_ROOT}taxonomy/core-v1.json",
+            "sha256": "sha256:" + "a" * 64,
+            "status": "draft",
+        },
+        "source_snapshots": [],
+        "catalogue_indexes": catalogue_indexes,
+        "event_head": None,
+        "updated_at": None,
+    })
+    commit_sha = port.commit_files(
+        seed_updates,
+        expected_head=fake.branch_head,
+        message="Synthetic bounded catalogue page reader fixture",
+        branch=MEMORY_BRANCH,
+    )
+
+    # A page read must never fall back to the complete commit path index. This
+    # guard covers catalogue HEAD, family root and every B+ node read.
+    port._tree_cache.clear()
+    monkeypatch.setattr(
+        port,
+        "_tree_index",
+        lambda _sha: pytest.fail(
+            "candidate v2 catalogue page reads must use exact-path streaming reads"
+        ),
+    )
+
+    reader = MemoryReader(port)
+    first = reader.read_catalogue_page(
+        "knowledge_records",
+        limit=7,
+        commit_sha=commit_sha,
+    )
+    assert first["memory_commit_sha"] == commit_sha
+    assert first["items"] == expected["knowledge_records"][:7]
+    assert first["next_cursor"] is not None
+
+    second = reader.read_catalogue_page(
+        "knowledge_records",
+        limit=7,
+        cursor=first["next_cursor"],
+        commit_sha=commit_sha,
+    )
+    assert second["items"] == expected["knowledge_records"][7:14]
+    assert second["memory_commit_sha"] == commit_sha
+
+    # All reads stayed on direct, non-recursive Git tree paths, and the
+    # repository-wide tree cache was never created.
+    assert port._tree_cache == {}
+    tree_requests = [
+        call for call in fake.calls
+        if call[0] == "GET" and "/git/trees/" in call[1]
+    ]
+    assert tree_requests
+    assert all(query != "recursive=1" for _method, _route, query, _data, _headers in tree_requests)
+    assert port._tree_entry_cache_bytes <= 4 * 1024 * 1024
 
