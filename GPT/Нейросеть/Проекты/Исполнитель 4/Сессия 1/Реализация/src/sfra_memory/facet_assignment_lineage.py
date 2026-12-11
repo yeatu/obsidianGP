@@ -341,6 +341,15 @@ class FacetAssignmentLineageIndex:
             raise FacetAssignmentLineageError("lineage memory commit SHA is invalid")
         if type(network_backed) is not bool:
             raise FacetAssignmentLineageError("network-backed lineage reader marker is invalid")
+        # The public reader must not rely on every caller remembering to pass
+        # the marker. Detect the concrete GitHub adapter and explicit adapter
+        # markers before opening any of the four lazy B+ roots.
+        from .github_gitdata import GitHubGitDataPort
+
+        network_backed = network_backed or isinstance(port, GitHubGitDataPort) or any(
+            getattr(port, marker, False) is True
+            for marker in ("network_backed", "is_network_backed")
+        )
         if network_backed and (
             tree_get_budget is None
             or not callable(getattr(port, "read_file_streaming_with_budget", None))
