@@ -3094,28 +3094,13 @@ def audit_event_ledger_stream(
 
                     consume_inventory_item("payload chunks")
                     payload_chunk_file_count += 1
-                    chunk = (
-                        read_blob_entry(entry)
-                        if use_blob_entries
-                        else read_exact_file(commit_sha, path)
-                    )
-                    if (
-                        not isinstance(chunk, bytes)
-                        or not 1 <= len(chunk) <= MAX_EVENT_PAYLOAD_CHUNK_BYTES
-                        or (
-                            use_blob_entries
-                            and declared_size is not None
-                            and len(chunk) != declared_size
-                        )
-                        or content_digest(chunk) != digest
-                    ):
-                        raise EventLedgerStreamAuditError(
-                            "payload chunk file is missing, oversized or corrupt"
-                        )
+
+                    # Resolve the namespace+digest membership and exact physical
+                    # path before reading any chunk bytes. Unindexed/wrong-location
+                    # copies are already proven orphans by their path and map
+                    # identity; do not fetch their content just to report them.
+                    indexed_location = True
                     if payload_index.schema_version == 3:
-                        # A v3 physical file is indexed only when its exact
-                        # descriptor binds this namespace, digest, path and scheme.
-                        # resolve() validates descriptor bytes/hash/key at commit_sha.
                         try:
                             location = payload_index.resolve(namespace, digest)
                         except ValueError as exc:
@@ -3132,6 +3117,7 @@ def audit_event_ledger_stream(
                             or location.path_scheme != _path_scheme
                         ):
                             orphan_payload_chunk_file_count += 1
+                            indexed_location = False
                         else:
                             indexed_payload_chunk_file_count += 1
                     else:
@@ -3143,8 +3129,29 @@ def audit_event_ledger_stream(
                             or pair.payload_chunks.get(payload_chunk_key(namespace, digest)) != digest
                         ):
                             orphan_payload_chunk_file_count += 1
+                            indexed_location = False
                         else:
                             indexed_payload_chunk_file_count += 1
+
+                    if indexed_location:
+                        chunk = (
+                            read_blob_entry(entry)
+                            if use_blob_entries
+                            else read_exact_file(commit_sha, path)
+                        )
+                        if (
+                            not isinstance(chunk, bytes)
+                            or not 1 <= len(chunk) <= MAX_EVENT_PAYLOAD_CHUNK_BYTES
+                            or (
+                                use_blob_entries
+                                and declared_size is not None
+                                and len(chunk) != declared_size
+                            )
+                            or content_digest(chunk) != digest
+                        ):
+                            raise EventLedgerStreamAuditError(
+                                "payload chunk file is missing, oversized or corrupt"
+                            )
                     if payload_chunk_file_count % page_size == 0:
                         clear_audit_index_caches()
         except EventLedgerStreamAuditError:

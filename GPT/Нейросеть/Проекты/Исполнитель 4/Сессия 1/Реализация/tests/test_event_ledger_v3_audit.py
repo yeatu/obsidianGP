@@ -542,13 +542,20 @@ def test_public_auditor_rejects_corrupt_v3_descriptor_before_chunk_bytes() -> No
     snapshot[descriptor_path] = b'{"format":"corrupt-location-descriptor"}'
 
     reads = []
+    blob_reads = []
     exact_reader = port.read_file_streaming
+    exact_blob_reader = port.read_blob_entry
 
     def tracked_read(commit_sha, path):
         reads.append((commit_sha, path))
         return exact_reader(commit_sha, path)
 
+    def tracked_blob_read(entry):
+        blob_reads.append(entry.path)
+        return exact_blob_reader(entry)
+
     port.read_file_streaming = tracked_read
+    port.read_blob_entry = tracked_blob_read
 
     with pytest.raises(
         EventLedgerStreamAuditError,
@@ -558,12 +565,14 @@ def test_public_auditor_rejects_corrupt_v3_descriptor_before_chunk_bytes() -> No
             port,
             appended.commit_sha,
             page_size=1,
+            scan_orphan_payload_chunks=True,
         )
 
     assert all(
         (appended.commit_sha, chunk_path) not in reads
         for chunk_path in chunks
     )
+    assert blob_reads == []
 
 
 def test_public_auditor_rejects_duplicate_v3_chunk_at_unindexed_flat_location() -> None:
@@ -591,6 +600,15 @@ def test_public_auditor_rejects_duplicate_v3_chunk_at_unindexed_flat_location() 
         message="Synthetic duplicate v3 chunk at unindexed flat path",
     )
 
+    blob_reads = []
+    exact_blob_reader = port.read_blob_entry
+
+    def tracked_blob_read(entry):
+        blob_reads.append(entry.path)
+        return exact_blob_reader(entry)
+
+    port.read_blob_entry = tracked_blob_read
+
     with pytest.raises(EventLedgerStreamAuditError, match="unindexed orphan file"):
         audit_event_ledger_stream(
             port,
@@ -598,6 +616,10 @@ def test_public_auditor_rejects_duplicate_v3_chunk_at_unindexed_flat_location() 
             page_size=1,
             scan_orphan_payload_chunks=True,
         )
+
+    # The flat copy does not match the indexed descriptor's exact sharded path,
+    # so the Auditor classifies it as orphan without fetching its content.
+    assert flat_path not in blob_reads
 
 
 def _synthetic_payload_tree_port(*, extra_tree_children: int = 0):
