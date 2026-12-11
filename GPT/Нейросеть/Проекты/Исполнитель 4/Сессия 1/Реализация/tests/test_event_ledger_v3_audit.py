@@ -737,14 +737,14 @@ def test_public_v3_audit_combines_interaction_replay_and_inventory_under_one_262
     from test_store import sample_interaction
     from test_store_v3 import _append_args, _candidate_port
 
-    # 131 manifest parts require 131 descriptor reads plus 131 exact chunk
-    # reads during replay. The same 262-attempt child must then deny the first
-    # physical interaction-directory GET, which would be attempt 263.
+    # 262 manifest parts require 262 descriptor reads plus 262 chunk reads.
+    # Descriptor reads use the separate 263 child; the 262 namespace child
+    # is exhausted by chunk reads before physical interaction inventory starts.
     record = sample_interaction(
         content="".join(f"{value:08x}" for value in range(3000))
     )
     entries_bytes = canonical_json_bytes(record["entries"])
-    chunk_count = 131
+    chunk_count = 262
     parts: list[PayloadChunkManifestPart] = []
     chunks: dict[str, bytes] = {}
     for index in range(chunk_count):
@@ -785,11 +785,11 @@ def test_public_v3_audit_combines_interaction_replay_and_inventory_under_one_262
 
     def capture_child(self, limit: int, *, purpose: str):
         child = original_child(self, limit, purpose=purpose)
-        if purpose == "interactions event manifest/descriptor exact-path reads":
+        if purpose == "interactions event manifest chunk exact-path reads":
             created_budgets["interactions"] = child
-        elif purpose == "artifacts event manifest/descriptor exact-path reads":
+        elif purpose == "artifacts event manifest chunk exact-path reads":
             created_budgets["artifacts"] = child
-        elif purpose == "v3 descriptor-directory replay/inventory":
+        elif purpose == "v3 descriptor exact-path reads and directory inventory":
             created_budgets["descriptors"] = child
         return child
 
@@ -880,13 +880,18 @@ def test_public_v3_audit_combines_interaction_replay_and_inventory_under_one_262
     interaction_budget = created_budgets["interactions"]
     artifact_budget = created_budgets["artifacts"]
     descriptor_budget = created_budgets["descriptors"]
-    interaction_paths = [
+    interaction_chunk_paths = [
         path for budget, path in exact_namespace_reads
         if budget is interaction_budget
     ]
-    assert len(interaction_paths) == 2 * chunk_count == 262
-    assert sum(path.startswith("memory/v1/ledger/v3/payload-chunk-locations/sha256/") for path in interaction_paths) == chunk_count
-    assert sum(path in chunks for path in interaction_paths) == chunk_count
+    descriptor_paths = [
+        path for budget, path in exact_namespace_reads
+        if budget is descriptor_budget
+    ]
+    assert len(interaction_chunk_paths) == chunk_count == 262
+    assert all(path in chunks for path in interaction_chunk_paths)
+    assert len(descriptor_paths) == chunk_count
+    assert all(path.startswith("memory/v1/ledger/v3/payload-chunk-locations/sha256/") for path in descriptor_paths)
 
     assert interaction_budget.parent is parent_budget
     assert interaction_budget.limit == 262
@@ -897,6 +902,7 @@ def test_public_v3_audit_combines_interaction_replay_and_inventory_under_one_262
     assert artifact_budget is not interaction_budget
     assert descriptor_budget.parent is parent_budget
     assert descriptor_budget.limit == 263
+    assert descriptor_budget.used == 263
 
     assert attempted_inventory_prefixes == [
         "memory/v1/ledger/v3/payload-chunk-locations/sha256/",
@@ -908,7 +914,6 @@ def test_public_v3_audit_combines_interaction_replay_and_inventory_under_one_262
     # Descriptor blobs are inspected first, but the refused interaction walk
     # never reaches the payload blob reader.
     assert not any(path in chunks for path in port.blob_reads)
-
 
 def test_public_v3_auditor_rejects_network_adapter_without_budgeted_reader_before_bootstrap() -> None:
     from sfra_memory.event_ledger import audit_event_ledger_stream
