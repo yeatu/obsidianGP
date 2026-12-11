@@ -129,7 +129,13 @@ def parse_payload_chunk_location_value(
     """Parse a canonical location value and bind it to its external B+ map key."""
     _validate_namespace(namespace)
     _digest_hex(digest)
-    if not isinstance(value, str) or not value or len(value.encode("utf-8")) > 4096:
+    if not isinstance(value, str) or not value:
+        raise PayloadChunkPathError("payload chunk location value is empty or oversized")
+    try:
+        encoded_value = value.encode("utf-8", errors="strict")
+    except UnicodeEncodeError:
+        raise PayloadChunkPathError("payload chunk location value is not valid UTF-8 text") from None
+    if len(encoded_value) > 4096:
         raise PayloadChunkPathError("payload chunk location value is empty or oversized")
     try:
         parsed = json.loads(value, object_pairs_hook=_unique_object)
