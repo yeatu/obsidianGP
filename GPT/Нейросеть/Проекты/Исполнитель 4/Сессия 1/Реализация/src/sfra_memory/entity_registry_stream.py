@@ -1,0 +1,195 @@
+"""Bounded Entity Registry integrity checks for candidate v2 streaming audits.
+
+Only the identity/revision/link metadata needed to validate the registry is
+retained. Descriptive knowledge text and complete record objects are discarded
+after their per-record validators have run.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Any, Mapping
+
+from .entity_registry import (
+    _MAX_ENTITIES,
+    _MAX_RELATIONS,
+    EntityRegistryValidationError,
+    validate_entity_record,
+    validate_relation_record,
+)
+
+
+class EntityRegistryStreamAuditError(ValueError):
+    """A streamed Entity Registry has invalid identity or revision lineage."""
+
+
+@dataclass(frozen=True)
+class _RevisionRef:
+    stable_id: str
+    record_id: str
+    supersedes: str | None
+
+
+@dataclass(frozen=True)
+class _RelationRef:
+    stable_id: str
+    record_id: str
+    supersedes: str | None
+    source_entity_id: str
+    target_entity_id: str
+
+
+class EntityRegistryStreamAudit:
+    """Collect bounded identity descriptors and validate final registry lineage.
+
+    The limits deliberately match the authoritative v1 Entity Registry:
+    at most 1,000 entity revisions and 5,000 relation revisions. The collector
+    stores no full Knowledge records or descriptive text.
+    """
+
+    def __init__(self) -> None:
+        self._entities: list[_RevisionRef] = []
+        self._relations: list[_RelationRef] = []
+        self._validated = False
+
+    @property
+    def entity_revision_count(self) -> int:
+        return len(self._entities)
+
+    @property
+    def relation_revision_count(self) -> int:
+        return len(self._relations)
+
+    def add_knowledge_record(self, record: Mapping[str, Any]) -> None:
+        """Validate and retain only registry metadata from one Knowledge record."""
+        if self._validated:
+            raise EntityRegistryStreamAuditError(
+                "cannot append Entity Registry records after final validation"
+            )
+        if record.get("record_kind") == "entity":
+            if len(self._entities) >= _MAX_ENTITIES:
+                raise EntityRegistryStreamAuditError(
+                    "Entity Registry entity revision count exceeds the v1 bound"
+                )
+            try:
+                descriptor = validate_entity_record(record)
+            except EntityRegistryValidationError as exc:
+                raise EntityRegistryStreamAuditError(
+                    f"entity identity record is invalid: {exc}"
+                ) from exc
+            self._entities.append(
+                _RevisionRef(
+                    stable_id=str(descriptor["entity_id"]),
+                    record_id=str(record["record_id"]),
+                    supersedes=record.get("supersedes"),
+                )
+            )
+        elif record.get("record_kind") == "relation":
+            if len(self._relations) >= _MAX_RELATIONS:
+                raise EntityRegistryStreamAuditError(
+                    "Entity Registry relation revision count exceeds the v1 bound"
+                )
+            try:
+                descriptor = validate_relation_record(record)
+            except EntityRegistryValidationError as exc:
+                raise EntityRegistryStreamAuditError(
+                    f"relation identity record is invalid: {exc}"
+                ) from exc
+            self._relations.append(
+                _RelationRef(
+                    stable_id=str(descriptor["relation_id"]),
+                    record_id=str(record["record_id"]),
+                    supersedes=record.get("supersedes"),
+                    source_entity_id=str(descriptor["source_entity_id"]),
+                    target_entity_id=str(descriptor["target_entity_id"]),
+                )
+            )
+
+    @staticmethod
+    def _latest_revisions(
+        entries: list[_RevisionRef] | list[_RelationRef],
+        *,
+        label: str,
+    ) -> dict[str, _RevisionRef | _RelationRef]:
+        """Validate one-root, no-fork, fully connected revision chains."""
+        groups: dict[str, dict[str, _RevisionRef | _RelationRef]] = {}
+        for entry in entries:
+            group = groups.setdefault(entry.stable_id, {})
+            if entry.record_id in group:
+                raise EntityRegistryStreamAuditError(
+                    f"{label} revision record IDs are duplicated"
+                )
+            group[entry.record_id] = entry
+
+        latest: dict[str, _RevisionRef | _RelationRef] = {}
+        for stable_id, by_record_id in groups.items():
+            child_by_parent: dict[str, _RevisionRef | _RelationRef] = {}
+            roots: list[_RevisionRef | _RelationRef] = []
+            for entry in by_record_id.values():
+                predecessor = entry.supersedes
+                if predecessor is None:
+                    roots.append(entry)
+                    continue
+                if predecessor not in by_record_id:
+                    raise EntityRegistryStreamAuditError(
+                        f"{label} revision predecessor is missing"
+                    )
+                if predecessor in child_by_parent:
+                    raise EntityRegistryStreamAuditError(
+                        f"{label} revision history contains a fork"
+                    )
+                child_by_parent[predecessor] = entry
+
+            if len(roots) != 1:
+                raise EntityRegistryStreamAuditError(
+                    f"{label} revision history must have exactly one root"
+                )
+
+            current = roots[0]
+            visited = {current.record_id}
+            while current.record_id in child_by_parent:
+                current = child_by_parent[current.record_id]
+                if current.record_id in visited:
+                    raise EntityRegistryStreamAuditError(
+                        f"{label} revision history contains a cycle"
+                    )
+                visited.add(current.record_id)
+
+            if len(visited) != len(by_record_id):
+                raise EntityRegistryStreamAuditError(
+                    f"{label} revision history is disconnected or cyclic"
+                )
+            latest[stable_id] = current
+
+        return latest
+
+    def validate(self) -> dict[str, int]:
+        """Validate revision graphs and relation endpoints; return bounded counts."""
+        if self._validated:
+            raise EntityRegistryStreamAuditError(
+                "Entity Registry stream audit was already finalized"
+            )
+        self._validated = True
+        latest_entities = self._latest_revisions(
+            self._entities,
+            label="entity",
+        )
+        latest_relations = self._latest_revisions(
+            self._relations,
+            label="relation",
+        )
+        entity_ids = set(latest_entities)
+        for relation in latest_relations.values():
+            assert isinstance(relation, _RelationRef)
+            if (
+                relation.source_entity_id not in entity_ids
+                or relation.target_entity_id not in entity_ids
+            ):
+                raise EntityRegistryStreamAuditError(
+                    "relation references an entity missing from this memory snapshot"
+                )
+        return {
+            "entity_revision_count": len(self._entities),
+            "entity_count": len(latest_entities),
+            "relation_revision_count": len(self._relations),
+            "relation_count": len(latest_relations),
+        }
