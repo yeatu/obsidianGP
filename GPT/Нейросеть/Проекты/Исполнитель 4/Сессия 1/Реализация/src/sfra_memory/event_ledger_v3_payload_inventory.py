@@ -308,6 +308,14 @@ def audit_event_ledger_v3_payload_locations(
         raise EventLedgerV3PayloadInventoryError(
             "a shared Tree GET budget requires the paired immutable blob-entry capability"
         )
+    if tree_get_budget is not None:
+        try:
+            payload_index.set_tree_get_budget(tree_get_budget)
+        except Exception as exc:
+            raise EventLedgerV3PayloadInventoryError(
+                f"payload map could not bind the shared Tree GET budget: {exc}"
+            ) from exc
+
     iter_paths = getattr(port, "iter_paths", None)
     if not use_blob_entries and not callable(iter_paths):
         raise EventLedgerV3PayloadInventoryError(
