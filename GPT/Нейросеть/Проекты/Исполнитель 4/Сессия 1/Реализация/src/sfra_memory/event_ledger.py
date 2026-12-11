@@ -1403,6 +1403,7 @@ def _open_event_ledger_audit_indexes(
     tree_get_budget: Any | None = None,
 ):
     """Open event indexes plus the version-aware payload map at one exact commit."""
+    from .github_gitdata import GitDataError
     from .event_ledger_payload_contract import (
         EVENT_LEDGER_V2_FORMAT,
         parse_payload_chunk_root_value_contract,
@@ -1461,6 +1462,7 @@ def _open_event_ledger_audit_indexes(
         CatalogueIndexError,
         EventLedgerIndexError,
         EventLedgerPayloadIndexError,
+        GitDataError,
         UnicodeDecodeError,
         json.JSONDecodeError,
         RecursionError,
