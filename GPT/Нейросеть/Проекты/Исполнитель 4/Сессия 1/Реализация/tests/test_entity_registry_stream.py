@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import json
+
 import pytest
 
 from sfra_memory.canonical import canonical_json_bytes, content_digest, logical_record_id
@@ -8,6 +10,7 @@ from sfra_memory.entity_registry import entity_id_for, relation_id_for
 from sfra_memory.event_ledger import (
     EVENT_LEDGER_HEAD_PATH,
     EventLedgerIndexPair,
+    EventLedgerStreamAuditError,
     audit_event_ledger_stream,
     build_event_ledger_indexes,
     event_ledger_root_path,
@@ -247,7 +250,7 @@ def _entity_audit_port() -> _EntityAuditPort:
 def _append_entity_audit_record(port: _EntityAuditPort, record: dict, number: int) -> None:
     head_bytes = port.read_file(port.head, EVENT_LEDGER_HEAD_PATH)
     assert head_bytes is not None
-    head = __import__("json").loads(head_bytes)
+    head = json.loads(head_bytes)
     root_bytes = port.read_file(port.head, head["root_path"])
     assert root_bytes is not None
     pair = EventLedgerIndexPair.from_root_descriptor(port, port.head, root_bytes)
@@ -310,5 +313,5 @@ def test_candidate_stream_audit_rejects_relation_with_missing_entity_endpoint():
     _append_entity_audit_record(port, entity_a, 1)
     _append_entity_audit_record(port, relation, 2)
 
-    with pytest.raises(Exception, match="Entity Registry revision/endpoint audit failed"):
+    with pytest.raises(EventLedgerStreamAuditError, match="Entity Registry revision/endpoint audit failed"):
         audit_event_ledger_stream(port, port.head, page_size=1)
