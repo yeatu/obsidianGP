@@ -2131,6 +2131,7 @@ def audit_event_ledger_stream(
                 commit_sha,
                 lineage_root_bytes,
                 tree_get_budget=(bootstrap_tree_get_budget if network_backed else None),
+                network_backed=network_backed,
             )
             if (
                 lineage.assignment_event_count != lineage_head["assignment_event_count"]
