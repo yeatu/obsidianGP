@@ -909,7 +909,7 @@ def test_candidate_v2_store_append_round_trips_into_reader_facet_query() -> None
             "repository": "yeatu/obsidianGP",
             "branch": "main",
             "commit_sha": source_commit,
-            "scope": "SFRA_TEST/",
+            "scope": "ГП/",
         },
         "producer": {"component": "B1", "version": "1.0", "schema_version": 1},
         "payload": {"media_type": "application/octet-stream"},
