@@ -159,6 +159,18 @@ class EventLedgerV3IndexWriter:
         except (CatalogueIndexError, EventLedgerIndexError) as exc:
             raise EventLedgerV3WriterError(f"v3 tail event lookup failed: {exc}") from exc
 
+    @property
+    def previous_event_sha256(self) -> str | None:
+        """Return the digest immediately before the tail from the ordered index."""
+        if self._pair.event_count <= 1:
+            return None
+        try:
+            return self._pair.ordered.get(self._pair.event_count - 2)
+        except (CatalogueIndexError, EventLedgerIndexError) as exc:
+            raise EventLedgerV3WriterError(
+                f"v3 predecessor event lookup failed: {exc}"
+            ) from exc
+
     def event_digest_for_id(self, event_id: str) -> str | None:
         """Resolve an event ID through the exact-commit ID index."""
         try:
