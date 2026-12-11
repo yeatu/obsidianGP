@@ -4736,7 +4736,7 @@ def test_taxonomy_inventory_cursor_reserves_full_next_batch_after_manifest_repla
 
 def test_assignment_reference_cursor_reserves_full_next_batch_after_manifest_replay() -> None:
     port = make_candidate_assignment_history()
-    for number in (101, 102):
+    for number in (3, 4):
         record, chunk_path, chunk_bytes = interaction_chunk_record(number)
         append_synthetic_payload_event(
             port,
