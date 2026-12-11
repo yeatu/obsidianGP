@@ -1119,6 +1119,11 @@ def test_v2_writer_commits_record_event_ledger_nodes_and_root_atomically():
     assert pointer["path"] in snapshot
     assert pointer["sha256"] == content_digest(snapshot[pointer["path"]])
     assert any(path.startswith(INDEX_NODE_PATH_PREFIX) for path in snapshot)
+    assert any(
+        len(path[len(INDEX_NODE_PATH_PREFIX):].split("/")) == 2
+        for path in snapshot
+        if path.startswith(INDEX_NODE_PATH_PREFIX)
+    ), "new catalogue nodes must use one-level two-hex shards"
     # The old v1 head is retained, not rewritten by the candidate v2 writer.
     assert json.loads(snapshot[LEDGER])["sequence"] == 0
     v2_head = json.loads(snapshot[EVENT_LEDGER_HEAD_PATH])
