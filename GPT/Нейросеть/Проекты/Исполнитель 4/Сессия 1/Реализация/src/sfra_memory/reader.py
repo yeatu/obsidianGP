@@ -17,6 +17,8 @@ from .payload_chunk_manifest import (
     parse_payload_chunk_manifest,
     verify_payload_chunk_manifest,
 )
+from .event_ledger import EVENT_LEDGER_HEAD_PATH, event_id_key, event_ledger_root_path
+from .event_ledger_payload_index import EventLedgerPayloadChunkIndex, EventLedgerPayloadIndexError
 from .catalogue_index import (
     CatalogueIndexError,
     MAX_PAGE_ENTRIES,
@@ -88,6 +90,20 @@ class MemoryReader:
 
     def __init__(self, port: GitDataPort) -> None:
         self.port = port
+        # Cache only immutable exact-commit metadata and payload roots. Both maps
+        # are deliberately small so a long-lived Reader cannot accumulate an
+        # unbounded history of snapshots.
+        self._snapshot_meta: dict[str, tuple[str, int]] = {}
+        self._payload_index_cache: dict[tuple[str, str], EventLedgerPayloadChunkIndex] = {}
+
+    def _remember_snapshot(self, head: str, catalogue: Mapping[str, Any]) -> None:
+        catalogue_format = catalogue.get("format")
+        generation = catalogue.get("generation", 0)
+        if type(generation) is not int or generation < 0:
+            generation = 0
+        self._snapshot_meta[head] = (str(catalogue_format), generation)
+        while len(self._snapshot_meta) > 8:
+            self._snapshot_meta.pop(next(iter(self._snapshot_meta)))
 
     @staticmethod
     def _json_object(raw: bytes, label: str) -> dict[str, Any]:
@@ -105,6 +121,111 @@ class MemoryReader:
         if callable(streaming_reader):
             return streaming_reader(commit_sha, path)
         return self.port.read_file(commit_sha, path)
+
+    def _load_payload_chunk_index(
+        self,
+        commit_sha: str,
+    ) -> EventLedgerPayloadChunkIndex | None:
+        """Open the EventLedger payload map at exactly one immutable commit.
+
+        Legacy v1 snapshots may predate the EventLedger HEAD and retain their
+        verified manifest-path read behaviour. A v2 catalogue with published
+        records may not silently fall back when its EventLedger HEAD is absent.
+        """
+        snapshot = self._snapshot_meta.get(commit_sha)
+        # The payload map is a candidate-v2/v3 contract. Unclassified direct
+        # helper calls and validated legacy-v1 snapshots retain their historic
+        # exact-path hydration without probing for a candidate EventLedger.
+        if snapshot is None or snapshot[0] != "sfra.memory.catalogue.v2":
+            return None
+
+        head_bytes = self._read_exact_file(commit_sha, EVENT_LEDGER_HEAD_PATH)
+        if head_bytes is None:
+            if (
+                snapshot is not None
+                and snapshot[0] == "sfra.memory.catalogue.v2"
+                and snapshot[1] > 0
+            ):
+                raise MemoryReadError(
+                    "candidate v2 catalogue has records but its EventLedger HEAD is missing"
+                )
+            return None
+        if not isinstance(head_bytes, bytes) or not 1 <= len(head_bytes) <= MAX_BLOB_BYTES:
+            raise MemoryReadError("EventLedger HEAD is empty or exceeds the Git blob size limit")
+
+        head = self._json_object(head_bytes, "EventLedger HEAD")
+        required = {
+            "event_count",
+            "event_id_key",
+            "event_sha256",
+            "format",
+            "previous_event_sha256",
+            "root_path",
+            "root_sha256",
+            "schema_version",
+            "sequence",
+        }
+        event_count = head.get("event_count")
+        sequence = head.get("sequence")
+        event_id_digest = head.get("event_id_key")
+        event_digest = head.get("event_sha256")
+        previous_digest = head.get("previous_event_sha256")
+        root_digest = head.get("root_sha256")
+        if (
+            canonical_json_bytes(head) != head_bytes
+            or set(head) != required
+            or head.get("format") != "sfra.memory.event-ledger-head.v2"
+            or type(head.get("schema_version")) is not int
+            or head.get("schema_version") != 2
+            or type(event_count) is not int
+            or event_count < 1
+            or type(sequence) is not int
+            or sequence != event_count
+            or not isinstance(event_id_digest, str)
+            or not _SHA256_RE.fullmatch(event_id_digest)
+            or not isinstance(event_digest, str)
+            or not _SHA256_RE.fullmatch(event_digest)
+            or (
+                previous_digest is not None
+                and (
+                    not isinstance(previous_digest, str)
+                    or not _SHA256_RE.fullmatch(previous_digest)
+                )
+            )
+            or not isinstance(root_digest, str)
+            or not _SHA256_RE.fullmatch(root_digest)
+            or head.get("root_path") != event_ledger_root_path(root_digest)
+        ):
+            raise MemoryReadError("EventLedger HEAD envelope or exact root identity is invalid")
+
+        cache_key = (commit_sha, root_digest)
+        cached = self._payload_index_cache.get(cache_key)
+        if cached is not None:
+            return cached
+
+        root_bytes = self._read_exact_file(commit_sha, head["root_path"])
+        if (
+            not isinstance(root_bytes, bytes)
+            or not root_bytes
+            or content_digest(root_bytes) != root_digest
+        ):
+            raise MemoryReadError("EventLedger root is missing or fails its exact SHA-256 reference")
+        root = self._json_object(root_bytes, "EventLedger root descriptor")
+        if canonical_json_bytes(root) != root_bytes or root.get("event_count") != event_count:
+            raise MemoryReadError("EventLedger root is non-canonical or disagrees with HEAD event_count")
+        try:
+            index = EventLedgerPayloadChunkIndex.from_root_descriptor(
+                self.port,
+                commit_sha,
+                root_bytes,
+            )
+        except EventLedgerPayloadIndexError as exc:
+            raise MemoryReadError(f"EventLedger payload-chunk index is invalid: {exc}") from None
+
+        self._payload_index_cache[cache_key] = index
+        while len(self._payload_index_cache) > 8:
+            self._payload_index_cache.pop(next(iter(self._payload_index_cache)))
+        return index
 
     def _read_payload_manifest_bytes(
         self,
@@ -129,8 +250,32 @@ class MemoryReader:
                 expected_media_type=expected_media_type,
             )
 
+            payload_index = self._load_payload_chunk_index(head)
+
             def read_part(part: Any) -> bytes | None:
-                raw = self._read_exact_file(head, part.path)
+                path = part.path
+                if payload_index is not None:
+                    try:
+                        location = payload_index.resolve(namespace, part.sha256)
+                    except EventLedgerPayloadIndexError as exc:
+                        raise MemoryReadError(
+                            f"{namespace} payload location index verification failed: {exc}"
+                        ) from None
+                    if location is None:
+                        raise MemoryReadError(
+                            f"{namespace} payload chunk is absent from the exact EventLedger index"
+                        )
+                    if (
+                        location.namespace != namespace
+                        or location.sha256 != part.sha256
+                        or location.path != part.path
+                        or location.path_scheme != part.path_scheme
+                    ):
+                        raise MemoryReadError(
+                            f"{namespace} manifest location disagrees with the exact EventLedger index"
+                        )
+                    path = location.path
+                raw = self._read_exact_file(head, path)
                 if isinstance(raw, bytes):
                     chunks.append(raw)
                 return raw
@@ -179,6 +324,7 @@ class MemoryReader:
         catalogue_format = catalogue.get("format")
         schema_version = catalogue.get("schema_version")
         if catalogue_format == "sfra.memory.catalogue.v1" and type(schema_version) is int and schema_version == 1:
+            self._remember_snapshot(head, catalogue)
             return head, catalogue
         if (
             allow_v2
@@ -187,6 +333,7 @@ class MemoryReader:
             and schema_version == 2
         ):
             _validate_catalogue_v2(catalogue)
+            self._remember_snapshot(head, catalogue)
             return head, catalogue
         if catalogue_format == "sfra.memory.catalogue.v2":
             raise MemoryReadError("v2 catalogue requires the bounded page API; legacy full-list reads are disabled")
@@ -1232,6 +1379,32 @@ class MemoryReader:
             raise MemoryReadError("interaction transcript payload must be an array of entry objects")
         return decoded
 
+
+    def load_interaction_transcript(
+        self,
+        interaction_sha256: str,
+        *,
+        commit_sha: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """Load one interaction transcript from a bounded v1/v2 exact snapshot.
+
+        This explicit single-object API is suitable for an interaction digest
+        obtained from a bounded candidate-v2 catalogue page. It does not enable
+        the legacy unbounded list/restore APIs for v2 catalogues.
+        """
+        head, _ = self._snapshot(commit_sha, allow_v2=True)
+        record = self._load_object(head, interaction_sha256)
+        if record.get("format") != "sfra.interaction-record.v1":
+            raise MemoryReadError("interaction transcript reference points to another record type")
+        interaction_id = record.get("interaction_id")
+        if (
+            not isinstance(interaction_id, str)
+            or not _SHA256_RE.fullmatch(interaction_id)
+            or logical_record_id(record, "interaction_id") != interaction_id
+        ):
+            raise MemoryReadError("interaction transcript record identity is invalid")
+        return self._load_interaction_entries(head, record)
+
     def restore_session(
         self,
         session_id: str,
@@ -1772,7 +1945,7 @@ class MemoryReader:
         commit_sha: str | None = None,
     ) -> bytes:
         """Read and verify every chunk of one exact computation artifact."""
-        head, _ = self._snapshot(commit_sha)
+        head, _ = self._snapshot(commit_sha, allow_v2=True)
         artifact = self._load_object(head, artifact_sha256)
         payload = artifact.get("payload")
         if not isinstance(payload, Mapping):
