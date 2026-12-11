@@ -21,13 +21,13 @@ D3 = "sha256:" + "3" * 64
 COMMIT = "a" * 40
 
 CATALOGUE_FAMILIES = (
-    "knowledge",
-    "interactions",
-    "assignments",
+    "knowledge_records",
+    "interaction_records",
+    "facet_assignments",
     "computation_artifacts",
 )
 LINEAGE_ROOTS = (
-    "sequence",
+    "assignment_event_sequence",
     "assignment_id",
     "reviewed_successor",
     "cardinality_group",
@@ -211,8 +211,8 @@ def test_snapshot_requires_complete_catalogue_and_lineage_root_sets() -> None:
         )
 
     partial_catalogue_roots = {family: D1 for family in CATALOGUE_FAMILIES}
-    partial_catalogue_roots["assignments"] = None
-    with pytest.raises(AuditContractError, match="catalogue_family_root_sha256.assignments"):
+    partial_catalogue_roots["facet_assignments"] = None
+    with pytest.raises(AuditContractError, match="catalogue_family_root_sha256.facet_assignments"):
         make_snapshot(
             catalogue_descriptor_sha256=D2,
             catalogue_family_root_sha256=partial_catalogue_roots,
@@ -221,7 +221,7 @@ def test_snapshot_requires_complete_catalogue_and_lineage_root_sets() -> None:
     with pytest.raises(AuditContractError, match="without a lineage HEAD"):
         make_snapshot(
             facet_assignment_lineage_root_sha256={
-                "sequence": D1,
+                "assignment_event_sequence": D1,
                 "assignment_id": None,
                 "reviewed_successor": None,
                 "cardinality_group": None,
