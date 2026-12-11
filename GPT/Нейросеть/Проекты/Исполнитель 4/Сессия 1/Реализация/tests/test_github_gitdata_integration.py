@@ -141,7 +141,7 @@ class FakeGitHubApi:
             payload = json.loads(request.data)
             assert payload["encoding"] == "base64"
             blob_content = base64.b64decode(payload["content"], validate=True)
-            git_blob_header = f"blob {len(blob_content)}\\x00".encode("ascii")
+            git_blob_header = b"blob " + str(len(blob_content)).encode("ascii") + bytes((0,))
             blob_sha = hashlib.sha1(git_blob_header + blob_content).hexdigest()
             self.blobs[blob_sha] = blob_content
             return FakeResponse({"sha": blob_sha})
