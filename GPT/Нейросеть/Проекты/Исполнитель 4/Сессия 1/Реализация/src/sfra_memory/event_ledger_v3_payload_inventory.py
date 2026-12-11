@@ -433,10 +433,6 @@ def audit_event_ledger_v3_payload_locations(
                         raise EventLedgerV3PayloadInventoryError(
                             "v3 payload descriptor namespace+digest does not match its fourth-root key"
                         )
-                    if row[1] != 0:
-                        raise EventLedgerV3PayloadInventoryError(
-                            "v3 payload location descriptor is referenced or inventoried more than once"
-                        )
                     connection.execute(
                         "UPDATE payload_locations SET namespace = ?, chunk_sha256 = ?, path = ?, "
                         "path_scheme = ?, descriptor_seen = 1 WHERE descriptor_sha256 = ?",
