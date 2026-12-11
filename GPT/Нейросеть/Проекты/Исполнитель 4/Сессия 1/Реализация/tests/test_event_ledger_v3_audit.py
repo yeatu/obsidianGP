@@ -436,3 +436,57 @@ def test_auditor_verifies_v3_artifact_namespace_and_payload_bytes() -> None:
     assert b"".join(port.files[part.path] for part in parts) == payload
     assert all((COMMIT, part.path) in port.calls for part in parts)
 
+def test_public_auditor_replays_v3_chunked_interaction_through_exact_location_map():
+    from sfra_memory.event_ledger import audit_event_ledger_stream
+    from sfra_memory.store import MemoryStore
+    from test_store_v3 import _append_args, _candidate_port, _chunked_interaction
+
+    port = _candidate_port()
+    record, chunks = _chunked_interaction()
+    appended = MemoryStore(port).append_record_v3(
+        **_append_args("auditor-public-v3-chunked-interaction", record, chunks)
+    )
+    assert appended.sequence == 1
+
+    reads = []
+    exact_reader = port.read_file_streaming
+
+    def tracked_read(commit_sha, path):
+        reads.append((commit_sha, path))
+        return exact_reader(commit_sha, path)
+
+    port.read_file_streaming = tracked_read
+
+    result = audit_event_ledger_stream(
+        port,
+        appended.commit_sha,
+        page_size=1,
+    )
+
+    expected_chunk_paths = set(chunks)
+    expected_descriptor_paths = {
+        descriptor.path
+        for part in record["transcript_payload"]["parts"]
+        for descriptor in [
+            build_payload_chunk_location_object(
+                "interactions",
+                part["sha256"],
+                part["path_scheme"],
+            )
+        ]
+    }
+    actual_exact_reads = {
+        path
+        for commit_sha, path in reads
+        if commit_sha == appended.commit_sha
+    }
+
+    assert result.complete is True
+    assert result.commit_sha == appended.commit_sha
+    assert result.event_count == 1
+    assert result.verified_event_count == 1
+    assert result.payload_chunks_verified == len(record["transcript_payload"]["parts"])
+    assert expected_chunk_paths <= actual_exact_reads
+    assert expected_descriptor_paths <= actual_exact_reads
+    assert all(commit_sha == appended.commit_sha for commit_sha, _path in reads)
+
