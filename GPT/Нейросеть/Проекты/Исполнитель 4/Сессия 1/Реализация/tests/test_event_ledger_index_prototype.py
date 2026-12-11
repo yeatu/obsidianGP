@@ -4865,14 +4865,20 @@ def test_payload_chunk_resume_fails_closed_on_orphan_in_unscanned_suffix():
         chunk_path=chunk_path,
         chunk_bytes=chunk_bytes,
     )
-    exact_commit = port.head
     orphan_bytes = b"orphan physical artifact chunk after the saved inventory prefix"
     orphan_path = (
         "memory/v1/artifacts/chunks/"
         + content_digest(orphan_bytes).split(":", 1)[1]
         + ".bin"
     )
-    port.snapshots[exact_commit][orphan_path] = orphan_bytes
+    # Publish a new immutable snapshot. Never mutate bytes behind an existing
+    # commit SHA, because phase cursors bind to that exact commit identity.
+    exact_commit = port.commit_files(
+        {orphan_path: orphan_bytes},
+        expected_head=port.head,
+        message="Synthetic immutable snapshot with an orphan payload chunk",
+        branch=MEMORY_BRANCH,
+    )
     common = {
         "page_size": 1,
         "scan_orphan_payload_chunks": True,
