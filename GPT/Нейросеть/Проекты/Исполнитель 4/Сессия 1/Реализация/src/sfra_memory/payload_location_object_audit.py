@@ -237,6 +237,9 @@ def audit_payload_location_descriptor_objects(
             "descriptor inventory requires a v3 payload index pinned to the audited commit"
         )
 
+    entry_iterator = getattr(port, "iter_file_entries", None)
+    blob_reader = getattr(port, "read_blob_entry", None)
+    has_blob_entry_capability = callable(entry_iterator) and callable(blob_reader)
     budget_factory = getattr(port, "new_tree_get_budget", None)
     budget_context_factory = getattr(port, "use_tree_get_budget", None)
     has_budget_factory = callable(budget_factory)
@@ -244,6 +247,10 @@ def audit_payload_location_descriptor_objects(
     if has_budget_factory != has_budget_context:
         raise PayloadLocationObjectAuditError(
             "descriptor audit adapter exposes an incomplete shared Tree GET budget capability"
+        )
+    if has_blob_entry_capability and not has_budget_factory:
+        raise PayloadLocationObjectAuditError(
+            "descriptor blob-entry adapter must expose a shared bounded Tree GET budget"
         )
     if has_budget_factory:
         try:
