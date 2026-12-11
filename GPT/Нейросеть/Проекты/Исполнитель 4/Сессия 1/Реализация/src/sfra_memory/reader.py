@@ -256,7 +256,7 @@ class MemoryReader:
         if not isinstance(object_sha256, str) or not _SHA256_RE.fullmatch(object_sha256):
             raise MemoryReadError("object reference is not an exact SHA-256 identity")
         path = f"{MEMORY_ROOT}objects/sha256/{object_sha256.split(':', 1)[1]}.json"
-        raw = self.port.read_file(head, path)
+        raw = self._read_exact_file(head, path)
         if raw is None:
             raise MemoryReadError("referenced immutable memory object is missing")
         if content_digest(raw) != object_sha256:
@@ -291,7 +291,7 @@ class MemoryReader:
             not isinstance(expected_digest, str) or not _SHA256_RE.fullmatch(expected_digest)
         ):
             raise MemoryReadError("memory catalogue taxonomy digest is invalid")
-        raw = self.port.read_file(head, path)
+        raw = self._read_exact_file(head, path)
         if raw is None:
             raise MemoryReadError("current facet taxonomy object is missing")
         if expected_digest is not None and content_digest(raw) != expected_digest:
@@ -935,7 +935,7 @@ class MemoryReader:
                 raise MemoryReadError("interaction transcript path does not match its digest")
             if type(byte_size) is not int or not 1 <= byte_size <= MAX_BLOB_BYTES:
                 raise MemoryReadError("interaction transcript chunk size is invalid")
-            chunk = self.port.read_file(head, path)
+            chunk = self._read_exact_file(head, path)
             if chunk is None or len(chunk) != byte_size or content_digest(chunk) != digest:
                 raise MemoryReadError("interaction transcript chunk integrity verification failed")
             chunks.append(chunk)
@@ -1517,7 +1517,7 @@ class MemoryReader:
                 raise MemoryReadError("artifact part path does not match its digest identity")
             if type(byte_size) is not int or not 1 <= byte_size <= MAX_BLOB_BYTES:
                 raise MemoryReadError("artifact part byte size is invalid")
-            chunk = self.port.read_file(head, path)
+            chunk = self._read_exact_file(head, path)
             if chunk is None or len(chunk) != byte_size or content_digest(chunk) != digest:
                 raise MemoryReadError("artifact chunk integrity verification failed")
             chunks.append(chunk)
