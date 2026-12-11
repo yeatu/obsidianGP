@@ -5,9 +5,13 @@ from types import SimpleNamespace
 
 import pytest
 
+import sfra_memory.event_ledger as event_ledger_module
+
 from sfra_memory.canonical import canonical_json_bytes, content_digest
 from sfra_memory.event_ledger import (
+    EVENT_LEDGER_HEAD_PATH,
     EventLedgerStreamAuditError,
+    audit_event_ledger_stream,
     _open_event_ledger_audit_indexes,
     _validate_payload_inventory_mode,
     _verify_event_payload_chunks,
@@ -20,7 +24,10 @@ from sfra_memory.event_ledger_v3_writer_index import (
 )
 from sfra_memory.payload_chunk_location_objects import (
     build_payload_chunk_location_object,
+    payload_chunk_location_object_path,
 )
+from sfra_memory.store import MemoryStore
+from test_store_v3 import _append_args, _candidate_port, _chunked_interaction
 from sfra_memory.payload_chunk_manifest import (
     PayloadChunkManifestPart,
     build_payload_chunk_manifest_v2,
@@ -489,4 +496,130 @@ def test_public_auditor_replays_v3_chunked_interaction_through_exact_location_ma
     assert expected_chunk_paths <= actual_exact_reads
     assert expected_descriptor_paths <= actual_exact_reads
     assert all(commit_sha == appended.commit_sha for commit_sha, _path in reads)
+
+def _append_public_v3_chunked_interaction():
+    """Persist one real descriptor-backed sharded interaction through the Store."""
+    port = _candidate_port()
+    record, chunks = _chunked_interaction(path_scheme=SHA256_PREFIX_2_V1)
+    result = MemoryStore(port).append_record_v3(
+        **_append_args("public-auditor-v3-chunked-interaction", record, chunks)
+    )
+    return port, record, chunks, result
+
+
+def test_public_auditor_verifies_nonempty_v3_location_map_and_sharded_chunks(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    port, record, chunks, result = _append_public_v3_chunked_interaction()
+    reads: list[tuple[str, str]] = []
+    original_read = port.read_file_streaming
+
+    def tracked_read(commit_sha: str, path: str) -> bytes | None:
+        reads.append((commit_sha, path))
+        return original_read(commit_sha, path)
+
+    monkeypatch.setattr(port, "read_file_streaming", tracked_read)
+
+    report = audit_event_ledger_stream(
+        port,
+        result.commit_sha,
+        page_size=1,
+    )
+
+    assert report.complete is True
+    assert report.event_count == 1
+    assert report.verified_event_count == 1
+    assert report.payload_chunks_verified == len(record["transcript_payload"]["parts"])
+    assert all(commit_sha == result.commit_sha for commit_sha, _path in reads)
+    assert all((result.commit_sha, path) in reads for path in chunks)
+
+    snapshot = port.snapshots[result.commit_sha]
+    descriptor_paths = sorted(
+        path for path in snapshot
+        if "/payload-chunk-locations/sha256/" in path
+    )
+    assert len(descriptor_paths) == len(chunks)
+    assert all((result.commit_sha, path) in reads for path in descriptor_paths)
+    assert all(
+        snapshot[path] == chunks[path]
+        for path in chunks
+    )
+
+
+@pytest.mark.parametrize("mismatch", ["path", "scheme"])
+def test_public_auditor_rejects_v3_manifest_location_mismatch_before_chunk_read(
+    monkeypatch: pytest.MonkeyPatch,
+    mismatch: str,
+) -> None:
+    port, record, chunks, result = _append_public_v3_chunked_interaction()
+    part = record["transcript_payload"]["parts"][0]
+    chunk_path = part["path"]
+    reads: list[tuple[str, str]] = []
+    original_read = port.read_file_streaming
+
+    def tracked_read(commit_sha: str, path: str) -> bytes | None:
+        reads.append((commit_sha, path))
+        return original_read(commit_sha, path)
+
+    monkeypatch.setattr(port, "read_file_streaming", tracked_read)
+    original_open = event_ledger_module._open_event_ledger_audit_indexes
+
+    def open_with_mismatched_location(port_arg, commit_sha: str, root_bytes: bytes):
+        pair, payload_index = original_open(port_arg, commit_sha, root_bytes)
+        original_resolve = payload_index.resolve
+
+        def resolve(namespace: str, digest: str):
+            location = original_resolve(namespace, digest)
+            if location is None or digest != part["sha256"]:
+                return location
+            return SimpleNamespace(
+                namespace=location.namespace,
+                sha256=location.sha256,
+                location_descriptor_sha256=location.location_descriptor_sha256,
+                path=(
+                    payload_chunk_path(namespace, digest, FLAT_SHA256_V1)
+                    if mismatch == "path"
+                    else location.path
+                ),
+                path_scheme=(
+                    location.path_scheme
+                    if mismatch == "path"
+                    else FLAT_SHA256_V1
+                ),
+            )
+
+        payload_index.resolve = resolve
+        return pair, payload_index
+
+    monkeypatch.setattr(
+        event_ledger_module,
+        "_open_event_ledger_audit_indexes",
+        open_with_mismatched_location,
+    )
+
+    with pytest.raises(
+        EventLedgerStreamAuditError,
+        match="payload manifest path or scheme disagrees with its exact EventLedger location",
+    ):
+        audit_event_ledger_stream(
+            port,
+            result.commit_sha,
+            page_size=1,
+        )
+
+    # Descriptor resolution itself is expected; payload bytes are not.
+    assert any(
+        path == part["path"] and commit_sha == result.commit_sha
+        for commit_sha, path in reads
+    ) is False
+    descriptor_paths = [
+        path for snapshot_path, path in reads
+        if snapshot_path == result.commit_sha
+        and "/payload-chunk-locations/sha256/" in path
+    ]
+    assert descriptor_paths
+    assert not any(
+        commit_sha == result.commit_sha and path in chunks
+        for commit_sha, path in reads
+    )
 
