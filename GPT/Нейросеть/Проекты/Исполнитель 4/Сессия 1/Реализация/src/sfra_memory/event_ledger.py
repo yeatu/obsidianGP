@@ -3937,9 +3937,11 @@ def audit_event_ledger_stream(
                     iter_file_entries(
                         commit_sha,
                         prefix,
-                        tree_get_budget=(
-                            payload_tree_get_budget or bootstrap_tree_get_budget
-                        ),
+                        # Reuse the exact namespace child already consumed by
+                        # manifest/descriptor reads during EventLedger replay.
+                        # GitDataPort adds its physical-walk child beneath this
+                        # scope, so replay plus inventory share one 262-GET ceiling.
+                        tree_get_budget=payload_namespace_tree_get_budgets[namespace],
                     )
                     if use_blob_entries and network_backed
                     else (
