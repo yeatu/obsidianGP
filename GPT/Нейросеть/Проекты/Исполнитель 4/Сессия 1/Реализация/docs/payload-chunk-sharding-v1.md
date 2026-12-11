@@ -154,7 +154,7 @@ The one-level path layout bounds direct directory responses and metadata request
 
 ## Implementation status (2026-12-11, current-main snapshot)
 
-Current main: `bbbdf566a380b26225ee65eba328d0766dbb003e`.
+Current main: `f02f6629fa67d986f9501d74b768b2e015785789`.
 
 ### Merged implementation and validation
 
@@ -171,20 +171,21 @@ Current main: `bbbdf566a380b26225ee65eba328d0766dbb003e`.
 - #833: merged v3 descriptor-object inventory and public Auditor integration. It adds the 4,096 invocation-wide Tree GET parent, 263 descriptor / 262 interaction / 262 artifact child ceilings, SQLite-backed reconciliation and fail-before-bootstrap network capability checks.
 - #867: merged synthetic resource-envelope regression for the isolated v3 inventory helper. This is not a full public Auditor network/process allocation benchmark.
 - #870: merged canonical replay/phase cursor contract and feasibility guards.
+- #874: merged phase-aware continuation for taxonomy-snapshot and assignment-reference inventory. Current main includes its exact-commit and shared Tree budget guards for terminal directory scans.
 
-### Phase-aware inventory continuation currently in review
+### Phase-aware inventory continuation currently under review
 
-- **#874:** Draft taxonomy-snapshot and assignment-reference continuation, based on current main. The previous exact head `ff185612e49a801cfbbf24ee1f1ee510f6ef7b0f` passed Foundation (827 tests) and Producer Integration (2 tests). Current head `ed9b404901bb97e36b6acf56f40e0d5e704730ae` has Producer Integration passed (`48869191898`) and Foundation in progress (`48869191982`).
-- **#879:** closed unmerged as superseded; its payload-phase implementation and tests were restacked into #882 so they inherit the corrected #874 assignment-reference reader, network preflight and immutable-snapshot fixtures.
-- **#882:** current Draft v2/v3 payload-chunk continuation candidate, based on #874 head `ff185612e49a801cfbbf24ee1f1ee510f6ef7b0f`. Exact head `b01a1892765ba2a6d9ac29fcd77d1830ba4ee0ce`; Producer Integration passed (`48869156744`), Foundation is running (`48869156845`). It provides replay-only continuation over descriptor objects, interactions and artifacts and must be reconciled with later #874 base updates before integration.
-- **#880:** current Draft catalogue-object continuation candidate, also based on #874 head `ff185612e49a801cfbbf24ee1f1ee510f6ef7b0f`. Exact head `c358bcde957d2ae8369d11b1433ec7cd5a6de300`; Producer Integration passed (`48869132662`), Foundation is running (`48869132694`). It requires paired blob-entry and budget-aware exact-read capabilities for network-backed inventory and must be reconciled with later #874 base updates before integration.
+- **#885:** current Draft v2/v3 payload-chunk continuation candidate, based directly on main `f02f6629fa67d986f9501d74b768b2e015785789`. Exact head `9ee7b813bb5fe601a1110b9a5a12a96329c007c0`; Foundation passed (836 tests, run `48870321095`) and Producer Integration passed (2 tests, run `48870320994`). It replays the exact saved prefix, rebuilds the temporary v3 SQLite reconciliation map each invocation, and keeps v2 flat-only digest semantics. Network-backed scans require paired immutable blob-entry reads; all directory Tree traversals use the invocation-owned budget.
+- **#883:** current Draft catalogue-object continuation candidate, based directly on main `f02f6629fa67d986f9501d74b768b2e015785789`. Exact head `a2753426dd709be9da1815a0b2a02875c93a3d66`; Producer Integration passed (`48870604895`), Foundation is still running (`48870605035`). It uses metadata-only lookahead, deferred blob hydration, full-next-batch reservation and the shared invocation Tree GET budget across catalogue roots/B+ nodes/object directory.
+- **#882:** closed unmerged as a duplicate of #885 after its single network-capability regex failure. The prior #879 branch was also closed unmerged after its implementation was consolidated and restacked.
+- **#880:** remains an older catalogue-object stack on the #874 branch. #883 is the selected current-main restack; use #883's exact-head checks for current acceptance status.
 
 ### Resource and correctness boundaries
 
 - The 4,096 Tree GET ceiling applies to one v3 audit invocation, including bootstrap, B+ node, descriptor, manifest and physical-inventory Tree GET attempts. Blob-content GETs are accounted separately and remain proportional to the number of referenced blobs.
 - Each payload chunk namespace retains its 262-attempt ceiling across both replay and its later physical walk. The descriptor-object namespace has a separate 263-attempt ceiling because its canonical directory path is one prefix level deeper.
 - The 20,000-file-per-prefix-shard ceiling, per-response byte/entry bounds, pending-tree frontier bound, exact-commit pinning and shared inventory-item budget remain independent fail-closed limits.
-- Event-only Mode A continuation is implemented. Merged #870 provides canonical phase cursor contracts, but continuation for payload chunks, taxonomy snapshots, assignment references and catalogue objects is not yet accepted as complete; the corresponding Draft runtime work is listed above.
+- Current main supports phase-aware continuation for event records, taxonomy snapshots and assignment references. Payload-chunk and catalogue-object continuations remain Draft in #885 and #883 until their exact-head Foundation/Producer checks, independent review and owner acceptance are complete.
 - Mode B remains gated on a separately approved trust anchor, key lifecycle, revocation model and recovery policy.
 - No populated-v2 conversion is automatic. Any v2-to-v3 migration requires a separate owner-authorized atomic plan and acceptance run.
 
