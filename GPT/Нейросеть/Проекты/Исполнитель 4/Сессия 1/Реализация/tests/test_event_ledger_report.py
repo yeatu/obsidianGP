@@ -110,9 +110,10 @@ def _lineage_files(event_root_sha256: str) -> tuple[dict[str, bytes], str, dict[
     }
     root_bytes = canonical_json_bytes(root_payload)
     root_sha = content_digest(root_bytes)
+    root_hex = root_sha.split(":", 1)[1]
     root_path = (
         f"{FACET_ASSIGNMENT_LINEAGE_ROOT_PATH_PREFIX}"
-        f"{root_sha.split(':', 1)[1]}.json"
+        f"{root_hex[:2]}/{root_hex[2:]}.json"
     )
     head_bytes = canonical_json_bytes(
         {
