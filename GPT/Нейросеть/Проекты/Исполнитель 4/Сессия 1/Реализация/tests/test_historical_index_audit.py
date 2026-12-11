@@ -594,7 +594,7 @@ def test_historical_audit_enforces_one_shared_tree_get_cap(monkeypatch) -> None:
     )
     call_start = len(fake.calls)
 
-    with pytest.raises(HistoricalIndexAuditError, match="node inventory failed"):
+    with pytest.raises(HistoricalIndexAuditError, match="exact Git blob-entry traversal failed"):
         audit_historical_index_nodes(
             port,
             exact_commit,
