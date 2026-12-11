@@ -197,7 +197,7 @@ def test_event_ledger_profile_round_trips_through_report_serialization() -> None
             "max_new_inventory_items_per_invocation must be null or an integer",
         ),
         (
-            {"max_items_per_invocation": 5, "max_new_inventory_items_per_invocation": 6},
+            {"page_size": 1, "max_items_per_invocation": 5, "max_new_inventory_items_per_invocation": 6},
             "max_new_inventory_items_per_invocation must be null or an integer",
         ),
         (
