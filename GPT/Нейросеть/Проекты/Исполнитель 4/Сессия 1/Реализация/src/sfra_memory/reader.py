@@ -607,6 +607,7 @@ class MemoryReader:
 
         knowledge_records: list[dict[str, Any]] = []
         item_by_record_id: dict[str, dict[str, Any]] = {}
+        record_positions: dict[str, int] = {}
         seen_object_digests: set[str] = set()
         cursor: str | None = None
         observed = 0
@@ -652,9 +653,19 @@ class MemoryReader:
                     raise MemoryReadError("v2 knowledge object canonical form or logical identity is invalid")
                 record_kind = record.get("record_kind")
                 if record_kind in {"entity", "relation"}:
+                    if (
+                        type(record.get("schema_version")) is not int
+                        or record.get("schema_version") != 1
+                    ):
+                        raise MemoryReadError(
+                            "v2 Entity Registry knowledge record has an unsupported schema version"
+                        )
                     record_id = record["record_id"]
                     if record_id in item_by_record_id:
                         raise MemoryReadError("v2 Entity Registry repeats an immutable record identity")
+                    record_positions[record_id] = observed + len(knowledge_records) - sum(
+                        1 for prior in knowledge_records if prior is not None
+                    )
                     item_by_record_id[record_id] = {
                         "object_sha256": digest,
                         "record": record,
