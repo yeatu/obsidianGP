@@ -1167,6 +1167,36 @@ class EventLedgerStreamAuditError(EventLedgerIndexError):
 
 
 
+def _validate_candidate_source_snapshots(catalogue: Mapping[str, Any]) -> None:
+    """Enforce the same approved source boundary as the authoritative v1 Auditor."""
+    source_snapshots = catalogue.get("source_snapshots")
+    if not isinstance(source_snapshots, list):
+        raise EventLedgerStreamAuditError(
+            "candidate v2 catalogue source_snapshots must be an array"
+        )
+
+    required_fields = {"repository", "branch", "commit_sha", "scope"}
+    allowed_fields = required_fields | {"artifact_id"}
+    for source in source_snapshots:
+        if not isinstance(source, Mapping) or (
+            not required_fields.issubset(source)
+            or set(source) - allowed_fields
+            or source.get("repository") != "yeatu/obsidianGP"
+            or source.get("branch") != "main"
+            or source.get("scope") != "ГП/"
+            or not isinstance(source.get("commit_sha"), str)
+            or not GIT_SHA_RE.fullmatch(source["commit_sha"])
+            or (
+                "artifact_id" in source
+                and source["artifact_id"] is not None
+                and not isinstance(source["artifact_id"], str)
+            )
+        ):
+            raise EventLedgerStreamAuditError(
+                "catalogue source snapshot is outside the approved main:ГП scope"
+            )
+
+
 def _verify_event_payload_chunks(
     record: Mapping[str, Any],
     *,
@@ -2288,15 +2318,19 @@ def audit_event_ledger_stream(
     if scan_orphan_taxonomy_snapshots:
         ensure_taxonomy_timeline()
 
-    if timeline_taxonomy is not None:
-        catalogue_bytes = read_exact_file(
-            commit_sha,
-            "memory/v1/catalogue/current.json",
-        )
-        if catalogue_bytes is None or len(catalogue_bytes) > MAX_BLOB_BYTES:
+    catalogue_bytes = read_exact_file(
+        commit_sha,
+        "memory/v1/catalogue/current.json",
+    )
+    catalogue: dict[str, Any] | None = None
+    if catalogue_bytes is None:
+        if timeline_taxonomy is not None:
             raise EventLedgerStreamAuditError(
                 "candidate v2 catalogue is missing or oversized for taxonomy chronology"
             )
+    else:
+        if len(catalogue_bytes) > MAX_BLOB_BYTES:
+            raise EventLedgerStreamAuditError("candidate v2 catalogue is missing or oversized")
         try:
             catalogue = _strict_json_object(catalogue_bytes, "candidate v2 catalogue")
         except EventLedgerIndexError as exc:
@@ -2314,6 +2348,7 @@ def audit_event_ledger_stream(
             raise EventLedgerStreamAuditError(
                 "candidate v2 catalogue identity or generation diverges from the event ledger"
             )
+        _validate_candidate_source_snapshots(catalogue)
         if event_count == 0:
             if catalogue.get("event_head") is not None or catalogue.get("updated_at") is not None:
                 raise EventLedgerStreamAuditError("empty catalogue has non-empty event metadata")
@@ -2330,6 +2365,12 @@ def audit_event_ledger_stream(
                 raise EventLedgerStreamAuditError(
                     "catalogue event head or timestamp differs from the final event"
                 )
+
+    if timeline_taxonomy is not None:
+        if catalogue is None:
+            raise EventLedgerStreamAuditError(
+                "candidate v2 catalogue is missing or oversized for taxonomy chronology"
+            )
         taxonomy_ref = catalogue.get("taxonomy")
         if (
             not isinstance(taxonomy_ref, Mapping)
