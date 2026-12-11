@@ -2166,7 +2166,7 @@ def test_streaming_audit_accepts_computation_artifact_with_approved_source_bindi
     }
     append_synthetic_payload_event(
         port,
-        number=41,
+        number=1,
         record_kind="computation_artifact",
         payload_record=artifact,
         chunk_path=chunk_path,
@@ -2216,7 +2216,7 @@ def test_streaming_audit_rejects_computation_artifact_outside_approved_source_bi
     artifact["source_binding"] = source_binding
     append_synthetic_payload_event(
         port,
-        number=42,
+        number=1,
         record_kind="computation_artifact",
         payload_record=artifact,
         chunk_path=chunk_path,
