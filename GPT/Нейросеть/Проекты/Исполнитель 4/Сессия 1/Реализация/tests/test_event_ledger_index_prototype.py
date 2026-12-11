@@ -6501,7 +6501,9 @@ def test_catalogue_object_preflight_includes_replayed_manifest_items_before_dire
         generation=1,
     )
     exact_commit = port.head
-    object_prefix = "memory/v1/catalogue/objects/sha256/"
+    from sfra_memory.catalogue_object_audit import OBJECT_DIRECTORY_PREFIX
+
+    object_prefix = OBJECT_DIRECTORY_PREFIX
     common = {
         "page_size": 1,
         "max_pages": 1,
