@@ -209,9 +209,10 @@ def _prepare_private_sqlite_path(path: str | Path) -> Path:
             raise ValueError("Gateway SQLite database cannot be inspected safely") from None
 
         if "existing_info" in locals():
+            if stat.S_ISLNK(existing_info.st_mode):
+                raise ValueError("Gateway SQLite database must be a regular, non-symlink file")
             if (
                 not stat.S_ISREG(existing_info.st_mode)
-                or stat.S_ISLNK(existing_info.st_mode)
                 or existing_info.st_uid != os.geteuid()
                 or existing_info.st_nlink != 1
             ):
