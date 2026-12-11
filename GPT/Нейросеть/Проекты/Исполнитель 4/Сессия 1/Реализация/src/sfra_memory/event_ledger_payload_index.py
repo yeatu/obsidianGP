@@ -158,8 +158,9 @@ class EventLedgerPayloadChunkIndex:
         """Open only the payload-chunk root at one exact commit.
 
         v2 is delegated to the authoritative v2 descriptor parser and four-root
-        opener. v3 uses the explicit location-value contract and its own node
-        path namespace. No current branch-head lookup is performed.
+        opener. v3 uses the explicit location-descriptor-reference contract and
+        reuses the unchanged immutable B+ node namespace. No current branch-head
+        lookup is performed.
         """
         if not isinstance(commit_sha, str) or not GIT_SHA_RE.fullmatch(commit_sha):
             raise EventLedgerPayloadIndexError("payload index commit SHA is invalid")
