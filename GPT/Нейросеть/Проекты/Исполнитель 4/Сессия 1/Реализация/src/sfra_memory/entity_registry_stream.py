@@ -27,6 +27,7 @@ class _RevisionRef:
     stable_id: str
     record_id: str
     supersedes: str | None
+    position: int
 
 
 @dataclass(frozen=True)
@@ -36,6 +37,7 @@ class _RelationRef:
     supersedes: str | None
     source_entity_id: str
     target_entity_id: str
+    position: int
 
 
 class EntityRegistryStreamAudit:
@@ -81,6 +83,7 @@ class EntityRegistryStreamAudit:
                     stable_id=str(descriptor["entity_id"]),
                     record_id=str(record["record_id"]),
                     supersedes=record.get("supersedes"),
+                    position=len(self._entities),
                 )
             )
         elif record.get("record_kind") == "relation":
@@ -101,6 +104,7 @@ class EntityRegistryStreamAudit:
                     supersedes=record.get("supersedes"),
                     source_entity_id=str(descriptor["source_entity_id"]),
                     target_entity_id=str(descriptor["target_entity_id"]),
+                    position=len(self._relations),
                 )
             )
 
@@ -129,9 +133,14 @@ class EntityRegistryStreamAudit:
                 if predecessor is None:
                     roots.append(entry)
                     continue
-                if predecessor not in by_record_id:
+                predecessor_entry = by_record_id.get(predecessor)
+                if predecessor_entry is None:
                     raise EntityRegistryStreamAuditError(
                         f"{label} revision predecessor is missing"
+                    )
+                if predecessor_entry.position >= entry.position:
+                    raise EntityRegistryStreamAuditError(
+                        f"{label} revision predecessor must appear earlier in the EventLedger"
                     )
                 if predecessor in child_by_parent:
                     raise EntityRegistryStreamAuditError(
