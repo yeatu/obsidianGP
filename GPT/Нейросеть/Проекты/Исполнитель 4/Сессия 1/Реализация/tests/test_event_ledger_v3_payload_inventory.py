@@ -142,11 +142,16 @@ def _inventory_fixture(count: int = 4, *, same_namespace: bool = False):
 def test_v3_inventory_reconciles_map_descriptors_and_flat_sharded_chunk_files():
     port, index, entries, chunks, _root_bytes = _inventory_fixture()
     consumed = []
+    invocation_budget = GitTreeRequestBudget(
+        4096,
+        purpose="synthetic v3 descriptor and chunk inventory",
+    )
 
     result = audit_event_ledger_v3_payload_locations(
         port,
         COMMIT_SHA,
         index,
+        tree_get_budget=invocation_budget,
         consume_inventory_item=consumed.append,
     )
 
@@ -170,13 +175,15 @@ def test_v3_inventory_reconciles_map_descriptors_and_flat_sharded_chunk_files():
     assert result.tree_get_attempts == 3
     assert len(port.tree_budgets) == 3
     descriptor_budget, interaction_budget, artifact_budget = port.tree_budgets
-    invocation_budget = descriptor_budget.parent
+    assert descriptor_budget.parent is invocation_budget
     assert interaction_budget.parent is invocation_budget
     assert artifact_budget.parent is invocation_budget
     assert descriptor_budget.limit == 263
     assert interaction_budget.limit == artifact_budget.limit == 262
     assert descriptor_budget.used == interaction_budget.used == artifact_budget.used == 1
-    assert invocation_budget.used == result.tree_get_attempts == 3
+    assert invocation_budget.used == result.tree_get_attempts == (
+        descriptor_budget.used + interaction_budget.used + artifact_budget.used
+    ) == 3
     assert index._payload_chunks.nodes == {}
     assert index._payload_chunks.refs == {}
 
