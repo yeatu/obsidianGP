@@ -9,7 +9,7 @@ key before its exact physical path is returned.
 from __future__ import annotations
 
 import json
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
 from typing import Any
 
@@ -149,6 +149,9 @@ class EventLedgerPayloadChunkIndex:
         self.commit_sha = commit_sha
         self.schema_version = schema_version
         self._payload_chunks = payload_chunks
+        self._verified_locations: (
+            Mapping[str, ResolvedPayloadChunkLocation] | None
+        ) = None
 
     @classmethod
     def from_root_descriptor(
@@ -230,6 +233,21 @@ class EventLedgerPayloadChunkIndex:
             tree_get_budget,
         )
 
+    def install_verified_locations(
+        self,
+        locations: Mapping[str, ResolvedPayloadChunkLocation],
+    ) -> None:
+        """Install descriptor locations reconciled against the exact v3 map and directory."""
+        if self.schema_version != 3:
+            raise EventLedgerPayloadIndexError(
+                "verified location cache requires an EventLedger v3 payload map"
+            )
+        if not isinstance(locations, Mapping):
+            raise EventLedgerPayloadIndexError(
+                "verified descriptor inventory must be a mapping"
+            )
+        self._verified_locations = locations
+
     def clear_cache(self) -> None:
         """Drop lazy B+ node/reference caches after one bounded audit page."""
         self._payload_chunks.nodes.clear()
@@ -286,6 +304,13 @@ class EventLedgerPayloadChunkIndex:
         """
         try:
             key = payload_chunk_key(namespace, digest)
+        except ValueError as exc:
+            raise EventLedgerPayloadIndexError(
+                f"payload-chunk index lookup is invalid: {exc}"
+            ) from exc
+        if self._verified_locations is not None:
+            return self._verified_locations.get(key)
+        try:
             value = self._payload_chunks.get(key)
         except Exception as exc:
             raise EventLedgerPayloadIndexError(
