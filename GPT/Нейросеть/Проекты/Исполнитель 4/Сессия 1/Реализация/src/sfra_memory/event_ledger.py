@@ -1640,17 +1640,15 @@ def audit_event_ledger_stream(
                 ("orphan_event_records", scan_orphan_event_records),
                 ("orphan_taxonomy_snapshots", scan_orphan_taxonomy_snapshots),
                 ("orphan_assignment_references", scan_orphan_facet_assignment_references),
+                ("catalogue_objects", scan_catalogue_objects),
             )
             if enabled
         ]
-        if (
-            len(selected_phase_targets) != 1
-            or scan_orphan_payload_chunks
-            or scan_catalogue_objects
-        ):
+        if len(selected_phase_targets) != 1 or scan_orphan_payload_chunks:
             raise EventLedgerStreamAuditError(
                 "phase-aware continuation currently supports exactly one terminal phase: "
-                "orphan_event_records, orphan_taxonomy_snapshots or orphan_assignment_references"
+                "orphan_event_records, orphan_taxonomy_snapshots, "
+                "orphan_assignment_references or catalogue_objects"
             )
         phase_target = selected_phase_targets[0]
     if max_phase_items_per_invocation is not None and max_work_pages is None:
@@ -3300,26 +3298,10 @@ def audit_event_ledger_stream(
     facet_assignment_reference_file_count: int | None = None
     orphan_facet_assignment_reference_count: int | None = None
     if scan_orphan_facet_assignment_references:
-        entry_iterator = getattr(port, "iter_file_entries", None)
-        blob_reader = getattr(port, "read_blob_entry", None)
-        has_entry_iterator = callable(entry_iterator)
-        has_blob_reader = callable(blob_reader)
-        if has_entry_iterator != has_blob_reader:
-            raise EventLedgerStreamAuditError(
-                "facet-assignment reference scan requires iter_file_entries() and "
-                "read_blob_entry() together"
-            )
-        use_blob_entries = has_entry_iterator and has_blob_reader
-        if network_backed and not use_blob_entries:
-            raise EventLedgerStreamAuditError(
-                "network-backed facet-assignment reference scan requires "
-                "iter_file_entries() and read_blob_entry() together"
-            )
         iter_paths = getattr(port, "iter_paths", None)
-        if not use_blob_entries and not callable(iter_paths):
+        if not callable(iter_paths):
             raise EventLedgerStreamAuditError(
-                "orphan facet-assignment reference scan requires exact-commit "
-                "iter_file_entries()/read_blob_entry() or iter_paths() support"
+                "orphan facet-assignment reference scan requires exact-commit iter_paths()"
             )
         facet_assignment_reference_file_count = 0
         orphan_facet_assignment_reference_count = 0
@@ -3331,55 +3313,15 @@ def audit_event_ledger_stream(
             else terminal_phase_cursor.phase_position
         )
         phase_new_items = 0
+        phase_iterator = iter(
+            iter_paths(commit_sha, FACET_ASSIGNMENT_LINEAGE_REF_PATH_PREFIX)
+        )
         try:
-            if use_blob_entries:
-                # For v3 this is the same invocation-wide budget already charged
-                # for HEAD/root, payload-map nodes and manifest descriptor reads.
-                # V2 uses that same invocation-owned budget for this physical walk.
-                assignment_reference_tree_get_budget = (
-                    payload_tree_get_budget or bootstrap_tree_get_budget
-                )
-                phase_iterator = iter(
-                    entry_iterator(
-                        commit_sha,
-                        FACET_ASSIGNMENT_LINEAGE_REF_PATH_PREFIX,
-                        tree_get_budget=assignment_reference_tree_get_budget,
-                    )
-                )
-            else:
-                # Compatibility for synthetic/legacy ports with neither half of
-                # the immutable blob-entry API. Never use this on network-backed
-                # adapters or when a partial pair is exposed.
-                phase_iterator = iter(
-                    iter_paths(commit_sha, FACET_ASSIGNMENT_LINEAGE_REF_PATH_PREFIX)
-                )
             while True:
                 try:
-                    inventory_item = next(phase_iterator)
+                    reference_path = next(phase_iterator)
                 except StopIteration:
                     break
-                entry = inventory_item if use_blob_entries else None
-                reference_path = (
-                    getattr(entry, "path", None)
-                    if use_blob_entries
-                    else inventory_item
-                )
-                if use_blob_entries:
-                    declared_size = getattr(entry, "size", None)
-                    if (
-                        getattr(entry, "commit_sha", None) != commit_sha
-                        or not isinstance(reference_path, str)
-                        or (
-                            declared_size is not None
-                            and (
-                                type(declared_size) is not int
-                                or not 1 <= declared_size <= MAX_BLOB_BYTES
-                            )
-                        )
-                    ):
-                        raise EventLedgerStreamAuditError(
-                            "facet-assignment blob entry is invalid or not pinned to the audited commit"
-                        )
                 if (
                     not isinstance(reference_path, str)
                     or not reference_path.startswith(FACET_ASSIGNMENT_LINEAGE_REF_PATH_PREFIX)
@@ -3395,27 +3337,7 @@ def audit_event_ledger_stream(
                     )
                 consume_inventory_item("facet-assignment references")
                 digest = "sha256:" + match.group(1) + match.group(2)
-                if use_blob_entries:
-                    try:
-                        raw_reference = blob_reader(entry)
-                    except Exception as exc:
-                        raise EventLedgerStreamAuditError(
-                            "facet-assignment reference blob entry could not be read"
-                        ) from exc
-                    if (
-                        not isinstance(raw_reference, bytes)
-                        or not raw_reference
-                        or len(raw_reference) > MAX_BLOB_BYTES
-                        or (
-                            declared_size is not None
-                            and len(raw_reference) != declared_size
-                        )
-                    ):
-                        raise EventLedgerStreamAuditError(
-                            "facet-assignment reference blob bytes do not match their exact tree entry"
-                        )
-                else:
-                    raw_reference = read_exact_file(commit_sha, reference_path)
+                raw_reference = read_exact_file(commit_sha, reference_path)
                 if (
                     raw_reference is None
                     or len(raw_reference) > MAX_BLOB_BYTES
@@ -3862,12 +3784,88 @@ def audit_event_ledger_stream(
                 except EventLedgerStreamAuditError as exc:
                     raise CatalogueObjectAuditError(str(exc)) from exc
 
+            def reserve_catalogue_object_batch(item_count: int) -> None:
+                if inventory_items_scanned + item_count > max_items_per_invocation:
+                    raise CatalogueObjectAuditError(
+                        "catalogue object phase cannot reserve the full next batch "
+                        "within the shared inventory budget"
+                    )
+
+            phase_prefix_position = (
+                terminal_phase_cursor.phase_position
+                if (
+                    terminal_phase_cursor is not None
+                    and terminal_phase_cursor.phase == "catalogue_objects"
+                )
+                else 0
+            )
             catalogue_object_summary = audit_catalogue_object_files(
                 port,
                 commit_sha,
                 page_size=page_size,
                 consume_inventory_item=consume_catalogue_object_item,
+                phase_position=phase_prefix_position,
+                max_phase_items_per_invocation=(
+                    max_phase_items_per_invocation
+                    if phase_target == "catalogue_objects"
+                    else None
+                ),
+                reserve_next_batch=(
+                    reserve_catalogue_object_batch
+                    if phase_target == "catalogue_objects"
+                    else None
+                ),
             )
+            if not catalogue_object_summary.complete:
+                if (
+                    phase_target != "catalogue_objects"
+                    or catalogue_object_summary.next_position is None
+                ):
+                    raise CatalogueObjectAuditError(
+                        "catalogue object audit returned an incomplete result without "
+                        "a matching phase continuation position"
+                    )
+                phase_token = AuditResumeCursor.create(
+                    audit_profile,
+                    audit_snapshot,
+                    event_count=event_count,
+                    phase="catalogue_objects",
+                    phase_position=catalogue_object_summary.next_position,
+                ).encode()
+                return EventLedgerStreamAuditResult(
+                    commit_sha=commit_sha,
+                    root_sha256=head["root_sha256"],
+                    event_count=event_count,
+                    page_count=page_count,
+                    last_event_sha256=last_event_sha,
+                    event_record_file_count=event_record_file_count,
+                    orphan_event_record_count=orphan_event_record_count,
+                    payload_chunks_verified=payload_chunks_verified,
+                    payload_chunk_file_count=payload_chunk_file_count,
+                    orphan_payload_chunk_file_count=orphan_payload_chunk_file_count,
+                    taxonomy_snapshots_verified=taxonomy_snapshots_verified,
+                    taxonomy_snapshot_file_count=taxonomy_snapshot_file_count,
+                    orphan_taxonomy_snapshot_count=orphan_taxonomy_snapshot_count,
+                    facet_assignment_events_verified=facet_assignment_events_verified,
+                    facet_assignment_reviews_verified=facet_assignment_reviews_verified,
+                    facet_assignment_id_entries_verified=facet_assignment_id_entries_verified,
+                    facet_assignment_cardinality_groups_verified=facet_assignment_cardinality_groups_verified,
+                    facet_assignment_reference_file_count=facet_assignment_reference_file_count,
+                    orphan_facet_assignment_reference_count=orphan_facet_assignment_reference_count,
+                    entity_revisions_verified=entity_registry_summary["entity_revision_count"],
+                    entities_verified=entity_registry_summary["entity_count"],
+                    relation_revisions_verified=entity_registry_summary["relation_revision_count"],
+                    relations_verified=entity_registry_summary["relation_count"],
+                    complete=False,
+                    verified_event_count=event_count,
+                    next_cursor=phase_token,
+                    replayed_page_count=replayed_page_count,
+                    audit_profile_sha256=audit_profile_sha256,
+                    audit_report=build_report(audit_profile.required_phases[:-1]),
+                    inventory_items_scanned=inventory_items_scanned,
+                    resume_phase="catalogue_objects",
+                    verified_phase_items=catalogue_object_summary.next_position,
+                )
         except CatalogueObjectAuditError as exc:
             raise EventLedgerStreamAuditError(
                 f"catalogue object inventory audit failed: {exc}"
@@ -3922,7 +3920,7 @@ def audit_event_ledger_stream(
             "orphan_count": orphan_facet_assignment_reference_count or 0,
         }
     if scan_catalogue_objects:
-        if catalogue_object_summary is None:
+        if catalogue_object_summary is None or not catalogue_object_summary.complete:
             raise EventLedgerStreamAuditError(
                 "catalogue object audit was selected but no completed summary exists"
             )
