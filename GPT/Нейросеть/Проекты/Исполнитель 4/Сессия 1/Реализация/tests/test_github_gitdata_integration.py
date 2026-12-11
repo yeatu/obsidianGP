@@ -30,7 +30,7 @@ from sfra_memory.github_gitdata import (
     MEMORY_ROOT,
 )
 from sfra_memory.store import MemoryStore
-from sfra_memory.reader import MemoryReader
+from sfra_memory.reader import MemoryReadError, MemoryReader
 
 
 class FakeResponse:
@@ -1419,6 +1419,39 @@ def test_memory_reader_v2_catalogue_pages_use_streaming_exact_path_reads(monkeyp
     )
     assert second["items"] == expected["knowledge_records"][7:14]
     assert second["memory_commit_sha"] == commit_sha
+
+    # The exact same root at a different commit is still a different snapshot.
+    # A cursor issued for the first commit must be rejected before any B+ node
+    # blob is fetched from the second commit.
+    original_tree = fake.commits[commit_sha]["tree"]
+    node_blob_shas = {
+        blob_sha
+        for file_path, blob_sha in fake.trees[original_tree].items()
+        if file_path.startswith(INDEX_NODE_PATH_PREFIX)
+    }
+    count_node_blob_reads = lambda: sum(
+        1
+        for method, route, _query, _data, _headers in fake.calls
+        if method == "GET"
+        and "/git/blobs/" in route
+        and route.rsplit("/", 1)[1] in node_blob_shas
+    )
+    before_stale_cursor = count_node_blob_reads()
+    next_commit = port.commit_files(
+        {f"{MEMORY_ROOT}synthetic/page-reader-commit-advance.json": b"next snapshot"},
+        expected_head=commit_sha,
+        message="Synthetic advance for stale catalogue cursor rejection",
+        branch=MEMORY_BRANCH,
+    )
+    assert next_commit != commit_sha
+    with pytest.raises(MemoryReadError, match="cursor validation"):
+        reader.read_catalogue_page(
+            "knowledge_records",
+            limit=7,
+            cursor=first["next_cursor"],
+            commit_sha=next_commit,
+        )
+    assert count_node_blob_reads() == before_stale_cursor
 
     # All reads stayed on direct, non-recursive Git tree paths, and the
     # repository-wide tree cache was never created.
