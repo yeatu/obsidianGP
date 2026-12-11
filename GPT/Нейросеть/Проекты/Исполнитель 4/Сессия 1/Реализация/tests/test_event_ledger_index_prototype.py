@@ -4592,6 +4592,119 @@ def test_assignment_reference_inventory_rejects_network_path_only_adapter_before
     assert iterator_calls == []
 
 
+@pytest.mark.parametrize(
+    "inventory_flag",
+    ["scan_orphan_event_records", "scan_orphan_taxonomy_snapshots"],
+)
+def test_network_terminal_inventory_rejects_path_only_adapter_before_reads(
+    inventory_flag: str,
+) -> None:
+    if inventory_flag == "scan_orphan_event_records":
+        port, _root = make_empty_atomic_ledger_port()
+        append_synthetic_event(port, 1)
+    else:
+        port = make_valid_candidate_taxonomy_history()
+
+    iterator_calls: list[str] = []
+
+    def budgeted_read_must_not_start(
+        commit_sha: str,
+        path: str,
+        *,
+        tree_get_budget: GitTreeRequestBudget,
+    ) -> bytes | None:
+        raise AssertionError("path-only network inventory must fail before bootstrap reads")
+
+    def iter_paths(commit_sha: str, prefix: str):
+        iterator_calls.append(prefix)
+        raise AssertionError("path-only network inventory must fail before iteration")
+        yield  # pragma: no cover
+
+    port.network_backed = True
+    port.read_file_streaming_with_budget = budgeted_read_must_not_start
+    port.iter_paths = iter_paths
+
+    with pytest.raises(
+        EventLedgerStreamAuditError,
+        match="network-backed terminal path inventories require iter_file_entries",
+    ):
+        audit_event_ledger_stream(
+            port,
+            port.head,
+            **{inventory_flag: True},
+        )
+
+    assert iterator_calls == []
+    assert port.read_calls == []
+
+
+def test_network_terminal_path_inventories_share_invocation_tree_budget() -> None:
+    port = make_valid_candidate_taxonomy_history()
+    exact_commit = port.head
+    snapshot = dict(port.snapshots[exact_commit])
+    original_read_file = port.read_file
+    read_budgets: list[GitTreeRequestBudget] = []
+    walk_budgets: list[tuple[str, GitTreeRequestBudget]] = []
+
+    def read_file_streaming_with_budget(
+        commit_sha: str,
+        path: str,
+        *,
+        tree_get_budget: GitTreeRequestBudget,
+    ) -> bytes | None:
+        assert commit_sha == exact_commit
+        read_budgets.append(tree_get_budget)
+        tree_get_budget.consume()
+        return original_read_file(commit_sha, path)
+
+    def iter_file_entries(
+        commit_sha: str,
+        prefix: str,
+        *,
+        tree_get_budget: GitTreeRequestBudget,
+    ):
+        assert commit_sha == exact_commit
+        walk_budgets.append((prefix, tree_get_budget))
+        # Model one non-recursive tree response for this directory walk.
+        tree_get_budget.consume()
+        for entry_path in sorted(snapshot):
+            if entry_path.startswith(prefix):
+                yield SimpleNamespace(
+                    commit_sha=commit_sha,
+                    path=entry_path,
+                    blob_sha="a" * 40,
+                    size=len(snapshot[entry_path]),
+                )
+
+    port.network_backed = True
+    port.read_file_streaming_with_budget = read_file_streaming_with_budget
+    # These path-only scans need tree-entry metadata, not blob contents.
+    port.iter_file_entries = iter_file_entries
+
+    result = audit_event_ledger_stream(
+        port,
+        exact_commit,
+        page_size=2,
+        scan_orphan_event_records=True,
+        scan_orphan_taxonomy_snapshots=True,
+    )
+
+    assert result.complete is True
+    assert result.event_record_file_count == result.event_count
+    assert result.orphan_event_record_count == 0
+    assert result.taxonomy_snapshot_file_count == 1
+    assert result.orphan_taxonomy_snapshot_count == 0
+    assert {prefix for prefix, _budget in walk_budgets} == {
+        EVENT_RECORD_PATH_PREFIX,
+        f"{MEMORY_ROOT}taxonomy/",
+    }
+    assert read_budgets
+    shared_budget = read_budgets[0]
+    assert all(budget is shared_budget for budget in read_budgets)
+    assert all(budget is shared_budget for _prefix, budget in walk_budgets)
+    assert shared_budget.used >= len(walk_budgets)
+
+
 def test_assignment_reference_cursor_rejects_changed_profile_and_snapshot() -> None:
     port = make_candidate_assignment_history()
     catalogue = json.loads(
