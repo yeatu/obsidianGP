@@ -4036,6 +4036,26 @@ def audit_event_ledger_stream(
             audit_event_ledger_v3_payload_locations,
         )
 
+        # A complete V3 terminal audit must charge every manifest part replayed
+        # from the EventLedger, every location descriptor and every physical
+        # chunk path. Phase cursors replay the full event history and saved
+        # inventory prefix on each invocation, so a profile that cannot cover
+        # M + 2R items can never finish and must fail before issuing a cursor or
+        # starting either physical directory walk.
+        reference_count = payload_index._payload_chunks.root.count
+        minimum_complete_inventory_items = (
+            inventory_items_scanned + 2 * reference_count
+        )
+        if minimum_complete_inventory_items > max_items_per_invocation:
+            raise EventLedgerStreamAuditError(
+                "v3 payload inventory cannot complete under the shared item budget: "
+                f"{payload_chunks_verified} manifest part(s) were verified during "
+                f"EventLedger replay, {reference_count} descriptor file(s) and "
+                f"{reference_count} physical chunk file(s) are required by the exact "
+                f"payload map, for at least {minimum_complete_inventory_items} item(s) "
+                f"against a {max_items_per_invocation}-item invocation ceiling"
+            )
+
         try:
             inventory_result = audit_event_ledger_v3_payload_locations(
                 port,
