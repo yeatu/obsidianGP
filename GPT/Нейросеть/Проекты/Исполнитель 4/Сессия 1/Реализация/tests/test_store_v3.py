@@ -690,6 +690,28 @@ def test_v3_store_rejects_non_identical_retry_bytes_for_an_indexed_chunk():
 )
 
 
+def test_v3_store_normalizes_writer_adapter_errors(monkeypatch, failure_point):
+    port = _candidate_port()
+    store = MemoryStore(port)
+    record, chunks = _chunked_interaction()
+    first = store.append_record_v3(
+        **_append_args("store-v3-writer-error-seed", record, chunks)
+    )
+
+    def fail(*_args, **_kwargs):
+        raise EventLedgerV3WriterError(f"synthetic {failure_point} failure")
+
+    monkeypatch.setattr(EventLedgerV3IndexWriter, failure_point, fail)
+
+    with pytest.raises(MemoryStoreError, match="candidate v3"):
+        store.append_record_v3(
+            **_append_args(f"store-v3-writer-error-{failure_point}", record, chunks)
+        )
+
+    assert port.head == first.commit_sha
+    assert len(port.snapshots) == 2
+
+
 def test_v3_artifact_store_reader_and_public_auditor_share_exact_commit() -> None:
     from sfra_memory.event_ledger import audit_event_ledger_stream
     from sfra_memory.reader import MemoryReader
@@ -801,24 +823,3 @@ def test_v3_artifact_store_reader_and_public_auditor_share_exact_commit() -> Non
     assert audited.catalogue_object_files_verified == 1
     assert audited.catalogue_object_family_counts is not None
     assert dict(audited.catalogue_object_family_counts)["computation_artifacts"] == 1
-
-def test_v3_store_normalizes_writer_adapter_errors(monkeypatch, failure_point):
-    port = _candidate_port()
-    store = MemoryStore(port)
-    record, chunks = _chunked_interaction()
-    first = store.append_record_v3(
-        **_append_args("store-v3-writer-error-seed", record, chunks)
-    )
-
-    def fail(*_args, **_kwargs):
-        raise EventLedgerV3WriterError(f"synthetic {failure_point} failure")
-
-    monkeypatch.setattr(EventLedgerV3IndexWriter, failure_point, fail)
-
-    with pytest.raises(MemoryStoreError, match="candidate v3"):
-        store.append_record_v3(
-            **_append_args(f"store-v3-writer-error-{failure_point}", record, chunks)
-        )
-
-    assert port.head == first.commit_sha
-    assert len(port.snapshots) == 2
