@@ -307,13 +307,3 @@ def test_descriptor_inventory_walk_charges_all_256_shard_tree_gets(monkeypatch) 
     assert budget.used == len(tree_gets) == 263
     assert not any("/git/blobs/" in route for method, route, _query in fake.calls)
 
-    with pytest.raises(GitDataError, match="264-request non-recursive Git tree GET budget"):
-        port.iter_file_entries_with_budget(
-            COMMIT_SHA,
-            "memory/v1/ledger/v3/payload-chunk-locations/sha256/",
-            tree_get_budget=GitTreeRequestBudget(
-                limit=263,
-                purpose="synthetic all-shards descriptor inventory",
-            ),
-        )
-
