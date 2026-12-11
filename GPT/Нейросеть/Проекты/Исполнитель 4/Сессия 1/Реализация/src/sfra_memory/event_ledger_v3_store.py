@@ -1,0 +1,783 @@
+"""Candidate-only atomic Store append integration for EventLedger v3.
+
+This module deliberately supports only interaction and computation-artifact
+records. It leaves the existing v1 Store and candidate v2 writer unchanged.
+A populated v2 EventLedger is read-only to this writer: no implicit migration
+or reinterpretation is attempted.
+"""
+from __future__ import annotations
+
+from collections.abc import Mapping
+from dataclasses import dataclass
+import json
+import re
+from importlib.resources import files as resource_files
+from typing import Any
+
+from jsonschema import Draft202012Validator, FormatChecker, SchemaError, ValidationError
+
+from .canonical import canonical_json_bytes, content_digest, logical_record_id
+from .catalogue_index import CatalogueIndexError, CatalogueIndexPair
+from .event_ledger import (
+    EVENT_LEDGER_HEAD_PATH,
+    event_id_key,
+    event_ledger_root_path,
+    event_payload_object_path,
+    event_record_path,
+)
+from .event_ledger_v3_writer_index import (
+    EventLedgerV3IndexWriter,
+    EventLedgerV3WriterError,
+    PayloadChunkLocationRef,
+)
+from .payload_chunk_location_objects import (
+    PayloadChunkLocationObjectError,
+    build_payload_chunk_location_object,
+    parse_payload_chunk_location_object,
+    payload_chunk_location_object_path,
+)
+from .payload_chunk_manifest import (
+    PayloadChunkManifest,
+    PayloadChunkManifestError,
+    parse_payload_chunk_manifest,
+    verify_payload_chunk_manifest,
+)
+from .github_gitdata import (
+    BranchConflict,
+    GitHubGitDataPort,
+    MAX_BLOB_BYTES,
+    MEMORY_BRANCH,
+    MEMORY_ROOT,
+)
+from .facet_assignment_lineage import FACET_ASSIGNMENT_LINEAGE_HEAD_PATH
+from .payload_chunks import SHA256_PREFIX_2_V1
+
+_SHA256_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
+_EVENT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+_MAX_ARTIFACT_BYTES = 20 * 1024 * 1024
+_FAMILY_NAMES = {
+    "knowledge_records",
+    "interaction_records",
+    "facet_assignments",
+    "computation_artifacts",
+}
+_KIND_METADATA = {
+    "interaction_record": (
+        "interaction_id",
+        "interaction-record.schema.json",
+        "interaction_records",
+        "interaction_record_added",
+        "interaction",
+        "interactions",
+    ),
+    "computation_artifact": (
+        "artifact_id",
+        "computation-artifact.schema.json",
+        "computation_artifacts",
+        "computation_artifact_added",
+        "artifact",
+        "artifacts",
+    ),
+}
+_CATALOGUE_PATH = f"{MEMORY_ROOT}catalogue/current.json"
+_LEGACY_HEAD_PATH = f"{MEMORY_ROOT}ledger/HEAD.json"
+
+
+@dataclass(frozen=True, slots=True)
+class _PreparedPayload:
+    namespace: str
+    manifest: PayloadChunkManifest | None
+    location_refs: tuple[PayloadChunkLocationRef, ...]
+    updates: Mapping[str, bytes]
+    has_decisions: bool = False
+
+
+def _read_exact(store: Any, commit_sha: str, path: str) -> bytes | None:
+    streaming_reader = getattr(store.port, "read_file_streaming", None)
+    if callable(streaming_reader):
+        return streaming_reader(commit_sha, path)
+    return store.port.read_file(commit_sha, path)
+
+
+def _parse_object(store: Any, raw: bytes, label: str) -> dict[str, Any]:
+    return store._json_object(raw, label)
+
+
+def _validate_catalogue(catalogue: dict[str, Any]) -> None:
+    schema_path = resource_files("sfra_memory").joinpath("schemas/catalogue-v2.schema.json")
+    try:
+        schema = json.loads(schema_path.read_text(encoding="utf-8"))
+        Draft202012Validator.check_schema(schema)
+        Draft202012Validator(schema, format_checker=FormatChecker()).validate(catalogue)
+    except (OSError, json.JSONDecodeError, SchemaError, ValidationError, TypeError, ValueError) as exc:
+        from .store import MemorySchemaError
+        raise MemorySchemaError(
+            f"catalogue failed validation against catalogue-v2.schema.json: {type(exc).__name__}"
+        ) from None
+
+
+def _empty_legacy_head(store: Any, head: str, catalogue: Mapping[str, Any]) -> None:
+    from .store import MemoryStoreError
+
+    raw = _read_exact(store, head, _LEGACY_HEAD_PATH)
+    legacy = _parse_object(store, raw, "legacy event head") if raw is not None else None
+    if (
+        catalogue.get("generation") != 0
+        or catalogue.get("event_head") is not None
+        or not isinstance(legacy, Mapping)
+        or set(legacy) != {
+            "event_id",
+            "event_sha256",
+            "format",
+            "previous_event_sha256",
+            "schema_version",
+            "sequence",
+        }
+        or legacy.get("format") != "sfra.memory.event-head.v1"
+        or type(legacy.get("schema_version")) is not int
+        or legacy.get("schema_version") != 1
+        or type(legacy.get("sequence")) is not int
+        or legacy.get("sequence") != 0
+        or legacy.get("event_id") is not None
+        or legacy.get("event_sha256") is not None
+        or legacy.get("previous_event_sha256") is not None
+    ):
+        raise MemoryStoreError(
+            "v3 bootstrap requires a verified empty candidate catalogue and legacy event head"
+        )
+
+
+def _load_v3_writer(store: Any, head: str, catalogue: Mapping[str, Any]) -> EventLedgerV3IndexWriter:
+    from .store import MemoryStoreError
+
+    raw_head = _read_exact(store, head, EVENT_LEDGER_HEAD_PATH)
+    if raw_head is None:
+        _empty_legacy_head(store, head, catalogue)
+        try:
+            return EventLedgerV3IndexWriter.empty_for_commit(store.port, head)
+        except EventLedgerV3WriterError as exc:
+            raise MemoryStoreError(f"empty candidate v3 EventLedger bootstrap failed: {exc}") from None
+
+    ledger_head = _parse_object(store, raw_head, "candidate EventLedger HEAD")
+    required = {
+        "event_count",
+        "event_id_key",
+        "event_sha256",
+        "format",
+        "previous_event_sha256",
+        "root_path",
+        "root_sha256",
+        "schema_version",
+        "sequence",
+    }
+    event_count = ledger_head.get("event_count")
+    sequence = ledger_head.get("sequence")
+    root_sha = ledger_head.get("root_sha256")
+    event_sha = ledger_head.get("event_sha256")
+    previous_sha = ledger_head.get("previous_event_sha256")
+    if (
+        set(ledger_head) != required
+        or ledger_head.get("format") != "sfra.memory.event-ledger-head.v2"
+        or type(ledger_head.get("schema_version")) is not int
+        or ledger_head.get("schema_version") != 2
+        or type(event_count) is not int
+        or event_count < 1
+        or type(sequence) is not int
+        or sequence != event_count
+        or not isinstance(root_sha, str)
+        or not _SHA256_RE.fullmatch(root_sha)
+        or ledger_head.get("root_path") != event_ledger_root_path(root_sha)
+        or not isinstance(event_sha, str)
+        or not _SHA256_RE.fullmatch(event_sha)
+        or not isinstance(ledger_head.get("event_id_key"), str)
+        or not _SHA256_RE.fullmatch(ledger_head["event_id_key"])
+        or (
+            previous_sha is not None
+            and (not isinstance(previous_sha, str) or not _SHA256_RE.fullmatch(previous_sha))
+        )
+    ):
+        raise MemoryStoreError("candidate EventLedger HEAD is malformed or inconsistent")
+
+    root_bytes = _read_exact(store, head, ledger_head["root_path"])
+    if not isinstance(root_bytes, bytes) or content_digest(root_bytes) != root_sha:
+        raise MemoryStoreError("candidate v3 EventLedger root is missing or corrupt")
+    try:
+        writer = EventLedgerV3IndexWriter.from_root_descriptor(store.port, head, root_bytes)
+    except EventLedgerV3WriterError as exc:
+        raise MemoryStoreError(
+            f"candidate Store v3 writer refuses this root (v2 migration is not implicit): {exc}"
+        ) from None
+    if writer.event_count != event_count:
+        raise MemoryStoreError("candidate v3 EventLedger root count disagrees with HEAD")
+
+    tail_bytes = _read_exact(store, head, event_record_path(event_sha))
+    if not isinstance(tail_bytes, bytes) or content_digest(tail_bytes) != event_sha:
+        raise MemoryStoreError("candidate v3 EventLedger tail event is missing or corrupt")
+    tail = _parse_object(store, tail_bytes, "candidate v3 EventLedger tail event")
+    tail_id = tail.get("event_id")
+    if (
+        canonical_json_bytes(tail) != tail_bytes
+        or tail.get("format") != "sfra.memory.event.v1"
+        or type(tail.get("schema_version")) is not int
+        or tail.get("schema_version") != 1
+        or type(tail.get("sequence")) is not int
+        or tail.get("sequence") != event_count
+        or not isinstance(tail_id, str)
+        or event_id_key(tail_id) != ledger_head["event_id_key"]
+        or tail.get("previous_event_sha256") != previous_sha
+    ):
+        raise MemoryStoreError("candidate v3 EventLedger tail event does not match HEAD")
+    try:
+        indexed_tail_sha = writer.tail_event_sha256
+    except EventLedgerV3WriterError as exc:
+        raise MemoryStoreError(f"candidate v3 EventLedger tail lookup failed: {exc}") from None
+    if indexed_tail_sha != event_sha:
+        raise MemoryStoreError("candidate v3 EventLedger tail event does not match HEAD")
+    try:
+        writer.verify_event(tail_id, event_sha, event_count)
+    except EventLedgerV3WriterError as exc:
+        raise MemoryStoreError(f"candidate v3 EventLedger tail index is inconsistent: {exc}") from None
+    expected_catalogue_head = {
+        "sequence": event_count,
+        "event_id": tail_id,
+        "event_sha256": event_sha,
+    }
+    if catalogue.get("event_head") != expected_catalogue_head:
+        raise MemoryStoreError("candidate catalogue event head and v3 EventLedger HEAD disagree")
+    return writer
+
+
+def _catalogue_index(
+    store: Any,
+    head: str,
+    catalogue: dict[str, Any],
+    catalogue_key: str,
+) -> tuple[CatalogueIndexPair, dict[str, Any], str, bytes]:
+    from .store import MemoryStoreError
+
+    indexes = catalogue.get("catalogue_indexes")
+    if not isinstance(indexes, Mapping) or set(indexes) != _FAMILY_NAMES:
+        raise MemoryStoreError("candidate v2 catalogue index roots are missing or malformed")
+    pointer = indexes.get(catalogue_key)
+    if not isinstance(pointer, Mapping) or set(pointer) != {"count", "path", "sha256"}:
+        raise MemoryStoreError(f"candidate catalogue root pointer for {catalogue_key} is malformed")
+    root_sha = pointer.get("sha256")
+    root_count = pointer.get("count")
+    root_path = pointer.get("path")
+    if (
+        not isinstance(root_sha, str)
+        or not _SHA256_RE.fullmatch(root_sha)
+        or type(root_count) is not int
+        or root_count < 0
+        or root_path != (
+            f"{MEMORY_ROOT}catalogue/index-roots/{catalogue_key}/sha256/"
+            f"{root_sha.split(':', 1)[1]}.json"
+        )
+    ):
+        raise MemoryStoreError(f"candidate catalogue root pointer for {catalogue_key} is invalid")
+    root_bytes = _read_exact(store, head, root_path)
+    if not isinstance(root_bytes, bytes) or content_digest(root_bytes) != root_sha:
+        raise MemoryStoreError("candidate catalogue index root is missing or corrupt")
+    try:
+        pair = CatalogueIndexPair.from_root_descriptor(
+            store.port,
+            head,
+            root_bytes,
+            read_path_streaming=callable(getattr(store.port, "read_file_streaming", None)),
+        )
+    except CatalogueIndexError:
+        raise MemoryStoreError("candidate catalogue index failed exact-head validation") from None
+    if pair.ordered.root.count != root_count:
+        raise MemoryStoreError("candidate catalogue root pointer count mismatch")
+    return pair, dict(pointer), root_path, root_bytes
+
+
+def _prepare_payload(
+    store: Any,
+    head: str,
+    writer: EventLedgerV3IndexWriter,
+    record_kind: str,
+    supplied: Mapping[str, Any],
+    additional_objects: Mapping[str, bytes] | None,
+) -> _PreparedPayload:
+    from .store import MemoryStoreError
+
+    namespace = _KIND_METADATA[record_kind][5]
+    if additional_objects is not None and not isinstance(additional_objects, Mapping):
+        raise MemoryStoreError("additional_objects must be a path-to-bytes mapping")
+    extras = dict(additional_objects or {})
+    if len(extras) > 50_000:
+        raise MemoryStoreError("additional payload object set exceeds its hard item limit")
+    for path, chunk in extras.items():
+        if not isinstance(path, str) or not isinstance(chunk, bytes) or not chunk:
+            raise MemoryStoreError("additional payload chunks must map canonical paths to non-empty bytes")
+        if len(chunk) > MAX_BLOB_BYTES:
+            raise MemoryStoreError("additional payload chunk exceeds the single-blob size limit")
+
+    manifest_key = "transcript_payload" if record_kind == "interaction_record" else "payload"
+    manifest_value = supplied.get(manifest_key)
+    if manifest_value is None:
+        if record_kind == "computation_artifact":
+            raise MemoryStoreError("computation artifact requires a versioned payload manifest")
+        entries = supplied.get("entries", [])
+        if not isinstance(entries, list) or any(not isinstance(item, dict) for item in entries):
+            raise MemoryStoreError("inline interaction entries are invalid")
+        if extras:
+            raise MemoryStoreError("inline interaction cannot carry unreferenced payload chunks")
+        return _PreparedPayload(namespace, None, (), {}, has_decisions=any(item.get("entry_type") == "decision" for item in entries))
+
+    if record_kind == "interaction_record" and supplied.get("entries", []) != []:
+        raise MemoryStoreError("chunked interaction also contains inline transcript entries")
+    try:
+        parsed = parse_payload_chunk_manifest(
+            manifest_value,
+            namespace=namespace,
+            expected_media_type=(
+                "application/vnd.sfra.interaction-entries+json"
+                if record_kind == "interaction_record"
+                else None
+            ),
+            max_total_bytes=_MAX_ARTIFACT_BYTES,
+        )
+    except PayloadChunkManifestError as exc:
+        raise MemoryStoreError(f"candidate v3 payload manifest is invalid: {exc}") from None
+
+    chunk_cache: dict[str, bytes] = {}
+    descriptor_updates: dict[str, bytes] = {}
+    expected_new_paths: set[str] = set()
+    expected_reused_paths: set[str] = set()
+    location_refs: list[PayloadChunkLocationRef] = []
+
+    for part in parsed.parts:
+        try:
+            existing_descriptor_sha = writer.location_descriptor_sha256(namespace, part.sha256)
+        except EventLedgerV3WriterError as exc:
+            raise MemoryStoreError(f"candidate v3 payload location lookup failed: {exc}") from None
+        if existing_descriptor_sha is not None:
+            descriptor_path = payload_chunk_location_object_path(existing_descriptor_sha)
+            descriptor_bytes = _read_exact(store, head, descriptor_path)
+            try:
+                descriptor = parse_payload_chunk_location_object(
+                    descriptor_bytes,
+                    expected_object_sha256=existing_descriptor_sha,
+                    namespace=namespace,
+                    chunk_sha256=part.sha256,
+                )
+            except PayloadChunkLocationObjectError as exc:
+                raise MemoryStoreError(
+                    f"candidate v3 payload location descriptor is missing or corrupt: {exc}"
+                ) from None
+            if (
+                descriptor.location.path != part.path
+                or descriptor.location.path_scheme != part.path_scheme
+            ):
+                raise MemoryStoreError(
+                    "payload manifest location conflicts with the immutable EventLedger v3 location"
+                )
+            chunk = _read_exact(store, head, part.path)
+            if part.path in extras:
+                if not isinstance(chunk, bytes) or extras[part.path] != chunk:
+                    raise MemoryStoreError(
+                        "additional payload bytes conflict with the immutable indexed chunk"
+                    )
+                expected_reused_paths.add(part.path)
+        else:
+            if part.path_scheme != SHA256_PREFIX_2_V1:
+                raise MemoryStoreError(
+                    "new v3 payload chunks must use sha256-prefix-2-v1; flat paths are reusable only when already indexed"
+                )
+            expected_new_paths.add(part.path)
+            chunk = extras.get(part.path)
+            if chunk is None:
+                raise MemoryStoreError("new v3 payload chunk is missing from additional_objects")
+            if _read_exact(store, head, part.path) is not None:
+                raise MemoryStoreError("unindexed physical payload chunk already exists at the candidate commit")
+            try:
+                descriptor = build_payload_chunk_location_object(
+                    namespace,
+                    part.sha256,
+                    part.path_scheme,
+                )
+            except PayloadChunkLocationObjectError as exc:
+                raise MemoryStoreError(f"candidate v3 payload location cannot be built: {exc}") from None
+            if _read_exact(store, head, descriptor.path) is not None:
+                raise MemoryStoreError("unindexed v3 location descriptor already exists at the candidate commit")
+            descriptor_updates[descriptor.path] = descriptor.raw
+            existing_same = descriptor_updates.get(descriptor.path)
+            if existing_same != descriptor.raw:
+                raise MemoryStoreError("candidate v3 location descriptor path collision")
+            existing_descriptor_sha = descriptor.sha256
+
+        if not isinstance(chunk, bytes):
+            raise MemoryStoreError("payload chunk is missing at the exact candidate commit")
+        chunk_cache[part.path] = chunk
+        location_refs.append(
+            PayloadChunkLocationRef(
+                namespace=namespace,
+                chunk_sha256=part.sha256,
+                location_descriptor_sha256=existing_descriptor_sha,
+            )
+        )
+
+    if set(extras) != expected_new_paths | expected_reused_paths:
+        raise MemoryStoreError(
+            "additional payload chunks must exactly match new or byte-identical reused manifest locations"
+        )
+
+    try:
+        verify_payload_chunk_manifest(
+            parsed,
+            read_part=lambda part: chunk_cache.get(part.path),
+        )
+    except PayloadChunkManifestError as exc:
+        raise MemoryStoreError(f"candidate v3 payload chunk verification failed: {exc}") from None
+
+    has_decisions = False
+    if record_kind == "interaction_record":
+        transcript_bytes = b"".join(chunk_cache[part.path] for part in parsed.parts)
+        try:
+            entries = json.loads(transcript_bytes.decode("utf-8", errors="strict"))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            raise MemoryStoreError("chunked interaction transcript is not valid UTF-8 JSON") from None
+        if (
+            not isinstance(entries, list)
+            or any(not isinstance(item, dict) for item in entries)
+            or canonical_json_bytes(entries) != transcript_bytes
+        ):
+            raise MemoryStoreError("chunked interaction transcript is not canonical JSON entries")
+        has_decisions = any(item.get("entry_type") == "decision" for item in entries)
+
+    return _PreparedPayload(
+        namespace=namespace,
+        manifest=parsed,
+        location_refs=tuple(location_refs),
+        updates={**{p: b for p, b in extras.items()}, **descriptor_updates},
+        has_decisions=has_decisions,
+    )
+
+
+def append_record_v3(
+    store: Any,
+    record: Mapping[str, Any],
+    *,
+    record_kind: str,
+    event_id: str,
+    actor_type: str,
+    actor_id: str,
+    created_at: str,
+    target_type: str,
+    additional_objects: Mapping[str, bytes] | None = None,
+):
+    """Append one interaction or artifact to a candidate v3 EventLedger atomically.
+
+    A single expected-head commit contains the object, event, payload chunks,
+    immutable location descriptors, v3 four-root index, EventLedger HEAD and
+    updated catalogue. The current v1 path and v2 writer are not modified.
+    """
+    from .store import (
+        AppendResult,
+        IdempotencyConflict,
+        MemoryStoreError,
+    )
+
+    if (
+        isinstance(store.port, GitHubGitDataPort)
+        or getattr(store.port, "candidate_v3_write_enabled", False) is not True
+    ):
+        raise MemoryStoreError(
+            "candidate v3 Store writes are disabled for GitHubGitDataPort and for ports without "
+            "the explicit synthetic candidate capability; the configured real GitHub adapter "
+            "targets the authoritative sfra-memory branch"
+        )
+    if record_kind not in {"interaction_record", "computation_artifact"}:
+        raise ValueError("candidate v3 Store supports interaction_record and computation_artifact only")
+    if not isinstance(event_id, str) or not _EVENT_ID_RE.fullmatch(event_id):
+        raise ValueError("event_id must be a stable 1-128 character idempotency key")
+    if (
+        not isinstance(actor_type, str)
+        or actor_type not in {"user", "assistant", "system", "tool"}
+        or not isinstance(actor_id, str)
+        or not actor_id
+    ):
+        raise ValueError("actor identity is invalid")
+    if not isinstance(record, Mapping):
+        raise ValueError("record must be a mapping")
+    expected_target = _KIND_METADATA[record_kind][4]
+    if target_type != expected_target:
+        raise ValueError(f"{record_kind} events require target_type={expected_target!r}")
+    if not isinstance(created_at, str):
+        raise ValueError("created_at must be an ISO-8601 string")
+    store._parse_time(created_at)
+
+    id_field, schema_name, catalogue_key, default_event_type, _target, _namespace = _KIND_METADATA[record_kind]
+    supplied = dict(record)
+    computed_id = logical_record_id(supplied, id_field)
+    existing_id = supplied.get(id_field)
+    if existing_id is not None and existing_id != computed_id:
+        raise IdempotencyConflict("supplied logical ID does not match the record content")
+    supplied[id_field] = computed_id
+    object_bytes = canonical_json_bytes(supplied)
+    if not object_bytes or len(object_bytes) > MAX_BLOB_BYTES:
+        raise MemoryStoreError("record exceeds the single-object size limit")
+    object_sha = content_digest(object_bytes)
+    object_path = f"{MEMORY_ROOT}objects/sha256/{object_sha.split(':', 1)[1]}.json"
+
+    for _attempt in range(store.max_retries):
+        head = store.port.branch_head(MEMORY_BRANCH)
+        store._schema_validate(head, schema_name, supplied)
+        catalogue_raw = _read_exact(store, head, _CATALOGUE_PATH)
+        if not isinstance(catalogue_raw, bytes):
+            raise MemoryStoreError("candidate v2 catalogue is missing")
+        catalogue = _parse_object(store, catalogue_raw, "candidate v2 catalogue")
+        if (
+            canonical_json_bytes(catalogue) != catalogue_raw
+            or catalogue.get("format") != "sfra.memory.catalogue.v2"
+            or type(catalogue.get("schema_version")) is not int
+            or catalogue.get("schema_version") != 2
+            or catalogue.get("branch") != MEMORY_BRANCH
+            or catalogue.get("root") != "memory/v1"
+            or type(catalogue.get("generation")) is not int
+            or catalogue.get("generation") < 0
+        ):
+            raise MemoryStoreError("candidate v3 writer requires an exact canonical v2 catalogue")
+        _validate_catalogue(catalogue)
+        if _read_exact(store, head, FACET_ASSIGNMENT_LINEAGE_HEAD_PATH) is not None:
+            raise MemoryStoreError(
+                "candidate v3 Store slice does not yet update the facet-assignment lineage sidecar"
+            )
+
+        writer = _load_v3_writer(store, head, catalogue)
+        if writer.event_count != catalogue["generation"]:
+            raise MemoryStoreError("candidate catalogue generation and v3 EventLedger count diverged")
+
+        try:
+            payload = _prepare_payload(
+                store,
+                head,
+                writer,
+                record_kind,
+                supplied,
+                additional_objects,
+            )
+        except MemoryStoreError:
+            raise
+        except (PayloadChunkManifestError, PayloadChunkLocationObjectError) as exc:
+            raise MemoryStoreError(f"candidate v3 payload preparation failed: {exc}") from None
+
+        event_type = (
+            "decision_recorded"
+            if record_kind == "interaction_record"
+            and (bool(supplied.get("decisions")) or payload.has_decisions)
+            else default_event_type
+        )
+
+        index_pair, old_pointer, _old_root_path, old_root_bytes = _catalogue_index(
+            store,
+            head,
+            catalogue,
+            catalogue_key,
+        )
+        try:
+            prior_event_sha = writer.event_digest_for_id(event_id)
+        except EventLedgerV3WriterError as exc:
+            raise MemoryStoreError(f"candidate v3 event-ID lookup failed: {exc}") from None
+        if prior_event_sha is not None:
+            prior_event_bytes = _read_exact(store, head, event_record_path(prior_event_sha))
+            if not isinstance(prior_event_bytes, bytes) or content_digest(prior_event_bytes) != prior_event_sha:
+                raise MemoryStoreError("idempotent v3 event record is missing or corrupt")
+            prior_event = _parse_object(store, prior_event_bytes, "existing v3 event")
+            if (
+                canonical_json_bytes(prior_event) != prior_event_bytes
+                or prior_event.get("format") != "sfra.memory.event.v1"
+                or type(prior_event.get("schema_version")) is not int
+                or prior_event.get("schema_version") != 1
+                or prior_event.get("event_id") != event_id
+                or type(prior_event.get("sequence")) is not int
+                or prior_event.get("sequence") < 1
+            ):
+                raise MemoryStoreError("idempotent v3 event identity or canonical form is invalid")
+            if (
+                prior_event.get("payload_sha256") != object_sha
+                or prior_event.get("event_type") != event_type
+                or prior_event.get("created_at") != created_at
+                or prior_event.get("actor") != {"actor_type": actor_type, "actor_id": actor_id}
+                or prior_event.get("target") != {"target_type": target_type, "target_id": computed_id}
+                or prior_event.get("metadata") != {"record_kind": record_kind}
+            ):
+                raise IdempotencyConflict("event_id already belongs to a different payload or event metadata")
+            try:
+                writer.verify_event(event_id, prior_event_sha, prior_event["sequence"])
+                if writer.append_event(
+                    event_id,
+                    prior_event_sha,
+                    chunk_locations=payload.location_refs,
+                ):
+                    raise MemoryStoreError("existing v3 event unexpectedly appended during replay validation")
+            except EventLedgerV3WriterError as exc:
+                raise MemoryStoreError(f"idempotent v3 EventLedger validation failed: {exc}") from None
+
+            if (
+                _read_exact(store, head, object_path) != object_bytes
+                or _read_exact(store, head, event_payload_object_path(object_sha)) != object_bytes
+            ):
+                raise MemoryStoreError("idempotent v3 event payload object is missing or inconsistent")
+            try:
+                if index_pair.append(object_sha):
+                    raise MemoryStoreError("idempotent v3 event is missing its catalogue membership entry")
+            except CatalogueIndexError as exc:
+                raise MemoryStoreError(f"idempotent v3 catalogue index verification failed: {exc}") from exc
+            return AppendResult(
+                branch=MEMORY_BRANCH,
+                commit_sha=head,
+                logical_id=computed_id,
+                object_sha256=object_sha,
+                object_path=object_path,
+                event_id=event_id,
+                event_sha256=prior_event_sha,
+                sequence=prior_event["sequence"],
+                idempotent_replay=True,
+            )
+
+        sequence = writer.event_count + 1
+        try:
+            previous_event_sha = writer.tail_event_sha256
+        except EventLedgerV3WriterError as exc:
+            raise MemoryStoreError(f"candidate v3 EventLedger tail lookup failed: {exc}") from None
+        event = {
+            "format": "sfra.memory.event.v1",
+            "schema_version": 1,
+            "event_id": event_id,
+            "sequence": sequence,
+            "event_type": event_type,
+            "created_at": created_at,
+            "actor": {"actor_type": actor_type, "actor_id": actor_id},
+            "target": {"target_type": target_type, "target_id": computed_id},
+            "payload_sha256": object_sha,
+            "previous_event_sha256": previous_event_sha,
+            "metadata": {"record_kind": record_kind},
+        }
+        event_bytes = canonical_json_bytes(event)
+        event_sha = content_digest(event_bytes)
+        try:
+            if not writer.append_event(
+                event_id,
+                event_sha,
+                chunk_locations=payload.location_refs,
+            ):
+                raise MemoryStoreError("new v3 event unexpectedly resolved as an idempotent replay")
+        except EventLedgerV3WriterError as exc:
+            raise MemoryStoreError(f"candidate v3 EventLedger append planning failed: {exc}") from None
+
+        try:
+            index_changed = index_pair.append(object_sha)
+            new_catalogue_root = index_pair.root_descriptor() if index_changed else old_root_bytes
+        except CatalogueIndexError as exc:
+            raise MemoryStoreError(f"candidate v3 catalogue index append/serialization failed: {exc}") from exc
+        if index_changed:
+            new_catalogue_root_sha = content_digest(new_catalogue_root)
+            new_catalogue_root_path = (
+                f"{MEMORY_ROOT}catalogue/index-roots/{catalogue_key}/sha256/"
+                f"{new_catalogue_root_sha.split(':', 1)[1]}.json"
+            )
+            pointer_update = {
+                "path": new_catalogue_root_path,
+                "sha256": new_catalogue_root_sha,
+                "count": old_pointer["count"] + 1,
+            }
+        else:
+            new_catalogue_root_sha = old_pointer["sha256"]
+            new_catalogue_root_path = old_pointer["path"]
+            pointer_update = old_pointer
+
+        catalogue["catalogue_indexes"] = dict(catalogue["catalogue_indexes"])
+        catalogue["catalogue_indexes"][catalogue_key] = pointer_update
+        catalogue["generation"] = sequence
+        catalogue["event_head"] = {
+            "sequence": sequence,
+            "event_id": event_id,
+            "event_sha256": event_sha,
+        }
+        catalogue["updated_at"] = created_at
+
+        try:
+            root_bytes = writer.root_descriptor()
+        except EventLedgerV3WriterError as exc:
+            raise MemoryStoreError(f"candidate v3 EventLedger root serialization failed: {exc}") from None
+        root_sha = content_digest(root_bytes)
+        root_path = event_ledger_root_path(root_sha)
+        event_head = {
+            "event_count": sequence,
+            "event_id_key": event_id_key(event_id),
+            "event_sha256": event_sha,
+            "format": "sfra.memory.event-ledger-head.v2",
+            "previous_event_sha256": previous_event_sha,
+            "root_path": root_path,
+            "root_sha256": root_sha,
+            "schema_version": 2,
+            "sequence": sequence,
+        }
+
+        try:
+            updates = dict(writer.pending_updates())
+        except EventLedgerV3WriterError as exc:
+            raise MemoryStoreError(f"candidate v3 EventLedger pending-update serialization failed: {exc}") from None
+        updates.update(payload.updates)
+        updates[event_record_path(event_sha)] = event_bytes
+        updates[event_payload_object_path(object_sha)] = object_bytes
+        updates[object_path] = object_bytes
+        updates[EVENT_LEDGER_HEAD_PATH] = canonical_json_bytes(event_head)
+        updates[_CATALOGUE_PATH] = canonical_json_bytes(catalogue)
+
+        if index_changed:
+            updates[new_catalogue_root_path] = new_catalogue_root
+            for node_path, node_bytes in index_pair.created_node_paths.items():
+                existing = _read_exact(store, head, node_path)
+                if existing is not None:
+                    if existing != node_bytes:
+                        raise MemoryStoreError("content-addressed catalogue node path collision")
+                    continue
+                updates[node_path] = node_bytes
+
+        mutable_paths = {EVENT_LEDGER_HEAD_PATH, _CATALOGUE_PATH}
+        for update_path, update_bytes in tuple(updates.items()):
+            if (
+                not isinstance(update_path, str)
+                or not isinstance(update_bytes, bytes)
+                or not update_bytes
+                or len(update_bytes) > MAX_BLOB_BYTES
+            ):
+                raise MemoryStoreError("candidate v3 atomic update contains an invalid or oversized blob")
+            if update_path in mutable_paths:
+                continue
+            existing = _read_exact(store, head, update_path)
+            if existing is not None:
+                if existing != update_bytes:
+                    raise MemoryStoreError("candidate v3 content-addressed path collision")
+                del updates[update_path]
+
+        try:
+            commit_sha = store.port.commit_files(
+                updates,
+                expected_head=head,
+                message=f"SFRA memory v3: {record_kind} {computed_id}",
+                branch=MEMORY_BRANCH,
+            )
+        except BranchConflict:
+            # Discard every mutable in-memory tree and the full plan. The next
+            # iteration reopens catalogue, EventLedger root and chunk map at
+            # the newly observed exact branch head.
+            continue
+
+        return AppendResult(
+            branch=MEMORY_BRANCH,
+            commit_sha=commit_sha,
+            logical_id=computed_id,
+            object_sha256=object_sha,
+            object_path=object_path,
+            event_id=event_id,
+            event_sha256=event_sha,
+            sequence=sequence,
+            idempotent_replay=False,
+        )
+
+    raise BranchConflict("memory branch changed during each bounded candidate v3 write attempt")

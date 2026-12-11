@@ -22,6 +22,7 @@ from .event_ledger import (
     EventLedgerIndexError,
     EventLedgerIndexPair,
     empty_event_ledger_pair_for_commit,
+    event_id_key as _event_id_key,
     event_ledger_root_path,
     payload_chunk_key,
 )
@@ -147,6 +148,38 @@ class EventLedgerV3IndexWriter:
     @property
     def payload_chunk_count(self) -> int:
         return self._pair.payload_chunk_count
+
+    @property
+    def tail_event_sha256(self) -> str | None:
+        """Return the last indexed event digest from this exact-commit draft."""
+        if self._pair.event_count == 0:
+            return None
+        try:
+            return self._pair.ordered.get(self._pair.event_count - 1)
+        except (CatalogueIndexError, EventLedgerIndexError) as exc:
+            raise EventLedgerV3WriterError(f"v3 tail event lookup failed: {exc}") from exc
+
+    def event_digest_for_id(self, event_id: str) -> str | None:
+        """Resolve an event ID through the exact-commit ID index."""
+        try:
+            return self._pair.event_ids.get(_event_id_key(event_id))
+        except (CatalogueIndexError, EventLedgerIndexError) as exc:
+            raise EventLedgerV3WriterError(f"v3 event-ID lookup is invalid: {exc}") from exc
+
+    def verify_event(self, event_id: str, event_sha256: str, sequence: int) -> None:
+        """Verify an event identity and sequence against all three EventLedger roots."""
+        try:
+            self._pair.verify_event(event_id, event_sha256, sequence)
+        except (CatalogueIndexError, EventLedgerIndexError) as exc:
+            raise EventLedgerV3WriterError(f"v3 event index verification failed: {exc}") from exc
+
+    def location_descriptor_sha256(self, namespace: str, chunk_sha256: str) -> str | None:
+        """Return the immutable descriptor reference for one namespace-qualified chunk."""
+        try:
+            return self._pair.payload_chunks.get(payload_chunk_key(namespace, chunk_sha256))
+        except (CatalogueIndexError, EventLedgerIndexError) as exc:
+            raise EventLedgerV3WriterError(f"v3 payload location lookup is invalid: {exc}") from exc
+
 
     def _normalize_location_refs(
         self,

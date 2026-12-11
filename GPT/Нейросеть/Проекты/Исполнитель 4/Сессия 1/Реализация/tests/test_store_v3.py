@@ -1,0 +1,488 @@
+import json
+
+import pytest
+
+from sfra_memory.canonical import canonical_json_bytes, content_digest
+from sfra_memory.event_ledger import (
+    EVENT_LEDGER_HEAD_PATH,
+    event_payload_object_path,
+    event_record_path,
+)
+from sfra_memory.event_ledger_payload_contract import (
+    EVENT_LEDGER_V3_FORMAT,
+    PAYLOAD_CHUNK_LOCATION_REF_VALUE_V1,
+)
+from sfra_memory.event_ledger_payload_index import EventLedgerPayloadChunkIndex
+from sfra_memory.payload_chunk_manifest import (
+    PayloadChunkManifestPart,
+    build_payload_chunk_manifest_v2,
+)
+from sfra_memory.payload_chunks import FLAT_SHA256_V1, SHA256_PREFIX_2_V1, payload_chunk_path
+from sfra_memory.payload_chunk_location_objects import payload_chunk_location_object_path
+from sfra_memory.store import MemoryStore, MemoryStoreError
+from sfra_memory.github_gitdata import BranchConflict, GitHubGitDataPort
+from sfra_memory.catalogue_index import CatalogueIndexError, CatalogueIndexPair
+from sfra_memory.event_ledger_v3_writer_index import EventLedgerV3IndexWriter, EventLedgerV3WriterError
+from sfra_memory.payload_chunk_location_objects import build_payload_chunk_location_object
+from types import SimpleNamespace
+
+from test_store import (
+    BRANCH,
+    HEAD_1,
+    FakeGitDataPort,
+    make_v2_fake_port,
+    sample_interaction,
+)
+
+
+def _candidate_port(port=None):
+    candidate = make_v2_fake_port(port)
+    # Explicit opt-in on an in-memory fake only. The real GitHub port has no
+    # such capability for the authoritative sfra-memory branch.
+    candidate.candidate_v3_write_enabled = True
+    return candidate
+
+
+def _chunked_interaction(*, decision=False, path_scheme=SHA256_PREFIX_2_V1):
+    record = sample_interaction()
+    if decision:
+        record["entries"][0]["entry_type"] = "decision"
+    entries_bytes = canonical_json_bytes(record["entries"])
+    split = max(1, len(entries_bytes) // 2)
+    chunks = (entries_bytes[:split], entries_bytes[split:])
+    parts = []
+    additional = {}
+    for chunk in chunks:
+        if not chunk:
+            continue
+        digest = content_digest(chunk)
+        path = payload_chunk_path("interactions", digest, path_scheme)
+        parts.append(
+            PayloadChunkManifestPart(
+                path=path,
+                sha256=digest,
+                byte_size=len(chunk),
+                path_scheme=path_scheme,
+            )
+        )
+        additional[path] = chunk
+    record["entries"] = []
+    record["transcript_payload"] = build_payload_chunk_manifest_v2(
+        namespace="interactions",
+        media_type="application/vnd.sfra.interaction-entries+json",
+        sha256=content_digest(entries_bytes),
+        byte_size=len(entries_bytes),
+        parts=parts,
+        expected_media_type="application/vnd.sfra.interaction-entries+json",
+    )
+    return record, additional
+
+
+def test_v3_writer_tail_digest_accessor_remains_a_property():
+    # Store append consumes this value directly; a plain method would serialize
+    # the bound method into the EventLedger event envelope instead of a digest.
+    assert isinstance(
+        EventLedgerV3IndexWriter.__dict__["tail_event_sha256"],
+        property,
+    )
+
+
+def _append_args(event_id, record, additional_objects=None):
+    return {
+        "record": record,
+        "record_kind": "interaction_record",
+        "event_id": event_id,
+        "actor_type": "user",
+        "actor_id": "synthetic-owner",
+        "created_at": "2026-12-11T12:00:00Z",
+        "target_type": "interaction",
+        "additional_objects": additional_objects,
+    }
+
+
+def test_v3_store_bootstraps_and_commits_object_chunks_descriptors_and_four_roots_atomically():
+    port = _candidate_port()
+    record, chunks = _chunked_interaction()
+
+    result = MemoryStore(port).append_record_v3(
+        **_append_args("store-v3-interaction-1", record, chunks)
+    )
+
+    assert result.sequence == 1
+    assert result.idempotent_replay is False
+    assert len(port.snapshots) == 2
+    snapshot = port.snapshots[result.commit_sha]
+    assert result.object_path in snapshot
+    assert result.object_path == (
+        f"memory/v1/objects/sha256/{result.object_sha256.split(':', 1)[1]}.json"
+    )
+    assert event_record_path(result.event_sha256) in snapshot
+    assert event_payload_object_path(result.object_sha256) in snapshot
+    assert EVENT_LEDGER_HEAD_PATH in snapshot
+    assert all(path in snapshot for path in chunks)
+
+    head = json.loads(snapshot[EVENT_LEDGER_HEAD_PATH])
+    root_bytes = snapshot[head["root_path"]]
+    root = json.loads(root_bytes)
+    assert root["format"] == EVENT_LEDGER_V3_FORMAT
+    assert root["schema_version"] == 3
+    assert root["payload_chunk_value"] == PAYLOAD_CHUNK_LOCATION_REF_VALUE_V1
+    assert root["event_count"] == 1
+    assert root["payload_chunk_count"] == len(chunks)
+
+    index = EventLedgerPayloadChunkIndex.from_root_descriptor(
+        port,
+        result.commit_sha,
+        root_bytes,
+    )
+    for part in json.loads(snapshot[result.object_path])["transcript_payload"]["parts"]:
+        location = index.resolve("interactions", part["sha256"])
+        assert location is not None
+        assert location.path == part["path"]
+        assert location.path_scheme == SHA256_PREFIX_2_V1
+        assert location.schema_version == 3
+        assert snapshot[location.path] == chunks[location.path]
+        assert location.location_descriptor_sha256 is not None
+        descriptor_path = payload_chunk_location_object_path(
+            location.location_descriptor_sha256
+        )
+        assert descriptor_path in snapshot
+        assert content_digest(snapshot[descriptor_path]) == location.location_descriptor_sha256
+
+    catalogue = json.loads(snapshot["memory/v1/catalogue/current.json"])
+    assert catalogue["format"] == "sfra.memory.catalogue.v2"
+    assert catalogue["generation"] == 1
+    assert catalogue["event_head"] == {
+        "sequence": 1,
+        "event_id": "store-v3-interaction-1",
+        "event_sha256": result.event_sha256,
+    }
+
+
+def test_v3_store_reuses_exact_chunk_locations_and_replays_without_another_commit():
+    port = _candidate_port()
+    store = MemoryStore(port)
+    record, chunks = _chunked_interaction()
+
+    first_args = _append_args("store-v3-interaction-1", record, chunks)
+    first = store.append_record_v3(**first_args)
+    first_replay = store.append_record_v3(**first_args)
+
+    assert first_replay.idempotent_replay is True
+    assert first_replay.commit_sha == first.commit_sha
+    assert len(port.snapshots) == 2
+
+    # A distinct event may also retry the same original manifest/chunk objects.
+    # Already-indexed bytes are accepted only when they exactly match the pinned commit.
+    second_args = _append_args("store-v3-interaction-2", record, chunks)
+    second = store.append_record_v3(**second_args)
+
+    assert second.sequence == 2
+    assert second.idempotent_replay is False
+    assert len(port.snapshots) == 3
+    second_snapshot = port.snapshots[second.commit_sha]
+    second_head = json.loads(second_snapshot[EVENT_LEDGER_HEAD_PATH])
+    second_root = json.loads(second_snapshot[second_head["root_path"]])
+    assert second_root["event_count"] == 2
+    assert second_root["payload_chunk_count"] == len(chunks)
+    assert all(path in second_snapshot for path in chunks)
+
+    replay = store.append_record_v3(**second_args)
+    assert replay.idempotent_replay is True
+    assert replay.commit_sha == second.commit_sha
+    assert replay.event_sha256 == second.event_sha256
+    assert len(port.snapshots) == 3
+    assert first.commit_sha != second.commit_sha
+
+
+def test_v3_store_replans_against_the_new_exact_head_after_fast_forward_conflict():
+    class AdvanceHeadOncePort(FakeGitDataPort):
+        def __init__(self):
+            super().__init__()
+            self.advance_once = True
+            self.commit_expected_heads = []
+
+        def commit_files(self, updates, *, expected_head, message, branch=BRANCH):
+            self.commit_expected_heads.append(expected_head)
+            if self.advance_once:
+                self.advance_once = False
+                super().commit_files(
+                    {"memory/v1/synthetic-tests/race-marker.txt": b"concurrent synthetic commit"},
+                    expected_head=self.head,
+                    message="Synthetic competing expected-head update",
+                    branch=branch,
+                )
+                raise BranchConflict("synthetic fast-forward race")
+            return super().commit_files(
+                updates,
+                expected_head=expected_head,
+                message=message,
+                branch=branch,
+            )
+
+    port = _candidate_port(AdvanceHeadOncePort())
+    record, chunks = _chunked_interaction()
+    result = MemoryStore(port).append_record_v3(
+        **_append_args("store-v3-race-retry", record, chunks)
+    )
+
+    assert result.sequence == 1
+    assert len(port.snapshots) == 3
+    assert port.commit_expected_heads == [HEAD_1, "0" * 39 + "1"]
+    assert "memory/v1/synthetic-tests/race-marker.txt" in port.snapshots[result.commit_sha]
+    assert json.loads(port.snapshots[result.commit_sha][EVENT_LEDGER_HEAD_PATH])["event_count"] == 1
+
+
+def test_v3_store_rejects_a_populated_v2_event_ledger_without_migration():
+    port = _candidate_port()
+    store = MemoryStore(port)
+    first = store.append_record_v2(
+        sample_interaction(),
+        record_kind="interaction_record",
+        event_id="v2-before-v3",
+        actor_type="user",
+        actor_id="owner",
+        created_at="2026-12-11T11:00:00Z",
+        target_type="interaction",
+    )
+    before = port.head
+    record, chunks = _chunked_interaction()
+
+    with pytest.raises(MemoryStoreError, match="v2 migration is not implicit"):
+        store.append_record_v3(
+            **_append_args("v3-must-not-migrate", record, chunks)
+        )
+
+    assert port.head == before == first.commit_sha
+    assert len(port.snapshots) == 2
+
+def test_v3_store_appends_artifact_payload_with_sharded_location_descriptors():
+    port = _candidate_port()
+    payload_bytes = b"candidate-only artifact payload for v3 exact-location storage"
+    split = 24
+    chunks = (payload_bytes[:split], payload_bytes[split:])
+    parts = []
+    additional = {}
+    for chunk in chunks:
+        digest = content_digest(chunk)
+        path = payload_chunk_path("artifacts", digest, SHA256_PREFIX_2_V1)
+        parts.append(
+            PayloadChunkManifestPart(
+                path=path,
+                sha256=digest,
+                byte_size=len(chunk),
+                path_scheme=SHA256_PREFIX_2_V1,
+            )
+        )
+        additional[path] = chunk
+    manifest = build_payload_chunk_manifest_v2(
+        namespace="artifacts",
+        media_type="application/octet-stream",
+        sha256=content_digest(payload_bytes),
+        byte_size=len(payload_bytes),
+        parts=parts,
+    )
+    record = {
+        "format": "sfra.computation-artifact.v1",
+        "schema_version": 1,
+        "artifact_kind": "other",
+        "created_at": "2026-12-11T12:00:00Z",
+        "source_binding": {
+            "repository": "yeatu/obsidianGP",
+            "branch": "main",
+            "commit_sha": "a" * 40,
+            "scope": "synthetic/",
+        },
+        "producer": {
+            "component": "store-v3-test",
+            "version": "1.0",
+            "schema_version": 1,
+        },
+        "payload": manifest,
+    }
+
+    result = MemoryStore(port).append_record_v3(
+        record,
+        record_kind="computation_artifact",
+        event_id="store-v3-artifact-1",
+        actor_type="system",
+        actor_id="synthetic-test",
+        created_at="2026-12-11T12:00:00Z",
+        target_type="artifact",
+        additional_objects=additional,
+    )
+
+    snapshot = port.snapshots[result.commit_sha]
+    stored = json.loads(snapshot[result.object_path])
+    assert b"".join(snapshot[part["path"]] for part in stored["payload"]["parts"]) == payload_bytes
+    head = json.loads(snapshot[EVENT_LEDGER_HEAD_PATH])
+    root_bytes = snapshot[head["root_path"]]
+    index = EventLedgerPayloadChunkIndex.from_root_descriptor(port, result.commit_sha, root_bytes)
+    for part in stored["payload"]["parts"]:
+        resolved = index.resolve("artifacts", part["sha256"])
+        assert resolved is not None
+        assert resolved.path == part["path"]
+        assert resolved.path_scheme == SHA256_PREFIX_2_V1
+
+def test_v3_store_rejects_unmarked_real_github_port_before_any_branch_read(monkeypatch):
+    port = GitHubGitDataPort("yeatu/obsidianGP", "synthetic-placeholder-token")
+    reads = []
+
+    def forbidden_branch_read(branch):
+        reads.append(branch)
+        pytest.fail("v3 writer must reject the authoritative GitHub port before branch access")
+
+    monkeypatch.setattr(port, "branch_head", forbidden_branch_read)
+    # Even an accidental opt-in flag cannot override the concrete production adapter guard.
+    port.candidate_v3_write_enabled = True
+    record, chunks = _chunked_interaction()
+
+    with pytest.raises(MemoryStoreError, match="GitHubGitDataPort"):
+        MemoryStore(port).append_record_v3(
+            **_append_args("store-v3-no-production-port", record, chunks)
+        )
+
+    assert reads == []
+
+
+def test_v3_store_rejects_new_flat_chunk_paths():
+    port = _candidate_port()
+    record, chunks = _chunked_interaction(path_scheme=FLAT_SHA256_V1)
+
+    with pytest.raises(MemoryStoreError, match="new v3 payload chunks must use sha256-prefix-2-v1"):
+        MemoryStore(port).append_record_v3(
+            **_append_args("store-v3-no-new-flat-chunk", record, chunks)
+        )
+
+    assert port.head == HEAD_1
+    assert len(port.snapshots) == 1
+
+
+def test_v3_store_classifies_chunked_decision_transcript_as_decision_event():
+    port = _candidate_port()
+    record, chunks = _chunked_interaction(decision=True)
+
+    result = MemoryStore(port).append_record_v3(
+        **_append_args("store-v3-chunked-decision", record, chunks)
+    )
+    event = json.loads(port.snapshots[result.commit_sha][event_record_path(result.event_sha256)])
+
+    assert event["event_type"] == "decision_recorded"
+
+
+def test_v3_payload_preparation_allows_exact_indexed_flat_chunk_reuse():
+    record, chunks = _chunked_interaction(path_scheme=FLAT_SHA256_V1)
+    descriptors = {}
+    for part in record["transcript_payload"]["parts"]:
+        descriptor = build_payload_chunk_location_object("interactions", part["sha256"], FLAT_SHA256_V1)
+        descriptors[part["sha256"]] = descriptor
+    files = {}
+    for part in record["transcript_payload"]["parts"]:
+        descriptor = descriptors[part["sha256"]]
+        files[descriptor.path] = descriptor.raw
+        files[part["path"]] = chunks[part["path"]]
+
+    class ExactReadPort:
+        def read_file_streaming(self, commit_sha, path):
+            assert commit_sha == HEAD_1
+            return files.get(path)
+
+    class IndexedWriter:
+        def location_descriptor_sha256(self, namespace, digest):
+            assert namespace == "interactions"
+            return descriptors[digest].sha256
+
+    from sfra_memory.event_ledger_v3_store import _prepare_payload
+
+    prepared = _prepare_payload(SimpleNamespace(port=ExactReadPort()), HEAD_1, IndexedWriter(),
+                                "interaction_record", record, None)
+
+    assert prepared.manifest is not None
+    assert prepared.has_decisions is False
+    assert {ref.chunk_sha256 for ref in prepared.location_refs} == set(descriptors)
+    assert prepared.updates == {}
+
+
+def test_v3_writer_normalizes_catalogue_index_preflight_read_errors(monkeypatch):
+    port = _candidate_port()
+    writer = EventLedgerV3IndexWriter.empty_for_commit(port, HEAD_1)
+
+    def fail_lookup(_key):
+        raise CatalogueIndexError("synthetic payload map read failure")
+
+    monkeypatch.setattr(writer._pair.payload_chunks, "get", fail_lookup)
+
+    with pytest.raises(EventLedgerV3WriterError, match="payload location index lookup failed"):
+        writer.append_event(
+            "v3-index-preflight-read-failure",
+            content_digest(b"v3-index-preflight-read-failure"),
+            chunk_locations=[("interactions", content_digest(b"chunk"), content_digest(b"descriptor"))],
+        )
+
+
+@pytest.mark.parametrize("failure_point", ["append", "root_descriptor"])
+def test_v3_store_normalizes_catalogue_index_write_errors(monkeypatch, failure_point):
+    port = _candidate_port()
+    record, chunks = _chunked_interaction()
+
+    def fail(*_args, **_kwargs):
+        raise CatalogueIndexError(f"synthetic catalogue {failure_point} failure")
+
+    if failure_point == "append":
+        monkeypatch.setattr(CatalogueIndexPair, "append", fail)
+    else:
+        monkeypatch.setattr(CatalogueIndexPair, "root_descriptor", fail)
+
+    with pytest.raises(MemoryStoreError, match="candidate v3 catalogue index append/serialization failed"):
+        MemoryStore(port).append_record_v3(
+            **_append_args(f"store-v3-catalogue-{failure_point}-failure", record, chunks)
+        )
+
+    assert port.head == HEAD_1
+    assert len(port.snapshots) == 1
+
+def test_v3_store_rejects_non_identical_retry_bytes_for_an_indexed_chunk():
+    port = _candidate_port()
+    store = MemoryStore(port)
+    record, chunks = _chunked_interaction()
+    first_args = _append_args("store-v3-original-bytes", record, chunks)
+    first = store.append_record_v3(**first_args)
+    tampered = dict(chunks)
+    first_path = next(iter(tampered))
+    tampered[first_path] = b"tampered content at the same immutable path"
+
+    with pytest.raises(
+        MemoryStoreError,
+        match="additional payload bytes conflict with the immutable indexed chunk",
+    ):
+        store.append_record_v3(
+            **_append_args("store-v3-tampered-retry", record, tampered)
+        )
+
+    assert port.head == first.commit_sha
+    assert len(port.snapshots) == 2
+
+@pytest.mark.parametrize(
+    "failure_point",
+    ["location_descriptor_sha256", "event_digest_for_id", "tail_event_sha256", "root_descriptor", "pending_updates"],
+)
+def test_v3_store_normalizes_writer_adapter_errors(monkeypatch, failure_point):
+    port = _candidate_port()
+    store = MemoryStore(port)
+    record, chunks = _chunked_interaction()
+    first = store.append_record_v3(
+        **_append_args("store-v3-writer-error-seed", record, chunks)
+    )
+
+    def fail(*_args, **_kwargs):
+        raise EventLedgerV3WriterError(f"synthetic {failure_point} failure")
+
+    monkeypatch.setattr(EventLedgerV3IndexWriter, failure_point, fail)
+
+    with pytest.raises(MemoryStoreError, match="candidate v3"):
+        store.append_record_v3(
+            **_append_args(f"store-v3-writer-error-{failure_point}", record, chunks)
+        )
+
+    assert port.head == first.commit_sha
+    assert len(port.snapshots) == 2
