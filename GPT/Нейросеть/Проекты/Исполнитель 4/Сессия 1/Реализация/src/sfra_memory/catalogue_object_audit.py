@@ -12,7 +12,7 @@ import re
 import sqlite3
 import tempfile
 from importlib.resources import files
-from typing import Any, Mapping, Protocol
+from typing import Any, Callable, Mapping, Protocol
 
 from jsonschema import Draft202012Validator, FormatChecker, SchemaError, ValidationError
 
@@ -124,7 +124,12 @@ def _validate_object_directory_path(object_path: object) -> str:
     return object_path
 
 
-def _iter_object_file_contents(port: CatalogueObjectAuditPort, commit_sha: str):
+def _iter_object_file_contents(
+    port: CatalogueObjectAuditPort,
+    commit_sha: str,
+    *,
+    consume_inventory_item: Callable[[], bool] | None = None,
+):
     """Yield exact-commit object paths and bytes without re-resolving streamed blob paths.
 
     New GitDataPort adapters expose immutable file entries and direct blob reads.
@@ -158,6 +163,11 @@ def _iter_object_file_contents(port: CatalogueObjectAuditPort, commit_sha: str):
                 raise CatalogueObjectAuditError(
                     "object file iterator returned an invalid or differently pinned blob entry"
                 )
+            if consume_inventory_item is not None and not consume_inventory_item():
+                raise CatalogueObjectAuditError(
+                    "catalogue object scan exceeded the shared max_items_per_invocation budget "
+                    "before blob hydration"
+                )
             raw = blob_reader(entry)
             if not isinstance(raw, bytes) or (size is not None and len(raw) != size):
                 raise CatalogueObjectAuditError(
@@ -173,6 +183,11 @@ def _iter_object_file_contents(port: CatalogueObjectAuditPort, commit_sha: str):
         )
     for object_path in iter_paths(commit_sha, OBJECT_DIRECTORY_PREFIX):
         _validate_object_directory_path(object_path)
+        if consume_inventory_item is not None and not consume_inventory_item():
+            raise CatalogueObjectAuditError(
+                "catalogue object scan exceeded the shared max_items_per_invocation budget "
+                "before object hydration"
+            )
         yield object_path, _read_exact(port, commit_sha, object_path)
 
 
@@ -181,6 +196,7 @@ def audit_catalogue_object_files(
     commit_sha: str,
     *,
     page_size: int = MAX_PAGE_ENTRIES,
+    consume_inventory_item: Callable[[], bool] | None = None,
 ) -> CatalogueObjectAuditResult:
     """Reconcile all v2 catalogue membership roots with exact object files.
 
@@ -194,6 +210,8 @@ def audit_catalogue_object_files(
         raise CatalogueObjectAuditError("catalogue object audit commit SHA is invalid")
     if type(page_size) is not int or not 1 <= page_size <= MAX_PAGE_ENTRIES:
         raise CatalogueObjectAuditError("catalogue object audit page size is outside the bounded range")
+    if consume_inventory_item is not None and not callable(consume_inventory_item):
+        raise CatalogueObjectAuditError("catalogue object inventory budget callback is invalid")
     entry_iterator = getattr(port, "iter_file_entries", None)
     blob_reader = getattr(port, "read_blob_entry", None)
     if callable(entry_iterator) != callable(blob_reader):
@@ -328,7 +346,11 @@ def audit_catalogue_object_files(
                 # Every physical file must match exactly one catalogue family
                 # and one streamed ordered reference.
                 try:
-                    object_files = _iter_object_file_contents(port, commit_sha)
+                    object_files = _iter_object_file_contents(
+                        port,
+                        commit_sha,
+                        consume_inventory_item=consume_inventory_item,
+                    )
                     for object_path, raw in object_files:
                         if not isinstance(object_path, str) or not object_path.startswith(OBJECT_DIRECTORY_PREFIX):
                             raise CatalogueObjectAuditError(
