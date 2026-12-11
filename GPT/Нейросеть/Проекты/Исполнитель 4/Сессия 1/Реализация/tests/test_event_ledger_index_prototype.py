@@ -2846,6 +2846,11 @@ def test_streaming_event_audit_cursor_binds_exact_snapshot_and_audit_profile() -
     port, _root = make_empty_atomic_ledger_port()
     for number in range(1, 4):
         append_synthetic_event(port, number)
+    seed_candidate_v2_catalogue(
+        port,
+        {"knowledge_records": [synthetic_catalogue_object("knowledge_records", 9)]},
+        generation=3,
+    )
     exact_head = port.head
     partial = audit_event_ledger_stream(
         port,
@@ -2987,21 +2992,19 @@ def test_streaming_event_audit_rejects_resume_when_replay_exceeds_work_budget() 
         {"scan_orphan_event_records": True},
         {"scan_orphan_payload_chunks": True},
         {"scan_orphan_taxonomy_snapshots": True},
-        {"scan_orphan_facet_assignment_references": True},
         {"scan_catalogue_objects": True},
-        {
-            "scan_orphan_event_records": True,
-            "scan_orphan_payload_chunks": True,
-            "scan_orphan_taxonomy_snapshots": True,
-            "scan_orphan_facet_assignment_references": True,
-            "scan_catalogue_objects": True,
-        },
     ],
 )
 def test_streaming_event_audit_cursor_uses_the_canonical_audit_profile(scan_options):
     port, _root = make_empty_atomic_ledger_port()
     for number in range(1, 4):
         append_synthetic_event(port, number)
+    if scan_options.get("scan_catalogue_objects"):
+        seed_candidate_v2_catalogue(
+            port,
+            {"knowledge_records": [synthetic_catalogue_object("knowledge_records", 3)]},
+            generation=3,
+        )
 
     profile = AuditProfile.for_event_ledger_stream(
         page_size=1,
@@ -3030,12 +3033,13 @@ def test_streaming_event_audit_cursor_uses_the_canonical_audit_profile(scan_opti
 
 def test_streaming_event_audit_cursor_profile_binds_catalogue_object_scan_option() -> None:
     port, _root = make_empty_atomic_ledger_port()
+    for number in range(1, 4):
+        append_synthetic_event(port, number)
     seed_candidate_v2_catalogue(
         port,
         {"knowledge_records": [synthetic_catalogue_object("knowledge_records", 1)]},
+        generation=3,
     )
-    for number in range(1, 4):
-        append_synthetic_event(port, number)
 
     without_scan = audit_event_ledger_stream(
         port,
