@@ -265,9 +265,14 @@ def test_v3_inventory_rejects_a_physical_chunk_at_a_different_location():
 
     with pytest.raises(
         EventLedgerV3PayloadInventoryError,
-        match="disagrees with its location descriptor",
+        match="unindexed orphan file",
     ):
         audit_event_ledger_v3_payload_locations(port, COMMIT_SHA, index)
+
+    # The canonical alternate path is an orphan, not an indexed location.
+    # Its bytes must not be hydrated merely to prove that classification.
+    assert alternate_path not in port.blob_reads
+    assert payload_chunk_path(namespace, digest, expected_scheme) in port.blob_reads
 
 
 def test_v3_inventory_enforces_shard_limit_before_reading_excess_descriptor(monkeypatch):
