@@ -769,3 +769,169 @@ def test_public_auditor_rejects_corrupt_v3_descriptor_before_chunk_bytes() -> No
         for commit_sha, path in reads
     )
 
+
+
+def _empty_v3_public_audit_fixture():
+    """Build a two-event v3 root from the exact-commit in-memory Auditor port."""
+    from sfra_memory.event_ledger import EVENT_LEDGER_HEAD_PATH
+    from sfra_memory.event_ledger_payload_contract import (
+        EVENT_LEDGER_V3_FORMAT,
+        PAYLOAD_CHUNK_LOCATION_REF_VALUE_V1,
+    )
+    from sfra_memory.github_gitdata import MEMORY_BRANCH
+    from test_event_ledger_index_prototype import (
+        append_synthetic_event,
+        make_empty_atomic_ledger_port,
+    )
+
+    port, _root = make_empty_atomic_ledger_port()
+    append_synthetic_event(port, 1)
+    append_synthetic_event(port, 2)
+
+    persisted_head = json.loads(port.read_file(port.head, EVENT_LEDGER_HEAD_PATH))
+    v2_root_bytes = port.read_file(port.head, persisted_head["root_path"])
+    assert v2_root_bytes is not None
+    root = json.loads(v2_root_bytes)
+    root["format"] = EVENT_LEDGER_V3_FORMAT
+    root["schema_version"] = 3
+    root["payload_chunk_value"] = PAYLOAD_CHUNK_LOCATION_REF_VALUE_V1
+    v3_root_bytes = canonical_json_bytes(root)
+    v3_root_sha = content_digest(v3_root_bytes)
+    persisted_head["root_path"] = event_ledger_root_path(v3_root_sha)
+    persisted_head["root_sha256"] = v3_root_sha
+    exact_head = port.commit_files(
+        {
+            persisted_head["root_path"]: v3_root_bytes,
+            EVENT_LEDGER_HEAD_PATH: canonical_json_bytes(persisted_head),
+        },
+        expected_head=port.head,
+        message="Synthetic v3 budget-boundary fixture",
+        branch=MEMORY_BRANCH,
+    )
+    port.read_calls.clear()
+    return port, exact_head, persisted_head["root_path"]
+
+
+def test_public_v3_auditor_accounts_for_head_and_root_in_the_shared_budget():
+    from sfra_memory.event_ledger import EVENT_LEDGER_HEAD_PATH, audit_event_ledger_stream
+
+    port, exact_head, root_path = _empty_v3_public_audit_fixture()
+    observed = []
+    original_reader = port.read_file_streaming_with_budget
+
+    def tracked_reader(commit_sha, path, *, tree_get_budget):
+        observed.append((path, tree_get_budget))
+        return original_reader(
+            commit_sha,
+            path,
+            tree_get_budget=tree_get_budget,
+        )
+
+    port.read_file_streaming_with_budget = tracked_reader
+    report = audit_event_ledger_stream(
+        port,
+        exact_head,
+        page_size=1,
+        max_work_pages=2,
+    )
+
+    assert report.complete is True
+    assert [path for path, _budget in observed[:2]] == [
+        EVENT_LEDGER_HEAD_PATH,
+        root_path,
+    ]
+    shared_budget = observed[0][1]
+    assert all(budget is shared_budget for _path, budget in observed)
+    assert shared_budget.used >= 2
+
+
+def test_public_v3_auditor_normalizes_budget_exhaustion_during_bplus_root_open(monkeypatch):
+    import sfra_memory.github_gitdata as gitdata_module
+    from sfra_memory.event_ledger import EVENT_LEDGER_HEAD_PATH, audit_event_ledger_stream
+
+    port, exact_head, root_path = _empty_v3_public_audit_fixture()
+    monkeypatch.setattr(
+        gitdata_module,
+        "MAX_V3_PAYLOAD_AUDIT_TREE_GETS",
+        2,
+    )
+    attempted_paths = []
+    original_reader = port.read_file_streaming_with_budget
+
+    def tracked_reader(commit_sha, path, *, tree_get_budget):
+        attempted_paths.append(path)
+        return original_reader(
+            commit_sha,
+            path,
+            tree_get_budget=tree_get_budget,
+        )
+
+    port.read_file_streaming_with_budget = tracked_reader
+
+    with pytest.raises(
+        EventLedgerStreamAuditError,
+        match="event-ledger root or payload map cannot be opened",
+    ):
+        audit_event_ledger_stream(
+            port,
+            exact_head,
+            page_size=1,
+            max_work_pages=2,
+        )
+
+    assert attempted_paths[:2] == [EVENT_LEDGER_HEAD_PATH, root_path]
+    assert len(attempted_paths) == 3
+    assert "/ledger/v2/index-nodes/" in attempted_paths[2]
+    # The in-memory reader records a path only after consuming its budget.
+    # The exhausted B+ request must therefore never reach the snapshot read.
+    assert port.read_calls == [
+        (exact_head, EVENT_LEDGER_HEAD_PATH),
+        (exact_head, root_path),
+    ]
+
+
+def test_public_v3_auditor_normalizes_budget_exhaustion_during_descriptor_resolution():
+    from sfra_memory.event_ledger import audit_event_ledger_stream
+    from sfra_memory.github_gitdata import GitDataError
+
+    port, record, chunks, result = _append_public_v3_chunked_interaction()
+    descriptor_attempts = []
+    actual_reads = []
+    original_reader = port.read_file_streaming_with_budget
+    original_read = port.read_file
+
+    def tracked_read(commit_sha, path):
+        actual_reads.append(path)
+        return original_read(commit_sha, path)
+
+    def exhausted_descriptor_reader(commit_sha, path, *, tree_get_budget):
+        if "/payload-chunk-locations/sha256/" in path:
+            descriptor_attempts.append(path)
+            # Model the final allowed outbound attempt having consumed the
+            # invocation budget. The next attempt must fail before the reader
+            # delegates to the underlying exact-commit snapshot.
+            while tree_get_budget.used < tree_get_budget.limit:
+                tree_get_budget.consume()
+            tree_get_budget.consume()
+        return original_reader(
+            commit_sha,
+            path,
+            tree_get_budget=tree_get_budget,
+        )
+
+    port.read_file = tracked_read
+    port.read_file_streaming_with_budget = exhausted_descriptor_reader
+
+    with pytest.raises(
+        EventLedgerStreamAuditError,
+        match="payload chunk location index or descriptor is invalid",
+    ):
+        audit_event_ledger_stream(
+            port,
+            result.commit_sha,
+            page_size=1,
+        )
+
+    assert len(descriptor_attempts) == 1
+    assert descriptor_attempts[0] not in actual_reads
+    assert all(path not in actual_reads for path in chunks)
