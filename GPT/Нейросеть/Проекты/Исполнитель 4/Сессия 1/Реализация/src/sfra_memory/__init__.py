@@ -1,7 +1,7 @@
 """GitHub-native durable memory primitives for SFRA."""
 
 from .canonical import canonical_json_bytes, content_digest, logical_record_id
-from .github_gitdata import BranchConflict, GitDataError, GitHubGitDataPort
+from .github_gitdata import BranchConflict, GitBlobEntry, GitDataError, GitHubGitDataPort
 from .facet_engine import (
     FacetValidationError,
     facet_descendants,
@@ -22,6 +22,7 @@ from .catalogue_object_audit import (
 __all__ = [
     "AppendResult",
     "BranchConflict",
+    "GitBlobEntry",
     "GitDataError",
     "GitHubGitDataPort",
     "FacetValidationError",

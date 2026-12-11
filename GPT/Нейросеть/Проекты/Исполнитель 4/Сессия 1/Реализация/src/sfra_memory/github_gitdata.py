@@ -3,10 +3,14 @@
 from __future__ import annotations
 
 import base64
+import hashlib
+import hmac
 import json
 import re
+import secrets
 import time
 from collections import OrderedDict
+from dataclasses import dataclass, field
 from typing import Any, Iterator, Mapping
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote
@@ -36,6 +40,17 @@ class BranchConflict(GitDataError):
     """The memory branch changed since the writer read its head."""
 
 
+@dataclass(frozen=True, slots=True)
+class GitBlobEntry:
+    """One regular blob entry discovered below an exact immutable commit tree."""
+
+    commit_sha: str
+    path: str
+    blob_sha: str
+    size: int | None = None
+    _signature: str = field(default="", repr=False, compare=False)
+
+
 class GitHubGitDataPort:
     """Git-data operations restricted to one repository and one memory branch."""
 
@@ -57,6 +72,9 @@ class GitHubGitDataPort:
         self._token = token
         self.api_url = api_url.rstrip("/")
         self.timeout = timeout
+        # Entries are short-lived capabilities: only this adapter instance may
+        # dereference the exact commit/path/blob tuple it emitted.
+        self._blob_entry_signing_key = secrets.token_bytes(32)
         self._repo_api = f"/repos/{repository}"
         # Git trees are immutable by commit SHA. Keep a tiny process-local cache so
         # a batch of reads from one snapshot does not refetch the same full tree.
@@ -285,16 +303,30 @@ class GitHubGitDataPort:
                 self._tree_entry_cache_bytes += response_size
         return entries
 
-    def iter_paths(self, commit_sha: str, prefix: str = MEMORY_ROOT) -> Iterator[str]:
-        """Yield regular-file paths below a safe prefix without building a full path index.
+    def _blob_entry_signature(
+        self,
+        commit_sha: str,
+        path: str,
+        blob_sha: str,
+        size: int | None,
+    ) -> str:
+        identity = json.dumps(
+            [commit_sha, path, blob_sha, size],
+            separators=(",", ":"),
+            ensure_ascii=False,
+        ).encode("utf-8")
+        return hmac.new(self._blob_entry_signing_key, identity, hashlib.sha256).hexdigest()
 
-        The exact commit's tree is walked directly. Only the one-directory API
-        response and a bounded frontier of pending child trees are retained;
-        there is no global path dictionary or total file-count limit. Traversal
-        order is deterministic depth-first but is not promised to be globally
-        lexicographic. Each individual directory response must be complete and
-        remain below MAX_TREE_ENTRIES; an oversized/truncated single subtree
-        fails closed.
+    def iter_file_entries(
+        self,
+        commit_sha: str,
+        prefix: str = MEMORY_ROOT,
+    ) -> Iterator[GitBlobEntry]:
+        """Yield path and immutable blob identity below a safe exact-commit prefix.
+
+        Each result comes directly from the non-recursive Git tree entry that
+        was read while walking this pinned commit. Call read_blob_entry(entry)
+        to fetch and verify the blob without resolving the path again.
         """
         if (
             not isinstance(prefix, str)
@@ -306,6 +338,8 @@ class GitHubGitDataPort:
             or any(part in {"", ".", ".."} for part in prefix.rstrip("/").split("/"))
         ):
             raise ValueError("path iteration is restricted to a safe memory/v1 prefix")
+        if not isinstance(commit_sha, str) or not _SHA_RE.fullmatch(commit_sha):
+            raise ValueError("commit_sha must be a full Git SHA")
 
         normalized_prefix = prefix.rstrip("/")
         prefix_parts = normalized_prefix.split("/")
@@ -348,9 +382,79 @@ class GitHubGitDataPort:
                 blob_sha = item.get("sha")
                 if not isinstance(blob_sha, str) or not _SHA_RE.fullmatch(blob_sha):
                     raise GitDataError("GitHub returned an invalid memory blob identity")
-                yield full_path
+                blob_size = item.get("size")
+                if blob_size is not None and (
+                    type(blob_size) is not int
+                    or blob_size < 0
+                    or blob_size > MAX_BLOB_BYTES
+                ):
+                    raise GitDataError("GitHub returned an invalid or oversized memory blob size")
+                yield GitBlobEntry(
+                    commit_sha=commit_sha,
+                    path=full_path,
+                    blob_sha=blob_sha,
+                    size=blob_size,
+                    _signature=self._blob_entry_signature(
+                        commit_sha,
+                        full_path,
+                        blob_sha,
+                        blob_size,
+                    ),
+                )
 
             pending.extend(reversed(child_trees))
+
+    def iter_paths(self, commit_sha: str, prefix: str = MEMORY_ROOT) -> Iterator[str]:
+        """Yield regular-file paths below an exact commit without a global path index."""
+        for entry in self.iter_file_entries(commit_sha, prefix):
+            yield entry.path
+
+    def read_blob_entry(self, entry: GitBlobEntry) -> bytes:
+        """Fetch a blob discovered by iter_file_entries without walking its path again.
+
+        The entry's blob SHA is the immutable Git object identity obtained from
+        the exact commit tree. The returned bytes are checked against that Git
+        object SHA and, when present, the tree entry's declared size.
+        """
+        if not isinstance(entry, GitBlobEntry):
+            raise TypeError("entry must be a GitBlobEntry returned by iter_file_entries")
+        if not isinstance(entry.commit_sha, str) or not _SHA_RE.fullmatch(entry.commit_sha):
+            raise ValueError("entry commit SHA is invalid")
+        self._validate_memory_path(entry.path)
+        if not isinstance(entry.blob_sha, str) or not _SHA_RE.fullmatch(entry.blob_sha):
+            raise ValueError("entry blob SHA is invalid")
+        if entry.size is not None and (
+            type(entry.size) is not int or entry.size < 0 or entry.size > MAX_BLOB_BYTES
+        ):
+            raise ValueError("entry blob size is invalid")
+        expected_signature = self._blob_entry_signature(
+            entry.commit_sha,
+            entry.path,
+            entry.blob_sha,
+            entry.size,
+        )
+        if not isinstance(entry._signature, str) or not hmac.compare_digest(
+            entry._signature,
+            expected_signature,
+        ):
+            raise ValueError("blob entry descriptor was not issued by this adapter for these exact fields")
+
+        blob = self._request("GET", f"{self._repo_api}/git/blobs/{entry.blob_sha}")
+        if blob.get("encoding") != "base64" or not isinstance(blob.get("content"), str):
+            raise GitDataError("GitHub blob is not base64 encoded")
+        try:
+            content = base64.b64decode(blob["content"], validate=False)
+        except (ValueError, TypeError):
+            raise GitDataError("GitHub returned an invalid blob payload") from None
+        if len(content) > MAX_BLOB_BYTES:
+            raise GitDataError("memory object exceeds the configured blob size limit")
+        if entry.size is not None and len(content) != entry.size:
+            raise GitDataError("GitHub blob content size differs from its exact-commit tree entry")
+        git_blob_header = f"blob {len(content)}\x00".encode("ascii")
+        actual_blob_sha = hashlib.sha1(git_blob_header + content).hexdigest()
+        if actual_blob_sha != entry.blob_sha:
+            raise GitDataError("GitHub blob content does not match its immutable Git blob SHA")
+        return content
 
 
     def list_paths(self, commit_sha: str, prefix: str = MEMORY_ROOT) -> tuple[str, ...]:
