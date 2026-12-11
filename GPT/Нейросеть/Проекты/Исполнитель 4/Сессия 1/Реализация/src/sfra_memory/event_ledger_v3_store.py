@@ -234,6 +234,16 @@ def _load_v3_writer(store: Any, head: str, catalogue: Mapping[str, Any]) -> Even
     if indexed_tail_sha != event_sha:
         raise MemoryStoreError("candidate v3 EventLedger tail event does not match HEAD")
     try:
+        indexed_predecessor_sha = writer.previous_event_sha256
+    except EventLedgerV3WriterError as exc:
+        raise MemoryStoreError(
+            f"candidate v3 EventLedger predecessor lookup failed: {exc}"
+        ) from None
+    if indexed_predecessor_sha != previous_sha:
+        raise MemoryStoreError(
+            "candidate v3 EventLedger predecessor digest does not match the penultimate ordered index entry"
+        )
+    try:
         writer.verify_event(tail_id, event_sha, event_count)
     except EventLedgerV3WriterError as exc:
         raise MemoryStoreError(f"candidate v3 EventLedger tail index is inconsistent: {exc}") from None
