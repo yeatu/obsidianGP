@@ -142,6 +142,10 @@ class AuditProfile:
         for label, value, minimum, maximum in bounds:
             if type(value) is not int or not minimum <= value <= maximum:
                 raise AuditContractError(f"{label} must be an integer in [{minimum}, {maximum}]")
+        if self.page_size > self.max_items_per_invocation:
+            raise AuditContractError(
+                "page_size cannot exceed max_items_per_invocation"
+            )
 
         _require_identifier(self.auditor_contract, "auditor_contract")
         _require_identifier(self.path_traversal_contract, "path_traversal_contract")
@@ -297,6 +301,8 @@ def build_audit_report(
         raise AuditContractError("completed_phases contains a phase outside the audit profile")
     if tuple(phase for phase in profile.required_phases if phase in completed) != completed:
         raise AuditContractError("completed_phases must follow the audit profile order")
+    if completed != profile.required_phases[: len(completed)]:
+        raise AuditContractError("completed_phases must be a contiguous profile prefix")
 
     if phase_counts is None:
         phase_counts = {}
@@ -447,6 +453,8 @@ def validate_audit_report(report: Mapping[str, Any]) -> None:
         raise AuditContractError("report required phases omit a mandatory audit phase")
     if any(phase not in required for phase in completed):
         raise AuditContractError("report completed phases include a phase outside its profile")
+    if completed != required[: len(completed)]:
+        raise AuditContractError("report completed phases are not a contiguous profile prefix")
     expected_incomplete = tuple(phase for phase in required if phase not in completed)
     expected_not_requested = tuple(
         phase for phase in SUPPORTED_AUDIT_PHASES if phase not in required
