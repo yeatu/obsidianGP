@@ -1903,7 +1903,11 @@ def audit_event_ledger_stream(
         return bootstrap_tree_get_budget
 
     def read_exact_file(pinned_commit: str, path: str) -> bytes | None:
-        if network_backed:
+        # Prefer the budgeted reader whenever the adapter exposes it, even for
+        # local/test adapters that are not marked network-backed. This keeps
+        # bootstrap, B+ node, descriptor and manifest exact-path reads on the
+        # same invocation-owned budget in every adapter mode.
+        if callable(budgeted_exact_read):
             try:
                 return budgeted_exact_read(
                     pinned_commit,
@@ -1914,6 +1918,10 @@ def audit_event_ledger_stream(
                 raise EventLedgerStreamAuditError(
                     f"bounded exact-commit read failed: {exc}"
                 ) from exc
+        if network_backed:
+            raise EventLedgerStreamAuditError(
+                "network-backed EventLedger auditing requires read_file_streaming_with_budget()"
+            )
         if not callable(legacy_exact_reader):
             raise EventLedgerStreamAuditError(
                 "local EventLedger adapter does not expose an exact-commit file reader"
