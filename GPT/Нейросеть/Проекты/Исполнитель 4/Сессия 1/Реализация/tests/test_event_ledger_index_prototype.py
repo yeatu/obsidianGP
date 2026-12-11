@@ -2910,11 +2910,10 @@ def test_streaming_audit_resumes_terminal_event_record_inventory_phase() -> None
     ]
     assert first.audit_report["phase_counters"]["orphan_event_records"] is None
     encoded = first.next_cursor.removeprefix("sfra.memory.audit-resume-cursor.v1:")
-    first_payload = json.loads(
-        base64.urlsafe_b64decode(
-            encoded + ("=" * ((4 - len(encoded) % 4) % 4)
-        ).decode("utf-8")
+    first_raw = base64.urlsafe_b64decode(
+        encoded + ("=" * ((4 - len(encoded) % 4) % 4))
     )
+    first_payload = json.loads(first_raw.decode("utf-8"))
     assert first_payload["phase"] == "orphan_event_records"
     assert first_payload["phase_position"] == 2
     first_event_reads = [
