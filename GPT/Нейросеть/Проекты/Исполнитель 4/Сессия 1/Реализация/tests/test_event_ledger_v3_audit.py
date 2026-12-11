@@ -520,6 +520,8 @@ def test_public_auditor_verifies_v3_chunked_event_and_physical_inventory() -> No
     assert report.payload_chunks_verified == len(chunks)
     assert report.payload_chunk_file_count == len(chunks)
     assert report.orphan_payload_chunk_file_count == 0
+    assert report.payload_location_descriptor_file_count == len(chunks)
+    assert report.orphan_payload_location_descriptor_count == 0
 
 
 def test_public_auditor_rejects_duplicate_v3_chunk_at_unindexed_flat_location() -> None:
@@ -547,6 +549,14 @@ def test_public_auditor_rejects_duplicate_v3_chunk_at_unindexed_flat_location() 
         message="Synthetic duplicate v3 chunk at unindexed flat path",
     )
 
+    reads = []
+    original_read = port.read_file_streaming
+
+    def tracked_read(commit_sha, path):
+        reads.append((commit_sha, path))
+        return original_read(commit_sha, path)
+
+    port.read_file_streaming = tracked_read
     with pytest.raises(EventLedgerStreamAuditError, match="unindexed orphan file"):
         audit_event_ledger_stream(
             port,
@@ -554,6 +564,60 @@ def test_public_auditor_rejects_duplicate_v3_chunk_at_unindexed_flat_location() 
             page_size=1,
             scan_orphan_payload_chunks=True,
         )
+
+    # Event replay reads the referenced sharded path. The physical duplicate at
+    # the unindexed flat location is rejected from the descriptor map before
+    # any second blob hydration for that path.
+    assert (duplicate_commit, flat_path) not in reads
+
+
+def test_public_auditor_rejects_unreferenced_v3_descriptor_object_before_event_replay() -> None:
+    from sfra_memory.event_ledger import audit_event_ledger_stream
+    from sfra_memory.store import MemoryStore
+    from test_store_v3 import _append_args, _candidate_port, _chunked_interaction
+
+    port = _candidate_port()
+    record, chunks = _chunked_interaction()
+    appended = MemoryStore(port).append_record_v3(
+        **_append_args("auditor-v3-unreferenced-location-descriptor", record, chunks)
+    )
+
+    orphan = build_payload_chunk_location_object(
+        "artifacts",
+        content_digest(b"unreferenced synthetic descriptor target"),
+        FLAT_SHA256_V1,
+    )
+    child_commit = port.commit_files(
+        {orphan.path: orphan.raw},
+        expected_head=appended.commit_sha,
+        message="Synthetic unreferenced v3 payload location descriptor",
+    )
+
+    reads = []
+    original_read = port.read_file_streaming
+
+    def tracked_read(commit_sha, path):
+        reads.append((commit_sha, path))
+        return original_read(commit_sha, path)
+
+    port.read_file_streaming = tracked_read
+    with pytest.raises(
+        EventLedgerStreamAuditError,
+        match="unreferenced descriptor object",
+    ):
+        audit_event_ledger_stream(
+            port,
+            child_commit,
+            page_size=1,
+            scan_orphan_payload_chunks=True,
+        )
+
+    assert (child_commit, orphan.path) not in reads
+    assert not any(
+        commit_sha == child_commit and path in chunks
+        for commit_sha, path in reads
+    )
+
 
 def _append_public_v3_chunked_interaction():
     """Persist one synthetic sharded interaction through the public Store API."""
