@@ -496,6 +496,90 @@ def test_public_auditor_replays_v3_chunked_interaction_through_exact_location_ma
     assert expected_descriptor_paths <= actual_exact_reads
     assert all(commit_sha == appended.commit_sha for commit_sha, _path in reads)
 
+def test_public_v3_audit_charges_head_and_root_bootstrap_reads_to_one_shared_budget() -> None:
+    from sfra_memory.event_ledger import EVENT_LEDGER_HEAD_PATH, audit_event_ledger_stream
+
+    port, _record, chunks, result = _append_public_v3_chunked_interaction()
+    observed: list[tuple[int, str]] = []
+    original_read = port.read_file_streaming_with_budget
+
+    class TrackingBudgetPort:
+        def __getattr__(self, name):
+            return getattr(port, name)
+
+        def read_file_streaming_with_budget(
+            self,
+            commit_sha: str,
+            path: str,
+            *,
+            tree_get_budget,
+        ) -> bytes | None:
+            observed.append((id(tree_get_budget), path))
+            return original_read(
+                commit_sha,
+                path,
+                tree_get_budget=tree_get_budget,
+            )
+
+    report = audit_event_ledger_stream(
+        TrackingBudgetPort(),
+        result.commit_sha,
+        page_size=1,
+    )
+
+    head = json.loads(port.read_file_streaming(result.commit_sha, EVENT_LEDGER_HEAD_PATH))
+    assert report.complete is True
+    assert len(observed) > 3
+    assert observed[0][1] == EVENT_LEDGER_HEAD_PATH
+    assert observed[1][1] == head["root_path"]
+    assert len({budget_id for budget_id, _path in observed}) == 1
+    assert any("/payload-chunk-locations/sha256/" in path for _id, path in observed)
+    assert any(path in chunks for _id, path in observed)
+
+
+@pytest.mark.parametrize(
+    "blocked_path_fragment",
+    [
+        "/ledger/v2/index-nodes/",
+        "/payload-chunk-locations/sha256/",
+    ],
+)
+def test_public_v3_audit_normalizes_budget_exhaustion_during_persisted_reads(
+    blocked_path_fragment: str,
+) -> None:
+    from sfra_memory.event_ledger import audit_event_ledger_stream
+    from sfra_memory.github_gitdata import GitDataError
+
+    port, _record, _chunks, result = _append_public_v3_chunked_interaction()
+    original_read = port.read_file_streaming_with_budget
+
+    class BudgetExhaustedPort:
+        def __getattr__(self, name):
+            return getattr(port, name)
+
+        def read_file_streaming_with_budget(
+            self,
+            commit_sha: str,
+            path: str,
+            *,
+            tree_get_budget,
+        ) -> bytes | None:
+            if blocked_path_fragment in path:
+                raise GitDataError("synthetic shared Tree GET budget exhausted")
+            return original_read(
+                commit_sha,
+                path,
+                tree_get_budget=tree_get_budget,
+            )
+
+    with pytest.raises(EventLedgerStreamAuditError):
+        audit_event_ledger_stream(
+            BudgetExhaustedPort(),
+            result.commit_sha,
+            page_size=1,
+        )
+
+
 def test_public_auditor_verifies_v3_chunked_event_and_physical_inventory() -> None:
     from sfra_memory.event_ledger import audit_event_ledger_stream
 
