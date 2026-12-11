@@ -884,6 +884,7 @@ def test_candidate_v2_assignment_rejects_empty_target_type_before_taxonomy(monke
 
 
 def test_candidate_v2_store_append_round_trips_into_reader_facet_query() -> None:
+    from sfra_memory.event_ledger import audit_event_ledger_stream
     from sfra_memory.store import MemoryStore
     from test_store import (
         make_candidate_assignment,
@@ -963,6 +964,29 @@ def test_candidate_v2_store_append_round_trips_into_reader_facet_query() -> None
     assert selected["object_sha256"] == appended_artifact.object_sha256
     assert selected["record"]["artifact_id"] == appended_artifact.logical_id
     assert selected["facet_assignments"] == [assignment]
+
+    # Re-run the public exact-commit Auditor over the same Store snapshot that
+    # the Reader queried. This closes the synthetic Store -> Query -> Auditor
+    # path without relying on the fake port's moving branch head.
+    audited = audit_event_ledger_stream(
+        port,
+        appended_assignment.commit_sha,
+        page_size=1,
+        scan_orphan_event_records=True,
+        scan_orphan_payload_chunks=True,
+        scan_orphan_facet_assignment_references=True,
+        scan_catalogue_objects=True,
+    )
+    assert audited.complete is True
+    assert audited.commit_sha == appended_assignment.commit_sha
+    assert audited.event_count == audited.verified_event_count == 2
+    assert audited.event_record_file_count == 2
+    assert audited.orphan_event_record_count == 0
+    assert audited.orphan_payload_chunk_file_count == 0
+    assert audited.catalogue_object_files_verified == 2
+    assert audited.audit_report is not None
+    assert audited.audit_report["completion_status"] == "complete"
+    assert audited.audit_report["snapshot"]["memory_commit_sha"] == appended_assignment.commit_sha
 
 def test_candidate_v2_store_interaction_transcript_round_trips_from_chunks() -> None:
     from sfra_memory.store import MemoryStore
