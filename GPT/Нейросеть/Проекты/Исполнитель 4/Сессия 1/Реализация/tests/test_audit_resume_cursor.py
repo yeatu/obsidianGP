@@ -229,6 +229,25 @@ def test_event_phase_position_is_an_ordinal_bounded_by_event_count() -> None:
         event_count=24,
     ) == (AuditReplayStep("events", 20),)
 
+    with pytest.raises(AuditResumeCursorError, match="page boundary"):
+        AuditResumeCursor.create(
+            profile,
+            snapshot,
+            event_count=24,
+            phase="events",
+            phase_position=19,
+        )
+
+    # The terminal event count is valid even when the final page is short.
+    terminal = AuditResumeCursor.create(
+        profile,
+        snapshot,
+        event_count=24,
+        phase="events",
+        phase_position=24,
+    )
+    assert terminal.phase_position == 24
+
     with pytest.raises(AuditResumeCursorError, match="phase_position exceeds"):
         AuditResumeCursor.create(
             profile,
