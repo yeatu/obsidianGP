@@ -335,6 +335,81 @@ def test_cursor_accepts_replay_plan_that_fits_work_page_cap() -> None:
 
     assert plan[0] == AuditReplayStep("events", None)
 
+def test_cursor_rejects_later_phase_when_full_event_replay_exceeds_forward_page_cap() -> None:
+    profile = AuditProfile.for_event_ledger_stream(
+        page_size=10,
+        max_pages=2,
+        max_work_pages=3,
+        scan_orphan_event_records=True,
+    )
+    with pytest.raises(
+        AuditResumeCursorError,
+        match="exceeding max_event_pages_per_invocation",
+    ):
+        AuditResumeCursor.create(
+            profile,
+            make_snapshot(),
+            event_count=30,
+            phase="orphan_event_records",
+            phase_position=0,
+        )
+
+
+def test_cursor_accepts_later_phase_at_exact_forward_page_cap_boundary() -> None:
+    profile = AuditProfile.for_event_ledger_stream(
+        page_size=10,
+        max_pages=3,
+        max_work_pages=3,
+        scan_orphan_event_records=True,
+    )
+    snapshot = make_snapshot()
+    cursor = AuditResumeCursor.create(
+        profile,
+        snapshot,
+        event_count=30,
+        phase="orphan_event_records",
+        phase_position=0,
+    )
+
+    plan = build_audit_replay_plan(
+        profile,
+        cursor,
+        snapshot=snapshot,
+        event_count=30,
+    )
+
+    assert plan[0] == AuditReplayStep("events", None)
+
+
+def test_event_phase_cursor_prefix_respects_forward_page_cap() -> None:
+    profile = AuditProfile.for_event_ledger_stream(
+        page_size=10,
+        max_pages=2,
+        max_work_pages=3,
+    )
+    snapshot = make_snapshot()
+    accepted = AuditResumeCursor.create(
+        profile,
+        snapshot,
+        event_count=30,
+        phase="events",
+        phase_position=20,
+    )
+    assert accepted.phase_position == 20
+
+    with pytest.raises(
+        AuditResumeCursorError,
+        match="exceeding max_event_pages_per_invocation",
+    ):
+        AuditResumeCursor.create(
+            profile,
+            snapshot,
+            event_count=30,
+            phase="events",
+            phase_position=30,
+        )
+
+
 @pytest.mark.parametrize(
     "phase",
     ["catalogue_objects", "historical_node_reachability", "complete", "Events"],
