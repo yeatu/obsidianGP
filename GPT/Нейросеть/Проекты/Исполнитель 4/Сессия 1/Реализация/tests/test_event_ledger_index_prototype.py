@@ -3626,13 +3626,11 @@ def test_streaming_audit_uses_exact_commit_blob_entries_for_chunk_inventory() ->
         (exact_head, "memory/v1/interactions/chunks/"),
         (exact_head, "memory/v1/artifacts/chunks/"),
     ]
-    assert port.blob_entry_reads == [
-        (exact_head, flat_path),
-        (exact_head, orphan_path),
-    ]
-    # The event pass reads its referenced flat chunk once. The inventory pass
-    # reads both entries by immutable Git blob descriptor, not by re-resolving
-    # either path through the Git tree.
+    # The event pass reads its referenced flat chunk once. Inventory verifies
+    # its location-map membership before hydrating: the indexed flat chunk is
+    # read through its immutable blob entry, while the unindexed artifact path
+    # is classified as an orphan without a blob GET.
+    assert port.blob_entry_reads == [(exact_head, flat_path)]
     assert port.read_calls.count((exact_head, flat_path)) == 1
     assert (exact_head, orphan_path) not in port.read_calls
     assert port.path_scan_calls == []
@@ -3668,8 +3666,9 @@ def test_streaming_audit_enforces_per_shard_limit_before_excess_blob_read(monkey
             scan_orphan_payload_chunks=True,
         )
 
-    # One valid file in this shard was read. The second was rejected after its
-    # path had been classified/count-incremented, before the blob was fetched.
-    assert (port.head, first_path) in port.read_calls
+    # These two synthetic physical files have no payload-map membership,
+    # so neither is hydrated. The second path exceeds the shard counter and
+    # aborts the scan before any blob fetch can occur.
+    assert (port.head, first_path) not in port.read_calls
     assert (port.head, second_path) not in port.read_calls
 
