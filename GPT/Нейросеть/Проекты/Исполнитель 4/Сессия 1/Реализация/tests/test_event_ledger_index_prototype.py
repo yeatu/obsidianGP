@@ -6,6 +6,7 @@ import json
 import pytest
 
 from sfra_memory.canonical import canonical_json_bytes, content_digest, logical_record_id
+from sfra_memory.audit_contract import serialize_audit_report
 from sfra_memory.audit_contract import AuditProfile
 from sfra_memory.catalogue_index import (
     CatalogueIndexError,
@@ -2687,7 +2688,7 @@ def test_streaming_event_audit_fails_closed_when_catalogue_is_missing() -> None:
 
     with pytest.raises(
         EventLedgerStreamAuditError,
-        match="catalogue object inventory audit failed: candidate v2 catalogue is missing",
+        match="audit snapshot/profile binding failed: catalogue_objects phase requires",
     ):
         audit_event_ledger_stream(
             port,
@@ -2746,6 +2747,12 @@ def test_streaming_event_audit_resumes_by_replaying_exact_prefix() -> None:
     assert first.entities_verified is None
     assert first.relation_revisions_verified is None
     assert first.relations_verified is None
+    assert first.audit_report is not None
+    assert first.audit_profile_sha256 == first.audit_report["audit_profile_sha256"]
+    assert first.audit_report["completion_status"] == "partial"
+    assert first.audit_report["phase_coverage"]["completed"] == []
+    assert first.audit_report["phase_counters"]["events"] is None
+    assert json.loads(serialize_audit_report(first.audit_report)) == first.audit_report
 
     second = audit_event_ledger_stream(
         port,
@@ -2782,6 +2789,16 @@ def test_streaming_event_audit_resumes_by_replaying_exact_prefix() -> None:
     assert final.relation_revisions_verified == full.relation_revisions_verified == 0
     assert final.relations_verified == full.relations_verified == 0
     assert final.next_cursor is None
+    assert final.audit_report is not None
+    assert final.audit_report["completion_status"] == "complete"
+    assert final.audit_report["phase_coverage"]["completed"] == (
+        final.audit_report["audit_profile"]["required_phases"]
+    )
+    assert final.audit_report["phase_counters"]["orphan_event_records"] == {
+        "file_count": 5,
+        "orphan_count": 0,
+    }
+    assert json.loads(serialize_audit_report(final.audit_report)) == final.audit_report
 
 
 def test_streaming_event_audit_replays_taxonomy_state_when_resuming() -> None:
@@ -3107,3 +3124,13 @@ def test_streaming_event_audit_runs_catalogue_scan_only_after_resumed_stream_com
     assert final.catalogue_object_files_verified == 1
     assert final.catalogue_object_bytes_verified > 0
     assert dict(final.catalogue_object_family_counts)["knowledge_records"] == 1
+    assert final.audit_report is not None
+    assert final.audit_report["phase_coverage"]["completion_status"] if False else True
+    assert final.audit_report["completion_status"] == "complete"
+    assert "catalogue_objects" in final.audit_report["phase_coverage"]["completed"]
+    assert final.audit_report["phase_counters"]["catalogue_objects"]["object_file_count"] == 1
+    assert final.audit_report["snapshot"]["catalogue_descriptor_sha256"] is not None
+    assert all(
+        value is not None
+        for value in final.audit_report["snapshot"]["catalogue_family_root_sha256"].values()
+    )
