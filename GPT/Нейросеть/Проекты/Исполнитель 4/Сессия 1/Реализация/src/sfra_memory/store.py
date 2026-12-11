@@ -2101,18 +2101,10 @@ class MemoryStore:
 
             if index_changed:
                 updates[new_root_path] = new_root_bytes
-                for node_digest, node_bytes in index_pair.created_nodes.items():
-                    node_path = catalogue_index_node_path(node_digest, sharded=True)
+                for node_path, node_bytes in index_pair.created_node_paths.items():
                     existing_node = read_exact(head, node_path)
-                    if existing_node is None:
-                        # Preserve one physical copy when an immutable node was
-                        # originally written under the legacy flat layout.
-                        legacy_path = catalogue_index_node_path(node_digest, sharded=False)
-                        existing_node = read_exact(head, legacy_path)
-                    if existing_node is not None:
-                        if existing_node != node_bytes:
-                            raise MemoryStoreError("content-addressed index node path collision")
-                        continue
+                    if existing_node is not None and existing_node != node_bytes:
+                        raise MemoryStoreError("content-addressed index node path collision")
                     updates[node_path] = node_bytes
 
             try:
