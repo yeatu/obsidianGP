@@ -8,7 +8,7 @@ from sfra_memory.event_ledger_payload_contract import (
     EVENT_LEDGER_V3_FORMAT,
     PAYLOAD_CHUNK_DIGEST_VALUE_V1,
     PAYLOAD_CHUNK_KEY_V1,
-    PAYLOAD_CHUNK_LOCATION_VALUE_V1,
+    PAYLOAD_CHUNK_LOCATION_REF_VALUE_V1,
     PayloadChunkRootContractError,
     parse_payload_chunk_root_value_contract,
     payload_chunk_root_contract_fields,
@@ -50,7 +50,7 @@ def test_v3_root_requires_an_explicit_location_value_contract() -> None:
 
     assert contract.schema_version == 3
     assert contract.key_format == PAYLOAD_CHUNK_KEY_V1
-    assert contract.value_format == PAYLOAD_CHUNK_LOCATION_VALUE_V1
+    assert contract.value_format == PAYLOAD_CHUNK_LOCATION_REF_VALUE_V1
     assert contract.uses_exact_locations is True
 
 
@@ -63,7 +63,7 @@ def test_v2_builder_never_emits_a_location_value_marker() -> None:
 def test_v3_builder_emits_the_required_location_value_marker() -> None:
     assert payload_chunk_root_contract_fields(3) == {
         "payload_chunk_key": PAYLOAD_CHUNK_KEY_V1,
-        "payload_chunk_value": PAYLOAD_CHUNK_LOCATION_VALUE_V1,
+        "payload_chunk_value": PAYLOAD_CHUNK_LOCATION_REF_VALUE_V1,
     }
 
 
@@ -81,7 +81,7 @@ def test_contract_builder_rejects_unrecognized_root_versions() -> None:
 def test_v2_root_cannot_be_reinterpreted_by_adding_a_location_marker() -> None:
     with pytest.raises(PayloadChunkRootContractError, match="digest-only"):
         parse_payload_chunk_root_value_contract(
-            descriptor(2, payload_chunk_value=PAYLOAD_CHUNK_LOCATION_VALUE_V1)
+            descriptor(2, payload_chunk_value=PAYLOAD_CHUNK_LOCATION_REF_VALUE_V1)
         )
 
 
@@ -187,6 +187,12 @@ def test_contract_rejects_duplicate_keys_and_noncanonical_json() -> None:
 def test_contract_rejects_non_object_invalid_and_non_bytes_descriptors(raw) -> None:
     with pytest.raises(PayloadChunkRootContractError):
         parse_payload_chunk_root_value_contract(raw)
+
+
+def test_contract_rejects_excessive_json_nesting() -> None:
+    nested = b'{"nested":' + b"[" * 1200 + b"0" + b"]" * 1200 + b"}"
+    with pytest.raises(PayloadChunkRootContractError, match="unambiguous"):
+        parse_payload_chunk_root_value_contract(nested)
 
 
 def test_contract_rejects_oversized_root_descriptor() -> None:
