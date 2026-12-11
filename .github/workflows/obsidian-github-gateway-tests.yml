@@ -1,0 +1,38 @@
+name: obsidianGP GitHub Gateway Phase 1 tests
+
+on:
+  pull_request:
+    branches:
+      - main
+    paths:
+      - "GPT/Нейросеть/Проекты/Координатор 1/GitHub Gateway/**"
+      - ".github/workflows/obsidian-github-gateway-tests.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  gateway-core:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            GPT/Нейросеть/Проекты/Координатор 1/GitHub Gateway
+          sparse-checkout-cone-mode: true
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: "GPT/Нейросеть/Проекты/Координатор 1/GitHub Gateway/pyproject.toml"
+      - name: Install Gateway package
+        run: |
+          GATEWAY_DIR="GPT/Нейросеть/Проекты/Координатор 1/GitHub Gateway"
+          python -m pip install --upgrade pip
+          python -m pip install -e "$GATEWAY_DIR[test]"
+      - name: Run fake-transport and concurrency tests
+        run: |
+          GATEWAY_DIR="GPT/Нейросеть/Проекты/Координатор 1/GitHub Gateway"
+          python -m pytest -q "$GATEWAY_DIR/tests"

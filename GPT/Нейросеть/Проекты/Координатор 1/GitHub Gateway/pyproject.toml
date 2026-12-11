@@ -1,0 +1,25 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "obsidiangp-github-gateway"
+version = "0.1.0"
+description = "Read-only SQLite single-flight GitHub API Gateway for obsidianGP"
+requires-python = ">=3.11"
+dependencies = [
+  "mcp==2.3.0",
+]
+
+[project.optional-dependencies]
+test = ["pytest>=8.0,<10.0"]
+
+[project.scripts]
+obsidiangp-github-gateway = "obsidian_github_gateway.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra"
