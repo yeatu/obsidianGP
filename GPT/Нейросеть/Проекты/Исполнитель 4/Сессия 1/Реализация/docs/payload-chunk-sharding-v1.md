@@ -49,18 +49,30 @@ This is a physical-layout version only. It does not change record IDs, event IDs
 
 The auditor must never call a recursive whole-memory path listing or construct a global chunk-path/digest set.
 
-For the proposed two-level scheme:
+The current GitHubGitDataPort already provides the required traversal primitive:
 
-1. Enumerate the 256 first-level shard prefixes under the exact namespace and exact commit.
-2. For each prefix, stream only that shard subtree using the port's exact-commit path iterator.
-3. Enforce a strict per-shard entry bound before retaining any results. The configured bound must be lower than the provider's hard response/tree limit and must be covered by a synthetic boundary test.
-4. For every file, validate its exact canonical path, read bytes at the pinned commit, verify size and digest, derive the namespace+digest index key, and perform a bounded point lookup.
-5. Count indexed and unindexed files. Compare streamed file count with the fourth-root count after the scan. Missing indexed files and unindexed physical files both fail the audit.
-6. Clear B+ node caches at bounded intervals, as the existing streaming audit does.
+- iter_paths(commit_sha, prefix) resolves the exact prefix one directory at a time, then walks child trees depth-first using non-recursive Git Trees API reads.
+- It yields regular-file paths incrementally. It does not build a global path dictionary or impose a total file-count ceiling.
+- Each individual directory response is bounded by MAX_TREE_ENTRIES = 250,000 direct entries and MAX_RESPONSE_BYTES = 16 MiB.
+- The traversal frontier is bounded by MAX_PENDING_TREE_NODES = 8,192. Oversized, truncated or malformed directory responses fail closed.
+- Only small direct-tree responses are cached, under the adapter's bounded cache budget.
 
-The first-level shard is the scan unit because its subtree contains all second-level prefixes below it. If a shard exceeds the configured cap, the audit must fail closed with a specific capacity error. It must not fall back to a global tree index.
+For the proposed two-level scheme, the auditor can call iter_paths once per namespace at the exact prefix:
 
-The selected depth is a versioned capacity choice, not an assumption that hashing makes the problem disappear. Before increasing the supported corpus ceiling, define a new path-scheme version with a deeper scan partition and prove its worst-case per-scan entries, API request count, and failure behavior.
+    memory/v1/interactions/chunks/sha256/
+    memory/v1/artifacts/chunks/sha256/
+
+The iterator walks the 256 first-level directories, their 256 second-level directories, and the digest files below them. Each leaf directory contains only digests sharing the first four hex characters. The audit then:
+
+1. Validates each yielded path against the canonical digest-derived path and expected namespace.
+2. Reads the bytes at the pinned commit and verifies the declared size and SHA-256.
+3. Derives the namespace+digest index key and performs a bounded fourth-root point lookup.
+4. Counts indexed and unindexed files. After the stream ends, compares the physical file count with the fourth-root count. Missing indexed files and unindexed physical files both fail the audit.
+5. Clears B+ node caches at bounded intervals, as the existing streaming audit does.
+
+The path layout bounds direct directory responses rather than imposing a cap on the total number of chunks in a namespace. Hash distribution is not treated as a proof: any individual directory that exceeds the configured direct-entry, response-byte or traversal-frontier bound fails closed. The auditor must not fall back to a global tree index.
+
+The selected depth is a versioned capacity choice, not an assumption that hashing makes the problem disappear. Before increasing the supported corpus ceiling, define a new path-scheme version with a deeper scan partition and prove its worst-case per-directory entries, API request count, response bytes, and failure behavior.
 
 ## Append and recovery semantics
 
@@ -90,4 +102,4 @@ This proposal is candidate-only. Existing v1 flat chunk paths remain unchanged a
 
 ## Open design gate
 
-The two-level prefix scheme is a concrete candidate, not a claim of unlimited capacity. Before accepting it, measure the actual iter_paths() request/response behavior against the GitHub Git-data adapter and select a per-shard bound with margin. If the adapter cannot enumerate a shard without materializing an oversized recursive tree response, the adapter contract must be extended to stream bounded directory pages before this path scheme can be accepted.
+The two-level prefix scheme is a concrete candidate, not a claim of unlimited capacity. The current adapter source already implements depth-first bounded subtree enumeration with the limits recorded above. Acceptance still requires synthetic integration tests that exercise direct-directory entry limits, response-byte limits, pending-frontier limits, and exact-commit orphan reconciliation against the actual GitHubGitDataPort fake transport. If those tests expose a limit, the path scheme or iterator contract must be revised before acceptance.
