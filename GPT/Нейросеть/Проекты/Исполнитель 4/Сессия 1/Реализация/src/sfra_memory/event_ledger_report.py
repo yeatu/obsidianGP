@@ -351,20 +351,26 @@ def build_event_ledger_audit_report(
     if not isinstance(profile, AuditProfile):
         raise EventLedgerAuditReportError("profile must be an AuditProfile")
 
-    complete = getattr(result, "complete", True)
-    if type(complete) is not bool or not complete:
+    complete = getattr(result, "complete", _MISSING)
+    if complete is not True:
         raise EventLedgerAuditReportError(
-            "partial EventLedger results cannot be serialized as a complete audit report"
+            "partial EventLedger results or results without explicit complete=True "
+            "cannot be serialized as a complete audit report"
         )
-    if getattr(result, "next_cursor", None) is not None:
+    next_cursor = getattr(result, "next_cursor", _MISSING)
+    if next_cursor is not None:
         raise EventLedgerAuditReportError(
-            "EventLedger result still has a continuation cursor"
+            "EventLedger result must explicitly attest next_cursor=None"
         )
 
     profile_digest = getattr(result, "audit_profile_sha256", _MISSING)
-    if profile_digest is not _MISSING and profile_digest != profile.sha256:
+    if (
+        not isinstance(profile_digest, str)
+        or not SHA256_REF_RE.fullmatch(profile_digest)
+        or profile_digest != profile.sha256
+    ):
         raise EventLedgerAuditReportError(
-            "EventLedger result audit profile digest does not match the supplied profile"
+            "EventLedger result audit profile digest is missing, invalid or does not match the supplied profile"
         )
     if profile.auditor_contract != _EVENT_LEDGER_AUDITOR_CONTRACT:
         raise EventLedgerAuditReportError(
@@ -375,10 +381,10 @@ def build_event_ledger_audit_report(
     if not isinstance(commit_sha, str) or not GIT_SHA_RE.fullmatch(commit_sha):
         raise EventLedgerAuditReportError("EventLedger result commit_sha is invalid")
     event_count = _required_count(result, "event_count")
-    verified_event_count = getattr(result, "verified_event_count", event_count)
+    verified_event_count = getattr(result, "verified_event_count", _MISSING)
     if type(verified_event_count) is not int or verified_event_count != event_count:
         raise EventLedgerAuditReportError(
-            "completed EventLedger result verified_event_count differs from event_count"
+            "completed EventLedger result must explicitly provide verified_event_count equal to event_count"
         )
 
     head_bytes = _read_exact(port, commit_sha, EVENT_LEDGER_HEAD_PATH)
