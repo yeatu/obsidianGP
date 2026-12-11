@@ -593,6 +593,111 @@ def test_budgeted_exact_path_read_counts_tree_gets_separately_from_blob_get(monk
     assert budget.used == 8
 
 
+def test_payload_manifest_exact_path_children_share_parent_but_keep_namespace_ceilings(monkeypatch) -> None:
+    interaction_payload = b"synthetic interaction chunk"
+    artifact_payload = b"synthetic artifact chunk"
+    interaction_digest = "sha256:" + hashlib.sha256(interaction_payload).hexdigest()
+    artifact_digest = "sha256:" + hashlib.sha256(artifact_payload).hexdigest()
+    interaction_path = payload_chunk_path(
+        "interactions",
+        interaction_digest,
+        SHA256_PREFIX_2_V1,
+    )
+    artifact_path = payload_chunk_path(
+        "artifacts",
+        artifact_digest,
+        SHA256_PREFIX_2_V1,
+    )
+    fake = ShardedChunkGitHub(
+        {
+            interaction_path: interaction_payload,
+            artifact_path: artifact_payload,
+        }
+    )
+    monkeypatch.setattr("sfra_memory.github_gitdata.urlopen", fake.urlopen)
+    port = GitHubGitDataPort(
+        REPOSITORY,
+        "synthetic-token",
+        api_url="https://api.github.com",
+        timeout=1.0,
+    )
+    invocation_budget = GitTreeRequestBudget(
+        4096,
+        purpose="synthetic whole-audit budget",
+    )
+    interaction_budget = invocation_budget.child(
+        MAX_PAYLOAD_CHUNK_NAMESPACE_TREE_GETS,
+        purpose="interactions payload manifest/descriptor exact-path reads",
+    )
+    artifact_budget = invocation_budget.child(
+        MAX_PAYLOAD_CHUNK_NAMESPACE_TREE_GETS,
+        purpose="artifacts payload manifest/descriptor exact-path reads",
+    )
+
+    def clear_tree_cache() -> None:
+        port._tree_entry_cache.clear()
+        port._tree_entry_cache_bytes = 0
+
+    # Each cold exact path needs seven non-recursive Tree GETs. Thirty-seven
+    # successful interactions consume 259; the next lookup is stopped at
+    # attempt 263 before its blob GET. The sibling artifact namespace has its
+    # own child ceiling and continues to work against the same parent budget.
+    for _ in range(MAX_PAYLOAD_CHUNK_NAMESPACE_TREE_GETS // 7):
+        clear_tree_cache()
+        assert port.read_file_streaming_with_budget(
+            COMMIT_SHA,
+            interaction_path,
+            tree_get_budget=interaction_budget,
+        ) == interaction_payload
+
+    assert interaction_budget.used == 259
+    clear_tree_cache()
+    with pytest.raises(
+        GitDataError,
+        match="interactions payload manifest/descriptor exact-path reads exceeded its 262-request",
+    ):
+        port.read_file_streaming_with_budget(
+            COMMIT_SHA,
+            interaction_path,
+            tree_get_budget=interaction_budget,
+        )
+
+    interaction_tree_gets = [
+        call for call in fake.calls
+        if call[0] == "GET" and "/git/trees/" in call[1]
+    ]
+    interaction_blob_gets = [
+        call for call in fake.calls
+        if call[0] == "GET" and "/git/blobs/" in call[1]
+    ]
+    assert len(interaction_tree_gets) == 262
+    assert len(interaction_blob_gets) == 37
+    assert interaction_budget.used == invocation_budget.used == 262
+
+    clear_tree_cache()
+    assert port.read_file_streaming_with_budget(
+        COMMIT_SHA,
+        artifact_path,
+        tree_get_budget=artifact_budget,
+    ) == artifact_payload
+
+    all_tree_gets = [
+        call for call in fake.calls
+        if call[0] == "GET" and "/git/trees/" in call[1]
+    ]
+    all_blob_gets = [
+        call for call in fake.calls
+        if call[0] == "GET" and "/git/blobs/" in call[1]
+    ]
+    assert artifact_budget.used == 7
+    assert invocation_budget.used == 269
+    assert interaction_budget.parent is invocation_budget
+    assert artifact_budget.parent is invocation_budget
+    assert interaction_budget is not artifact_budget
+    assert len(all_tree_gets) == 269
+    assert len(all_blob_gets) == 38
+
+
 def test_budgeted_exact_path_read_rejects_over_budget_before_blob_get(monkeypatch) -> None:
     path = "memory/v1/ledger/v3/payload-chunk-locations/sha256/cd/" + "2" * 62 + ".json"
     payload = b"synthetic descriptor bytes"
