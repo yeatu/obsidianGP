@@ -5916,3 +5916,37 @@ def test_chunked_interaction_transcript_stream_rejects_invalid_utf8() -> None:
     with pytest.raises(EventLedgerStreamAuditError):
         verifier.feed(b'[{"content":"\xff"}]')
         verifier.finish()
+
+
+def test_chunked_interaction_transcript_parser_decodes_each_entry_only_once() -> None:
+    class CountingDecoder:
+        def __init__(self) -> None:
+            self._decoder = json.JSONDecoder()
+            self.calls = 0
+            self.input_characters = 0
+
+        def raw_decode(self, value: str, idx: int = 0):
+            self.calls += 1
+            self.input_characters += len(value) - idx
+            return self._decoder.raw_decode(value, idx)
+
+    entry = {
+        "content": "x" * (1024 * 1024),
+        "entry_id": "one-large-entry",
+    }
+    raw = canonical_json_bytes([entry])
+    object_bytes = canonical_json_bytes(entry)
+    verifier = event_ledger_module._CanonicalJsonObjectArrayStream()
+    decoder = CountingDecoder()
+    verifier._json_decoder = decoder
+
+    for offset in range(0, len(raw), 4_096):
+        verifier.feed(raw[offset:offset + 4_096])
+    verifier.finish()
+
+    # One large object fragmented into many chunks must be parsed once, not
+    # reparsed from byte zero after every incomplete chunk.
+    assert decoder.calls == 1
+    assert decoder.input_characters == len(object_bytes)
+    assert verifier._buffer == bytearray()
+
