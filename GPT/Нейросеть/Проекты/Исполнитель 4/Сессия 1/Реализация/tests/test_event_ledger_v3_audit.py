@@ -735,3 +735,55 @@ def test_public_auditor_rejects_corrupt_v3_descriptor_before_chunk_bytes() -> No
         for commit_sha, path in reads
     )
 
+def test_public_auditor_reuses_one_tree_get_budget_for_all_v3_descriptor_reads() -> None:
+    from sfra_memory.event_ledger import audit_event_ledger_stream
+    from sfra_memory.store import MemoryStore
+    from test_store_v3 import _append_args, _candidate_port, _chunked_interaction
+
+    port = _candidate_port()
+    record, chunks = _chunked_interaction(path_scheme=SHA256_PREFIX_2_V1)
+    appended = MemoryStore(port).append_record_v3(
+        **_append_args("auditor-v3-shared-descriptor-tree-budget", record, chunks)
+    )
+    budget = object()
+    budgeted_reads: list[tuple[str, str, object]] = []
+    original_read = port.read_file_streaming
+
+    def tracked_read(
+        commit_sha: str,
+        path: str,
+        *,
+        tree_get_budget=None,
+    ) -> bytes | None:
+        if tree_get_budget is not None:
+            budgeted_reads.append((commit_sha, path, tree_get_budget))
+        return original_read(commit_sha, path)
+
+    port.read_file_streaming = tracked_read
+    port.new_payload_location_descriptor_tree_get_budget = lambda: budget
+
+    report = audit_event_ledger_stream(
+        port,
+        appended.commit_sha,
+        page_size=1,
+        scan_orphan_payload_chunks=True,
+    )
+
+    expected_descriptor_paths = {
+        path
+        for path in port.snapshots[appended.commit_sha]
+        if "/payload-chunk-locations/sha256/" in path
+    }
+    assert report.complete is True
+    assert report.payload_chunk_file_count == len(chunks)
+    assert len(expected_descriptor_paths) == len(chunks)
+    assert {
+        path for commit_sha, path, observed_budget in budgeted_reads
+        if commit_sha == appended.commit_sha and observed_budget is budget
+    } == expected_descriptor_paths
+    assert len(budgeted_reads) >= 2 * len(expected_descriptor_paths)
+    assert all(
+        commit_sha == appended.commit_sha and observed_budget is budget
+        for commit_sha, _path, observed_budget in budgeted_reads
+    )
+
