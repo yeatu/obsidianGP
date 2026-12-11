@@ -362,8 +362,9 @@ def test_bulk_load_keeps_only_nodes_reachable_from_root() -> None:
             "ordered",
             entries,
             leaf_capacity=leaf_capacity,
-            fanout=2,
+            fanout=3,
         )
+        tree.validate()
         reachable = tree.reachable_node_hashes()
         assert set(tree.nodes) == reachable
         assert set(tree.refs) == reachable
