@@ -3141,6 +3141,13 @@ def audit_event_ledger_stream(
                 "catalogue taxonomy pointer does not match the final taxonomy event state"
             )
 
+    try:
+        entity_registry_summary = entity_registry_audit.validate()
+    except EntityRegistryStreamAuditError as exc:
+        raise EventLedgerStreamAuditError(
+            f"candidate Entity Registry revision/endpoint audit failed: {exc}"
+        ) from exc
+
     taxonomy_snapshot_file_count: int | None = None
     orphan_taxonomy_snapshot_count: int | None = None
     if scan_orphan_taxonomy_snapshots:
@@ -3348,13 +3355,6 @@ def audit_event_ledger_stream(
             raise EventLedgerStreamAuditError(
                 f"facet-assignment reference directory contains {orphan_facet_assignment_reference_count} orphan file(s)"
             )
-
-    try:
-        entity_registry_summary = entity_registry_audit.validate()
-    except EntityRegistryStreamAuditError as exc:
-        raise EventLedgerStreamAuditError(
-            f"candidate Entity Registry revision/endpoint audit failed: {exc}"
-        ) from exc
 
     event_record_file_count: int | None = None
     orphan_event_record_count: int | None = None
