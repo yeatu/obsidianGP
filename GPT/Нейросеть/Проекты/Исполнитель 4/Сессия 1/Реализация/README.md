@@ -193,7 +193,7 @@ GITHUB_TOKEN=... python -m sfra_memory.cli audit-historical-index \
 
 The command requires an explicit commit SHA and is read-only. It validates each retained root and recursively verifies its referenced nodes, including the v3 location-reference fourth root, then reconciles the union of reachable node identities with the physical node files to detect missing, corrupt and orphan nodes. Temporary SQLite tables keep repository-wide reachability bookkeeping off the Python heap; exact Git blob entries are used when the adapter supports them. Resource ceilings are enforced by the audit implementation.
 
-“Retained” has a precise snapshot-local meaning: every canonical root descriptor physically present in the audited commit under the recognized root namespaces is treated as a retained root. This check does not claim to authenticate or enumerate the full Git commit ancestry. It does not read the live `sfra-memory` branch head unless that exact SHA is explicitly supplied.
+“Retained” has a precise snapshot-local meaning: every canonical root descriptor physically present in the audited commit under the recognized root namespaces is treated as a retained root. This check does not claim to authenticate or enumerate the full Git commit ancestry, and the CLI does not verify that the supplied SHA belongs to a particular branch. Callers must supply an explicitly approved candidate/source commit from `main`. Do not supply a commit from the authoritative `sfra-memory` branch unless the owner separately authorizes that exact read. The command never resolves a branch head on its own.
 
 ## Run tests
 
