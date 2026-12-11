@@ -133,11 +133,23 @@ class MemoryReader:
         records may not silently fall back when its EventLedger HEAD is absent.
         """
         snapshot = self._snapshot_meta.get(commit_sha)
-        # The payload map is a candidate-v2/v3 contract. Unclassified direct
-        # helper calls and validated legacy-v1 snapshots retain their historic
-        # exact-path hydration without probing for a candidate EventLedger.
-        if snapshot is None or snapshot[0] != "sfra.memory.catalogue.v2":
+        if snapshot is None:
+            # Snapshot metadata is an LRU optimization, not an integrity input.
+            # Reclassify an evicted in-flight commit from its catalogue at the
+            # same immutable SHA before allowing any legacy path-only fallback.
+            _exact_head, catalogue = self._snapshot(commit_sha, allow_v2=True)
+            catalogue_format = catalogue.get("format")
+            generation = catalogue.get("generation", 0)
+            if type(generation) is not int or generation < 0:
+                generation = 0
+            snapshot = (str(catalogue_format), generation)
+
+        if snapshot[0] == "sfra.memory.catalogue.v1":
             return None
+        if snapshot[0] != "sfra.memory.catalogue.v2":
+            raise MemoryReadError(
+                "memory catalogue format/version is unsupported for payload hydration"
+            )
 
         head_bytes = self._read_exact_file(commit_sha, EVENT_LEDGER_HEAD_PATH)
         if head_bytes is None:
