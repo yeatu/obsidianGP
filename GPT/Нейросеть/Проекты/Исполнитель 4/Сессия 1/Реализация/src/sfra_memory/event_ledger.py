@@ -3130,6 +3130,21 @@ def audit_event_ledger_stream(
     if timeline_taxonomy is not None:
         if catalogue is None:
             raise EventLedgerStreamAuditError(
+                "candidate v2 catalogue is missing or oversized for taxonomy chronology"
+            )
+        taxonomy_ref = catalogue.get("taxonomy")
+        if (
+            not isinstance(taxonomy_ref, Mapping)
+            or taxonomy_ref.get("taxonomy_id") != timeline_taxonomy.get("taxonomy_id")
+            or taxonomy_ref.get("version") != timeline_taxonomy.get("version")
+            or taxonomy_ref.get("status") != timeline_taxonomy.get("status")
+            or taxonomy_ref.get("path") != timeline_taxonomy_path
+            or taxonomy_ref.get("sha256") != timeline_taxonomy_digest
+        ):
+            raise EventLedgerStreamAuditError(
+                "catalogue taxonomy pointer does not match the final taxonomy event state"
+            )
+
     try:
         entity_registry_summary = entity_registry_audit.validate()
     except EntityRegistryStreamAuditError as exc:
