@@ -200,7 +200,7 @@ The candidate `audit-event-ledger` command exposes two distinct untrusted replay
 - `--resume-cursor` continues the event-page prefix.
 - `--phase-resume-cursor` continues one terminal inventory phase after the full exact-commit EventLedger replay.
 
-Do not pass both cursor options together. Phase continuation requires a finite `--max-work-pages` and a positive `--max-phase-items-per-invocation`. Exactly one terminal phase may be selected per run: `--scan-orphan-event-records`, `--scan-orphan-taxonomy-snapshots`, or `--scan-orphan-facet-assignment-references`. Payload-chunk and catalogue-object inventories remain all-or-fail.
+Do not pass both cursor options together. Phase continuation requires a finite `--max-work-pages` and a positive `--max-phase-items-per-invocation`. Exactly one terminal phase may be selected per run: `--scan-orphan-event-records`, `--scan-orphan-taxonomy-snapshots`, `--scan-orphan-facet-assignment-references`, or `--scan-catalogue-objects`. Payload-chunk inventory remains all-or-fail. Catalogue-object continuation replays every previously verified object from the same exact commit, validates that prefix again, and leaves the catalogue-object phase counters unset until the full inventory is reconciled.
 
 Example for the assignment-reference inventory:
 
