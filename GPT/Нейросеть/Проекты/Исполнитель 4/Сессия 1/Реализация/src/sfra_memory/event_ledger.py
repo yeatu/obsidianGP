@@ -1797,6 +1797,17 @@ def audit_event_ledger_stream(
 
     clear_audit_index_caches()
 
+    inventory_items_scanned = 0
+
+    def consume_inventory_item(phase: str) -> None:
+        nonlocal inventory_items_scanned
+        if inventory_items_scanned >= max_items_per_invocation:
+            raise EventLedgerStreamAuditError(
+                "event-ledger inventory item budget "
+                f"{max_items_per_invocation} exceeded during {phase}"
+            )
+        inventory_items_scanned += 1
+
     payload_chunk_descriptor_file_count: int | None = None
     orphan_payload_chunk_descriptor_count: int | None = None
 
@@ -3237,17 +3248,6 @@ def audit_event_ledger_stream(
                 "catalogue taxonomy pointer does not match the final taxonomy event state"
             )
 
-    inventory_items_scanned = 0
-
-    def consume_inventory_item(phase: str) -> None:
-        nonlocal inventory_items_scanned
-        if inventory_items_scanned >= max_items_per_invocation:
-            raise EventLedgerStreamAuditError(
-                "event-ledger inventory item budget "
-                f"{max_items_per_invocation} exceeded during {phase}"
-            )
-        inventory_items_scanned += 1
-
     taxonomy_snapshot_file_count: int | None = None
     orphan_taxonomy_snapshot_count: int | None = None
     if scan_orphan_taxonomy_snapshots:
@@ -3662,6 +3662,8 @@ def audit_event_ledger_stream(
         phase_counts["orphan_payload_chunks"] = {
             "file_count": payload_chunk_file_count or 0,
             "orphan_count": orphan_payload_chunk_file_count or 0,
+            "descriptor_file_count": payload_chunk_descriptor_file_count or 0,
+            "descriptor_orphan_count": orphan_payload_chunk_descriptor_count or 0,
         }
     if scan_orphan_taxonomy_snapshots:
         phase_counts["orphan_taxonomy_snapshots"] = {
@@ -3723,6 +3725,8 @@ def audit_event_ledger_stream(
         ),
         payload_chunk_file_count=payload_chunk_file_count,
         orphan_payload_chunk_file_count=orphan_payload_chunk_file_count,
+        payload_chunk_descriptor_file_count=payload_chunk_descriptor_file_count,
+        orphan_payload_chunk_descriptor_count=orphan_payload_chunk_descriptor_count,
         taxonomy_snapshots_verified=taxonomy_snapshots_verified,
         taxonomy_snapshot_file_count=taxonomy_snapshot_file_count,
         orphan_taxonomy_snapshot_count=orphan_taxonomy_snapshot_count,
