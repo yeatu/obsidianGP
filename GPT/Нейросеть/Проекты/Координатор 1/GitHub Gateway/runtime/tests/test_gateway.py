@@ -69,7 +69,7 @@ class GatewayTests(unittest.IsolatedAsyncioTestCase):
             "params": {},
             "principal_scope": "test-client",
             "resource_type": "pull_request",
-            "resource_id": "yeatu/obsidianGP#781",
+            "resource_id": "yeatu/obsidiangp#781",
         }
         args.update(overrides)
         return await self.service.get_json(**args)
@@ -207,7 +207,7 @@ class GatewayTests(unittest.IsolatedAsyncioTestCase):
             await self.call(
                 path="/repos/yeatu/obsidianGP/commits/deadbeef",
                 resource_type="commit",
-                resource_id="yeatu/obsidianGP@deadbeef",
+                resource_id="yeatu/obsidiangp@deadbeef",
             )
         self.assertEqual(self.transport.calls, 0)
 
@@ -230,7 +230,7 @@ class GatewayTests(unittest.IsolatedAsyncioTestCase):
                 params={},
                 principal_scope="test-client",
                 resource_type="pull_request",
-                resource_id="yeatu/obsidianGP#781",
+                resource_id="yeatu/obsidiangp#781",
             )
         )
         results = await asyncio.gather(first, second)
@@ -251,7 +251,7 @@ class GatewayTests(unittest.IsolatedAsyncioTestCase):
                 params={},
                 principal_scope="test-client",
                 resource_type="commit",
-                resource_id="yeatu/obsidianGP@" + "d" * 40,
+                resource_id="yeatu/obsidiangp@" + "d" * 40,
             )
         )
         results = await asyncio.wait_for(asyncio.gather(first, second), timeout=1.0)
@@ -367,7 +367,7 @@ class GatewayTests(unittest.IsolatedAsyncioTestCase):
                     principal_scope="test-client",
                     credential_scope=self.service.credential_scope,
                     resource_type="pull_request",
-                    resource_id="yeatu/obsidianGP#781",
+                    resource_id="yeatu/obsidiangp#781",
                 )
             )
         )
@@ -456,10 +456,10 @@ class GatewayTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(ValueError):
             await self.call(
                 resource_type="commit",
-                resource_id="yeatu/obsidianGP@deadbeef",
+                resource_id="yeatu/obsidiangp@deadbeef",
             )
         with self.assertRaises(ValueError):
-            await self.call(resource_id="yeatu/obsidianGP#782")
+            await self.call(resource_id="yeatu/obsidiangp#782")
         self.assertEqual(self.transport.calls, 0)
 
     async def test_mutable_pull_request_file_endpoint_is_rejected(self):
@@ -468,7 +468,7 @@ class GatewayTests(unittest.IsolatedAsyncioTestCase):
                 path="/repos/yeatu/obsidianGP/pulls/781/files",
                 params={"page": 1},
                 resource_type="pull_request_files",
-                resource_id="yeatu/obsidianGP#781/files",
+                resource_id="yeatu/obsidiangp#781/files",
                 head_sha="a" * 40,
             )
         self.assertEqual(self.transport.calls, 0)
@@ -477,7 +477,7 @@ class GatewayTests(unittest.IsolatedAsyncioTestCase):
         base_sha = "a" * 40
         head_sha = "b" * 40
         path = f"/repos/yeatu/obsidianGP/compare/{base_sha}...{head_sha}"
-        resource_id = f"yeatu/obsidianGP@compare:{base_sha}...{head_sha}"
+        resource_id = f"yeatu/obsidiangp@compare:{base_sha}...{head_sha}"
         result = await self.call(
             path=path,
             resource_type="pull_request_files",
@@ -493,7 +493,7 @@ class GatewayTests(unittest.IsolatedAsyncioTestCase):
         base_sha = "a" * 40
         path_head = "b" * 40
         path = f"/repos/yeatu/obsidianGP/compare/{base_sha}...{path_head}"
-        resource_id = f"yeatu/obsidianGP@compare:{base_sha}...{path_head}"
+        resource_id = f"yeatu/obsidiangp@compare:{base_sha}...{path_head}"
         with self.assertRaises(ValueError):
             await self.call(
                 path=path,
@@ -513,7 +513,7 @@ class GatewayTests(unittest.IsolatedAsyncioTestCase):
         base_sha = "a" * 40
         head_sha = "b" * 40
         path = f"/repos/yeatu/obsidianGP/compare/{base_sha}...{head_sha}"
-        resource_id = f"yeatu/obsidianGP@compare:{base_sha}...{head_sha}"
+        resource_id = f"yeatu/obsidiangp@compare:{base_sha}...{head_sha}"
         self.transport.responses = [
             HttpResponse(200, {"files": [{} for _ in range(300)]}, {})
         ]
@@ -530,7 +530,7 @@ class GatewayTests(unittest.IsolatedAsyncioTestCase):
             await self.call(
                 path="/repos/yeatu/obsidianGP/actions/runs/123/jobs",
                 resource_type="workflow_jobs",
-                resource_id="yeatu/obsidianGP/actions/runs/123/jobs",
+                resource_id="yeatu/obsidiangp/actions/runs/123/jobs",
                 head_sha="a" * 40,
             )
         self.assertEqual(self.transport.calls, 0)
@@ -539,10 +539,10 @@ class GatewayTests(unittest.IsolatedAsyncioTestCase):
         result = await self.call(
             path="/repos/yeatu/obsidianGP/actions/runs/123/jobs",
             resource_type="workflow_jobs",
-            resource_id="yeatu/obsidianGP/actions/runs/123/jobs",
+            resource_id="yeatu/obsidiangp/actions/runs/123/jobs",
         )
         self.assertIsNone(result.head_sha)
-        self.assertEqual(result.resource_id, "yeatu/obsidianGP/actions/runs/123/jobs")
+        self.assertEqual(result.resource_id, "yeatu/obsidiangp/actions/runs/123/jobs")
 
     async def test_terminal_workflow_run_uses_ten_minute_cache_ttl(self):
         sha = "c" * 40
@@ -553,7 +553,7 @@ class GatewayTests(unittest.IsolatedAsyncioTestCase):
             path="/repos/yeatu/obsidianGP/actions/runs",
             params={"head_sha": sha, "event": "pull_request"},
             resource_type="workflow_runs",
-            resource_id="yeatu/obsidianGP/actions/runs",
+            resource_id="yeatu/obsidiangp/actions/runs",
             head_sha=sha,
         )
         entry = self.store.get_cache(result.request_fingerprint)
@@ -568,7 +568,7 @@ class GatewayTests(unittest.IsolatedAsyncioTestCase):
             path="/repos/yeatu/obsidianGP/actions/runs",
             params={"head_sha": sha, "event": "pull_request"},
             resource_type="workflow_runs",
-            resource_id="yeatu/obsidianGP/actions/runs",
+            resource_id="yeatu/obsidiangp/actions/runs",
             head_sha=sha,
         )
         entry = self.store.get_cache(result.request_fingerprint)
@@ -581,7 +581,7 @@ class GatewayTests(unittest.IsolatedAsyncioTestCase):
         result = await self.call(
             path="/repos/yeatu/obsidianGP/actions/runs/123/jobs",
             resource_type="workflow_jobs",
-            resource_id="yeatu/obsidianGP/actions/runs/123/jobs",
+            resource_id="yeatu/obsidiangp/actions/runs/123/jobs",
         )
         entry = self.store.get_cache(result.request_fingerprint)
         self.assertAlmostEqual(entry["expires_at"] - entry["fetched_at"], 600.0, delta=0.1)
@@ -592,7 +592,7 @@ class GatewayTests(unittest.IsolatedAsyncioTestCase):
             path="/repos/yeatu/obsidianGP/actions/runs",
             params={"head_sha": sha, "event": "pull_request"},
             resource_type="workflow_runs",
-            resource_id="yeatu/obsidianGP/actions/runs",
+            resource_id="yeatu/obsidiangp/actions/runs",
             head_sha=sha,
         )
         self.assertEqual(result.head_sha, sha)
@@ -604,14 +604,14 @@ class GatewayTests(unittest.IsolatedAsyncioTestCase):
                 path="/repos/yeatu/obsidianGP/actions/runs",
                 params={"event": "pull_request"},
                 resource_type="workflow_runs",
-                resource_id="yeatu/obsidianGP/actions/runs",
+                resource_id="yeatu/obsidiangp/actions/runs",
             )
         with self.assertRaises(ValueError):
             await self.call(
                 path="/repos/yeatu/obsidianGP/actions/runs",
                 params={"head_sha": "a" * 40, "event": "pull_request"},
                 resource_type="workflow_runs",
-                resource_id="yeatu/obsidianGP/actions/runs",
+                resource_id="yeatu/obsidiangp/actions/runs",
                 head_sha="b" * 40,
             )
         self.assertEqual(self.transport.calls, 0)
@@ -633,7 +633,7 @@ class GatewayTests(unittest.IsolatedAsyncioTestCase):
                 with self.assertRaises(ValueError):
                     await self.call(path=f"/repos/yeatu/obsidianGP/branches/{branch_name}",
                                     resource_type="branch",
-                                    resource_id=f"yeatu/obsidianGP@{branch_name}")
+                                    resource_id=f"yeatu/obsidiangp@{branch_name}")
         self.assertEqual(self.transport.calls, 0)
 
     async def test_query_parameter_keys_must_be_strings(self):
@@ -642,7 +642,7 @@ class GatewayTests(unittest.IsolatedAsyncioTestCase):
                 path="/repos/yeatu/obsidianGP/actions/runs",
                 params={1: "pull_request"},
                 resource_type="workflow_runs",
-                resource_id="yeatu/obsidianGP/actions/runs",
+                resource_id="yeatu/obsidiangp/actions/runs",
             )
         self.assertEqual(self.transport.calls, 0)
 
@@ -652,7 +652,7 @@ class GatewayTests(unittest.IsolatedAsyncioTestCase):
                 path="/repos/yeatu/obsidianGP/actions/runs",
                 params={"event": "workflow_dispatch"},
                 resource_type="workflow_runs",
-                resource_id="yeatu/obsidianGP/actions/runs",
+                resource_id="yeatu/obsidiangp/actions/runs",
             )
         self.assertEqual(self.transport.calls, 0)
 
@@ -668,14 +668,14 @@ class GatewayTests(unittest.IsolatedAsyncioTestCase):
             "accept": "application/vnd.github+json",
             "allowlist_identity": ["yeatu/obsidianGP"],
             "resource_type": "pull_request_files",
-            "resource_id": f"yeatu/obsidianGP@compare:{base_sha}...{head_sha}",
+            "resource_id": f"yeatu/obsidiangp@compare:{base_sha}...{head_sha}",
             "base_sha": base_sha,
             "head_sha": head_sha,
         }
         a = request_fingerprint(**common, principal_scope="client-a")
         b = request_fingerprint(**{**common, "base_sha": "c" * 40,
                                    "path": f"/repos/yeatu/obsidianGP/compare/{'c' * 40}...{head_sha}",
-                                   "resource_id": f"yeatu/obsidianGP@compare:{'c' * 40}...{head_sha}"},
+                                   "resource_id": f"yeatu/obsidiangp@compare:{'c' * 40}...{head_sha}"},
                                  principal_scope="client-a")
         c = request_fingerprint(**common, principal_scope="client-b")
         d = request_fingerprint(**common, principal_scope="client-a",
