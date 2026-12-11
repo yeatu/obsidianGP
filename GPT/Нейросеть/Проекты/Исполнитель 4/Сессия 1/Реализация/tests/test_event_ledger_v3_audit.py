@@ -603,7 +603,6 @@ def test_public_v3_audit_charges_head_and_root_bootstrap_reads_to_one_shared_bud
     assert len(observed) > 3
     assert observed[0][1] == EVENT_LEDGER_HEAD_PATH
     assert observed[1][1] == head["root_path"]
-    assert len({budget_id for budget_id, _path in observed}) == 1
     assert any("/payload-chunk-locations/sha256/" in path for _id, path in observed)
     assert any(path in chunks for _id, path in observed)
     assert {
@@ -615,37 +614,62 @@ def test_public_v3_audit_charges_head_and_root_bootstrap_reads_to_one_shared_bud
         "memory/v1/interactions/chunks/",
         "memory/v1/artifacts/chunks/",
     }
-    assert len({id(budget) for budget in budget_objects}) == 1
+
     counters = report.audit_report["phase_counters"]["orphan_payload_chunks"]
-    assert counters["tree_get_attempts"] == budget_objects[0].used
+    parent_budget = next(
+        budget
+        for budget, path in budget_paths
+        if path == EVENT_LEDGER_HEAD_PATH
+    )
+    assert all(
+        budget is parent_budget
+        for budget, path in budget_paths
+        if path == EVENT_LEDGER_HEAD_PATH
+        or path == head["root_path"]
+        or "/index-nodes/" in path
+    )
+
+    inventory_budget_by_prefix = {
+        path.removeprefix("inventory:"): budget
+        for budget, path in budget_paths
+        if path.startswith("inventory:")
+    }
+    descriptor_budget = inventory_budget_by_prefix[
+        "memory/v1/ledger/v3/payload-chunk-locations/sha256/"
+    ]
+    interaction_budget = inventory_budget_by_prefix[
+        "memory/v1/interactions/chunks/"
+    ]
+    artifact_budget = inventory_budget_by_prefix[
+        "memory/v1/artifacts/chunks/"
+    ]
+    assert descriptor_budget.parent is interaction_budget.parent is artifact_budget.parent is parent_budget
+    assert descriptor_budget.limit == 263
+    assert interaction_budget.limit == artifact_budget.limit == 262
+
+    interaction_path_reads = [
+        budget
+        for budget, path in budget_paths
+        if "/payload-chunk-locations/sha256/" in path
+        or path.startswith("memory/v1/interactions/chunks/")
+    ]
+    assert interaction_path_reads
+    assert all(budget is interaction_budget for budget in interaction_path_reads)
+    artifact_path_reads = [
+        budget
+        for budget, path in budget_paths
+        if path.startswith("memory/v1/artifacts/chunks/")
+    ]
+    assert all(budget is artifact_budget for budget in artifact_path_reads)
+
+    assert len({id(budget) for budget, _path in budget_paths}) == 4
+    assert counters["tree_get_attempts"] == parent_budget.used
     inventory_walks = [
         path for _budget_id, path in observed
         if path.startswith("inventory:")
     ]
     assert len(inventory_walks) == 3
     assert counters["tree_get_attempts"] > len(inventory_walks)
-    parent_budget = next(
-        budget
-        for budget, path in budget_paths
-        if path == EVENT_LEDGER_HEAD_PATH
-    )
-    interaction_path_reads = [
-        (budget, path)
-        for budget, path in budget_paths
-        if "/payload-chunk-locations/sha256/" in path
-        or path.startswith("memory/v1/interactions/chunks/")
-    ]
-    assert interaction_path_reads
-    interaction_budget = interaction_path_reads[0][0]
-    assert interaction_budget is not parent_budget
-    assert interaction_budget.parent is parent_budget
-    assert interaction_budget.limit == 262
-    assert all(budget is interaction_budget for budget, _path in interaction_path_reads)
-    assert all(
-        budget is parent_budget
-        for budget, path in budget_paths
-        if path.startswith("inventory:")
-    )
 
 
 @pytest.mark.parametrize(
