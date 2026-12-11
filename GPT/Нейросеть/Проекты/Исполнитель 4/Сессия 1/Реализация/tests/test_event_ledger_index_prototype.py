@@ -6577,29 +6577,82 @@ def test_catalogue_object_preflight_includes_replayed_manifest_items_before_dire
     assert final.inventory_items_scanned == 3
 
 
-def test_v2_payload_inventory_preflights_replay_plus_full_reference_count_before_directory_scan() -> None:
-    port, interaction_path, artifact_path = _make_two_namespace_payload_inventory_port()
+def test_v2_payload_inventory_preflights_replayed_occurrences_plus_unique_refs() -> None:
+    port, _root = make_empty_atomic_ledger_port()
+
+    # Two interaction manifests and two artifact manifests each reuse one
+    # immutable chunk within their namespace: M=4 occurrences but only R=2
+    # unique namespace+digest references in the exact V2 payload index.
+    interaction_one, interaction_path, interaction_bytes = interaction_chunk_record(1)
+    append_synthetic_payload_event(
+        port,
+        number=1,
+        record_kind="interaction_record",
+        payload_record=interaction_one,
+        chunk_path=interaction_path,
+        chunk_bytes=interaction_bytes,
+    )
+    interaction_two = dict(interaction_one)
+    interaction_two["interaction_id"] = "interaction-2-reusing-chunk-1"
+    interaction_two["record_key"] = "payload-0002"
+    interaction_two["value"] = "synthetic payload reusing interaction chunk"
+    append_synthetic_payload_event(
+        port,
+        number=2,
+        record_kind="interaction_record",
+        payload_record=interaction_two,
+        chunk_path=interaction_path,
+        chunk_bytes=interaction_bytes,
+    )
+
+    artifact_one, artifact_path, artifact_bytes = artifact_chunk_record(3)
+    append_synthetic_payload_event(
+        port,
+        number=3,
+        record_kind="computation_artifact",
+        payload_record=artifact_one,
+        chunk_path=artifact_path,
+        chunk_bytes=artifact_bytes,
+    )
+    artifact_two = dict(artifact_one)
+    artifact_two["artifact_id"] = "artifact-4-reusing-chunk-3"
+    append_synthetic_payload_event(
+        port,
+        number=4,
+        record_kind="computation_artifact",
+        payload_record=artifact_two,
+        chunk_path=artifact_path,
+        chunk_bytes=artifact_bytes,
+    )
+
     exact_commit = port.head
+    pair = load_pair_from_atomic_port(port)
+    assert pair.payload_chunk_count == 2
+    port.path_scan_calls.clear()
+
     common = {
         "page_size": 1,
-        "max_pages": 2,
-        "max_work_pages": 2,
+        "max_pages": 4,
+        "max_work_pages": 4,
         "max_phase_items_per_invocation": 1,
         "scan_orphan_payload_chunks": True,
     }
 
-    # Each of the two chunked events contributes one manifest occurrence (M=2).
-    # The exact V2 digest index has two physical chunk references (R=2).
-    # A three-item profile must reject M+R before either namespace is walked.
-    port.path_scan_calls.clear()
+    # Four manifest-part occurrences plus two unique physical chunk files
+    # require six items. A five-item profile must reject before either
+    # namespace is walked or a continuation cursor is issued.
     with pytest.raises(
         EventLedgerStreamAuditError,
-        match=r"v2 payload inventory cannot complete.*2 manifest-part occurrence.*2 physical chunk file.*4 items",
+        match=(
+            r"v2 payload inventory cannot complete under the shared item budget: "
+            r"4 manifest-part occurrence\\(s\\) were replayed and 2 physical chunk file\\(s\\) "
+            r"require at least 6 items, but the selected profile allows 5"
+        ),
     ):
         audit_event_ledger_stream(
             port,
             exact_commit,
-            max_items_per_invocation=3,
+            max_items_per_invocation=5,
             **common,
         )
 
@@ -6612,23 +6665,23 @@ def test_v2_payload_inventory_preflights_replay_plus_full_reference_count_before
         for _commit_sha, prefix in port.path_scan_calls
     )
 
-    # At the exact M+R boundary, one-item continuation batches complete.
+    # The exact M+R boundary completes across two one-item continuations.
     first = audit_event_ledger_stream(
         port,
         exact_commit,
-        max_items_per_invocation=4,
+        max_items_per_invocation=6,
         **common,
     )
     assert first.complete is False
     assert first.resume_phase == "orphan_payload_chunks"
     assert first.verified_phase_items == 1
+    assert first.inventory_items_scanned == 5
     assert first.next_cursor is not None
-    assert first.inventory_items_scanned == 3
 
     final = audit_event_ledger_stream(
         port,
         exact_commit,
-        max_items_per_invocation=4,
+        max_items_per_invocation=6,
         phase_resume_cursor=first.next_cursor,
         **common,
     )
@@ -6637,20 +6690,21 @@ def test_v2_payload_inventory_preflights_replay_plus_full_reference_count_before
     assert final.resume_phase is None
     assert final.payload_chunk_file_count == 2
     assert final.orphan_payload_chunk_file_count == 0
-    assert final.inventory_items_scanned == 4
+    assert final.inventory_items_scanned == 6
 
-    # The exact namespace walk is re-enumerated from its beginning on resume.
+    # Each resume replays the saved physical prefix from the exact commit.
     walked_prefixes = [
         prefix
         for _commit_sha, prefix in port.path_scan_calls
         if prefix in chunk_prefixes
     ]
-    assert walked_prefixes.count("memory/v1/interactions/chunks/") == 2
-    assert walked_prefixes.count("memory/v1/artifacts/chunks/") == 2
-    assert interaction_path in [
-        path for _commit_sha, path in port.read_calls
+    assert walked_prefixes == [
+        "memory/v1/interactions/chunks/",
+        "memory/v1/artifacts/chunks/",
+        "memory/v1/interactions/chunks/",
+        "memory/v1/artifacts/chunks/",
     ]
-    assert artifact_path in [
-        path for _commit_sha, path in port.read_calls
-    ]
+    assert interaction_path in [path for _commit_sha, path in port.read_calls]
+    assert artifact_path in [path for _commit_sha, path in port.read_calls]
+
 
