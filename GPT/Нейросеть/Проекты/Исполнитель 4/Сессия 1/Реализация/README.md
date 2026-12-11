@@ -211,7 +211,7 @@ GITHUB_TOKEN=... python -m sfra_memory.cli audit-event-ledger \
   --scan-orphan-facet-assignment-references \
   --max-pages 4 \
   --max-work-pages 4 \
-  --max-items-per-invocation 100000 \
+  --max-items-per-invocation 300000 \
   --max-phase-items-per-invocation 100
 ```
 
@@ -224,7 +224,7 @@ GITHUB_TOKEN=... python -m sfra_memory.cli audit-event-ledger \
   --scan-orphan-facet-assignment-references \
   --max-pages 4 \
   --max-work-pages 4 \
-  --max-items-per-invocation 100000 \
+  --max-items-per-invocation 300000 \
   --max-phase-items-per-invocation 100 \
   --phase-resume-cursor "$NEXT_CURSOR"
 ```
@@ -240,7 +240,7 @@ GITHUB_TOKEN=... python -m sfra_memory.cli audit-event-ledger \\
   --scan-catalogue-objects \\
   --max-pages 4 \\
   --max-work-pages 4 \\
-  --max-items-per-invocation 100000 \\
+  --max-items-per-invocation 300000 \\
   --max-phase-items-per-invocation 100
 ```
 
