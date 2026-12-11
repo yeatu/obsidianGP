@@ -6,7 +6,7 @@ import json
 import pytest
 
 from sfra_memory.canonical import canonical_json_bytes, content_digest, logical_record_id
-from sfra_memory.audit_contract import AuditProfile
+from sfra_memory.audit_contract import AuditProfile, serialize_audit_report
 from sfra_memory.catalogue_index import (
     CatalogueIndexError,
     CatalogueIndexReadPort,
@@ -2251,6 +2251,13 @@ def test_streaming_audit_replays_facet_assignment_proposal_review_and_four_roots
     assert report.facet_assignment_cardinality_groups_verified == 0
     assert report.facet_assignment_reference_file_count == 2
     assert report.orphan_facet_assignment_reference_count == 0
+    assert report.audit_report is not None
+    assert "orphan_assignment_references" in report.audit_report["phase_coverage"]["completed"]
+    assert report.audit_report["snapshot"]["facet_assignment_lineage_head_sha256"] is not None
+    assert all(
+        value is not None
+        for value in report.audit_report["snapshot"]["facet_assignment_lineage_root_sha256"].values()
+    )
 
 
 def test_streaming_audit_rejects_assignment_events_without_lineage_head() -> None:
@@ -2754,6 +2761,11 @@ def test_streaming_event_audit_resumes_by_replaying_exact_prefix() -> None:
     assert first.entities_verified is None
     assert first.relation_revisions_verified is None
     assert first.relations_verified is None
+    assert first.audit_report is not None
+    assert first.audit_report["completion_status"] == "partial"
+    assert first.audit_report["phase_coverage"]["completed"] == []
+    assert first.audit_report["phase_counters"]["events"] is None
+    assert json.loads(serialize_audit_report(first.audit_report)) == first.audit_report
 
     second = audit_event_ledger_stream(
         port,
@@ -2797,6 +2809,16 @@ def test_streaming_event_audit_resumes_by_replaying_exact_prefix() -> None:
         scan_orphan_event_records=True,
     ).sha256
     assert final.next_cursor is None
+    assert final.audit_report is not None
+    assert final.audit_report["completion_status"] == "complete"
+    assert final.audit_report["phase_coverage"]["completed"] == (
+        final.audit_report["audit_profile"]["required_phases"]
+    )
+    assert final.audit_report["phase_counters"]["orphan_event_records"] == {
+        "file_count": 5,
+        "orphan_count": 0,
+    }
+    assert json.loads(serialize_audit_report(final.audit_report)) == final.audit_report
 
 
 def test_streaming_event_audit_replays_taxonomy_state_when_resuming() -> None:
@@ -2838,12 +2860,29 @@ def test_streaming_event_audit_replays_taxonomy_state_when_resuming() -> None:
     assert resumed.taxonomy_snapshot_file_count == full.taxonomy_snapshot_file_count == 3
     assert resumed.orphan_taxonomy_snapshot_count == full.orphan_taxonomy_snapshot_count == 0
     assert resumed.event_record_file_count == full.event_record_file_count == 2
+    assert resumed.audit_report is not None
+    assert resumed.audit_report["completion_status"] == "complete"
+    assert resumed.audit_report["snapshot"]["event_head_sha256"] is not None
+    # This legacy taxonomy-only fixture has no four-family catalogue roots.
+    # The report must not claim that descriptor is a fully pinned root snapshot.
+    assert resumed.audit_report["snapshot"]["catalogue_descriptor_sha256"] is None
+    assert resumed.audit_report["snapshot"]["catalogue_family_root_sha256"] == {
+        "knowledge_records": None,
+        "interaction_records": None,
+        "facet_assignments": None,
+        "computation_artifacts": None,
+    }
 
 
 def test_streaming_event_audit_cursor_binds_exact_snapshot_and_audit_profile() -> None:
     port, _root = make_empty_atomic_ledger_port()
     for number in range(1, 4):
         append_synthetic_event(port, number)
+    seed_candidate_v2_catalogue(
+        port,
+        {"knowledge_records": [synthetic_catalogue_object("knowledge_records", 9)]},
+        generation=3,
+    )
     exact_head = port.head
     partial = audit_event_ledger_stream(
         port,
@@ -2986,13 +3025,11 @@ def test_streaming_event_audit_rejects_work_budget_that_cannot_complete_replay(
         {"scan_orphan_event_records": True},
         {"scan_orphan_payload_chunks": True},
         {"scan_orphan_taxonomy_snapshots": True},
-        {"scan_orphan_facet_assignment_references": True},
         {"scan_catalogue_objects": True},
         {
             "scan_orphan_event_records": True,
             "scan_orphan_payload_chunks": True,
             "scan_orphan_taxonomy_snapshots": True,
-            "scan_orphan_facet_assignment_references": True,
             "scan_catalogue_objects": True,
         },
     ],
@@ -3001,6 +3038,12 @@ def test_streaming_event_audit_cursor_uses_the_canonical_audit_profile(scan_opti
     port, _root = make_empty_atomic_ledger_port()
     for number in range(1, 4):
         append_synthetic_event(port, number)
+    if scan_options.get("scan_catalogue_objects"):
+        seed_candidate_v2_catalogue(
+            port,
+            {"knowledge_records": [synthetic_catalogue_object("knowledge_records", 3)]},
+            generation=3,
+        )
 
     profile = AuditProfile.for_event_ledger_stream(
         page_size=1,
@@ -3029,12 +3072,13 @@ def test_streaming_event_audit_cursor_uses_the_canonical_audit_profile(scan_opti
 
 def test_streaming_event_audit_cursor_profile_binds_catalogue_object_scan_option() -> None:
     port, _root = make_empty_atomic_ledger_port()
+    for number in range(1, 4):
+        append_synthetic_event(port, number)
     seed_candidate_v2_catalogue(
         port,
         {"knowledge_records": [synthetic_catalogue_object("knowledge_records", 1)]},
+        generation=3,
     )
-    for number in range(1, 4):
-        append_synthetic_event(port, number)
 
     without_scan = audit_event_ledger_stream(
         port,
@@ -3136,3 +3180,12 @@ def test_streaming_event_audit_runs_catalogue_scan_only_after_resumed_stream_com
     assert final.catalogue_object_files_verified == 1
     assert final.catalogue_object_bytes_verified > 0
     assert dict(final.catalogue_object_family_counts)["knowledge_records"] == 1
+    assert final.audit_report is not None
+    assert final.audit_report["completion_status"] == "complete"
+    assert "catalogue_objects" in final.audit_report["phase_coverage"]["completed"]
+    assert final.audit_report["phase_counters"]["catalogue_objects"]["object_file_count"] == 1
+    assert final.audit_report["snapshot"]["catalogue_descriptor_sha256"] is not None
+    assert all(
+        value is not None
+        for value in final.audit_report["snapshot"]["catalogue_family_root_sha256"].values()
+    )
