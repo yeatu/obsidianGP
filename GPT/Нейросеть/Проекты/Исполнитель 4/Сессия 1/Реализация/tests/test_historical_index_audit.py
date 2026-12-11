@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from types import SimpleNamespace
 from typing import Iterator
 
 import pytest
@@ -8,7 +9,7 @@ import pytest
 from sfra_memory.canonical import canonical_json_bytes, content_digest
 from sfra_memory.catalogue_index import INDEX_NODE_PATH_PREFIX, catalogue_index_node_path
 from sfra_memory.catalogue_index import CatalogueIndexPair, PersistentBPlusTree
-from sfra_memory.catalogue_object_audit import CATALOGUE_FAMILIES
+from sfra_memory.catalogue_object_audit import CATALOGUE_FAMILIES, CATALOGUE_V2_PATH
 from sfra_memory.event_ledger import (
     EVENT_LEDGER_HEAD_PATH,
     EVENT_LEDGER_NODE_PATH_PREFIX,
@@ -422,6 +423,7 @@ def test_historical_audit_enforces_aggregate_node_blob_byte_budget():
         {"max_node_total_bytes": 0},
         {"max_pending_nodes": True},
         {"max_reachable_nodes": 0},
+        {"max_tree_gets": 0},
     ],
 )
 def test_historical_audit_rejects_invalid_resource_bounds(limits):
@@ -517,11 +519,39 @@ def test_historical_audit_uses_real_gitdata_blob_entries_without_global_tree_ind
 
     # The whole-commit path dictionary is forbidden throughout the audit.
     port._tree_cache.clear()
+    # iter_file_entries() has a separate bounded direct-tree cache; clear it too
+    # so this integration test measures network Tree GET attempts, not cache hits.
+    port._tree_entry_cache.clear()
+    port._tree_entry_cache_bytes = 0
     monkeypatch.setattr(
         port,
         "_tree_index",
         lambda _sha: pytest.fail("historical B+ audit must use exact Git blob entries"),
     )
+
+    tree_budgets = []
+    original_iter_entries = port.iter_file_entries
+    original_read_budgeted = port.read_file_streaming_with_budget
+
+    def tracked_iter_entries(commit_sha, prefix, *, tree_get_budget=None):
+        tree_budgets.append(tree_get_budget)
+        yield from original_iter_entries(
+            commit_sha,
+            prefix,
+            tree_get_budget=tree_get_budget,
+        )
+
+    def tracked_read_budgeted(commit_sha, path, *, tree_get_budget):
+        tree_budgets.append(tree_get_budget)
+        return original_read_budgeted(
+            commit_sha,
+            path,
+            tree_get_budget=tree_get_budget,
+        )
+
+    port.iter_file_entries = tracked_iter_entries
+    port.read_file_streaming_with_budget = tracked_read_budgeted
+    call_start = len(fake.calls)
 
     report = audit_historical_index_nodes(port, exact_commit)
 
@@ -529,21 +559,154 @@ def test_historical_audit_uses_real_gitdata_blob_entries_without_global_tree_ind
     assert report.orphan_node_count == 0
     assert report.node_file_count == report.reachable_node_count
     assert port._tree_cache == {}
+    assert tree_budgets
+    assert all(budget is tree_budgets[0] for budget in tree_budgets)
+    assert report.tree_get_attempts == tree_budgets[0].used
 
     tree_calls = [
-        call for call in fake.calls
+        call for call in fake.calls[call_start:]
         if call[0] == "GET" and "/git/trees/" in call[1]
     ]
     blob_calls = [
-        call for call in fake.calls
+        call for call in fake.calls[call_start:]
         if call[0] == "GET" and "/git/blobs/" in call[1]
     ]
     assert tree_calls
     assert all(query != "recursive=1" for _method, _route, query, *_rest in tree_calls)
     assert len(tree_calls) <= 128
+    assert report.tree_get_attempts == len(tree_calls)
     # Physical nodes and retained root descriptors are each read once by the
     # adapter's direct blob-entry path; a few exact HEAD pointer reads follow.
     assert len(blob_calls) >= report.node_file_count + report.root_descriptor_count
+
+
+def test_historical_audit_enforces_one_shared_tree_get_cap(monkeypatch) -> None:
+    from test_github_gitdata_integration import FakeGitHubApi, make_port
+
+    fixture = populated_fixture()
+    fake = FakeGitHubApi()
+    port = make_port(monkeypatch, fake)
+    exact_commit = port.commit_files(
+        fixture.files,
+        expected_head=port.branch_head(),
+        message="Synthetic historical B+ shared Tree GET budget exhaustion",
+    )
+    port._tree_cache.clear()
+    # iter_file_entries() has a separate bounded direct-tree cache; clear it too
+    # so this integration test measures network Tree GET attempts, not cache hits.
+    port._tree_entry_cache.clear()
+    port._tree_entry_cache_bytes = 0
+    monkeypatch.setattr(
+        port,
+        "_tree_index",
+        lambda _sha: pytest.fail("historical B+ audit must not build a recursive tree index"),
+    )
+    call_start = len(fake.calls)
+
+    with pytest.raises(HistoricalIndexAuditError, match="exact Git blob-entry traversal failed"):
+        audit_historical_index_nodes(
+            port,
+            exact_commit,
+            max_tree_gets=1,
+        )
+
+    tree_calls = [
+        call for call in fake.calls[call_start:]
+        if call[0] == "GET" and "/git/trees/" in call[1]
+    ]
+    assert len(tree_calls) == 1
+
+
+def test_historical_audit_normalizes_tree_budget_exhaustion_during_root_anchor_reads() -> None:
+    port = populated_fixture()
+    port.network_backed = True
+    anchor_reads: list[str] = []
+
+    def iter_file_entries(commit_sha: str, prefix: str, *, tree_get_budget):
+        assert commit_sha == PINNED_COMMIT
+        for path in sorted(port.files):
+            if path.startswith(prefix):
+                raw = port.files[path]
+                yield SimpleNamespace(
+                    commit_sha=commit_sha,
+                    path=path,
+                    blob_sha="a" * 40,
+                    size=len(raw),
+                )
+
+    def read_blob_entry(entry) -> bytes:
+        return port.files[entry.path]
+
+    def read_file_streaming_with_budget(
+        commit_sha: str,
+        path: str,
+        *,
+        tree_get_budget,
+    ) -> bytes | None:
+        anchor_reads.append(path)
+        tree_get_budget.consume()
+        return port.read_file(commit_sha, path)
+
+    port.iter_file_entries = iter_file_entries
+    port.read_blob_entry = read_blob_entry
+    port.read_file_streaming_with_budget = read_file_streaming_with_budget
+
+    with pytest.raises(
+        HistoricalIndexAuditError,
+        match="historical exact-commit root-anchor read failed",
+    ):
+        audit_historical_index_nodes(
+            port,
+            PINNED_COMMIT,
+            max_tree_gets=1,
+        )
+
+    # The first optional anchor consumes the sole Tree GET slot. The next
+    # exact-path anchor is refused by the shared budget and must not leak the
+    # adapter's GitDataError through the public auditor API.
+    assert len(anchor_reads) == 2
+    assert anchor_reads[0] == CATALOGUE_V2_PATH
+
+
+def test_historical_audit_rejects_tree_get_limit_above_contract_before_reads() -> None:
+    port = populated_fixture()
+
+    with pytest.raises(
+        HistoricalIndexAuditError,
+        match="historical Tree GET limit is outside its configured bound",
+    ):
+        audit_historical_index_nodes(
+            port,
+            PINNED_COMMIT,
+            max_tree_gets=historical_index_audit.MAX_HISTORICAL_INDEX_AUDIT_TREE_GETS + 1,
+        )
+
+    # Invalid resource profiles fail before any exact-commit file read.
+    assert port.reads == []
+
+
+@pytest.mark.parametrize("marker", ("network_backed", "is_network_backed"))
+def test_historical_audit_rejects_network_path_only_adapter_before_reads(marker: str) -> None:
+    port = populated_fixture()
+    setattr(port, marker, True)
+    path_scans = []
+    original_iter_paths = port.iter_paths
+
+    def tracked_iter_paths(commit_sha: str, prefix: str) -> Iterator[str]:
+        path_scans.append((commit_sha, prefix))
+        yield from original_iter_paths(commit_sha, prefix)
+
+    port.iter_paths = tracked_iter_paths
+
+    with pytest.raises(
+        HistoricalIndexAuditError,
+        match="network-backed historical index audit requires iter_file_entries",
+    ):
+        audit_historical_index_nodes(port, PINNED_COMMIT)
+
+    assert port.reads == []
+    assert path_scans == []
+
 
 def test_historical_audit_enforces_node_file_count_limit():
     with pytest.raises(HistoricalIndexAuditError, match="file-count bound"):
@@ -606,3 +769,34 @@ def test_historical_audit_rejects_catalogue_shards_over_the_configured_file_limi
     )
     with pytest.raises(HistoricalIndexAuditError, match="shard exceeds"):
         audit_historical_index_nodes(port, PINNED_COMMIT)
+
+
+def test_historical_audit_detects_concrete_github_adapter_before_any_request(monkeypatch) -> None:
+    from sfra_memory.github_gitdata import GitHubGitDataPort
+
+    port = GitHubGitDataPort("yeatu/obsidianGP", "synthetic-test-token")
+    requests: list[str] = []
+
+    def reject_request(*args, **kwargs):
+        route = str(args[1] if len(args) > 1 else "unknown")
+        requests.append(route)
+        raise AssertionError("historical adapter capability preflight must precede GitHub I/O")
+
+    # Concrete adapter identity must take precedence over false optional marker
+    # attributes. Removing only the budget-aware reader creates a deliberately
+    # incomplete network capability without performing any real HTTP request.
+    port.network_backed = False
+    port.is_network_backed = False
+    port.read_file_streaming_with_budget = None
+    monkeypatch.setattr(port, "_request", reject_request)
+
+    with pytest.raises(
+        HistoricalIndexAuditError,
+        match=(
+            "network-backed historical index audit requires iter_file_entries\\(\\), "
+            "read_blob_entry\\(\\) and read_file_streaming_with_budget\\(\\)"
+        ),
+    ):
+        audit_historical_index_nodes(port, PINNED_COMMIT)
+
+    assert requests == []

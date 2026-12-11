@@ -45,7 +45,13 @@ from .facet_assignment_lineage import (
     facet_assignment_lineage_root_path,
     validate_facet_assignment_lineage_head,
 )
-from .github_gitdata import MAX_BLOB_BYTES, MAX_PENDING_TREE_NODES, MEMORY_ROOT
+from .github_gitdata import (
+    MAX_BLOB_BYTES,
+    MAX_PENDING_TREE_NODES,
+    MEMORY_ROOT,
+    GitHubGitDataPort,
+    GitTreeRequestBudget,
+)
 
 
 CATALOGUE_NODE_PREFIXES = tuple(dict.fromkeys((
@@ -54,6 +60,7 @@ CATALOGUE_NODE_PREFIXES = tuple(dict.fromkeys((
 )))
 EVENT_NODE_PREFIXES = (EVENT_LEDGER_NODE_PATH_PREFIX,)
 LINEAGE_NODE_PREFIXES = (FACET_ASSIGNMENT_LINEAGE_NODE_PATH_PREFIX,)
+MAX_HISTORICAL_INDEX_AUDIT_TREE_GETS = 4_096
 CATALOGUE_ROOT_PREFIXES = tuple(
     (
         f"{MEMORY_ROOT}catalogue/index-roots/{family}/sha256/",
@@ -87,6 +94,7 @@ class HistoricalIndexAuditResult:
     orphan_node_count: int
     node_total_bytes: int
     namespace_node_counts: tuple[tuple[str, int], ...]
+    tree_get_attempts: int
 
 
 def _strict_json_object(raw: bytes, label: str) -> dict[str, Any]:
@@ -147,6 +155,8 @@ def _iter_exact_files(
     prefix: str,
     *,
     label: str,
+    tree_get_budget: GitTreeRequestBudget,
+    network_backed: bool,
 ) -> Iterator[tuple[str, bytes]]:
     entry_iterator = getattr(port, "iter_file_entries", None)
     blob_reader = getattr(port, "read_blob_entry", None)
@@ -159,7 +169,11 @@ def _iter_exact_files(
 
     if has_iterator:
         try:
-            for entry in entry_iterator(commit_sha, prefix):
+            for entry in entry_iterator(
+                commit_sha,
+                prefix,
+                tree_get_budget=tree_get_budget,
+            ):
                 path = getattr(entry, "path", None)
                 entry_commit = getattr(entry, "commit_sha", None)
                 blob_sha = getattr(entry, "blob_sha", None)
@@ -201,14 +215,27 @@ def _iter_exact_files(
             ) from None
         return
 
+    if network_backed:
+        raise HistoricalIndexAuditError(
+            f"{label} on a network-backed adapter requires iter_file_entries() "
+            "and read_blob_entry() with the shared Tree GET budget"
+        )
     iterator = getattr(port, "iter_paths", None)
     if not callable(iterator):
         raise HistoricalIndexAuditError(
             f"{label} requires exact-commit iter_paths() or Git blob-entry streaming"
         )
-    reader = getattr(port, "read_file_streaming", None)
-    if not callable(reader):
-        reader = port.read_file
+    budgeted_reader = getattr(port, "read_file_streaming_with_budget", None)
+    if callable(budgeted_reader):
+        reader = lambda commit, path: budgeted_reader(
+            commit,
+            path,
+            tree_get_budget=tree_get_budget,
+        )
+    else:
+        reader = getattr(port, "read_file_streaming", None)
+        if not callable(reader):
+            reader = port.read_file
     try:
         for path in iterator(commit_sha, prefix):
             if not isinstance(path, str) or not path.startswith(prefix):
@@ -497,19 +524,52 @@ def _read_exact(
     port: HistoricalIndexAuditPort,
     commit_sha: str,
     path: str,
+    *,
+    tree_get_budget: GitTreeRequestBudget,
+    network_backed: bool,
 ) -> bytes | None:
-    reader = getattr(port, "read_file_streaming", None)
-    if not callable(reader):
-        reader = port.read_file
-    return reader(commit_sha, path)
+    budgeted_reader = getattr(port, "read_file_streaming_with_budget", None)
+    try:
+        if callable(budgeted_reader):
+            return budgeted_reader(
+                commit_sha,
+                path,
+                tree_get_budget=tree_get_budget,
+            )
+        if network_backed:
+            raise HistoricalIndexAuditError(
+                "network-backed historical root-anchor reads require "
+                "read_file_streaming_with_budget()"
+            )
+        reader = getattr(port, "read_file_streaming", None)
+        if not callable(reader):
+            reader = port.read_file
+        return reader(commit_sha, path)
+    except HistoricalIndexAuditError:
+        raise
+    except Exception:
+        # Keep Git-data transport and shared-budget failures inside the public
+        # read-only historical-audit error boundary.
+        raise HistoricalIndexAuditError(
+            "historical exact-commit root-anchor read failed"
+        ) from None
 
 
 def _verify_current_root_anchors(
     port: HistoricalIndexAuditPort,
     commit_sha: str,
     connection: sqlite3.Connection,
+    *,
+    tree_get_budget: GitTreeRequestBudget,
+    network_backed: bool,
 ) -> None:
-    catalogue_raw = _read_exact(port, commit_sha, CATALOGUE_V2_PATH)
+    catalogue_raw = _read_exact(
+        port,
+        commit_sha,
+        CATALOGUE_V2_PATH,
+        tree_get_budget=tree_get_budget,
+        network_backed=network_backed,
+    )
     if catalogue_raw is not None:
         catalogue = _strict_json_object(catalogue_raw, "current candidate catalogue")
         if catalogue.get("format") == "sfra.memory.catalogue.v2":
@@ -557,7 +617,13 @@ def _verify_current_root_anchors(
                         f"current catalogue {family} root count disagrees with its immutable descriptor"
                     )
 
-    event_head_raw = _read_exact(port, commit_sha, EVENT_LEDGER_HEAD_PATH)
+    event_head_raw = _read_exact(
+        port,
+        commit_sha,
+        EVENT_LEDGER_HEAD_PATH,
+        tree_get_budget=tree_get_budget,
+        network_backed=network_backed,
+    )
     if event_head_raw is None:
         event_head = None
     else:
@@ -593,7 +659,13 @@ def _verify_current_root_anchors(
                 "current EventLedger event_count disagrees with its immutable root descriptor"
             )
 
-    lineage_head_raw = _read_exact(port, commit_sha, FACET_ASSIGNMENT_LINEAGE_HEAD_PATH)
+    lineage_head_raw = _read_exact(
+        port,
+        commit_sha,
+        FACET_ASSIGNMENT_LINEAGE_HEAD_PATH,
+        tree_get_budget=tree_get_budget,
+        network_backed=network_backed,
+    )
     if lineage_head_raw is not None:
         if event_head is None:
             raise HistoricalIndexAuditError(
@@ -640,17 +712,49 @@ def audit_historical_index_nodes(
     max_node_total_bytes: int = 512 * 1024 * 1024,
     max_pending_nodes: int = MAX_PENDING_TREE_NODES,
     max_reachable_nodes: int = 4_000_000,
+    max_tree_gets: int = MAX_HISTORICAL_INDEX_AUDIT_TREE_GETS,
 ) -> HistoricalIndexAuditResult:
-    """Validate all retained candidate B+ roots and prove no immutable node is orphaned.
+    """Validate retained roots and prove node reachability at one exact commit.
 
-    Retention is explicit in the exact snapshot: every canonical root descriptor
-    present below a recognized root namespace is treated as a retained historical
-    root. Current catalogue/EventLedger/lineage HEAD pointers are separately
-    checked against that inventory. The audit does not infer retention from a
-    mutable branch name or from unpinned repository history.
+    Network-backed adapters must expose immutable Git blob entries and a
+    budgeted exact-path reader. One request budget is shared across every node
+    and root prefix plus the current-root anchor reads, so individually bounded
+    directory walks cannot accumulate into an unbounded invocation.
     """
     if not isinstance(commit_sha, str) or not GIT_SHA_RE.fullmatch(commit_sha):
         raise HistoricalIndexAuditError("audit commit must be an exact 40-character Git SHA")
+    if (
+        type(max_tree_gets) is not int
+        or not 1 <= max_tree_gets <= MAX_HISTORICAL_INDEX_AUDIT_TREE_GETS
+    ):
+        raise HistoricalIndexAuditError(
+            "historical Tree GET limit is outside its configured bound"
+        )
+
+    network_backed = isinstance(port, GitHubGitDataPort) or any(
+        getattr(port, marker, False) is True
+        for marker in ("network_backed", "is_network_backed")
+    )
+    has_entry_iterator = callable(getattr(port, "iter_file_entries", None))
+    has_blob_reader = callable(getattr(port, "read_blob_entry", None))
+    has_budgeted_reader = callable(
+        getattr(port, "read_file_streaming_with_budget", None)
+    )
+    if has_entry_iterator != has_blob_reader:
+        raise HistoricalIndexAuditError(
+            "historical index audit adapter exposes an incomplete exact Git blob-entry interface"
+        )
+    if network_backed and not (has_entry_iterator and has_blob_reader and has_budgeted_reader):
+        raise HistoricalIndexAuditError(
+            "network-backed historical index audit requires iter_file_entries(), "
+            "read_blob_entry() and read_file_streaming_with_budget()"
+        )
+
+    tree_get_budget = GitTreeRequestBudget(
+        max_tree_gets,
+        purpose="historical B+ reachability audit",
+    )
+
     for value, label, maximum in (
         (max_root_descriptors, "root descriptor limit", 1_000_000),
         (max_node_files, "node file limit", 5_000_000),
@@ -743,6 +847,8 @@ def audit_historical_index_nodes(
                             commit_sha,
                             prefix,
                             label=f"{namespace} node inventory",
+                            tree_get_budget=tree_get_budget,
+                            network_backed=network_backed,
                         ):
                             digest = _digest_from_path(
                                 node_path,
@@ -813,6 +919,8 @@ def audit_historical_index_nodes(
                             commit_sha,
                             prefix,
                             label=f"{category} root inventory",
+                            tree_get_budget=tree_get_budget,
+                            network_backed=network_backed,
                         ):
                             if sum(root_counts.values()) >= max_root_descriptors:
                                 raise HistoricalIndexAuditError(
@@ -899,7 +1007,13 @@ def audit_historical_index_nodes(
                         ) from None
                 connection.commit()
 
-                _verify_current_root_anchors(port, commit_sha, connection)
+                _verify_current_root_anchors(
+                    port,
+                    commit_sha,
+                    connection,
+                    tree_get_budget=tree_get_budget,
+                    network_backed=network_backed,
+                )
 
                 orphan_rows = connection.execute(
                     """
@@ -952,4 +1066,5 @@ def audit_historical_index_nodes(
         orphan_node_count=0,
         node_total_bytes=node_total_bytes,
         namespace_node_counts=tuple(sorted(namespace_counts.items())),
+        tree_get_attempts=tree_get_budget.used,
     )
