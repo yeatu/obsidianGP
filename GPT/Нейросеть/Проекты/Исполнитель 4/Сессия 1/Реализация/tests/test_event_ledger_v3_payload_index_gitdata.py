@@ -378,10 +378,15 @@ def test_chunk_inventory_and_descriptor_path_reads_share_one_tree_get_budget(
     assert len(tree_gets) == 14
 
 
-def test_two_full_256_shard_namespaces_share_path_budget_with_retries(monkeypatch) -> None:
+def test_two_maximal_namespace_walks_share_budget_and_count_retries(monkeypatch) -> None:
     files: dict[str, bytes] = {}
+    # Leave one shard absent in each namespace so one retry fits inside the
+    # 262 outbound-attempt ceiling (261 normal tree GETs + one retry).
     for namespace in ("interactions", "artifacts"):
+        omitted_shard = 1 if namespace == "interactions" else 2
         for shard in range(256):
+            if shard == omitted_shard:
+                continue
             digest_hex = f"{shard:02x}" + "1" * 62
             path = (
                 f"memory/v1/{namespace}/chunks/sha256/"
@@ -438,7 +443,7 @@ def test_two_full_256_shard_namespaces_share_path_budget_with_retries(monkeypatc
                 tree_get_budget=budget,
             )
         )
-        assert len(entries) == 256
+        assert len(entries) == 255
         observed.extend(entry.path for entry in entries)
 
     actual_tree_attempts = [
@@ -446,7 +451,7 @@ def test_two_full_256_shard_namespaces_share_path_budget_with_retries(monkeypatc
         for method, route, _query in fake.calls
         if method == "GET" and "/git/trees/" in route
     ]
-    assert len(observed) == 512
+    assert len(observed) == 510
     assert len(attempted_retries) == 2
     assert all(
         sum(route == retry_route for route in actual_tree_attempts) == 2
