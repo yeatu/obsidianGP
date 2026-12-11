@@ -13,6 +13,7 @@ from sfra_memory.github_gitdata import (
     GitHubGitDataPort,
     GitTreeRequestBudget,
     MAX_PAYLOAD_CHUNK_NAMESPACE_TREE_GETS,
+    MAX_PAYLOAD_LOCATION_DESCRIPTOR_TREE_GETS,
     _TreeGetBudget,
 )
 from sfra_memory.payload_chunks import (
@@ -508,6 +509,50 @@ def test_shared_audit_budget_does_not_remove_per_namespace_262_get_ceiling(monke
     ]
     assert len(tree_gets) == MAX_PAYLOAD_CHUNK_NAMESPACE_TREE_GETS
     assert invocation_budget.used == MAX_PAYLOAD_CHUNK_NAMESPACE_TREE_GETS
+
+
+def test_shared_audit_budget_preserves_263_get_descriptor_directory_ceiling(monkeypatch) -> None:
+    descriptor_prefix = "memory/v1/ledger/v3/payload-chunk-locations/sha256/"
+    files: dict[str, bytes] = {}
+    for shard in range(256):
+        descriptor_sha = "sha256:" + f"{shard:02x}" + "1" * 62
+        relative = descriptor_sha.split(":", 1)[1]
+        files[f"{descriptor_prefix}{relative[:2]}/{relative[2:]}.json"] = b"descriptor"
+
+    # One non-canonical 257th shard would require a 264th Tree GET.
+    files[f"{descriptor_prefix}zz/unexpected.json"] = b"unexpected"
+    fake = ShardedChunkGitHub(files)
+    monkeypatch.setattr("sfra_memory.github_gitdata.urlopen", fake.urlopen)
+    port = GitHubGitDataPort(
+        REPOSITORY,
+        "synthetic-token",
+        api_url="https://api.github.com",
+        timeout=1.0,
+    )
+    invocation_budget = GitTreeRequestBudget(
+        4096,
+        purpose="synthetic whole-audit budget",
+    )
+
+    with pytest.raises(
+        GitDataError,
+        match="v3 payload location descriptor inventory exceeded its 263-request",
+    ):
+        list(
+            port.iter_file_entries(
+                COMMIT_SHA,
+                descriptor_prefix,
+                tree_get_budget=invocation_budget,
+            )
+        )
+
+    tree_gets = [
+        call
+        for call in fake.calls
+        if call[0] == "GET" and "/git/trees/" in call[1]
+    ]
+    assert len(tree_gets) == MAX_PAYLOAD_LOCATION_DESCRIPTOR_TREE_GETS
+    assert invocation_budget.used == MAX_PAYLOAD_LOCATION_DESCRIPTOR_TREE_GETS
 
 
 def test_budgeted_exact_path_read_counts_tree_gets_separately_from_blob_get(monkeypatch) -> None:
