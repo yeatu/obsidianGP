@@ -4642,6 +4642,9 @@ def test_network_terminal_path_inventories_share_invocation_tree_budget() -> Non
     port = make_valid_candidate_taxonomy_history()
     exact_commit = port.head
     snapshot = dict(port.snapshots[exact_commit])
+    expected_taxonomy_file_count = sum(
+        1 for path in snapshot if path.startswith(f"{MEMORY_ROOT}taxonomy/")
+    )
     original_read_file = port.read_file
     read_budgets: list[GitTreeRequestBudget] = []
     walk_budgets: list[tuple[str, GitTreeRequestBudget]] = []
@@ -4692,7 +4695,7 @@ def test_network_terminal_path_inventories_share_invocation_tree_budget() -> Non
     assert result.complete is True
     assert result.event_record_file_count == result.event_count
     assert result.orphan_event_record_count == 0
-    assert result.taxonomy_snapshot_file_count == 1
+    assert result.taxonomy_snapshot_file_count == expected_taxonomy_file_count
     assert result.orphan_taxonomy_snapshot_count == 0
     assert {prefix for prefix, _budget in walk_budgets} == {
         EVENT_RECORD_PATH_PREFIX,
