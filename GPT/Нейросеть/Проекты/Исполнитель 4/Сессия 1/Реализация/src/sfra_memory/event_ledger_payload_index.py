@@ -50,6 +50,26 @@ class EventLedgerPayloadIndexError(ValueError):
     """The exact-commit payload-chunk map or location descriptor is invalid."""
 
 
+class _BudgetedExactCommitReadPort:
+    """Adapt a Git-data port so persisted B+ node reads share a separate GET budget."""
+
+    def __init__(self, port: Any, tree_get_budget: Any) -> None:
+        self._port = port
+        self._tree_get_budget = tree_get_budget
+
+    def read_file_streaming(self, commit_sha: str, path: str) -> bytes | None:
+        reader = getattr(self._port, "read_file_streaming_with_budget", None)
+        if not callable(reader):
+            raise EventLedgerPayloadIndexError(
+                "v3 payload-map node reads require a budget-aware exact-path reader"
+            )
+        return reader(
+            commit_sha,
+            path,
+            tree_get_budget=self._tree_get_budget,
+        )
+
+
 @dataclass(frozen=True, slots=True)
 class ResolvedPayloadChunkLocation:
     """One verified physical chunk location resolved from an immutable ledger root."""
@@ -189,6 +209,27 @@ class EventLedgerPayloadChunkIndex:
                 raise
             raise EventLedgerPayloadIndexError(f"payload-chunk root cannot be opened: {exc}") from exc
 
+    def bind_node_tree_get_budget(self, tree_get_budget: Any) -> None:
+        """Apply the audit's separate Tree GET budget to every persisted B+ node read.
+
+        The v3 B+ map uses the same immutable index-node namespace as v2, but
+        its point lookups are a distinct workload from descriptor/manifest/
+        physical-payload path walks. This method binds that workload to its
+        own explicit hard ceiling.
+        """
+        if self.schema_version != 3:
+            raise EventLedgerPayloadIndexError(
+                "payload-map node GET budgeting requires EventLedger v3"
+            )
+        if not callable(getattr(self._port, "read_file_streaming_with_budget", None)):
+            raise EventLedgerPayloadIndexError(
+                "v3 payload-map node reads require a budget-aware exact-path reader"
+            )
+        self._payload_chunks._read_port = _BudgetedExactCommitReadPort(
+            self._port,
+            tree_get_budget,
+        )
+
     def clear_cache(self) -> None:
         """Drop lazy B+ node/reference caches after one bounded audit page."""
         self._payload_chunks.nodes.clear()
@@ -246,8 +287,10 @@ class EventLedgerPayloadChunkIndex:
         try:
             key = payload_chunk_key(namespace, digest)
             value = self._payload_chunks.get(key)
-        except (CatalogueIndexError, EventLedgerIndexError, ValueError) as exc:
-            raise EventLedgerPayloadIndexError(f"payload-chunk index lookup is invalid: {exc}") from exc
+        except Exception as exc:
+            raise EventLedgerPayloadIndexError(
+                f"payload-chunk index lookup is invalid or exceeded its request budget: {exc}"
+            ) from exc
         if value is None:
             return None
 
@@ -279,10 +322,15 @@ class EventLedgerPayloadChunkIndex:
             exact_read = getattr(self._port, "read_file", None)
         if not callable(exact_read):
             raise EventLedgerPayloadIndexError("Git-data port has no exact-path file reader")
-        if tree_get_budget is not None:
-            bounded_read = getattr(self._port, "read_file_streaming_with_budget", None)
-        else:
-            bounded_read = None
+        bounded_read = (
+            getattr(self._port, "read_file_streaming_with_budget", None)
+            if tree_get_budget is not None
+            else None
+        )
+        if tree_get_budget is not None and not callable(bounded_read):
+            raise EventLedgerPayloadIndexError(
+                "v3 location descriptor reads require a budget-aware exact-path reader"
+            )
         try:
             raw = (
                 bounded_read(
@@ -290,7 +338,7 @@ class EventLedgerPayloadChunkIndex:
                     descriptor_path,
                     tree_get_budget=tree_get_budget,
                 )
-                if callable(bounded_read)
+                if tree_get_budget is not None
                 else exact_read(self.commit_sha, descriptor_path)
             )
         except EventLedgerPayloadIndexError:
