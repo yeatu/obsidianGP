@@ -2739,6 +2739,12 @@ def test_streaming_event_audit_resumes_by_replaying_exact_prefix() -> None:
     assert first.page_count == 1
     assert first.replayed_page_count == 0
     assert first.next_cursor is not None
+    expected_profile = AuditProfile.for_event_ledger_stream(
+        page_size=2,
+        max_pages=1,
+        scan_orphan_event_records=True,
+    )
+    assert first.audit_profile_sha256 == expected_profile.sha256
     assert first.event_record_file_count is None
     assert first.orphan_event_record_count is None
     # Entity Registry is validated only after the complete event stream.
@@ -2781,6 +2787,11 @@ def test_streaming_event_audit_resumes_by_replaying_exact_prefix() -> None:
     assert final.entities_verified == full.entities_verified == 0
     assert final.relation_revisions_verified == full.relation_revisions_verified == 0
     assert final.relations_verified == full.relations_verified == 0
+    assert final.audit_profile_sha256 == expected_profile.sha256
+    assert full.audit_profile_sha256 == AuditProfile.for_event_ledger_stream(
+        page_size=2,
+        scan_orphan_event_records=True,
+    ).sha256
     assert final.next_cursor is None
 
 
@@ -2939,25 +2950,18 @@ def test_streaming_event_audit_forged_later_cursor_position_cannot_skip_prefix()
     assert resumed.replayed_page_count == 4
 
 
-def test_streaming_event_audit_rejects_resume_when_replay_exceeds_work_budget() -> None:
+def test_streaming_event_audit_does_not_issue_dead_end_cursor_for_replay_budget() -> None:
     port, _root = make_empty_atomic_ledger_port()
     for number in range(1, 4):
         append_synthetic_event(port, number)
-    partial = audit_event_ledger_stream(
-        port,
-        port.head,
-        page_size=1,
-        max_pages=1,
-        max_work_pages=1,
-    )
-    assert partial.complete is False
-    assert partial.next_cursor is not None
+
+    # The first page can be verified, but the bound profile leaves no budget
+    # to replay it and verify a new page on the next invocation.
     with pytest.raises(EventLedgerStreamAuditError, match="work budget"):
         audit_event_ledger_stream(
             port,
             port.head,
             page_size=1,
-            resume_cursor=partial.next_cursor,
             max_pages=1,
             max_work_pages=1,
         )
@@ -3029,6 +3033,12 @@ def test_streaming_event_audit_cursor_profile_binds_catalogue_object_scan_option
     )
     assert without_scan.complete is False
     assert without_scan.next_cursor is not None
+    without_profile = AuditProfile.for_event_ledger_stream(
+        page_size=1,
+        max_pages=1,
+        scan_catalogue_objects=False,
+    )
+    assert without_scan.audit_profile_sha256 == without_profile.sha256
 
     with pytest.raises(EventLedgerStreamAuditError, match="cursor"):
         audit_event_ledger_stream(
@@ -3049,6 +3059,13 @@ def test_streaming_event_audit_cursor_profile_binds_catalogue_object_scan_option
     )
     assert with_scan.complete is False
     assert with_scan.next_cursor is not None
+    with_profile = AuditProfile.for_event_ledger_stream(
+        page_size=1,
+        max_pages=1,
+        scan_catalogue_objects=True,
+    )
+    assert with_scan.audit_profile_sha256 == with_profile.sha256
+    assert with_scan.audit_profile_sha256 != without_scan.audit_profile_sha256
 
     with pytest.raises(EventLedgerStreamAuditError, match="cursor"):
         audit_event_ledger_stream(
