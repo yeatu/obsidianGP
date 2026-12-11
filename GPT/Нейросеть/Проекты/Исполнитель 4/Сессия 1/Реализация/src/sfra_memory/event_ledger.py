@@ -4094,8 +4094,9 @@ def audit_event_ledger_stream(
                     iter_file_entries(
                         commit_sha,
                         prefix,
-                        tree_get_budget=(
-                            payload_tree_get_budget or bootstrap_tree_get_budget
+                        tree_get_budget=payload_namespace_tree_get_budgets.get(
+                            namespace,
+                            payload_tree_get_budget or bootstrap_tree_get_budget,
                         ),
                     )
                     if use_blob_entries and network_backed
