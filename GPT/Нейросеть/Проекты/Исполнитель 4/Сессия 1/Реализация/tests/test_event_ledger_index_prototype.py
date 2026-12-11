@@ -2569,10 +2569,28 @@ def seed_candidate_v2_catalogue(
             "sha256": root_sha,
         }
 
+    ledger_head_bytes = port.read_file(port.head, EVENT_LEDGER_HEAD_PATH)
+    assert ledger_head_bytes is not None
+    ledger_head = json.loads(ledger_head_bytes)
+    assert ledger_head["event_count"] == generation
+    event_head = None
+    updated_at = None
+    if generation:
+        last_event_sha = ledger_head["event_sha256"]
+        last_event_bytes = port.read_file(port.head, event_record_path(last_event_sha))
+        assert last_event_bytes is not None
+        last_event = json.loads(last_event_bytes)
+        event_head = {
+            "sequence": generation,
+            "event_id": last_event["event_id"],
+            "event_sha256": last_event_sha,
+        }
+        updated_at = last_event["created_at"]
+
     updates[CATALOGUE_V2_PATH] = canonical_json_bytes({
         "format": "sfra.memory.catalogue.v2",
         "schema_version": 2,
-        "generation": 0,
+        "generation": generation,
         "branch": MEMORY_BRANCH,
         "root": "memory/v1",
         "taxonomy": {
@@ -2584,8 +2602,8 @@ def seed_candidate_v2_catalogue(
         },
         "source_snapshots": [],
         "catalogue_indexes": pointers,
-        "event_head": None,
-        "updated_at": None,
+        "event_head": event_head,
+        "updated_at": updated_at,
     })
     return port.commit_files(
         updates,
