@@ -4170,9 +4170,10 @@ def audit_event_ledger_stream(
         if minimum_complete_items > max_items_per_invocation:
             raise EventLedgerStreamAuditError(
                 "v2 payload inventory cannot complete under the shared item budget: "
-                f"{inventory_items_scanned} replay item(s) plus {indexed_chunk_count} "
-                f"indexed physical chunk file(s) require at least {minimum_complete_items} "
-                f"items, but the selected profile allows {max_items_per_invocation}"
+                f"{inventory_items_scanned} manifest-part occurrence(s) were replayed and "
+                f"{indexed_chunk_count} physical chunk file(s) require at least "
+                f"{minimum_complete_items} items, but the selected profile allows "
+                f"{max_items_per_invocation}"
             )
         payload_chunk_file_count = 0
         orphan_payload_chunk_file_count = 0
