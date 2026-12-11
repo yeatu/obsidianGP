@@ -237,14 +237,6 @@ class AuditResumeCursor:
             raise AuditResumeCursorError(
                 "audit cursor phase is not requested by the audit profile"
             )
-        if (
-            self.phase == "events"
-            and self.phase_position not in (0, self.event_count)
-            and self.phase_position % self.page_size != 0
-        ):
-            raise AuditResumeCursorError(
-                "event replay cursor position must be on a page boundary or at the event count"
-            )
         phase_limit = (
             self.event_count
             if self.phase == "events"
@@ -253,6 +245,14 @@ class AuditResumeCursor:
         if self.phase_position > phase_limit:
             raise AuditResumeCursorError(
                 "audit cursor phase_position exceeds the configured phase bound"
+            )
+        if (
+            self.phase == "events"
+            and self.phase_position not in (0, self.event_count)
+            and self.phase_position % self.page_size != 0
+        ):
+            raise AuditResumeCursorError(
+                "event replay cursor position must be on a page boundary or at the event count"
             )
 
     def to_payload(self) -> dict[str, Any]:
