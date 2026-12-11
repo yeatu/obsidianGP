@@ -426,6 +426,111 @@ def test_candidate_v2_family_queries_page_all_search_families_on_one_exact_commi
     assert any(path.startswith(INDEX_NODE_PATH_PREFIX) for _commit, path in port.calls)
 
 
+def test_candidate_v2_unfiltered_artifact_query_uses_newest_timestamp_window() -> None:
+    port = _v2_port(count=130)
+    reader = MemoryReader(port)
+    catalogue = json.loads(port.files[CATALOGUE_PATH])
+    digests = reader._catalogue_family_digests(
+        COMMIT,
+        catalogue,
+        "computation_artifacts",
+        maximum=5000,
+    )
+
+    # Deliberately make the first appended object newest and the final appended
+    # object oldest. The unfiltered v2 query must select by timestamp, not B+
+    # append order, while keeping only its requested top window in the heap.
+    first_record = json.loads(
+        port.files[
+            f"memory/v1/objects/sha256/{digests[0].split(':', 1)[1]}.json"
+        ]
+    )
+    first_record["created_at"] = "2030-01-01T00:00:00Z"
+    first_record["artifact_id"] = logical_record_id(first_record, "artifact_id")
+    newest_digest = _replace_v2_family_object(
+        port,
+        "computation_artifacts",
+        digests[0],
+        canonical_json_bytes(first_record),
+    )
+
+    reader = MemoryReader(port)
+    catalogue = json.loads(port.files[CATALOGUE_PATH])
+    digests = reader._catalogue_family_digests(
+        COMMIT,
+        catalogue,
+        "computation_artifacts",
+        maximum=5000,
+    )
+    last_record = json.loads(
+        port.files[
+            f"memory/v1/objects/sha256/{digests[-1].split(':', 1)[1]}.json"
+        ]
+    )
+    last_record["created_at"] = "2020-01-01T00:00:00Z"
+    last_record["artifact_id"] = logical_record_id(last_record, "artifact_id")
+    oldest_digest = _replace_v2_family_object(
+        port,
+        "computation_artifacts",
+        digests[-1],
+        canonical_json_bytes(last_record),
+    )
+
+    reader = MemoryReader(port)
+    catalogue = json.loads(port.files[CATALOGUE_PATH])
+    current_digests = reader._catalogue_family_digests(
+        COMMIT,
+        catalogue,
+        "computation_artifacts",
+        maximum=5000,
+    )
+    all_candidates = [
+        {
+            "object_sha256": digest,
+            "record": reader._load_v2_catalogue_object(
+                COMMIT,
+                digest,
+                label="expected v2 artifact",
+            ),
+        }
+        for digest in current_digests
+    ]
+    expected = sorted(
+        all_candidates,
+        key=lambda item: (
+            reader_module._candidate_created_at(item["record"]),
+            item["object_sha256"],
+        ),
+        reverse=True,
+    )[:7]
+
+    page_calls: list[tuple[str, str | None]] = []
+    original_read_page = reader.read_catalogue_page
+
+    def tracked_read_page(family: str, *, cursor=None, limit=128, commit_sha=None):
+        page_calls.append((family, cursor))
+        return original_read_page(
+            family,
+            cursor=cursor,
+            limit=limit,
+            commit_sha=commit_sha,
+        )
+
+    reader.read_catalogue_page = tracked_read_page
+    result = reader.query_artifacts(limit=7, commit_sha=COMMIT)
+
+    assert [item["object_sha256"] for item in result] == [
+        item["object_sha256"] for item in expected
+    ]
+    assert result[0]["object_sha256"] == newest_digest
+    assert oldest_digest not in {item["object_sha256"] for item in result}
+    assert [family for family, _cursor in page_calls] == [
+        "computation_artifacts",
+        "computation_artifacts",
+    ]
+    assert len(result) == 7
+
+
 def test_candidate_v2_family_reader_fails_closed_on_corrupt_object_blob():
     port = _v2_port(count=3)
     # Read the final digest through the public page API, then corrupt only its
