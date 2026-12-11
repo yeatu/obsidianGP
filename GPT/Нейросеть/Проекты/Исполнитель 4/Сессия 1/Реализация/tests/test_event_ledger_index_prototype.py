@@ -352,22 +352,60 @@ def test_large_event_ledger_fixture_has_bounded_three_root_storage() -> None:
 
 
 def test_event_ledger_ordered_index_bulk_loads_one_million_synthetic_references() -> None:
-    """Exercise one million ordered event references without a million Git blobs."""
+    """Exercise one million ordered event references through a persisted stream."""
     event_count = 1_000_000
-    index = PersistentBPlusTree.bulk_load(
+    draft = PersistentBPlusTree.bulk_load(
         "ordered",
         ((sequence, event_sha(sequence + 1)) for sequence in range(event_count)),
         leaf_capacity=1_024,
         fanout=128,
     )
 
-    assert index.root.count == event_count
-    assert (index.root.minimum, index.root.maximum) == (0, event_count - 1)
-    assert index.height == 2
-    assert len(index.nodes) < 1_100
-    assert all(len(raw) <= MAX_BLOB_BYTES for raw in index.nodes.values())
+    assert draft.root.count == event_count
+    assert (draft.root.minimum, draft.root.maximum) == (0, event_count - 1)
+    assert draft.height == 2
+    assert len(draft.nodes) < 1_100
+    assert all(len(raw) <= MAX_BLOB_BYTES for raw in draft.nodes.values())
 
-    # Boundary and tail pages use the same page reader as exact-snapshot replay.
+    root_ref = draft.root
+    node_files = {
+        event_ledger_node_path(digest): raw
+        for digest, raw in draft.created_nodes.items()
+    }
+    assert len(node_files) == len(draft.nodes)
+    del draft
+
+    class ExactNodePort:
+        __slots__ = ("files", "read_count")
+
+        def __init__(self, files: dict[str, bytes]) -> None:
+            self.files = files
+            self.read_count = 0
+
+        def read_file(self, commit_sha: str, path: str) -> bytes | None:
+            if commit_sha != "a" * 40:
+                raise AssertionError("ordered index reader escaped its pinned commit")
+            self.read_count += 1
+            return self.files.get(path)
+
+        def read_file_streaming(self, commit_sha: str, path: str) -> bytes | None:
+            return self.read_file(commit_sha, path)
+
+    port = ExactNodePort(node_files)
+    index = PersistentBPlusTree.from_persisted_root(
+        "ordered",
+        root_ref,
+        leaf_capacity=1_024,
+        fanout=128,
+        port=port,
+        commit_sha="a" * 40,
+        node_path_prefix=EVENT_LEDGER_NODE_PATH_PREFIX,
+        node_path_sharded=True,
+        read_path_streaming=True,
+    )
+    assert not index.created_nodes
+
+    # Boundary and tail pages use the same exact-commit page reader as replay.
     assert index.page(0, 1) == [(0, event_sha(1))]
     assert index.page(1_023, 3) == [
         (1_023, event_sha(1_024)),
@@ -379,23 +417,30 @@ def test_event_ledger_ordered_index_bulk_loads_one_million_synthetic_references(
         for sequence in range(event_count - 10, event_count)
     ]
 
-    # Walk all one million entries as a stream. This proves full ordered
-    # coverage without materializing the output or retaining an O(N) result.
+    # The page samples warmed the lazy cache; clear it before measuring traversal.
+    index.nodes.clear()
+    index.refs.clear()
+    reads_before_stream = port.read_count
+
+    # Walk all one million entries as a stream. A persisted view has no
+    # created-node retention, and cache clearing occurs before each leaf batch
+    # is yielded. Only the bounded traversal frontier/current leaf may remain.
     scanned = 0
     for sequence, digest_value in index.iter_items(clear_cache_after_node=True):
         assert sequence == scanned
         assert digest_value.startswith("sha256:")
         if sequence in {0, 500_000, event_count - 1}:
             assert digest_value == event_sha(sequence + 1)
-        # Cache clearing occurs before the leaf batch is yielded. The current
-        # bounded leaf tuple is the only retained entry batch; no node cache
-        # accumulates as the million-entry traversal advances.
         assert not index.nodes
         assert not index.refs
+        assert not index.created_nodes
         scanned += 1
+
     assert scanned == event_count
+    assert port.read_count - reads_before_stream == len(node_files)
     assert not index.nodes
     assert not index.refs
+    assert not index.created_nodes
 
 
 def test_unpersisted_event_ledger_draft_cannot_issue_or_serve_persisted_cursors() -> None:
