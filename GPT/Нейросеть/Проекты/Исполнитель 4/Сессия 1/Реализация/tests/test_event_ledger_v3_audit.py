@@ -445,7 +445,11 @@ def test_auditor_verifies_v3_artifact_namespace_and_payload_bytes() -> None:
     )
     artifact_path_budget = invocation_budget.child(
         262,
-        purpose="artifacts event manifest/descriptor exact-path reads",
+        purpose="artifacts event manifest chunk exact-path reads",
+    )
+    descriptor_path_budget = invocation_budget.child(
+        263,
+        purpose="v3 descriptor exact-path reads",
     )
     pair, payload_index = _open_event_ledger_audit_indexes(
         port,
@@ -455,6 +459,23 @@ def test_auditor_verifies_v3_artifact_namespace_and_payload_bytes() -> None:
     )
     parent_used_before_payload = invocation_budget.used
     exact_reads: list[tuple[str, object]] = []
+    budgeted_reads: list[tuple[str, object]] = []
+    original_budgeted_read = port.read_file_streaming_with_budget
+
+    def tracked_budgeted_read(
+        commit_sha: str,
+        path: str,
+        *,
+        tree_get_budget,
+    ) -> bytes | None:
+        budgeted_reads.append((path, tree_get_budget))
+        return original_budgeted_read(
+            commit_sha,
+            path,
+            tree_get_budget=tree_get_budget,
+        )
+
+    port.read_file_streaming_with_budget = tracked_budgeted_read
 
     def read_artifact_file(commit_sha: str, path: str) -> bytes | None:
         exact_reads.append((path, artifact_path_budget))
@@ -470,27 +491,41 @@ def test_auditor_verifies_v3_artifact_namespace_and_payload_bytes() -> None:
         commit_sha=COMMIT,
         read_file=read_artifact_file,
         payload_index=payload_index,
-        namespace_tree_get_budgets={"artifacts": artifact_path_budget},
+        descriptor_tree_get_budget=descriptor_path_budget,
     )
 
     assert pair.event_count == 1
     assert payload_index.schema_version == 3
     assert verified == len(parts)
     assert b"".join(port.files[part.path] for part in parts) == payload
-    assert {path for path, _budget in exact_reads} == {
-        part.path for part in parts
-    }
+    assert {path for path, _budget in exact_reads} == {part.path for part in parts}
     assert all(budget is artifact_path_budget for _path, budget in exact_reads)
+    descriptor_reads = [
+        (path, budget) for path, budget in budgeted_reads
+        if path in descriptor_bytes
+    ]
+    chunk_reads = [
+        (path, budget) for path, budget in budgeted_reads
+        if path in {part.path for part in parts}
+    ]
+    assert len(descriptor_reads) == len(parts)
+    assert len(chunk_reads) == len(parts)
+    assert all(budget is descriptor_path_budget for _path, budget in descriptor_reads)
+    assert all(budget is artifact_path_budget for _path, budget in chunk_reads)
     expected_exact_paths = {part.path for part in parts} | set(descriptor_bytes)
-    # The budget-aware fake delegates to read_file_streaming(), so both
-    # descriptor and chunk paths must remain observable at the exact commit.
     assert {
         path for commit_sha, path in port.calls if commit_sha == COMMIT
     } >= expected_exact_paths
     assert len(exact_reads) == len(parts)
-    assert artifact_path_budget.used == len(parts) * 2
+    assert descriptor_path_budget.used == len(parts)
+    assert artifact_path_budget.used == len(parts)
+    assert descriptor_path_budget.parent is invocation_budget
     assert artifact_path_budget.parent is invocation_budget
-    assert invocation_budget.used == parent_used_before_payload + artifact_path_budget.used
+    assert invocation_budget.used == (
+        parent_used_before_payload
+        + descriptor_path_budget.used
+        + artifact_path_budget.used
+    )
 
 def test_public_auditor_replays_v3_chunked_interaction_through_exact_location_map():
     from sfra_memory.event_ledger import audit_event_ledger_stream
