@@ -5681,3 +5681,114 @@ def test_network_catalogue_object_inventory_rejects_path_only_adapter_before_rea
     assert iterator_calls == []
 
 
+
+
+def test_network_event_ledger_exact_reads_and_all_index_roots_share_invocation_tree_budget() -> None:
+    port = make_candidate_assignment_history()
+    catalogue = json.loads(
+        port.read_file(port.head, "memory/v1/catalogue/current.json")
+    )
+    taxonomy_digest = catalogue["taxonomy"]["sha256"]
+    proposal_time = "2026-12-11T13:00:00Z"
+    proposal = make_candidate_assignment_record(
+        taxonomy_digest,
+        state="proposed",
+        created_at=proposal_time,
+    )
+    append_candidate_assignment(
+        port,
+        proposal,
+        event_id="network-tree-budget-shared-proposal",
+        actor_type="assistant",
+        actor_id="synthetic-model",
+        created_at=proposal_time,
+    )
+    exact_commit = port.head
+    snapshot = dict(port.snapshots[exact_commit])
+    original_read_file = port.read_file
+
+    read_budgets: list[GitTreeRequestBudget] = []
+    exact_read_paths: list[str] = []
+    walk_budgets: list[tuple[str, GitTreeRequestBudget]] = []
+    blob_entry_reads: list[str] = []
+    unbudgeted_reads: list[str] = []
+
+    def budgeted_read(
+        commit_sha: str,
+        path: str,
+        *,
+        tree_get_budget: GitTreeRequestBudget,
+    ) -> bytes | None:
+        assert commit_sha == exact_commit
+        read_budgets.append(tree_get_budget)
+        exact_read_paths.append(path)
+        tree_get_budget.consume()
+        return original_read_file(commit_sha, path)
+
+    def unbudgeted_read(commit_sha: str, path: str) -> bytes | None:
+        unbudgeted_reads.append(path)
+        raise AssertionError(
+            f"network audit attempted an unbudgeted exact-path read: {path}"
+        )
+
+    def iter_file_entries(
+        commit_sha: str,
+        prefix: str,
+        *,
+        tree_get_budget: GitTreeRequestBudget,
+    ):
+        assert commit_sha == exact_commit
+        walk_budgets.append((prefix, tree_get_budget))
+        tree_get_budget.consume()
+        for path in sorted(snapshot):
+            if path.startswith(prefix):
+                yield SimpleNamespace(
+                    commit_sha=commit_sha,
+                    path=path,
+                    size=len(snapshot[path]),
+                    blob_sha="a" * 40,
+                )
+
+    def read_blob_entry(entry) -> bytes:
+        assert entry.commit_sha == exact_commit
+        blob_entry_reads.append(entry.path)
+        raw = snapshot.get(entry.path)
+        assert raw is not None
+        return raw
+
+    # Expose all required network capabilities, while making either legacy
+    # reader fail. Every exact path must use the same invocation-owned budget.
+    port.network_backed = True
+    port.read_file = unbudgeted_read
+    port.read_file_streaming = unbudgeted_read
+    port.read_file_streaming_with_budget = budgeted_read
+    port.iter_file_entries = iter_file_entries
+    port.read_blob_entry = read_blob_entry
+
+    result = audit_event_ledger_stream(
+        port,
+        exact_commit,
+        page_size=2,
+        scan_orphan_event_records=True,
+        scan_orphan_taxonomy_snapshots=True,
+        scan_orphan_facet_assignment_references=True,
+        scan_catalogue_objects=True,
+        max_items_per_invocation=1000,
+    )
+
+    assert result.complete is True
+    assert result.orphan_event_record_count == 0
+    assert result.orphan_taxonomy_snapshot_count == 0
+    assert result.orphan_facet_assignment_reference_count == 0
+    assert result.catalogue_object_files_verified is not None
+    assert unbudgeted_reads == []
+    assert read_budgets
+    assert walk_budgets
+    shared_budget = read_budgets[0]
+    assert all(budget is shared_budget for budget in read_budgets)
+    assert all(budget is shared_budget for _prefix, budget in walk_budgets)
+    assert shared_budget.used >= len(read_budgets) + len(walk_budgets)
+    assert "memory/v1/catalogue/current.json" in exact_read_paths
+    assert "memory/v1/ledger/facet-assignment-lineage/v1/HEAD.json" in exact_read_paths
+    assert any("facet-assignment-lineage" in path and "/nodes/" in path for path in exact_read_paths)
+    assert blob_entry_reads

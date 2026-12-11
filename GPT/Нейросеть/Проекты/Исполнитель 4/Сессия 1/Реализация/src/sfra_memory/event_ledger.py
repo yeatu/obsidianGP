@@ -1557,10 +1557,11 @@ def audit_event_ledger_stream(
     position and exact snapshot/profile bindings. Every resume replays the
     prefix from sequence zero; cursor contents never authorize skipping earlier events.
     Terminal continuation supports exactly one of orphan_event_records,
-    orphan_payload_chunks, orphan_taxonomy_snapshots or orphan_assignment_references.
-    Payload cursors replay v3 descriptor objects, then interaction and artifact
-    chunks, rebuilding the bounded SQLite reconciliation on every invocation.
-    Catalogue-object inventory remains all-or-fail.
+    orphan_payload_chunks, orphan_taxonomy_snapshots, orphan_assignment_references
+    or catalogue_objects. Payload cursors replay v3 descriptor objects, then
+    interaction and artifact chunks, rebuilding the bounded SQLite reconciliation
+    on every invocation. Catalogue-object cursors replay and revalidate their
+    saved exact-commit object-directory prefix on every invocation.
 
     For v2 orphan scans, the port may expose paired exact-commit
     iter_file_entries(commit_sha, prefix) and read_blob_entry(entry), or the
@@ -1663,9 +1664,9 @@ def audit_event_ledger_stream(
             "to bound exact-prefix EventLedger replay"
         )
 
-    read_exact_file = getattr(port, "read_file_streaming", None)
-    if not callable(read_exact_file):
-        read_exact_file = port.read_file
+    legacy_exact_reader = getattr(port, "read_file_streaming", None)
+    if not callable(legacy_exact_reader):
+        legacy_exact_reader = getattr(port, "read_file", None)
 
     from .github_gitdata import (
         GitHubGitDataPort,
@@ -1747,19 +1748,52 @@ def audit_event_ledger_stream(
                 "iter_file_entries() and read_blob_entry() together"
             )
 
-    def read_bootstrap_file(pinned_commit: str, path: str) -> bytes | None:
-        if callable(budgeted_exact_read):
+    # Exact-path reads in a network audit must all consume the same
+    # invocation budget. Payload namespace paths use their persistent child
+    # budgets; all other exact paths share the invocation parent directly.
+    payload_namespace_tree_get_budgets: dict[str, GitTreeRequestBudget] = {}
+    payload_descriptor_tree_get_budget: GitTreeRequestBudget | None = None
+
+    def tree_budget_for_path(path: str) -> GitTreeRequestBudget:
+        if (
+            payload_descriptor_tree_get_budget is not None
+            and path.startswith("memory/v1/payload-chunk-locations/")
+        ):
+            return payload_descriptor_tree_get_budget
+        for namespace in ("interactions", "artifacts"):
+            if path.startswith(f"memory/v1/{namespace}/chunks/"):
+                return payload_namespace_tree_get_budgets.get(
+                    namespace, bootstrap_tree_get_budget
+                )
+        return bootstrap_tree_get_budget
+
+    def read_exact_file(pinned_commit: str, path: str) -> bytes | None:
+        if network_backed:
             try:
                 return budgeted_exact_read(
                     pinned_commit,
                     path,
-                    tree_get_budget=bootstrap_tree_get_budget,
+                    tree_get_budget=tree_budget_for_path(path),
                 )
             except Exception as exc:
                 raise EventLedgerStreamAuditError(
+                    f"bounded exact-commit read failed: {exc}"
+                ) from exc
+        if not callable(legacy_exact_reader):
+            raise EventLedgerStreamAuditError(
+                "local EventLedger adapter does not expose an exact-commit file reader"
+            )
+        return legacy_exact_reader(pinned_commit, path)
+
+    def read_bootstrap_file(pinned_commit: str, path: str) -> bytes | None:
+        try:
+            return read_exact_file(pinned_commit, path)
+        except EventLedgerStreamAuditError as exc:
+            if network_backed:
+                raise EventLedgerStreamAuditError(
                     f"bounded exact-commit bootstrap read failed: {exc}"
                 ) from exc
-        return read_exact_file(pinned_commit, path)
+            raise
 
     head_bytes = read_bootstrap_file(commit_sha, EVENT_LEDGER_HEAD_PATH)
     if head_bytes is None:
@@ -1855,7 +1889,7 @@ def audit_event_ledger_stream(
     # v2 retains its existing per-namespace inventory contract.
     payload_tree_get_budget = (
         bootstrap_tree_get_budget
-        if payload_root_contract.schema_version == 3
+        if payload_root_contract.schema_version == 3 or network_backed
         else None
     )
     # Exact-path descriptor resolution and manifest-part reads are separate
@@ -1865,7 +1899,7 @@ def audit_event_ledger_stream(
         {
             namespace: payload_tree_get_budget.child(
                 MAX_PAYLOAD_CHUNK_NAMESPACE_TREE_GETS,
-                purpose=f"{namespace} event manifest/descriptor exact-path reads",
+                purpose=f"{namespace} payload exact-path reads and inventory",
             )
             for namespace in ("interactions", "artifacts")
         }
@@ -1877,7 +1911,7 @@ def audit_event_ledger_stream(
             MAX_PAYLOAD_LOCATION_DESCRIPTOR_TREE_GETS,
             purpose="v3 descriptor-directory replay/inventory",
         )
-        if payload_tree_get_budget is not None
+        if payload_tree_get_budget is not None and payload_root_contract.schema_version == 3
         else None
     )
     pair, payload_index = _open_event_ledger_audit_indexes(
@@ -1920,11 +1954,7 @@ def audit_event_ledger_stream(
             raise EventLedgerStreamAuditError(
                 "bounded v3 payload auditing requires read_file_streaming_with_budget()"
             )
-        active_budget = payload_tree_get_budget
-        for namespace in ("interactions", "artifacts"):
-            if path.startswith(f"memory/v1/{namespace}/chunks/"):
-                active_budget = payload_namespace_tree_get_budgets[namespace]
-                break
+        active_budget = tree_budget_for_path(path)
         try:
             return bounded_reader(
                 pinned_commit,
@@ -1956,7 +1986,7 @@ def audit_event_ledger_stream(
         """
         entry_iterator = getattr(port, "iter_file_entries", None)
         if callable(entry_iterator):
-            tree_get_budget = payload_tree_get_budget or bootstrap_tree_get_budget
+            tree_get_budget = tree_budget_for_path(prefix)
 
             def iter_validated_entries():
                 try:
@@ -2085,6 +2115,7 @@ def audit_event_ledger_stream(
                 port,
                 commit_sha,
                 lineage_root_bytes,
+                tree_get_budget=(bootstrap_tree_get_budget if network_backed else None),
             )
             if (
                 lineage.assignment_event_count != lineage_head["assignment_event_count"]
