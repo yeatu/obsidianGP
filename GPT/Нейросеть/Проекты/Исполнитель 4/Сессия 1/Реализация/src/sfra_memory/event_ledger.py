@@ -1580,9 +1580,41 @@ def audit_event_ledger_stream(
         raise EventLedgerStreamAuditError(f"invalid event-ledger audit profile: {exc}") from exc
     audit_profile_sha256 = audit_profile.sha256
 
-    read_exact_file = getattr(port, "read_file_streaming", None)
-    if not callable(read_exact_file):
-        read_exact_file = port.read_file
+    raw_read_exact_file = getattr(port, "read_file_streaming", None)
+    if not callable(raw_read_exact_file):
+        raw_read_exact_file = port.read_file
+
+    payload_chunk_tree_get_budgets: dict[str, Any] = {}
+    if scan_orphan_payload_chunks:
+        new_tree_get_budget = getattr(port, "new_tree_get_budget", None)
+        if callable(new_tree_get_budget):
+            try:
+                payload_chunk_tree_get_budgets = {
+                    namespace: new_tree_get_budget(
+                        scope=f"{namespace} payload manifest reads and physical inventory"
+                    )
+                    for namespace in ("interactions", "artifacts")
+                }
+            except (TypeError, ValueError) as exc:
+                raise EventLedgerStreamAuditError(
+                    f"payload chunk Tree GET budgets cannot be created: {exc}"
+                ) from exc
+
+    def read_exact_file(exact_commit_sha: str, exact_path: str) -> bytes | None:
+        for namespace, budget in payload_chunk_tree_get_budgets.items():
+            if exact_path.startswith(f"memory/v1/{namespace}/chunks/"):
+                try:
+                    return raw_read_exact_file(
+                        exact_commit_sha,
+                        exact_path,
+                        tree_get_budget=budget,
+                    )
+                except TypeError as exc:
+                    raise EventLedgerStreamAuditError(
+                        "Git-data port cannot share the payload namespace Tree GET budget "
+                        "with exact manifest reads"
+                    ) from exc
+        return raw_read_exact_file(exact_commit_sha, exact_path)
 
     head_bytes = read_exact_file(commit_sha, EVENT_LEDGER_HEAD_PATH)
     if head_bytes is None:
@@ -3096,11 +3128,28 @@ def audit_event_ledger_stream(
                 # Fixed counters enforce the 256-way physical layout bound without
                 # retaining a corpus-sized set of paths or digests.
                 shard_counts = [0] * 256
-                inventory = (
-                    iter_file_entries(commit_sha, prefix)
-                    if use_blob_entries
-                    else iter_paths(commit_sha, prefix)
-                )
+                if use_blob_entries:
+                    budget = payload_chunk_tree_get_budgets.get(namespace)
+                    if budget is None:
+                        inventory = iter_file_entries(commit_sha, prefix)
+                    else:
+                        try:
+                            inventory = iter_file_entries(
+                                commit_sha,
+                                prefix,
+                                tree_get_budget=budget,
+                            )
+                        except TypeError as exc:
+                            raise EventLedgerStreamAuditError(
+                                "Git-data port cannot share the payload namespace Tree GET budget "
+                                "with physical inventory"
+                            ) from exc
+                else:
+                    if namespace in payload_chunk_tree_get_budgets:
+                        raise EventLedgerStreamAuditError(
+                            "payload path-only inventory cannot prove the shared Tree GET budget"
+                        )
+                    inventory = iter_paths(commit_sha, prefix)
                 for item in inventory:
                     if use_blob_entries:
                         entry = item
