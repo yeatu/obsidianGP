@@ -11,7 +11,6 @@ import sfra_memory.event_ledger as event_ledger_module
 from sfra_memory.canonical import canonical_json_bytes, content_digest, logical_record_id
 from sfra_memory.audit_contract import serialize_audit_report
 from sfra_memory.audit_contract import AuditProfile
-from sfra_memory.audit_resume_cursor import AuditResumeCursor
 from sfra_memory.catalogue_index import (
     CatalogueIndexError,
     CatalogueIndexReadPort,
