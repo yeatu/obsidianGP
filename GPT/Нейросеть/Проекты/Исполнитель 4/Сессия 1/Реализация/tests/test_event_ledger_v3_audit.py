@@ -680,20 +680,20 @@ def test_public_v3_audit_charges_head_and_root_bootstrap_reads_to_one_shared_bud
     assert len(inventory_walks) == 3
     assert counters["tree_get_attempts"] > len(inventory_walks)
 
-    interaction_path_reads = [
+    descriptor_exact_reads = [
         (budget, path)
         for budget, path in budget_paths
         if not path.startswith(("inventory:", "inventory_scope:"))
-        and (
-            "/payload-chunk-locations/sha256/" in path
-            or path.startswith(interaction_prefix)
-        )
+        and path.startswith(descriptor_prefix)
     ]
-    assert interaction_path_reads
-    interaction_budget = interaction_path_reads[0][0]
-    assert interaction_budget.parent is parent_budget
-    assert interaction_budget.limit == 262
-    assert all(budget is interaction_budget for budget, _path in interaction_path_reads)
+    interaction_chunk_reads = [
+        (budget, path)
+        for budget, path in budget_paths
+        if not path.startswith(("inventory:", "inventory_scope:"))
+        and path.startswith(interaction_prefix)
+    ]
+    assert descriptor_exact_reads
+    assert interaction_chunk_reads
 
     scope_budgets = {
         path.removeprefix("inventory_scope:"): budget
@@ -706,22 +706,28 @@ def test_public_v3_audit_charges_head_and_root_bootstrap_reads_to_one_shared_bud
         if path.startswith("inventory:")
     }
     descriptor_budget = scope_budgets[descriptor_prefix]
+    interaction_budget = scope_budgets[interaction_prefix]
     artifact_budget = scope_budgets[artifact_prefix]
-    assert scope_budgets[interaction_prefix] is interaction_budget
     assert descriptor_budget.parent is parent_budget
     assert descriptor_budget.limit == 263
+    assert all(budget is descriptor_budget for budget, _path in descriptor_exact_reads)
+    assert interaction_budget.parent is parent_budget
+    assert interaction_budget.limit == 262
+    assert all(budget is interaction_budget for budget, _path in interaction_chunk_reads)
     assert artifact_budget.parent is parent_budget
     assert artifact_budget.limit == 262
     assert artifact_budget is not interaction_budget
 
     assert walk_budgets[descriptor_prefix].parent is descriptor_budget
     assert walk_budgets[descriptor_prefix].limit == 263
-    assert descriptor_budget.used == walk_budgets[descriptor_prefix].used
+    assert descriptor_budget.used == (
+        len(descriptor_exact_reads) + walk_budgets[descriptor_prefix].used
+    )
     assert walk_budgets[interaction_prefix].parent is interaction_budget
     assert walk_budgets[interaction_prefix].limit == 262
     assert walk_budgets[artifact_prefix].parent is artifact_budget
     assert walk_budgets[artifact_prefix].limit == 262
-    assert interaction_budget.used >= len(interaction_path_reads)
+    assert interaction_budget.used >= len(interaction_chunk_reads)
     assert artifact_budget.used == walk_budgets[artifact_prefix].used
 
 
