@@ -501,6 +501,7 @@ def test_public_v3_audit_charges_head_and_root_bootstrap_reads_to_one_shared_bud
 
     port, _record, chunks, result = _append_public_v3_chunked_interaction()
     observed: list[tuple[int, str]] = []
+    budget_objects = []
     original_read = port.read_file_streaming_with_budget
 
     class TrackingBudgetPort:
@@ -515,6 +516,7 @@ def test_public_v3_audit_charges_head_and_root_bootstrap_reads_to_one_shared_bud
             tree_get_budget,
         ) -> bytes | None:
             observed.append((id(tree_get_budget), path))
+            budget_objects.append(tree_get_budget)
             return original_read(
                 commit_sha,
                 path,
@@ -529,6 +531,9 @@ def test_public_v3_audit_charges_head_and_root_bootstrap_reads_to_one_shared_bud
             tree_get_budget,
         ):
             observed.append((id(tree_get_budget), "inventory:" + prefix))
+            budget_objects.append(tree_get_budget)
+            # The in-memory adapter models one directory Tree GET per prefix.
+            tree_get_budget.consume()
             yield from port.iter_file_entries(
                 commit_sha,
                 prefix,
@@ -559,6 +564,12 @@ def test_public_v3_audit_charges_head_and_root_bootstrap_reads_to_one_shared_bud
         "memory/v1/interactions/chunks/",
         "memory/v1/artifacts/chunks/",
     }
+    assert len({id(budget) for budget in budget_objects}) == 1
+    counters = report.audit_report["phase_counters"]["orphan_payload_chunks"]
+    assert counters["tree_get_attempts"] == budget_objects[0].used
+    assert counters["tree_get_attempts"] > len(
+        [item for item in observed if item[0] == "inventory"]
+    )
 
 
 @pytest.mark.parametrize(
