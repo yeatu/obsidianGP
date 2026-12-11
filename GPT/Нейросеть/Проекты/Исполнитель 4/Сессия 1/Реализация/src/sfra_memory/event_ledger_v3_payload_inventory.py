@@ -15,7 +15,11 @@ import tempfile
 from typing import Any, Callable
 
 from .canonical import content_digest
-from .github_gitdata import MAX_BLOB_BYTES
+from .github_gitdata import (
+    GitTreeRequestBudget,
+    MAX_BLOB_BYTES,
+    MAX_PAYLOAD_CHUNK_NAMESPACE_TREE_GETS,
+)
 from .payload_chunk_location_objects import (
     MAX_PAYLOAD_CHUNK_LOCATION_OBJECT_BYTES,
     PAYLOAD_CHUNK_LOCATION_OBJECT_PATH_PREFIX,
@@ -48,6 +52,7 @@ class EventLedgerV3PayloadInventoryResult:
     location_reference_count: int
     location_descriptor_file_count: int
     payload_chunk_file_count: int
+    tree_get_attempts: int
 
 
 def _read_exact(port: Any, commit_sha: str, path: str) -> bytes | None:
@@ -65,9 +70,14 @@ def _iter_inventory_entries(
     prefix: str,
     *,
     use_blob_entries: bool,
+    tree_get_budget: GitTreeRequestBudget | None,
 ):
     if use_blob_entries:
-        for entry in port.iter_file_entries(commit_sha, prefix):
+        for entry in port.iter_file_entries(
+            commit_sha,
+            prefix,
+            tree_get_budget=tree_get_budget,
+        ):
             entry_commit = getattr(entry, "commit_sha", None)
             path = getattr(entry, "path", None)
             size = getattr(entry, "size", None)
@@ -220,6 +230,7 @@ def audit_event_ledger_v3_payload_locations(
     *,
     consume_inventory_item: Callable[[str], None] | None = None,
     max_map_references: int = 100_000,
+    max_tree_gets: int = MAX_PAYLOAD_CHUNK_NAMESPACE_TREE_GETS,
 ) -> EventLedgerV3PayloadInventoryResult:
     """Reconcile v3 map references, descriptor objects and physical chunks at one commit.
 
@@ -250,6 +261,14 @@ def audit_event_ledger_v3_payload_locations(
         or max_map_references < 0
     ):
         raise EventLedgerV3PayloadInventoryError("v3 payload map reference bound is invalid")
+    if (
+        type(max_tree_gets) is not int
+        or not 1 <= max_tree_gets <= MAX_PAYLOAD_CHUNK_NAMESPACE_TREE_GETS
+    ):
+        raise EventLedgerV3PayloadInventoryError(
+            "v3 payload inventory Tree GET budget must be a positive integer "
+            f"no greater than {MAX_PAYLOAD_CHUNK_NAMESPACE_TREE_GETS}"
+        )
 
     reference_count = payload_index.location_reference_count
     if type(reference_count) is not int or not 0 <= reference_count <= max_map_references:
@@ -266,6 +285,7 @@ def audit_event_ledger_v3_payload_locations(
             "v3 payload inventory requires iter_file_entries() and read_blob_entry() together"
         )
     use_blob_entries = has_file_entries and has_blob_reader
+    tree_get_budget = GitTreeRequestBudget(max_tree_gets) if use_blob_entries else None
     iter_paths = getattr(port, "iter_paths", None)
     if not use_blob_entries and not callable(iter_paths):
         raise EventLedgerV3PayloadInventoryError(
@@ -339,6 +359,7 @@ def audit_event_ledger_v3_payload_locations(
                     commit_sha,
                     descriptor_prefix,
                     use_blob_entries=use_blob_entries,
+                    tree_get_budget=tree_get_budget,
                 ):
                     descriptor_sha, shard_index = _parse_location_object_path(path)
                     descriptor_shard_counts[shard_index] += 1
@@ -405,6 +426,7 @@ def audit_event_ledger_v3_payload_locations(
                         commit_sha,
                         chunk_prefix,
                         use_blob_entries=use_blob_entries,
+                        tree_get_budget=tree_get_budget,
                     ):
                         try:
                             chunk_sha, path_scheme, shard_index = parse_payload_chunk_inventory_path(
@@ -509,4 +531,5 @@ def audit_event_ledger_v3_payload_locations(
         location_reference_count=reference_count,
         location_descriptor_file_count=descriptor_file_count,
         payload_chunk_file_count=chunk_file_count,
+        tree_get_attempts=0 if tree_get_budget is None else tree_get_budget.used,
     )
