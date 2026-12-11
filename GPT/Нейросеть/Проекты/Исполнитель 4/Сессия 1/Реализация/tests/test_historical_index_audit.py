@@ -5,7 +5,7 @@ from typing import Iterator
 import pytest
 
 from sfra_memory.canonical import canonical_json_bytes, content_digest
-from sfra_memory.catalogue_index import INDEX_NODE_PATH_PREFIX
+from sfra_memory.catalogue_index import INDEX_NODE_PATH_PREFIX, catalogue_index_node_path
 from sfra_memory.catalogue_index import CatalogueIndexPair, PersistentBPlusTree
 from sfra_memory.catalogue_object_audit import CATALOGUE_FAMILIES
 from sfra_memory.event_ledger import (
@@ -415,3 +415,34 @@ def test_historical_audit_checks_root_descriptor_limit_before_next_tree_walk(mon
     # descriptor must be rejected before its nodes are traversed.
     assert walked == 2
 
+
+
+def test_historical_audit_rejects_catalogue_shards_over_the_configured_file_limit(monkeypatch):
+    port = populated_fixture()
+    flat_path = next(
+        path for path in port.files
+        if path.startswith(INDEX_NODE_PATH_PREFIX)
+        and len(path[len(INDEX_NODE_PATH_PREFIX):].split("/")) == 1
+    )
+    raw = port.files.pop(flat_path)
+    digest = content_digest(raw)
+    sharded_path = catalogue_index_node_path(digest, sharded=True)
+    port.files[sharded_path] = raw
+    shard = digest.split(":", 1)[1][:2]
+
+    serial = 0
+    while True:
+        orphan_raw = canonical_json_bytes({"synthetic_orphan": serial})
+        orphan_digest = content_digest(orphan_raw)
+        if orphan_digest.split(":", 1)[1][:2] == shard:
+            break
+        serial += 1
+    port.files[catalogue_index_node_path(orphan_digest, sharded=True)] = orphan_raw
+
+    monkeypatch.setattr(
+        historical_index_audit,
+        "MAX_CATALOGUE_NODE_FILES_PER_SHARD",
+        1,
+    )
+    with pytest.raises(HistoricalIndexAuditError, match="shard exceeds"):
+        audit_historical_index_nodes(port, PINNED_COMMIT)
