@@ -3166,7 +3166,7 @@ def audit_event_ledger_stream(
                     "iter_paths_with_budget",
                     None,
                 )
-                if use_blob_entries and descriptor_tree_budget is not None:
+                if use_blob_entries and payload_path_tree_budget is not None:
                     if not callable(iter_file_entries_with_budget):
                         raise EventLedgerStreamAuditError(
                             "v3 physical inventory requires a budget-aware blob-entry iterator"
@@ -3178,7 +3178,7 @@ def audit_event_ledger_stream(
                     )
                 elif use_blob_entries:
                     inventory = iter_file_entries(commit_sha, prefix)
-                elif descriptor_tree_budget is not None:
+                elif payload_path_tree_budget is not None:
                     if not callable(iter_paths_with_budget):
                         raise EventLedgerStreamAuditError(
                             "v3 physical inventory requires a budget-aware exact-path iterator"
@@ -3429,7 +3429,7 @@ def audit_event_ledger_stream(
         orphan_event_record_count=orphan_event_record_count,
         payload_chunks_verified=payload_chunks_verified,
         payload_path_tree_get_attempts=(
-            None if descriptor_tree_budget is None else descriptor_tree_budget.used
+            None if payload_path_tree_budget is None else payload_path_tree_budget.used
         ),
         payload_map_node_tree_get_attempts=(
             None
