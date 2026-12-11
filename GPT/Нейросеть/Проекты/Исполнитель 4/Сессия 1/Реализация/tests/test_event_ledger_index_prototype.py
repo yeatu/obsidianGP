@@ -1133,18 +1133,25 @@ def append_synthetic_payload_event(
     pair = load_pair_from_atomic_port(port)
     previous_sha = pair.ordered.get(pair.event_count - 1) if pair.event_count else None
     payload_object = canonical_json_bytes(payload_record)
-    event_bytes = event_record(
-        f"payload-event-{number:04d}",
-        pair.event_count + 1,
-        content_digest(payload_object),
-        previous_sha,
-        record_kind=record_kind,
-        event_type=(
-            "computation_artifact_added"
-            if record_kind == "computation_artifact"
-            else "interaction_record_added"
-        ),
+    event_value = json.loads(
+        event_record(
+            f"payload-event-{number:04d}",
+            pair.event_count + 1,
+            content_digest(payload_object),
+            previous_sha,
+            record_kind=record_kind,
+            event_type=(
+                "computation_artifact_added"
+                if record_kind == "computation_artifact"
+                else "interaction_record_added"
+            ),
+        )
     )
+    if record_kind == "computation_artifact":
+        # The payload's logical artifact ID is independent of its event sequence.
+        # Bind the event target to the actual immutable record, not the sequence.
+        event_value["target"]["target_id"] = payload_record.get("artifact_id")
+    event_bytes = canonical_json_bytes(event_value)
     plan = prepare_event_ledger_commit(
         pair,
         expected_head_sha=port.head,
@@ -1201,6 +1208,12 @@ def artifact_chunk_record(number: int) -> tuple[dict[str, object], str, bytes]:
         "format": "sfra.computation-artifact.v1",
         "schema_version": 1,
         "artifact_id": f"artifact-{number}",
+        "source_binding": {
+            "repository": "yeatu/obsidianGP",
+            "branch": "main",
+            "scope": "ГП/",
+            "commit_sha": "a" * 40,
+        },
         "payload": {
             "media_type": "application/vnd.sfra.context-pack+json",
             "sha256": digest,
@@ -2292,3 +2305,78 @@ def test_streaming_audit_rejects_orphan_facet_assignment_reference_files() -> No
             page_size=1,
             scan_orphan_facet_assignment_references=True,
         )
+
+
+def test_streaming_audit_accepts_computation_artifact_with_approved_source_binding() -> None:
+    port, _root = make_empty_atomic_ledger_port()
+    artifact, chunk_path, chunk_bytes = artifact_chunk_record(1)
+    artifact["source_binding"] = {
+        "repository": "yeatu/obsidianGP",
+        "branch": "main",
+        "scope": "ГП/",
+        "commit_sha": "a" * 40,
+    }
+    append_synthetic_payload_event(
+        port,
+        number=1,
+        record_kind="computation_artifact",
+        payload_record=artifact,
+        chunk_path=chunk_path,
+        chunk_bytes=chunk_bytes,
+    )
+
+    report = audit_event_ledger_stream(port, port.head, page_size=1)
+
+    assert report.event_count == 1
+    assert report.payload_chunks_verified == 1
+
+
+@pytest.mark.parametrize(
+    "source_binding",
+    [
+        {
+            "repository": "another/repository",
+            "branch": "main",
+            "scope": "ГП/",
+            "commit_sha": "a" * 40,
+        },
+        {
+            "repository": "yeatu/obsidianGP",
+            "branch": "feature",
+            "scope": "ГП/",
+            "commit_sha": "a" * 40,
+        },
+        {
+            "repository": "yeatu/obsidianGP",
+            "branch": "main",
+            "scope": "other/",
+            "commit_sha": "a" * 40,
+        },
+        {
+            "repository": "yeatu/obsidianGP",
+            "branch": "main",
+            "scope": "ГП/",
+            "commit_sha": "not-a-git-sha",
+        },
+    ],
+)
+def test_streaming_audit_rejects_computation_artifact_outside_approved_source_binding(
+    source_binding: dict[str, str],
+) -> None:
+    port, _root = make_empty_atomic_ledger_port()
+    artifact, chunk_path, chunk_bytes = artifact_chunk_record(1)
+    artifact["source_binding"] = source_binding
+    append_synthetic_payload_event(
+        port,
+        number=1,
+        record_kind="computation_artifact",
+        payload_record=artifact,
+        chunk_path=chunk_path,
+        chunk_bytes=chunk_bytes,
+    )
+
+    with pytest.raises(
+        EventLedgerStreamAuditError,
+        match="computation artifact source binding is outside the approved main",
+    ):
+        audit_event_ledger_stream(port, port.head, page_size=1)
