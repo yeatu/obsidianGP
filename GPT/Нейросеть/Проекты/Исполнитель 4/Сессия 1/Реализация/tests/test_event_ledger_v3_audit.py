@@ -236,20 +236,24 @@ def test_auditor_preserves_v2_digest_only_flat_path_resolution() -> None:
     assert (COMMIT, flat_path) in port.calls
 
 
-def test_auditor_refuses_v3_orphan_scan_until_physical_location_reconciliation_exists() -> None:
-    with pytest.raises(EventLedgerStreamAuditError, match="v3 payload location directory reconciliation"):
-        _validate_payload_inventory_mode(
-            SimpleNamespace(schema_version=3),
-            scan_orphan_payload_chunks=True,
-        )
+def test_auditor_accepts_supported_v2_and_v3_physical_inventory_modes() -> None:
     _validate_payload_inventory_mode(
         SimpleNamespace(schema_version=2),
         scan_orphan_payload_chunks=True,
     )
     _validate_payload_inventory_mode(
         SimpleNamespace(schema_version=3),
+        scan_orphan_payload_chunks=True,
+    )
+    _validate_payload_inventory_mode(
+        SimpleNamespace(schema_version=3),
         scan_orphan_payload_chunks=False,
     )
+    with pytest.raises(EventLedgerStreamAuditError, match="explicit EventLedger v2 or v3"):
+        _validate_payload_inventory_mode(
+            SimpleNamespace(schema_version=4),
+            scan_orphan_payload_chunks=True,
+        )
 
 
 def test_payload_index_cache_can_be_cleared_between_bounded_audit_pages() -> None:
@@ -435,4 +439,63 @@ def test_auditor_verifies_v3_artifact_namespace_and_payload_bytes() -> None:
     assert verified == len(parts)
     assert b"".join(port.files[part.path] for part in parts) == payload
     assert all((COMMIT, part.path) in port.calls for part in parts)
+
+def test_public_auditor_verifies_v3_chunked_event_and_physical_inventory() -> None:
+    from sfra_memory.event_ledger import audit_event_ledger_stream
+    from sfra_memory.store import MemoryStore
+    from test_store_v3 import _append_args, _candidate_port, _chunked_interaction
+
+    port = _candidate_port()
+    record, chunks = _chunked_interaction()
+    result = MemoryStore(port).append_record_v3(
+        **_append_args("auditor-v3-public-interaction", record, chunks)
+    )
+
+    report = audit_event_ledger_stream(
+        port,
+        result.commit_sha,
+        page_size=1,
+        scan_orphan_payload_chunks=True,
+    )
+
+    assert report.complete is True
+    assert report.commit_sha == result.commit_sha
+    assert report.event_count == 1
+    assert report.payload_chunks_verified == len(chunks)
+    assert report.payload_chunk_file_count == len(chunks)
+    assert report.orphan_payload_chunk_file_count == 0
+
+
+def test_public_auditor_rejects_duplicate_v3_chunk_at_unindexed_flat_location() -> None:
+    from sfra_memory.event_ledger import audit_event_ledger_stream
+    from sfra_memory.store import MemoryStore
+    from test_store_v3 import _append_args, _candidate_port, _chunked_interaction
+
+    port = _candidate_port()
+    record, chunks = _chunked_interaction()
+    result = MemoryStore(port).append_record_v3(
+        **_append_args("auditor-v3-duplicate-location", record, chunks)
+    )
+    snapshot = port.snapshots[result.commit_sha]
+    stored_record = json.loads(snapshot[result.object_path])
+    part = stored_record["transcript_payload"]["parts"][0]
+    sharded_path = part["path"]
+    flat_path = payload_chunk_path(
+        "interactions",
+        part["sha256"],
+        FLAT_SHA256_V1,
+    )
+    duplicate_commit = port.commit_files(
+        {flat_path: snapshot[sharded_path]},
+        expected_head=result.commit_sha,
+        message="Synthetic duplicate v3 chunk at unindexed flat path",
+    )
+
+    with pytest.raises(EventLedgerStreamAuditError, match="unindexed orphan file"):
+        audit_event_ledger_stream(
+            port,
+            duplicate_commit,
+            page_size=1,
+            scan_orphan_payload_chunks=True,
+        )
 
