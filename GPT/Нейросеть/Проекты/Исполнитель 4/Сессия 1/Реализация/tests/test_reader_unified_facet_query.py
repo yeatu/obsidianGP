@@ -330,11 +330,11 @@ def test_artifact_query_scans_bounded_family_before_selecting_newest_window(monk
         ("a", "2026-12-09T12:00:03Z"),
         ("b", "2026-12-09T12:00:01Z"),
         ("c", "2026-12-09T12:00:02Z"),
+        ("d", None),
     ):
         record = {
             "format": "sfra.computation-artifact.v1",
             "artifact_kind": "b1_context_pack",
-            "created_at": created_at,
             "source_binding": {
                 "repository": "yeatu/obsidianGP",
                 "branch": "main",
@@ -345,6 +345,8 @@ def test_artifact_query_scans_bounded_family_before_selecting_newest_window(monk
             "node_refs": [],
             "interaction_refs": [],
         }
+        if created_at is not None:
+            record["created_at"] = created_at
         record["artifact_id"] = logical_record_id(record, "artifact_id")
         digest = content_digest(canonical_json_bytes(record))
         artifacts.append(digest)
@@ -358,6 +360,10 @@ def test_artifact_query_scans_bounded_family_before_selecting_newest_window(monk
     reader._load_object = lambda head, digest: artifacts_by_digest[digest]
 
     result = reader.query_artifacts(limit=2)
+    full_result = reader.query_artifacts(limit=4)
 
     assert [item["object_sha256"] for item in result] == [artifacts[0], artifacts[2]]
+    assert [item["object_sha256"] for item in full_result] == [
+        artifacts[0], artifacts[2], artifacts[1], artifacts[3]
+    ]
 
