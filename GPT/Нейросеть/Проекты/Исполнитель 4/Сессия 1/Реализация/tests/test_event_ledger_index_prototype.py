@@ -3896,7 +3896,6 @@ def test_streaming_audit_uses_exact_commit_blob_entries_for_chunk_inventory() ->
         message="Synthetic immutable payload inventory snapshot with orphan chunk",
     )
     port.network_backed = True
-    port.network_backed = True
     port.read_calls.clear()
     port.path_scan_calls.clear()
     port.blob_entry_scans.clear()
