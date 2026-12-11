@@ -555,6 +555,113 @@ def test_shared_audit_budget_preserves_263_get_descriptor_directory_ceiling(monk
     assert invocation_budget.used == MAX_PAYLOAD_LOCATION_DESCRIPTOR_TREE_GETS
 
 
+def test_manifest_exact_path_reads_share_aggregate_budget_and_keep_per_namespace_ceiling(monkeypatch) -> None:
+    interaction_payload = b"synthetic interaction manifest chunk"
+    artifact_payload = b"synthetic artifact manifest chunk"
+    interaction_digest = "sha256:" + hashlib.sha256(interaction_payload).hexdigest()
+    artifact_digest = "sha256:" + hashlib.sha256(artifact_payload).hexdigest()
+    interaction_path = payload_chunk_path(
+        "interactions",
+        interaction_digest,
+        SHA256_PREFIX_2_V1,
+    )
+    artifact_path = payload_chunk_path(
+        "artifacts",
+        artifact_digest,
+        SHA256_PREFIX_2_V1,
+    )
+    fake = ShardedChunkGitHub(
+        {
+            interaction_path: interaction_payload,
+            artifact_path: artifact_payload,
+        }
+    )
+    monkeypatch.setattr("sfra_memory.github_gitdata.urlopen", fake.urlopen)
+    port = GitHubGitDataPort(
+        REPOSITORY,
+        "synthetic-token",
+        api_url="https://api.github.com",
+        timeout=1.0,
+    )
+    invocation_budget = GitTreeRequestBudget(
+        4096,
+        purpose="synthetic complete v3 audit",
+    )
+    interaction_budget = invocation_budget.child(
+        MAX_PAYLOAD_CHUNK_NAMESPACE_TREE_GETS,
+        purpose="interactions event manifest/descriptor exact-path reads",
+    )
+    artifact_budget = invocation_budget.child(
+        MAX_PAYLOAD_CHUNK_NAMESPACE_TREE_GETS,
+        purpose="artifacts event manifest/descriptor exact-path reads",
+    )
+
+    def clear_non_recursive_tree_cache() -> None:
+        # Make every exact-path read cold. Commit lookup is not a Tree GET.
+        port._tree_entry_cache.clear()
+        port._tree_entry_cache_bytes = 0
+
+    # A sharded chunk path has seven components and therefore seven uncached
+    # non-recursive Tree GETs. Thirty-seven reads consume 259 namespace slots.
+    for _ in range(MAX_PAYLOAD_CHUNK_NAMESPACE_TREE_GETS // 7):
+        clear_non_recursive_tree_cache()
+        assert port.read_file_streaming_with_budget(
+            COMMIT_SHA,
+            interaction_path,
+            tree_get_budget=interaction_budget,
+        ) == interaction_payload
+
+    assert interaction_budget.used == 259
+    clear_non_recursive_tree_cache()
+    with pytest.raises(
+        GitDataError,
+        match="interactions event manifest/descriptor exact-path reads exceeded its 262-request",
+    ):
+        port.read_file_streaming_with_budget(
+            COMMIT_SHA,
+            interaction_path,
+            tree_get_budget=interaction_budget,
+        )
+
+    tree_gets = [
+        call for call in fake.calls
+        if call[0] == "GET" and "/git/trees/" in call[1]
+    ]
+    blob_gets = [
+        call for call in fake.calls
+        if call[0] == "GET" and "/git/blobs/" in call[1]
+    ]
+    assert len(tree_gets) == 262
+    assert len(blob_gets) == 37
+    assert interaction_budget.used == 262
+    assert invocation_budget.used == 262
+
+    # Exhausting interactions must not consume the sibling artifact budget.
+    clear_non_recursive_tree_cache()
+    assert port.read_file_streaming_with_budget(
+        COMMIT_SHA,
+        artifact_path,
+        tree_get_budget=artifact_budget,
+    ) == artifact_payload
+
+    all_tree_gets = [
+        call for call in fake.calls
+        if call[0] == "GET" and "/git/trees/" in call[1]
+    ]
+    all_blob_gets = [
+        call for call in fake.calls
+        if call[0] == "GET" and "/git/blobs/" in call[1]
+    ]
+    assert artifact_budget.parent is invocation_budget
+    assert artifact_budget is not interaction_budget
+    assert artifact_budget.limit == MAX_PAYLOAD_CHUNK_NAMESPACE_TREE_GETS
+    assert artifact_budget.used == 7
+    assert interaction_budget.used == 262
+    assert invocation_budget.used == 269
+    assert len(all_tree_gets) == 269
+    assert len(all_blob_gets) == 38
+
+
 def test_budgeted_exact_path_read_counts_tree_gets_separately_from_blob_get(monkeypatch) -> None:
     path = "memory/v1/ledger/v3/payload-chunk-locations/sha256/ab/" + "1" * 62 + ".json"
     payload = b"synthetic descriptor bytes"
