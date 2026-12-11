@@ -1690,6 +1690,13 @@ def audit_event_ledger_stream(
         raise EventLedgerStreamAuditError(
             "network-backed EventLedger auditing requires read_file_streaming_with_budget()"
         )
+    if network_backed and (
+        scan_orphan_event_records or scan_orphan_taxonomy_snapshots
+    ) and not callable(getattr(port, "iter_file_entries", None)):
+        raise EventLedgerStreamAuditError(
+            "network-backed terminal path inventories require iter_file_entries() "
+            "with the invocation-owned tree request budget"
+        )
     if network_backed and scan_orphan_facet_assignment_references:
         entry_iterator = getattr(port, "iter_file_entries", None)
         blob_reader = getattr(port, "read_blob_entry", None)
@@ -1908,6 +1915,57 @@ def audit_event_ledger_stream(
                 f"{max_items_per_invocation} exceeded during {phase}"
             )
         inventory_items_scanned += 1
+
+    def iter_terminal_inventory_paths(prefix: str, phase: str):
+        """Enumerate a terminal path inventory with the shared Tree GET budget.
+
+        Network-backed ports must expose immutable Git blob entries so the
+        directory walk is charged to the invocation budget. Legacy path-only
+        adapters remain supported for local synthetic fixtures.
+        """
+        entry_iterator = getattr(port, "iter_file_entries", None)
+        if callable(entry_iterator):
+            tree_get_budget = payload_tree_get_budget or bootstrap_tree_get_budget
+
+            def iter_validated_entries():
+                try:
+                    entries = entry_iterator(
+                        commit_sha,
+                        prefix,
+                        tree_get_budget=tree_get_budget,
+                    )
+                    for entry in entries:
+                        entry_commit = getattr(entry, "commit_sha", None)
+                        entry_path = getattr(entry, "path", None)
+                        if entry_commit != commit_sha:
+                            raise EventLedgerStreamAuditError(
+                                f"{phase} blob entry is not pinned to the audited commit"
+                            )
+                        if not isinstance(entry_path, str) or not entry_path.startswith(prefix):
+                            raise EventLedgerStreamAuditError(
+                                f"{phase} blob entry returned a path outside its exact prefix"
+                            )
+                        yield entry_path
+                except EventLedgerStreamAuditError:
+                    raise
+                except Exception as exc:
+                    raise EventLedgerStreamAuditError(
+                        f"{phase} budgeted exact-commit directory enumeration failed: {exc}"
+                    ) from exc
+
+            return iter(iter_validated_entries())
+
+        if network_backed:
+            raise EventLedgerStreamAuditError(
+                f"network-backed {phase} inventory requires iter_file_entries() "
+                "with the invocation-owned tree request budget"
+            )
+        iter_paths = getattr(port, "iter_paths", None)
+        if not callable(iter_paths):
+            raise EventLedgerStreamAuditError(
+                f"{phase} inventory requires exact-commit iter_paths() or iter_file_entries()"
+            )
+        return iter(iter_paths(commit_sha, prefix))
 
     resume_position = 0
     phase_cursor_token = (
@@ -3170,11 +3228,6 @@ def audit_event_ledger_stream(
     taxonomy_snapshot_file_count: int | None = None
     orphan_taxonomy_snapshot_count: int | None = None
     if scan_orphan_taxonomy_snapshots:
-        iter_paths = getattr(port, "iter_paths", None)
-        if not callable(iter_paths):
-            raise EventLedgerStreamAuditError(
-                "orphan taxonomy snapshot scan requires a port with exact-commit iter_paths()"
-            )
         taxonomy_snapshot_file_count = 0
         orphan_taxonomy_snapshot_count = 0
         matched_taxonomy_snapshot_count = 0
@@ -3185,7 +3238,7 @@ def audit_event_ledger_stream(
             else terminal_phase_cursor.phase_position
         )
         phase_new_items = 0
-        phase_iterator = iter(iter_paths(commit_sha, prefix))
+        phase_iterator = iter_terminal_inventory_paths(prefix, "taxonomy snapshot")
         try:
             while True:
                 try:
@@ -3541,11 +3594,6 @@ def audit_event_ledger_stream(
     event_record_file_count: int | None = None
     orphan_event_record_count: int | None = None
     if scan_orphan_event_records:
-        iter_paths = getattr(port, "iter_paths", None)
-        if not callable(iter_paths):
-            raise EventLedgerStreamAuditError(
-                "orphan event-record scan requires a port with exact-commit iter_paths()"
-            )
         event_record_file_count = 0
         orphan_event_record_count = 0
         indexed_event_file_count = 0
@@ -3553,7 +3601,7 @@ def audit_event_ledger_stream(
             0 if terminal_phase_cursor is None else terminal_phase_cursor.phase_position
         )
         phase_new_items = 0
-        phase_iterator = iter(iter_paths(commit_sha, EVENT_RECORD_PATH_PREFIX))
+        phase_iterator = iter_terminal_inventory_paths(EVENT_RECORD_PATH_PREFIX, "event-record")
         try:
             while True:
                 try:
