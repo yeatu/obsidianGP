@@ -57,6 +57,7 @@ from .facet_assignment_lineage import (
     FACET_ASSIGNMENT_LINEAGE_REF_PATH_PREFIX,
     FacetAssignmentLineageError,
     FacetAssignmentLineageIndex,
+    FacetAssignmentLineageReference,
     build_facet_assignment_lineage_head,
     cardinality_group_key_for_assignment,
     facet_assignment_cardinality_group_key,
@@ -1555,6 +1556,10 @@ def audit_event_ledger_stream(
     prefers exact Git blob-entry reads. Mode A cursors carry only a phase
     position and exact snapshot/profile bindings. Every resume replays the
     prefix from sequence zero; cursor contents never authorize skipping earlier events.
+    Phase-aware runtime continuation supports exactly one terminal phase per
+    profile: orphan_event_records, orphan_taxonomy_snapshots or
+    orphan_assignment_references. Payload chunks and catalogue-object
+    inventories remain all-or-fail.
 
     For v2 orphan scans, the port may expose paired exact-commit
     iter_file_entries(commit_sha, prefix) and read_blob_entry(entry), or the
@@ -1631,17 +1636,27 @@ def audit_event_ledger_stream(
             "phase-aware audit resume requires the same profile-bound "
             "max_phase_items_per_invocation value"
         )
-    if max_phase_items_per_invocation is not None and (
-        not scan_orphan_event_records
-        or scan_orphan_payload_chunks
-        or scan_orphan_taxonomy_snapshots
-        or scan_orphan_facet_assignment_references
-        or scan_catalogue_objects
-    ):
-        raise EventLedgerStreamAuditError(
-            "phase-aware continuation currently supports only the "
-            "orphan_event_records terminal phase"
-        )
+    phase_target: str | None = None
+    if max_phase_items_per_invocation is not None:
+        selected_phase_targets = [
+            phase
+            for phase, enabled in (
+                ("orphan_event_records", scan_orphan_event_records),
+                ("orphan_taxonomy_snapshots", scan_orphan_taxonomy_snapshots),
+                ("orphan_assignment_references", scan_orphan_facet_assignment_references),
+            )
+            if enabled
+        ]
+        if (
+            len(selected_phase_targets) != 1
+            or scan_orphan_payload_chunks
+            or scan_catalogue_objects
+        ):
+            raise EventLedgerStreamAuditError(
+                "phase-aware continuation currently supports exactly one terminal phase: "
+                "orphan_event_records, orphan_taxonomy_snapshots or orphan_assignment_references"
+            )
+        phase_target = selected_phase_targets[0]
     if max_phase_items_per_invocation is not None and max_work_pages is None:
         raise EventLedgerStreamAuditError(
             "phase-aware continuation requires a finite max_work_pages value "
@@ -2156,9 +2171,9 @@ def audit_event_ledger_stream(
                 expected_snapshot=audit_snapshot,
                 expected_event_count=event_count,
             )
-            if terminal_phase_cursor.phase != "orphan_event_records":
+            if phase_target is None or terminal_phase_cursor.phase != phase_target:
                 raise AuditResumeCursorError(
-                    "this runtime slice supports only the orphan_event_records phase"
+                    "phase-aware cursor does not match the one selected terminal inventory phase"
                 )
             replay_plan = build_audit_replay_plan(
                 audit_profile,
@@ -2168,7 +2183,7 @@ def audit_event_ledger_stream(
             )
             if (
                 not replay_plan
-                or replay_plan[-1].phase != "orphan_event_records"
+                or replay_plan[-1].phase != phase_target
                 or replay_plan[-1].stop_after_items != terminal_phase_cursor.phase_position
             ):
                 raise AuditResumeCursorError(
@@ -2186,7 +2201,7 @@ def audit_event_ledger_stream(
                 audit_profile,
                 audit_snapshot,
                 event_count=event_count,
-                phase="orphan_event_records",
+                phase=phase_target,
                 phase_position=0,
             )
         except AuditResumeCursorError as exc:
@@ -2218,918 +2233,12 @@ def audit_event_ledger_stream(
     timeline_taxonomy_path: str | None = None
     taxonomy_snapshot_paths: set[str] = set()
     taxonomy_snapshots_verified = 0
-    taxonomy_snapshot_file_count: int | None = None
-    orphan_taxonomy_snapshot_count: int | None = None
-    last_event_id: str | None = None
-    last_event_created_at: str | None = None
-    record_schema_validators: dict[str, Draft202012Validator] = {}
-    entity_registry_audit = EntityRegistryStreamAudit()
-
-    def load_record_schema(record_kind: str) -> Draft202012Validator:
-        cached = record_schema_validators.get(record_kind)
-        if cached is not None:
-            return cached
-        schema_path = _EVENT_RECORD_SCHEMA_PATHS.get(record_kind)
-        if schema_path is None:
-            raise EventLedgerStreamAuditError(
-                f"candidate v2 record kind {record_kind!r} has no supported versioned schema"
-            )
-        schema_bytes = read_exact_file(commit_sha, schema_path)
-        if schema_bytes is None or len(schema_bytes) > MAX_BLOB_BYTES:
-            raise EventLedgerStreamAuditError(
-                f"required {record_kind} schema is missing or oversized"
-            )
-        try:
-            def reject_duplicate_schema_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
-                result: dict[str, Any] = {}
-                for key, value in pairs:
-                    if key in result:
-                        raise ValueError("duplicate JSON key")
-                    result[key] = value
-                return result
-
-            schema = json.loads(
-                schema_bytes.decode("utf-8", errors="strict"),
-                object_pairs_hook=reject_duplicate_schema_keys,
-            )
-            if not isinstance(schema, dict):
-                raise ValueError("schema must be a JSON object")
-            Draft202012Validator.check_schema(schema)
-            validator = Draft202012Validator(schema, format_checker=FormatChecker())
-        except (UnicodeDecodeError, json.JSONDecodeError, SchemaError, TypeError, ValueError):
-            raise EventLedgerStreamAuditError(
-                f"required {record_kind} schema is invalid"
-            ) from None
-        record_schema_validators[record_kind] = validator
-        return validator
-
-    def read_assignment_object(
-        digest: str,
-        *,
-        expected_assignment_id: str | None = None,
-    ) -> dict[str, Any]:
-        nonlocal facet_assignment_schema_validator
-        if not isinstance(digest, str) or not SHA256_REF_RE.fullmatch(digest):
-            raise EventLedgerStreamAuditError("facet-assignment object digest is invalid")
-        path = event_payload_object_path(digest)
-        raw = read_exact_file(commit_sha, path)
-        if raw is None or len(raw) > MAX_BLOB_BYTES or content_digest(raw) != digest:
-            raise EventLedgerStreamAuditError(
-                "facet-assignment payload object is missing, oversized or corrupt"
-            )
-        try:
-            value = _strict_json_object(raw, "facet-assignment payload object")
-        except EventLedgerIndexError as exc:
-            raise EventLedgerStreamAuditError(str(exc)) from exc
-        logical_id = value.get("assignment_id")
-        if (
-            value.get("format") != "sfra.facet-assignment.v1"
-            or type(value.get("schema_version")) is not int
-            or value.get("schema_version") != 1
-            or not isinstance(logical_id, str)
-            or logical_id != logical_record_id(value, "assignment_id")
-            or (
-                expected_assignment_id is not None
-                and logical_id != expected_assignment_id
-            )
-        ):
-            raise EventLedgerStreamAuditError(
-                "facet-assignment immutable object identity is invalid"
-            )
-        if facet_assignment_schema_validator is None:
-            schema_bytes = read_exact_file(commit_sha, FACET_ASSIGNMENT_SCHEMA_PATH)
-            if schema_bytes is None or len(schema_bytes) > MAX_BLOB_BYTES:
-                raise EventLedgerStreamAuditError(
-                    "facet-assignment schema is missing or oversized"
-                )
-            try:
-                assignment_schema = json.loads(
-                    schema_bytes.decode("utf-8", errors="strict")
-                )
-                if not isinstance(assignment_schema, dict):
-                    raise ValueError("facet-assignment schema must be an object")
-                Draft202012Validator.check_schema(assignment_schema)
-                facet_assignment_schema_validator = Draft202012Validator(
-                    assignment_schema,
-                    format_checker=FormatChecker(),
-                )
-            except (EventLedgerIndexError, SchemaError, TypeError, ValueError) as exc:
-                raise EventLedgerStreamAuditError(
-                    f"facet-assignment schema is invalid: {type(exc).__name__}"
-                ) from exc
-        try:
-            facet_assignment_schema_validator.validate(value)
-        except ValidationError as exc:
-            raise EventLedgerStreamAuditError(
-                f"facet-assignment immutable object failed schema validation: {type(exc).__name__}"
-            ) from exc
-        return value
-
-    def ensure_taxonomy_timeline() -> None:
-        nonlocal taxonomy_schema_validator
-        nonlocal timeline_taxonomy, timeline_taxonomy_digest, timeline_taxonomy_path
-        nonlocal taxonomy_snapshots_verified
-
-        if timeline_taxonomy is not None:
-            return
-        schema_bytes = read_exact_file(commit_sha, TAXONOMY_SCHEMA_PATH)
-        if schema_bytes is None or len(schema_bytes) > MAX_BLOB_BYTES:
-            raise EventLedgerStreamAuditError("facet taxonomy schema is missing or oversized")
-        try:
-            schema = json.loads(schema_bytes.decode("utf-8", errors="strict"))
-            Draft202012Validator.check_schema(schema)
-            taxonomy_schema_validator = Draft202012Validator(
-                schema,
-                format_checker=FormatChecker(),
-            )
-        except (UnicodeDecodeError, json.JSONDecodeError, SchemaError, TypeError, ValueError):
-            raise EventLedgerStreamAuditError("facet taxonomy schema is invalid") from None
-
-        initial_bytes = read_exact_file(commit_sha, TAXONOMY_INITIAL_PATH)
-        if initial_bytes is None or len(initial_bytes) > MAX_BLOB_BYTES:
-            raise EventLedgerStreamAuditError("initial facet taxonomy snapshot is missing or oversized")
-        try:
-            initial = json.loads(initial_bytes.decode("utf-8", errors="strict"))
-            if not isinstance(initial, dict):
-                raise ValueError("taxonomy snapshot must be an object")
-            taxonomy_schema_validator.validate(initial)
-            validate_taxonomy(initial)
-        except (UnicodeDecodeError, json.JSONDecodeError, ValidationError, FacetValidationError, ValueError):
-            raise EventLedgerStreamAuditError(
-                "initial facet taxonomy snapshot failed schema or hierarchy validation"
-            ) from None
-        if (
-            initial.get("taxonomy_id") != "sfra.core"
-            or type(initial.get("version")) is not int
-            or initial.get("version") != 1
-            or initial.get("status") != "draft"
-            or initial.get("parent_taxonomy") is not None
-        ):
-            raise EventLedgerStreamAuditError(
-                "initial facet taxonomy snapshot is not the canonical sfra.core v1 draft"
-            )
-        timeline_taxonomy = initial
-        timeline_taxonomy_digest = content_digest(initial_bytes)
-        timeline_taxonomy_path = TAXONOMY_INITIAL_PATH
-        taxonomy_snapshot_paths.add(TAXONOMY_INITIAL_PATH)
-        taxonomy_snapshots_verified = 1
-
-    def read_taxonomy_snapshot(
-        snapshot_path: str,
-        payload_digest: str,
-        taxonomy_id: str,
-        version: int,
-        status: str,
-    ) -> tuple[dict[str, Any], bytes]:
-        if not isinstance(snapshot_path, str):
-            raise EventLedgerStreamAuditError("taxonomy event snapshot path is missing")
-        match = _TAXONOMY_SNAPSHOT_RE.fullmatch(snapshot_path)
-        if (
-            match is None
-            or match.group(1) != taxonomy_id
-            or int(match.group(2)) != version
-            or match.group(3) != status
-            or match.group(4) != payload_digest.split(":", 1)[1]
-        ):
-            raise EventLedgerStreamAuditError(
-                "taxonomy event metadata does not bind its canonical snapshot path"
-            )
-        raw = read_exact_file(commit_sha, snapshot_path)
-        if raw is None or len(raw) > MAX_BLOB_BYTES or content_digest(raw) != payload_digest:
-            raise EventLedgerStreamAuditError(
-                "taxonomy event payload snapshot is missing, oversized or corrupt"
-            )
-        try:
-            snapshot = json.loads(raw.decode("utf-8", errors="strict"))
-            if not isinstance(snapshot, dict):
-                raise ValueError("taxonomy snapshot must be an object")
-            assert taxonomy_schema_validator is not None
-            taxonomy_schema_validator.validate(snapshot)
-            validate_taxonomy(snapshot)
-        except (UnicodeDecodeError, json.JSONDecodeError, ValidationError, FacetValidationError, AssertionError, ValueError):
-            raise EventLedgerStreamAuditError(
-                "taxonomy event snapshot failed schema or hierarchy validation"
-            ) from None
-        if (
-            snapshot.get("taxonomy_id") != taxonomy_id
-            or type(snapshot.get("version")) is not int
-            or snapshot.get("version") != version
-            or snapshot.get("status") != status
-        ):
-            raise EventLedgerStreamAuditError(
-                "taxonomy snapshot identity differs from its event metadata"
-            )
-        if snapshot_path in taxonomy_snapshot_paths:
-            raise EventLedgerStreamAuditError(
-                "taxonomy event reuses an already referenced snapshot path"
-            )
-        if len(taxonomy_snapshot_paths) >= MAX_TAXONOMY_SNAPSHOTS:
-            raise EventLedgerStreamAuditError(
-                "taxonomy snapshot history exceeds its bounded audit limit"
-            )
-        return snapshot, raw
-
-    while next_cursor is not None:
-        try:
-            page = pair.page_from_cursor(next_cursor, page_size)
-        except EventLedgerIndexError as exc:
-            raise EventLedgerStreamAuditError(f"event-ledger page read failed: {exc}") from exc
-        items = page.get("items")
-        if not isinstance(items, list) or not items or len(items) > page_size:
-            raise EventLedgerStreamAuditError("event-ledger page is empty or exceeds its bound")
-        page_count += 1
-        page_start = items[0][0]
-        page_end = items[-1][0]
-        if page_end <= resume_position:
-            replayed_page_count += 1
-        elif page_start > resume_position:
-            new_pages_this_call += 1
-        else:
-            raise EventLedgerStreamAuditError("audit cursor phase position splits an event page")
-
-        for sequence, event_sha in items:
-            if sequence != expected_sequence:
-                raise EventLedgerStreamAuditError("event-ledger page sequence is not contiguous")
-            if not isinstance(event_sha, str) or not SHA256_REF_RE.fullmatch(event_sha):
-                raise EventLedgerStreamAuditError("event-ledger page contains an invalid event digest")
-
-            event_bytes = read_exact_file(commit_sha, event_record_path(event_sha))
-            if event_bytes is None:
-                raise EventLedgerStreamAuditError(f"event record {sequence} is missing at its digest path")
-            if content_digest(event_bytes) != event_sha:
-                raise EventLedgerStreamAuditError(f"event record {sequence} digest mismatch")
-            try:
-                event = _validated_event_record(event_bytes)
-            except EventLedgerIndexError as exc:
-                raise EventLedgerStreamAuditError(f"event record {sequence} failed validation: {exc}") from exc
-
-            if event["sequence"] != sequence:
-                raise EventLedgerStreamAuditError(f"event record {sequence} embeds a different sequence")
-            metadata = event.get("metadata")
-            event_type = event.get("event_type")
-            if not isinstance(metadata, Mapping):
-                raise EventLedgerStreamAuditError("event metadata is invalid")
-            if event.get("previous_event_sha256") != previous_event_sha:
-                raise EventLedgerStreamAuditError(f"event record {sequence} breaks the previous-event hash chain")
-            try:
-                pair.verify_event(event["event_id"], event_sha, sequence)
-            except EventLedgerIndexError as exc:
-                raise EventLedgerStreamAuditError(
-                    f"event record {sequence} index membership failed: {exc}"
-                ) from exc
-
-            payload_sha = event["payload_sha256"]
-            if event_type in TAXONOMY_EVENT_TYPES:
-                ensure_taxonomy_timeline()
-                taxonomy_id = metadata.get("taxonomy_id")
-                version = metadata.get("version")
-                status = "review" if event_type == "facet_taxonomy_proposed" else "active"
-                expected_metadata_fields = {"status", "taxonomy_id", "taxonomy_path", "version"}
-                if event_type == "facet_taxonomy_activated":
-                    expected_metadata_fields.update({"reviewer", "reviewed_at"})
-                if (
-                    set(metadata) != expected_metadata_fields
-                    or not isinstance(taxonomy_id, str)
-                    or type(version) is not int
-                    or version < 1
-                    or metadata.get("status") != status
-                ):
-                    raise EventLedgerStreamAuditError(
-                        "taxonomy event metadata fields or identity are malformed"
-                    )
-                snapshot_path = metadata.get("taxonomy_path")
-                snapshot, snapshot_bytes = read_taxonomy_snapshot(
-                    snapshot_path,
-                    payload_sha,
-                    taxonomy_id,
-                    version,
-                    status,
-                )
-                target = event.get("target")
-                if (
-                    not isinstance(target, Mapping)
-                    or set(target) != {"target_id", "target_type"}
-                    or target.get("target_type") != "facet_taxonomy"
-                    or target.get("target_id") != f"{taxonomy_id}@v{version}"
-                ):
-                    raise EventLedgerStreamAuditError(
-                        "taxonomy event target does not match its version"
-                    )
-                payload_path = event_payload_object_path(payload_sha)
-                payload_bytes = read_exact_file(commit_sha, payload_path)
-                if (
-                    payload_bytes is None
-                    or len(payload_bytes) > MAX_BLOB_BYTES
-                    or content_digest(payload_bytes) != payload_sha
-                    or payload_bytes != snapshot_bytes
-                ):
-                    raise EventLedgerStreamAuditError(
-                        "taxonomy event payload object differs from its immutable snapshot"
-                    )
-
-                if event_type == "facet_taxonomy_proposed":
-                    parent = snapshot.get("parent_taxonomy")
-                    actor = event.get("actor")
-                    if (
-                        not isinstance(actor, Mapping)
-                        or actor.get("actor_type") != "user"
-                        or not isinstance(actor.get("actor_id"), str)
-                        or not actor.get("actor_id")
-                        or snapshot.get("created_at") != event.get("created_at")
-                        or snapshot.get("review") is not None
-                        or not isinstance(parent, Mapping)
-                        or timeline_taxonomy.get("status") not in {"draft", "active"}
-                        or taxonomy_id != timeline_taxonomy.get("taxonomy_id")
-                        or version != timeline_taxonomy.get("version") + 1
-                        or parent.get("taxonomy_id") != timeline_taxonomy.get("taxonomy_id")
-                        or parent.get("version") != timeline_taxonomy.get("version")
-                        or parent.get("sha256") != timeline_taxonomy_digest
-                    ):
-                        raise EventLedgerStreamAuditError(
-                            "taxonomy proposal does not extend the exact preceding taxonomy snapshot"
-                        )
-                else:
-                    prior_parent = timeline_taxonomy.get("parent_taxonomy")
-                    new_parent = snapshot.get("parent_taxonomy")
-                    review = snapshot.get("review")
-                    actor = event.get("actor")
-                    reviewer = metadata.get("reviewer")
-                    reviewed_at = metadata.get("reviewed_at")
-                    if (
-                        not isinstance(actor, Mapping)
-                        or actor.get("actor_type") != "user"
-                        or not isinstance(reviewer, str)
-                        or not reviewer
-                        or actor.get("actor_id") != reviewer
-                        or not isinstance(reviewed_at, str)
-                        or reviewed_at != event.get("created_at")
-                        or timeline_taxonomy.get("status") != "review"
-                        or taxonomy_id != timeline_taxonomy.get("taxonomy_id")
-                        or version != timeline_taxonomy.get("version")
-                        or not isinstance(review, Mapping)
-                        or not isinstance(prior_parent, Mapping)
-                        or not isinstance(new_parent, Mapping)
-                        or dict(prior_parent) != dict(new_parent)
-                        or review.get("reviewer") != reviewer
-                        or review.get("reviewed_at") != reviewed_at
-                        or review.get("outcome") != "approved"
-                    ):
-                        raise EventLedgerStreamAuditError(
-                            "taxonomy activation does not review the exact preceding review snapshot"
-                        )
-
-                timeline_taxonomy = snapshot
-                timeline_taxonomy_digest = payload_sha
-                timeline_taxonomy_path = snapshot_path
-                taxonomy_snapshot_paths.add(snapshot_path)
-                taxonomy_snapshots_verified += 1
-            else:
-                record_kind = metadata.get("record_kind")
-                if not isinstance(record_kind, str) or record_kind not in _EVENT_TYPES_BY_RECORD_KIND:
-                    raise EventLedgerStreamAuditError(
-                        "event record_kind is missing or unsupported"
-                    )
-                if event_type not in _EVENT_TYPES_BY_RECORD_KIND[record_kind]:
-                    raise EventLedgerStreamAuditError(
-                        "event type is inconsistent with its record kind"
-                    )
-                payload_path = event_payload_object_path(payload_sha)
-                payload_bytes = read_exact_file(commit_sha, payload_path)
-                if payload_bytes is None:
-                    raise EventLedgerStreamAuditError(
-                        f"event record {sequence} payload object is missing"
-                    )
-                if len(payload_bytes) > MAX_BLOB_BYTES:
-                    raise EventLedgerStreamAuditError(
-                        f"event record {sequence} payload object exceeds the Git blob size limit"
-                    )
-                if content_digest(payload_bytes) != payload_sha:
-                    raise EventLedgerStreamAuditError(
-                        f"event record {sequence} payload object digest mismatch"
-                    )
-                try:
-                    payload_record = _strict_json_object(payload_bytes, "event payload object")
-                except EventLedgerIndexError as exc:
-                    raise EventLedgerStreamAuditError(
-                        f"event record {sequence} payload object is invalid: {exc}"
-                    ) from exc
-                expected_format, id_field = _EVENT_RECORD_ID_FIELDS[record_kind]
-                target = event.get("target")
-                logical_id = payload_record.get(id_field)
-                if (
-                    payload_record.get("format") != expected_format
-                    or type(payload_record.get("schema_version")) is not int
-                    or payload_record.get("schema_version") != 1
-                    or not isinstance(logical_id, str)
-                    or not logical_id
-                    or not isinstance(target, dict)
-                    or target.get("target_id") != logical_id
-                    or (
-                        record_kind in _EVENT_TARGET_TYPES_BY_RECORD_KIND
-                        and target.get("target_type") != _EVENT_TARGET_TYPES_BY_RECORD_KIND[record_kind]
-                    )
-                    or (
-                        record_kind == "knowledge_record"
-                        and payload_record.get("record_kind") in {"entity", "relation"}
-                        and target.get("target_type") != payload_record.get("record_kind")
-                    )
-                ):
-                    raise EventLedgerStreamAuditError(
-                        "event payload record type or logical identity does not match its event target"
-                    )
-                if record_kind != "facet_assignment":
-                    # Facet assignments have their own event-time taxonomy schema
-                    # and lineage checks below; do not route them through record schemas.
-                    validator = load_record_schema(record_kind)
-                    try:
-                        validator.validate(payload_record)
-                    except (ValidationError, TypeError):
-                        raise EventLedgerStreamAuditError(
-                            f"event payload {record_kind} failed its exact-commit versioned schema"
-                        ) from None
-
-                if record_kind == "knowledge_record" and payload_record.get("record_kind") in {"entity", "relation"}:
-                    try:
-                        entity_registry_audit.add_knowledge_record(payload_record)
-                    except EntityRegistryStreamAuditError as exc:
-                        raise EventLedgerStreamAuditError(
-                            f"Entity Registry record failed identity/bounds validation: {exc}"
-                        ) from exc
-
-                payload_chunks_verified += _verify_event_payload_chunks(
-                    payload_record,
-                    record_kind=record_kind,
-                    commit_sha=commit_sha,
-                    read_file=read_payload_file,
-                    payload_index=payload_index,
-                    consume_inventory_item=consume_inventory_item,
-                    namespace_tree_get_budgets=payload_namespace_tree_get_budgets,
-                )
-
-                if record_kind == "computation_artifact":
-                    source_binding = payload_record.get("source_binding")
-                    if not isinstance(source_binding, Mapping) or (
-                        source_binding.get("repository") != "yeatu/obsidianGP"
-                        or source_binding.get("branch") != "main"
-                        or source_binding.get("scope") != "ГП/"
-                        or not isinstance(source_binding.get("commit_sha"), str)
-                        or not GIT_SHA_RE.fullmatch(source_binding["commit_sha"])
-                    ):
-                        raise EventLedgerStreamAuditError(
-                            "computation artifact source binding is outside the approved main:ГП scope"
-                        )
-
-                if record_kind == "facet_assignment":
-                    if lineage is None:
-                        raise EventLedgerStreamAuditError(
-                            "facet-assignment event exists without its required companion lineage sidecar"
-                        )
-                    ensure_taxonomy_timeline()
-                    try:
-                        assignment_schema = read_exact_file(
-                            commit_sha,
-                            FACET_ASSIGNMENT_SCHEMA_PATH,
-                        )
-                        if assignment_schema is None or len(assignment_schema) > MAX_BLOB_BYTES:
-                            raise EventLedgerStreamAuditError(
-                                "facet-assignment schema is missing or oversized"
-                            )
-                        if facet_assignment_schema_validator is None:
-                            schema_object = json.loads(
-                                assignment_schema.decode("utf-8", errors="strict")
-                            )
-                            if not isinstance(schema_object, dict):
-                                raise ValueError("facet-assignment schema must be an object")
-                            Draft202012Validator.check_schema(schema_object)
-                            facet_assignment_schema_validator = Draft202012Validator(
-                                schema_object,
-                                format_checker=FormatChecker(),
-                            )
-                        facet_assignment_schema_validator.validate(payload_record)
-                        validate_facet_assignment(
-                            payload_record,
-                            timeline_taxonomy,
-                            existing_assignments=(),
-                        )
-                    except EventLedgerStreamAuditError:
-                        raise
-                    except (EventLedgerIndexError, SchemaError, ValidationError, FacetValidationError, TypeError, ValueError) as exc:
-                        raise EventLedgerStreamAuditError(
-                            f"facet-assignment event {sequence} failed schema/taxonomy validation: {type(exc).__name__}"
-                        ) from exc
-
-                    assignment_id = payload_record.get("assignment_id")
-                    taxonomy_ref = payload_record.get("taxonomy")
-                    if (
-                        not isinstance(assignment_id, str)
-                        or assignment_id != logical_record_id(payload_record, "assignment_id")
-                        or not isinstance(taxonomy_ref, Mapping)
-                        or taxonomy_ref.get("taxonomy_sha256") != timeline_taxonomy_digest
-                    ):
-                        raise EventLedgerStreamAuditError(
-                            "facet-assignment payload logical ID or exact taxonomy digest is invalid"
-                        )
-                    try:
-                        assignment_reference = lineage.verify_assignment_event(
-                            sequence=sequence,
-                            event_sha256=event_sha,
-                            assignment_sha256=payload_sha,
-                            assignment_id=assignment_id,
-                        )
-                        reference_sha = lineage.assignment_sequences.get(
-                            facet_assignment_sequence_key(sequence)
-                        )
-                        if reference_sha != content_digest(assignment_reference.to_bytes()):
-                            raise FacetAssignmentLineageError(
-                                "sequence root does not point at the canonical assignment reference"
-                            )
-                        first_id_reference = lineage.get_assignment_reference(assignment_id)
-                        if (
-                            first_id_reference is None
-                            or first_id_reference.assignment_sha256 != payload_sha
-                            or first_id_reference.sequence > sequence
-                        ):
-                            raise FacetAssignmentLineageError(
-                                "assignment-ID root does not resolve to its first immutable object"
-                            )
-                        if first_id_reference.sequence == sequence:
-                            facet_assignment_id_entries_verified += 1
-                    except FacetAssignmentLineageError as exc:
-                        raise EventLedgerStreamAuditError(
-                            f"facet-assignment event {sequence} lineage membership failed: {exc}"
-                        ) from exc
-
-                    facet = next(
-                        (
-                            item for item in timeline_taxonomy.get("facets", [])
-                            if item.get("facet_id") == payload_record.get("facet_id")
-                        ),
-                        None,
-                    )
-                    if not isinstance(facet, Mapping):
-                        raise EventLedgerStreamAuditError(
-                            "facet-assignment event references a facet absent from its event-time taxonomy"
-                        )
-                    cardinality_one = facet.get("cardinality") == "one"
-                    try:
-                        group_key = cardinality_group_key_for_assignment(
-                            payload_record,
-                            cardinality_one=cardinality_one,
-                        )
-                        if group_key is not None:
-                            representative = lineage.get_cardinality_representative(group_key)
-                            if representative is None or representative.sequence > sequence:
-                                raise FacetAssignmentLineageError(
-                                    "cardinality-one assignment has no prior indexed representative"
-                                )
-                            if representative.sequence == sequence:
-                                if representative.assignment_sha256 != payload_sha:
-                                    raise FacetAssignmentLineageError(
-                                        "first cardinality representative does not match its event"
-                                    )
-                                facet_assignment_cardinality_groups_verified += 1
-                            else:
-                                validate_cardinality_one_assignment(
-                                    lineage,
-                                    payload_record,
-                                    cardinality_one=True,
-                                    load_assignment=lambda digest: read_assignment_object(digest),
-                                )
-                    except FacetAssignmentLineageError as exc:
-                        raise EventLedgerStreamAuditError(
-                            f"facet-assignment event {sequence} cardinality lineage failed: {exc}"
-                        ) from exc
-
-                    assignment_state = payload_record.get("state")
-                    if assignment_state in {"confirmed", "rejected", "disputed"}:
-                        predecessor_id = payload_record.get("supersedes")
-                        predecessor_reference = lineage.get_assignment_reference(predecessor_id)
-                        if (
-                            predecessor_reference is None
-                            or predecessor_reference.sequence >= sequence
-                        ):
-                            raise EventLedgerStreamAuditError(
-                                "facet review predecessor is missing or not earlier than its decision"
-                            )
-                        predecessor = read_assignment_object(
-                            predecessor_reference.assignment_sha256,
-                            expected_assignment_id=predecessor_id,
-                        )
-                        actor = event.get("actor")
-                        if not isinstance(actor, Mapping):
-                            raise EventLedgerStreamAuditError(
-                                "facet review event actor identity is invalid"
-                            )
-                        try:
-                            validate_assignment_review_transition(
-                                payload_record,
-                                [predecessor],
-                                actor_type=actor.get("actor_type"),
-                                actor_id=actor.get("actor_id"),
-                                event_created_at=event.get("created_at"),
-                            )
-                        except FacetValidationError as exc:
-                            raise EventLedgerStreamAuditError(
-                                f"facet review event {sequence} has invalid provenance or predecessor: {exc}"
-                            ) from exc
-                        if lineage.get_reviewed_successor_reference(predecessor_id) != assignment_reference:
-                            raise EventLedgerStreamAuditError(
-                                "reviewed assignment is not the exact unique successor indexed for its predecessor"
-                            )
-                        facet_assignment_reviews_verified += 1
-
-                    facet_assignment_events_verified += 1
-                    last_facet_assignment_sequence = sequence
-
-            previous_event_sha = event_sha
-            last_event_sha = event_sha
-            last_event_id_key = event_id_key(event["event_id"])
-            last_previous_sha = event.get("previous_event_sha256")
-            last_event_id = event["event_id"]
-            last_event_created_at = event["created_at"]
-            expected_sequence += 1
-
-        next_cursor = page.get("next_cursor")
-        # Drop all lazily fetched tree nodes before the next page. The cursor
-        # itself is pinned to the exact commit/root and does not depend on cache.
-        clear_audit_index_caches()
-
-        advance_limit_reached = max_pages is not None and new_pages_this_call >= max_pages
-        work_limit_reached = max_work_pages is not None and page_count >= max_work_pages
-        if next_cursor is not None and (advance_limit_reached or work_limit_reached):
-            if new_pages_this_call == 0:
-                raise EventLedgerStreamAuditError(
-                    "audit work budget ended before it could advance beyond the replayed prefix"
-                )
-            phase_position = expected_sequence - 1
-            replay_pages_required = phase_position // page_size
-            if (
-                max_work_pages is not None
-                and max_work_pages <= replay_pages_required
-            ):
-                raise EventLedgerStreamAuditError(
-                    "audit work budget cannot replay the emitted cursor prefix and verify a new page"
-                )
-            try:
-                encoded_cursor = AuditResumeCursor.create(
-                    audit_profile,
-                    audit_snapshot,
-                    event_count=event_count,
-                    phase="events",
-                    phase_position=phase_position,
-                ).encode()
-            except AuditResumeCursorError as exc:
-                raise EventLedgerStreamAuditError(
-                    f"canonical EventLedger resume cursor cannot be emitted: {exc}"
-                ) from exc
-            return EventLedgerStreamAuditResult(
-                commit_sha=commit_sha,
-                root_sha256=head["root_sha256"],
-                event_count=event_count,
-                page_count=page_count,
-                last_event_sha256=last_event_sha,
-                payload_chunks_verified=payload_chunks_verified,
-                taxonomy_snapshots_verified=taxonomy_snapshots_verified,
-                facet_assignment_events_verified=facet_assignment_events_verified,
-                facet_assignment_reviews_verified=facet_assignment_reviews_verified,
-                facet_assignment_id_entries_verified=facet_assignment_id_entries_verified,
-                facet_assignment_cardinality_groups_verified=facet_assignment_cardinality_groups_verified,
-                complete=False,
-                verified_event_count=expected_sequence - 1,
-                next_cursor=encoded_cursor,
-                replayed_page_count=replayed_page_count,
-                audit_profile_sha256=audit_profile_sha256,
-                audit_report=build_report(()),
-            )
-
-    if expected_sequence != event_count + 1:
-        raise EventLedgerStreamAuditError("event-ledger stream ended before the declared event count")
-    if facet_assignment_events_verified:
-        if lineage is None:
-            raise EventLedgerStreamAuditError(
-                "facet-assignment events are present but the companion lineage sidecar is missing"
-            )
-        if (
-            lineage.assignment_event_count != facet_assignment_events_verified
-            or lineage.last_assignment_event_sequence != last_facet_assignment_sequence
-            or lineage.assignment_id_count != facet_assignment_id_entries_verified
-            or lineage.reviewed_successor_count != facet_assignment_reviews_verified
-            or lineage.cardinality_group_count != facet_assignment_cardinality_groups_verified
-        ):
-            raise EventLedgerStreamAuditError(
-                "facet-assignment lineage root counts do not reconcile with streamed events"
-            )
-    elif lineage is not None and lineage.assignment_event_count != 0:
+    try:
+        entity_registry_summary = entity_registry_audit.validate()
+    except EntityRegistryStreamAuditError as exc:
         raise EventLedgerStreamAuditError(
-            "facet-assignment lineage sidecar contains entries but the event stream has no assignment events"
-        )
-
-    if lineage is not None:
-        def clear_lineage_caches() -> None:
-            for tree in (
-                lineage.assignment_sequences,
-                lineage.assignment_ids,
-                lineage.reviewed_successors,
-                lineage.cardinality_groups,
-            ):
-                tree.nodes.clear()
-                tree.refs.clear()
-
-        sequence_entries = 0
-        maximum_assignment_sequence = 0
-        try:
-            for sequence_key, reference_sha in lineage.iter_assignment_sequence_items():
-                reference = lineage.read_reference(reference_sha)
-                if (
-                    sequence_key != facet_assignment_sequence_key(reference.sequence)
-                    or reference.sequence > event_count
-                ):
-                    raise EventLedgerStreamAuditError(
-                        "assignment sequence root has a malformed or future mapping"
-                    )
-                indexed_event_sha = pair.ordered.get(reference.sequence - 1)
-                if indexed_event_sha != reference.event_sha256:
-                    raise EventLedgerStreamAuditError(
-                        "assignment sequence mapping does not resolve to the EventLedger order root"
-                    )
-                event_raw = read_exact_file(
-                    commit_sha,
-                    event_record_path(reference.event_sha256),
-                )
-                if event_raw is None or content_digest(event_raw) != reference.event_sha256:
-                    raise EventLedgerStreamAuditError(
-                        "assignment sequence mapping points to a missing or corrupt event record"
-                    )
-                indexed_event = _validated_event_record(event_raw)
-                if (
-                    indexed_event.get("sequence") != reference.sequence
-                    or indexed_event.get("metadata", {}).get("record_kind") != "facet_assignment"
-                    or indexed_event.get("payload_sha256") != reference.assignment_sha256
-                ):
-                    raise EventLedgerStreamAuditError(
-                        "assignment sequence mapping points to a non-assignment or different payload event"
-                    )
-                sequence_entries += 1
-                maximum_assignment_sequence = max(maximum_assignment_sequence, reference.sequence)
-                if sequence_entries % page_size == 0:
-                    clear_lineage_caches()
-            if (
-                sequence_entries != lineage.assignment_event_count
-                or sequence_entries != facet_assignment_events_verified
-                or maximum_assignment_sequence != lineage.last_assignment_event_sequence
-            ):
-                raise EventLedgerStreamAuditError(
-                    "assignment sequence root count or numeric tail does not reconcile with the event stream"
-                )
-
-            id_entries = 0
-            for assignment_key, reference_sha in lineage.iter_assignment_id_items():
-                reference = lineage.read_reference(reference_sha)
-                assignment = read_assignment_object(reference.assignment_sha256)
-                assignment_id = assignment.get("assignment_id")
-                if (
-                    not isinstance(assignment_id, str)
-                    or assignment_key != facet_assignment_id_key(assignment_id)
-                    or lineage.assignment_sequences.get(
-                        facet_assignment_sequence_key(reference.sequence)
-                    ) != reference_sha
-                ):
-                    raise EventLedgerStreamAuditError(
-                        "assignment-ID root contains an orphan or mis-keyed reference"
-                    )
-                id_entries += 1
-                if id_entries % page_size == 0:
-                    clear_lineage_caches()
-            if id_entries != lineage.assignment_id_count or id_entries != facet_assignment_id_entries_verified:
-                raise EventLedgerStreamAuditError(
-                    "assignment-ID root count does not reconcile with first assignment occurrences"
-                )
-
-            successor_entries = 0
-            for predecessor_key, reference_sha in lineage.iter_reviewed_successor_items():
-                reference = lineage.read_reference(reference_sha)
-                child = read_assignment_object(reference.assignment_sha256)
-                predecessor_id = child.get("supersedes")
-                if (
-                    child.get("state") not in {"confirmed", "rejected", "disputed"}
-                    or not isinstance(predecessor_id, str)
-                    or predecessor_key != facet_assignment_predecessor_key(predecessor_id)
-                    or lineage.assignment_sequences.get(
-                        facet_assignment_sequence_key(reference.sequence)
-                    ) != reference_sha
-                ):
-                    raise EventLedgerStreamAuditError(
-                        "reviewed-successor root contains an orphan or mis-keyed reference"
-                    )
-                predecessor_reference = lineage.get_assignment_reference(predecessor_id)
-                if (
-                    predecessor_reference is None
-                    or predecessor_reference.sequence >= reference.sequence
-                ):
-                    raise EventLedgerStreamAuditError(
-                        "reviewed-successor root points to a missing or non-prior predecessor"
-                    )
-                successor_entries += 1
-                if successor_entries % page_size == 0:
-                    clear_lineage_caches()
-            if (
-                successor_entries != lineage.reviewed_successor_count
-                or successor_entries != facet_assignment_reviews_verified
-            ):
-                raise EventLedgerStreamAuditError(
-                    "reviewed-successor root count does not reconcile with review events"
-                )
-
-            group_entries = 0
-            for group_key, reference_sha in lineage.iter_cardinality_group_items():
-                reference = lineage.read_reference(reference_sha)
-                representative = read_assignment_object(reference.assignment_sha256)
-                target = representative.get("target")
-                if (
-                    not isinstance(target, Mapping)
-                    or representative.get("state") not in {"proposed", "confirmed", "disputed"}
-                    or group_key != facet_assignment_cardinality_group_key(
-                        target.get("target_type"),
-                        target.get("target_id"),
-                        representative.get("facet_id"),
-                    )
-                    or lineage.assignment_sequences.get(
-                        facet_assignment_sequence_key(reference.sequence)
-                    ) != reference_sha
-                ):
-                    raise EventLedgerStreamAuditError(
-                        "cardinality representative root contains an orphan or mis-keyed reference"
-                    )
-                group_entries += 1
-                if group_entries % page_size == 0:
-                    clear_lineage_caches()
-            if (
-                group_entries != lineage.cardinality_group_count
-                or group_entries != facet_assignment_cardinality_groups_verified
-            ):
-                raise EventLedgerStreamAuditError(
-                    "cardinality representative root count does not reconcile with event-time taxonomy"
-                )
-        except EventLedgerStreamAuditError:
-            raise
-        except (FacetAssignmentLineageError, EventLedgerIndexError) as exc:
-            raise EventLedgerStreamAuditError(
-                f"facet-assignment lineage root reconciliation failed: {exc}"
-            ) from exc
-    if (
-        last_event_sha != head.get("event_sha256")
-        or last_event_id_key != head.get("event_id_key")
-        or last_previous_sha != head.get("previous_event_sha256")
-    ):
-        raise EventLedgerStreamAuditError("event-ledger HEAD tail metadata does not match the streamed final event")
-
-    if scan_orphan_taxonomy_snapshots:
-        ensure_taxonomy_timeline()
-
-    if catalogue_bytes is None:
-        if timeline_taxonomy is not None:
-            raise EventLedgerStreamAuditError(
-                "candidate v2 catalogue is missing or oversized for taxonomy chronology"
-            )
-    else:
-        if catalogue is None:
-            raise EventLedgerStreamAuditError(
-                "candidate v2 catalogue descriptor could not be pinned for the audit report"
-            )
-        if event_count == 0:
-            if catalogue.get("event_head") is not None or catalogue.get("updated_at") is not None:
-                raise EventLedgerStreamAuditError("empty catalogue has non-empty event metadata")
-        else:
-            expected_catalogue_head = {
-                "sequence": event_count,
-                "event_id": last_event_id,
-                "event_sha256": last_event_sha,
-            }
-            if (
-                catalogue.get("event_head") != expected_catalogue_head
-                or catalogue.get("updated_at") != last_event_created_at
-            ):
-                raise EventLedgerStreamAuditError(
-                    "catalogue event head or timestamp differs from the final event"
-                )
-
-    if timeline_taxonomy is not None:
-        if catalogue is None:
-            raise EventLedgerStreamAuditError(
-                "candidate v2 catalogue is missing or oversized for taxonomy chronology"
-            )
-        taxonomy_ref = catalogue.get("taxonomy")
-        if (
-            not isinstance(taxonomy_ref, Mapping)
-            or taxonomy_ref.get("taxonomy_id") != timeline_taxonomy.get("taxonomy_id")
-            or taxonomy_ref.get("version") != timeline_taxonomy.get("version")
-            or taxonomy_ref.get("status") != timeline_taxonomy.get("status")
-            or taxonomy_ref.get("path") != timeline_taxonomy_path
-            or taxonomy_ref.get("sha256") != timeline_taxonomy_digest
-        ):
-            raise EventLedgerStreamAuditError(
-                "catalogue taxonomy pointer does not match the final taxonomy event state"
-            )
+            f"candidate Entity Registry revision/endpoint audit failed: {exc}"
+        ) from exc
 
     taxonomy_snapshot_file_count: int | None = None
     orphan_taxonomy_snapshot_count: int | None = None
@@ -3143,8 +2252,19 @@ def audit_event_ledger_stream(
         orphan_taxonomy_snapshot_count = 0
         matched_taxonomy_snapshot_count = 0
         prefix = f"{MEMORY_ROOT}taxonomy/"
+        phase_prefix_position = (
+            0
+            if terminal_phase_cursor is None or terminal_phase_cursor.phase != "orphan_taxonomy_snapshots"
+            else terminal_phase_cursor.phase_position
+        )
+        phase_new_items = 0
+        phase_iterator = iter(iter_paths(commit_sha, prefix))
         try:
-            for path in iter_paths(commit_sha, prefix):
+            while True:
+                try:
+                    path = next(phase_iterator)
+                except StopIteration:
+                    break
                 if not isinstance(path, str) or not path.startswith(prefix):
                     raise EventLedgerStreamAuditError(
                         "taxonomy path iterator returned a path outside its prefix"
@@ -3155,12 +2275,88 @@ def audit_event_ledger_stream(
                     matched_taxonomy_snapshot_count += 1
                 else:
                     orphan_taxonomy_snapshot_count += 1
+                if taxonomy_snapshot_file_count % page_size == 0:
+                    clear_audit_index_caches()
+
+                # The saved ordinal is a replay target, never a skip offset.
+                # Re-enumerate the exact-commit prefix before advancing it.
+                if (
+                    phase_target == "orphan_taxonomy_snapshots"
+                    and taxonomy_snapshot_file_count > phase_prefix_position
+                ):
+                    phase_new_items += 1
+                    if phase_new_items >= max_phase_items_per_invocation:
+                        if orphan_taxonomy_snapshot_count:
+                            raise EventLedgerStreamAuditError(
+                                "taxonomy directory contains "
+                                f"{orphan_taxonomy_snapshot_count} orphan snapshot file(s)"
+                            )
+                        # Do not emit a redundant cursor when the batch
+                        # boundary is also the end of the exact-commit inventory.
+                        try:
+                            next(phase_iterator)
+                        except StopIteration:
+                            break
+                        if inventory_items_scanned >= max_items_per_invocation:
+                            raise EventLedgerStreamAuditError(
+                                "orphan taxonomy snapshot phase exceeds the global inventory "
+                                "budget and cannot make bounded Mode A replay progress"
+                            )
+                        phase_token = AuditResumeCursor.create(
+                            audit_profile,
+                            audit_snapshot,
+                            event_count=event_count,
+                            phase="orphan_taxonomy_snapshots",
+                            phase_position=taxonomy_snapshot_file_count,
+                        ).encode()
+                        return EventLedgerStreamAuditResult(
+                            commit_sha=commit_sha,
+                            root_sha256=head["root_sha256"],
+                            event_count=event_count,
+                            page_count=page_count,
+                            last_event_sha256=last_event_sha,
+                            event_record_file_count=None,
+                            orphan_event_record_count=None,
+                            payload_chunks_verified=payload_chunks_verified,
+                            taxonomy_snapshots_verified=taxonomy_snapshots_verified,
+                            taxonomy_snapshot_file_count=taxonomy_snapshot_file_count,
+                            orphan_taxonomy_snapshot_count=None,
+                            facet_assignment_events_verified=facet_assignment_events_verified,
+                            facet_assignment_reviews_verified=facet_assignment_reviews_verified,
+                            facet_assignment_id_entries_verified=facet_assignment_id_entries_verified,
+                            facet_assignment_cardinality_groups_verified=facet_assignment_cardinality_groups_verified,
+                            facet_assignment_reference_file_count=None,
+                            orphan_facet_assignment_reference_count=None,
+                            entity_revisions_verified=entity_registry_summary["entity_revision_count"],
+                            entities_verified=entity_registry_summary["entity_count"],
+                            relation_revisions_verified=entity_registry_summary["relation_revision_count"],
+                            relations_verified=entity_registry_summary["relation_count"],
+                            complete=False,
+                            verified_event_count=event_count,
+                            next_cursor=phase_token,
+                            replayed_page_count=replayed_page_count,
+                            audit_profile_sha256=audit_profile_sha256,
+                            audit_report=build_report(
+                                audit_profile.required_phases[:3]
+                            ),
+                            inventory_items_scanned=inventory_items_scanned,
+                            resume_phase="orphan_taxonomy_snapshots",
+                            verified_phase_items=taxonomy_snapshot_file_count,
+                        )
         except EventLedgerStreamAuditError:
             raise
         except Exception as exc:
             raise EventLedgerStreamAuditError(
                 "streaming taxonomy path enumeration failed"
             ) from exc
+        if (
+            terminal_phase_cursor is not None
+            and terminal_phase_cursor.phase == "orphan_taxonomy_snapshots"
+            and taxonomy_snapshot_file_count < terminal_phase_cursor.phase_position
+        ):
+            raise EventLedgerStreamAuditError(
+                "phase-aware audit cursor position exceeds the exact-commit taxonomy inventory"
+            )
         if matched_taxonomy_snapshot_count != len(taxonomy_snapshot_paths):
             raise EventLedgerStreamAuditError(
                 "taxonomy directory is missing a referenced historical snapshot"
@@ -3182,11 +2378,21 @@ def audit_event_ledger_stream(
         orphan_facet_assignment_reference_count = 0
         matched_reference_files = 0
         reference_filename_re = re.compile(r"^([0-9a-f]{2})/([0-9a-f]{62})\.json$")
+        phase_prefix_position = (
+            0
+            if terminal_phase_cursor is None or terminal_phase_cursor.phase != "orphan_assignment_references"
+            else terminal_phase_cursor.phase_position
+        )
+        phase_new_items = 0
+        phase_iterator = iter(
+            iter_paths(commit_sha, FACET_ASSIGNMENT_LINEAGE_REF_PATH_PREFIX)
+        )
         try:
-            for reference_path in iter_paths(
-                commit_sha,
-                FACET_ASSIGNMENT_LINEAGE_REF_PATH_PREFIX,
-            ):
+            while True:
+                try:
+                    reference_path = next(phase_iterator)
+                except StopIteration:
+                    break
                 if (
                     not isinstance(reference_path, str)
                     or not reference_path.startswith(FACET_ASSIGNMENT_LINEAGE_REF_PATH_PREFIX)
@@ -3214,7 +2420,12 @@ def audit_event_ledger_stream(
                 if lineage is None:
                     orphan_facet_assignment_reference_count += 1
                 else:
-                    reference = lineage.read_reference(digest)
+                    # The exact blob bytes were just read and digest-checked
+                    # above. Parse that same canonical payload instead of
+                    # issuing a second exact-path read through lineage.read_reference().
+                    reference = FacetAssignmentLineageReference.from_bytes(
+                        raw_reference
+                    )
                     if lineage.assignment_sequences.get(
                         facet_assignment_sequence_key(reference.sequence)
                     ) == digest:
@@ -3228,12 +2439,84 @@ def audit_event_ledger_stream(
                 ):
                     lineage.assignment_sequences.nodes.clear()
                     lineage.assignment_sequences.refs.clear()
+
+                # Replay every previously verified reference from the exact
+                # pinned snapshot; the ordinal cursor never skips the prefix.
+                if (
+                    phase_target == "orphan_assignment_references"
+                    and facet_assignment_reference_file_count > phase_prefix_position
+                ):
+                    phase_new_items += 1
+                    if phase_new_items >= max_phase_items_per_invocation:
+                        if orphan_facet_assignment_reference_count:
+                            raise EventLedgerStreamAuditError(
+                                "facet-assignment reference directory contains "
+                                f"{orphan_facet_assignment_reference_count} orphan file(s)"
+                            )
+                        try:
+                            next(phase_iterator)
+                        except StopIteration:
+                            break
+                        if inventory_items_scanned >= max_items_per_invocation:
+                            raise EventLedgerStreamAuditError(
+                                "orphan facet-assignment reference phase exceeds the global "
+                                "inventory budget and cannot make bounded Mode A replay progress"
+                            )
+                        phase_token = AuditResumeCursor.create(
+                            audit_profile,
+                            audit_snapshot,
+                            event_count=event_count,
+                            phase="orphan_assignment_references",
+                            phase_position=facet_assignment_reference_file_count,
+                        ).encode()
+                        return EventLedgerStreamAuditResult(
+                            commit_sha=commit_sha,
+                            root_sha256=head["root_sha256"],
+                            event_count=event_count,
+                            page_count=page_count,
+                            last_event_sha256=last_event_sha,
+                            event_record_file_count=None,
+                            orphan_event_record_count=None,
+                            payload_chunks_verified=payload_chunks_verified,
+                            taxonomy_snapshots_verified=taxonomy_snapshots_verified,
+                            taxonomy_snapshot_file_count=None,
+                            orphan_taxonomy_snapshot_count=None,
+                            facet_assignment_events_verified=facet_assignment_events_verified,
+                            facet_assignment_reviews_verified=facet_assignment_reviews_verified,
+                            facet_assignment_id_entries_verified=facet_assignment_id_entries_verified,
+                            facet_assignment_cardinality_groups_verified=facet_assignment_cardinality_groups_verified,
+                            facet_assignment_reference_file_count=facet_assignment_reference_file_count,
+                            orphan_facet_assignment_reference_count=None,
+                            entity_revisions_verified=entity_registry_summary["entity_revision_count"],
+                            entities_verified=entity_registry_summary["entity_count"],
+                            relation_revisions_verified=entity_registry_summary["relation_revision_count"],
+                            relations_verified=entity_registry_summary["relation_count"],
+                            complete=False,
+                            verified_event_count=event_count,
+                            next_cursor=phase_token,
+                            replayed_page_count=replayed_page_count,
+                            audit_profile_sha256=audit_profile_sha256,
+                            audit_report=build_report(
+                                audit_profile.required_phases[:3]
+                            ),
+                            inventory_items_scanned=inventory_items_scanned,
+                            resume_phase="orphan_assignment_references",
+                            verified_phase_items=facet_assignment_reference_file_count,
+                        )
         except EventLedgerStreamAuditError:
             raise
         except Exception as exc:
             raise EventLedgerStreamAuditError(
                 "streaming facet-assignment reference enumeration failed"
             ) from exc
+        if (
+            terminal_phase_cursor is not None
+            and terminal_phase_cursor.phase == "orphan_assignment_references"
+            and facet_assignment_reference_file_count < terminal_phase_cursor.phase_position
+        ):
+            raise EventLedgerStreamAuditError(
+                "phase-aware audit cursor position exceeds the exact-commit facet-assignment reference inventory"
+            )
         expected_reference_count = lineage.assignment_event_count if lineage is not None else 0
         if matched_reference_files != expected_reference_count:
             raise EventLedgerStreamAuditError(
@@ -3243,13 +2526,6 @@ def audit_event_ledger_stream(
             raise EventLedgerStreamAuditError(
                 f"facet-assignment reference directory contains {orphan_facet_assignment_reference_count} orphan file(s)"
             )
-
-    try:
-        entity_registry_summary = entity_registry_audit.validate()
-    except EntityRegistryStreamAuditError as exc:
-        raise EventLedgerStreamAuditError(
-            f"candidate Entity Registry revision/endpoint audit failed: {exc}"
-        ) from exc
 
     event_record_file_count: int | None = None
     orphan_event_record_count: int | None = None
@@ -3316,19 +2592,12 @@ def audit_event_ledger_stream(
                             next(phase_iterator)
                         except StopIteration:
                             break
-                        # The next invocation replays every event manifest part
-                        # and this entire saved event-record prefix before it may
-                        # process another forward batch. Reserve that whole batch
-                        # now; a single free item is not enough to guarantee progress.
-                        if (
-                            inventory_items_scanned
-                            + max_phase_items_per_invocation
-                            > max_items_per_invocation
-                        ):
+                        if inventory_items_scanned >= max_items_per_invocation:
+                            # A checkpoint at the aggregate limit would have no
+                            # room to verify another item on the next replay.
                             raise EventLedgerStreamAuditError(
-                                "orphan event-record phase cannot replay its saved prefix "
-                                "and process the full next forward batch within the global "
-                                "inventory budget"
+                                "orphan event-record phase exceeds the global inventory "
+                                "budget and cannot make bounded Mode A replay progress"
                             )
                         phase_token = AuditResumeCursor.create(
                             audit_profile,
