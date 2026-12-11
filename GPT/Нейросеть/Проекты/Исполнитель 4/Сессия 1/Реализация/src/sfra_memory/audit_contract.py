@@ -388,14 +388,16 @@ def validate_audit_report(report: Mapping[str, Any]) -> None:
             auditor_contract=profile_payload["auditor_contract"],
             path_traversal_contract=profile_payload["path_traversal_contract"],
         )
-    except (AuditContractError, KeyError) as exc:
+    except (AuditContractError, KeyError, TypeError) as exc:
         raise AuditContractError("report audit_profile is invalid") from exc
     _require_digest(report.get("audit_profile_sha256"), "audit_profile_sha256")
     if report["audit_profile_sha256"] != report_profile.sha256:
         raise AuditContractError("report audit_profile digest does not match its payload")
     if report.get("auditor_contract") != report_profile.auditor_contract:
         raise AuditContractError("report auditor_contract disagrees with its audit_profile")
-    if report.get("completion_status") not in {"partial", "complete"}:
+    if not isinstance(report.get("completion_status"), str) or report.get(
+        "completion_status"
+    ) not in {"partial", "complete"}:
         raise AuditContractError("report completion_status is invalid")
 
     coverage = report.get("phase_coverage")
