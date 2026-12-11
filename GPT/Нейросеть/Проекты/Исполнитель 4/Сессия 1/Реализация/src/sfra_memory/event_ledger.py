@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import inspect
 import json
 import re
 from datetime import datetime
@@ -1586,6 +1587,18 @@ def audit_event_ledger_stream(
     if not callable(raw_read_exact_file):
         raw_read_exact_file = port.read_file
 
+    def supports_tree_get_budget(method: Any) -> bool:
+        try:
+            parameters = inspect.signature(method).parameters.values()
+        except (TypeError, ValueError):
+            return False
+        return any(
+            parameter.name == "tree_get_budget"
+            or parameter.kind is inspect.Parameter.VAR_KEYWORD
+            for parameter in parameters
+        )
+
+    budget_aware_exact_reader = supports_tree_get_budget(raw_read_exact_file)
     _BUDGETED_PAYLOAD_PREFIXES = (
         "memory/v1/ledger/v3/",
         "memory/v1/interactions/chunks/",
@@ -1691,17 +1704,26 @@ def audit_event_ledger_stream(
             f"payload root contract cannot be opened at the exact commit: {exc}"
         ) from exc
     if payload_contract.schema_version == 3:
-        payload_tree_get_budget = GitTreeRequestBudget(
-            MAX_EVENT_LEDGER_V3_PAYLOAD_INVENTORY_TREE_GETS
-        )
-        if scan_orphan_payload_chunks and not (
-            callable(getattr(port, "iter_file_entries", None))
-            and callable(getattr(port, "read_blob_entry", None))
-        ):
-            raise EventLedgerStreamAuditError(
-                "public v3 payload inventory requires bounded iter_file_entries()/read_blob_entry() "
-                "capabilities; an unmetered iter_paths() fallback is not accepted"
+        if budget_aware_exact_reader:
+            payload_tree_get_budget = GitTreeRequestBudget(
+                MAX_EVENT_LEDGER_V3_PAYLOAD_INVENTORY_TREE_GETS
             )
+        elif scan_orphan_payload_chunks:
+            raise EventLedgerStreamAuditError(
+                "public v3 payload inventory requires a tree_get_budget-aware exact-path reader"
+            )
+        if scan_orphan_payload_chunks:
+            iter_file_entries = getattr(port, "iter_file_entries", None)
+            read_blob_entry = getattr(port, "read_blob_entry", None)
+            if not callable(iter_file_entries) or not callable(read_blob_entry):
+                raise EventLedgerStreamAuditError(
+                    "public v3 payload inventory requires bounded iter_file_entries()/read_blob_entry() "
+                    "capabilities; an unmetered iter_paths() fallback is not accepted"
+                )
+            if not supports_tree_get_budget(iter_file_entries):
+                raise EventLedgerStreamAuditError(
+                    "public v3 payload inventory requires a tree_get_budget-aware blob-entry iterator"
+                )
 
     if payload_tree_get_budget is None:
         pair, payload_index = _open_event_ledger_audit_indexes(
