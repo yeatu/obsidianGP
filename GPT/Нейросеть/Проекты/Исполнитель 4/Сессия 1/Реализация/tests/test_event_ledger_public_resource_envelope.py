@@ -164,8 +164,8 @@ def _measure_public_event_ledger_audit(event_count: int) -> EventLedgerAuditMeas
 
 def test_public_event_ledger_replay_python_working_set_is_bounded() -> None:
     """An 8x event increase must not create an O(N) replay-time Python heap."""
-    small = _measure_public_event_ledger_audit(32)
-    large = _measure_public_event_ledger_audit(256)
+    small = _measure_public_event_ledger_audit(128)
+    large = _measure_public_event_ledger_audit(1_024)
 
     assert large.event_count == small.event_count * 8
     assert large.page_count == small.page_count * 8
@@ -174,14 +174,18 @@ def test_public_event_ledger_replay_python_working_set_is_bounded() -> None:
     assert large.prefix_scan_count == small.prefix_scan_count
     assert large.orphan_event_record_count == small.orphan_event_record_count == 0
 
-    # Payload blobs, event records, the immutable B+ roots, and the sorted
-    # exact-commit path tuple are prepared before tracing. This measures only
-    # public Auditor invocation allocations: bounded event pages, per-record
-    # JSON objects, B+ traversal caches, and the temporary SQLite wrappers.
-    # tracemalloc excludes SQLite native pager/cache memory, temp DB disk use,
-    # and total process RSS.
-    assert large.peak_traced_bytes <= small.peak_traced_bytes + 512 * 1024, (
+    # This isolates the one-prefix EventRecord scan over a single immutable
+    # global path tuple. The sibling full-audit resource test separately scans
+    # EventRecord + interaction + artifact prefixes using per-prefix path
+    # inventories. Both compare an 8x corpus increase, but this path uses 16
+    # entry pages to stress more bounded page transitions.
+    #
+    # Payload blobs, event records, immutable B+ roots and the sorted exact-
+    # commit path tuple are prepared before tracing. The measured interval
+    # covers only public Auditor allocations. tracemalloc excludes SQLite
+    # native pager/cache memory, temp DB disk use and total process RSS.
+    assert large.peak_traced_bytes <= small.peak_traced_bytes + 256 * 1024, (
         "public EventLedger audit Python working set grew with the event corpus: "
-        f"32 events / 2 pages peak={small.peak_traced_bytes} bytes, "
-        f"256 events / 16 pages peak={large.peak_traced_bytes} bytes"
+        f"128 events / 8 pages peak={small.peak_traced_bytes} bytes, "
+        f"1,024 events / 64 pages peak={large.peak_traced_bytes} bytes"
     )
