@@ -200,7 +200,7 @@ The candidate `audit-event-ledger` command exposes two distinct untrusted replay
 - `--resume-cursor` continues the event-page prefix.
 - `--phase-resume-cursor` continues one terminal inventory phase after the full exact-commit EventLedger replay.
 
-Do not pass both cursor options together. Phase continuation requires a finite `--max-work-pages` and a positive `--max-phase-items-per-invocation`. Exactly one terminal phase may be selected per run: `--scan-orphan-event-records`, `--scan-orphan-payload-chunks`, `--scan-orphan-taxonomy-snapshots`, or `--scan-orphan-facet-assignment-references`. Catalogue-object inventory remains all-or-fail. Payload continuation uses one ordinal across v3 location-descriptor objects, interaction chunks, then artifact chunks (v2 starts at interaction chunks); every resume rebuilds the v3 SQLite reconciliation and replays the complete saved physical prefix at the same commit. The cursor never authorizes a seek or an unchecked skip.
+Do not pass both cursor options together. Phase continuation requires a finite `--max-work-pages` and a positive `--max-phase-items-per-invocation`. Exactly one terminal phase may be selected per run: `--scan-orphan-event-records`, `--scan-orphan-payload-chunks`, `--scan-orphan-taxonomy-snapshots`, `--scan-orphan-facet-assignment-references`, or `--scan-catalogue-objects`. Payload continuation uses one ordinal across v3 location-descriptor objects, interaction chunks, then artifact chunks (v2 starts at interaction chunks); every resume rebuilds the v3 SQLite reconciliation and replays the complete saved physical prefix at the same commit. Catalogue-object continuation replays and revalidates the complete saved object-directory prefix at the same exact commit. The cursor never authorizes a seek or an unchecked skip.
 
 Example for the assignment-reference inventory:
 
@@ -231,7 +231,22 @@ GITHUB_TOKEN=... python -m sfra_memory.cli audit-event-ledger \
 
 A phase cursor is an ordinal replay target, not proof of prior verification and not a seek offset. Every invocation replays the complete pinned EventLedger and re-enumerates the saved terminal directory prefix. Partial reports leave that phase's orphan count unset until the full directory has been checked. The CLI does not resolve branch heads; use only an approved candidate commit SHA from `main`, never the authoritative `sfra-memory` branch without separate owner authorization.
 
-For network-backed adapters, all three supported terminal path inventories enumerate immutable Git tree entries with the same invocation-owned Tree GET budget used by the audit. Assignment-reference inventory also hydrates each file through its exact blob entry and checks its content digest. Event-record and taxonomy-snapshot inventories reconcile immutable paths without a second path lookup. The path-only compatibility fallback is restricted to local synthetic/legacy adapters.
+Example for bounded catalogue-object reconciliation (resume with the same commit and options):
+
+```bash
+GITHUB_TOKEN=... python -m sfra_memory.cli audit-event-ledger \\
+  --repository yeatu/obsidianGP \\
+  --commit-sha <full-40-character-candidate-commit-sha> \\
+  --scan-catalogue-objects \\
+  --max-pages 4 \\
+  --max-work-pages 4 \\
+  --max-items-per-invocation 100000 \\
+  --max-phase-items-per-invocation 100
+```
+
+When this returns `complete: false`, resume with `--phase-resume-cursor "$NEXT_CURSOR"` and keep the exact commit SHA, profile and all budgets unchanged.
+
+For network-backed adapters, all five supported terminal inventory phases use the invocation-owned Tree GET budget. Event-record and taxonomy-snapshot scans enumerate immutable Git tree entries; payload-chunk, assignment-reference and catalogue-object scans also hydrate exact blob entries without re-resolving paths. Catalogue B+ node reads and catalogue/root descriptor reads share the same budget. Network-backed adapters without the paired immutable blob-entry interface fail before bootstrap reads or directory iteration. The path-only compatibility fallback is restricted to local synthetic/legacy adapters.
 
 ## Run tests
 
