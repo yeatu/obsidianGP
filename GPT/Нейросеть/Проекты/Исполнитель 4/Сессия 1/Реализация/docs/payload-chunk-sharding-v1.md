@@ -48,14 +48,22 @@ This is a **directory metadata budget only**. Verifying chunk contents still req
 
 The current fourth EventLedger root maps the domain-separated namespace+digest key to the digest itself. That proves membership, but it does not identify the one physical path at which an already indexed chunk was committed. A path-layout change must not make a later writer copy the same bytes to a second location or lose the ability to reuse the original path.
 
-Preserve the current four-root layout but introduce a versioned EventLedger root-descriptor contract for the sharded-path stage:
+The generic candidate B+ mapping tree has a stricter value contract than an arbitrary string-to-string map: both mapping keys and mapping values must be full SHA-256 references. Its insertion path calls the shared reference validator on both sides. A raw inline JSON location descriptor therefore cannot be stored directly as a fourth-root value. The v3 contract must use one immutable descriptor blob and let the B+ mapping value point to that blob.
 
-- In the new descriptor version, the fourth root remains keyed by the same namespace+digest key, but its value becomes a canonical JSON string with this shape: {"format":"sfra.memory.payload-chunk-location.v1","sha256":"sha256:<64 lowercase hex>","path_scheme":"flat-sha256-v1|sha256-prefix-2-v1","path":"<exact canonical path>"}.
-- The root descriptor identifies this value contract explicitly (for example, payload_chunk_value = "sfra.memory.payload-chunk-location.v1"). The B+ mapping remains string-to-string; the canonical JSON is the string value.
-- Existing v2 root descriptors retain their current digest-only value semantics and remain read-only. Do not reinterpret them as location descriptors or mutate them in place. A v3 writer must not silently upgrade a v2 root; bootstrapping/converting a populated v2 root requires a separate explicit migration design and approval.
-- The new writer uses the location descriptor as the authority for reuse. It reads the exact stored path at the pinned commit and verifies the digest before reuse.
-- A new, not-yet-indexed chunk is written to the sharded path and its location descriptor is committed atomically with the other roots.
-- A missing file at the indexed path, a descriptor whose path does not match its scheme/digest, or a second physical path for the same namespace+digest is an integrity failure.
+Preserve the current four-root layout but introduce an explicit v3 location-reference contract:
+
+- The fourth root remains keyed by the existing domain-separated namespace+digest key.
+- Its value is the SHA-256 content reference of a separate immutable location-descriptor blob. It is not the chunk digest and it is not inline JSON.
+- The location descriptor blob is stored at the deterministic one-level path:
+
+      memory/v1/ledger/v3/payload-chunk-locations/sha256/{first-two-hex}/{remaining-62-hex}.json
+
+- The descriptor blob bytes are canonical JSON with exactly this shape: {"format":"sfra.memory.payload-chunk-location.v1","sha256":"sha256:<64 lowercase hex>","path_scheme":"flat-sha256-v1|sha256-prefix-2-v1","path":"<exact canonical chunk path>"}.
+- The B+ map value must equal the SHA-256 digest of the complete descriptor bytes. The reader fetches that descriptor at the same pinned commit, checks its content digest against the B+ value, then validates its format, external namespace+chunk-digest key, path scheme and exact canonical path.
+- The v3 root's payload_chunk_value marker must describe the map's pointer semantics explicitly, for example "sha256-reference-to-sfra.memory.payload-chunk-location.v1". This is distinct from the descriptor document's own format field, which remains "sfra.memory.payload-chunk-location.v1". Do not use the descriptor format string alone as though the B+ leaf stored inline JSON.
+- Existing v2 root descriptors retain their current digest-only value semantics: the fourth-root value is the chunk SHA-256 itself and resolves only to the legacy flat chunk path. They remain read-only. Do not reinterpret them as location references or mutate them in place. A v3 writer must not silently upgrade a v2 root; bootstrapping/converting a populated v2 root requires a separate explicit migration design and approval.
+- A new writer commits the new chunk blob (when applicable), descriptor blob, B+ nodes/root and all other affected records/roots atomically under the same expected-head commit. Reuse reads the exact descriptor and then exact chunk path at the pinned commit; it never infers or relocates the old path.
+- A missing descriptor blob, a descriptor whose content digest does not equal the map value, a descriptor whose path does not match its scheme/digest, a missing chunk at the indexed path, or a second physical path for the same namespace+digest is an integrity failure.
 
 Manifest compatibility is explicit and per part:
 
