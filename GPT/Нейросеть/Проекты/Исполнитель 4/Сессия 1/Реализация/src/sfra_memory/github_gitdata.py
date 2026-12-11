@@ -26,6 +26,9 @@ MAX_BLOB_BYTES = 512 * 1024
 # global path-count ceiling; MAX_TREE_ENTRIES applies to one directory response only.
 MAX_TREE_ENTRIES = 250_000
 MAX_PENDING_TREE_NODES = 8_192
+# A canonical payload namespace has four ancestor trees, the chunks tree,
+# the sha256 directory and at most 256 two-hex shard trees.
+MAX_PAYLOAD_CHUNK_NAMESPACE_TREE_GETS = 262
 MAX_CACHEABLE_DIRECT_TREE_RESPONSE_BYTES = 512 * 1024
 MAX_CACHED_TREE_ENTRY_BYTES = 4 * 1024 * 1024
 _MAX_GET_ATTEMPTS = 3
@@ -38,6 +41,22 @@ class GitDataError(RuntimeError):
 
 class BranchConflict(GitDataError):
     """The memory branch changed since the writer read its head."""
+
+
+@dataclass(slots=True)
+class _TreeGetBudget:
+    """Count actual non-recursive Git tree GET attempts for one namespace walk."""
+
+    limit: int
+    used: int = 0
+
+    def consume(self) -> None:
+        if self.used >= self.limit:
+            raise GitDataError(
+                "payload chunk namespace inventory exceeded its "
+                f"{self.limit}-request non-recursive Git tree GET budget"
+            )
+        self.used += 1
 
 
 @dataclass(frozen=True, slots=True)
@@ -89,11 +108,24 @@ class GitHubGitDataPort:
         ] = OrderedDict()
         self._tree_entry_cache_bytes = 0
 
-    def _request(self, method: str, route: str, payload: Mapping[str, Any] | None = None) -> dict[str, Any]:
+    def _request(
+        self,
+        method: str,
+        route: str,
+        payload: Mapping[str, Any] | None = None,
+        *,
+        tree_get_budget: _TreeGetBudget | None = None,
+    ) -> dict[str, Any]:
         body = None if payload is None else json.dumps(payload, separators=(",", ":")).encode("utf-8")
         attempts = _MAX_GET_ATTEMPTS if method == "GET" else 1
         raw: bytes | None = None
         for attempt in range(attempts):
+            if tree_get_budget is not None:
+                if method != "GET" or "/git/trees/" not in route:
+                    raise GitDataError("tree GET budget was attached to a non-tree request")
+                # Count network attempts, including bounded retries, before issuing
+                # the request so the over-budget call is never sent to GitHub.
+                tree_get_budget.consume()
             request = Request(
                 self.api_url + route,
                 data=body,
@@ -255,7 +287,12 @@ class GitHubGitDataPort:
 
 
 
-    def _tree_entries(self, tree_sha: str) -> list[dict[str, Any]]:
+    def _tree_entries(
+        self,
+        tree_sha: str,
+        *,
+        tree_get_budget: _TreeGetBudget | None = None,
+    ) -> list[dict[str, Any]]:
         """Read and validate one complete non-recursive tree response."""
         if not isinstance(tree_sha, str) or not _SHA_RE.fullmatch(tree_sha):
             raise GitDataError("Git tree identity is invalid")
@@ -263,7 +300,17 @@ class GitHubGitDataPort:
         if cached is not None:
             self._tree_entry_cache.move_to_end(tree_sha)
             return list(cached[0])
-        tree = self._request("GET", f"{self._repo_api}/git/trees/{tree_sha}")
+        tree_route = f"{self._repo_api}/git/trees/{tree_sha}"
+        if tree_get_budget is None:
+            # Preserve the existing _request call contract for ordinary memory
+            # traversals and tests that replace it with the legacy three-arg shim.
+            tree = self._request("GET", tree_route)
+        else:
+            tree = self._request(
+                "GET",
+                tree_route,
+                tree_get_budget=tree_get_budget,
+            )
         if tree.get("truncated") is True:
             raise GitDataError("memory subtree response was truncated")
         entries = tree.get("tree")
@@ -343,12 +390,30 @@ class GitHubGitDataPort:
 
         normalized_prefix = prefix.rstrip("/")
         prefix_parts = normalized_prefix.split("/")
+        is_payload_chunk_namespace = (
+            len(prefix_parts) >= 4
+            and prefix_parts[:2] == ["memory", "v1"]
+            and prefix_parts[2] in {"interactions", "artifacts"}
+            and prefix_parts[3] == "chunks"
+        )
+        tree_get_budget = (
+            _TreeGetBudget(MAX_PAYLOAD_CHUNK_NAMESPACE_TREE_GETS)
+            if is_payload_chunk_namespace
+            else None
+        )
+
+        def read_tree(tree_sha: str) -> list[dict[str, Any]]:
+            return self._tree_entries(
+                tree_sha,
+                tree_get_budget=tree_get_budget,
+            )
+
         tree_sha = self._commit_tree_sha(commit_sha)
 
         # Resolve the requested prefix one directory at a time, pruning every
         # unrelated repository subtree before the full walk begins.
         for part in prefix_parts:
-            entries = self._tree_entries(tree_sha)
+            entries = read_tree(tree_sha)
             match = next((item for item in entries if item["path"] == part), None)
             if match is None:
                 return
@@ -362,7 +427,7 @@ class GitHubGitDataPort:
         pending: list[tuple[str, str]] = [(normalized_prefix, tree_sha)]
         while pending:
             base_path, current_tree_sha = pending.pop()
-            entries = self._tree_entries(current_tree_sha)
+            entries = read_tree(current_tree_sha)
             child_trees: list[tuple[str, str]] = []
             for item in entries:
                 name = item["path"]
