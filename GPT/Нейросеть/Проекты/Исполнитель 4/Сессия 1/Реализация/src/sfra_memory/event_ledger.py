@@ -1584,6 +1584,27 @@ def audit_event_ledger_stream(
         raise EventLedgerStreamAuditError(f"invalid event-ledger audit profile: {exc}") from exc
     audit_profile_sha256 = audit_profile.sha256
 
+    if resume_cursor is not None and phase_resume_cursor is not None:
+        raise EventLedgerStreamAuditError(
+            "event-page and phase-aware audit cursors cannot be used together"
+        )
+    if phase_resume_cursor is not None and max_phase_items_per_invocation is None:
+        raise EventLedgerStreamAuditError(
+            "phase-aware audit resume requires the same profile-bound "
+            "max_phase_items_per_invocation value"
+        )
+    if max_phase_items_per_invocation is not None and (
+        not scan_orphan_event_records
+        or scan_orphan_payload_chunks
+        or scan_orphan_taxonomy_snapshots
+        or scan_orphan_facet_assignment_references
+        or scan_catalogue_objects
+    ):
+        raise EventLedgerStreamAuditError(
+            "phase-aware continuation currently supports only the "
+            "orphan_event_records terminal phase"
+        )
+
     read_exact_file = getattr(port, "read_file_streaming", None)
     if not callable(read_exact_file):
         read_exact_file = port.read_file
@@ -1923,6 +1944,38 @@ def audit_event_ledger_stream(
     # before replaying events or starting terminal directory scans. Empty
     # completion is a valid contiguous prefix of every audit profile.
     build_report(())
+
+    phase_cursor: AuditResumeCursor | None = None
+    if phase_resume_cursor is not None:
+        try:
+            phase_cursor = AuditResumeCursor.decode(
+                phase_resume_cursor,
+                expected_profile=audit_profile,
+                expected_snapshot=audit_snapshot,
+                expected_event_count=event_count,
+            )
+            if phase_cursor.phase != "orphan_event_records":
+                raise AuditResumeCursorError(
+                    "this runtime slice supports only the orphan_event_records phase"
+                )
+            replay_plan = build_audit_replay_plan(
+                audit_profile,
+                phase_cursor,
+                snapshot=audit_snapshot,
+                event_count=event_count,
+            )
+            if (
+                not replay_plan
+                or replay_plan[-1].phase != "orphan_event_records"
+                or replay_plan[-1].stop_after_items != phase_cursor.phase_position
+            ):
+                raise AuditResumeCursorError(
+                    "phase-aware cursor produced an unexpected replay plan"
+                )
+        except AuditResumeCursorError as exc:
+            raise EventLedgerStreamAuditError(
+                f"phase-aware audit cursor is invalid: {exc}"
+            ) from exc
 
     # Resume always restarts at the first event. phase_position is a replay
     # target only; it never becomes an index seek or a trusted skip point.
