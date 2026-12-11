@@ -185,23 +185,41 @@ def _build_public_v3_snapshot(chunk_count: int) -> tuple[str, dict[str, bytes]]:
     final_commit: str | None = None
 
     for event_number in range(event_count):
-        record = sample_interaction(
-            content="".join(
-                f"{event_number:06d}:{value:06d};"
-                for value in range(512)
-            )
-        )
+        record = sample_interaction()
         record["session_id"] = f"resource-session-{event_number:06d}"
         record["sequence"] = event_number + 1
-        record["entries"][0]["entry_id"] = f"resource-turn-{event_number:06d}"
-        payload = canonical_json_bytes(record["entries"])
+        template = record["entries"][0]
+        entries = [
+            {
+                **template,
+                "entry_id": f"resource-turn-{event_number:06d}-{part_number:06d}",
+                "content": (
+                    f"synthetic resource-envelope event {event_number:06d} "
+                    f"fragment {part_number:06d} "
+                    + hashlib.sha256(
+                        f"resource-chunk-{event_number:06d}-{part_number:06d}".encode("ascii")
+                    ).hexdigest() * 2
+                ),
+            }
+            for part_number in range(parts_per_event)
+        ]
+        encoded_entries = tuple(canonical_json_bytes(entry) for entry in entries)
+        # Keep exactly 32 distinct physical chunks per event while preserving
+        # the canonical JSON array byte-for-byte. Split only at element
+        # boundaries, assigning the opening bracket/comma and final bracket
+        # to the corresponding immutable chunk.
         chunks = tuple(
-            payload[(len(payload) * index) // parts_per_event:
-                    (len(payload) * (index + 1)) // parts_per_event]
-            for index in range(parts_per_event)
+            (b"[" if index == 0 else b",")
+            + encoded
+            + (b"]" if index == parts_per_event - 1 else b"")
+            for index, encoded in enumerate(encoded_entries)
         )
-        if any(not chunk for chunk in chunks):
-            raise AssertionError("resource fixture produced an empty payload chunk")
+        payload = b"".join(chunks)
+        if payload != canonical_json_bytes(entries):
+            raise AssertionError("resource chunks do not reconstruct the canonical payload")
+        if len(set(chunks)) != parts_per_event:
+            raise AssertionError("resource fixture produced duplicate chunk content")
+        record["entries"] = entries
 
         parts: list[PayloadChunkManifestPart] = []
         additional_objects: dict[str, bytes] = {}
