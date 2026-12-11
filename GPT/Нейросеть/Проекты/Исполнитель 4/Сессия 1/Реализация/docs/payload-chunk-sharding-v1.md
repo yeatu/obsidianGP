@@ -71,7 +71,20 @@ This is a physical-layout version only. It does not change record IDs, event IDs
 
 The Auditor must never call a recursive whole-memory path listing or construct a global chunk-path/digest set.
 
-The current `GitHubGitDataPort.iter_paths(commit_sha, prefix)` resolves the exact prefix one directory at a time, then walks child trees depth-first with non-recursive Git Trees API reads. It yields regular-file paths incrementally. It does not build a global path dictionary and does not impose a total file-count ceiling. Its relevant limits are:
+The current `GitHubGitDataPort.iter_paths(commit_sha, prefix)` resolves the exact prefix one directory at a time, then walks child trees depth-first with non-recursive Git Trees API reads. It yields regular-file paths incrementally. It does not build a global path dictionary and does not impose a total file-count ceiling.
+
+The adapter now also exposes the exact-commit blob-entry API, merged in [PR #705](https://github.com/yeatu/obsidianGP/pull/705):
+
+- `iter_file_entries(commit_sha, prefix)` yields immutable `GitBlobEntry` capabilities containing the pinned commit, canonical path, Git blob SHA and optional declared size.
+- Each descriptor is signed with an adapter-instance-local HMAC over the exact commit/path/blob/size tuple. A modified, forged or cross-instance descriptor is rejected before a blob request.
+- `read_blob_entry(entry)` fetches by the immutable Git blob SHA without re-resolving the path. It verifies the declared size when present and checks the Git blob SHA-1 object identity. The caller must still verify the payload's SHA-256 against the EventLedger location/index digest.
+- `iter_paths()` remains a compatibility projection over the new iterator.
+
+The bounded catalogue-object audit now consumes this API in merged [PR #722](https://github.com/yeatu/obsidianGP/pull/722). That is a tested consumer pattern, not yet a payload-chunk auditor integration.
+
+The pure payload path/location/counter primitives are proposed separately in [PR #725](https://github.com/yeatu/obsidianGP/pull/725). They are not merged or wired into Store/Reader/EventLedger. In particular, `count_payload_chunk_shards()` provides fixed 256-counter accounting and the 20,000 per-prefix-shard ceiling, but an actual chunk inventory phase must still call it while consuming the exact-commit iterator without materializing paths.
+
+Its relevant adapter limits are:
 
 - `MAX_TREE_ENTRIES = 250_000` direct entries per one directory response;
 - `MAX_RESPONSE_BYTES = 16 MiB` per HTTP response;
@@ -92,7 +105,7 @@ The iterator traverses at most 256 first-level shard directories. For every yiel
 3. Derives the namespace+digest membership key and performs the bounded fourth-root point lookup. The location descriptor must name this exact path and scheme.
 4. Verifies that the physical path has one indexed location, and detects missing indexed files, unindexed physical files and duplicate physical copies.
 
-The content-verification implementation must avoid calling `read_file_streaming(commit_sha, path)` once for every yielded path. That method walks the exact path from the commit root each time; for a shard response too large for the adapter cache, this repeats the same directory GET for every file in that shard. Instead, add/use a bounded file-entry iterator that yields the validated path together with the blob SHA (and size when supplied by the API) from the already-read tree entry. The Auditor can then fetch each blob by SHA exactly once, verify its declared size and SHA-256, and continue. This keeps directory-tree reads near the 262-per-namespace ceiling rather than multiplying them by the number of files. The iterator may retain only the current directory response and bounded traversal frontier; it must not materialize all paths or entries.
+The content-verification implementation must consume `iter_file_entries(commit_sha, prefix)` and pass each issued descriptor directly to `read_blob_entry(entry)`. It must not call `read_file_streaming(commit_sha, path)` once for every yielded path: that re-resolves the path from the commit root and can repeat the same large-shard tree GET for every chunk. After the adapter verifies the Git blob object identity and optional declared size, the Auditor must verify the payload SHA-256 against the namespace+digest location index and any manifest part metadata. This keeps directory-tree reads near the 262-per-namespace ceiling rather than multiplying them by the number of files. The iterator may retain only the current directory response and bounded traversal frontier; the HMAC-bound entry descriptors must not be persisted as cross-process cursor state or reused by another adapter instance.
 
 The 524 tree-GET ceiling does not include blob-content GETs or B+ index-node point reads. A complete integrity audit is necessarily proportional to the corpus size. It must be resumable with an exact-commit cursor and a configurable per-invocation work budget before a large synthetic corpus can be called operationally supported. The cursor must bind the exact commit and root; a cursor for another snapshot fails closed. No partial page may be represented as a complete audit result.
 
@@ -132,13 +145,14 @@ This proposal is candidate-only. Existing v1 flat chunk paths remain unchanged a
 
 ## Open design gate
 
-This proposal is still design-only. Acceptance requires synthetic tests for all independent bounds:
+This proposal remains design-only. The exact-commit blob-entry primitive is already merged and consumed by the catalogue-object audit, and the pure path/location/counter helpers are proposed in PR #725. Payload-chunk acceptance still requires synthetic tests proving:
 
-- caller-side file counts at 19,999, 20,000 and 20,001 per shard;
-- direct-tree entry and 16 MiB response-body limits;
-- the 256-node traversal frontier and exact-commit reads;
-- no global path index and no repeated directory GET for every chunk blob;
-- orphan, missing, duplicate and corrupt-file reconciliation.
+- the Auditor consumes the 20,000-file counter while streaming, with boundaries 19,999 / 20,000 / 20,001 for one shard and no list/set of all paths;
+- direct-tree entry, 16 MiB response-body and pending-frontier limits fail closed independently;
+- exact commit and adapter-instance binding survive branch-head movement; no descriptor is reused across processes/adapters;
+- tree GET counts remain within the documented directory-inventory budget, and exactly one blob-content GET is issued per yielded chunk without per-file path re-resolution;
+- the Auditor verifies SHA-256 payload digests after the adapter's Git blob SHA-1 and optional size checks;
+- orphan, missing, duplicate and corrupt-file reconciliation works against the actual fake-HTTP GitHubGitDataPort with `_tree_index()` disabled.
 
 The one-level scheme caps directory inventory at 262 tree GETs per namespace (524 for both namespaces), but a complete content audit still needs one blob fetch per chunk plus bounded index reads. A large-corpus operational claim additionally requires the separate resumable audit-cursor work in #666 and an explicit per-invocation request budget. The current five-chunk live snapshot does not justify a production path migration.
 
