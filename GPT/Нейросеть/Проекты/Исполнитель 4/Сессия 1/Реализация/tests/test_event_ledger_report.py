@@ -179,7 +179,7 @@ def test_builds_complete_canonical_report_for_exact_event_ledger_snapshot() -> N
         "page_count": 2,
     }
     assert report["phase_counters"]["index_reconciliation"] == {
-        "event_index_entries_verified": EVENT_COUNT,
+        "events_reconciled_with_indexes": EVENT_COUNT,
         "payload_chunks_verified": 4,
     }
     assert report["snapshot"]["memory_commit_sha"] == COMMIT
@@ -221,6 +221,18 @@ def test_pins_catalogue_family_roots_and_lineage_roots_when_their_phases_are_sel
 
     report = build_event_ledger_audit_report(port, profile, result)
     snapshot = report["snapshot"]
+
+    inconsistent_result = _result(
+        profile,
+        event_root_sha256,
+        catalogue_object_files_verified=1,
+        catalogue_object_bytes_verified=0,
+        catalogue_object_family_counts=tuple(
+            (family, 0) for family in CATALOGUE_FAMILIES
+        ),
+    )
+    with pytest.raises(EventLedgerAuditReportError, match="family counts do not sum"):
+        build_event_ledger_audit_report(port, profile, inconsistent_result)
 
     assert snapshot["catalogue_descriptor_sha256"] == catalogue_digest
     assert snapshot["catalogue_family_root_sha256"] == catalogue_roots
