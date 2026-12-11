@@ -7,7 +7,11 @@ from urllib.parse import urlparse
 import pytest
 
 from sfra_memory.canonical import canonical_json_bytes, content_digest, logical_record_id
-from sfra_memory.catalogue_index import INDEX_NODE_PATH_PREFIX, build_catalogue_indexes
+from sfra_memory.catalogue_index import (
+    INDEX_NODE_PATH_PREFIX,
+    build_catalogue_indexes,
+    catalogue_index_node_path,
+)
 from sfra_memory.event_ledger import (
     EVENT_LEDGER_HEAD_PATH,
     EventLedgerIndexPair,
@@ -725,6 +729,64 @@ def test_gitdata_iter_paths_rejects_repeated_or_unsafe_prefix_separators(monkeyp
             list(port.iter_paths(fake.branch_head, prefix))
 
 
+
+def test_catalogue_index_nodes_use_256_way_shards_with_bounded_git_tree_walk(monkeypatch):
+    fake = FakeGitHubApi()
+    port = make_port(monkeypatch, fake)
+    updates = {}
+    for number in range(1_000):
+        raw = canonical_json_bytes({
+            "format": "synthetic.catalogue-index-node.v1",
+            "ordinal": number,
+        })
+        digest = content_digest(raw)
+        path = catalogue_index_node_path(digest)
+        assert path.startswith(INDEX_NODE_PATH_PREFIX)
+        assert len(path[len(INDEX_NODE_PATH_PREFIX):].split("/")) == 2
+        updates[path] = raw
+
+    commit_sha = port.commit_files(
+        updates,
+        expected_head=fake.branch_head,
+        message="Synthetic one-byte-sharded catalogue index nodes",
+        branch=MEMORY_BRANCH,
+    )
+
+    port._tree_cache.clear()
+    monkeypatch.setattr(
+        port,
+        "_tree_index",
+        lambda _sha: pytest.fail(
+            "sharded catalogue-node enumeration must not construct a full path index"
+        ),
+    )
+    request_log = []
+    original_request = port._request
+
+    def record_request(*args, **kwargs):
+        request_log.append((args[0], args[1]))
+        return original_request(*args, **kwargs)
+
+    monkeypatch.setattr(port, "_request", record_request)
+    observed = list(port.iter_paths(commit_sha, INDEX_NODE_PATH_PREFIX))
+    assert len(observed) == len(updates)
+    assert set(observed) == set(updates)
+
+    tree_gets = sum(
+        method == "GET" and "/git/trees/" in route
+        for method, route in request_log
+    )
+    # One root plus the fixed prefix walk and no more than 256 shard trees.
+    assert tree_gets <= 270
+
+    sample_path = next(iter(updates))
+    assert port.read_file_streaming(commit_sha, sample_path) == updates[sample_path]
+    assert port._tree_cache == {}
+    assert all(
+        len(entries) <= 256
+        for entries, _size in port._tree_entry_cache.values()
+    )
+    assert port._tree_entry_cache_bytes <= 4 * 1024 * 1024
 
 
 def test_gitdata_read_file_streaming_avoids_full_path_index(monkeypatch):
