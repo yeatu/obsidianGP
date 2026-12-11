@@ -432,7 +432,7 @@ class MemoryStore:
 
     def _validate_taxonomy_snapshot(self, head: str, taxonomy: dict[str, Any]) -> None:
         schema_path = f"{MEMORY_ROOT}schemas/facet-taxonomy.schema.json"
-        raw_schema = self.port.read_file(head, schema_path)
+        raw_schema = self._read_exact_candidate_file(head, schema_path)
         if raw_schema is None:
             raise MemorySchemaError("required facet taxonomy schema is missing")
         schema = self._json_object(raw_schema, "facet taxonomy schema")
@@ -478,7 +478,7 @@ class MemoryStore:
         taxonomy_ref: Mapping[str, Any],
     ) -> dict[str, Any]:
         path = taxonomy_ref["path"]
-        raw = self.port.read_file(head, path)
+        raw = self._read_exact_candidate_file(head, path)
         if raw is None:
             raise MemoryStoreError("current taxonomy snapshot is missing")
         expected_digest = taxonomy_ref.get("sha256")
