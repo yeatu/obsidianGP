@@ -10,6 +10,8 @@ import re
 import secrets
 import time
 from collections import OrderedDict
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from typing import Any, Iterator, Mapping
 from urllib.error import HTTPError, URLError
@@ -29,6 +31,10 @@ MAX_PENDING_TREE_NODES = 8_192
 # A canonical payload namespace has four ancestor trees, the chunks tree,
 # the sha256 directory and at most 256 two-hex shard trees.
 MAX_PAYLOAD_CHUNK_NAMESPACE_TREE_GETS = 262
+# Descriptor objects live one directory level deeper than payload chunk
+# namespaces: six prefix-resolution trees + the descriptor-root tree + 256
+# two-hex shard trees = 263 actual non-recursive Tree GETs in the cold-cache case.
+MAX_PAYLOAD_LOCATION_DESCRIPTOR_TREE_GETS = MAX_PAYLOAD_CHUNK_NAMESPACE_TREE_GETS + 1
 MAX_CACHEABLE_DIRECT_TREE_RESPONSE_BYTES = 512 * 1024
 MAX_CACHED_TREE_ENTRY_BYTES = 4 * 1024 * 1024
 _MAX_GET_ATTEMPTS = 3
@@ -45,18 +51,25 @@ class BranchConflict(GitDataError):
 
 @dataclass(slots=True)
 class _TreeGetBudget:
-    """Count actual non-recursive Git tree GET attempts for one namespace walk."""
+    """Count actual non-recursive Git tree GET attempts for one bounded walk."""
 
     limit: int
+    scope: str = "payload chunk namespace inventory"
     used: int = 0
 
     def consume(self) -> None:
         if self.used >= self.limit:
             raise GitDataError(
-                "payload chunk namespace inventory exceeded its "
+                f"{self.scope} exceeded its "
                 f"{self.limit}-request non-recursive Git tree GET budget"
             )
         self.used += 1
+
+
+_TREE_GET_BUDGET_CONTEXT: ContextVar[tuple[int, _TreeGetBudget] | None] = ContextVar(
+    "sfra_git_tree_get_budget",
+    default=None,
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -350,6 +363,44 @@ class GitHubGitDataPort:
                 self._tree_entry_cache_bytes += response_size
         return entries
 
+    @staticmethod
+    def new_tree_get_budget(
+        *,
+        scope: str,
+        limit: int = MAX_PAYLOAD_CHUNK_NAMESPACE_TREE_GETS,
+    ) -> _TreeGetBudget:
+        """Create one shareable budget for actual non-recursive Git Tree GET attempts.
+
+        Retries consume slots before outbound I/O; warm immutable tree-cache
+        hits consume none. Blob GETs are not Git Tree GET attempts.
+        """
+        if (
+            not isinstance(scope, str)
+            or not scope
+            or len(scope) > 128
+            or type(limit) is not int
+            or not 1 <= limit <= MAX_PAYLOAD_LOCATION_DESCRIPTOR_TREE_GETS
+        ):
+            raise ValueError("Git tree request budget scope/limit is invalid")
+        return _TreeGetBudget(limit=limit, scope=scope)
+
+    @contextmanager
+    def use_tree_get_budget(self, budget: _TreeGetBudget):
+        """Apply one Tree GET budget to nested iterator and exact-path reads in this context."""
+        if not isinstance(budget, _TreeGetBudget):
+            raise TypeError("budget must be created by new_tree_get_budget()")
+        token = _TREE_GET_BUDGET_CONTEXT.set((id(self), budget))
+        try:
+            yield budget
+        finally:
+            _TREE_GET_BUDGET_CONTEXT.reset(token)
+
+    def _active_tree_get_budget(self) -> _TreeGetBudget | None:
+        value = _TREE_GET_BUDGET_CONTEXT.get()
+        if value is None or value[0] != id(self):
+            return None
+        return value[1]
+
     def _blob_entry_signature(
         self,
         commit_sha: str,
@@ -368,6 +419,8 @@ class GitHubGitDataPort:
         self,
         commit_sha: str,
         prefix: str = MEMORY_ROOT,
+        *,
+        tree_get_budget: _TreeGetBudget | None = None,
     ) -> Iterator[GitBlobEntry]:
         """Yield path and immutable blob identity below a safe exact-commit prefix.
 
@@ -396,11 +449,14 @@ class GitHubGitDataPort:
             and prefix_parts[2] in {"interactions", "artifacts"}
             and prefix_parts[3] == "chunks"
         )
-        tree_get_budget = (
-            _TreeGetBudget(MAX_PAYLOAD_CHUNK_NAMESPACE_TREE_GETS)
-            if is_payload_chunk_namespace
-            else None
-        )
+        if tree_get_budget is not None and not isinstance(tree_get_budget, _TreeGetBudget):
+            raise ValueError("tree_get_budget must be created by new_tree_get_budget()")
+        if tree_get_budget is None:
+            tree_get_budget = self._active_tree_get_budget()
+        if tree_get_budget is None and is_payload_chunk_namespace:
+            tree_get_budget = self.new_tree_get_budget(
+                scope="payload chunk namespace inventory",
+            )
 
         def read_tree(tree_sha: str) -> list[dict[str, Any]]:
             return self._tree_entries(
@@ -572,7 +628,13 @@ class GitHubGitDataPort:
             raise GitDataError("memory object exceeds the configured blob size limit")
         return content
 
-    def read_file_streaming(self, commit_sha: str, path: str) -> bytes | None:
+    def read_file_streaming(
+        self,
+        commit_sha: str,
+        path: str,
+        *,
+        tree_get_budget: _TreeGetBudget | None = None,
+    ) -> bytes | None:
         """Read one regular memory blob by walking only its exact path at a pinned commit.
 
         Unlike read_file(), this method never constructs the commit-wide path
@@ -580,10 +642,17 @@ class GitHubGitDataPort:
         directory responses are cached under a separate global entry budget.
         """
         self._validate_memory_path(path)
+        if tree_get_budget is not None and not isinstance(tree_get_budget, _TreeGetBudget):
+            raise ValueError("tree_get_budget must be created by new_tree_get_budget()")
+        if tree_get_budget is None:
+            tree_get_budget = self._active_tree_get_budget()
         tree_sha = self._commit_tree_sha(commit_sha)
         parts = path.split("/")
         for index, name in enumerate(parts):
-            entries = self._tree_entries(tree_sha)
+            entries = self._tree_entries(
+                tree_sha,
+                tree_get_budget=tree_get_budget,
+            )
             entry = next((item for item in entries if item["path"] == name), None)
             if entry is None:
                 return None
