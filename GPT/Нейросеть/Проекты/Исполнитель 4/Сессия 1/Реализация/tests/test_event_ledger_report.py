@@ -256,6 +256,24 @@ def test_does_not_require_counters_for_unrequested_taxonomy_phase() -> None:
     assert report["phase_counters"]["catalogue_taxonomy_reconciliation"] is None
 
 
+def test_snapshot_pins_catalogue_roots_without_running_optional_object_inventory() -> None:
+    profile = AuditProfile.for_event_ledger_stream(page_size=16)
+    head_bytes, event_root_sha256 = _event_head()
+    catalogue_files, catalogue_digest, catalogue_roots = _catalogue_files()
+    port = FakePort({EVENT_LEDGER_HEAD_PATH: head_bytes, **catalogue_files})
+    result = _result(profile, event_root_sha256)
+
+    report = build_event_ledger_audit_report(port, profile, result)
+
+    assert report["snapshot"]["catalogue_descriptor_sha256"] == catalogue_digest
+    assert report["snapshot"]["catalogue_family_root_sha256"] == catalogue_roots
+    assert report["phase_coverage"]["not_requested"].count("catalogue_objects") == 1
+    assert all(
+        "/catalogue/index-roots/" not in path
+        for _commit, path in port.reads
+    )
+
+
 def test_pins_catalogue_family_roots_and_lineage_roots_when_their_phases_are_selected() -> None:
     profile = AuditProfile.for_event_ledger_stream(
         page_size=16,
