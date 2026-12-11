@@ -5,8 +5,18 @@ import json
 import pytest
 
 from sfra_memory.canonical import canonical_json_bytes, content_digest, logical_record_id
-from sfra_memory.catalogue_index import CatalogueIndexError, CatalogueIndexReadPort, MAX_BLOB_BYTES, MAX_PAGE_ENTRIES, PersistentBPlusTree, encode_cursor
-from sfra_memory.github_gitdata import BranchConflict, MEMORY_BRANCH
+from sfra_memory.catalogue_index import (
+    CatalogueIndexError,
+    CatalogueIndexReadPort,
+    INDEX_NODE_PATH_PREFIX,
+    MAX_BLOB_BYTES,
+    MAX_PAGE_ENTRIES,
+    PersistentBPlusTree,
+    build_catalogue_indexes,
+    encode_cursor,
+)
+from sfra_memory.catalogue_object_audit import CATALOGUE_FAMILIES, OBJECT_DIRECTORY_PREFIX
+from sfra_memory.github_gitdata import BranchConflict, MEMORY_BRANCH, MEMORY_ROOT
 from sfra_memory.facet_assignment_lineage import (
     FACET_ASSIGNMENT_LINEAGE_HEAD_PATH,
     FacetAssignmentLineageIndex,
@@ -475,6 +485,41 @@ def make_empty_atomic_ledger_port():
     root_sha = content_digest(root_bytes)
     root_path = event_ledger_root_path(root_sha)
     files = pair.pending_updates()
+    schema_base = {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "additionalProperties": True,
+    }
+    files["memory/v1/schemas/knowledge-record.schema.json"] = canonical_json_bytes({
+        **schema_base,
+        "required": ["format", "schema_version", "record_id"],
+        "properties": {
+            "format": {"const": "sfra.knowledge-record.v1"},
+            "schema_version": {"const": 1},
+            "record_id": {"type": "string", "minLength": 1},
+        },
+    })
+    files["memory/v1/schemas/interaction-record.schema.json"] = canonical_json_bytes({
+        **schema_base,
+        "required": ["format", "schema_version", "interaction_id", "record_key", "entries", "value"],
+        "properties": {
+            "format": {"const": "sfra.interaction-record.v1"},
+            "schema_version": {"const": 1},
+            "interaction_id": {"type": "string", "minLength": 1},
+            "record_key": {"type": "string", "minLength": 1},
+            "entries": {"type": "array"},
+            "value": {"type": "string"},
+        },
+    })
+    files["memory/v1/schemas/computation-artifact.schema.json"] = canonical_json_bytes({
+        **schema_base,
+        "required": ["format", "schema_version", "artifact_id"],
+        "properties": {
+            "format": {"const": "sfra.computation-artifact.v1"},
+            "schema_version": {"const": 1},
+            "artifact_id": {"type": "string", "minLength": 1},
+        },
+    })
     files[EVENT_LEDGER_HEAD_PATH] = canonical_json_bytes(
         {
             "format": "sfra.memory.event-ledger-head.v2",
@@ -794,6 +839,110 @@ def test_streaming_event_ledger_auditor_reads_exact_commit_in_bounded_pages() ->
     assert len(ordered_paths) >= result.page_count
 
 
+def test_streaming_event_audit_enforces_exact_commit_interaction_schema() -> None:
+    port, _root = make_empty_atomic_ledger_port()
+    payload = json.loads(event_payload(1))
+    del payload["record_key"]
+    payload_bytes = canonical_json_bytes(payload)
+    event_bytes = event_record(
+        synthetic_id(1),
+        1,
+        content_digest(payload_bytes),
+        None,
+    )
+    pair = load_pair_from_atomic_port(port)
+    plan = prepare_event_ledger_commit(
+        pair,
+        expected_head_sha=port.head,
+        event_bytes=event_bytes,
+        payload_object_bytes=payload_bytes,
+    )
+    assert plan is not None
+    exact_head = port.commit_files(
+        plan.updates,
+        expected_head=plan.expected_head_sha,
+        message=plan.message,
+        branch=MEMORY_BRANCH,
+    )
+
+    with pytest.raises(EventLedgerStreamAuditError, match="interaction_record failed its exact-commit versioned schema"):
+        audit_event_ledger_stream(port, exact_head, page_size=1)
+
+
+def test_streaming_event_audit_validates_exact_commit_knowledge_schema() -> None:
+    port, _root = make_empty_atomic_ledger_port()
+    payload_bytes = canonical_json_bytes(
+        {
+            "format": "sfra.knowledge-record.v1",
+            "schema_version": 1,
+            "record_id": "knowledge-1",
+        }
+    )
+    event = json.loads(
+        event_record(
+            synthetic_id(1),
+            1,
+            content_digest(payload_bytes),
+            None,
+            record_kind="knowledge_record",
+            event_type="knowledge_record_added",
+        )
+    )
+    event["target"] = {"target_type": "knowledge", "target_id": "knowledge-1"}
+    event_bytes = canonical_json_bytes(event)
+
+    pair = load_pair_from_atomic_port(port)
+    plan = prepare_event_ledger_commit(
+        pair,
+        expected_head_sha=port.head,
+        event_bytes=event_bytes,
+        payload_object_bytes=payload_bytes,
+    )
+    assert plan is not None
+    exact_head = port.commit_files(
+        plan.updates,
+        expected_head=plan.expected_head_sha,
+        message=plan.message,
+        branch=MEMORY_BRANCH,
+    )
+
+    report = audit_event_ledger_stream(port, exact_head, page_size=1)
+    assert report.event_count == 1
+    assert report.page_count == 1
+
+
+def test_streaming_event_audit_requires_exact_commit_record_schema() -> None:
+    port, _root = make_empty_atomic_ledger_port()
+    _commit, _event_bytes = append_synthetic_event(port, 1)
+    exact_head = port.head
+    del port.snapshots[exact_head]["memory/v1/schemas/interaction-record.schema.json"]
+
+    with pytest.raises(EventLedgerStreamAuditError, match="interaction_record schema is missing"):
+        audit_event_ledger_stream(port, exact_head, page_size=1)
+
+
+def test_streaming_event_audit_rejects_malformed_exact_commit_record_schema() -> None:
+    port, _root = make_empty_atomic_ledger_port()
+    _commit, _event_bytes = append_synthetic_event(port, 1)
+    exact_head = port.head
+    port.snapshots[exact_head]["memory/v1/schemas/interaction-record.schema.json"] = b'{"type":'
+
+    with pytest.raises(EventLedgerStreamAuditError, match="interaction_record schema is invalid"):
+        audit_event_ledger_stream(port, exact_head, page_size=1)
+
+
+def test_streaming_event_audit_rejects_duplicate_keys_in_exact_commit_record_schema() -> None:
+    port, _root = make_empty_atomic_ledger_port()
+    _commit, _event_bytes = append_synthetic_event(port, 1)
+    exact_head = port.head
+    port.snapshots[exact_head]["memory/v1/schemas/interaction-record.schema.json"] = (
+        b'{"type":"object","type":"array"}'
+    )
+
+    with pytest.raises(EventLedgerStreamAuditError, match="interaction_record schema is invalid"):
+        audit_event_ledger_stream(port, exact_head, page_size=1)
+
+
 def test_streaming_event_ledger_auditor_rejects_missing_corrupt_event_and_payload() -> None:
     from sfra_memory.event_ledger import audit_event_ledger_stream
 
@@ -840,6 +989,12 @@ def test_streaming_event_ledger_auditor_rejects_broken_previous_event_chain() ->
     )
     root_sha = content_digest(root_bytes)
     files = pair.pending_updates()
+    schema_port, _schema_root = make_empty_atomic_ledger_port()
+    schema_snapshot = schema_port.snapshots[schema_port.head]
+    files.update({
+        path: raw for path, raw in schema_snapshot.items()
+        if path.startswith("memory/v1/schemas/")
+    })
     files[event_record_path(event1_sha)] = event1
     files[event_record_path(event2_sha)] = event2
     files[
@@ -988,18 +1143,25 @@ def append_synthetic_payload_event(
     pair = load_pair_from_atomic_port(port)
     previous_sha = pair.ordered.get(pair.event_count - 1) if pair.event_count else None
     payload_object = canonical_json_bytes(payload_record)
-    event_bytes = event_record(
-        f"payload-event-{number:04d}",
-        pair.event_count + 1,
-        content_digest(payload_object),
-        previous_sha,
-        record_kind=record_kind,
-        event_type=(
-            "computation_artifact_added"
-            if record_kind == "computation_artifact"
-            else "interaction_record_added"
-        ),
+    event_value = json.loads(
+        event_record(
+            f"payload-event-{number:04d}",
+            pair.event_count + 1,
+            content_digest(payload_object),
+            previous_sha,
+            record_kind=record_kind,
+            event_type=(
+                "computation_artifact_added"
+                if record_kind == "computation_artifact"
+                else "interaction_record_added"
+            ),
+        )
     )
+    if record_kind == "computation_artifact":
+        # The payload's logical artifact ID is independent of its event sequence.
+        # Bind the event target to the actual immutable record, not the sequence.
+        event_value["target"]["target_id"] = payload_record.get("artifact_id")
+    event_bytes = canonical_json_bytes(event_value)
     plan = prepare_event_ledger_commit(
         pair,
         expected_head_sha=port.head,
@@ -1056,6 +1218,12 @@ def artifact_chunk_record(number: int) -> tuple[dict[str, object], str, bytes]:
         "format": "sfra.computation-artifact.v1",
         "schema_version": 1,
         "artifact_id": f"artifact-{number}",
+        "source_binding": {
+            "repository": "yeatu/obsidianGP",
+            "branch": "main",
+            "scope": "ГП/",
+            "commit_sha": "a" * 40,
+        },
         "payload": {
             "media_type": "application/vnd.sfra.context-pack+json",
             "sha256": digest,
@@ -2147,3 +2315,379 @@ def test_streaming_audit_rejects_orphan_facet_assignment_reference_files() -> No
             page_size=1,
             scan_orphan_facet_assignment_references=True,
         )
+
+
+def test_streaming_audit_accepts_computation_artifact_with_approved_source_binding() -> None:
+    port, _root = make_empty_atomic_ledger_port()
+    artifact, chunk_path, chunk_bytes = artifact_chunk_record(1)
+    artifact["source_binding"] = {
+        "repository": "yeatu/obsidianGP",
+        "branch": "main",
+        "scope": "ГП/",
+        "commit_sha": "a" * 40,
+    }
+    append_synthetic_payload_event(
+        port,
+        number=1,
+        record_kind="computation_artifact",
+        payload_record=artifact,
+        chunk_path=chunk_path,
+        chunk_bytes=chunk_bytes,
+    )
+
+    report = audit_event_ledger_stream(port, port.head, page_size=1)
+
+    assert report.event_count == 1
+    assert report.payload_chunks_verified == 1
+
+
+@pytest.mark.parametrize(
+    "source_binding",
+    [
+        {
+            "repository": "another/repository",
+            "branch": "main",
+            "scope": "ГП/",
+            "commit_sha": "a" * 40,
+        },
+        {
+            "repository": "yeatu/obsidianGP",
+            "branch": "feature",
+            "scope": "ГП/",
+            "commit_sha": "a" * 40,
+        },
+        {
+            "repository": "yeatu/obsidianGP",
+            "branch": "main",
+            "scope": "other/",
+            "commit_sha": "a" * 40,
+        },
+        {
+            "repository": "yeatu/obsidianGP",
+            "branch": "main",
+            "scope": "ГП/",
+            "commit_sha": "not-a-git-sha",
+        },
+    ],
+)
+def test_streaming_audit_rejects_computation_artifact_outside_approved_source_binding(
+    source_binding: dict[str, str],
+) -> None:
+    port, _root = make_empty_atomic_ledger_port()
+    artifact, chunk_path, chunk_bytes = artifact_chunk_record(1)
+    artifact["source_binding"] = source_binding
+    append_synthetic_payload_event(
+        port,
+        number=1,
+        record_kind="computation_artifact",
+        payload_record=artifact,
+        chunk_path=chunk_path,
+        chunk_bytes=chunk_bytes,
+    )
+
+    with pytest.raises(
+        EventLedgerStreamAuditError,
+        match="computation artifact source binding is outside the approved main",
+    ):
+        audit_event_ledger_stream(port, port.head, page_size=1)
+
+
+
+def test_candidate_v2_audit_accepts_source_snapshots_in_the_approved_scope() -> None:
+    port, _root = make_empty_atomic_ledger_port()
+    seed_candidate_taxonomy_catalogue(port)
+    catalogue_path = "memory/v1/catalogue/current.json"
+    catalogue = json.loads(port.snapshots[port.head][catalogue_path])
+    catalogue["source_snapshots"] = [
+        {
+            "repository": "yeatu/obsidianGP",
+            "branch": "main",
+            "commit_sha": "a" * 40,
+            "scope": "ГП/",
+        },
+        {
+            "repository": "yeatu/obsidianGP",
+            "branch": "main",
+            "commit_sha": "b" * 40,
+            "scope": "ГП/",
+            "artifact_id": "source-export-20261211",
+        },
+    ]
+    port.snapshots[port.head][catalogue_path] = canonical_json_bytes(catalogue)
+
+    report = audit_event_ledger_stream(port, port.head, page_size=1)
+
+    assert report.event_count == 0
+    assert report.page_count == 0
+
+
+@pytest.mark.parametrize(
+    "source_snapshot",
+    [
+        {},
+        {
+            "repository": "another-owner/another-repo",
+            "branch": "main",
+            "commit_sha": "a" * 40,
+            "scope": "ГП/",
+        },
+        {
+            "repository": "yeatu/obsidianGP",
+            "branch": "develop",
+            "commit_sha": "a" * 40,
+            "scope": "ГП/",
+        },
+        {
+            "repository": "yeatu/obsidianGP",
+            "branch": "main",
+            "commit_sha": "a" * 40,
+            "scope": "other/",
+        },
+        {
+            "repository": "yeatu/obsidianGP",
+            "branch": "main",
+            "commit_sha": "a" * 39,
+            "scope": "ГП/",
+        },
+        {
+            "repository": "yeatu/obsidianGP",
+            "branch": "main",
+            "commit_sha": "A" * 40,
+            "scope": "ГП/",
+        },
+        {
+            "repository": "yeatu/obsidianGP",
+            "branch": "main",
+            "commit_sha": "a" * 40,
+            "scope": "ГП/",
+            "unexpected": True,
+        },
+        {
+            "repository": "yeatu/obsidianGP",
+            "branch": "main",
+            "commit_sha": "a" * 40,
+            "scope": "ГП/",
+            "artifact_id": 42,
+        },
+    ],
+)
+def test_candidate_v2_audit_rejects_out_of_scope_source_snapshots(
+    source_snapshot: dict[str, object],
+) -> None:
+    port, _root = make_empty_atomic_ledger_port()
+    seed_candidate_taxonomy_catalogue(port)
+    catalogue_path = "memory/v1/catalogue/current.json"
+    catalogue = json.loads(port.snapshots[port.head][catalogue_path])
+    catalogue["source_snapshots"] = [source_snapshot]
+    port.snapshots[port.head][catalogue_path] = canonical_json_bytes(catalogue)
+
+    with pytest.raises(
+        EventLedgerStreamAuditError,
+        match="catalogue source snapshot is outside the approved main:ГП scope",
+    ):
+        audit_event_ledger_stream(port, port.head, page_size=1)
+
+
+@pytest.mark.parametrize("source_snapshots", [None, {}, "not-an-array", 7])
+def test_candidate_v2_audit_requires_source_snapshots_array(
+    source_snapshots: object,
+) -> None:
+    port, _root = make_empty_atomic_ledger_port()
+    seed_candidate_taxonomy_catalogue(port)
+    catalogue_path = "memory/v1/catalogue/current.json"
+    catalogue = json.loads(port.snapshots[port.head][catalogue_path])
+    catalogue["source_snapshots"] = source_snapshots
+    port.snapshots[port.head][catalogue_path] = canonical_json_bytes(catalogue)
+
+    with pytest.raises(
+        EventLedgerStreamAuditError,
+        match="candidate v2 catalogue source_snapshots must be an array",
+    ):
+        audit_event_ledger_stream(port, port.head, page_size=1)
+
+CATALOGUE_V2_PATH = f"{MEMORY_ROOT}catalogue/current.json"
+
+
+def synthetic_catalogue_object(family: str, number: int) -> bytes:
+    formats = {
+        "knowledge_records": "sfra.knowledge-record.v1",
+        "interaction_records": "sfra.interaction-record.v1",
+        "facet_assignments": "sfra.facet-assignment.v1",
+        "computation_artifacts": "sfra.computation-artifact.v1",
+    }
+    return canonical_json_bytes({
+        "format": formats[family],
+        "schema_version": 1,
+        "synthetic_id": f"{family}-{number}",
+    })
+
+
+def seed_candidate_v2_catalogue(
+    port: AtomicEventLedgerPort,
+    objects_by_family: dict[str, list[bytes]] | None = None,
+) -> str:
+    objects_by_family = objects_by_family or {}
+    updates: dict[str, bytes] = {}
+    pointers: dict[str, dict[str, object]] = {}
+
+    for family in CATALOGUE_FAMILIES:
+        digests: list[str] = []
+        for raw in objects_by_family.get(family, []):
+            digest = content_digest(raw)
+            digests.append(digest)
+            updates[
+                f"{OBJECT_DIRECTORY_PREFIX}{digest.split(':', 1)[1]}.json"
+            ] = raw
+
+        ordered, membership, root_bytes = build_catalogue_indexes(
+            digests,
+            leaf_capacity=4,
+            fanout=4,
+        )
+        root_sha = content_digest(root_bytes)
+        root_path = (
+            f"{MEMORY_ROOT}catalogue/index-roots/{family}/sha256/"
+            f"{root_sha.split(':', 1)[1]}.json"
+        )
+        updates[root_path] = root_bytes
+        for tree in (ordered, membership):
+            for node_digest, node_bytes in tree.created_nodes.items():
+                node_path = (
+                    INDEX_NODE_PATH_PREFIX
+                    + node_digest.split(":", 1)[1]
+                    + ".json"
+                )
+                previous = updates.get(node_path)
+                assert previous is None or previous == node_bytes
+                updates[node_path] = node_bytes
+        pointers[family] = {
+            "count": len(digests),
+            "path": root_path,
+            "sha256": root_sha,
+        }
+
+    updates[CATALOGUE_V2_PATH] = canonical_json_bytes({
+        "format": "sfra.memory.catalogue.v2",
+        "schema_version": 2,
+        "generation": 0,
+        "branch": MEMORY_BRANCH,
+        "root": "memory/v1",
+        "taxonomy": {
+            "taxonomy_id": "sfra.core",
+            "version": 1,
+            "path": f"{MEMORY_ROOT}taxonomy/core-v1.json",
+            "sha256": None,
+            "status": "draft",
+        },
+        "source_snapshots": [],
+        "catalogue_indexes": pointers,
+        "event_head": None,
+        "updated_at": None,
+    })
+    return port.commit_files(
+        updates,
+        expected_head=port.head,
+        message="Synthetic candidate v2 catalogue for streaming object audit",
+        branch=MEMORY_BRANCH,
+    )
+
+
+def test_streaming_event_audit_optionally_reconciles_catalogue_object_inventory() -> None:
+    port, _root = make_empty_atomic_ledger_port()
+    knowledge = synthetic_catalogue_object("knowledge_records", 1)
+    artifact = synthetic_catalogue_object("computation_artifacts", 2)
+    commit_sha = seed_candidate_v2_catalogue(
+        port,
+        {
+            "knowledge_records": [knowledge],
+            "computation_artifacts": [artifact],
+        },
+    )
+
+    without_scan = audit_event_ledger_stream(port, commit_sha, page_size=1)
+    assert without_scan.catalogue_object_files_verified is None
+    assert without_scan.catalogue_object_bytes_verified is None
+    assert without_scan.catalogue_object_family_counts is None
+
+    port.read_calls.clear()
+    port.path_scan_calls.clear()
+    report = audit_event_ledger_stream(
+        port,
+        commit_sha,
+        page_size=1,
+        scan_catalogue_objects=True,
+    )
+
+    assert report.commit_sha == commit_sha
+    assert report.event_count == 0
+    assert report.catalogue_object_files_verified == 2
+    assert report.catalogue_object_bytes_verified == len(knowledge) + len(artifact)
+    assert report.catalogue_object_family_counts == (
+        ("knowledge_records", 1),
+        ("interaction_records", 0),
+        ("facet_assignments", 0),
+        ("computation_artifacts", 1),
+    )
+    assert port.path_scan_calls == [(commit_sha, OBJECT_DIRECTORY_PREFIX)]
+    assert port.read_calls
+    assert {read_commit for read_commit, _path in port.read_calls} == {commit_sha}
+
+
+def test_streaming_event_audit_fails_closed_on_orphan_catalogue_object() -> None:
+    port, _root = make_empty_atomic_ledger_port()
+    commit_sha = seed_candidate_v2_catalogue(port)
+    orphan = synthetic_catalogue_object("knowledge_records", 99)
+    digest = content_digest(orphan)
+    orphan_path = f"{OBJECT_DIRECTORY_PREFIX}{digest.split(':', 1)[1]}.json"
+    commit_sha = port.commit_files(
+        {orphan_path: orphan},
+        expected_head=commit_sha,
+        message="Synthetic unindexed catalogue object",
+        branch=MEMORY_BRANCH,
+    )
+
+    with pytest.raises(
+        EventLedgerStreamAuditError,
+        match="catalogue object inventory audit failed:.*orphaned",
+    ):
+        audit_event_ledger_stream(
+            port,
+            commit_sha,
+            page_size=1,
+            scan_catalogue_objects=True,
+        )
+
+
+def test_streaming_event_audit_fails_closed_when_catalogue_is_missing() -> None:
+    port, _root = make_empty_atomic_ledger_port()
+    commit_sha = seed_candidate_v2_catalogue(port)
+    del port.snapshots[commit_sha][CATALOGUE_V2_PATH]
+
+    with pytest.raises(
+        EventLedgerStreamAuditError,
+        match="catalogue object inventory audit failed: candidate v2 catalogue is missing",
+    ):
+        audit_event_ledger_stream(
+            port,
+            commit_sha,
+            page_size=1,
+            scan_catalogue_objects=True,
+        )
+
+
+@pytest.mark.parametrize("scan_flag", [None, 0, 1, "true", []])
+def test_streaming_event_audit_rejects_non_boolean_catalogue_scan_flag(scan_flag) -> None:
+    port, _root = make_empty_atomic_ledger_port()
+    commit_sha = seed_candidate_v2_catalogue(port)
+
+    with pytest.raises(
+        EventLedgerStreamAuditError,
+        match="catalogue object scan flag must be a boolean",
+    ):
+        audit_event_ledger_stream(
+            port,
+            commit_sha,
+            page_size=1,
+            scan_catalogue_objects=scan_flag,
+        )
+

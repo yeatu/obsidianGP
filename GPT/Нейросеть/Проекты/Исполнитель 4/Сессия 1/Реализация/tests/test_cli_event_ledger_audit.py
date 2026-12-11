@@ -1,0 +1,167 @@
+from __future__ import annotations
+
+from dataclasses import dataclass
+import json
+
+import pytest
+
+from sfra_memory import cli
+from sfra_memory.event_ledger import EventLedgerStreamAuditError
+
+
+PINNED_SHA = "a" * 40
+
+
+@dataclass(frozen=True)
+class FakeAuditResult:
+    commit_sha: str
+    root_sha256: str
+    event_count: int
+    page_count: int
+    last_event_sha256: str | None
+    event_record_file_count: int | None = None
+    orphan_event_record_count: int | None = None
+    catalogue_object_files_verified: int | None = None
+    catalogue_object_bytes_verified: int | None = None
+    catalogue_object_family_counts: tuple[tuple[str, int], ...] | None = None
+
+
+class FakePort:
+    def __init__(self, repository: str, token: str) -> None:
+        assert repository == "yeatu/obsidianGP"
+        assert token == "test-read-token"
+
+
+def install(monkeypatch) -> list[dict]:
+    monkeypatch.setenv("GITHUB_TOKEN", "test-read-token")
+    monkeypatch.setattr(cli, "GitHubGitDataPort", FakePort)
+    calls: list[dict] = []
+
+    def run(port, commit_sha, **kwargs):
+        calls.append({"port": port, "commit_sha": commit_sha, **kwargs})
+        scan_catalogue_objects = kwargs.get("scan_catalogue_objects", False)
+        return FakeAuditResult(
+            commit_sha=commit_sha,
+            root_sha256="b" * 64,
+            event_count=3,
+            page_count=2,
+            last_event_sha256="c" * 64,
+            catalogue_object_files_verified=2 if scan_catalogue_objects else None,
+            catalogue_object_bytes_verified=123 if scan_catalogue_objects else None,
+            catalogue_object_family_counts=(
+                ("knowledge_records", 1),
+                ("interaction_records", 0),
+                ("facet_assignments", 0),
+                ("computation_artifacts", 1),
+            ) if scan_catalogue_objects else None,
+        )
+
+    monkeypatch.setattr(cli, "audit_event_ledger_stream", run)
+    return calls
+
+
+def test_candidate_event_audit_cli_uses_exact_commit_and_forwards_scan_flags(monkeypatch, capsys):
+    calls = install(monkeypatch)
+
+    assert cli.main([
+        "audit-event-ledger",
+        "--repository", "yeatu/obsidianGP",
+        "--commit-sha", PINNED_SHA,
+        "--page-size", "32",
+        "--scan-orphan-event-records",
+        "--scan-orphan-payload-chunks",
+        "--scan-orphan-taxonomy-snapshots",
+        "--scan-orphan-facet-assignment-references",
+        "--scan-catalogue-objects",
+    ]) == 0
+
+    output = capsys.readouterr()
+    report = json.loads(output.out)
+    assert output.err == ""
+    assert report["commit_sha"] == PINNED_SHA
+    assert report["event_count"] == 3
+    assert calls[0]["commit_sha"] == PINNED_SHA
+    assert calls[0]["page_size"] == 32
+    assert calls[0]["scan_orphan_event_records"] is True
+    assert calls[0]["scan_orphan_payload_chunks"] is True
+    assert calls[0]["scan_orphan_taxonomy_snapshots"] is True
+    assert calls[0]["scan_orphan_facet_assignment_references"] is True
+    assert calls[0]["scan_catalogue_objects"] is True
+    assert report["catalogue_object_files_verified"] == 2
+    assert report["catalogue_object_bytes_verified"] == 123
+    assert report["catalogue_object_family_counts"] == [
+        ["knowledge_records", 1],
+        ["interaction_records", 0],
+        ["facet_assignments", 0],
+        ["computation_artifacts", 1],
+    ]
+
+
+def test_candidate_event_audit_cli_defaults_to_no_optional_tree_scans(monkeypatch, capsys):
+    calls = install(monkeypatch)
+
+    assert cli.main([
+        "audit-event-ledger",
+        "--repository", "yeatu/obsidianGP",
+        "--commit-sha", PINNED_SHA,
+    ]) == 0
+
+    output = capsys.readouterr()
+    report = json.loads(output.out)
+    assert output.err == ""
+    assert calls[0]["commit_sha"] == PINNED_SHA
+    assert calls[0]["page_size"] == 256
+    assert calls[0]["scan_orphan_event_records"] is False
+    assert calls[0]["scan_orphan_payload_chunks"] is False
+    assert calls[0]["scan_orphan_taxonomy_snapshots"] is False
+    assert calls[0]["scan_orphan_facet_assignment_references"] is False
+    assert calls[0]["scan_catalogue_objects"] is False
+    assert report["catalogue_object_files_verified"] is None
+    assert report["catalogue_object_bytes_verified"] is None
+    assert report["catalogue_object_family_counts"] is None
+
+
+def test_candidate_event_audit_cli_rejects_unapproved_repository_before_api(monkeypatch, capsys):
+    monkeypatch.setenv("GITHUB_TOKEN", "test-read-token")
+
+    def unexpected(*_args, **_kwargs):
+        raise AssertionError("GitHub API must not be called for another repository")
+
+    monkeypatch.setattr(cli, "GitHubGitDataPort", unexpected)
+    assert cli.main([
+        "audit-event-ledger",
+        "--repository", "someone/else",
+        "--commit-sha", PINNED_SHA,
+    ]) == 2
+    assert "SFRA_MEMORY_REPOSITORY_REJECTED" in capsys.readouterr().err
+
+
+def test_candidate_event_audit_cli_requires_an_exact_commit_sha():
+    with pytest.raises(SystemExit):
+        cli.main([
+            "audit-event-ledger",
+            "--repository", "yeatu/obsidianGP",
+        ])
+
+
+def test_candidate_event_audit_cli_reports_integrity_failures_without_traceback(
+    monkeypatch,
+    capsys,
+):
+    monkeypatch.setenv("GITHUB_TOKEN", "test-read-token")
+    monkeypatch.setattr(cli, "GitHubGitDataPort", FakePort)
+
+    def fail_closed(*_args, **_kwargs):
+        raise EventLedgerStreamAuditError("synthetic integrity failure")
+
+    monkeypatch.setattr(cli, "audit_event_ledger_stream", fail_closed)
+    assert cli.main([
+        "audit-event-ledger",
+        "--repository", "yeatu/obsidianGP",
+        "--commit-sha", PINNED_SHA,
+    ]) == 1
+    output = capsys.readouterr()
+    assert output.out == ""
+    assert "SFRA_MEMORY_EVENT_LEDGER_AUDIT_FAILED" in output.err
+    assert "synthetic integrity failure" in output.err
+    assert "Traceback" not in output.err

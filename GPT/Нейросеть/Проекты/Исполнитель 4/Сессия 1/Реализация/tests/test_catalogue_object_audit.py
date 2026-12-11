@@ -1,0 +1,378 @@
+from __future__ import annotations
+
+import hashlib
+from dataclasses import dataclass
+from typing import Iterator
+
+import pytest
+
+from sfra_memory.canonical import canonical_json_bytes, content_digest
+from sfra_memory.catalogue_index import (
+    CatalogueIndexPair,
+    INDEX_NODE_PATH_PREFIX,
+    build_catalogue_indexes,
+)
+from sfra_memory.catalogue_object_audit import (
+    CATALOGUE_FAMILIES,
+    OBJECT_DIRECTORY_PREFIX,
+    CatalogueObjectAuditError,
+    audit_catalogue_object_files,
+)
+from sfra_memory.github_gitdata import MEMORY_BRANCH, MEMORY_ROOT
+
+
+PINNED_COMMIT = "a" * 40
+CATALOGUE_PATH = f"{MEMORY_ROOT}catalogue/current.json"
+
+
+class FixturePort:
+    def __init__(self, files: dict[str, bytes]) -> None:
+        self.files = dict(files)
+        self.reads: list[tuple[str, str]] = []
+
+    def read_file(self, commit_sha: str, path: str) -> bytes | None:
+        self.reads.append((commit_sha, path))
+        if commit_sha != PINNED_COMMIT:
+            raise AssertionError("audit escaped its exact commit")
+        return self.files.get(path)
+
+    def read_file_streaming(self, commit_sha: str, path: str) -> bytes | None:
+        return self.read_file(commit_sha, path)
+
+    def iter_paths(self, commit_sha: str, prefix: str) -> Iterator[str]:
+        if commit_sha != PINNED_COMMIT:
+            raise AssertionError("path scan escaped its exact commit")
+        yield from sorted(path for path in self.files if path.startswith(prefix))
+
+
+class OutsideObjectPathFixturePort(FixturePort):
+    """A path-only adapter must not read a path outside the object namespace."""
+
+    def __init__(self, files: dict[str, bytes]) -> None:
+        super().__init__(files)
+        self.outside_path = f"{MEMORY_ROOT}schemas/knowledge-record.schema.json"
+        self.outside_path_reads: list[str] = []
+
+    def iter_paths(self, commit_sha: str, prefix: str) -> Iterator[str]:
+        if commit_sha != PINNED_COMMIT:
+            raise AssertionError("path scan escaped its exact commit")
+        if prefix == OBJECT_DIRECTORY_PREFIX:
+            yield self.outside_path
+            return
+        yield from super().iter_paths(commit_sha, prefix)
+
+    def read_file(self, commit_sha: str, path: str) -> bytes | None:
+        if path == self.outside_path:
+            self.outside_path_reads.append(path)
+        return super().read_file(commit_sha, path)
+
+
+@dataclass(frozen=True)
+class FakeBlobEntry:
+    commit_sha: str
+    path: str
+    blob_sha: str
+    size: int | None
+
+
+class BlobEntryFixturePort(FixturePort):
+    """Port double proving object blobs are read from entries, not paths."""
+
+    def __init__(
+        self,
+        files: dict[str, bytes],
+        *,
+        tamper_commit: bool = False,
+        tamper_path: bool = False,
+    ) -> None:
+        super().__init__(files)
+        self.tamper_commit = tamper_commit
+        self.tamper_path = tamper_path
+        self.entry_paths: list[str] = []
+        self.blob_reads: list[str] = []
+        self.object_path_reads: list[str] = []
+
+    def read_file(self, commit_sha: str, path: str) -> bytes | None:
+        if path.startswith(OBJECT_DIRECTORY_PREFIX):
+            self.object_path_reads.append(path)
+            raise AssertionError("object blob must be read by its streamed Git blob entry")
+        return super().read_file(commit_sha, path)
+
+    def iter_file_entries(self, commit_sha: str, prefix: str):
+        if commit_sha != PINNED_COMMIT:
+            raise AssertionError("file-entry iterator escaped its exact commit")
+        for index, path in enumerate(sorted(p for p in self.files if p.startswith(prefix))):
+            raw = self.files[path]
+            blob_sha = hashlib.sha1(
+                f"blob {len(raw)}".encode("ascii") + bytes([0]) + raw
+            ).hexdigest()
+            self.entry_paths.append(path)
+            entry_commit = "b" * 40 if self.tamper_commit and index == 0 else commit_sha
+            entry_path = (
+                f"{MEMORY_ROOT}unrelated/not-an-object.json"
+                if self.tamper_path and index == 0
+                else path
+            )
+            yield FakeBlobEntry(entry_commit, entry_path, blob_sha, len(raw))
+
+    def read_blob_entry(self, entry: FakeBlobEntry) -> bytes:
+        if entry.commit_sha != PINNED_COMMIT:
+            raise AssertionError("read_blob_entry received a non-pinned entry")
+        self.blob_reads.append(entry.path)
+        raw = self.files.get(entry.path)
+        if raw is None:
+            raise AssertionError("synthetic blob is missing")
+        actual_sha = hashlib.sha1(
+            f"blob {len(raw)}".encode("ascii") + bytes([0]) + raw
+        ).hexdigest()
+        if actual_sha != entry.blob_sha or len(raw) != entry.size:
+            raise AssertionError("synthetic Git blob identity mismatch")
+        return raw
+
+
+def object_bytes(family: str, number: int) -> bytes:
+    formats = {
+        "knowledge_records": "sfra.knowledge-record.v1",
+        "interaction_records": "sfra.interaction-record.v1",
+        "facet_assignments": "sfra.facet-assignment.v1",
+        "computation_artifacts": "sfra.computation-artifact.v1",
+    }
+    return canonical_json_bytes({
+        "format": formats.get(family, f"sfra.{family}.v1"),
+        "schema_version": 1,
+        "synthetic_id": f"{family}-{number}",
+        "value": number,
+    })
+
+
+def object_path(digest: str) -> str:
+    return f"{OBJECT_DIRECTORY_PREFIX}{digest.split(':', 1)[1]}.json"
+
+
+def build_fixture(
+    objects_by_family: dict[str, list[bytes]],
+) -> FixturePort:
+    files: dict[str, bytes] = {}
+    pointers: dict[str, dict[str, object]] = {}
+
+    for family in CATALOGUE_FAMILIES:
+        object_values = objects_by_family.get(family, [])
+        digests: list[str] = []
+        for raw in object_values:
+            digest = content_digest(raw)
+            digests.append(digest)
+            files[object_path(digest)] = raw
+
+        ordered, membership, _ = build_catalogue_indexes(digests)
+        pair = CatalogueIndexPair(ordered, membership)
+        files.update({
+            f"{INDEX_NODE_PATH_PREFIX}{digest.split(':', 1)[1]}.json": raw
+            for digest, raw in pair.created_nodes.items()
+        })
+        root_bytes = pair.root_descriptor()
+        root_sha = content_digest(root_bytes)
+        root_path = (
+            f"{MEMORY_ROOT}catalogue/index-roots/{family}/sha256/"
+            f"{root_sha.split(':', 1)[1]}.json"
+        )
+        files[root_path] = root_bytes
+        pointers[family] = {
+            "count": len(digests),
+            "path": root_path,
+            "sha256": root_sha,
+        }
+
+    catalogue = {
+        "format": "sfra.memory.catalogue.v2",
+        "schema_version": 2,
+        "generation": 0,
+        "branch": MEMORY_BRANCH,
+        "root": "memory/v1",
+        "taxonomy": {
+            "taxonomy_id": "sfra.core",
+            "version": 1,
+            "path": f"{MEMORY_ROOT}taxonomy/core-v1.json",
+            "sha256": None,
+            "status": "draft",
+        },
+        "source_snapshots": [],
+        "catalogue_indexes": pointers,
+        "event_head": None,
+        "updated_at": None,
+    }
+    files[CATALOGUE_PATH] = canonical_json_bytes(catalogue)
+    return FixturePort(files)
+
+
+def populated_fixture() -> FixturePort:
+    return build_fixture({
+        family: [object_bytes(family, 1), object_bytes(family, 2)]
+        for family in CATALOGUE_FAMILIES
+    })
+
+
+def test_audit_catalogue_objects_reconciles_all_four_families_at_exact_commit() -> None:
+    port = populated_fixture()
+
+    report = audit_catalogue_object_files(port, PINNED_COMMIT, page_size=2)
+
+    assert report.commit_sha == PINNED_COMMIT
+    assert report.family_counts == tuple((family, 2) for family in CATALOGUE_FAMILIES)
+    assert report.object_file_count == 8
+    assert report.object_total_bytes == sum(
+        len(raw)
+        for raw in port.files.values()
+        if raw.startswith(b'{"format":"sfra.')
+    )
+    assert port.reads
+    assert {commit for commit, _path in port.reads} == {PINNED_COMMIT}
+
+
+def test_audit_catalogue_objects_accepts_four_empty_membership_roots() -> None:
+    port = build_fixture({})
+
+    report = audit_catalogue_object_files(port, PINNED_COMMIT)
+
+    assert report.family_counts == tuple((family, 0) for family in CATALOGUE_FAMILIES)
+    assert report.object_file_count == 0
+    assert report.object_total_bytes == 0
+
+
+def test_audit_catalogue_objects_rejects_indexed_object_with_missing_file() -> None:
+    port = populated_fixture()
+    object_file = next(path for path in port.files if path.startswith(OBJECT_DIRECTORY_PREFIX))
+    del port.files[object_file]
+
+    with pytest.raises(CatalogueObjectAuditError, match="missing object files"):
+        audit_catalogue_object_files(port, PINNED_COMMIT, page_size=2)
+
+
+def test_audit_catalogue_objects_rejects_unindexed_orphan_file() -> None:
+    port = populated_fixture()
+    orphan = object_bytes("orphan", 1)
+    digest = content_digest(orphan)
+    port.files[object_path(digest)] = orphan
+
+    with pytest.raises(CatalogueObjectAuditError, match="orphaned"):
+        audit_catalogue_object_files(port, PINNED_COMMIT, page_size=2)
+
+
+def test_audit_catalogue_objects_rejects_corrupt_content_addressed_file() -> None:
+    port = populated_fixture()
+    object_file = next(path for path in port.files if path.startswith(OBJECT_DIRECTORY_PREFIX))
+    port.files[object_file] = canonical_json_bytes({"format": "sfra.corrupt.v1"})
+
+    with pytest.raises(CatalogueObjectAuditError, match="digest mismatch"):
+        audit_catalogue_object_files(port, PINNED_COMMIT)
+
+
+def test_audit_catalogue_objects_rejects_duplicate_cross_family_membership() -> None:
+    shared = object_bytes("shared", 1)
+    port = build_fixture({
+        CATALOGUE_FAMILIES[0]: [shared],
+        CATALOGUE_FAMILIES[1]: [shared],
+    })
+
+    with pytest.raises(CatalogueObjectAuditError, match="duplicate object digest"):
+        audit_catalogue_object_files(port, PINNED_COMMIT)
+
+
+def test_audit_catalogue_objects_rejects_out_of_scope_path_before_read() -> None:
+    fixture = populated_fixture()
+    port = OutsideObjectPathFixturePort(fixture.files)
+
+    with pytest.raises(
+        CatalogueObjectAuditError,
+        match="out-of-scope or non-content-addressed path",
+    ):
+        audit_catalogue_object_files(port, PINNED_COMMIT)
+
+    assert port.outside_path_reads == []
+
+
+def test_audit_catalogue_objects_rejects_object_indexed_under_wrong_family() -> None:
+    knowledge_object = object_bytes("knowledge_records", 1)
+    port = build_fixture({
+        "interaction_records": [knowledge_object],
+    })
+
+    with pytest.raises(
+        CatalogueObjectAuditError,
+        match="object type or schema version does not match its indexed interaction_records family",
+    ):
+        audit_catalogue_object_files(port, PINNED_COMMIT)
+
+
+def test_audit_catalogue_objects_rejects_wrong_family_schema_version() -> None:
+    raw = canonical_json_bytes({
+        "format": "sfra.knowledge-record.v1",
+        "schema_version": 2,
+        "synthetic_id": "knowledge-1",
+        "value": 1,
+    })
+    port = build_fixture({
+        "knowledge_records": [raw],
+    })
+
+    with pytest.raises(
+        CatalogueObjectAuditError,
+        match="object type or schema version does not match its indexed knowledge_records family",
+    ):
+        audit_catalogue_object_files(port, PINNED_COMMIT)
+
+
+def test_audit_catalogue_objects_rejects_noncanonical_object_json() -> None:
+    raw = b'{"format":"sfra.object.v1","schema_version":1,"schema_version":1}'
+    digest = content_digest(raw)
+    port = build_fixture({CATALOGUE_FAMILIES[0]: [raw]})
+
+    with pytest.raises(CatalogueObjectAuditError, match="canonical UTF-8 JSON object"):
+        audit_catalogue_object_files(port, PINNED_COMMIT)
+
+
+@pytest.mark.parametrize("page_size", [0, -1, 257, True])
+def test_audit_catalogue_objects_rejects_invalid_page_size(page_size: int) -> None:
+    with pytest.raises(CatalogueObjectAuditError, match="page size"):
+        audit_catalogue_object_files(populated_fixture(), PINNED_COMMIT, page_size=page_size)
+
+
+def test_audit_catalogue_objects_uses_blob_entries_without_path_reresolution() -> None:
+    fixture = populated_fixture()
+    port = BlobEntryFixturePort(fixture.files)
+
+    report = audit_catalogue_object_files(port, PINNED_COMMIT, page_size=2)
+
+    assert report.object_file_count == 8
+    assert report.family_counts == tuple((family, 2) for family in CATALOGUE_FAMILIES)
+    assert len(port.entry_paths) == 8
+    assert len(port.blob_reads) == 8
+    assert port.object_path_reads == []
+    assert set(port.blob_reads) == set(port.entry_paths)
+
+
+def test_audit_catalogue_objects_rejects_out_of_scope_blob_entry_before_read() -> None:
+    fixture = populated_fixture()
+    port = BlobEntryFixturePort(fixture.files, tamper_path=True)
+
+    with pytest.raises(
+        CatalogueObjectAuditError,
+        match="out-of-scope or non-content-addressed path",
+    ):
+        audit_catalogue_object_files(port, PINNED_COMMIT)
+
+    assert port.blob_reads == []
+    assert port.object_path_reads == []
+
+
+def test_audit_catalogue_objects_rejects_file_entry_from_another_commit() -> None:
+    fixture = populated_fixture()
+    port = BlobEntryFixturePort(fixture.files, tamper_commit=True)
+
+    with pytest.raises(
+        CatalogueObjectAuditError,
+        match="invalid or differently pinned blob entry",
+    ):
+        audit_catalogue_object_files(port, PINNED_COMMIT)
+
+    assert port.blob_reads == []
+    assert port.object_path_reads == []

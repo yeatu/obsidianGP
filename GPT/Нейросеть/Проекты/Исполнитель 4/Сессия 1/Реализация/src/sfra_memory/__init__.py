@@ -1,7 +1,7 @@
 """GitHub-native durable memory primitives for SFRA."""
 
 from .canonical import canonical_json_bytes, content_digest, logical_record_id
-from .github_gitdata import BranchConflict, GitDataError, GitHubGitDataPort
+from .github_gitdata import BranchConflict, GitBlobEntry, GitDataError, GitHubGitDataPort
 from .facet_engine import (
     FacetValidationError,
     facet_descendants,
@@ -13,10 +13,16 @@ from .store import AppendResult, IdempotencyConflict, MemoryStore, MemoryStoreEr
 from .reader import MemoryReadError, MemoryReader
 from .write_request import MemoryWriteRequestError, process_write_request
 from .auditor import MemoryAuditError, MemoryAuditor
+from .catalogue_object_audit import (
+    CatalogueObjectAuditError,
+    CatalogueObjectAuditResult,
+    audit_catalogue_object_files,
+)
 
 __all__ = [
     "AppendResult",
     "BranchConflict",
+    "GitBlobEntry",
     "GitDataError",
     "GitHubGitDataPort",
     "FacetValidationError",
@@ -31,6 +37,9 @@ __all__ = [
     "MemoryReadError",
     "MemoryAuditError",
     "MemoryAuditor",
+    "CatalogueObjectAuditError",
+    "CatalogueObjectAuditResult",
+    "audit_catalogue_object_files",
     "MemoryWriteRequestError",
     "process_write_request",
     "canonical_json_bytes",

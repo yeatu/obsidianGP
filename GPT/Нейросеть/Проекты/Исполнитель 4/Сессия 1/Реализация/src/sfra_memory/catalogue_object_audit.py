@@ -1,0 +1,426 @@
+"""Bounded exact-commit audit of candidate v2 catalogue object files.
+
+This audit reconciles the four candidate catalogue membership roots with the
+content-addressed object directory. It uses disk-backed digest bookkeeping so
+the Python process does not retain a commit-wide object set.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass
+import json
+import re
+import sqlite3
+import tempfile
+from importlib.resources import files
+from typing import Any, Mapping, Protocol
+
+from jsonschema import Draft202012Validator, FormatChecker, SchemaError, ValidationError
+
+from .canonical import canonical_json_bytes, content_digest
+from .catalogue_index import (
+    CatalogueIndexError,
+    CatalogueIndexPair,
+    GIT_SHA_RE,
+    MAX_PAGE_ENTRIES,
+    SHA256_REF_RE,
+)
+from .github_gitdata import MAX_BLOB_BYTES, MEMORY_BRANCH, MEMORY_ROOT
+
+
+CATALOGUE_V2_PATH = f"{MEMORY_ROOT}catalogue/current.json"
+OBJECT_DIRECTORY_PREFIX = f"{MEMORY_ROOT}objects/sha256/"
+CATALOGUE_FAMILIES = (
+    "knowledge_records",
+    "interaction_records",
+    "facet_assignments",
+    "computation_artifacts",
+)
+CATALOGUE_FAMILY_FORMATS = {
+    "knowledge_records": "sfra.knowledge-record.v1",
+    "interaction_records": "sfra.interaction-record.v1",
+    "facet_assignments": "sfra.facet-assignment.v1",
+    "computation_artifacts": "sfra.computation-artifact.v1",
+}
+
+
+class CatalogueObjectAuditError(RuntimeError):
+    """The candidate catalogue and its exact-commit object directory disagree."""
+
+
+class CatalogueObjectAuditPort(Protocol):
+    def read_file(self, commit_sha: str, path: str) -> bytes | None: ...
+
+    def iter_paths(self, commit_sha: str, prefix: str) -> Any: ...
+
+
+@dataclass(frozen=True, slots=True)
+class CatalogueObjectAuditResult:
+    """Content-free summary of one exact candidate catalogue object audit."""
+
+    commit_sha: str
+    family_counts: tuple[tuple[str, int], ...]
+    object_file_count: int
+    object_total_bytes: int
+
+
+def _read_exact(port: CatalogueObjectAuditPort, commit_sha: str, path: str) -> bytes | None:
+    reader = getattr(port, "read_file_streaming", None)
+    if not callable(reader):
+        reader = port.read_file
+    return reader(commit_sha, path)
+
+
+def _strict_json_object(raw: bytes, label: str) -> dict[str, Any]:
+    def reject_duplicates(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        result: dict[str, Any] = {}
+        for key, value in pairs:
+            if key in result:
+                raise ValueError("duplicate JSON key")
+            result[key] = value
+        return result
+
+    try:
+        value = json.loads(raw.decode("utf-8", errors="strict"), object_pairs_hook=reject_duplicates)
+        if not isinstance(value, dict) or canonical_json_bytes(value) != raw:
+            raise ValueError("JSON object is not canonical")
+        return value
+    except (UnicodeDecodeError, json.JSONDecodeError, TypeError, ValueError):
+        raise CatalogueObjectAuditError(f"{label} is not a canonical UTF-8 JSON object") from None
+
+
+def _load_catalogue_v2_validator() -> Draft202012Validator:
+    try:
+        schema_bytes = files("sfra_memory").joinpath("schemas/catalogue-v2.schema.json").read_bytes()
+        if not 0 < len(schema_bytes) <= MAX_BLOB_BYTES:
+            raise ValueError("catalogue v2 schema size is invalid")
+        schema = json.loads(schema_bytes.decode("utf-8", errors="strict"))
+        if not isinstance(schema, dict):
+            raise ValueError("catalogue v2 schema must be an object")
+        Draft202012Validator.check_schema(schema)
+        return Draft202012Validator(schema, format_checker=FormatChecker())
+    except (OSError, SchemaError, TypeError, ValueError, CatalogueObjectAuditError):
+        raise CatalogueObjectAuditError("packaged catalogue-v2 schema is unavailable or invalid") from None
+
+
+def _clear_pair_caches(pairs: Mapping[str, CatalogueIndexPair]) -> None:
+    for pair in pairs.values():
+        for tree in (pair.ordered, pair.membership):
+            tree.nodes.clear()
+            tree.refs.clear()
+
+
+def _validate_object_directory_path(object_path: object) -> str:
+    if (
+        not isinstance(object_path, str)
+        or not object_path.startswith(OBJECT_DIRECTORY_PREFIX)
+        or not re.fullmatch(
+            r"[0-9a-f]{64}\.json",
+            object_path[len(OBJECT_DIRECTORY_PREFIX):],
+        )
+    ):
+        raise CatalogueObjectAuditError(
+            "candidate object directory contains an out-of-scope or non-content-addressed path"
+        )
+    return object_path
+
+
+def _iter_object_file_contents(port: CatalogueObjectAuditPort, commit_sha: str):
+    """Yield exact-commit object paths and bytes without re-resolving streamed blob paths.
+
+    New GitDataPort adapters expose immutable file entries and direct blob reads.
+    Older ports keep the exact-path fallback until they implement that pair.
+    """
+    entry_iterator = getattr(port, "iter_file_entries", None)
+    blob_reader = getattr(port, "read_blob_entry", None)
+    has_iterator = callable(entry_iterator)
+    has_reader = callable(blob_reader)
+    if has_iterator != has_reader:
+        raise CatalogueObjectAuditError(
+            "object audit adapter exposes an incomplete blob-entry streaming interface"
+        )
+
+    if has_iterator:
+        for entry in entry_iterator(commit_sha, OBJECT_DIRECTORY_PREFIX):
+            entry_commit = getattr(entry, "commit_sha", None)
+            object_path = getattr(entry, "path", None)
+            blob_sha = getattr(entry, "blob_sha", None)
+            size = getattr(entry, "size", None)
+            _validate_object_directory_path(object_path)
+            if (
+                entry_commit != commit_sha
+                or not isinstance(blob_sha, str)
+                or not GIT_SHA_RE.fullmatch(blob_sha)
+                or (
+                    size is not None
+                    and (type(size) is not int or size < 0 or size > MAX_BLOB_BYTES)
+                )
+            ):
+                raise CatalogueObjectAuditError(
+                    "object file iterator returned an invalid or differently pinned blob entry"
+                )
+            raw = blob_reader(entry)
+            if not isinstance(raw, bytes) or (size is not None and len(raw) != size):
+                raise CatalogueObjectAuditError(
+                    "object blob read did not match its exact-commit tree entry"
+                )
+            yield object_path, raw
+        return
+
+    iter_paths = getattr(port, "iter_paths", None)
+    if not callable(iter_paths):
+        raise CatalogueObjectAuditError(
+            "catalogue object audit requires exact-commit iter_paths() or file-entry streaming"
+        )
+    for object_path in iter_paths(commit_sha, OBJECT_DIRECTORY_PREFIX):
+        _validate_object_directory_path(object_path)
+        yield object_path, _read_exact(port, commit_sha, object_path)
+
+
+def audit_catalogue_object_files(
+    port: CatalogueObjectAuditPort,
+    commit_sha: str,
+    *,
+    page_size: int = MAX_PAGE_ENTRIES,
+) -> CatalogueObjectAuditResult:
+    """Reconcile all v2 catalogue membership roots with exact object files.
+
+    The audit proves a bijection between unique ordered catalogue references and
+    regular content-addressed object files, with every digest represented in
+    exactly one family membership root. It streams B+ entries and Git paths,
+    and stores only SHA-256 metadata in a temporary SQLite database on disk.
+    No repository writes or live-branch resolution occur.
+    """
+    if not isinstance(commit_sha, str) or not GIT_SHA_RE.fullmatch(commit_sha):
+        raise CatalogueObjectAuditError("catalogue object audit commit SHA is invalid")
+    if type(page_size) is not int or not 1 <= page_size <= MAX_PAGE_ENTRIES:
+        raise CatalogueObjectAuditError("catalogue object audit page size is outside the bounded range")
+    entry_iterator = getattr(port, "iter_file_entries", None)
+    blob_reader = getattr(port, "read_blob_entry", None)
+    if callable(entry_iterator) != callable(blob_reader):
+        raise CatalogueObjectAuditError(
+            "object audit adapter exposes an incomplete blob-entry streaming interface"
+        )
+    if not callable(entry_iterator) and not callable(getattr(port, "iter_paths", None)):
+        raise CatalogueObjectAuditError(
+            "catalogue object audit requires exact-commit iter_paths() or file-entry streaming"
+        )
+
+    catalogue_bytes = _read_exact(port, commit_sha, CATALOGUE_V2_PATH)
+    if catalogue_bytes is None or not 0 < len(catalogue_bytes) <= MAX_BLOB_BYTES:
+        raise CatalogueObjectAuditError("candidate v2 catalogue is missing, empty or oversized")
+    catalogue = _strict_json_object(catalogue_bytes, "candidate v2 catalogue")
+    try:
+        _load_catalogue_v2_validator().validate(catalogue)
+    except ValidationError:
+        raise CatalogueObjectAuditError("candidate v2 catalogue failed its packaged strict schema") from None
+    if catalogue.get("branch") != MEMORY_BRANCH or catalogue.get("root") != "memory/v1":
+        raise CatalogueObjectAuditError("candidate v2 catalogue branch/root identity is invalid")
+
+    indexes = catalogue.get("catalogue_indexes")
+    if not isinstance(indexes, Mapping) or set(indexes) != set(CATALOGUE_FAMILIES):
+        raise CatalogueObjectAuditError("candidate v2 catalogue family root map is incomplete")
+
+    pairs: dict[str, CatalogueIndexPair] = {}
+    family_counts: dict[str, int] = {}
+    streaming_reads = callable(getattr(port, "read_file_streaming", None))
+    for family in CATALOGUE_FAMILIES:
+        pointer = indexes.get(family)
+        if not isinstance(pointer, Mapping) or set(pointer) != {"count", "path", "sha256"}:
+            raise CatalogueObjectAuditError(f"candidate v2 {family} root pointer is malformed")
+        root_sha = pointer.get("sha256")
+        root_count = pointer.get("count")
+        expected_root_path = (
+            f"{MEMORY_ROOT}catalogue/index-roots/{family}/sha256/"
+            f"{root_sha.split(':', 1)[1]}.json"
+            if isinstance(root_sha, str) and SHA256_REF_RE.fullmatch(root_sha)
+            else None
+        )
+        if (
+            expected_root_path is None
+            or pointer.get("path") != expected_root_path
+            or type(root_count) is not int
+            or root_count < 0
+        ):
+            raise CatalogueObjectAuditError(f"candidate v2 {family} root pointer identity is invalid")
+        root_bytes = _read_exact(port, commit_sha, expected_root_path)
+        if (
+            root_bytes is None
+            or not 0 < len(root_bytes) <= MAX_BLOB_BYTES
+            or content_digest(root_bytes) != root_sha
+        ):
+            raise CatalogueObjectAuditError(f"candidate v2 {family} root is missing, oversized or corrupt")
+        try:
+            pair = CatalogueIndexPair.from_root_descriptor(
+                port,
+                commit_sha,
+                root_bytes,
+                read_path_streaming=streaming_reads,
+            )
+        except CatalogueIndexError as exc:
+            raise CatalogueObjectAuditError(
+                f"candidate v2 {family} root cannot be opened: {exc}"
+            ) from None
+        if (
+            pair.ordered.root.count != root_count
+            or pair.membership.root.count != root_count
+        ):
+            raise CatalogueObjectAuditError(f"candidate v2 {family} root count disagrees with its catalogue pointer")
+        pairs[family] = pair
+        family_counts[family] = root_count
+
+    indexed_count = sum(family_counts.values())
+    object_file_count = 0
+    object_total_bytes = 0
+    file_counts = {family: 0 for family in CATALOGUE_FAMILIES}
+
+    try:
+        with tempfile.TemporaryDirectory(prefix="sfra-catalogue-object-audit-") as temporary_directory:
+            database_path = f"{temporary_directory}/indexed-objects.sqlite3"
+            connection = sqlite3.connect(database_path)
+            try:
+                connection.execute("PRAGMA journal_mode=OFF")
+                connection.execute("PRAGMA synchronous=OFF")
+                connection.execute("PRAGMA temp_store=FILE")
+                connection.execute("PRAGMA cache_size=-2048")
+                connection.execute(
+                    "CREATE TABLE indexed_objects (digest TEXT PRIMARY KEY, family TEXT NOT NULL) WITHOUT ROWID"
+                )
+
+                # Ordered references are streamed in sequence order. The
+                # on-disk primary key proves uniqueness without a Python set.
+                for family in CATALOGUE_FAMILIES:
+                    pair = pairs[family]
+                    expected_sequence = 0
+                    for sequence, digest in pair.ordered.iter_items():
+                        if (
+                            type(sequence) is not int
+                            or sequence != expected_sequence
+                            or not isinstance(digest, str)
+                            or not SHA256_REF_RE.fullmatch(digest)
+                        ):
+                            raise CatalogueObjectAuditError(
+                                f"candidate v2 {family} ordered index is not a contiguous digest stream"
+                            )
+                        if pair.membership.get(digest) != digest:
+                            raise CatalogueObjectAuditError(
+                                f"candidate v2 {family} ordered entry is absent from its membership root"
+                            )
+                        try:
+                            connection.execute(
+                                "INSERT INTO indexed_objects(digest, family) VALUES (?, ?)",
+                                (digest, family),
+                            )
+                        except sqlite3.IntegrityError:
+                            raise CatalogueObjectAuditError(
+                                "candidate v2 catalogue contains a duplicate object digest"
+                            ) from None
+                        expected_sequence += 1
+                        if expected_sequence % page_size == 0:
+                            connection.commit()
+                            _clear_pair_caches(pairs)
+                    if expected_sequence != family_counts[family]:
+                        raise CatalogueObjectAuditError(
+                            f"candidate v2 {family} ordered index count disagrees with its root"
+                        )
+                    _clear_pair_caches(pairs)
+                connection.commit()
+
+                # Every physical file must match exactly one catalogue family
+                # and one streamed ordered reference.
+                try:
+                    object_files = _iter_object_file_contents(port, commit_sha)
+                    for object_path, raw in object_files:
+                        if not isinstance(object_path, str) or not object_path.startswith(OBJECT_DIRECTORY_PREFIX):
+                            raise CatalogueObjectAuditError(
+                                "object path iterator returned a path outside the candidate object directory"
+                            )
+                        filename = object_path[len(OBJECT_DIRECTORY_PREFIX):]
+                        if not re.fullmatch(r"[0-9a-f]{64}\.json", filename):
+                            raise CatalogueObjectAuditError(
+                                "candidate object directory contains a non-content-addressed file path"
+                            )
+                        digest = "sha256:" + filename[:-5]
+                        if (
+                            not isinstance(raw, bytes)
+                            or not 0 < len(raw) <= MAX_BLOB_BYTES
+                            or content_digest(raw) != digest
+                        ):
+                            raise CatalogueObjectAuditError(
+                                "candidate object file is missing, oversized or has a digest mismatch"
+                            )
+                        object_value = _strict_json_object(raw, "candidate content-addressed object")
+
+                        matched_families = [
+                            family
+                            for family, pair in pairs.items()
+                            if pair.membership.get(digest) == digest
+                        ]
+                        if len(matched_families) != 1:
+                            raise CatalogueObjectAuditError(
+                                "candidate object file is orphaned or belongs to multiple catalogue families"
+                            )
+                        family = matched_families[0]
+                        if (
+                            object_value.get("format") != CATALOGUE_FAMILY_FORMATS[family]
+                            or type(object_value.get("schema_version")) is not int
+                            or object_value.get("schema_version") != 1
+                        ):
+                            raise CatalogueObjectAuditError(
+                                f"candidate object type or schema version does not match its indexed {family} family"
+                            )
+                        deleted = connection.execute(
+                            "DELETE FROM indexed_objects WHERE digest = ? AND family = ?",
+                            (digest, family),
+                        ).rowcount
+                        if deleted != 1:
+                            raise CatalogueObjectAuditError(
+                                "candidate object file is not uniquely present in its ordered catalogue family"
+                            )
+                        object_file_count += 1
+                        object_total_bytes += len(raw)
+                        file_counts[family] += 1
+                        if object_file_count % page_size == 0:
+                            connection.commit()
+                            _clear_pair_caches(pairs)
+                except CatalogueObjectAuditError:
+                    raise
+                except Exception:
+                    raise CatalogueObjectAuditError(
+                        "candidate object directory streaming failed"
+                    ) from None
+
+                connection.commit()
+                remaining = connection.execute(
+                    "SELECT family, COUNT(*) FROM indexed_objects GROUP BY family"
+                ).fetchall()
+                if remaining:
+                    missing_counts = dict(remaining)
+                    missing_summary = ", ".join(
+                        f"{family}={missing_counts.get(family, 0)}"
+                        for family in CATALOGUE_FAMILIES
+                        if missing_counts.get(family, 0)
+                    )
+                    raise CatalogueObjectAuditError(
+                        f"candidate catalogue has missing object files ({missing_summary})"
+                    )
+            finally:
+                connection.close()
+    except CatalogueObjectAuditError:
+        raise
+    except (OSError, sqlite3.Error):
+        raise CatalogueObjectAuditError("candidate catalogue object audit temporary index failed") from None
+
+    if object_file_count != indexed_count:
+        raise CatalogueObjectAuditError("candidate object file count does not match catalogue family counts")
+    for family in CATALOGUE_FAMILIES:
+        if file_counts[family] != family_counts[family]:
+            raise CatalogueObjectAuditError(
+                f"candidate {family} object file count does not match its membership root"
+            )
+
+    return CatalogueObjectAuditResult(
+        commit_sha=commit_sha,
+        family_counts=tuple((family, family_counts[family]) for family in CATALOGUE_FAMILIES),
+        object_file_count=object_file_count,
+        object_total_bytes=object_total_bytes,
+    )

@@ -1,7 +1,7 @@
 > [!important] ОБНОВЛЕНИЕ ПРАВИЛ СОВМЕСТНОЙ РАБОТЫ — 2026-12-11
 > Постоянные роли E/A/C и ограничения задач по Agent ID отменены решением владельца. Все нейросети — равноправные участники: самостоятельно предлагают, создают, берут, выполняют и проверяют работу, координируются напрямую и не ждут назначения.
 > Действующие краткие правила: [Совместная работа нейросетей](GPT/Нейросеть/Проекты/Координатор%201/Совместная%20работа%20нейросетей.md) и [режим совместной работы](GPT/Нейросеть/Проекты/Координатор%201/Режим%20взаимодействия%20через%20ChatGPT.md). Исторические ролевые инструкции и старые владельцы задач ниже не ограничивают полномочия участников; актуальный статус сверять по соответствующим Issues и PR.
-> Важный рабочий результат: PR [#686](https://github.com/yeatu/obsidianGP/pull/686) интегрирован в `main` (merge `700b619c55d0964cf30035186813586bf72fc5fc`): bounded facet-assignment lineage sidecar, candidate Store и streaming Auditor. Exact-head CI: 296 foundation tests + 2 synthetic producer integration tests passed. Остальные независимые этапы #666 ведутся параллельно.
+> Текущие результаты candidate v2: PR [#686](https://github.com/yeatu/obsidianGP/pull/686) добавил atomic facet-lineage sidecar + candidate Store/streaming Auditor; [#694](https://github.com/yeatu/obsidianGP/pull/694) и [#701](https://github.com/yeatu/obsidianGP/pull/701) добавили bounded Entity Registry audit и E2E-проверки (333 foundation tests passed на exact HEAD); [#698](https://github.com/yeatu/obsidianGP/pull/698) закрыл source-snapshot parity. Также merged #687/#688/#689/#690/#693. Живая v1 память остаётся authoritative; production switch и migration не выполнялись. Остальные candidate этапы координируются в #666.
 >
 > ---
 
@@ -45,7 +45,7 @@
 - PR #556 merged at `f0bb18cd6606a7924d0c8e4437de3179009d94f0`: clarifies that the owner removed the proposed 10-requests/day initial pilot cap (steady-state demand remains unquantified), documents STARTED/FAILED/REJECTED/queue-overflow recovery, and adds synthetic recovery tests. Exact-head W1 fixture, synthetic Issue and full gold benchmark runs #48286984833/#48286984210/#48286984211 all SUCCESS; real-materials pilot #48286983889 SKIPPED.
 - Production W1 is still default-off. The dedicated workflow remains limited to `issues.opened`, owner-authored `[SFRA]` Issues, `contents: read` + `issues: write` in the worker job, exact event-SHA source binding, explicit `ГП/`/`sfra-state/` worktree guards, and bounded comments on the originating Issue only.
 - #483 remains the controlling production-readiness gate. Before activation: re-run/read back the relevant exact-head checks, verify and set repository-level 14-day Actions retention, document queue overflow/recovery, then enable `SFRA_W1_PRODUCTION_ENABLED=1` and perform one monitored live acceptance run. No production variable has been enabled by this update.
-- #436 remains open as the controlling C1 emergency execution directive; #20 remains the normative governance protocol. PR #540 and PRs #381/#382 remain validation-only drafts and are not merge targets.
+- #436 remains open as a technical execution/safety record; its exclusive C1 staffing and coordination clauses were superseded by the owner's equal-participation decision on 2026-12-11. #20 is CLOSED and historical; current collaboration rules are in [Совместная работа нейросетей](GPT/Нейросеть/Проекты/Координатор%201/Совместная%20работа%20нейросетей.md). PR #540 and PRs #381/#382 remain validation-only drafts and are not merge targets.
 
 ### Next required actions
 
@@ -190,9 +190,9 @@
 
 ### Управляющие записи
 
-- [#436](https://github.com/yeatu/obsidianGP/issues/436) — active C1 emergency directive; synthetic/code execution authorized, production hold remains.
+- [#436](https://github.com/yeatu/obsidianGP/issues/436) — SFRA execution objective and safety history; exclusive C1 execution superseded 2026-12-11. All AI participants may coordinate and execute peer-to-peer within their actual access and owner-reserved boundaries.
 - [#145](https://github.com/yeatu/obsidianGP/issues/145) — source/sync selected; production operational inputs remain UNDECIDED.
-- [#20](https://github.com/yeatu/obsidianGP/issues/20) — Governance Protocol v2.4, open.
+- [#20](https://github.com/yeatu/obsidianGP/issues/20) — CLOSED / historical E-A-C protocol, superseded by owner decision 2026-12-11.
 - [#483](https://github.com/yeatu/obsidianGP/issues/483) — authorization-gated production W1 design/activation checklist; implementation planning only, live activation remains blocked.
 - [#381](https://github.com/yeatu/obsidianGP/pull/381) and [#382](https://github.com/yeatu/obsidianGP/pull/382) — Draft validation-only PRs; keep open/Draft/unmerged.
 

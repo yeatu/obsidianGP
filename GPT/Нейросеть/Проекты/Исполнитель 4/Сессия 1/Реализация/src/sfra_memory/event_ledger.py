@@ -33,6 +33,10 @@ from .facet_engine import (
     validate_facet_assignment,
     validate_taxonomy,
 )
+from .entity_registry_stream import (
+    EntityRegistryStreamAudit,
+    EntityRegistryStreamAuditError,
+)
 from .facet_assignment_lineage import (
     FACET_ASSIGNMENT_LINEAGE_HEAD_PATH,
     FACET_ASSIGNMENT_LINEAGE_REF_PATH_PREFIX,
@@ -91,6 +95,11 @@ _EVENT_RECORD_ID_FIELDS = {
     "interaction_record": ("sfra.interaction-record.v1", "interaction_id"),
     "computation_artifact": ("sfra.computation-artifact.v1", "artifact_id"),
     "facet_assignment": ("sfra.facet-assignment.v1", "assignment_id"),
+}
+_EVENT_RECORD_SCHEMA_PATHS = {
+    "knowledge_record": "memory/v1/schemas/knowledge-record.schema.json",
+    "interaction_record": "memory/v1/schemas/interaction-record.schema.json",
+    "computation_artifact": "memory/v1/schemas/computation-artifact.schema.json",
 }
 _EVENT_TARGET_TYPES_BY_RECORD_KIND = {
     "interaction_record": "interaction",
@@ -1145,6 +1154,13 @@ class EventLedgerStreamAuditResult:
     facet_assignment_cardinality_groups_verified: int = 0
     facet_assignment_reference_file_count: int | None = None
     orphan_facet_assignment_reference_count: int | None = None
+    entity_revisions_verified: int = 0
+    entities_verified: int = 0
+    relation_revisions_verified: int = 0
+    relations_verified: int = 0
+    catalogue_object_files_verified: int | None = None
+    catalogue_object_bytes_verified: int | None = None
+    catalogue_object_family_counts: tuple[tuple[str, int], ...] | None = None
 
 
 class EventLedgerStreamAuditError(EventLedgerIndexError):
@@ -1152,6 +1168,36 @@ class EventLedgerStreamAuditError(EventLedgerIndexError):
 
 
 
+
+
+def _validate_candidate_source_snapshots(catalogue: Mapping[str, Any]) -> None:
+    """Enforce the same approved source boundary as the authoritative v1 Auditor."""
+    source_snapshots = catalogue.get("source_snapshots")
+    if not isinstance(source_snapshots, list):
+        raise EventLedgerStreamAuditError(
+            "candidate v2 catalogue source_snapshots must be an array"
+        )
+
+    required_fields = {"repository", "branch", "commit_sha", "scope"}
+    allowed_fields = required_fields | {"artifact_id"}
+    for source in source_snapshots:
+        if not isinstance(source, Mapping) or (
+            not required_fields.issubset(source)
+            or set(source) - allowed_fields
+            or source.get("repository") != "yeatu/obsidianGP"
+            or source.get("branch") != "main"
+            or source.get("scope") != "ГП/"
+            or not isinstance(source.get("commit_sha"), str)
+            or not GIT_SHA_RE.fullmatch(source["commit_sha"])
+            or (
+                "artifact_id" in source
+                and source["artifact_id"] is not None
+                and not isinstance(source["artifact_id"], str)
+            )
+        ):
+            raise EventLedgerStreamAuditError(
+                "catalogue source snapshot is outside the approved main:ГП scope"
+            )
 
 
 def _verify_event_payload_chunks(
@@ -1275,6 +1321,7 @@ def audit_event_ledger_stream(
     scan_orphan_payload_chunks: bool = False,
     scan_orphan_taxonomy_snapshots: bool = False,
     scan_orphan_facet_assignment_references: bool = False,
+    scan_catalogue_objects: bool = False,
 ) -> EventLedgerStreamAuditResult:
     """Audit every indexed event at one exact commit without materializing the ledger.
 
@@ -1292,8 +1339,15 @@ def audit_event_ledger_stream(
     order against the initial taxonomy and final catalogue pointer. Facet
     assignment proposals, review transitions, cardinality-one constraints and
     all four companion-index roots are reconciled without a process-wide
-    assignment set. This is not the production v1 MemoryAuditor.
+    assignment set. If scan_catalogue_objects is true, the audit also reconciles
+    all four exact-commit catalogue membership roots with the object directory.
+    Its content-free result fields remain None when this optional pass is not
+    requested. This is not the production v1 MemoryAuditor.
     """
+    if type(scan_catalogue_objects) is not bool:
+        raise EventLedgerStreamAuditError(
+            "catalogue object scan flag must be a boolean"
+        )
     if not isinstance(commit_sha, str) or not GIT_SHA_RE.fullmatch(commit_sha):
         raise EventLedgerStreamAuditError("event-ledger audit commit SHA is invalid")
     if (
@@ -1464,6 +1518,46 @@ def audit_event_ledger_stream(
     orphan_taxonomy_snapshot_count: int | None = None
     last_event_id: str | None = None
     last_event_created_at: str | None = None
+    record_schema_validators: dict[str, Draft202012Validator] = {}
+    entity_registry_audit = EntityRegistryStreamAudit()
+
+    def load_record_schema(record_kind: str) -> Draft202012Validator:
+        cached = record_schema_validators.get(record_kind)
+        if cached is not None:
+            return cached
+        schema_path = _EVENT_RECORD_SCHEMA_PATHS.get(record_kind)
+        if schema_path is None:
+            raise EventLedgerStreamAuditError(
+                f"candidate v2 record kind {record_kind!r} has no supported versioned schema"
+            )
+        schema_bytes = read_exact_file(commit_sha, schema_path)
+        if schema_bytes is None or len(schema_bytes) > MAX_BLOB_BYTES:
+            raise EventLedgerStreamAuditError(
+                f"required {record_kind} schema is missing or oversized"
+            )
+        try:
+            def reject_duplicate_schema_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+                result: dict[str, Any] = {}
+                for key, value in pairs:
+                    if key in result:
+                        raise ValueError("duplicate JSON key")
+                    result[key] = value
+                return result
+
+            schema = json.loads(
+                schema_bytes.decode("utf-8", errors="strict"),
+                object_pairs_hook=reject_duplicate_schema_keys,
+            )
+            if not isinstance(schema, dict):
+                raise ValueError("schema must be a JSON object")
+            Draft202012Validator.check_schema(schema)
+            validator = Draft202012Validator(schema, format_checker=FormatChecker())
+        except (UnicodeDecodeError, json.JSONDecodeError, SchemaError, TypeError, ValueError):
+            raise EventLedgerStreamAuditError(
+                f"required {record_kind} schema is invalid"
+            ) from None
+        record_schema_validators[record_kind] = validator
+        return validator
 
     def read_assignment_object(
         digest: str,
@@ -1822,10 +1916,33 @@ def audit_event_ledger_stream(
                         record_kind in _EVENT_TARGET_TYPES_BY_RECORD_KIND
                         and target.get("target_type") != _EVENT_TARGET_TYPES_BY_RECORD_KIND[record_kind]
                     )
+                    or (
+                        record_kind == "knowledge_record"
+                        and payload_record.get("record_kind") in {"entity", "relation"}
+                        and target.get("target_type") != payload_record.get("record_kind")
+                    )
                 ):
                     raise EventLedgerStreamAuditError(
                         "event payload record type or logical identity does not match its event target"
                     )
+                if record_kind != "facet_assignment":
+                    # Facet assignments have their own event-time taxonomy schema
+                    # and lineage checks below; do not route them through record schemas.
+                    validator = load_record_schema(record_kind)
+                    try:
+                        validator.validate(payload_record)
+                    except (ValidationError, TypeError):
+                        raise EventLedgerStreamAuditError(
+                            f"event payload {record_kind} failed its exact-commit versioned schema"
+                        ) from None
+
+                if record_kind == "knowledge_record" and payload_record.get("record_kind") in {"entity", "relation"}:
+                    try:
+                        entity_registry_audit.add_knowledge_record(payload_record)
+                    except EntityRegistryStreamAuditError as exc:
+                        raise EventLedgerStreamAuditError(
+                            f"Entity Registry record failed identity/bounds validation: {exc}"
+                        ) from exc
 
                 def verify_chunk_reference(namespace: str, digest: str) -> None:
                     try:
@@ -1842,6 +1959,19 @@ def audit_event_ledger_stream(
                     read_file=read_exact_file,
                     verify_chunk=verify_chunk_reference,
                 )
+
+                if record_kind == "computation_artifact":
+                    source_binding = payload_record.get("source_binding")
+                    if not isinstance(source_binding, Mapping) or (
+                        source_binding.get("repository") != "yeatu/obsidianGP"
+                        or source_binding.get("branch") != "main"
+                        or source_binding.get("scope") != "ГП/"
+                        or not isinstance(source_binding.get("commit_sha"), str)
+                        or not GIT_SHA_RE.fullmatch(source_binding["commit_sha"])
+                    ):
+                        raise EventLedgerStreamAuditError(
+                            "computation artifact source binding is outside the approved main:ГП scope"
+                        )
 
                 if record_kind == "facet_assignment":
                     if lineage is None:
@@ -2204,15 +2334,19 @@ def audit_event_ledger_stream(
     if scan_orphan_taxonomy_snapshots:
         ensure_taxonomy_timeline()
 
-    if timeline_taxonomy is not None:
-        catalogue_bytes = read_exact_file(
-            commit_sha,
-            "memory/v1/catalogue/current.json",
-        )
-        if catalogue_bytes is None or len(catalogue_bytes) > MAX_BLOB_BYTES:
+    catalogue_bytes = read_exact_file(
+        commit_sha,
+        "memory/v1/catalogue/current.json",
+    )
+    catalogue: dict[str, Any] | None = None
+    if catalogue_bytes is None:
+        if timeline_taxonomy is not None:
             raise EventLedgerStreamAuditError(
                 "candidate v2 catalogue is missing or oversized for taxonomy chronology"
             )
+    else:
+        if len(catalogue_bytes) > MAX_BLOB_BYTES:
+            raise EventLedgerStreamAuditError("candidate v2 catalogue is missing or oversized")
         try:
             catalogue = _strict_json_object(catalogue_bytes, "candidate v2 catalogue")
         except EventLedgerIndexError as exc:
@@ -2230,6 +2364,7 @@ def audit_event_ledger_stream(
             raise EventLedgerStreamAuditError(
                 "candidate v2 catalogue identity or generation diverges from the event ledger"
             )
+        _validate_candidate_source_snapshots(catalogue)
         if event_count == 0:
             if catalogue.get("event_head") is not None or catalogue.get("updated_at") is not None:
                 raise EventLedgerStreamAuditError("empty catalogue has non-empty event metadata")
@@ -2246,6 +2381,12 @@ def audit_event_ledger_stream(
                 raise EventLedgerStreamAuditError(
                     "catalogue event head or timestamp differs from the final event"
                 )
+
+    if timeline_taxonomy is not None:
+        if catalogue is None:
+            raise EventLedgerStreamAuditError(
+                "candidate v2 catalogue is missing or oversized for taxonomy chronology"
+            )
         taxonomy_ref = catalogue.get("taxonomy")
         if (
             not isinstance(taxonomy_ref, Mapping)
@@ -2470,12 +2611,53 @@ def audit_event_ledger_stream(
                 f"payload chunk directories contain {orphan_payload_chunk_file_count} unindexed orphan file(s)"
             )
 
+    try:
+        entity_registry_summary = entity_registry_audit.validate()
+    except EntityRegistryStreamAuditError as exc:
+        raise EventLedgerStreamAuditError(
+            f"candidate Entity Registry revision/endpoint audit failed: {exc}"
+        ) from exc
+
+    catalogue_object_summary = None
+    if scan_catalogue_objects:
+        try:
+            from .catalogue_object_audit import (
+                CatalogueObjectAuditError,
+                audit_catalogue_object_files,
+            )
+
+            catalogue_object_summary = audit_catalogue_object_files(
+                port,
+                commit_sha,
+                page_size=page_size,
+            )
+        except CatalogueObjectAuditError as exc:
+            raise EventLedgerStreamAuditError(
+                f"catalogue object inventory audit failed: {exc}"
+            ) from exc
+
     return EventLedgerStreamAuditResult(
         commit_sha=commit_sha,
         root_sha256=head["root_sha256"],
         event_count=event_count,
         page_count=page_count,
         last_event_sha256=last_event_sha,
+        entity_revisions_verified=entity_registry_summary["entity_revision_count"],
+        entities_verified=entity_registry_summary["entity_count"],
+        relation_revisions_verified=entity_registry_summary["relation_revision_count"],
+        relations_verified=entity_registry_summary["relation_count"],
+        catalogue_object_files_verified=(
+            None if catalogue_object_summary is None
+            else catalogue_object_summary.object_file_count
+        ),
+        catalogue_object_bytes_verified=(
+            None if catalogue_object_summary is None
+            else catalogue_object_summary.object_total_bytes
+        ),
+        catalogue_object_family_counts=(
+            None if catalogue_object_summary is None
+            else catalogue_object_summary.family_counts
+        ),
         event_record_file_count=event_record_file_count,
         orphan_event_record_count=orphan_event_record_count,
         payload_chunks_verified=payload_chunks_verified,
