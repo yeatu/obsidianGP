@@ -3212,7 +3212,10 @@ def audit_event_ledger_stream(
                             next(phase_iterator)
                         except StopIteration:
                             break
-                        if inventory_items_scanned >= max_items_per_invocation:
+                        if (
+                            inventory_items_scanned + max_phase_items_per_invocation
+                            > max_items_per_invocation
+                        ):
                             raise EventLedgerStreamAuditError(
                                 "orphan taxonomy snapshot phase exceeds the global inventory "
                                 "budget and cannot make bounded Mode A replay progress"
@@ -3372,7 +3375,10 @@ def audit_event_ledger_stream(
                             next(phase_iterator)
                         except StopIteration:
                             break
-                        if inventory_items_scanned >= max_items_per_invocation:
+                        if (
+                            inventory_items_scanned + max_phase_items_per_invocation
+                            > max_items_per_invocation
+                        ):
                             raise EventLedgerStreamAuditError(
                                 "orphan facet-assignment reference phase exceeds the global "
                                 "inventory budget and cannot make bounded Mode A replay progress"
@@ -3507,9 +3513,12 @@ def audit_event_ledger_stream(
                             next(phase_iterator)
                         except StopIteration:
                             break
-                        if inventory_items_scanned >= max_items_per_invocation:
-                            # A checkpoint at the aggregate limit would have no
-                            # room to verify another item on the next replay.
+                        if (
+                            inventory_items_scanned + max_phase_items_per_invocation
+                            > max_items_per_invocation
+                        ):
+                            # Reserve the entire next forward batch after the
+                            # exact event/manifest prefix is replayed again.
                             raise EventLedgerStreamAuditError(
                                 "orphan event-record phase exceeds the global inventory "
                                 "budget and cannot make bounded Mode A replay progress"

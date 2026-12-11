@@ -4341,8 +4341,8 @@ def test_assignment_reference_cursor_rejects_changed_profile_and_snapshot() -> N
     common = {
         "page_size": 1,
         "scan_orphan_facet_assignment_references": True,
-        "max_pages": 3,
-        "max_work_pages": 3,
+        "max_pages": 10,
+        "max_work_pages": 10,
         "max_items_per_invocation": 10,
         "max_phase_items_per_invocation": 1,
     }
