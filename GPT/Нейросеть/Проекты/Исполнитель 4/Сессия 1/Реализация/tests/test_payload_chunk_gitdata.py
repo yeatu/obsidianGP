@@ -7,7 +7,11 @@ from urllib.parse import urlparse
 
 import pytest
 
-from sfra_memory.github_gitdata import GitHubGitDataPort
+from sfra_memory.github_gitdata import (
+    GitDataError,
+    GitHubGitDataPort,
+    MAX_PAYLOAD_CHUNK_NAMESPACE_TREE_GETS,
+)
 from sfra_memory.payload_chunks import (
     MAX_FILES_PER_PREFIX_SHARD,
     SHA256_PREFIX_2_V1,
@@ -174,6 +178,50 @@ def test_chunk_shard_inventory_uses_bounded_tree_walk_and_reads_blobs_by_sha(mon
     assert tree_gets_after_blob_reads == tree_gets_before_blob_reads
     assert blob_gets == 512
 
+
+
+def test_payload_namespace_inventory_fails_before_the_263rd_tree_get(monkeypatch) -> None:
+    files: dict[str, bytes] = {}
+    for shard in range(256):
+        digest = "sha256:" + f"{shard:02x}" + f"{shard + 1:062x}"
+        path = payload_chunk_path("interactions", digest, SHA256_PREFIX_2_V1)
+        files[path] = f"synthetic-shard-{shard}".encode("ascii")
+
+    # A non-canonical extra directory must not let a corrupt namespace trigger
+    # an unbounded tree walk before the Auditor has a chance to reject its path.
+    files["memory/v1/interactions/chunks/sha256/overflow/extra.bin"] = b"overflow"
+
+    fake = ShardedChunkGitHub(files)
+    monkeypatch.setattr("sfra_memory.github_gitdata.urlopen", fake.urlopen)
+    port = GitHubGitDataPort(
+        REPOSITORY,
+        "synthetic-token",
+        api_url="https://api.github.com",
+        timeout=1.0,
+    )
+    monkeypatch.setattr(
+        port,
+        "_tree_index",
+        lambda _sha: pytest.fail("payload chunk inventory must not build a global path index"),
+    )
+
+    prefix = "memory/v1/interactions/chunks/"
+    with pytest.raises(
+        GitDataError,
+        match=f"{MAX_PAYLOAD_CHUNK_NAMESPACE_TREE_GETS}-request non-recursive Git tree GET budget",
+    ):
+        list(port.iter_file_entries(COMMIT_SHA, prefix))
+
+    tree_gets = sum(
+        method == "GET" and "/git/trees/" in route
+        for method, route, _query in fake.calls
+    )
+    blob_gets = sum(
+        method == "GET" and "/git/blobs/" in route
+        for method, route, _query in fake.calls
+    )
+    assert tree_gets == MAX_PAYLOAD_CHUNK_NAMESPACE_TREE_GETS
+    assert blob_gets == 0
 
 
 @pytest.mark.parametrize(
