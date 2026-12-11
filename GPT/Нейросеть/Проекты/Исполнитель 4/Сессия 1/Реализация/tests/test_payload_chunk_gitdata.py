@@ -12,6 +12,7 @@ from sfra_memory.github_gitdata import (
     GitDataError,
     GitHubGitDataPort,
     MAX_PAYLOAD_CHUNK_NAMESPACE_TREE_GETS,
+    MAX_V3_PAYLOAD_DESCRIPTOR_TREE_GETS,
     _TreeGetBudget,
 )
 from sfra_memory.payload_chunks import (
@@ -463,4 +464,97 @@ def test_payload_namespace_tree_budget_counts_retry_attempts_and_ignores_warm_ca
         method == "GET" and route == tree_route
         for method, route, _query in fake.calls
     ) == 2
+
+def test_v3_descriptor_directory_full_256_shards_uses_exact_263_tree_get_budget(monkeypatch) -> None:
+    prefix = "memory/v1/ledger/v3/payload-chunk-locations/sha256/"
+    files = {
+        prefix + f"{shard:02x}/" + f"{shard + 1:062x}.json":
+            f"synthetic-descriptor-{shard}".encode("ascii")
+        for shard in range(256)
+    }
+    fake = ShardedChunkGitHub(files)
+    monkeypatch.setattr("sfra_memory.github_gitdata.urlopen", fake.urlopen)
+    port = GitHubGitDataPort(
+        REPOSITORY,
+        "synthetic-token",
+        api_url="https://api.github.com",
+        timeout=1.0,
+    )
+    budget = _TreeGetBudget(
+        limit=MAX_V3_PAYLOAD_DESCRIPTOR_TREE_GETS,
+        purpose="synthetic v3 descriptor directory inventory",
+    )
+
+    entries = list(
+        port.iter_file_entries_with_budget(
+            COMMIT_SHA,
+            prefix,
+            tree_get_budget=budget,
+        )
+    )
+    assert len(entries) == 256
+    assert budget.used == MAX_V3_PAYLOAD_DESCRIPTOR_TREE_GETS == 263
+
+    tree_gets = [
+        route
+        for method, route, _query in fake.calls
+        if method == "GET" and "/git/trees/" in route
+    ]
+    blob_gets = [
+        route
+        for method, route, _query in fake.calls
+        if method == "GET" and "/git/blobs/" in route
+    ]
+    assert len(tree_gets) == 263
+    assert blob_gets == []
+
+
+def test_interactions_and_artifacts_each_get_an_independent_262_tree_budget(monkeypatch) -> None:
+    files: dict[str, bytes] = {}
+    for namespace in ("interactions", "artifacts"):
+        for shard in range(256):
+            digest = "sha256:" + f"{shard:02x}" + f"{shard + 1:062x}"
+            path = payload_chunk_path(namespace, digest, SHA256_PREFIX_2_V1)
+            files[path] = f"synthetic-{namespace}-{shard}".encode("ascii")
+
+    fake = ShardedChunkGitHub(files)
+    monkeypatch.setattr("sfra_memory.github_gitdata.urlopen", fake.urlopen)
+    port = GitHubGitDataPort(
+        REPOSITORY,
+        "synthetic-token",
+        api_url="https://api.github.com",
+        timeout=1.0,
+    )
+    budgets = {
+        namespace: _TreeGetBudget(
+            limit=MAX_PAYLOAD_CHUNK_NAMESPACE_TREE_GETS,
+            purpose=f"synthetic {namespace} inventory",
+        )
+        for namespace in ("interactions", "artifacts")
+    }
+
+    for namespace in ("interactions", "artifacts"):
+        entries = list(
+            port.iter_file_entries_with_budget(
+                COMMIT_SHA,
+                f"memory/v1/{namespace}/chunks/",
+                tree_get_budget=budgets[namespace],
+            )
+        )
+        assert len(entries) == 256
+        assert budgets[namespace].used == MAX_PAYLOAD_CHUNK_NAMESPACE_TREE_GETS == 262
+
+    tree_gets = [
+        route
+        for method, route, _query in fake.calls
+        if method == "GET" and "/git/trees/" in route
+    ]
+    blob_gets = [
+        route
+        for method, route, _query in fake.calls
+        if method == "GET" and "/git/blobs/" in route
+    ]
+    assert len(tree_gets) == 2 * MAX_PAYLOAD_CHUNK_NAMESPACE_TREE_GETS == 524
+    assert blob_gets == []
+    assert budgets["interactions"] is not budgets["artifacts"]
 
