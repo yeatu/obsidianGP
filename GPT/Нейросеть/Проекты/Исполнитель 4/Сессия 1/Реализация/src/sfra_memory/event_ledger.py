@@ -16,6 +16,7 @@ reconciliation possible through bounded point lookups at one pinned commit.
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import json
 import re
@@ -110,6 +111,12 @@ _EVENT_TARGET_TYPES_BY_RECORD_KIND = {
 EVENT_LEDGER_HEAD_PATH = "memory/v1/ledger/v2/HEAD.json"
 EVENT_OBJECT_PATH_PREFIX = "memory/v1/ledger/v2/event-objects/sha256/"
 MAX_EVENT_PAYLOAD_BYTES = 20 * 1024 * 1024
+_AUDIT_CURSOR_FORMAT = "sfra.memory.audit-cursor.v1"
+_AUDIT_CURSOR_PREFIX = _AUDIT_CURSOR_FORMAT + ":"
+_AUDIT_CURSOR_REPOSITORY = "yeatu/obsidianGP"
+_AUDIT_CURSOR_CONTRACT = "sfra.memory.audit-profile.v1"
+_AUDIT_CURSOR_IMPLEMENTATION = "sfra.memory.event-ledger-stream-audit.v1"
+MAX_AUDIT_CURSOR_BYTES = 4096
 MAX_EVENT_PAYLOAD_PARTS = 50_000
 MAX_EVENT_PAYLOAD_CHUNK_BYTES = MAX_BLOB_BYTES
 _EVENT_CHUNK_PATH_RE = re.compile(
@@ -1158,13 +1165,48 @@ class EventLedgerStreamAuditResult:
     entities_verified: int = 0
     relation_revisions_verified: int = 0
     relations_verified: int = 0
+    complete: bool = True
+    verified_event_count: int | None = None
+    next_cursor: str | None = None
+    replayed_page_count: int = 0
 
 
 class EventLedgerStreamAuditError(EventLedgerIndexError):
     """An exact-commit event ledger failed streaming integrity validation."""
 
 
+def _encode_event_ledger_audit_cursor(payload: Mapping[str, Any]) -> str:
+    """Encode a canonical, untrusted Mode A replay cursor."""
+    raw = canonical_json_bytes(dict(payload))
+    if len(raw) > MAX_AUDIT_CURSOR_BYTES:
+        raise EventLedgerStreamAuditError("audit cursor exceeds its bounded size")
+    encoded = base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
+    return _AUDIT_CURSOR_PREFIX + encoded
 
+
+def _decode_event_ledger_audit_cursor(token: str) -> dict[str, Any]:
+    """Decode a canonical Mode A cursor. The token is deliberately unauthenticated."""
+    if (
+        not isinstance(token, str)
+        or not token.startswith(_AUDIT_CURSOR_PREFIX)
+        or len(token) > MAX_AUDIT_CURSOR_BYTES * 2
+    ):
+        raise EventLedgerStreamAuditError("audit cursor is malformed or oversized")
+    encoded = token[len(_AUDIT_CURSOR_PREFIX):]
+    try:
+        raw = base64.b64decode(
+            encoded + ("=" * ((4 - len(encoded) % 4) % 4)),
+            altchars=b"-_",
+            validate=True,
+        )
+        if (
+            len(raw) > MAX_AUDIT_CURSOR_BYTES
+            or base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=") != encoded
+        ):
+            raise ValueError("non-canonical cursor encoding")
+        return _strict_json_object(raw, "event-ledger audit cursor")
+    except ValueError:
+        raise EventLedgerStreamAuditError("audit cursor is malformed or non-canonical") from None
 
 
 def _verify_event_payload_chunks(
@@ -1288,6 +1330,9 @@ def audit_event_ledger_stream(
     scan_orphan_payload_chunks: bool = False,
     scan_orphan_taxonomy_snapshots: bool = False,
     scan_orphan_facet_assignment_references: bool = False,
+    resume_cursor: str | None = None,
+    max_pages: int | None = None,
+    max_work_pages: int | None = None,
 ) -> EventLedgerStreamAuditResult:
     """Audit every indexed event at one exact commit without materializing the ledger.
 
@@ -1297,7 +1342,10 @@ def audit_event_ledger_stream(
     and each event's canonical payload object. Interaction/artifact payload
     manifests are checked one chunk at a time, with a 20 MiB per-record bound.
     Tree-node caches are cleared after every page so memory use does not grow
-    with ledger length.
+    with ledger length. Mode A resume cursors carry only a phase position and
+    exact snapshot/profile bindings. Every resume replays the event prefix from
+    sequence zero before advancing; cursor contents never supply semantic state
+    and never authorize skipping an earlier page.
 
     Set the orphan-scan flags when the port provides iter_paths(commit_sha,
     prefix). Each scan streams its namespace and performs bounded point
@@ -1315,6 +1363,41 @@ def audit_event_ledger_stream(
         or page_size > MAX_PAGE_ENTRIES
     ):
         raise EventLedgerStreamAuditError("event-ledger audit page size is outside the bounded range")
+    if max_pages is not None and (type(max_pages) is not int or max_pages < 1):
+        raise EventLedgerStreamAuditError("event-ledger audit max_pages must be a positive integer")
+    if max_work_pages is not None and (type(max_work_pages) is not int or max_work_pages < 1):
+        raise EventLedgerStreamAuditError("event-ledger audit max_work_pages must be a positive integer")
+    audit_options = {
+        "scan_orphan_event_records": scan_orphan_event_records,
+        "scan_orphan_payload_chunks": scan_orphan_payload_chunks,
+        "scan_orphan_taxonomy_snapshots": scan_orphan_taxonomy_snapshots,
+        "scan_orphan_facet_assignment_references": scan_orphan_facet_assignment_references,
+    }
+    if any(type(value) is not bool for value in audit_options.values()):
+        raise EventLedgerStreamAuditError("event-ledger audit scan options must be booleans")
+    audit_profile = {
+        "format": _AUDIT_CURSOR_CONTRACT,
+        "implementation": _AUDIT_CURSOR_IMPLEMENTATION,
+        "page_size": page_size,
+        "max_new_pages_per_invocation": max_pages,
+        "max_total_pages_per_invocation": max_work_pages,
+        "event_traversal": "ordered-bplus-tree-cursor.v1",
+        "phases": [
+            "events",
+            "event-index-reconciliation",
+            "catalogue-taxonomy-reconciliation",
+            *(["orphan-event-records"] if scan_orphan_event_records else []),
+            *(["orphan-payload-chunks"] if scan_orphan_payload_chunks else []),
+            *(["orphan-taxonomy-snapshots"] if scan_orphan_taxonomy_snapshots else []),
+            *(
+                ["orphan-facet-assignment-references"]
+                if scan_orphan_facet_assignment_references
+                else []
+            ),
+        ],
+        "orphan_scans": audit_options,
+    }
+    audit_profile_sha256 = content_digest(canonical_json_bytes(audit_profile))
 
     read_exact_file = getattr(port, "read_file_streaming", None)
     if not callable(read_exact_file):
