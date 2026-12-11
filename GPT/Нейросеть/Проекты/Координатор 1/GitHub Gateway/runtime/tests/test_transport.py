@@ -146,8 +146,6 @@ class GitHubApiTransportTests(unittest.IsolatedAsyncioTestCase):
             True,
             False,
             "2",
-            0,
-            -1,
             float("nan"),
             float("inf"),
             float("-inf"),
@@ -161,6 +159,20 @@ class GitHubApiTransportTests(unittest.IsolatedAsyncioTestCase):
                         {},
                         {},
                         timeout_seconds=invalid,
+                    )
+        self.assertEqual(self.provider.calls, 0)
+        self.assertEqual(self.factory.connections, [])
+
+    async def test_expired_request_deadline_raises_gateway_timeout(self):
+        self.make_transport()
+        for expired in (0, -1):
+            with self.subTest(timeout_seconds=expired):
+                with self.assertRaises(GatewayTimeout):
+                    await self.transport.get(
+                        "/repos/yeatu/obsidianGP/pulls/781",
+                        {},
+                        {},
+                        timeout_seconds=expired,
                     )
         self.assertEqual(self.provider.calls, 0)
         self.assertEqual(self.factory.connections, [])
