@@ -1,10 +1,12 @@
 from __future__ import annotations
 
+import base64
 import json
 
 import pytest
 
 from sfra_memory.canonical import canonical_json_bytes, content_digest, logical_record_id
+from sfra_memory.audit_contract import AuditProfile
 from sfra_memory.catalogue_index import (
     CatalogueIndexError,
     CatalogueIndexReadPort,
@@ -2525,6 +2527,8 @@ def synthetic_catalogue_object(family: str, number: int) -> bytes:
 def seed_candidate_v2_catalogue(
     port: AtomicEventLedgerPort,
     objects_by_family: dict[str, list[bytes]] | None = None,
+    *,
+    generation: int = 0,
 ) -> str:
     objects_by_family = objects_by_family or {}
     updates: dict[str, bytes] = {}
@@ -2566,10 +2570,28 @@ def seed_candidate_v2_catalogue(
             "sha256": root_sha,
         }
 
+    ledger_head_bytes = port.read_file(port.head, EVENT_LEDGER_HEAD_PATH)
+    assert ledger_head_bytes is not None
+    ledger_head = json.loads(ledger_head_bytes)
+    assert ledger_head["event_count"] == generation
+    event_head = None
+    updated_at = None
+    if generation:
+        last_event_sha = ledger_head["event_sha256"]
+        last_event_bytes = port.read_file(port.head, event_record_path(last_event_sha))
+        assert last_event_bytes is not None
+        last_event = json.loads(last_event_bytes)
+        event_head = {
+            "sequence": generation,
+            "event_id": last_event["event_id"],
+            "event_sha256": last_event_sha,
+        }
+        updated_at = last_event["created_at"]
+
     updates[CATALOGUE_V2_PATH] = canonical_json_bytes({
         "format": "sfra.memory.catalogue.v2",
         "schema_version": 2,
-        "generation": 0,
+        "generation": generation,
         "branch": MEMORY_BRANCH,
         "root": "memory/v1",
         "taxonomy": {
@@ -2581,8 +2603,8 @@ def seed_candidate_v2_catalogue(
         },
         "source_snapshots": [],
         "catalogue_indexes": pointers,
-        "event_head": None,
-        "updated_at": None,
+        "event_head": event_head,
+        "updated_at": updated_at,
     })
     return port.commit_files(
         updates,
@@ -2691,3 +2713,426 @@ def test_streaming_event_audit_rejects_non_boolean_catalogue_scan_flag(scan_flag
             scan_catalogue_objects=scan_flag,
         )
 
+
+
+def test_streaming_event_audit_resumes_by_replaying_exact_prefix() -> None:
+    port, _root = make_empty_atomic_ledger_port()
+    for number in range(1, 6):
+        append_synthetic_event(port, number)
+
+    full = audit_event_ledger_stream(
+        port,
+        port.head,
+        page_size=2,
+        scan_orphan_event_records=True,
+    )
+    first = audit_event_ledger_stream(
+        port,
+        port.head,
+        page_size=2,
+        scan_orphan_event_records=True,
+        max_pages=1,
+        max_work_pages=3,
+    )
+    assert first.complete is False
+    assert first.verified_event_count == 2
+    assert first.event_count == 5
+    assert first.page_count == 1
+    assert first.replayed_page_count == 0
+    assert first.next_cursor is not None
+    expected_profile = AuditProfile.for_event_ledger_stream(
+        page_size=2,
+        max_pages=1,
+        max_work_pages=3,
+        scan_orphan_event_records=True,
+    )
+    assert first.audit_profile_sha256 == expected_profile.sha256
+    assert first.event_record_file_count is None
+    assert first.orphan_event_record_count is None
+    # Entity Registry is validated only after the complete event stream.
+    assert first.entity_revisions_verified is None
+    assert first.entities_verified is None
+    assert first.relation_revisions_verified is None
+    assert first.relations_verified is None
+
+    second = audit_event_ledger_stream(
+        port,
+        port.head,
+        page_size=2,
+        scan_orphan_event_records=True,
+        resume_cursor=first.next_cursor,
+        max_pages=1,
+        max_work_pages=3,
+    )
+    assert second.complete is False
+    assert second.verified_event_count == 4
+    assert second.page_count == 2
+    assert second.replayed_page_count == 1
+    assert second.next_cursor is not None
+
+    final = audit_event_ledger_stream(
+        port,
+        port.head,
+        page_size=2,
+        scan_orphan_event_records=True,
+        resume_cursor=second.next_cursor,
+        max_pages=1,
+        max_work_pages=3,
+    )
+    assert final.complete is True
+    assert final.verified_event_count == 5
+    assert final.event_count == 5
+    assert final.page_count == full.page_count == 3
+    assert final.replayed_page_count == 2
+    assert final.last_event_sha256 == full.last_event_sha256
+    assert final.event_record_file_count == full.event_record_file_count == 5
+    assert final.orphan_event_record_count == full.orphan_event_record_count == 0
+    assert final.entity_revisions_verified == full.entity_revisions_verified == 0
+    assert final.entities_verified == full.entities_verified == 0
+    assert final.relation_revisions_verified == full.relation_revisions_verified == 0
+    assert final.relations_verified == full.relations_verified == 0
+    assert final.audit_profile_sha256 == expected_profile.sha256
+    assert full.audit_profile_sha256 == AuditProfile.for_event_ledger_stream(
+        page_size=2,
+        scan_orphan_event_records=True,
+    ).sha256
+    assert final.next_cursor is None
+
+
+def test_streaming_event_audit_replays_taxonomy_state_when_resuming() -> None:
+    port = make_valid_candidate_taxonomy_history()
+    full = audit_event_ledger_stream(
+        port,
+        port.head,
+        page_size=1,
+        scan_orphan_event_records=True,
+        scan_orphan_taxonomy_snapshots=True,
+    )
+    first = audit_event_ledger_stream(
+        port,
+        port.head,
+        page_size=1,
+        scan_orphan_event_records=True,
+        scan_orphan_taxonomy_snapshots=True,
+        max_pages=1,
+    )
+    assert first.complete is False
+    assert first.verified_event_count == 1
+    assert first.taxonomy_snapshots_verified == 2
+    assert first.next_cursor is not None
+
+    resumed = audit_event_ledger_stream(
+        port,
+        port.head,
+        page_size=1,
+        scan_orphan_event_records=True,
+        scan_orphan_taxonomy_snapshots=True,
+        resume_cursor=first.next_cursor,
+        max_pages=1,
+    )
+    assert resumed.complete is True
+    assert resumed.verified_event_count == full.event_count == 2
+    assert resumed.page_count == full.page_count == 2
+    assert resumed.replayed_page_count == 1
+    assert resumed.taxonomy_snapshots_verified == full.taxonomy_snapshots_verified == 3
+    assert resumed.taxonomy_snapshot_file_count == full.taxonomy_snapshot_file_count == 3
+    assert resumed.orphan_taxonomy_snapshot_count == full.orphan_taxonomy_snapshot_count == 0
+    assert resumed.event_record_file_count == full.event_record_file_count == 2
+
+
+def test_streaming_event_audit_cursor_binds_exact_snapshot_and_audit_profile() -> None:
+    port, _root = make_empty_atomic_ledger_port()
+    for number in range(1, 4):
+        append_synthetic_event(port, number)
+    exact_head = port.head
+    partial = audit_event_ledger_stream(
+        port,
+        exact_head,
+        page_size=1,
+        max_pages=1,
+    )
+    assert partial.next_cursor is not None
+
+    with pytest.raises(EventLedgerStreamAuditError, match="cursor"):
+        audit_event_ledger_stream(
+            port,
+            exact_head,
+            page_size=1,
+            scan_orphan_event_records=True,
+            resume_cursor=partial.next_cursor,
+            max_pages=1,
+        )
+
+    # Catalogue inventory is also part of the cursor-bound audit profile.
+    with pytest.raises(EventLedgerStreamAuditError, match="profile"):
+        audit_event_ledger_stream(
+            port,
+            exact_head,
+            page_size=1,
+            scan_catalogue_objects=True,
+            resume_cursor=partial.next_cursor,
+            max_pages=1,
+        )
+
+    partial_with_catalogue = audit_event_ledger_stream(
+        port,
+        exact_head,
+        page_size=1,
+        scan_catalogue_objects=True,
+        max_pages=1,
+    )
+    assert partial_with_catalogue.next_cursor is not None
+    with pytest.raises(EventLedgerStreamAuditError, match="profile"):
+        audit_event_ledger_stream(
+            port,
+            exact_head,
+            page_size=1,
+            scan_catalogue_objects=False,
+            resume_cursor=partial_with_catalogue.next_cursor,
+            max_pages=1,
+        )
+
+    next_commit = port.commit_files(
+        {"memory/v1/test-resume-unrelated.json": b"synthetic"},
+        expected_head=exact_head,
+        message="Synthetic unrelated commit for resume binding test",
+        branch=MEMORY_BRANCH,
+    )
+    with pytest.raises(EventLedgerStreamAuditError, match="cursor"):
+        audit_event_ledger_stream(
+            port,
+            next_commit,
+            page_size=1,
+            resume_cursor=partial.next_cursor,
+            max_pages=1,
+        )
+
+
+@pytest.mark.parametrize("scan_flag", [None, 0, 1, "true", []])
+def test_streaming_event_audit_rejects_non_boolean_catalogue_object_scan_flag(scan_flag) -> None:
+    port, _root = make_empty_atomic_ledger_port()
+
+    with pytest.raises(EventLedgerStreamAuditError, match="catalogue object scan flag must be a boolean"):
+        audit_event_ledger_stream(
+            port,
+            port.head,
+            scan_catalogue_objects=scan_flag,
+        )
+
+
+def test_streaming_event_audit_forged_later_cursor_position_cannot_skip_prefix() -> None:
+    port, _root = make_empty_atomic_ledger_port()
+    for number in range(1, 6):
+        append_synthetic_event(port, number)
+    partial = audit_event_ledger_stream(
+        port,
+        port.head,
+        page_size=1,
+        max_pages=1,
+    )
+    assert partial.next_cursor is not None
+
+    cursor_prefix = "sfra.memory.audit-cursor.v1:"
+    encoded = partial.next_cursor.removeprefix(cursor_prefix)
+    raw = base64.urlsafe_b64decode(encoded + ("=" * ((4 - len(encoded) % 4) % 4)))
+    cursor = json.loads(raw.decode("utf-8"))
+    cursor["phase_position"] = 4
+    forged_but_canonical = cursor_prefix + base64.urlsafe_b64encode(
+        canonical_json_bytes(cursor)
+    ).decode("ascii").rstrip("=")
+
+    resumed = audit_event_ledger_stream(
+        port,
+        port.head,
+        page_size=1,
+        resume_cursor=forged_but_canonical,
+        max_pages=1,
+    )
+    assert resumed.complete is True
+    assert resumed.verified_event_count == 5
+    assert resumed.page_count == 5
+    assert resumed.replayed_page_count == 4
+
+
+@pytest.mark.parametrize("max_work_pages", [1, 2])
+def test_streaming_event_audit_rejects_work_budget_that_cannot_complete_replay(
+    max_work_pages: int,
+) -> None:
+    port, _root = make_empty_atomic_ledger_port()
+    for number in range(1, 4):
+        append_synthetic_event(port, number)
+    port.read_calls.clear()
+
+    # Three events at page_size=1 need three pages even on the final replay
+    # invocation. A smaller immutable budget can never complete this audit.
+    with pytest.raises(EventLedgerStreamAuditError, match="work budget"):
+        audit_event_ledger_stream(
+            port,
+            port.head,
+            page_size=1,
+            max_pages=1,
+            max_work_pages=max_work_pages,
+        )
+
+    # Reject the impossible profile immediately after reading HEAD, before
+    # loading the root descriptor or any B+ tree pages.
+    assert port.read_calls == [(port.head, EVENT_LEDGER_HEAD_PATH)]
+
+
+@pytest.mark.parametrize(
+    "scan_options",
+    [
+        {},
+        {"scan_orphan_event_records": True},
+        {"scan_orphan_payload_chunks": True},
+        {"scan_orphan_taxonomy_snapshots": True},
+        {"scan_orphan_facet_assignment_references": True},
+        {"scan_catalogue_objects": True},
+        {
+            "scan_orphan_event_records": True,
+            "scan_orphan_payload_chunks": True,
+            "scan_orphan_taxonomy_snapshots": True,
+            "scan_orphan_facet_assignment_references": True,
+            "scan_catalogue_objects": True,
+        },
+    ],
+)
+def test_streaming_event_audit_cursor_uses_the_canonical_audit_profile(scan_options):
+    port, _root = make_empty_atomic_ledger_port()
+    for number in range(1, 4):
+        append_synthetic_event(port, number)
+
+    profile = AuditProfile.for_event_ledger_stream(
+        page_size=1,
+        max_pages=1,
+        max_work_pages=3,
+        **scan_options,
+    )
+    partial = audit_event_ledger_stream(
+        port,
+        port.head,
+        page_size=1,
+        max_pages=1,
+        max_work_pages=3,
+        **scan_options,
+    )
+
+    assert partial.complete is False
+    assert partial.next_cursor is not None
+    encoded = partial.next_cursor.removeprefix("sfra.memory.audit-cursor.v1:")
+    raw = base64.urlsafe_b64decode(encoded + ("=" * ((4 - len(encoded) % 4) % 4)))
+    cursor = json.loads(raw.decode("utf-8"))
+    assert cursor["audit_profile_sha256"] == profile.sha256
+    assert cursor["auditor_contract"] == profile.auditor_contract
+    assert "catalogue_objects" in profile.required_phases if scan_options.get("scan_catalogue_objects") else "catalogue_objects" not in profile.required_phases
+
+
+def test_streaming_event_audit_cursor_profile_binds_catalogue_object_scan_option() -> None:
+    port, _root = make_empty_atomic_ledger_port()
+    seed_candidate_v2_catalogue(
+        port,
+        {"knowledge_records": [synthetic_catalogue_object("knowledge_records", 1)]},
+    )
+    for number in range(1, 4):
+        append_synthetic_event(port, number)
+
+    without_scan = audit_event_ledger_stream(
+        port,
+        port.head,
+        page_size=1,
+        max_pages=1,
+        scan_catalogue_objects=False,
+    )
+    assert without_scan.complete is False
+    assert without_scan.next_cursor is not None
+    without_profile = AuditProfile.for_event_ledger_stream(
+        page_size=1,
+        max_pages=1,
+        scan_catalogue_objects=False,
+    )
+    assert without_scan.audit_profile_sha256 == without_profile.sha256
+
+    with pytest.raises(EventLedgerStreamAuditError, match="cursor"):
+        audit_event_ledger_stream(
+            port,
+            port.head,
+            page_size=1,
+            max_pages=1,
+            scan_catalogue_objects=True,
+            resume_cursor=without_scan.next_cursor,
+        )
+
+    with_scan = audit_event_ledger_stream(
+        port,
+        port.head,
+        page_size=1,
+        max_pages=1,
+        scan_catalogue_objects=True,
+    )
+    assert with_scan.complete is False
+    assert with_scan.next_cursor is not None
+    with_profile = AuditProfile.for_event_ledger_stream(
+        page_size=1,
+        max_pages=1,
+        scan_catalogue_objects=True,
+    )
+    assert with_scan.audit_profile_sha256 == with_profile.sha256
+    assert with_scan.audit_profile_sha256 != without_scan.audit_profile_sha256
+
+    with pytest.raises(EventLedgerStreamAuditError, match="cursor"):
+        audit_event_ledger_stream(
+            port,
+            port.head,
+            page_size=1,
+            max_pages=1,
+            scan_catalogue_objects=False,
+            resume_cursor=with_scan.next_cursor,
+        )
+
+
+def test_streaming_event_audit_runs_catalogue_scan_only_after_resumed_stream_completes() -> None:
+    port, _root = make_empty_atomic_ledger_port()
+    for number in range(1, 4):
+        append_synthetic_event(port, number)
+    seed_candidate_v2_catalogue(
+        port,
+        {"knowledge_records": [synthetic_catalogue_object("knowledge_records", 7)]},
+        generation=3,
+    )
+
+    first = audit_event_ledger_stream(
+        port,
+        port.head,
+        page_size=1,
+        max_pages=1,
+        scan_catalogue_objects=True,
+    )
+    assert first.complete is False
+    assert first.catalogue_object_files_verified is None
+    assert first.next_cursor is not None
+
+    second = audit_event_ledger_stream(
+        port,
+        port.head,
+        page_size=1,
+        max_pages=1,
+        resume_cursor=first.next_cursor,
+        scan_catalogue_objects=True,
+    )
+    assert second.complete is False
+    assert second.catalogue_object_files_verified is None
+    assert second.next_cursor is not None
+
+    final = audit_event_ledger_stream(
+        port,
+        port.head,
+        page_size=1,
+        max_pages=1,
+        resume_cursor=second.next_cursor,
+        scan_catalogue_objects=True,
+    )
+    assert final.complete is True
+    assert final.next_cursor is None
+    assert final.catalogue_object_files_verified == 1
+    assert final.catalogue_object_bytes_verified > 0
+    assert dict(final.catalogue_object_family_counts)["knowledge_records"] == 1
