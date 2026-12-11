@@ -16,7 +16,7 @@ from typing import Any
 
 from .canonical import canonical_json_bytes, content_digest
 
-AUDIT_PROFILE_FORMAT = "sfra.memory.audit-profile.v1"
+AUDIT_PROFILE_FORMAT = "sfra.memory.audit-profile.v2"
 AUDIT_REPORT_FORMAT = "sfra.memory.audit-report.v1"
 DEFAULT_AUDITOR_CONTRACT = "sfra.memory.audit-contract.v1"
 
@@ -59,6 +59,7 @@ _METRIC_RE = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
 # adapter with different limits must use an explicit profile contract.
 MAX_AUDIT_PAGE_SIZE = 1_000
 MAX_AUDIT_ITEMS_PER_INVOCATION = 100_000
+MAX_AUDIT_NEW_INVENTORY_ITEMS_PER_INVOCATION = 1_000
 MAX_AUDIT_TREE_ENTRIES = 250_000
 MAX_AUDIT_RESPONSE_BYTES = 16 * 1024 * 1024
 MAX_AUDIT_EVENT_PAGES_PER_INVOCATION = 100_000
@@ -112,6 +113,7 @@ class AuditProfile:
     required_phases: tuple[str, ...] = _REQUIRED_BASE_PHASES
     page_size: int = 100
     max_items_per_invocation: int = 10_000
+    max_new_inventory_items_per_invocation: int | None = None
     max_tree_entries: int = MAX_AUDIT_TREE_ENTRIES
     max_response_bytes: int = MAX_AUDIT_RESPONSE_BYTES
     max_event_pages_per_invocation: int | None = None
@@ -153,6 +155,31 @@ class AuditProfile:
             raise AuditContractError(
                 "page_size cannot exceed max_items_per_invocation"
             )
+        # The forward allowance is deliberately smaller than the total
+        # replay+forward work ceiling by default. A caller may choose a lower
+        # value, but never a value larger than the total work budget.
+        new_inventory_limit = self.max_new_inventory_items_per_invocation
+        if new_inventory_limit is None:
+            new_inventory_limit = min(
+                MAX_AUDIT_NEW_INVENTORY_ITEMS_PER_INVOCATION,
+                self.max_items_per_invocation,
+            )
+        elif (
+            type(new_inventory_limit) is not int
+            or not 1 <= new_inventory_limit <= min(
+                MAX_AUDIT_NEW_INVENTORY_ITEMS_PER_INVOCATION,
+                self.max_items_per_invocation,
+            )
+        ):
+            raise AuditContractError(
+                "max_new_inventory_items_per_invocation must be an integer in "
+                f"[1, {min(MAX_AUDIT_NEW_INVENTORY_ITEMS_PER_INVOCATION, self.max_items_per_invocation)}]"
+            )
+        object.__setattr__(
+            self,
+            "max_new_inventory_items_per_invocation",
+            new_inventory_limit,
+        )
         event_page_bounds = (
             (
                 "max_event_pages_per_invocation",
@@ -199,6 +226,7 @@ class AuditProfile:
         scan_orphan_facet_assignment_references: bool = False,
         scan_catalogue_objects: bool = False,
         max_items_per_invocation: int = MAX_AUDIT_ITEMS_PER_INVOCATION,
+        max_new_inventory_items_per_invocation: int | None = None,
         max_tree_entries: int = MAX_AUDIT_TREE_ENTRIES,
         max_response_bytes: int = MAX_AUDIT_RESPONSE_BYTES,
     ) -> "AuditProfile":
@@ -231,6 +259,7 @@ class AuditProfile:
             required_phases=required_phases,
             page_size=page_size,
             max_items_per_invocation=max_items_per_invocation,
+            max_new_inventory_items_per_invocation=max_new_inventory_items_per_invocation,
             max_tree_entries=max_tree_entries,
             max_response_bytes=max_response_bytes,
             max_event_pages_per_invocation=max_pages,
@@ -247,12 +276,13 @@ class AuditProfile:
             "max_event_pages_per_invocation": self.max_event_pages_per_invocation,
             "max_event_work_pages_per_invocation": self.max_event_work_pages_per_invocation,
             "max_items_per_invocation": self.max_items_per_invocation,
+            "max_new_inventory_items_per_invocation": self.max_new_inventory_items_per_invocation,
             "max_response_bytes": self.max_response_bytes,
             "max_tree_entries": self.max_tree_entries,
             "page_size": self.page_size,
             "path_traversal_contract": self.path_traversal_contract,
             "required_phases": list(self.required_phases),
-            "schema_version": 1,
+            "schema_version": 2,
             "supported_phases": list(SUPPORTED_AUDIT_PHASES),
         }
 
@@ -477,6 +507,7 @@ def validate_audit_report(report: Mapping[str, Any]) -> None:
         "max_event_pages_per_invocation",
         "max_event_work_pages_per_invocation",
         "max_items_per_invocation",
+        "max_new_inventory_items_per_invocation",
         "max_response_bytes",
         "max_tree_entries",
         "page_size",
@@ -491,7 +522,7 @@ def validate_audit_report(report: Mapping[str, Any]) -> None:
         raise AuditContractError("report audit_profile format is unsupported")
     if (
         type(profile_payload.get("schema_version")) is not int
-        or profile_payload["schema_version"] != 1
+        or profile_payload["schema_version"] != 2
     ):
         raise AuditContractError("report audit_profile schema_version is unsupported")
     if profile_payload.get("supported_phases") != list(SUPPORTED_AUDIT_PHASES):
@@ -504,6 +535,7 @@ def validate_audit_report(report: Mapping[str, Any]) -> None:
             required_phases=tuple(profile_phases),
             page_size=profile_payload["page_size"],
             max_items_per_invocation=profile_payload["max_items_per_invocation"],
+            max_new_inventory_items_per_invocation=profile_payload["max_new_inventory_items_per_invocation"],
             max_tree_entries=profile_payload["max_tree_entries"],
             max_response_bytes=profile_payload["max_response_bytes"],
             max_event_pages_per_invocation=profile_payload[
