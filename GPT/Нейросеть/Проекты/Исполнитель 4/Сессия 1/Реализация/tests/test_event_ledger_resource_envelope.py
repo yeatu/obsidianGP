@@ -256,9 +256,10 @@ def test_streaming_event_audit_resource_envelope_scales_with_pages_not_ledger_si
         assert measurement.payload_object_reads == measurement.event_count
         assert measurement.path_scan_count == 3
         assert 0 < measurement.max_blob_bytes <= MAX_BLOB_BYTES
-        assert measurement.index_node_reads <= (
-            12 * measurement.event_count + 32 * measurement.page_count
-        )
+        # Includes ordered-page traversal plus event-ID, event-digest and
+        # orphan-membership lookups. The fixed fanout/leaf sizing keeps this
+        # within four index-node reads per audited event at both tree heights.
+        assert measurement.index_node_reads <= 4 * measurement.event_count
 
     # Event count grows 8x while page size and per-record size stay fixed.
     # Peak traced allocations must remain within a fixed additive allowance,
@@ -268,7 +269,6 @@ def test_streaming_event_audit_resource_envelope_scales_with_pages_not_ledger_si
         f"128 events peak={small.peak_traced_bytes} bytes, "
         f"1,024 events peak={large.peak_traced_bytes} bytes"
     )
-    assert large.index_node_reads <= small.index_node_reads * 10
     assert large.page_count == small.page_count * 8
     assert large.event_record_reads == small.event_record_reads * 8
     assert large.payload_object_reads == small.payload_object_reads * 8
