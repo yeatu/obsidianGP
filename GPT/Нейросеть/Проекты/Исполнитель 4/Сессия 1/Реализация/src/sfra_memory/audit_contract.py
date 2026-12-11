@@ -1,0 +1,337 @@
+"""Canonical audit-profile and report-coverage contracts.
+
+This module is deliberately independent of the EventLedger streaming Auditor.
+It gives candidate audit implementations a strict, content-addressed way to
+name the work they intend to perform and to distinguish a complete phase from
+a phase that was not requested.
+"""
+
+from __future__ import annotations
+
+import re
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, field
+from types import MappingProxyType
+from typing import Any
+
+from .canonical import canonical_json_bytes, content_digest
+
+AUDIT_PROFILE_FORMAT = "sfra.memory.audit-profile.v1"
+AUDIT_REPORT_FORMAT = "sfra.memory.audit-report.v1"
+DEFAULT_AUDITOR_CONTRACT = "sfra.memory.audit-contract.v1"
+
+# Order is part of the audit contract. Changing it requires a new profile or
+# traversal contract version so existing cursors/reports cannot be read under
+# different phase semantics.
+SUPPORTED_AUDIT_PHASES = (
+    "events",
+    "index_reconciliation",
+    "orphan_event_records",
+    "orphan_payload_chunks",
+    "orphan_taxonomy_snapshots",
+    "orphan_assignment_references",
+    "historical_node_reachability",
+    "catalogue_objects",
+)
+_REQUIRED_BASE_PHASES = ("events", "index_reconciliation")
+
+_CATALOGUE_FAMILIES = (
+    "knowledge",
+    "interactions",
+    "assignments",
+    "computation_artifacts",
+)
+_LINEAGE_ROOTS = (
+    "sequence",
+    "assignment_id",
+    "reviewed_successor",
+    "cardinality_group",
+)
+
+_SHA256_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
+_GIT_SHA_RE = re.compile(r"^[0-9a-f]{40}$")
+_REPOSITORY_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+_IDENTIFIER_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,127}$")
+_METRIC_RE = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
+
+# These limits mirror the currently accepted GitDataPort contract. A future
+# adapter with different limits must use an explicit profile contract.
+MAX_AUDIT_PAGE_SIZE = 1_000
+MAX_AUDIT_ITEMS_PER_INVOCATION = 100_000
+MAX_AUDIT_TREE_ENTRIES = 250_000
+MAX_AUDIT_RESPONSE_BYTES = 16 * 1024 * 1024
+
+
+class AuditContractError(ValueError):
+    """An audit profile, snapshot, or report violates its versioned contract."""
+
+
+def _require_digest(value: object, label: str, *, nullable: bool = False) -> str | None:
+    if value is None and nullable:
+        return None
+    if not isinstance(value, str) or not _SHA256_RE.fullmatch(value):
+        raise AuditContractError(f"{label} must be a lowercase sha256 reference")
+    return value
+
+
+def _require_identifier(value: object, label: str) -> str:
+    if not isinstance(value, str) or not _IDENTIFIER_RE.fullmatch(value):
+        raise AuditContractError(f"{label} must be a stable lowercase identifier")
+    return value
+
+
+def _copy_digest_map(
+    value: Mapping[str, str | None],
+    *,
+    keys: tuple[str, ...],
+    label: str,
+    required_when_present: bool,
+) -> dict[str, str | None]:
+    if not isinstance(value, Mapping) or set(value) != set(keys):
+        raise AuditContractError(f"{label} must contain exactly: {', '.join(keys)}")
+    result: dict[str, str | None] = {}
+    for key in keys:
+        digest = _require_digest(
+            value[key],
+            f"{label}.{key}",
+            nullable=not required_when_present,
+        )
+        result[key] = digest
+    return result
+
+
+@dataclass(frozen=True)
+class AuditProfile:
+    """Immutable description of the exact audit work and resource bounds."""
+
+    required_phases: tuple[str, ...] = _REQUIRED_BASE_PHASES
+    page_size: int = 100
+    max_items_per_invocation: int = 10_000
+    max_tree_entries: int = MAX_AUDIT_TREE_ENTRIES
+    max_response_bytes: int = MAX_AUDIT_RESPONSE_BYTES
+    auditor_contract: str = DEFAULT_AUDITOR_CONTRACT
+    path_traversal_contract: str = "gitdata.iter_paths.depth-first.nonlexical.v1"
+
+    def __post_init__(self) -> None:
+        phases = self.required_phases
+        if not isinstance(phases, tuple) or not phases:
+            raise AuditContractError("required_phases must be a non-empty ordered tuple")
+        if any(not isinstance(phase, str) for phase in phases):
+            raise AuditContractError("required_phases contains a non-string value")
+        if len(set(phases)) != len(phases):
+            raise AuditContractError("required_phases contains duplicate phases")
+        unknown = [phase for phase in phases if phase not in SUPPORTED_AUDIT_PHASES]
+        if unknown:
+            raise AuditContractError(f"required_phases contains unsupported phase: {unknown[0]}")
+        if tuple(phase for phase in SUPPORTED_AUDIT_PHASES if phase in phases) != phases:
+            raise AuditContractError("required_phases must follow the supported phase order")
+        if any(phase not in phases for phase in _REQUIRED_BASE_PHASES):
+            raise AuditContractError("events and index_reconciliation are mandatory audit phases")
+
+        bounds = (
+            ("page_size", self.page_size, 1, MAX_AUDIT_PAGE_SIZE),
+            (
+                "max_items_per_invocation",
+                self.max_items_per_invocation,
+                1,
+                MAX_AUDIT_ITEMS_PER_INVOCATION,
+            ),
+            ("max_tree_entries", self.max_tree_entries, 1, MAX_AUDIT_TREE_ENTRIES),
+            ("max_response_bytes", self.max_response_bytes, 1, MAX_AUDIT_RESPONSE_BYTES),
+        )
+        for label, value, minimum, maximum in bounds:
+            if type(value) is not int or not minimum <= value <= maximum:
+                raise AuditContractError(f"{label} must be an integer in [{minimum}, {maximum}]")
+
+        _require_identifier(self.auditor_contract, "auditor_contract")
+        _require_identifier(self.path_traversal_contract, "path_traversal_contract")
+
+    def to_payload(self) -> dict[str, Any]:
+        """Return the exact canonical JSON payload used to identify this profile."""
+        return {
+            "auditor_contract": self.auditor_contract,
+            "format": AUDIT_PROFILE_FORMAT,
+            "max_items_per_invocation": self.max_items_per_invocation,
+            "max_response_bytes": self.max_response_bytes,
+            "max_tree_entries": self.max_tree_entries,
+            "page_size": self.page_size,
+            "path_traversal_contract": self.path_traversal_contract,
+            "required_phases": list(self.required_phases),
+            "schema_version": 1,
+        }
+
+    @property
+    def sha256(self) -> str:
+        """Content digest of the canonical audit profile."""
+        return content_digest(canonical_json_bytes(self.to_payload()))
+
+
+@dataclass(frozen=True)
+class AuditSnapshot:
+    """Exact immutable roots that define the input snapshot for an audit."""
+
+    repository: str
+    memory_commit_sha: str
+    event_head_sha256: str
+    event_root_sha256: str
+    catalogue_descriptor_sha256: str | None = None
+    catalogue_family_root_sha256: Mapping[str, str | None] = field(
+        default_factory=lambda: {key: None for key in _CATALOGUE_FAMILIES}
+    )
+    facet_assignment_lineage_head_sha256: str | None = None
+    facet_assignment_lineage_root_sha256: Mapping[str, str | None] = field(
+        default_factory=lambda: {key: None for key in _LINEAGE_ROOTS}
+    )
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.repository, str) or not _REPOSITORY_RE.fullmatch(self.repository):
+            raise AuditContractError("repository must use owner/name syntax")
+        if not isinstance(self.memory_commit_sha, str) or not _GIT_SHA_RE.fullmatch(
+            self.memory_commit_sha
+        ):
+            raise AuditContractError("memory_commit_sha must be a lowercase 40-character Git SHA")
+        _require_digest(self.event_head_sha256, "event_head_sha256")
+        _require_digest(self.event_root_sha256, "event_root_sha256")
+
+        catalogue_descriptor = _require_digest(
+            self.catalogue_descriptor_sha256,
+            "catalogue_descriptor_sha256",
+            nullable=True,
+        )
+        catalogue_roots = _copy_digest_map(
+            self.catalogue_family_root_sha256,
+            keys=_CATALOGUE_FAMILIES,
+            label="catalogue_family_root_sha256",
+            required_when_present=catalogue_descriptor is not None,
+        )
+        if catalogue_descriptor is None and any(value is not None for value in catalogue_roots.values()):
+            raise AuditContractError("catalogue family roots cannot be supplied without a descriptor")
+
+        lineage_head = _require_digest(
+            self.facet_assignment_lineage_head_sha256,
+            "facet_assignment_lineage_head_sha256",
+            nullable=True,
+        )
+        lineage_roots = _copy_digest_map(
+            self.facet_assignment_lineage_root_sha256,
+            keys=_LINEAGE_ROOTS,
+            label="facet_assignment_lineage_root_sha256",
+            required_when_present=lineage_head is not None,
+        )
+        if lineage_head is None and any(value is not None for value in lineage_roots.values()):
+            raise AuditContractError("lineage roots cannot be supplied without a lineage HEAD")
+
+        # Copy and freeze caller-owned mappings so a validated snapshot cannot
+        # be mutated after its roots have been checked.
+        object.__setattr__(self, "catalogue_family_root_sha256", MappingProxyType(catalogue_roots))
+        object.__setattr__(
+            self,
+            "facet_assignment_lineage_root_sha256",
+            MappingProxyType(lineage_roots),
+        )
+
+    def to_payload(self) -> dict[str, Any]:
+        return {
+            "catalogue_descriptor_sha256": self.catalogue_descriptor_sha256,
+            "catalogue_family_root_sha256": dict(self.catalogue_family_root_sha256),
+            "event_head_sha256": self.event_head_sha256,
+            "event_root_sha256": self.event_root_sha256,
+            "facet_assignment_lineage_head_sha256": self.facet_assignment_lineage_head_sha256,
+            "facet_assignment_lineage_root_sha256": dict(
+                self.facet_assignment_lineage_root_sha256
+            ),
+            "memory_commit_sha": self.memory_commit_sha,
+            "repository": self.repository,
+        }
+
+
+def build_audit_report(
+    profile: AuditProfile,
+    snapshot: AuditSnapshot,
+    *,
+    completed_phases: Sequence[str],
+    phase_counts: Mapping[str, Mapping[str, int]] | None = None,
+) -> dict[str, Any]:
+    """Build a content-free report envelope with explicit phase coverage.
+
+    phase_counts may contain entries only for completed phases. A count of
+    zero is retained as zero; uncompleted or unrequested phases serialize as
+    None so an omitted scan cannot be mistaken for an empty scan.
+    """
+    if not isinstance(profile, AuditProfile):
+        raise AuditContractError("profile must be an AuditProfile")
+    if not isinstance(snapshot, AuditSnapshot):
+        raise AuditContractError("snapshot must be an AuditSnapshot")
+    if not isinstance(completed_phases, Sequence) or isinstance(
+        completed_phases, (str, bytes, bytearray)
+    ):
+        raise AuditContractError("completed_phases must be an ordered sequence")
+    completed = tuple(completed_phases)
+    if any(not isinstance(phase, str) for phase in completed):
+        raise AuditContractError("completed_phases contains a non-string value")
+    if len(set(completed)) != len(completed):
+        raise AuditContractError("completed_phases contains duplicate phases")
+    if any(phase not in profile.required_phases for phase in completed):
+        raise AuditContractError("completed_phases contains a phase outside the audit profile")
+    if tuple(phase for phase in profile.required_phases if phase in completed) != completed:
+        raise AuditContractError("completed_phases must follow the audit profile order")
+
+    if phase_counts is None:
+        phase_counts = {}
+    if not isinstance(phase_counts, Mapping):
+        raise AuditContractError("phase_counts must be a mapping")
+    if any(phase not in completed for phase in phase_counts):
+        raise AuditContractError("phase_counts may contain completed phases only")
+
+    normalized_counts: dict[str, dict[str, int]] = {}
+    for phase in completed:
+        raw_counts = phase_counts.get(phase, {})
+        if not isinstance(raw_counts, Mapping):
+            raise AuditContractError(f"phase_counts.{phase} must be a mapping")
+        metrics: dict[str, int] = {}
+        for metric, count in raw_counts.items():
+            if not isinstance(metric, str) or not _METRIC_RE.fullmatch(metric):
+                raise AuditContractError(f"phase_counts.{phase} contains an invalid metric name")
+            if type(count) is not int or count < 0:
+                raise AuditContractError(
+                    f"phase_counts.{phase}.{metric} must be a non-negative integer"
+                )
+            metrics[metric] = count
+        normalized_counts[phase] = metrics
+
+    required = list(profile.required_phases)
+    completed_list = list(completed)
+    incomplete = [phase for phase in required if phase not in completed]
+    not_requested = [phase for phase in SUPPORTED_AUDIT_PHASES if phase not in required]
+    completion_status = "complete" if not incomplete else "partial"
+
+    phase_counters: dict[str, dict[str, int] | None] = {
+        phase: normalized_counts.get(phase) if phase in normalized_counts else None
+        for phase in SUPPORTED_AUDIT_PHASES
+    }
+
+    return {
+        "auditor_contract": profile.auditor_contract,
+        "audit_profile_sha256": profile.sha256,
+        "completion_status": completion_status,
+        "format": AUDIT_REPORT_FORMAT,
+        "phase_counters": phase_counters,
+        "phase_coverage": {
+            "completed": completed_list,
+            "incomplete": incomplete,
+            "not_requested": not_requested,
+            "required": required,
+        },
+        "schema_version": 1,
+        "snapshot": snapshot.to_payload(),
+    }
+
+
+def serialize_audit_report(report: Mapping[str, Any]) -> bytes:
+    """Return canonical report JSON for persistence or digesting."""
+    if not isinstance(report, Mapping):
+        raise AuditContractError("report must be a mapping")
+    try:
+        return canonical_json_bytes(report)
+    except (TypeError, ValueError) as exc:
+        raise AuditContractError("report cannot be serialized as canonical JSON") from exc
