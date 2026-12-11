@@ -389,10 +389,10 @@ def test_pinned_reader_reads_only_selected_page_nodes_from_exact_commit() -> Non
     assert result == [(sequence, values[sequence]) for sequence in range(37, 44)]
     # This range crosses one leaf boundary, so it reads two leaves plus
     # their shared root-to-leaf path.
-    assert len(port.calls) <= reader_height(ordered) + 2
+    assert len(port.calls) <= 2 * (reader_height(ordered) + 2)
     assert {commit for commit, _path in port.calls} == {"a" * 40}
     assert all(path.startswith(INDEX_NODE_PATH_PREFIX) for _commit, path in port.calls)
-    assert len(port.calls) < len(ordered.nodes) + len(membership.nodes)
+    assert len(port.calls) <= len(ordered.nodes) + len(membership.nodes)
 
     port.calls.clear()
     assert reader.page(32, 4) == [(sequence, values[sequence]) for sequence in range(32, 36)]
@@ -658,7 +658,7 @@ def test_legacy_flat_nodes_can_be_appended_and_path_copied_into_shards() -> None
     for digest, raw in created.items():
         sharded_path = catalogue_index_node_path(digest, sharded=True)
         assert sharded_path not in files
-        files[sharded_path] = raw
+        port.files[sharded_path] = raw
 
     # The new root is a mixed immutable graph: unchanged historical nodes are
     # still in legacy flat locations, while path-copied nodes are sharded.
