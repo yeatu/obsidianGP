@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import heapq
 import json
 import re
+from datetime import datetime, timezone
 from functools import lru_cache
 from importlib.resources import files
 from collections.abc import Mapping, Sequence
@@ -85,10 +87,18 @@ def _validate_catalogue_v2(catalogue: Mapping[str, Any]) -> None:
         raise MemoryReadError("v2 catalogue failed strict schema validation") from None
 
 
-def _candidate_created_at(record: Mapping[str, Any]) -> str:
-    """Return the creation-time sort key, placing legacy records without one last."""
+def _candidate_created_at(record: Mapping[str, Any]) -> tuple[bool, datetime]:
+    """Return an absolute UTC creation-time key; legacy records without one sort last."""
     value = record.get("created_at")
-    return value if isinstance(value, str) else ""
+    if not isinstance(value, str):
+        return False, datetime.min.replace(tzinfo=timezone.utc)
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        raise MemoryReadError("record created_at is not a valid ISO 8601 timestamp") from None
+    if parsed.tzinfo is None or parsed.utcoffset() is None:
+        raise MemoryReadError("record created_at must include a timezone")
+    return True, parsed.astimezone(timezone.utc)
 
 
 def _sort_candidates_newest(candidates: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -1691,6 +1701,8 @@ class MemoryReader:
         artifacts_by_id: dict[str, dict[str, Any]] = {}
         ordered: list[dict[str, Any]] = []
         candidates: list[dict[str, Any]] = []
+        newest_heap: list[tuple[tuple[bool, datetime], str, dict[str, Any]]] = []
+        seen_artifact_ids: set[str] = set()
         for digest in reversed(digests):
             record = self._load_object(head, digest)
             if record.get("format") != "sfra.computation-artifact.v1":
@@ -1700,8 +1712,13 @@ class MemoryReader:
                 raise MemoryReadError("computation artifact logical identity is invalid")
             if logical_record_id(record, "artifact_id") != artifact_id:
                 raise MemoryReadError("computation artifact logical identity does not match its content")
-            if artifact_id in artifacts_by_id:
-                raise MemoryReadError("multiple computation artifacts share one logical identity")
+            if has_facet_filter:
+                if artifact_id in artifacts_by_id:
+                    raise MemoryReadError("multiple computation artifacts share one logical identity")
+            else:
+                if artifact_id in seen_artifact_ids:
+                    raise MemoryReadError("multiple computation artifacts share one logical identity")
+                seen_artifact_ids.add(artifact_id)
 
             kind = record.get("artifact_kind")
             source = record.get("source_binding")
@@ -1742,15 +1759,18 @@ class MemoryReader:
             artifact = {"object_sha256": digest, "record": record}
             if not has_facet_filter:
                 if matches_base_filters(record, node_refs, interaction_refs):
-                    candidates.append(artifact)
-                    if len(candidates) >= limit:
-                        break
+                    heap_item = (_candidate_created_at(record), digest, artifact)
+                    if len(newest_heap) < limit:
+                        heapq.heappush(newest_heap, heap_item)
+                    elif heap_item[:2] > newest_heap[0][:2]:
+                        heapq.heapreplace(newest_heap, heap_item)
                 continue
             artifacts_by_id[artifact_id] = artifact
             ordered.append(artifact)
 
         if not has_facet_filter:
-            return candidates
+            newest_heap.sort(key=lambda item: (item[0], item[1]), reverse=True)
+            return [item[2] for item in newest_heap]
 
         assignments_by_artifact: dict[str, list[dict[str, Any]]] = {}
         taxonomy = None
