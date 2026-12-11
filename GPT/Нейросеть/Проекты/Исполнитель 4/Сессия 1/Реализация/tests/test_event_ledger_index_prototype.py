@@ -3559,35 +3559,50 @@ def test_inventory_item_budget_exact_boundary_succeeds_for_taxonomy_snapshots():
 
 def test_inventory_item_budget_fails_before_processing_excess_taxonomy_snapshot():
     port = make_valid_candidate_taxonomy_history()
+    exact_commit = port.head
+    port.path_scan_calls.clear()
 
     with pytest.raises(
         EventLedgerStreamAuditError,
-        match="inventory item budget 2 exceeded during taxonomy snapshots",
+        match="taxonomy snapshot inventory cannot complete under the shared item budget",
     ):
         audit_event_ledger_stream(
             port,
-            port.head,
+            exact_commit,
             page_size=1,
             scan_orphan_taxonomy_snapshots=True,
             max_items_per_invocation=2,
         )
 
+    # The exact referenced snapshot count is known from the event replay, so
+    # the auditor rejects before opening the physical taxonomy directory.
+    assert port.path_scan_calls == []
+
 
 def test_inventory_item_budget_is_shared_across_taxonomy_and_event_record_scans():
     port = make_valid_candidate_taxonomy_history()
+    exact_commit = port.head
+    port.path_scan_calls.clear()
 
     with pytest.raises(
         EventLedgerStreamAuditError,
-        match="inventory item budget 3 exceeded during event records",
+        match="event-record inventory cannot complete under the shared item budget",
     ):
         audit_event_ledger_stream(
             port,
-            port.head,
+            exact_commit,
             page_size=1,
             scan_orphan_taxonomy_snapshots=True,
             scan_orphan_event_records=True,
             max_items_per_invocation=3,
         )
+
+    taxonomy_prefix = f"{MEMORY_ROOT}taxonomy/"
+    assert (exact_commit, taxonomy_prefix) in port.path_scan_calls
+    assert not any(
+        commit == exact_commit and prefix == EVENT_RECORD_PATH_PREFIX
+        for commit, prefix in port.path_scan_calls
+    )
 
 
 def test_inventory_item_budget_stops_event_record_scan_at_the_shared_limit():
@@ -4301,6 +4316,10 @@ def test_streaming_audit_resumes_terminal_event_record_inventory_phase() -> None
         for commit, prefix in port.path_scan_calls
     )
     port.path_scan_calls.clear()
+    # The rejected under-capacity call still replayed the EventLedger before
+    # its terminal inventory preflight. Keep the next invocation's read
+    # measurements isolated from that intentional replay.
+    port.read_calls.clear()
 
     first = audit_event_ledger_stream(port, exact_commit, **common)
     assert first.complete is False
@@ -4388,7 +4407,8 @@ def test_streaming_audit_resumes_terminal_event_record_inventory_phase() -> None
     assert port.path_scan_calls[-1] == (exact_commit, EVENT_RECORD_PATH_PREFIX)
 
 
-def test_terminal_event_cursor_reserves_full_next_batch_after_manifest_replay() -> None:
+
+def test_terminal_event_cursor_reserves_one_item_floor_for_unexpected_suffix() -> None:
     port, _root = make_empty_atomic_ledger_port()
     for number in (1, 2):
         record, chunk_path, chunk_bytes = interaction_chunk_record(number)
@@ -4406,39 +4426,45 @@ def test_terminal_event_cursor_reserves_full_next_batch_after_manifest_replay() 
         for path in port.snapshots[port.head]
         if path.startswith(EVENT_RECORD_PATH_PREFIX)
     )
-    orphan_digests = (
-        "sha256:" + "f" * 64,
-        "sha256:" + "f" * 63 + "e",
-    )
-    orphan_paths = tuple(event_record_path(digest) for digest in orphan_digests)
-    assert max(existing_event_paths) < min(orphan_paths)
-    port.commit_files(
-        {
-            orphan_paths[0]: b"synthetic orphan event record one",
-            orphan_paths[1]: b"synthetic orphan event record two",
-        },
+    orphan_digest = "sha256:" + "f" * 64
+    orphan_path = event_record_path(orphan_digest)
+    assert max(existing_event_paths) < orphan_path
+    exact_commit = port.commit_files(
+        {orphan_path: b"synthetic orphan event record"},
         expected_head=port.head,
-        message="Synthetic phase-resume aggregate-budget regression",
+        message="Synthetic phase-resume one-item reservation regression",
     )
 
-    # Event replay consumes two manifest parts. The first terminal batch
-    # consumes two indexed event-record paths, leaving only one slot in the
-    # aggregate budget. A two-item forward cap cannot be replayed safely:
-    # the next invocation would repeat both manifests and the two-item prefix.
+    # Event replay consumes M=2 manifest parts, and the two indexed physical
+    # EventRecords consume two more items. The remaining expected inventory is
+    # zero, but the one-item reservation floor allows the Auditor to continue
+    # once and identify an unexpected extra path rather than issue an
+    # unsupported cursor or silently accept an unscanned suffix.
+    common = {
+        "page_size": 2,
+        "scan_orphan_event_records": True,
+        "max_work_pages": 1,
+        "max_items_per_invocation": 5,
+        "max_phase_items_per_invocation": 2,
+    }
+    first = audit_event_ledger_stream(port, exact_commit, **common)
+    assert first.complete is False
+    assert first.resume_phase == "orphan_event_records"
+    assert first.verified_phase_items == 2
+    assert first.inventory_items_scanned == 4
+    assert first.next_cursor is not None
+    assert first.orphan_event_record_count is None
+
     with pytest.raises(
         EventLedgerStreamAuditError,
-        match="cannot replay its saved prefix and process the full next forward batch",
+        match="event-record directory contains 1 unindexed orphan file",
     ):
         audit_event_ledger_stream(
             port,
-            port.head,
-            page_size=2,
-            scan_orphan_event_records=True,
-            max_work_pages=1,
-            max_items_per_invocation=5,
-            max_phase_items_per_invocation=2,
+            exact_commit,
+            phase_resume_cursor=first.next_cursor,
+            **common,
         )
-
 
 def test_phase_inventory_cursor_rejects_changed_batch_profile_or_snapshot() -> None:
     port, _root = make_empty_atomic_ledger_port()
@@ -5374,9 +5400,9 @@ def test_assignment_reference_inventory_reserves_only_the_remaining_final_batch(
 
     exact_commit = port.head
     common = {
-        "page_size": 8,
-        "max_pages": 1,
-        "max_work_pages": 1,
+        "page_size": 5,
+        "max_pages": 2,
+        "max_work_pages": 2,
         "scan_orphan_facet_assignment_references": True,
         "max_items_per_invocation": 5,
         "max_phase_items_per_invocation": 2,
@@ -6426,10 +6452,10 @@ def test_assignment_reference_inventory_preflights_replay_plus_full_count() -> N
         audit_event_ledger_stream(
             port,
             exact_commit,
-            page_size=7,
+            page_size=3,
             scan_orphan_facet_assignment_references=True,
-            max_pages=1,
-            max_work_pages=1,
+            max_pages=2,
+            max_work_pages=2,
             max_items_per_invocation=3,
             max_phase_items_per_invocation=2,
         )
