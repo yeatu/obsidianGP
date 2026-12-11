@@ -3147,6 +3147,54 @@ def test_streaming_event_audit_accepts_legacy_cursor_and_upgrades_to_canonical_c
     assert resumed.replayed_page_count == 1
 
 
+def test_event_ledger_runtime_rejects_unintegrated_later_phase_cursor_before_event_reads() -> None:
+    port, _root = make_empty_atomic_ledger_port()
+    append_synthetic_event(port, 1)
+    append_synthetic_event(port, 2)
+
+    profile = AuditProfile.for_event_ledger_stream(
+        page_size=1,
+        scan_orphan_event_records=True,
+    )
+    partial = audit_event_ledger_stream(
+        port,
+        port.head,
+        page_size=1,
+        scan_orphan_event_records=True,
+        max_pages=1,
+    )
+    assert partial.audit_report is not None
+    snapshot = AuditSnapshot(**partial.audit_report["snapshot"])
+    later_phase_cursor = AuditResumeCursor.create(
+        profile,
+        snapshot,
+        event_count=2,
+        phase="orphan_event_records",
+        phase_position=0,
+    )
+    port.read_calls.clear()
+
+    with pytest.raises(
+        EventLedgerStreamAuditError,
+        match="canonical events-phase cursors only",
+    ):
+        audit_event_ledger_stream(
+            port,
+            port.head,
+            page_size=1,
+            scan_orphan_event_records=True,
+            resume_cursor=later_phase_cursor.encode(),
+        )
+
+    # The phase cursor is rejected after exact snapshot preflight but before
+    # any EventLedger event-record replay; later inventory continuation is not
+    # silently treated as implemented by the event-only runtime.
+    assert not any(
+        path.startswith(EVENT_RECORD_PATH_PREFIX)
+        for _commit_sha, path in port.read_calls
+    )
+
+
 def test_streaming_event_audit_forged_later_cursor_position_cannot_skip_prefix() -> None:
     port, _root = make_empty_atomic_ledger_port()
     for number in range(1, 6):
