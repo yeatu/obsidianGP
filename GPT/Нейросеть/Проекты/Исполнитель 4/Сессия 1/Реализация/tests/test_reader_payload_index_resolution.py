@@ -28,6 +28,9 @@ from sfra_memory.payload_chunks import (
     payload_chunk_path,
 )
 from sfra_memory.reader import MemoryReadError, MemoryReader
+from sfra_memory.store import MemoryStore
+
+from test_store import make_v2_fake_port, sample_interaction
 
 
 COMMIT = "a" * 40
@@ -304,3 +307,44 @@ def test_reader_resolves_v2_digest_only_map_to_the_legacy_flat_path() -> None:
 
     assert restored == payload
     assert (COMMIT, flat_path) in port.calls
+
+def test_reader_reclassifies_evicted_v2_snapshot_before_legacy_fallback(monkeypatch):
+    port = make_v2_fake_port()
+    appended = MemoryStore(port).append_record_v2(
+        sample_interaction(),
+        record_kind="interaction_record",
+        event_id="reader-lru-eviction",
+        actor_type="user",
+        actor_id="owner",
+        created_at="2026-12-11T12:00:00Z",
+        target_type="interaction",
+    )
+    commit_sha = appended.commit_sha
+    del port.snapshots[commit_sha][EVENT_LEDGER_HEAD_PATH]
+
+    reader = MemoryReader(port)
+    reader._snapshot(commit_sha, allow_v2=True)
+    for position in range(9):
+        reader._remember_snapshot(
+            f"{position + 10:040x}",
+            {"format": "sfra.memory.catalogue.v1", "generation": 0},
+        )
+    assert commit_sha not in reader._snapshot_meta
+
+    calls = []
+    original_read = port.read_file_streaming
+
+    def tracked_read(exact_sha, object_path):
+        calls.append((exact_sha, object_path))
+        return original_read(exact_sha, object_path)
+
+    monkeypatch.setattr(port, "read_file_streaming", tracked_read)
+
+    with pytest.raises(MemoryReadError, match="EventLedger HEAD is missing"):
+        reader._load_payload_chunk_index(commit_sha)
+
+    assert calls == [
+        (commit_sha, "memory/v1/catalogue/current.json"),
+        (commit_sha, EVENT_LEDGER_HEAD_PATH),
+    ]
+\n
