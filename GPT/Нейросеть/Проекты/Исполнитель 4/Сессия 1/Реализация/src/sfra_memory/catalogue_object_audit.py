@@ -476,7 +476,7 @@ def audit_catalogue_object_files(
                                 f"candidate v2 {family} ordered index count disagrees with its root"
                             )
                         _clear_pair_caches(pairs)
-    
+
                 except CatalogueIndexError as exc:
                     raise CatalogueObjectAuditError(
                         "candidate v2 catalogue B+ index traversal failed"
