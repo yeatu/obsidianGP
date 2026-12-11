@@ -266,6 +266,38 @@ def test_payload_index_cache_can_be_cleared_between_bounded_audit_pages() -> Non
     assert payload_index._payload_chunks.nodes == {}
     assert payload_index._payload_chunks.refs == {}
 
+def test_auditor_rejects_wrong_sized_chunk_before_buffering_later_parts() -> None:
+    port, manifest, _payload, parts, root_bytes = _chunked_payload_fixture(
+        manifest_schemes=(FLAT_SHA256_V1, SHA256_PREFIX_2_V1),
+        index_schemes=(FLAT_SHA256_V1, SHA256_PREFIX_2_V1),
+    )
+    _pair, payload_index = _open_event_ledger_audit_indexes(port, COMMIT, root_bytes)
+    reads: list[str] = []
+
+    def wrong_size_reader(commit_sha: str, path: str) -> bytes | None:
+        reads.append(path)
+        chunk = port.read_file_streaming(commit_sha, path)
+        if path == parts[0].path and chunk is not None:
+            return chunk + b"!"
+        return chunk
+
+    with pytest.raises(
+        EventLedgerStreamAuditError,
+        match="oversized or inconsistent with its declared part size",
+    ):
+        _verify_event_payload_chunks(
+            {"entries": [], "transcript_payload": manifest},
+            record_kind="interaction_record",
+            commit_sha=COMMIT,
+            read_file=wrong_size_reader,
+            payload_index=payload_index,
+        )
+
+    # The first part is rejected before being added to the transcript buffer,
+    # and verification never hydrates the second part.
+    assert reads == [parts[0].path]
+
+
 def test_auditor_verifies_v3_artifact_namespace_and_payload_bytes() -> None:
     payload = b"synthetic computation artifact payload for the v3 Auditor"
     chunks = (payload[:19], payload[19:])
