@@ -1,9 +1,12 @@
 from __future__ import annotations
 
+from collections.abc import Sequence
+
 import pytest
 
 from sfra_memory.payload_chunk_manifest import (
     PAYLOAD_CHUNK_MANIFEST_V2_FORMAT,
+    MAX_PAYLOAD_MANIFEST_PARTS,
     PayloadChunkManifestError,
     PayloadChunkManifestPart,
     build_payload_chunk_manifest_v2,
@@ -461,3 +464,22 @@ def test_manifest_verifier_rejects_forged_duplicate_chunk_references() -> None:
             forged,
             read_part=lambda _part: pytest.fail("duplicate metadata must fail before reading bytes"),
         )
+
+class OversizedManifestParts(Sequence[PayloadChunkManifestPart]):
+    def __len__(self) -> int:
+        return MAX_PAYLOAD_MANIFEST_PARTS + 1
+
+    def __getitem__(self, index):
+        raise AssertionError("builder must reject the count before iterating parts")
+
+
+def test_manifest_v2_builder_rejects_oversized_sequence_before_iteration() -> None:
+    with pytest.raises(PayloadChunkManifestError, match="maximum part-count bound"):
+        build_payload_chunk_manifest_v2(
+            namespace="interactions",
+            media_type=INTERACTION_MEDIA,
+            sha256=digest("ff"),
+            byte_size=1,
+            parts=OversizedManifestParts(),
+        )
+
