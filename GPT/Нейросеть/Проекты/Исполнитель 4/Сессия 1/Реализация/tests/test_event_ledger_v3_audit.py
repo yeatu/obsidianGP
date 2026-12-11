@@ -615,8 +615,13 @@ def test_public_auditor_rejects_duplicate_v3_chunk_at_unindexed_flat_location() 
 
     # An unindexed flat duplicate is classified from its path/map membership.
     # Only the canonical sharded chunk entries are hydrated as blobs.
+    descriptor_paths = {
+        path
+        for path in port.snapshots[duplicate_commit]
+        if path.startswith("memory/v1/ledger/v3/payload-chunk-locations/sha256/")
+    }
     assert flat_path not in port.v3_blob_reads
-    assert set(port.v3_blob_reads) == set(chunks)
+    assert set(port.v3_blob_reads) == descriptor_paths | set(chunks)
 
 def _append_public_v3_chunked_interaction():
     """Persist one synthetic sharded interaction through the public Store API."""
