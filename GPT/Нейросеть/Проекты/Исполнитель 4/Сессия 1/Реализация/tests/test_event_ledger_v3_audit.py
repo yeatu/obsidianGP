@@ -477,10 +477,9 @@ def test_auditor_verifies_v3_artifact_namespace_and_payload_bytes() -> None:
     assert payload_index.schema_version == 3
     assert verified == len(parts)
     assert b"".join(port.files[part.path] for part in parts) == payload
-    assert {path for path, _budget in exact_reads} == (
-        {part.path for part in parts}
-        | set(descriptor_bytes)
-    )
+    assert {path for path, _budget in exact_reads} == {
+        part.path for part in parts
+    }
     assert all(budget is artifact_path_budget for _path, budget in exact_reads)
     expected_exact_paths = {part.path for part in parts} | set(descriptor_bytes)
     # The budget-aware fake delegates to read_file_streaming(), so both
