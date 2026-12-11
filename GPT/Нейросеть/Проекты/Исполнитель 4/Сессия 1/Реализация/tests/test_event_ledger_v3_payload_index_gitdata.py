@@ -9,12 +9,14 @@ import pytest
 
 from sfra_memory.canonical import canonical_json_bytes, content_digest
 from sfra_memory.event_ledger import (
-    EVENT_LEDGER_V3_FORMAT,
     build_event_ledger_indexes,
     event_ledger_node_path,
     payload_chunk_key,
 )
-from sfra_memory.event_ledger_payload_contract import PAYLOAD_CHUNK_LOCATION_VALUE_V1
+from sfra_memory.event_ledger_payload_contract import (
+    EVENT_LEDGER_V3_FORMAT,
+    PAYLOAD_CHUNK_LOCATION_VALUE_V1,
+)
 from sfra_memory.event_ledger_payload_index import (
     EventLedgerPayloadChunkIndex,
     payload_chunk_location_object_path,
