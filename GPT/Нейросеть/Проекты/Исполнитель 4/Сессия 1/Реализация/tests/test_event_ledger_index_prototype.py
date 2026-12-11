@@ -3616,7 +3616,7 @@ def test_streaming_audit_detects_orphan_sharded_payload_chunk_files() -> None:
     with pytest.raises(EventLedgerStreamAuditError, match="1 unindexed orphan"):
         audit_event_ledger_stream(
             port,
-            port.head,
+            exact_commit,
             page_size=1,
             scan_orphan_payload_chunks=True,
         )
@@ -3820,12 +3820,17 @@ def test_streaming_audit_uses_exact_commit_blob_entries_for_chunk_inventory() ->
 
 def test_network_payload_inventory_rejects_path_only_adapter_before_reads() -> None:
     port, _root = make_empty_atomic_ledger_port()
+    exact_commit = port.head
     port.network_backed = True
 
     def unexpected_budgeted_read(_commit_sha, _path, *, tree_get_budget):
         raise AssertionError("network payload capability preflight must run before reads")
 
     port.read_file_streaming_with_budget = unexpected_budgeted_read
+    # The fixture's head property reads the snapshot by path. Keep that
+    # setup observation outside the capability-preflight assertion.
+    port.read_calls.clear()
+    port.path_scan_calls.clear()
 
     with pytest.raises(
         EventLedgerStreamAuditError,
