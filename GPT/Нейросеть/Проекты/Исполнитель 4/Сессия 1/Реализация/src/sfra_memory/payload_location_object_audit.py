@@ -18,6 +18,7 @@ from typing import Any, Callable
 
 from .canonical import canonical_json_bytes, content_digest
 from .catalogue_index import GIT_SHA_RE, SHA256_REF_RE
+from .github_gitdata import MAX_PAYLOAD_LOCATION_DESCRIPTOR_TREE_GETS
 from .event_ledger import payload_chunk_key
 from .event_ledger_payload_index import (
     EventLedgerPayloadChunkIndex,
@@ -247,7 +248,8 @@ def audit_payload_location_descriptor_objects(
     if has_budget_factory:
         try:
             tree_budget = budget_factory(
-                scope="v3 payload map references and descriptor directory inventory"
+                scope="v3 payload map references and descriptor directory inventory",
+                limit=MAX_PAYLOAD_LOCATION_DESCRIPTOR_TREE_GETS,
             )
             tree_budget_context = budget_context_factory(tree_budget)
         except Exception as exc:
@@ -333,9 +335,11 @@ def audit_payload_location_descriptor_objects(
                     if (
                         getattr(entry, "commit_sha", None) != commit_sha
                         or not isinstance(path, str)
+                        or not isinstance(getattr(entry, "blob_sha", None), str)
+                        or not GIT_SHA_RE.fullmatch(entry.blob_sha)
                     ):
                         raise PayloadLocationObjectAuditError(
-                            "descriptor blob entry is not pinned to the audited commit"
+                            "descriptor blob entry is not pinned to the audited commit or has an invalid Git blob SHA"
                         )
                     declared_size = getattr(entry, "size", None)
                     if declared_size is not None and (
