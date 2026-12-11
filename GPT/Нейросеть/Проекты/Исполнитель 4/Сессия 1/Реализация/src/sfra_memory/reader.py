@@ -85,6 +85,24 @@ def _validate_catalogue_v2(catalogue: Mapping[str, Any]) -> None:
         raise MemoryReadError("v2 catalogue failed strict schema validation") from None
 
 
+def _sort_candidates_newest(candidates: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Return record candidates in the same deterministic newest-first order used by combined search.
+
+    Catalogue append order and interaction session order are not necessarily
+    global creation-time order (for example, imported or delayed records).
+    Combined search takes a bounded window from each family before merging, so
+    each family must select its window using the same key as the final merge.
+    """
+    return sorted(
+        candidates,
+        key=lambda item: (
+            item["record"].get("created_at", ""),
+            item["object_sha256"],
+        ),
+        reverse=True,
+    )
+
+
 class MemoryReader:
     """Read immutable memory records from one exact sfra-memory commit."""
 
@@ -1225,6 +1243,7 @@ class MemoryReader:
             taxonomy=taxonomy,
             include_descendants=include_descendants,
         )
+        selected = _sort_candidates_newest(selected)
         return {
             "format": "sfra.knowledge-query-result.v1",
             "memory_branch": MEMORY_BRANCH,
@@ -1342,6 +1361,7 @@ class MemoryReader:
             taxonomy=taxonomy,
             include_descendants=include_descendants,
         )
+        selected = _sort_candidates_newest(selected)
         return {
             "format": "sfra.interaction-query-result.v1",
             "memory_branch": MEMORY_BRANCH,
@@ -1717,14 +1737,12 @@ class MemoryReader:
             if not has_facet_filter:
                 if matches_base_filters(record, node_refs, interaction_refs):
                     candidates.append(artifact)
-                    if len(candidates) >= limit:
-                        break
                 continue
             artifacts_by_id[artifact_id] = artifact
             ordered.append(artifact)
 
         if not has_facet_filter:
-            return candidates
+            return _sort_candidates_newest(candidates)[:limit]
 
         assignments_by_artifact: dict[str, list[dict[str, Any]]] = {}
         taxonomy = None
@@ -1789,7 +1807,7 @@ class MemoryReader:
             except (FacetValidationError, ValueError):
                 raise MemoryReadError("computation artifact facet query is invalid") from None
 
-        return candidates[:limit]
+        return _sort_candidates_newest(candidates)[:limit]
     def query_memory_records(
         self,
         required_facets: tuple[Mapping[str, Any], ...] | list[Mapping[str, Any]] = (),
