@@ -6,6 +6,7 @@ import json
 import pytest
 
 from sfra_memory.canonical import canonical_json_bytes, content_digest, logical_record_id
+from sfra_memory.audit_contract import AuditProfile
 from sfra_memory.catalogue_index import (
     CatalogueIndexError,
     CatalogueIndexReadPort,
@@ -2960,6 +2961,54 @@ def test_streaming_event_audit_rejects_resume_when_replay_exceeds_work_budget() 
             max_pages=1,
             max_work_pages=1,
         )
+
+
+@pytest.mark.parametrize(
+    "scan_options",
+    [
+        {},
+        {"scan_orphan_event_records": True},
+        {"scan_orphan_payload_chunks": True},
+        {"scan_orphan_taxonomy_snapshots": True},
+        {"scan_orphan_facet_assignment_references": True},
+        {"scan_catalogue_objects": True},
+        {
+            "scan_orphan_event_records": True,
+            "scan_orphan_payload_chunks": True,
+            "scan_orphan_taxonomy_snapshots": True,
+            "scan_orphan_facet_assignment_references": True,
+            "scan_catalogue_objects": True,
+        },
+    ],
+)
+def test_streaming_event_audit_cursor_uses_the_canonical_audit_profile(scan_options):
+    port, _root = make_empty_atomic_ledger_port()
+    for number in range(1, 4):
+        append_synthetic_event(port, number)
+
+    profile = AuditProfile.for_event_ledger_stream(
+        page_size=1,
+        max_pages=1,
+        max_work_pages=3,
+        **scan_options,
+    )
+    partial = audit_event_ledger_stream(
+        port,
+        port.head,
+        page_size=1,
+        max_pages=1,
+        max_work_pages=3,
+        **scan_options,
+    )
+
+    assert partial.complete is False
+    assert partial.next_cursor is not None
+    encoded = partial.next_cursor.removeprefix("sfra.memory.audit-cursor.v1:")
+    raw = base64.urlsafe_b64decode(encoded + ("=" * ((4 - len(encoded) % 4) % 4)))
+    cursor = json.loads(raw.decode("utf-8"))
+    assert cursor["audit_profile_sha256"] == profile.sha256
+    assert cursor["auditor_contract"] == profile.auditor_contract
+    assert "catalogue_objects" in profile.required_phases if scan_options.get("scan_catalogue_objects") else "catalogue_objects" not in profile.required_phases
 
 
 def test_streaming_event_audit_cursor_profile_binds_catalogue_object_scan_option() -> None:
