@@ -953,6 +953,7 @@ class MemoryReader:
                     "preferred_label": target["preferred_label"],
                 },
                 "qualifiers": relation["qualifiers"],
+                "facet_assignments": item["facet_assignments"],
             })
         return {
             "format": "sfra.entity-relations-result.v1",
