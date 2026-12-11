@@ -34,18 +34,18 @@ class FakePort:
         return self.files.get(path)
 
 
-def _event_head() -> tuple[bytes, str]:
+def _event_head(event_count: int = EVENT_COUNT) -> tuple[bytes, str]:
     root_bytes = canonical_json_bytes(
         {"format": "sfra.memory.event-ledger-index.v2", "schema_version": 2}
     )
     root_sha = content_digest(root_bytes)
     raw = canonical_json_bytes(
         {
-            "event_count": EVENT_COUNT,
-            "event_id_key": "sha256:" + "2" * 64,
-            "event_sha256": "sha256:" + "3" * 64,
+            "event_count": event_count,
+            "event_id_key": "sha256:" + "2" * 64 if event_count else None,
+            "event_sha256": "sha256:" + "3" * 64 if event_count else None,
             "format": "sfra.memory.event-ledger-head.v2",
-            "previous_event_sha256": "sha256:" + "4" * 64,
+            "previous_event_sha256": "sha256:" + "4" * 64 if event_count else None,
             "root_path": (
                 f"{MEMORY_ROOT}ledger/v2/index-roots/sha256/"
                 f"{root_sha.split(':', 1)[1][:2]}/"
@@ -53,7 +53,7 @@ def _event_head() -> tuple[bytes, str]:
             ),
             "root_sha256": root_sha,
             "schema_version": 2,
-            "sequence": EVENT_COUNT,
+            "sequence": event_count,
         }
     )
     return raw, root_sha
@@ -160,6 +160,42 @@ def _result(profile: AuditProfile, event_root_sha256: str, **overrides):
     }
     values.update(overrides)
     return SimpleNamespace(**values)
+
+
+def test_completed_empty_ledger_preserves_zero_counters() -> None:
+    profile = AuditProfile.for_event_ledger_stream(page_size=16)
+    head_bytes, event_root_sha256 = _event_head(event_count=0)
+    port = FakePort({EVENT_LEDGER_HEAD_PATH: head_bytes})
+    result = _result(
+        profile,
+        event_root_sha256,
+        event_count=0,
+        page_count=0,
+        last_event_sha256=None,
+        verified_event_count=0,
+        payload_chunks_verified=0,
+        taxonomy_snapshots_verified=0,
+        facet_assignment_events_verified=0,
+        facet_assignment_reviews_verified=0,
+        facet_assignment_id_entries_verified=0,
+        facet_assignment_cardinality_groups_verified=0,
+        entity_revisions_verified=0,
+        entities_verified=0,
+        relation_revisions_verified=0,
+        relations_verified=0,
+    )
+
+    report = build_event_ledger_audit_report(port, profile, result)
+
+    assert report["completion_status"] == "complete"
+    assert report["phase_counters"]["events"]["event_count"] == 0
+    assert report["phase_counters"]["events"]["page_count"] == 0
+    assert report["phase_counters"]["index_reconciliation"][
+        "events_reconciled_with_indexes"
+    ] == 0
+    assert report["phase_counters"]["catalogue_taxonomy_reconciliation"][
+        "entities_verified"
+    ] == 0
 
 
 def test_builds_complete_canonical_report_for_exact_event_ledger_snapshot() -> None:
