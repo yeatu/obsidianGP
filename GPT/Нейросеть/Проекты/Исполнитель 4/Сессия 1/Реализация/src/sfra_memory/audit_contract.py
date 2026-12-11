@@ -204,8 +204,12 @@ class AuditSnapshot:
             label="catalogue_family_root_sha256",
             required_when_present=catalogue_descriptor is not None,
         )
-        if catalogue_descriptor is None and any(value is not None for value in catalogue_roots.values()):
-            raise AuditContractError("catalogue family roots cannot be supplied without a descriptor")
+        if catalogue_descriptor is None and any(
+            value is not None for value in catalogue_roots.values()
+        ):
+            raise AuditContractError(
+                "catalogue family roots cannot be supplied without a descriptor"
+            )
 
         lineage_head = _require_digest(
             self.facet_assignment_lineage_head_sha256,
