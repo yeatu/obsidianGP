@@ -4398,9 +4398,24 @@ def test_assignment_reference_inventory_uses_budgeted_blob_entries_without_path_
     exact_commit = port.head
     snapshot = dict(port.snapshots[exact_commit])
     original_read_file = port.read_file
+    original_budgeted_read = port.read_file_streaming_with_budget
+    budgeted_read_budgets: list[GitTreeRequestBudget] = []
     walked_budgets: list[GitTreeRequestBudget] = []
     blob_entry_reads: list[str] = []
     reference_path_reads: list[str] = []
+
+    def read_file_streaming_with_budget(
+        commit_sha: str,
+        path: str,
+        *,
+        tree_get_budget: GitTreeRequestBudget,
+    ) -> bytes | None:
+        budgeted_read_budgets.append(tree_get_budget)
+        return original_budgeted_read(
+            commit_sha,
+            path,
+            tree_get_budget=tree_get_budget,
+        )
 
     def iter_file_entries(
         commit_sha: str,
@@ -4441,6 +4456,7 @@ def test_assignment_reference_inventory_uses_budgeted_blob_entries_without_path_
     # Attach the paired exact-commit blob API to prove the scanner prefers it.
     port.iter_file_entries = iter_file_entries
     port.read_blob_entry = read_blob_entry
+    port.read_file_streaming_with_budget = read_file_streaming_with_budget
     port.read_file = read_file
 
     result = audit_event_ledger_stream(
@@ -4457,7 +4473,11 @@ def test_assignment_reference_inventory_uses_budgeted_blob_entries_without_path_
     assert len(blob_entry_reads) == 2
     assert reference_path_reads == []
     assert len(walked_budgets) == 1
-    assert walked_budgets[0].used == 1
+    assert budgeted_read_budgets
+    # HEAD/root exact reads and the reference directory walk all consume the
+    # same invocation-owned Tree budget, rather than resetting a phase-local cap.
+    assert walked_budgets[0] is budgeted_read_budgets[0]
+    assert walked_budgets[0].used > 1
 
 
 def test_assignment_reference_inventory_rejects_partial_blob_entry_capability_before_walk() -> None:
