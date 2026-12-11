@@ -1386,7 +1386,7 @@ def seed_candidate_taxonomy_catalogue(port: AtomicEventLedgerPort) -> tuple[dict
     files["memory/v1/catalogue/current.json"] = canonical_json_bytes({
         "format": "sfra.memory.catalogue.v2",
         "schema_version": 2,
-        "generation": generation,
+        "generation": 0,
         "branch": MEMORY_BRANCH,
         "root": "memory/v1",
         "taxonomy": {
