@@ -228,7 +228,8 @@ def audit_payload_location_descriptor_objects(
     commit_sha: str,
     payload_index: EventLedgerPayloadChunkIndex,
     *,
-    tree_get_budget: Any | None = None,
+    map_node_tree_get_budget: Any | None = None,
+    directory_tree_get_budget: Any | None = None,
     consume_inventory_item: Callable[[str], None] | None = None,
 ) -> PayloadLocationDescriptorInventory:
     """Reconcile every referenced v3 descriptor with physical objects at one exact commit.
@@ -244,13 +245,13 @@ def audit_payload_location_descriptor_objects(
         raise PayloadLocationObjectAuditError(
             "descriptor inventory requires a v3 payload index pinned to the audited commit"
         )
-    if tree_get_budget is not None:
+    if map_node_tree_get_budget is not None:
         set_tree_budget = getattr(payload_index, "set_tree_get_budget", None)
         if not callable(set_tree_budget):
             raise PayloadLocationObjectAuditError(
                 "v3 payload index cannot account for B+ node Tree GETs in the shared budget"
             )
-        set_tree_budget(tree_get_budget)
+        set_tree_budget(map_node_tree_get_budget)
 
     temporary_directory = tempfile.TemporaryDirectory(prefix="sfra-v3-location-audit-")
     database_path = f"{temporary_directory.name}/location-references.sqlite3"
@@ -281,6 +282,8 @@ def audit_payload_location_descriptor_objects(
 
         reference_count = 0
         for map_key, descriptor_sha in payload_index.iter_location_references():
+            if consume_inventory_item is not None:
+                consume_inventory_item("payload location descriptor references")
             if (
                 not isinstance(map_key, str)
                 or not SHA256_REF_RE.fullmatch(map_key)
