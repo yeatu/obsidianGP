@@ -73,7 +73,9 @@ def profile_with(*phases: str, max_items: int = 100) -> AuditProfile:
         required_phases=("events", "index_reconciliation", *phases),
         page_size=10,
         max_items_per_invocation=max_items,
-        max_new_inventory_items_per_invocation=min(1_000, max_items),
+        max_new_inventory_items_per_invocation=(
+            min(1_000, max_items - 1) if max_items > 1 else None
+        ),
     )
 
 
@@ -606,6 +608,43 @@ def test_decode_rejects_deeply_nested_json_within_size_limit() -> None:
             expected_snapshot=snapshot,
             expected_event_count=2,
         )
+
+
+def test_later_phase_cursor_requires_total_budget_to_exceed_forward_allowance() -> None:
+    snapshot = make_snapshot()
+    exhausted_profile = AuditProfile(
+        required_phases=("events", "index_reconciliation", "orphan_event_records"),
+        page_size=10,
+        max_items_per_invocation=100,
+        max_new_inventory_items_per_invocation=100,
+    )
+
+    with pytest.raises(
+        AuditResumeCursorError,
+        match="max_items_per_invocation to exceed",
+    ):
+        AuditResumeCursor.create(
+            exhausted_profile,
+            snapshot,
+            event_count=25,
+            phase="orphan_event_records",
+            phase_position=0,
+        )
+
+    progress_profile = AuditProfile(
+        required_phases=("events", "index_reconciliation", "orphan_event_records"),
+        page_size=10,
+        max_items_per_invocation=100,
+        max_new_inventory_items_per_invocation=99,
+    )
+    cursor = AuditResumeCursor.create(
+        progress_profile,
+        snapshot,
+        event_count=25,
+        phase="orphan_event_records",
+        phase_position=0,
+    )
+    assert cursor.phase == "orphan_event_records"
 
 
 def test_later_phase_cursor_requires_an_explicit_inventory_forward_budget() -> None:
