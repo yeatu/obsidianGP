@@ -63,6 +63,11 @@ from .facet_assignment_lineage import (
     validate_facet_assignment_lineage_head,
 )
 from .github_gitdata import MEMORY_ROOT
+from .payload_chunk_manifest import (
+    PayloadChunkManifestError,
+    parse_payload_chunk_manifest,
+    verify_payload_chunk_manifest,
+)
 from .catalogue_index import (
     CatalogueIndexError,
     CatalogueIndexReadPort,
@@ -1261,109 +1266,193 @@ def _verify_event_payload_chunks(
     record_kind: str,
     commit_sha: str,
     read_file,
-    verify_chunk: Callable[[str, str], None] | None = None,
+    payload_index: Any,
 ) -> int:
-    """Verify one record's chunk manifest with bounded per-record memory."""
+    """Verify versioned chunk manifests against the exact v2/v3 payload map.
+
+    The map is authoritative for the physical location. Manifest paths and
+    schemes are claims that must match the descriptor resolved from the same
+    immutable commit before the chunk bytes are read.
+    """
     if record_kind == "interaction_record":
         manifest_key = "transcript_payload"
         expected_media_type = "application/vnd.sfra.interaction-entries+json"
+        namespace = "interactions"
         if manifest_key not in record:
             if not isinstance(record.get("entries"), list):
                 raise EventLedgerStreamAuditError("inline interaction entries are invalid")
             return 0
-        manifest = record.get(manifest_key)
+        manifest_value = record.get(manifest_key)
         if record.get("entries") != []:
-            raise EventLedgerStreamAuditError("chunked interaction also contains inline transcript entries")
+            raise EventLedgerStreamAuditError(
+                "chunked interaction also contains inline transcript entries"
+            )
     elif record_kind == "computation_artifact":
         manifest_key = "payload"
         expected_media_type = None
-        manifest = record.get(manifest_key)
-        if not isinstance(manifest, Mapping):
-            raise EventLedgerStreamAuditError("computation artifact payload manifest is missing")
+        namespace = "artifacts"
+        manifest_value = record.get(manifest_key)
+        if not isinstance(manifest_value, Mapping):
+            raise EventLedgerStreamAuditError(
+                "computation artifact payload manifest is missing"
+            )
     else:
         return 0
 
-    if not isinstance(manifest, Mapping):
-        raise EventLedgerStreamAuditError("payload manifest is invalid")
-    if set(manifest) != {"media_type", "sha256", "byte_size", "parts"}:
-        raise EventLedgerStreamAuditError("payload manifest fields are malformed")
-    media_type = manifest.get("media_type")
-    total_size = manifest.get("byte_size")
-    total_digest = manifest.get("sha256")
-    parts = manifest.get("parts")
-    if (
-        not isinstance(media_type, str)
-        or not media_type
-        or (expected_media_type is not None and media_type != expected_media_type)
-        or type(total_size) is not int
-        or not 1 <= total_size <= MAX_EVENT_PAYLOAD_BYTES
-        or not isinstance(total_digest, str)
-        or not SHA256_REF_RE.fullmatch(total_digest)
-        or not isinstance(parts, list)
-        or not parts
-        or len(parts) > MAX_EVENT_PAYLOAD_PARTS
-    ):
-        raise EventLedgerStreamAuditError("payload manifest is invalid or outside configured bounds")
+    try:
+        manifest = parse_payload_chunk_manifest(
+            manifest_value,
+            namespace=namespace,
+            expected_media_type=expected_media_type,
+            max_total_bytes=MAX_EVENT_PAYLOAD_BYTES,
+            max_part_bytes=MAX_EVENT_PAYLOAD_CHUNK_BYTES,
+            max_parts=MAX_EVENT_PAYLOAD_PARTS,
+        )
+    except PayloadChunkManifestError as exc:
+        raise EventLedgerStreamAuditError(
+            f"payload manifest is invalid or outside configured bounds: {exc}"
+        ) from exc
 
-    if record_kind == "interaction_record":
-        namespace = "interactions"
-    else:
-        namespace = "artifacts"
-    expected_prefix = f"memory/v1/{namespace}/chunks/"
-    running_hash = hashlib.sha256()
     transcript_bytes = bytearray() if record_kind == "interaction_record" else None
-    observed_total = 0
-    verified_parts = 0
-    for part in parts:
-        if not isinstance(part, Mapping) or set(part) != {"path", "sha256", "byte_size"}:
-            raise EventLedgerStreamAuditError("payload chunk descriptor is invalid")
-        digest = part.get("sha256")
-        path = part.get("path")
-        byte_size = part.get("byte_size")
-        if not isinstance(digest, str) or not SHA256_REF_RE.fullmatch(digest):
-            raise EventLedgerStreamAuditError("payload chunk digest is invalid")
-        expected_path = expected_prefix + digest.split(":", 1)[1] + ".bin"
-        if (
-            path != expected_path
-            or type(byte_size) is not int
-            or not 1 <= byte_size <= MAX_EVENT_PAYLOAD_CHUNK_BYTES
-        ):
-            raise EventLedgerStreamAuditError("payload chunk path or size is invalid")
-        if verify_chunk is not None:
-            verify_chunk(namespace, digest)
-        chunk = read_file(commit_sha, expected_path)
-        if (
-            chunk is None
-            or len(chunk) != byte_size
-            or content_digest(chunk) != digest
-        ):
-            raise EventLedgerStreamAuditError("payload chunk integrity verification failed")
-        observed_total += len(chunk)
-        if observed_total > total_size or observed_total > MAX_EVENT_PAYLOAD_BYTES:
-            raise EventLedgerStreamAuditError("payload chunk total exceeds its declared bound")
-        running_hash.update(chunk)
-        if transcript_bytes is not None:
-            transcript_bytes.extend(chunk)
-        verified_parts += 1
 
-    if (
-        observed_total != total_size
-        or f"sha256:{running_hash.hexdigest()}" != total_digest
-    ):
-        raise EventLedgerStreamAuditError("complete payload digest or size verification failed")
+    def read_indexed_part(part) -> bytes | None:
+        try:
+            location = payload_index.resolve(namespace, part.sha256)
+        except ValueError as exc:
+            raise EventLedgerStreamAuditError(
+                f"payload chunk location index or descriptor is invalid: {exc}"
+            ) from exc
+        if location is None:
+            raise EventLedgerStreamAuditError(
+                "payload chunk is absent from the exact EventLedger payload index"
+            )
+        if (
+            location.namespace != namespace
+            or location.sha256 != part.sha256
+            or location.path != part.path
+            or location.path_scheme != part.path_scheme
+        ):
+            raise EventLedgerStreamAuditError(
+                "payload manifest path or scheme disagrees with its exact EventLedger location"
+            )
+        chunk = read_file(commit_sha, location.path)
+        if transcript_bytes is not None and isinstance(chunk, bytes):
+            transcript_bytes.extend(chunk)
+        return chunk
+
+    try:
+        verification = verify_payload_chunk_manifest(
+            manifest,
+            read_part=read_indexed_part,
+        )
+    except EventLedgerStreamAuditError:
+        raise
+    except PayloadChunkManifestError as exc:
+        raise EventLedgerStreamAuditError(
+            f"payload chunk integrity verification failed: {exc}"
+        ) from exc
 
     if transcript_bytes is not None:
+        raw_transcript = bytes(transcript_bytes)
         try:
-            entries = json.loads(bytes(transcript_bytes).decode("utf-8", errors="strict"))
+            entries = json.loads(raw_transcript.decode("utf-8", errors="strict"))
         except (UnicodeDecodeError, json.JSONDecodeError):
-            raise EventLedgerStreamAuditError("chunked interaction transcript is not valid UTF-8 JSON") from None
+            raise EventLedgerStreamAuditError(
+                "chunked interaction transcript is not valid UTF-8 JSON"
+            ) from None
         if (
             not isinstance(entries, list)
             or any(not isinstance(item, dict) for item in entries)
-            or canonical_json_bytes(entries) != bytes(transcript_bytes)
+            or canonical_json_bytes(entries) != raw_transcript
         ):
-            raise EventLedgerStreamAuditError("chunked interaction transcript is not a canonical array of entry objects")
-    return verified_parts
+            raise EventLedgerStreamAuditError(
+                "chunked interaction transcript is not a canonical array of entry objects"
+            )
+    return verification.verified_parts
+
+
+def _open_event_ledger_audit_indexes(
+    port: Any,
+    commit_sha: str,
+    root_bytes: bytes,
+):
+    """Open event indexes plus the version-aware payload map at one exact commit."""
+    from .event_ledger_payload_contract import (
+        EVENT_LEDGER_V2_FORMAT,
+        parse_payload_chunk_root_value_contract,
+    )
+    from .event_ledger_payload_index import (
+        EventLedgerPayloadChunkIndex,
+        EventLedgerPayloadIndexError,
+    )
+
+    try:
+        contract = parse_payload_chunk_root_value_contract(root_bytes)
+        if contract.schema_version == 2:
+            pair = EventLedgerIndexPair.from_root_descriptor(
+                port,
+                commit_sha,
+                root_bytes,
+            )
+            payload_index = EventLedgerPayloadChunkIndex(
+                port,
+                commit_sha,
+                2,
+                pair.payload_chunks,
+            )
+            return pair, payload_index
+
+        payload_index = EventLedgerPayloadChunkIndex.from_root_descriptor(
+            port,
+            commit_sha,
+            root_bytes,
+        )
+        root = _strict_json_object(root_bytes, "EventLedger v3 root descriptor")
+        legacy_view = dict(root)
+        # The first v3 contract changes only the fourth-root value semantics.
+        # Event ID/order/digest roots and their immutable B+ node format are
+        # unchanged, so open those through the strict v2 pair parser while the
+        # separate payload index retains the explicit v3 descriptor semantics.
+        legacy_view["format"] = EVENT_LEDGER_V2_FORMAT
+        legacy_view["schema_version"] = 2
+        legacy_view.pop("payload_chunk_value", None)
+        pair = EventLedgerIndexPair.from_root_descriptor(
+            port,
+            commit_sha,
+            canonical_json_bytes(legacy_view),
+        )
+        # Cursor and snapshot identity must bind to the persisted v3 root, not
+        # the temporary v2 compatibility view used to open the other roots.
+        pair.root_sha = content_digest(root_bytes)
+        return pair, payload_index
+    except EventLedgerStreamAuditError:
+        raise
+    except (
+        CatalogueIndexError,
+        EventLedgerIndexError,
+        EventLedgerPayloadIndexError,
+        UnicodeDecodeError,
+        json.JSONDecodeError,
+        RecursionError,
+        TypeError,
+        ValueError,
+    ) as exc:
+        raise EventLedgerStreamAuditError(
+            f"event-ledger root or payload map cannot be opened at the exact commit: {exc}"
+        ) from exc
+
+
+def _validate_payload_inventory_mode(
+    payload_index: Any,
+    *,
+    scan_orphan_payload_chunks: bool,
+) -> None:
+    """Reject incomplete v3 physical reconciliation until its bounded scanner exists."""
+    if scan_orphan_payload_chunks and getattr(payload_index, "schema_version", None) == 3:
+        raise EventLedgerStreamAuditError(
+            "v3 payload location directory reconciliation is not available in this audit pass; "
+            "refusing to run the v2 flat-only orphan scan"
+        )
 
 
 
@@ -1535,18 +1624,36 @@ def audit_event_ledger_stream(
     if content_digest(root_bytes) != head["root_sha256"]:
         raise EventLedgerStreamAuditError("candidate v2 event-ledger root digest does not match HEAD")
 
-    try:
-        pair = EventLedgerIndexPair.from_root_descriptor(port, commit_sha, root_bytes)
-    except EventLedgerIndexError as exc:
-        raise EventLedgerStreamAuditError(f"event-ledger root cannot be opened: {exc}") from exc
+    pair, payload_index = _open_event_ledger_audit_indexes(
+        port,
+        commit_sha,
+        root_bytes,
+    )
     if pair.event_count != event_count:
         raise EventLedgerStreamAuditError("event-ledger HEAD count disagrees with its event index roots")
+    _validate_payload_inventory_mode(
+        payload_index,
+        scan_orphan_payload_chunks=scan_orphan_payload_chunks,
+    )
 
-    # A root descriptor is tiny. All tree nodes must be fetched lazily from this
-    # exact commit, not retained from index construction or root validation.
-    for tree in (pair.ordered, pair.event_ids, pair.event_digests, pair.payload_chunks):
-        tree.nodes.clear()
-        tree.refs.clear()
+    # Keep both the event-index trees and the version-aware fourth-root cache
+    # bounded. For v2 they share the same tree; for v3 the payload map is a
+    # separate tree over the unchanged immutable B+ node namespace.
+    audit_trees = (
+        pair.ordered,
+        pair.event_ids,
+        pair.event_digests,
+        pair.payload_chunks,
+        payload_index._payload_chunks,
+    )
+
+    def clear_audit_index_caches() -> None:
+        for tree in audit_trees:
+            tree.nodes.clear()
+            tree.refs.clear()
+        payload_index.clear_cache()
+
+    clear_audit_index_caches()
 
     resume_position = 0
     if resume_cursor is not None:
@@ -2239,20 +2346,12 @@ def audit_event_ledger_stream(
                             f"Entity Registry record failed identity/bounds validation: {exc}"
                         ) from exc
 
-                def verify_chunk_reference(namespace: str, digest: str) -> None:
-                    try:
-                        pair.verify_payload_chunk(namespace, digest)
-                    except EventLedgerIndexError as exc:
-                        raise EventLedgerStreamAuditError(
-                            f"payload chunk reference index membership failed: {exc}"
-                        ) from exc
-
                 payload_chunks_verified += _verify_event_payload_chunks(
                     payload_record,
                     record_kind=record_kind,
                     commit_sha=commit_sha,
                     read_file=read_exact_file,
-                    verify_chunk=verify_chunk_reference,
+                    payload_index=payload_index,
                 )
 
                 if record_kind == "computation_artifact":
@@ -2441,9 +2540,7 @@ def audit_event_ledger_stream(
         next_cursor = page.get("next_cursor")
         # Drop all lazily fetched tree nodes before the next page. The cursor
         # itself is pinned to the exact commit/root and does not depend on cache.
-        for tree in (pair.ordered, pair.event_ids, pair.event_digests, pair.payload_chunks):
-            tree.nodes.clear()
-            tree.refs.clear()
+        clear_audit_index_caches()
 
         advance_limit_reached = max_pages is not None and new_pages_this_call >= max_pages
         work_limit_reached = max_work_pages is not None and page_count >= max_work_pages
@@ -2877,9 +2974,7 @@ def audit_event_ledger_stream(
                 else:
                     indexed_event_file_count += 1
                 if event_record_file_count % page_size == 0:
-                    for tree in (pair.ordered, pair.event_ids, pair.event_digests, pair.payload_chunks):
-                        tree.nodes.clear()
-                        tree.refs.clear()
+                    clear_audit_index_caches()
         except EventLedgerStreamAuditError:
             raise
         except Exception as exc:
@@ -2935,9 +3030,7 @@ def audit_event_ledger_stream(
                     else:
                         indexed_payload_chunk_file_count += 1
                     if payload_chunk_file_count % page_size == 0:
-                        for tree in (pair.ordered, pair.event_ids, pair.event_digests, pair.payload_chunks):
-                            tree.nodes.clear()
-                            tree.refs.clear()
+                        clear_audit_index_caches()
         except EventLedgerStreamAuditError:
             raise
         except Exception as exc:

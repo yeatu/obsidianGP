@@ -188,6 +188,11 @@ class EventLedgerPayloadChunkIndex:
                 raise
             raise EventLedgerPayloadIndexError(f"payload-chunk root cannot be opened: {exc}") from exc
 
+    def clear_cache(self) -> None:
+        """Drop lazy B+ node/reference caches after one bounded audit page."""
+        self._payload_chunks.nodes.clear()
+        self._payload_chunks.refs.clear()
+
     def resolve(self, namespace: str, digest: str) -> ResolvedPayloadChunkLocation | None:
         """Resolve a namespace-qualified chunk digest to one exact canonical path."""
         try:
