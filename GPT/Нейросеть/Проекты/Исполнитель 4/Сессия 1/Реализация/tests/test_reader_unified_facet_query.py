@@ -3,6 +3,7 @@ from __future__ import annotations
 import pytest
 
 from sfra_memory.canonical import canonical_json_bytes, content_digest, logical_record_id
+from sfra_memory import reader as reader_module
 from sfra_memory.reader import MemoryReadError, MemoryReader
 
 
@@ -276,3 +277,87 @@ def test_query_memory_rejects_duplicate_or_empty_families():
         reader.query_memory_records([INTERACTION_FACET], families=())
     with pytest.raises(ValueError, match="families"):
         reader.query_memory_records([INTERACTION_FACET], families=("knowledge", "knowledge"))
+
+def _interaction_item(created_at, marker):
+    return {
+        "object_sha256": "sha256:" + marker * 64,
+        "record": {
+            "interaction_id": "sha256:" + marker * 64,
+            "created_at": created_at,
+            "session_id": "session-" + marker,
+            "sequence": 1,
+            "state": "open",
+        },
+        "facet_assignments": [],
+    }
+
+
+def test_family_queries_select_newest_created_records_before_applying_limit(monkeypatch):
+    reader = MemoryReader(InteractionFacetPort())
+    taxonomy = _taxonomy()
+    knowledge_items = [
+        _knowledge_item("2026-12-09T12:00:03Z", "a"),
+        _knowledge_item("2026-12-09T12:00:01Z", "b"),
+        _knowledge_item("2026-12-09T12:00:02Z", "c"),
+    ]
+    interaction_items = [
+        _interaction_item("2026-12-09T12:00:03Z", "d"),
+        _interaction_item("2026-12-09T12:00:01Z", "e"),
+        _interaction_item("2026-12-09T12:00:02Z", "f"),
+    ]
+
+    monkeypatch.setattr(reader, "_load_current_taxonomy", lambda head, catalogue: taxonomy)
+    monkeypatch.setattr(reader, "list_knowledge_records", lambda **kwargs: knowledge_items)
+    monkeypatch.setattr(reader, "list_interactions", lambda **kwargs: interaction_items)
+    monkeypatch.setattr(
+        reader_module,
+        "filter_candidates_by_facets",
+        lambda candidates, *args, **kwargs: list(candidates),
+    )
+
+    knowledge = reader.query_knowledge_records(limit=2)
+    interactions = reader.query_interactions(limit=2)
+
+    assert [item["object_sha256"][-1] for item in knowledge["results"]] == ["a", "c"]
+    assert [item["object_sha256"][-1] for item in interactions["results"]] == ["d", "f"]
+
+
+def test_artifact_query_scans_bounded_family_before_selecting_newest_window(monkeypatch):
+    reader = MemoryReader(InteractionFacetPort())
+    artifacts = []
+    artifacts_by_digest = {}
+    for marker, created_at in (
+        ("a", "2026-12-09T12:00:03Z"),
+        ("b", "2026-12-09T12:00:01Z"),
+        ("c", "2026-12-09T12:00:02Z"),
+    ):
+        record = {
+            "format": "sfra.computation-artifact.v1",
+            "artifact_kind": "b1_context_pack",
+            "created_at": created_at,
+            "source_binding": {
+                "repository": "yeatu/obsidianGP",
+                "branch": "main",
+                "scope": "synthetic",
+                "commit_sha": "a" * 40,
+            },
+            "producer": {"component": "synthetic-test", "version": "1"},
+            "node_refs": [],
+            "interaction_refs": [],
+        }
+        record["artifact_id"] = logical_record_id(record, "artifact_id")
+        digest = content_digest(canonical_json_bytes(record))
+        artifacts.append(digest)
+        artifacts_by_digest[digest] = record
+
+    # Deliberately make catalogue append order differ from creation-time order.
+    reader._snapshot = lambda commit_sha=None: (
+        HEAD,
+        {"computation_artifacts": [artifacts[0], artifacts[1], artifacts[2]], "facet_assignments": []},
+    )
+    reader._load_object = lambda head, digest: artifacts_by_digest[digest]
+
+    result = reader.query_artifacts(limit=2)
+
+    assert [item["object_sha256"] for item in result] == [artifacts[0], artifacts[2]]
+
