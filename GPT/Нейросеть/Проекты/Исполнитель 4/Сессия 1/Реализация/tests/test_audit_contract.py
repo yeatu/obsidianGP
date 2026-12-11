@@ -707,6 +707,7 @@ def test_serializer_rejects_missing_snapshot_root_or_unknown_report_extension() 
 def test_v3_payload_map_bound_fits_complete_manifest_descriptor_chunk_inventory() -> None:
     from sfra_memory.audit_contract import (
         MAX_AUDIT_ITEMS_PER_INVOCATION,
+        MAX_EVENT_LEDGER_V3_MANIFEST_PART_REFERENCES,
         MAX_EVENT_LEDGER_V3_PAYLOAD_MAP_REFERENCES,
     )
 
