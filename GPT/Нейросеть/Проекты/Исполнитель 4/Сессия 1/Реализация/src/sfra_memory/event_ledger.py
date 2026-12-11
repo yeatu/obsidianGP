@@ -1696,6 +1696,18 @@ def audit_event_ledger_stream(
         raise EventLedgerStreamAuditError(
             "network-backed EventLedger auditing requires read_file_streaming_with_budget()"
         )
+    if network_backed and scan_orphan_payload_chunks:
+        # Validate physical inventory capabilities before even the bootstrap
+        # HEAD/root reads. A path-only walk would otherwise discover too late
+        # that it cannot meter/hydrate immutable Git blob entries safely.
+        if not (
+            callable(getattr(port, "iter_file_entries", None))
+            and callable(getattr(port, "read_blob_entry", None))
+        ):
+            raise EventLedgerStreamAuditError(
+                "network-backed payload inventory requires iter_file_entries() "
+                "and read_blob_entry() together"
+            )
 
     def read_bootstrap_file(pinned_commit: str, path: str) -> bytes | None:
         if callable(budgeted_exact_read):
