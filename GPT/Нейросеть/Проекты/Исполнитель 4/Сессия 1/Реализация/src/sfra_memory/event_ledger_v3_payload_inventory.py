@@ -12,7 +12,7 @@ from dataclasses import dataclass
 import re
 import sqlite3
 import tempfile
-from typing import Any, Callable
+from typing import Any, Callable, Mapping
 
 from .canonical import content_digest
 from .github_gitdata import (
