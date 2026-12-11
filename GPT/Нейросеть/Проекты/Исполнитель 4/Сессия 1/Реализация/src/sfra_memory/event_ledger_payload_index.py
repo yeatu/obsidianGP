@@ -33,6 +33,7 @@ from .event_ledger_payload_contract import (
     PayloadChunkRootContractError,
     parse_payload_chunk_root_value_contract,
 )
+from .github_gitdata import GitDataError
 from .payload_chunk_location_objects import (
     PAYLOAD_CHUNK_LOCATION_OBJECT_PATH_PREFIX,
     PayloadChunkLocationObjectError,
@@ -202,6 +203,7 @@ class EventLedgerPayloadChunkIndex:
         except (
             CatalogueIndexError,
             EventLedgerIndexError,
+            GitDataError,
             PayloadChunkRootContractError,
             UnicodeDecodeError,
             json.JSONDecodeError,
@@ -275,7 +277,7 @@ class EventLedgerPayloadChunkIndex:
         try:
             key = payload_chunk_key(namespace, digest)
             value = self._payload_chunks.get(key)
-        except (CatalogueIndexError, EventLedgerIndexError, ValueError) as exc:
+        except (CatalogueIndexError, EventLedgerIndexError, GitDataError, ValueError) as exc:
             raise EventLedgerPayloadIndexError(f"payload-chunk index lookup is invalid: {exc}") from exc
         if value is None:
             return None
@@ -314,18 +316,28 @@ class EventLedgerPayloadChunkIndex:
                 raise EventLedgerPayloadIndexError(
                     "bounded v3 descriptor reads require read_file_streaming_with_budget()"
                 )
-            raw = bounded_read(
-                self.commit_sha,
-                descriptor_path,
-                tree_get_budget=active_budget,
-            )
+            try:
+                raw = bounded_read(
+                    self.commit_sha,
+                    descriptor_path,
+                    tree_get_budget=active_budget,
+                )
+            except GitDataError as exc:
+                raise EventLedgerPayloadIndexError(
+                    f"bounded v3 descriptor read failed: {exc}"
+                ) from exc
         else:
             exact_read = getattr(self._port, "read_file_streaming", None)
             if not callable(exact_read):
                 exact_read = getattr(self._port, "read_file", None)
             if not callable(exact_read):
                 raise EventLedgerPayloadIndexError("Git-data port has no exact-path file reader")
-            raw = exact_read(self.commit_sha, descriptor_path)
+            try:
+                raw = exact_read(self.commit_sha, descriptor_path)
+            except GitDataError as exc:
+                raise EventLedgerPayloadIndexError(
+                    f"exact-commit v3 descriptor read failed: {exc}"
+                ) from exc
         try:
             location_object = parse_payload_chunk_location_object(
                 raw,
