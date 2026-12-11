@@ -1371,14 +1371,19 @@ def test_public_v3_payload_resume_fails_closed_on_orphan_in_unscanned_suffix():
     from sfra_memory.event_ledger import audit_event_ledger_stream
 
     port, _record, chunks, appended = _append_public_v3_chunked_interaction()
-    exact_commit = appended.commit_sha
     orphan_bytes = b"orphan v3 physical artifact chunk after the saved inventory prefix"
     orphan_path = payload_chunk_path(
         "artifacts",
         content_digest(orphan_bytes),
         FLAT_SHA256_V1,
     )
-    port.snapshots[exact_commit][orphan_path] = orphan_bytes
+    # Publish the orphan in a distinct immutable tree; cursor binding must
+    # never observe changed bytes behind the Store commit SHA.
+    exact_commit = port.commit_files(
+        {orphan_path: orphan_bytes},
+        expected_head=appended.commit_sha,
+        message="Synthetic immutable v3 snapshot with an orphan payload chunk",
+    )
     common = {
         "page_size": 1,
         "scan_orphan_payload_chunks": True,
