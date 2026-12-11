@@ -203,9 +203,9 @@ def test_snapshot_requires_complete_catalogue_and_lineage_root_sets() -> None:
     with pytest.raises(AuditContractError, match="without a descriptor"):
         make_snapshot(
             catalogue_family_root_sha256={
-                "knowledge": D1,
-                "interactions": None,
-                "assignments": None,
+                "knowledge_records": D1,
+                "interaction_records": None,
+                "facet_assignments": None,
                 "computation_artifacts": None,
             }
         )
@@ -250,15 +250,15 @@ def test_snapshot_copies_and_freezes_caller_owned_root_maps() -> None:
         facet_assignment_lineage_root_sha256=lineage_roots,
     )
 
-    catalogue_roots["knowledge"] = D2
-    lineage_roots["sequence"] = D3
+    catalogue_roots["knowledge_records"] = D2
+    lineage_roots["assignment_event_sequence"] = D3
 
-    assert snapshot.catalogue_family_root_sha256["knowledge"] == D1
-    assert snapshot.facet_assignment_lineage_root_sha256["sequence"] == D2
+    assert snapshot.catalogue_family_root_sha256["knowledge_records"] == D1
+    assert snapshot.facet_assignment_lineage_root_sha256["assignment_event_sequence"] == D2
     with pytest.raises(TypeError):
-        snapshot.catalogue_family_root_sha256["knowledge"] = D2
+        snapshot.catalogue_family_root_sha256["knowledge_records"] = D2
     with pytest.raises(TypeError):
-        snapshot.facet_assignment_lineage_root_sha256["sequence"] = D3
+        snapshot.facet_assignment_lineage_root_sha256["assignment_event_sequence"] = D3
 
 
 def test_partial_report_does_not_treat_incomplete_or_unrequested_phases_as_empty() -> None:
@@ -420,9 +420,9 @@ def test_complete_report_distinguishes_zero_findings_from_unrequested_scan() -> 
     # This profile did not request event-record scanning. None is not zero.
     assert report["phase_counters"]["orphan_event_records"] is None
     assert report["snapshot"]["catalogue_descriptor_sha256"] == D3
-    assert report["snapshot"]["catalogue_family_root_sha256"]["knowledge"] == D1
+    assert report["snapshot"]["catalogue_family_root_sha256"]["knowledge_records"] == D1
     assert report["snapshot"]["facet_assignment_lineage_head_sha256"] == D2
-    assert report["snapshot"]["facet_assignment_lineage_root_sha256"]["sequence"] == D2
+    assert report["snapshot"]["facet_assignment_lineage_root_sha256"]["assignment_event_sequence"] == D2
 
 
 @pytest.mark.parametrize(
