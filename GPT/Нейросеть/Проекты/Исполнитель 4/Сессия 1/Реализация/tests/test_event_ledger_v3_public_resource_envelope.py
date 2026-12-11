@@ -185,15 +185,21 @@ def _build_public_v3_snapshot(chunk_count: int) -> tuple[str, dict[str, bytes]]:
     final_commit: str | None = None
 
     for event_number in range(event_count):
-        record = sample_interaction(
-            content=(
-                f"synthetic resource-envelope payload fragment {event_number:06d} "
-                + ("x" * 48)
-            )
-        )
+        record = sample_interaction()
         record["session_id"] = f"resource-session-{event_number:06d}"
         record["sequence"] = event_number + 1
-        record["entries"][0]["entry_id"] = f"resource-turn-{event_number:06d}"
+        template = record["entries"][0]
+        record["entries"] = [
+            {
+                **template,
+                "entry_id": f"resource-turn-{event_number:06d}-{part_number:06d}",
+                "content": (
+                    f"synthetic resource-envelope event {event_number:06d} "
+                    f"fragment {part_number:06d} " + ("x" * 48)
+                ),
+            }
+            for part_number in range(parts_per_event)
+        ]
         payload = canonical_json_bytes(record["entries"])
         chunks = tuple(
             payload[(len(payload) * index) // parts_per_event:
