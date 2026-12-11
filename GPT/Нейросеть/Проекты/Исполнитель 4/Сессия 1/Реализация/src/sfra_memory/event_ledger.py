@@ -32,6 +32,7 @@ from .audit_contract import (
     AuditContractError,
     AuditProfile,
     AuditSnapshot,
+    MAX_AUDIT_ITEMS_PER_INVOCATION,
     build_audit_report,
     validate_audit_report,
 )
@@ -1378,6 +1379,7 @@ def audit_event_ledger_stream(
     resume_cursor: str | None = None,
     max_pages: int | None = None,
     max_work_pages: int | None = None,
+    max_items_per_invocation: int = MAX_AUDIT_ITEMS_PER_INVOCATION,
 ) -> EventLedgerStreamAuditResult:
     """Audit every indexed event at one exact commit without materializing the ledger.
 
@@ -1389,8 +1391,9 @@ def audit_event_ledger_stream(
     Tree-node caches are cleared after every page so memory use does not grow
     with ledger length. max_pages limits forward event pages after replay;
     max_work_pages limits all event pages read in this invocation, including
-    the replayed prefix. Neither setting bounds the later directory orphan scans,
-    which run only during finalization. Mode A cursors carry only a phase position
+    the replayed prefix. max_items_per_invocation is one shared ceiling across
+    all requested terminal directory/object inventory scans in this invocation.
+    Mode A cursors carry only a phase position
     and exact snapshot/profile bindings. Every resume replays the prefix from
     sequence zero; cursor contents never authorize skipping earlier events.
 
@@ -1431,6 +1434,7 @@ def audit_event_ledger_stream(
             page_size=page_size,
             max_pages=max_pages,
             max_work_pages=max_work_pages,
+            max_items_per_invocation=max_items_per_invocation,
             scan_orphan_event_records=scan_orphan_event_records,
             scan_orphan_payload_chunks=scan_orphan_payload_chunks,
             scan_orphan_taxonomy_snapshots=scan_orphan_taxonomy_snapshots,
@@ -1440,6 +1444,22 @@ def audit_event_ledger_stream(
     except AuditContractError as exc:
         raise EventLedgerStreamAuditError(f"invalid event-ledger audit profile: {exc}") from exc
     audit_profile_sha256 = audit_profile.sha256
+
+    inventory_items_consumed = 0
+    inventory_item_limit = audit_profile.max_items_per_invocation
+
+    def consume_inventory_item(
+        phase: str,
+        *,
+        error_type: type[Exception] = EventLedgerStreamAuditError,
+    ) -> None:
+        nonlocal inventory_items_consumed
+        if inventory_items_consumed >= inventory_item_limit:
+            raise error_type(
+                "shared max_items_per_invocation limit "
+                f"{inventory_item_limit} exceeded before processing {phase} inventory item"
+            )
+        inventory_items_consumed += 1
 
     read_exact_file = getattr(port, "read_file_streaming", None)
     if not callable(read_exact_file):
@@ -2725,6 +2745,7 @@ def audit_event_ledger_stream(
         prefix = f"{MEMORY_ROOT}taxonomy/"
         try:
             for path in iter_paths(commit_sha, prefix):
+                consume_inventory_item("orphan taxonomy snapshots")
                 if not isinstance(path, str) or not path.startswith(prefix):
                     raise EventLedgerStreamAuditError(
                         "taxonomy path iterator returned a path outside its prefix"
@@ -2766,6 +2787,7 @@ def audit_event_ledger_stream(
                 commit_sha,
                 FACET_ASSIGNMENT_LINEAGE_REF_PATH_PREFIX,
             ):
+                consume_inventory_item("facet-assignment reference files")
                 if (
                     not isinstance(reference_path, str)
                     or not reference_path.startswith(FACET_ASSIGNMENT_LINEAGE_REF_PATH_PREFIX)
@@ -2835,6 +2857,7 @@ def audit_event_ledger_stream(
         indexed_event_file_count = 0
         try:
             for path in iter_paths(commit_sha, EVENT_RECORD_PATH_PREFIX):
+                consume_inventory_item("orphan event-record files")
                 if not isinstance(path, str) or not path.startswith(EVENT_RECORD_PATH_PREFIX):
                     raise EventLedgerStreamAuditError("event-record path iterator returned a path outside its prefix")
                 filename = path[len(EVENT_RECORD_PATH_PREFIX):]
@@ -2880,6 +2903,7 @@ def audit_event_ledger_stream(
             for namespace in ("interactions", "artifacts"):
                 prefix = f"memory/v1/{namespace}/chunks/"
                 for path in iter_paths(commit_sha, prefix):
+                    consume_inventory_item("orphan payload-chunk files")
                     if not isinstance(path, str) or not path.startswith(prefix):
                         raise EventLedgerStreamAuditError(
                             "payload chunk path iterator returned a path outside its namespace"
@@ -2937,10 +2961,17 @@ def audit_event_ledger_stream(
                 audit_catalogue_object_files,
             )
 
+            def consume_catalogue_object() -> None:
+                consume_inventory_item(
+                    "catalogue object files",
+                    error_type=CatalogueObjectAuditError,
+                )
+
             catalogue_object_summary = audit_catalogue_object_files(
                 port,
                 commit_sha,
                 page_size=page_size,
+                before_object=consume_catalogue_object,
             )
         except CatalogueObjectAuditError as exc:
             raise EventLedgerStreamAuditError(
