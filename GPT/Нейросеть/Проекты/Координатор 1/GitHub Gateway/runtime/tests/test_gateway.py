@@ -97,6 +97,91 @@ class GatewayTests(unittest.IsolatedAsyncioTestCase):
                         owner_total_timeout=invalid,
                     )
 
+    async def test_all_service_timing_values_reject_nonfinite_nonpositive_and_bool(self):
+        timing_fields = (
+            "lease_ttl",
+            "heartbeat_interval",
+            "upstream_timeout",
+            "wait_timeout",
+            "poll_interval",
+            "backoff_base_seconds",
+            "backoff_cap_seconds",
+            "owner_total_timeout",
+            "secondary_backoff_base_seconds",
+            "secondary_backoff_cap_seconds",
+            "terminal_workflow_ttl_seconds",
+        )
+        invalid_values = (
+            float("nan"),
+            float("inf"),
+            float("-inf"),
+            True,
+            False,
+            0,
+            -1,
+        )
+        for field in timing_fields:
+            for invalid in invalid_values:
+                with self.subTest(field=field, value=invalid):
+                    with self.assertRaisesRegex(ValueError, "finite positive"):
+                        GatewayService(
+                            self.store,
+                            self.transport,
+                            allowed_repositories={"yeatu/obsidianGP"},
+                            **{field: invalid},
+                        )
+
+    async def test_ttl_policy_rejects_nonfinite_nonpositive_and_bool_values(self):
+        invalid_values = (
+            float("nan"),
+            float("inf"),
+            float("-inf"),
+            True,
+            False,
+            0,
+            -1,
+        )
+        for invalid in invalid_values:
+            with self.subTest(value=invalid):
+                with self.assertRaisesRegex(ValueError, "finite positive"):
+                    GatewayService(
+                        self.store,
+                        self.transport,
+                        allowed_repositories={"yeatu/obsidianGP"},
+                        ttl_policy={"repository": invalid},
+                    )
+
+    async def test_max_upstream_attempts_requires_an_integer_not_a_boolean(self):
+        for invalid in (True, False, 1.5, 0, 4):
+            with self.subTest(value=invalid):
+                with self.assertRaisesRegex(ValueError, "integer between 1 and 3"):
+                    GatewayService(
+                        self.store,
+                        self.transport,
+                        allowed_repositories={"yeatu/obsidianGP"},
+                        max_upstream_attempts=invalid,
+                    )
+
+    async def test_service_timing_relations_are_preserved_after_normalization(self):
+        invalid_kwargs = (
+            {"lease_ttl": 1.0, "heartbeat_interval": 1.0},
+            {"backoff_base_seconds": 1.0, "backoff_cap_seconds": 0.5},
+            {"secondary_backoff_base_seconds": 59.0},
+            {
+                "secondary_backoff_base_seconds": 120.0,
+                "secondary_backoff_cap_seconds": 60.0,
+            },
+        )
+        for kwargs in invalid_kwargs:
+            with self.subTest(kwargs=kwargs):
+                with self.assertRaises(ValueError):
+                    GatewayService(
+                        self.store,
+                        self.transport,
+                        allowed_repositories={"yeatu/obsidianGP"},
+                        **kwargs,
+                    )
+
     async def test_twenty_concurrent_misses_issue_one_upstream_get(self):
         self.transport.delay = 0.06
         results = await asyncio.gather(*(self.call() for _ in range(20)))
