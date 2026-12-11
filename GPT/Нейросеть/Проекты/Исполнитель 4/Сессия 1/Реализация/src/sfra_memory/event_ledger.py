@@ -1481,6 +1481,59 @@ def audit_event_ledger_stream(
         tree.nodes.clear()
         tree.refs.clear()
 
+    resume_position = 0
+    if resume_cursor is not None:
+        cursor = _decode_event_ledger_audit_cursor(resume_cursor)
+        cursor_fields = {
+            "format",
+            "schema_version",
+            "repository",
+            "memory_commit_sha",
+            "event_head_sha256",
+            "event_root_sha256",
+            "event_count",
+            "auditor_contract",
+            "audit_profile_sha256",
+            "page_size",
+            "phase",
+            "phase_position",
+            "checkpoint_mode",
+        }
+        if set(cursor) != cursor_fields:
+            raise EventLedgerStreamAuditError("audit cursor has unknown or missing fields")
+        if (
+            cursor.get("format") != _AUDIT_CURSOR_FORMAT
+            or type(cursor.get("schema_version")) is not int
+            or cursor["schema_version"] != 1
+            or cursor.get("repository") != _AUDIT_CURSOR_REPOSITORY
+            or cursor.get("memory_commit_sha") != commit_sha
+            or cursor.get("event_head_sha256") != content_digest(head_bytes)
+            or cursor.get("event_root_sha256") != head["root_sha256"]
+            or type(cursor.get("event_count")) is not int
+            or cursor["event_count"] != event_count
+            or cursor.get("auditor_contract") != _AUDIT_CURSOR_CONTRACT
+            or cursor.get("audit_profile_sha256") != audit_profile_sha256
+            or type(cursor.get("page_size")) is not int
+            or cursor["page_size"] != page_size
+            or cursor.get("phase") != "events"
+            or cursor.get("checkpoint_mode") != "replay"
+        ):
+            raise EventLedgerStreamAuditError(
+                "audit cursor is stale or belongs to another snapshot, profile or auditor contract"
+            )
+        resume_position = cursor.get("phase_position")
+        if (
+            type(resume_position) is not int
+            or not 1 <= resume_position < event_count
+            or resume_position % page_size != 0
+        ):
+            raise EventLedgerStreamAuditError("audit cursor phase position is invalid or not a page boundary")
+        replay_pages_required = resume_position // page_size
+        if max_work_pages is not None and max_work_pages <= replay_pages_required:
+            raise EventLedgerStreamAuditError(
+                "audit work budget cannot replay the saved prefix and verify one new page"
+            )
+
     lineage: FacetAssignmentLineageIndex | None = None
     lineage_head: dict[str, Any] | None = None
     lineage_head_bytes = read_exact_file(commit_sha, FACET_ASSIGNMENT_LINEAGE_HEAD_PATH)
@@ -1536,8 +1589,12 @@ def audit_event_ledger_stream(
                 f"facet-assignment lineage HEAD/root validation failed: {exc}"
             ) from exc
 
+    # Resume always restarts at the first event. resume_position is only an
+    # untrusted replay boundary used to count repeated work, never a skip point.
     next_cursor: str | None = pair.cursor(0) if event_count else None
     expected_sequence = 1
+    new_pages_this_call = 0
+    replayed_page_count = 0
     previous_event_sha: str | None = None
     last_event_sha: str | None = None
     last_event_id_key: str | None = None
@@ -1776,6 +1833,16 @@ def audit_event_ledger_stream(
         if not isinstance(items, list) or not items or len(items) > page_size:
             raise EventLedgerStreamAuditError("event-ledger page is empty or exceeds its bound")
         page_count += 1
+        page_start = items[0][0]
+        page_end = items[-1][0]
+        if page_end <= resume_position:
+            replayed_page_count += 1
+        elif page_start > resume_position:
+            new_pages_this_call += 1
+        else:
+            raise EventLedgerStreamAuditError(
+                "audit cursor phase position splits an event page"
+            )
 
         for sequence, event_sha in items:
             if sequence != expected_sequence:
@@ -2186,6 +2253,51 @@ def audit_event_ledger_stream(
         for tree in (pair.ordered, pair.event_ids, pair.event_digests, pair.payload_chunks):
             tree.nodes.clear()
             tree.refs.clear()
+
+        advance_limit_reached = max_pages is not None and new_pages_this_call >= max_pages
+        work_limit_reached = max_work_pages is not None and page_count >= max_work_pages
+        if next_cursor is not None and (advance_limit_reached or work_limit_reached):
+            if new_pages_this_call == 0:
+                raise EventLedgerStreamAuditError(
+                    "audit work budget ended before it could advance beyond the replayed prefix"
+                )
+            cursor_payload = {
+                "format": _AUDIT_CURSOR_FORMAT,
+                "schema_version": 1,
+                "repository": _AUDIT_CURSOR_REPOSITORY,
+                "memory_commit_sha": commit_sha,
+                "event_head_sha256": content_digest(head_bytes),
+                "event_root_sha256": head["root_sha256"],
+                "event_count": event_count,
+                "auditor_contract": _AUDIT_CURSOR_CONTRACT,
+                "audit_profile_sha256": audit_profile_sha256,
+                "page_size": page_size,
+                "phase": "events",
+                "phase_position": expected_sequence - 1,
+                "checkpoint_mode": "replay",
+            }
+            encoded_cursor = _encode_event_ledger_audit_cursor(cursor_payload)
+            return EventLedgerStreamAuditResult(
+                commit_sha=commit_sha,
+                root_sha256=head["root_sha256"],
+                event_count=event_count,
+                page_count=page_count,
+                last_event_sha256=last_event_sha,
+                payload_chunks_verified=payload_chunks_verified,
+                taxonomy_snapshots_verified=taxonomy_snapshots_verified,
+                facet_assignment_events_verified=facet_assignment_events_verified,
+                facet_assignment_reviews_verified=facet_assignment_reviews_verified,
+                facet_assignment_id_entries_verified=facet_assignment_id_entries_verified,
+                facet_assignment_cardinality_groups_verified=facet_assignment_cardinality_groups_verified,
+                entity_revisions_verified=entity_revisions_verified,
+                entities_verified=entities_verified,
+                relation_revisions_verified=relation_revisions_verified,
+                relations_verified=relations_verified,
+                complete=False,
+                verified_event_count=expected_sequence - 1,
+                next_cursor=encoded_cursor,
+                replayed_page_count=replayed_page_count,
+            )
 
     if expected_sequence != event_count + 1:
         raise EventLedgerStreamAuditError("event-ledger stream ended before the declared event count")
@@ -2668,6 +2780,10 @@ def audit_event_ledger_stream(
         facet_assignment_cardinality_groups_verified=facet_assignment_cardinality_groups_verified,
         facet_assignment_reference_file_count=facet_assignment_reference_file_count,
         orphan_facet_assignment_reference_count=orphan_facet_assignment_reference_count,
+        complete=True,
+        verified_event_count=event_count,
+        next_cursor=None,
+        replayed_page_count=replayed_page_count,
     )
 
 
