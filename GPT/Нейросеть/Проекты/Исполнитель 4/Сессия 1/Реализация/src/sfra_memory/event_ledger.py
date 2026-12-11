@@ -63,6 +63,11 @@ from .facet_assignment_lineage import (
     validate_facet_assignment_lineage_head,
 )
 from .github_gitdata import MEMORY_ROOT
+from .payload_chunks import (
+    MAX_FILES_PER_PREFIX_SHARD,
+    PayloadChunkPathError,
+    parse_payload_chunk_inventory_path,
+)
 from .catalogue_index import (
     CatalogueIndexError,
     CatalogueIndexReadPort,
@@ -1395,16 +1400,15 @@ def audit_event_ledger_stream(
     the replayed prefix. max_items_per_invocation is a shared ceiling across all
     requested terminal directory/object inventory scans; it counts each enumerated
     file once before content hydration and is bound into the canonical profile and
-    resume cursor. Mode A cursors carry only a phase position
+    resume cursor. Payload chunk inventory accepts canonical legacy flat paths and
+    two-hex sharded paths, enforces the 20,000-file shard bound, and prefers exact
+    Git blob-entry reads when the port exposes them. Mode A cursors carry only a phase position
     and exact snapshot/profile bindings. Every resume replays the prefix from
     sequence zero; cursor contents never authorize skipping earlier events.
 
-    Set the orphan-scan flags when the port provides exact-commit path
-    enumeration. Payload-chunk scans prefer the paired iter_file_entries() /
-    read_blob_entry() API so each immutable Git blob is hydrated by SHA without
-    repeating its path walk; older synthetic ports may use iter_paths() plus
-    exact-path reads. Each scan performs bounded point lookups. Taxonomy
-    proposal/activation snapshots are replayed in event
+    Set the orphan-scan flags when the port provides iter_paths(commit_sha,
+    prefix). Each scan streams its namespace and performs bounded point
+    lookups. Taxonomy proposal/activation snapshots are replayed in event
     order against the initial taxonomy and final catalogue pointer. Facet
     assignment proposals, review transitions, cardinality-one constraints and
     all four companion-index roots are reconciled without a process-wide
@@ -2902,14 +2906,12 @@ def audit_event_ledger_stream(
     if scan_orphan_payload_chunks:
         iter_file_entries = getattr(port, "iter_file_entries", None)
         read_blob_entry = getattr(port, "read_blob_entry", None)
-        if callable(iter_file_entries) != callable(read_blob_entry):
-            raise EventLedgerStreamAuditError(
-                "orphan payload-chunk scan requires a complete exact-commit blob-entry streaming interface"
-            )
+        use_blob_entries = callable(iter_file_entries) and callable(read_blob_entry)
         iter_paths = getattr(port, "iter_paths", None)
-        if not callable(iter_file_entries) and not callable(iter_paths):
+        if not use_blob_entries and not callable(iter_paths):
             raise EventLedgerStreamAuditError(
-                "orphan payload-chunk scan requires exact-commit file-entry or path enumeration"
+                "orphan payload-chunk scan requires exact-commit iter_file_entries()/read_blob_entry() "
+                "or iter_paths() support"
             )
         payload_chunk_file_count = 0
         orphan_payload_chunk_file_count = 0
@@ -2917,58 +2919,74 @@ def audit_event_ledger_stream(
         try:
             for namespace in ("interactions", "artifacts"):
                 prefix = f"memory/v1/{namespace}/chunks/"
+                # Fixed counters enforce the 256-way physical layout bound without
+                # retaining a corpus-sized set of paths or digests.
+                shard_counts = [0] * 256
                 inventory = (
                     iter_file_entries(commit_sha, prefix)
-                    if callable(iter_file_entries)
+                    if use_blob_entries
                     else iter_paths(commit_sha, prefix)
                 )
                 for item in inventory:
-                    entry = item if callable(iter_file_entries) else None
-                    path = getattr(entry, "path", None) if entry is not None else item
-                    if not isinstance(path, str) or not path.startswith(prefix):
-                        raise EventLedgerStreamAuditError(
-                            "payload chunk path iterator returned a path outside its namespace"
-                        )
-                    entry_size = None
-                    if entry is not None:
-                        entry_commit_sha = getattr(entry, "commit_sha", None)
-                        entry_size = getattr(entry, "size", None)
-                        if entry_commit_sha != commit_sha:
-                            raise EventLedgerStreamAuditError(
-                                "payload chunk blob entry is not bound to the audited exact commit"
-                            )
-                        if entry_size is not None and (
-                            type(entry_size) is not int
-                            or entry_size < 0
-                            or entry_size > MAX_EVENT_PAYLOAD_CHUNK_BYTES
+                    if use_blob_entries:
+                        entry = item
+                        path = getattr(entry, "path", None)
+                        if (
+                            getattr(entry, "commit_sha", None) != commit_sha
+                            or not isinstance(path, str)
                         ):
                             raise EventLedgerStreamAuditError(
-                                "payload chunk blob entry has an invalid or oversized declared size"
+                                "payload chunk blob-entry descriptor is not pinned to the audited commit"
                             )
-                    filename = path[len(prefix):]
-                    if not re.fullmatch(r"[0-9a-f]{64}\.bin", filename):
-                        raise EventLedgerStreamAuditError(
-                            "payload chunk directory contains a non-content-addressed filename"
+                        declared_size = getattr(entry, "size", None)
+                        if declared_size is not None and (
+                            type(declared_size) is not int
+                            or not 1 <= declared_size <= MAX_EVENT_PAYLOAD_CHUNK_BYTES
+                        ):
+                            raise EventLedgerStreamAuditError(
+                                "payload chunk blob-entry size is invalid or oversized"
+                            )
+                    else:
+                        entry = None
+                        path = item
+                        declared_size = None
+                    try:
+                        digest, _path_scheme, shard_index = parse_payload_chunk_inventory_path(
+                            path,
+                            namespace=namespace,
                         )
+                    except PayloadChunkPathError as exc:
+                        raise EventLedgerStreamAuditError(
+                            f"payload chunk directory contains a non-canonical physical path: {exc}"
+                        ) from exc
+
+                    if shard_index is not None:
+                        shard_counts[shard_index] += 1
+                        if shard_counts[shard_index] > MAX_FILES_PER_PREFIX_SHARD:
+                            raise EventLedgerStreamAuditError(
+                                "payload chunk prefix shard exceeds its configured "
+                                f"{MAX_FILES_PER_PREFIX_SHARD}-file limit"
+                            )
+
                     consume_inventory_item("payload chunks")
-                    digest = "sha256:" + filename[:-4]
                     payload_chunk_file_count += 1
                     chunk = (
                         read_blob_entry(entry)
-                        if entry is not None
+                        if use_blob_entries
                         else read_exact_file(commit_sha, path)
                     )
                     if (
                         not isinstance(chunk, bytes)
                         or not 1 <= len(chunk) <= MAX_EVENT_PAYLOAD_CHUNK_BYTES
+                        or (
+                            use_blob_entries
+                            and declared_size is not None
+                            and len(chunk) != declared_size
+                        )
                         or content_digest(chunk) != digest
                     ):
                         raise EventLedgerStreamAuditError(
                             "payload chunk file is missing, oversized or corrupt"
-                        )
-                    if entry is not None and entry_size is not None and len(chunk) != entry_size:
-                        raise EventLedgerStreamAuditError(
-                            "payload chunk blob size differs from its exact-commit tree entry"
                         )
                     if pair.payload_chunks.get(payload_chunk_key(namespace, digest)) != digest:
                         orphan_payload_chunk_file_count += 1

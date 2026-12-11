@@ -11,6 +11,7 @@ from sfra_memory.payload_chunks import (
     PayloadChunkPathError,
     build_payload_chunk_location_value,
     count_payload_chunk_shards,
+    parse_payload_chunk_inventory_path,
     parse_payload_chunk_location_value,
     payload_chunk_path,
     validate_payload_chunk_path,
@@ -243,4 +244,43 @@ def test_payload_chunk_location_rejects_isolated_unicode_surrogates(codepoint: i
             namespace="interactions",
             digest=digest,
         )
+
+@pytest.mark.parametrize(
+    ("namespace", "digest", "scheme", "shard_index"),
+    [
+        ("interactions", "sha256:" + "0" * 64, FLAT_SHA256_V1, None),
+        ("artifacts", "sha256:" + "a4" + "b" * 62, SHA256_PREFIX_2_V1, 0xA4),
+    ],
+)
+def test_payload_chunk_inventory_path_parser_supports_flat_and_sharded_locations(
+    namespace: str,
+    digest: str,
+    scheme: str,
+    shard_index: int | None,
+) -> None:
+    path = payload_chunk_path(namespace, digest, scheme)
+
+    assert parse_payload_chunk_inventory_path(
+        path,
+        namespace=namespace,
+    ) == (digest, scheme, shard_index)
+
+
+@pytest.mark.parametrize(
+    ("path", "namespace"),
+    [
+        ("memory/v1/interactions/chunks/sha256/AB/" + "c" * 62 + ".bin", "interactions"),
+        ("memory/v1/interactions/chunks/sha256/ab/" + "C" * 62 + ".bin", "interactions"),
+        ("memory/v1/interactions/chunks/sha256/ab/" + "c" * 61 + ".bin", "interactions"),
+        ("memory/v1/interactions/chunks/sha256/ab/" + "c" * 62 + ".json", "interactions"),
+        ("memory/v1/artifacts/chunks/" + "a" * 64 + ".bin", "interactions"),
+        ("memory/v1/interactions/chunks/sha256/ab/../" + "c" * 62 + ".bin", "interactions"),
+    ],
+)
+def test_payload_chunk_inventory_path_parser_rejects_noncanonical_paths(
+    path: str,
+    namespace: str,
+) -> None:
+    with pytest.raises(PayloadChunkPathError):
+        parse_payload_chunk_inventory_path(path, namespace=namespace)
 

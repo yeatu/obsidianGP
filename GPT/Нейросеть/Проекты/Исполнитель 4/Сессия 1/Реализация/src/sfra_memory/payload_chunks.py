@@ -24,6 +24,7 @@ SHARD_COUNT = 256
 
 _SHA256_REF_RE = re.compile(r"^sha256:([0-9a-f]{64})$")
 _SHARDED_RELATIVE_PATH_RE = re.compile(r"^([0-9a-f]{2})/([0-9a-f]{62})[.]bin$")
+_FLAT_RELATIVE_PATH_RE = re.compile(r"^([0-9a-f]{64})[.]bin$")
 
 
 class PayloadChunkPathError(ValueError):
@@ -70,6 +71,50 @@ def validate_payload_chunk_path(
     if not isinstance(path, str) or path != expected:
         raise PayloadChunkPathError("payload chunk path is not canonical for its namespace/digest/scheme")
     return expected
+
+def parse_payload_chunk_inventory_path(
+    path: str,
+    *,
+    namespace: str,
+) -> tuple[str, str, int | None]:
+    """Parse one canonical physical chunk path from a streamed namespace inventory.
+
+    Returns the content digest, explicit path scheme and (for sharded paths)
+    the fixed 0-255 shard index. Flat legacy paths have no shard index.
+    """
+    _validate_namespace(namespace)
+    prefix = f"memory/v1/{namespace}/chunks/"
+    if not isinstance(path, str) or not path.startswith(prefix):
+        raise PayloadChunkPathError("payload chunk inventory path is outside its namespace")
+
+    relative = path[len(prefix):]
+    flat_match = _FLAT_RELATIVE_PATH_RE.fullmatch(relative)
+    if flat_match is not None:
+        digest = "sha256:" + flat_match.group(1)
+        validate_payload_chunk_path(
+            path,
+            namespace=namespace,
+            digest=digest,
+            path_scheme=FLAT_SHA256_V1,
+        )
+        return digest, FLAT_SHA256_V1, None
+
+    if relative.startswith("sha256/"):
+        sharded_match = _SHARDED_RELATIVE_PATH_RE.fullmatch(relative[len("sha256/"):])
+        if sharded_match is not None:
+            shard_hex, suffix = sharded_match.groups()
+            digest = "sha256:" + shard_hex + suffix
+            validate_payload_chunk_path(
+                path,
+                namespace=namespace,
+                digest=digest,
+                path_scheme=SHA256_PREFIX_2_V1,
+            )
+            return digest, SHA256_PREFIX_2_V1, int(shard_hex, 16)
+
+    raise PayloadChunkPathError(
+        "payload chunk inventory path is not canonical flat or sha256-prefix-2-v1"
+    )
 
 
 @dataclass(frozen=True)
