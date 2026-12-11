@@ -25,6 +25,8 @@ from sfra_memory.event_ledger_payload_index import (
 from sfra_memory.github_gitdata import (
     GitDataError,
     GitHubGitDataPort,
+    MAX_PAYLOAD_CHUNK_NAMESPACE_TREE_GETS,
+    MAX_PAYLOAD_LOCATION_DESCRIPTOR_TREE_GETS,
     MAX_V3_PAYLOAD_PATH_TREE_GETS,
     _TreeGetBudget,
 )
@@ -462,6 +464,49 @@ def test_two_maximal_namespace_walks_share_budget_and_count_retries(monkeypatch)
     assert not any("/git/blobs/" in route for method, route, _ in fake.calls)
 
 
+def test_descriptor_inventory_walk_budget_covers_all_256_shards(monkeypatch) -> None:
+    files: dict[str, bytes] = {}
+    for shard in range(256):
+        descriptor_sha = "sha256:" + f"{shard:02x}" + "d" * 62
+        path = payload_chunk_location_object_path(descriptor_sha)
+        files[path] = f"descriptor:{shard}".encode("ascii")
+
+    fake = ExactCommitGitHub(files)
+    import sfra_memory.github_gitdata as gitdata_module
+
+    monkeypatch.setattr(gitdata_module, "urlopen", fake.urlopen)
+    port = GitHubGitDataPort(REPOSITORY, "synthetic-token", timeout=1.0)
+    descriptor_budget = _TreeGetBudget(
+        limit=MAX_PAYLOAD_LOCATION_DESCRIPTOR_TREE_GETS,
+        purpose="synthetic all-shards descriptor inventory",
+    )
+
+    entries = list(
+        port.iter_file_entries_with_budget(
+            COMMIT_SHA,
+            "memory/v1/ledger/v3/payload-chunk-locations/sha256/",
+            tree_get_budget=descriptor_budget,
+        )
+    )
+
+    tree_gets = [
+        route
+        for method, route, _query in fake.calls
+        if method == "GET" and "/git/trees/" in route
+    ]
+    assert len(entries) == 256
+    assert {entry.path for entry in entries} == set(files)
+    assert all(entry.commit_sha == COMMIT_SHA for entry in entries)
+    assert descriptor_budget.used == len(tree_gets) == 263
+    assert descriptor_budget.used == MAX_PAYLOAD_LOCATION_DESCRIPTOR_TREE_GETS
+    assert MAX_V3_PAYLOAD_PATH_TREE_GETS == (
+        MAX_V3_DESCRIPTOR_OBJECT_TREE_GETS
+        + 4 * MAX_PAYLOAD_CHUNK_NAMESPACE_TREE_GETS
+    )
+    assert MAX_V3_PAYLOAD_PATH_TREE_GETS == 1_311
+    assert not any("/git/blobs/" in route for method, route, _ in fake.calls)
+
+
 def test_multinode_v3_payload_map_reads_obey_their_separate_tree_get_budget(
     monkeypatch,
 ) -> None:
@@ -469,7 +514,7 @@ def test_multinode_v3_payload_map_reads_obey_their_separate_tree_get_budget(
         [],
         payload_chunks=[],
         leaf_capacity=2,
-        fanout=128,
+        fanout=2,
     )
     files: dict[str, bytes] = {}
     for index in range(32):
