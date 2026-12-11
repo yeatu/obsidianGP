@@ -6892,3 +6892,61 @@ def test_v2_payload_inventory_preflights_replayed_occurrences_plus_unique_refs()
     assert interaction_path in read_paths
     assert interaction_path_two in read_paths
     assert artifact_path in read_paths
+
+
+
+def test_v2_store_chunked_transcript_auditor_inventory_and_reader_share_exact_commit() -> None:
+    from sfra_memory.reader import MemoryReader
+    from sfra_memory.store import MemoryStore
+    from test_store import make_v2_fake_port, sample_interaction
+
+    port = make_v2_fake_port()
+    store = MemoryStore(port)
+
+    # Cross the 240 KiB inline threshold so Store must persist an immutable
+    # transcript chunk, its manifest, the v2 EventLedger and catalogue root.
+    record = sample_interaction(content="synthetic transcript " + ("x" * 250_000))
+    expected_entries = record["entries"]
+    appended = store.append_interaction_record_v2(
+        record,
+        event_id="auditor-reader-exact-commit-chunked-transcript",
+        actor_type="user",
+        actor_id="synthetic-test",
+        created_at=record["created_at"],
+    )
+    exact_commit = appended.commit_sha
+
+    # Reconcile all requested terminal inventories against the same immutable
+    # Store commit: EventRecord files, physical V2 payload chunks and all four
+    # catalogue-object membership roots.
+    report = audit_event_ledger_stream(
+        port,
+        exact_commit,
+        page_size=1,
+        scan_orphan_event_records=True,
+        scan_orphan_payload_chunks=True,
+        scan_catalogue_objects=True,
+        max_pages=2,
+        max_work_pages=2,
+        max_items_per_invocation=100,
+    )
+
+    assert report.complete is True
+    assert report.commit_sha == exact_commit
+    assert report.event_count == 1
+    assert report.event_record_file_count == 1
+    assert report.orphan_event_record_count == 0
+    assert report.payload_chunk_file_count == 1
+    assert report.orphan_payload_chunk_file_count == 0
+    phase_counts = report.audit_report["phase_counters"]
+    assert phase_counts["catalogue_objects"]["object_file_count"] == 1
+    assert phase_counts["catalogue_objects"]["interaction_records"] == 1
+    assert phase_counts["orphan_event_records"]["file_count"] == 1
+    assert phase_counts["orphan_payload_chunks"]["file_count"] == 1
+
+    # Reader restores the complete transcript from the very same exact SHA.
+    restored_entries = MemoryReader(port).load_interaction_transcript(
+        appended.object_sha256,
+        commit_sha=exact_commit,
+    )
+    assert restored_entries == expected_entries
