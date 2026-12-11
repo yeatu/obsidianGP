@@ -3725,17 +3725,26 @@ def test_streaming_audit_uses_exact_commit_blob_entries_for_chunk_inventory() ->
             self.blob_entry_scans = []
             self.blob_entry_reads = []
             self.blob_entry_tree_budgets = []
+            self.directory_child_budgets = []
             self.exact_read_tree_budgets = []
             self.exact_read_calls = []
 
         def read_file_streaming_with_budget(self, commit_sha, path, *, tree_get_budget):
             self.exact_read_tree_budgets.append(tree_get_budget)
             self.exact_read_calls.append((commit_sha, path, tree_get_budget))
+            tree_get_budget.consume()
             return self.read_file(commit_sha, path)
 
         def iter_file_entries(self, commit_sha, prefix, *, tree_get_budget=None):
             self.blob_entry_scans.append((commit_sha, prefix))
-            self.blob_entry_tree_budgets.append(tree_get_budget)
+            self.blob_entry_tree_budgets.append((prefix, tree_get_budget))
+            if prefix.startswith(("memory/v1/interactions/chunks/", "memory/v1/artifacts/chunks/")):
+                walk_budget = tree_get_budget.child(
+                    MAX_PAYLOAD_CHUNK_NAMESPACE_TREE_GETS,
+                    purpose=f"synthetic {prefix} physical walk",
+                )
+                self.directory_child_budgets.append((prefix, walk_budget))
+                walk_budget.consume()
             snapshot = self.snapshots.get(commit_sha)
             if snapshot is None:
                 raise ValueError("unknown immutable commit")
@@ -3812,10 +3821,19 @@ def test_streaming_audit_uses_exact_commit_blob_entries_for_chunk_inventory() ->
         )
         for budget in port.exact_read_tree_budgets
     )
-    assert port.blob_entry_tree_budgets == [
-        shared_tree_budget,
-        shared_tree_budget,
-    ]
+    assert len(port.blob_entry_tree_budgets) == 2
+    assert len(port.directory_child_budgets) == 2
+    assert port.blob_entry_tree_budgets[0][0] == "memory/v1/interactions/chunks/"
+    assert port.blob_entry_tree_budgets[1][0] == "memory/v1/artifacts/chunks/"
+    assert port.blob_entry_tree_budgets[0][1] is chunk_budget
+    artifact_namespace_budget = port.blob_entry_tree_budgets[1][1]
+    assert artifact_namespace_budget is not chunk_budget
+    assert artifact_namespace_budget.parent is shared_tree_budget
+    assert artifact_namespace_budget.limit == MAX_PAYLOAD_CHUNK_NAMESPACE_TREE_GETS
+    assert port.directory_child_budgets[0][0] == "memory/v1/interactions/chunks/"
+    assert port.directory_child_budgets[0][1].parent is chunk_budget
+    assert port.directory_child_budgets[1][0] == "memory/v1/artifacts/chunks/"
+    assert port.directory_child_budgets[1][1].parent is artifact_namespace_budget
     assert port.blob_entry_reads == [
         (exact_head, flat_path),
         (exact_head, orphan_path),
@@ -3840,6 +3858,110 @@ def test_streaming_audit_uses_exact_commit_blob_entries_for_chunk_inventory() ->
     assert chunk_budget.parent is shared_tree_budget
     assert chunk_budget.limit == MAX_PAYLOAD_CHUNK_NAMESPACE_TREE_GETS
     assert port.path_scan_calls == []
+
+
+
+def test_v2_payload_replay_and_physical_walk_share_one_namespace_tree_budget(monkeypatch) -> None:
+    import sfra_memory.github_gitdata as github_gitdata_module
+
+    monkeypatch.setattr(
+        github_gitdata_module,
+        "MAX_PAYLOAD_CHUNK_NAMESPACE_TREE_GETS",
+        1,
+    )
+
+    class ColdCacheNetworkPort(AtomicEventLedgerPort):
+        def __init__(self, initial_head, initial_files):
+            super().__init__(initial_head, initial_files)
+            self.exact_budget_reads = []
+            self.walk_parent_budgets = []
+            self.physical_tree_gets = 0
+            self.blocked_prefix = None
+            self.blob_reads = []
+
+        def read_file_streaming_with_budget(self, commit_sha, path, *, tree_get_budget):
+            self.exact_budget_reads.append((commit_sha, path, tree_get_budget))
+            tree_get_budget.consume()
+            return self.read_file(commit_sha, path)
+
+        def iter_file_entries(self, commit_sha, prefix, *, tree_get_budget):
+            self.walk_parent_budgets.append((prefix, tree_get_budget))
+            if prefix.startswith("memory/v1/interactions/chunks/"):
+                # GitHubGitDataPort adds its own 262-attempt physical-walk
+                # child beneath the persistent namespace budget supplied by
+                # the Auditor. The child must still consume the replay budget.
+                walk_budget = tree_get_budget.child(
+                    github_gitdata_module.MAX_PAYLOAD_CHUNK_NAMESPACE_TREE_GETS,
+                    purpose="synthetic interaction physical walk",
+                )
+                try:
+                    walk_budget.consume()
+                except github_gitdata_module.GitDataError:
+                    self.blocked_prefix = prefix
+                    raise
+                # Count only after consume(), matching _request()'s
+                # charge-before-I/O behavior.
+                self.physical_tree_gets += 1
+            snapshot = self.snapshots[commit_sha]
+            for path in sorted(snapshot):
+                if path.startswith(prefix):
+                    yield SimpleNamespace(
+                        commit_sha=commit_sha,
+                        path=path,
+                        size=len(snapshot[path]),
+                        blob_sha="a" * 40,
+                    )
+
+        def read_blob_entry(self, entry):
+            raw = self.snapshots[entry.commit_sha].get(entry.path)
+            if raw is None or len(raw) != entry.size:
+                raise ValueError("immutable blob entry is missing or changed")
+            self.blob_reads.append(entry.path)
+            return raw
+
+    base_port, _root = make_empty_atomic_ledger_port()
+    port = ColdCacheNetworkPort(
+        base_port.head,
+        base_port.snapshots[base_port.head],
+    )
+    interaction, flat_path, chunk_bytes = interaction_chunk_record(1)
+    append_synthetic_payload_event(
+        port,
+        number=1,
+        record_kind="interaction_record",
+        payload_record=interaction,
+        chunk_path=flat_path,
+        chunk_bytes=chunk_bytes,
+    )
+    exact_commit = port.head
+    port.network_backed = True
+
+    with pytest.raises(EventLedgerStreamAuditError):
+        audit_event_ledger_stream(
+            port,
+            exact_commit,
+            page_size=1,
+            scan_orphan_payload_chunks=True,
+        )
+
+    replay_reads = [
+        budget
+        for commit_sha, path, budget in port.exact_budget_reads
+        if commit_sha == exact_commit and path == flat_path
+    ]
+    assert len(replay_reads) == 1
+    namespace_budget = replay_reads[0]
+    assert namespace_budget.limit == 1
+    assert namespace_budget.used == 1
+    assert namespace_budget.parent is not None
+    assert port.walk_parent_budgets == [
+        ("memory/v1/interactions/chunks/", namespace_budget)
+    ]
+    assert port.blocked_prefix == "memory/v1/interactions/chunks/"
+    # The attempted physical-walk GET exhausted the same child and was
+    # rejected before any outbound request could be counted.
+    assert port.physical_tree_gets == 0
+    assert port.blob_reads == []
 
 
 def test_network_payload_inventory_rejects_path_only_adapter_before_reads() -> None:

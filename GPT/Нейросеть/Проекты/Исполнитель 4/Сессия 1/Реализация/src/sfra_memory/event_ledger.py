@@ -1961,6 +1961,19 @@ def audit_event_ledger_stream(
         entry_iterator = getattr(port, "iter_file_entries", None)
         if callable(entry_iterator):
             tree_get_budget = payload_tree_get_budget or bootstrap_tree_get_budget
+            # Exact payload reads during event replay and the later physical
+            # directory walk share the same persistent 262-request namespace
+            # child. GitHubGitDataPort may create a nested per-walk child, but
+            # that child must consume this same replay child rather than reset
+            # the namespace allowance from the invocation parent.
+            if prefix.startswith("memory/v1/interactions/chunks/"):
+                tree_get_budget = payload_namespace_tree_get_budgets.get(
+                    "interactions", tree_get_budget
+                )
+            elif prefix.startswith("memory/v1/artifacts/chunks/"):
+                tree_get_budget = payload_namespace_tree_get_budgets.get(
+                    "artifacts", tree_get_budget
+                )
 
             def iter_validated_entries():
                 try:
