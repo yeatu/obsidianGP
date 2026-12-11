@@ -170,6 +170,78 @@ class GitHubApiTransportTests(unittest.IsolatedAsyncioTestCase):
             )
         self.assertTrue(self.factory.connections[0].closed)
 
+    async def test_cancelled_worker_cannot_implicitly_reconnect_at_request_boundary(self):
+        class RequestBoundaryConnection(FakeConnection):
+            def __init__(self, host, timeout, context, response):
+                super().__init__(host, timeout, context, response)
+                self.auto_open = True
+                self.request_entered = threading.Event()
+                self.allow_request = threading.Event()
+                self.request_finished = threading.Event()
+                self.reconnect_attempts = 0
+
+            def connect(self):
+                self.connected = True
+                self.sock = FakeSocket()
+
+            def close(self):
+                self.closed = True
+                self.sock = None
+
+            def request(self, method, target, headers):
+                # This pause is after the transport's last control.check()
+                # but before http.client would call send() on the connection.
+                self.request_entered.set()
+                self.allow_request.wait(2.0)
+                try:
+                    if self.sock is None:
+                        if self.auto_open:
+                            self.reconnect_attempts += 1
+                            self.connect()
+                        else:
+                            # Mirrors HTTPConnection with auto_open=False:
+                            # a closed socket cannot be silently reconnected.
+                            return
+                    self.request_args = (method, target, dict(headers))
+                finally:
+                    self.request_finished.set()
+
+        response = FakeResponse()
+        connection = RequestBoundaryConnection(
+            "api.github.com", 4.0, object(), response
+        )
+        self.transport = GitHubApiTransport(
+            token_provider=FakeTokenProvider(),
+            credential_scope="github-app-installation-42",
+            allowed_repositories={"yeatu/obsidianGP"},
+            timeout_seconds=4.0,
+            max_response_bytes=1024,
+            connection_factory=lambda host, *, timeout, context: connection,
+        )
+
+        task = asyncio.create_task(
+            self.transport.get("/repos/yeatu/obsidianGP/pulls/781", {}, {})
+        )
+        await asyncio.wait_for(
+            asyncio.to_thread(connection.request_entered.wait, 1.0),
+            timeout=1.1,
+        )
+
+        task.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await task
+
+        connection.allow_request.set()
+        await asyncio.wait_for(
+            asyncio.to_thread(connection.request_finished.wait, 1.0),
+            timeout=1.1,
+        )
+
+        self.assertFalse(connection.auto_open)
+        self.assertTrue(connection.closed)
+        self.assertEqual(connection.reconnect_attempts, 0)
+        self.assertIsNone(connection.request_args)
+
     async def test_transport_rejects_trailing_slashes_and_duplicate_request_headers(self):
         self.make_transport()
         with self.assertRaises(ValueError):
