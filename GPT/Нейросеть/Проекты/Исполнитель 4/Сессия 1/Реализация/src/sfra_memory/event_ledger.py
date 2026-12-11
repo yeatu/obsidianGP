@@ -1176,6 +1176,7 @@ class EventLedgerStreamAuditResult:
     orphan_payload_chunk_file_count: int | None = None
     payload_location_descriptor_file_count: int | None = None
     payload_inventory_tree_get_attempts: int | None = None
+    payload_tree_get_budget_enforced: bool = False
     taxonomy_snapshots_verified: int = 0
     taxonomy_snapshot_file_count: int | None = None
     orphan_taxonomy_snapshot_count: int | None = None
@@ -3311,11 +3312,18 @@ def audit_event_ledger_stream(
                 f"catalogue object inventory audit failed: {exc}"
             ) from exc
 
+    if payload_tree_get_budget is not None:
+        payload_inventory_tree_get_attempts = payload_tree_get_budget.used
     phase_counts: dict[str, dict[str, int]] = {
         "events": {
             "event_count": event_count,
             "page_count": page_count,
             "payload_chunks_verified": payload_chunks_verified,
+            **(
+                {"payload_tree_get_attempts": payload_inventory_tree_get_attempts}
+                if payload_inventory_tree_get_attempts is not None
+                else {}
+            ),
         },
         "index_reconciliation": {
             "ordered_entries_verified": event_count,
@@ -3407,6 +3415,7 @@ def audit_event_ledger_stream(
         orphan_payload_chunk_file_count=orphan_payload_chunk_file_count,
         payload_location_descriptor_file_count=payload_location_descriptor_file_count,
         payload_inventory_tree_get_attempts=payload_inventory_tree_get_attempts,
+        payload_tree_get_budget_enforced=payload_tree_get_budget is not None,
         taxonomy_snapshots_verified=taxonomy_snapshots_verified,
         taxonomy_snapshot_file_count=taxonomy_snapshot_file_count,
         orphan_taxonomy_snapshot_count=orphan_taxonomy_snapshot_count,
