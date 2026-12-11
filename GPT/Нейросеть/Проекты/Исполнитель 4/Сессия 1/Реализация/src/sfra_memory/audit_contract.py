@@ -26,12 +26,13 @@ DEFAULT_AUDITOR_CONTRACT = "sfra.memory.audit-contract.v1"
 SUPPORTED_AUDIT_PHASES = (
     "events",
     "index_reconciliation",
+    "catalogue_taxonomy_reconciliation",
     "orphan_event_records",
     "orphan_payload_chunks",
     "orphan_taxonomy_snapshots",
     "orphan_assignment_references",
-    "historical_node_reachability",
     "catalogue_objects",
+    "historical_node_reachability",
 )
 _REQUIRED_BASE_PHASES = ("events", "index_reconciliation")
 
@@ -60,6 +61,10 @@ MAX_AUDIT_PAGE_SIZE = 1_000
 MAX_AUDIT_ITEMS_PER_INVOCATION = 100_000
 MAX_AUDIT_TREE_ENTRIES = 250_000
 MAX_AUDIT_RESPONSE_BYTES = 16 * 1024 * 1024
+MAX_AUDIT_EVENT_PAGES_PER_INVOCATION = 100_000
+MAX_AUDIT_EVENT_WORK_PAGES_PER_INVOCATION = 100_000
+_EVENT_LEDGER_AUDITOR_CONTRACT = "sfra.memory.event-ledger-stream-audit.v1"
+_EVENT_LEDGER_TRAVERSAL_CONTRACT = "sfra.memory.event-ledger-bplus-cursor.v1"
 
 
 class AuditContractError(ValueError):
@@ -109,6 +114,8 @@ class AuditProfile:
     max_items_per_invocation: int = 10_000
     max_tree_entries: int = MAX_AUDIT_TREE_ENTRIES
     max_response_bytes: int = MAX_AUDIT_RESPONSE_BYTES
+    max_event_pages_per_invocation: int | None = None
+    max_event_work_pages_per_invocation: int | None = None
     auditor_contract: str = DEFAULT_AUDITOR_CONTRACT
     path_traversal_contract: str = "gitdata.iter_paths.depth-first.nonlexical.v1"
 
@@ -146,6 +153,35 @@ class AuditProfile:
             raise AuditContractError(
                 "page_size cannot exceed max_items_per_invocation"
             )
+        event_page_bounds = (
+            (
+                "max_event_pages_per_invocation",
+                self.max_event_pages_per_invocation,
+            ),
+            (
+                "max_event_work_pages_per_invocation",
+                self.max_event_work_pages_per_invocation,
+            ),
+        )
+        for label, value in event_page_bounds:
+            if value is not None and (
+                type(value) is not int
+                or not 1 <= value <= MAX_AUDIT_EVENT_WORK_PAGES_PER_INVOCATION
+            ):
+                raise AuditContractError(
+                    f"{label} must be null or an integer in "
+                    f"[1, {MAX_AUDIT_EVENT_WORK_PAGES_PER_INVOCATION}]"
+                )
+        if (
+            self.max_event_pages_per_invocation is not None
+            and self.max_event_work_pages_per_invocation is not None
+            and self.max_event_pages_per_invocation
+            > self.max_event_work_pages_per_invocation
+        ):
+            raise AuditContractError(
+                "max_event_pages_per_invocation cannot exceed "
+                "max_event_work_pages_per_invocation"
+            )
 
         _require_identifier(self.auditor_contract, "auditor_contract")
         _require_identifier(self.path_traversal_contract, "path_traversal_contract")
@@ -155,6 +191,8 @@ class AuditProfile:
         return {
             "auditor_contract": self.auditor_contract,
             "format": AUDIT_PROFILE_FORMAT,
+            "max_event_pages_per_invocation": self.max_event_pages_per_invocation,
+            "max_event_work_pages_per_invocation": self.max_event_work_pages_per_invocation,
             "max_items_per_invocation": self.max_items_per_invocation,
             "max_response_bytes": self.max_response_bytes,
             "max_tree_entries": self.max_tree_entries,
@@ -383,6 +421,8 @@ def validate_audit_report(report: Mapping[str, Any]) -> None:
     profile_keys = {
         "auditor_contract",
         "format",
+        "max_event_pages_per_invocation",
+        "max_event_work_pages_per_invocation",
         "max_items_per_invocation",
         "max_response_bytes",
         "max_tree_entries",
