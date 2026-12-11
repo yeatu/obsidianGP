@@ -10,6 +10,7 @@ from sfra_memory.catalogue_object_audit import (
     audit_catalogue_object_files,
 )
 from sfra_memory.github_gitdata import GitTreeRequestBudget, MAX_BLOB_BYTES
+from sfra_memory.catalogue_index import INDEX_NODE_PATH_PREFIX
 from test_catalogue_object_audit import (
     CATALOGUE_FAMILIES,
     PINNED_COMMIT,
@@ -46,6 +47,8 @@ class StreamingCataloguePort:
         "_active_entries",
         "_max_active_entries",
         "_budget_identity_valid",
+        "_physical_scan_active",
+        "_index_reads_during_physical_scan",
         "network_backed",
     )
 
@@ -62,6 +65,8 @@ class StreamingCataloguePort:
         self._active_entries = 0
         self._max_active_entries = 0
         self._budget_identity_valid = True
+        self._physical_scan_active = False
+        self._index_reads_during_physical_scan: list[str] = []
         self.network_backed = True
 
     @staticmethod
@@ -87,6 +92,8 @@ class StreamingCataloguePort:
         elif self._invocation_budget is not tree_get_budget:
             self._budget_identity_valid = False
         self._exact_read_count += 1
+        if self._physical_scan_active and path.startswith(INDEX_NODE_PATH_PREFIX):
+            self._index_reads_during_physical_scan.append(path)
         return self._files.get(path)
 
     def iter_file_entries(
@@ -102,24 +109,27 @@ class StreamingCataloguePort:
         if self._invocation_budget is not tree_get_budget:
             self._budget_identity_valid = False
         self._entry_scan_count += 1
-
-        for path in self._object_paths:
-            raw = self._files[path]
-            entry = BlobEntry(
-                commit_sha=commit_sha,
-                path=path,
-                blob_sha=self._git_blob_sha(raw),
-                size=len(raw),
-            )
-            self._active_entries += 1
-            self._max_active_entries = max(
-                self._max_active_entries,
-                self._active_entries,
-            )
-            try:
-                yield entry
-            finally:
-                self._active_entries -= 1
+        self._physical_scan_active = True
+        try:
+            for path in self._object_paths:
+                raw = self._files[path]
+                entry = BlobEntry(
+                    commit_sha=commit_sha,
+                    path=path,
+                    blob_sha=self._git_blob_sha(raw),
+                    size=len(raw),
+                )
+                self._active_entries += 1
+                self._max_active_entries = max(
+                    self._max_active_entries,
+                    self._active_entries,
+                )
+                try:
+                    yield entry
+                finally:
+                    self._active_entries -= 1
+        finally:
+            self._physical_scan_active = False
 
     def read_blob_entry(self, entry: BlobEntry) -> bytes:
         self._check_commit(entry.commit_sha)
@@ -203,6 +213,10 @@ def _measure_inventory(object_count: int) -> InventoryMeasurement:
     assert port._invocation_budget is budget
     assert port._budget_identity_valid is True
     assert port._max_blob_bytes <= MAX_BLOB_BYTES
+    # All four B+ membership roots were fully reconciled into SQLite before
+    # the physical walk. Physical files must use that validated mapping rather
+    # than reopening B+ nodes once per file/page.
+    assert port._index_reads_during_physical_scan == []
 
     return InventoryMeasurement(
         object_count=object_count,
