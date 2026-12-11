@@ -1,4 +1,5 @@
 import asyncio
+import math
 import sqlite3
 import tempfile
 import time
@@ -332,6 +333,36 @@ class GatewayTests(unittest.IsolatedAsyncioTestCase):
         finally:
             connection.close()
         self.assertEqual(row[0], "retry-3")
+
+    async def test_non_finite_retry_after_uses_finite_secondary_backoff(self):
+        self.service.random_source = lambda: 0.0
+        now = 1_000_000.0
+        for raw in ("NaN", "Infinity", "-Infinity", "inf", "1e1000"):
+            with self.subTest(retry_after=raw):
+                retry_at = await self.service._retry_at(
+                    {"Retry-After": raw},
+                    now,
+                    self.service.credential_scope,
+                    "*",
+                )
+                self.assertTrue(math.isfinite(retry_at))
+                self.assertGreater(retry_at, now)
+                self.assertAlmostEqual(retry_at - now, 60.0, delta=0.001)
+
+    async def test_non_finite_rate_limit_reset_uses_finite_secondary_backoff(self):
+        self.service.random_source = lambda: 0.0
+        now = 1_000_000.0
+        for raw in ("NaN", "Infinity", "-Infinity", "inf", "1e1000"):
+            with self.subTest(reset=raw):
+                retry_at = await self.service._retry_at(
+                    {"X-RateLimit-Remaining": "0", "X-RateLimit-Reset": raw},
+                    now,
+                    self.service.credential_scope,
+                    "*",
+                )
+                self.assertTrue(math.isfinite(retry_at))
+                self.assertGreater(retry_at, now)
+                self.assertAlmostEqual(retry_at - now, 60.0, delta=0.001)
 
     async def test_secondary_backoff_grows_exponentially_with_jitter(self):
         self.service.random_source = lambda: 0.0

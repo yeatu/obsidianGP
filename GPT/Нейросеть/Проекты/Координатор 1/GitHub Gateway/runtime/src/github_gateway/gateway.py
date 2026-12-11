@@ -1198,21 +1198,32 @@ class GatewayService:
         retry_after = _header(headers, "Retry-After")
         if retry_after:
             try:
-                return now + max(0.0, float(retry_after))
+                delay = float(retry_after)
+                if math.isfinite(delay):
+                    retry_at = now + max(0.0, delay)
+                    if math.isfinite(retry_at):
+                        return retry_at
             except ValueError:
-                try:
-                    parsed = parsedate_to_datetime(retry_after)
-                    if parsed.tzinfo is None:
-                        parsed = parsed.replace(tzinfo=timezone.utc)
-                    return max(now, parsed.timestamp())
-                except (TypeError, ValueError, OverflowError):
-                    pass
+                pass
+            try:
+                parsed = parsedate_to_datetime(retry_after)
+                if parsed.tzinfo is None:
+                    parsed = parsed.replace(tzinfo=timezone.utc)
+                retry_at = max(now, parsed.timestamp())
+                if math.isfinite(retry_at):
+                    return retry_at
+            except (TypeError, ValueError, OverflowError):
+                pass
 
         remaining = _header(headers, "X-RateLimit-Remaining")
         reset = _header(headers, "X-RateLimit-Reset")
         if remaining == "0" and reset:
             try:
-                return max(now, float(reset))
+                reset_at = float(reset)
+                if math.isfinite(reset_at):
+                    retry_at = max(now, reset_at)
+                    if math.isfinite(retry_at):
+                        return retry_at
             except ValueError:
                 pass
 
