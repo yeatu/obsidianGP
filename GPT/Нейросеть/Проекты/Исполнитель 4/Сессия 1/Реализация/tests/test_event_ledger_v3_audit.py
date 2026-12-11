@@ -735,3 +735,160 @@ def test_public_auditor_rejects_corrupt_v3_descriptor_before_chunk_bytes() -> No
         for commit_sha, path in reads
     )
 
+def _append_public_v3_chunked_interaction_for_descriptor_inventory(event_id: str):
+    from sfra_memory.store import MemoryStore
+    from test_store_v3 import _append_args, _candidate_port, _chunked_interaction
+
+    port = _candidate_port()
+    record, chunks = _chunked_interaction(path_scheme=SHA256_PREFIX_2_V1)
+    appended = MemoryStore(port).append_record_v3(
+        **_append_args(event_id, record, chunks)
+    )
+    return port, record, chunks, appended
+
+
+def test_public_auditor_stages_each_v3_descriptor_once_for_manifest_and_inventory_reads():
+    from sfra_memory.event_ledger import audit_event_ledger_stream
+    from sfra_memory.payload_chunk_location_objects import PAYLOAD_CHUNK_LOCATION_OBJECT_PATH_PREFIX
+
+    port, _record, chunks, appended = _append_public_v3_chunked_interaction_for_descriptor_inventory(
+        "auditor-v3-descriptor-read-once"
+    )
+    descriptor_paths = {
+        path
+        for path in port.snapshots[appended.commit_sha]
+        if path.startswith(PAYLOAD_CHUNK_LOCATION_OBJECT_PATH_PREFIX)
+    }
+    assert len(descriptor_paths) == len(chunks)
+
+    reads: list[tuple[str, str]] = []
+    original_read = port.read_file_streaming
+
+    def tracked_read(commit_sha: str, path: str):
+        reads.append((commit_sha, path))
+        return original_read(commit_sha, path)
+
+    port.read_file_streaming = tracked_read
+    result = audit_event_ledger_stream(
+        port,
+        appended.commit_sha,
+        page_size=1,
+        scan_orphan_payload_chunks=True,
+    )
+
+    descriptor_reads = [
+        (commit_sha, path)
+        for commit_sha, path in reads
+        if path in descriptor_paths
+    ]
+    assert result.complete is True
+    assert result.payload_location_descriptor_file_count == len(descriptor_paths)
+    assert result.orphan_payload_location_descriptor_count == 0
+    assert len(descriptor_reads) == len(descriptor_paths)
+    assert {path for _commit, path in descriptor_reads} == descriptor_paths
+    assert all(commit_sha == appended.commit_sha for commit_sha, _path in reads)
+
+
+def test_public_auditor_rejects_unreferenced_v3_descriptor_blob_without_hydrating_it():
+    from sfra_memory.event_ledger import audit_event_ledger_stream
+    from sfra_memory.payload_location_object_audit import PayloadLocationObjectAuditError
+    from sfra_memory.store import MemoryStore
+    from test_store import BRANCH
+    from test_store_v3 import _append_args, _candidate_port, _chunked_interaction
+
+    port = _candidate_port()
+    record, chunks = _chunked_interaction(path_scheme=SHA256_PREFIX_2_V1)
+    appended = MemoryStore(port).append_record_v3(
+        **_append_args("auditor-v3-orphan-descriptor", record, chunks)
+    )
+    orphan_descriptor = build_payload_chunk_location_object(
+        "artifacts",
+        content_digest(b"synthetic chunk with no EventLedger reference"),
+        SHA256_PREFIX_2_V1,
+    )
+    child_commit = port.commit_files(
+        {orphan_descriptor.path: orphan_descriptor.raw},
+        expected_head=appended.commit_sha,
+        message="Synthetic unreferenced v3 location descriptor",
+        branch=BRANCH,
+    )
+
+    reads: list[tuple[str, str]] = []
+    original_read = port.read_file_streaming
+
+    def tracked_read(commit_sha: str, path: str):
+        reads.append((commit_sha, path))
+        return original_read(commit_sha, path)
+
+    port.read_file_streaming = tracked_read
+    with pytest.raises(
+        EventLedgerStreamAuditError,
+        match="v3 payload location descriptor inventory failed: v3 descriptor directory contains 1 unreferenced descriptor object",
+    ):
+        audit_event_ledger_stream(
+            port,
+            child_commit,
+            page_size=1,
+            scan_orphan_payload_chunks=True,
+        )
+
+    assert port.snapshots[appended.commit_sha][orphan_descriptor.path] if orphan_descriptor.path in port.snapshots[appended.commit_sha] else orphan_descriptor.path not in port.snapshots[appended.commit_sha]
+    assert (child_commit, orphan_descriptor.path) not in reads
+    assert not any(
+        commit_sha == child_commit and path in chunks
+        for commit_sha, path in reads
+    )
+
+
+def test_public_auditor_rejects_corrupt_v3_descriptor_before_any_payload_chunk_read():
+    from sfra_memory.event_ledger import audit_event_ledger_stream
+    from sfra_memory.payload_chunk_location_objects import PAYLOAD_CHUNK_LOCATION_OBJECT_PATH_PREFIX
+    from sfra_memory.store import MemoryStore
+    from test_store import BRANCH
+    from test_store_v3 import _append_args, _candidate_port, _chunked_interaction
+
+    port = _candidate_port()
+    record, chunks = _chunked_interaction(path_scheme=SHA256_PREFIX_2_V1)
+    appended = MemoryStore(port).append_record_v3(
+        **_append_args("auditor-v3-corrupt-descriptor-inventory", record, chunks)
+    )
+    descriptor_path = next(
+        path
+        for path in port.snapshots[appended.commit_sha]
+        if path.startswith(PAYLOAD_CHUNK_LOCATION_OBJECT_PATH_PREFIX)
+    )
+    original = port.snapshots[appended.commit_sha][descriptor_path]
+    child_commit = port.commit_files(
+        {descriptor_path: b'{"format":"corrupt"}'},
+        expected_head=appended.commit_sha,
+        message="Synthetic corrupt descriptor in child commit",
+        branch=BRANCH,
+    )
+
+    reads: list[tuple[str, str]] = []
+    original_read = port.read_file_streaming
+
+    def tracked_read(commit_sha: str, path: str):
+        reads.append((commit_sha, path))
+        return original_read(commit_sha, path)
+
+    port.read_file_streaming = tracked_read
+    with pytest.raises(
+        EventLedgerStreamAuditError,
+        match="v3 payload location descriptor inventory failed: referenced payload location descriptor is missing, oversized or corrupt",
+    ):
+        audit_event_ledger_stream(
+            port,
+            child_commit,
+            page_size=1,
+            scan_orphan_payload_chunks=True,
+        )
+
+    assert port.snapshots[appended.commit_sha][descriptor_path] == original
+    assert port.snapshots[child_commit][descriptor_path] == b'{"format":"corrupt"}'
+    assert (child_commit, descriptor_path) in reads
+    assert not any(
+        commit_sha == child_commit and path in chunks
+        for commit_sha, path in reads
+    )
+
