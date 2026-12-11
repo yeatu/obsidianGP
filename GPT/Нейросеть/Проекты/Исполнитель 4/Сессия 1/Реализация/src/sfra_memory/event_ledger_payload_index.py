@@ -130,6 +130,7 @@ class EventLedgerPayloadChunkIndex:
         self.schema_version = schema_version
         self._payload_chunks = payload_chunks
         self._tree_get_budget = None
+        self._location_resolver = None
 
     @classmethod
     def from_root_descriptor(
@@ -199,6 +200,12 @@ class EventLedgerPayloadChunkIndex:
         if callable(set_reader_budget):
             set_reader_budget(budget)
 
+    def set_location_resolver(self, resolver: Any | None) -> None:
+        """Bind a disk-backed exact-commit resolver populated by descriptor inventory."""
+        if resolver is not None and not callable(resolver):
+            raise EventLedgerPayloadIndexError("payload location resolver must be callable")
+        self._location_resolver = resolver
+
     def clear_cache(self) -> None:
         """Drop lazy B+ node/reference caches after one bounded audit page."""
         self._payload_chunks.nodes.clear()
@@ -249,10 +256,19 @@ class EventLedgerPayloadChunkIndex:
     ) -> ResolvedPayloadChunkLocation | None:
         """Resolve one exact location; optionally bound descriptor path Tree GET attempts.
 
-        A GitHub GitDataPort consumes the shared budget at its outbound tree
-        request boundary. Synthetic exact-snapshot ports may expose only the
-        ordinary exact-path reader because they perform no network Tree GETs.
+        A disk-backed resolver is authoritative after the descriptor directory
+        has been reconciled at this exact commit. Without one, the v3 B+ map and
+        descriptor blob are resolved directly, both under the caller's budget.
         """
+        if self._location_resolver is not None:
+            try:
+                return self._location_resolver(namespace, digest)
+            except EventLedgerPayloadIndexError:
+                raise
+            except Exception as exc:
+                raise EventLedgerPayloadIndexError(
+                    f"disk-backed exact-commit payload location lookup failed: {exc}"
+                ) from exc
         try:
             key = payload_chunk_key(namespace, digest)
             value = self._payload_chunks.get(key)
