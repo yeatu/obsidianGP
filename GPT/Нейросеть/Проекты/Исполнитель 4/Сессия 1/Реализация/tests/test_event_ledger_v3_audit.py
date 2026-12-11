@@ -888,3 +888,39 @@ def test_public_auditor_rejects_corrupt_v3_descriptor_before_chunk_bytes() -> No
         for commit_sha, path in reads
     )
 
+
+
+
+def test_public_v3_auditor_rejects_network_adapter_without_budgeted_reader_before_bootstrap():
+    from sfra_memory.event_ledger import audit_event_ledger_stream
+
+    delegate, _record, _chunks, result = _append_public_v3_chunked_interaction()
+
+    class NetworkBackedPortWithoutBudget:
+        network_backed = True
+
+        def __init__(self, wrapped):
+            self.wrapped = wrapped
+            self.read_attempts = []
+
+        def __getattr__(self, name):
+            if name == "read_file_streaming_with_budget":
+                raise AttributeError(name)
+            return getattr(self.wrapped, name)
+
+        def read_file_streaming(self, commit_sha, path):
+            self.read_attempts.append(path)
+            return self.wrapped.read_file_streaming(commit_sha, path)
+
+    port = NetworkBackedPortWithoutBudget(delegate)
+    with pytest.raises(
+        EventLedgerStreamAuditError,
+        match="network-backed EventLedger auditing requires read_file_streaming_with_budget",
+    ):
+        audit_event_ledger_stream(
+            port,
+            result.commit_sha,
+            page_size=1,
+        )
+
+    assert port.read_attempts == []
