@@ -1277,6 +1277,7 @@ def _verify_event_payload_chunks(
     commit_sha: str,
     read_file,
     payload_index: Any,
+    tree_get_budget: _TreeGetBudget | None = None,
 ) -> int:
     """Verify versioned chunk manifests against the exact v2/v3 payload map.
 
@@ -1327,7 +1328,11 @@ def _verify_event_payload_chunks(
 
     def read_indexed_part(part) -> bytes | None:
         try:
-            location = payload_index.resolve(namespace, part.sha256)
+            location = payload_index.resolve(
+                namespace,
+                part.sha256,
+                tree_get_budget=tree_get_budget,
+            )
         except ValueError as exc:
             raise EventLedgerStreamAuditError(
                 f"payload chunk location index or descriptor is invalid: {exc}"
@@ -1662,6 +1667,28 @@ def audit_event_ledger_stream(
         commit_sha,
         root_bytes,
     )
+    # v3 descriptor resolution during manifest verification and later physical
+    # inventory shares one audit-wide request budget. Exact path reads through
+    # GitHubGitDataPort charge at the actual outbound Tree GET boundary.
+    descriptor_tree_budget = (
+        _TreeGetBudget(
+            MAX_PAYLOAD_LOCATION_DESCRIPTOR_TREE_GETS,
+            purpose="payload location descriptor and manifest-path resolution",
+        )
+        if payload_index.schema_version == 3
+        else None
+    )
+    bounded_exact_read = getattr(port, "read_file_streaming_with_budget", None)
+
+    def read_payload_file(pinned_commit: str, path: str) -> bytes | None:
+        if descriptor_tree_budget is not None and callable(bounded_exact_read):
+            return bounded_exact_read(
+                pinned_commit,
+                path,
+                tree_get_budget=descriptor_tree_budget,
+            )
+        return read_exact_file(pinned_commit, path)
+
     if pair.event_count != event_count:
         raise EventLedgerStreamAuditError("event-ledger HEAD count disagrees with its event index roots")
     _validate_payload_inventory_mode(
@@ -2384,8 +2411,9 @@ def audit_event_ledger_stream(
                     payload_record,
                     record_kind=record_kind,
                     commit_sha=commit_sha,
-                    read_file=read_exact_file,
+                    read_file=read_payload_file,
                     payload_index=payload_index,
+                    tree_get_budget=descriptor_tree_budget,
                 )
 
                 if record_kind == "computation_artifact":
@@ -3045,17 +3073,8 @@ def audit_event_ledger_stream(
         payload_chunk_file_count = 0
         orphan_payload_chunk_file_count = 0
         indexed_payload_chunk_file_count = 0
-        # All v3 descriptor path resolutions in both physical namespaces share
-        # one request budget. GitHubGitDataPort consumes this at each outbound
-        # non-recursive Tree GET attempt, including retries; cache hits are free.
-        descriptor_tree_budget = (
-            _TreeGetBudget(
-                MAX_PAYLOAD_LOCATION_DESCRIPTOR_TREE_GETS,
-                purpose="payload location descriptor resolution",
-            )
-            if payload_index.schema_version == 3
-            else None
-        )
+        # Reuse the audit-wide v3 descriptor/manifest path budget created
+        # before event replay; physical inventory must not reset the ceiling.
         try:
             for namespace in ("interactions", "artifacts"):
                 prefix = f"memory/v1/{namespace}/chunks/"
