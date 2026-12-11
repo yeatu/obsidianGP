@@ -2,12 +2,15 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import hashlib
+import sqlite3
 
 import pytest
 
 from sfra_memory.canonical import canonical_json_bytes, content_digest
 from sfra_memory.catalogue_index import (
     INDEX_NODE_PATH_PREFIX,
+    NodeRef,
+    PersistentBPlusTree,
     build_catalogue_indexes,
 )
 from sfra_memory.event_ledger import (
@@ -24,6 +27,7 @@ from sfra_memory.facet_assignment_lineage import (
 )
 from sfra_memory.historical_bplus_reachability import (
     HistoricalBPlusReachabilityError,
+    _walk_tree,
     audit_historical_bplus_reachability,
 )
 
@@ -159,11 +163,10 @@ def test_audits_retained_catalogue_event_and_lineage_roots_with_shared_nodes() -
     assert by_namespace["catalogue"].root_descriptor_count == 2
     assert by_namespace["event_ledger"].root_descriptor_count == 1
     assert by_namespace["facet_assignment_lineage"].root_descriptor_count == 1
-    assert by_namespace["catalogue"].physical_node_file_count < (
-        # Two historical roots share at least one immutable leaf node.
-        len([p for p in port.files if p.startswith(INDEX_NODE_PATH_PREFIX)])
-        + 1
-    )
+    # The two retained catalogue snapshots share one ordered leaf and one
+    # membership leaf. They therefore resolve to six unique nodes, not eight
+    # separately traversed node instances.
+    assert by_namespace["catalogue"].reachable_node_count == 6
 
 
 def test_reports_content_addressed_orphan_node_file() -> None:
@@ -248,3 +251,87 @@ def test_rejects_current_catalogue_pointer_missing_from_retained_root_inventory(
 
     with pytest.raises(HistoricalBPlusReachabilityError, match="current catalogue root"):
         audit_historical_bplus_reachability(port, PINNED_COMMIT)
+
+
+
+def test_shared_node_hash_cannot_be_reused_with_different_parent_metadata() -> None:
+    tree = PersistentBPlusTree.bulk_load(
+        "ordered",
+        [
+            (0, "sha256:" + "1" * 64),
+            (1, "sha256:" + "2" * 64),
+        ],
+        leaf_capacity=2,
+        fanout=2,
+    )
+    root = tree.root
+    port = FixturePort({
+        INDEX_NODE_PATH_PREFIX + root.sha256.split(":", 1)[1] + ".json":
+            tree.nodes[root.sha256]
+    })
+    loaded = PersistentBPlusTree.from_persisted_root(
+        "ordered",
+        root,
+        leaf_capacity=2,
+        fanout=2,
+        port=port,
+        commit_sha=PINNED_COMMIT,
+        node_path_prefix=INDEX_NODE_PATH_PREFIX,
+        read_path_streaming=True,
+    )
+
+    db = sqlite3.connect(":memory:")
+    db.execute(
+        """
+        CREATE TABLE reachable_nodes(
+            namespace TEXT NOT NULL,
+            digest TEXT NOT NULL,
+            PRIMARY KEY(namespace, digest)
+        )
+        """
+    )
+    db.execute(
+        """
+        CREATE TABLE validated_nodes(
+            namespace TEXT NOT NULL,
+            digest TEXT NOT NULL,
+            kind TEXT NOT NULL,
+            leaf_capacity INTEGER NOT NULL,
+            fanout INTEGER NOT NULL,
+            path_prefix TEXT NOT NULL,
+            sharded INTEGER NOT NULL,
+            ref_json TEXT NOT NULL,
+            PRIMARY KEY(namespace, digest, kind, leaf_capacity, fanout, path_prefix, sharded)
+        )
+        """
+    )
+    counters = {
+        "node_reads": 0,
+        "reachable_nodes": 0,
+        "maximum_pending_nodes": 0,
+    }
+
+    _walk_tree(
+        db,
+        loaded,
+        "catalogue",
+        max_nodes=10,
+        max_node_reads=10,
+        max_pending_nodes=10,
+        max_depth=10,
+        counters=counters,
+    )
+    loaded.root = NodeRef(root.sha256, root.minimum, root.minimum, 1)
+
+    with pytest.raises(HistoricalBPlusReachabilityError, match="shared node's min/max/count"):
+        _walk_tree(
+            db,
+            loaded,
+            "catalogue",
+            max_nodes=10,
+            max_node_reads=10,
+            max_pending_nodes=10,
+            max_depth=10,
+            counters=counters,
+        )
+    db.close()
