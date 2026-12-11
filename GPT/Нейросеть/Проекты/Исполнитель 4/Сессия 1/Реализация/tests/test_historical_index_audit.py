@@ -631,8 +631,6 @@ def test_historical_audit_rejects_network_path_only_adapter_before_reads() -> No
 
 
 def test_historical_audit_enforces_node_file_count_limit():
-
-def test_historical_audit_enforces_node_file_count_limit():
     with pytest.raises(HistoricalIndexAuditError, match="file-count bound"):
         audit_historical_index_nodes(
             populated_fixture(),
