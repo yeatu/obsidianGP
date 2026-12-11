@@ -1088,6 +1088,7 @@ def test_memory_store_append_and_four_root_event_ledger_are_one_gitdata_commit(m
         page_size=1,
         scan_orphan_event_records=True,
         scan_orphan_payload_chunks=True,
+        scan_catalogue_objects=True,
     )
     assert report.event_count == 1
     assert report.event_record_file_count == 1
@@ -1095,6 +1096,14 @@ def test_memory_store_append_and_four_root_event_ledger_are_one_gitdata_commit(m
     assert report.payload_chunks_verified == len(manifest["parts"])
     assert report.payload_chunk_file_count == len(manifest["parts"])
     assert report.orphan_payload_chunk_file_count == 0
+    assert report.catalogue_object_files_verified == 1
+    assert report.catalogue_object_bytes_verified == len(stored)
+    assert report.catalogue_object_family_counts == (
+        ("knowledge_records", 0),
+        ("interaction_records", 1),
+        ("facet_assignments", 0),
+        ("computation_artifacts", 0),
+    )
     assert port._tree_cache == {}
     assert port._tree_entry_cache_bytes <= 4 * 1024 * 1024
 
