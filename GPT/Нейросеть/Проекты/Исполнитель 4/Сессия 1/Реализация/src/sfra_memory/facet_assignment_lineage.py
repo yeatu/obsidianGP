@@ -327,6 +327,8 @@ class FacetAssignmentLineageIndex:
         port: CatalogueIndexReadPort,
         commit_sha: str,
         root_bytes: bytes,
+        *,
+        tree_get_budget: Any | None = None,
     ) -> "FacetAssignmentLineageIndex":
         if not isinstance(commit_sha, str) or not GIT_SHA_RE.fullmatch(commit_sha):
             raise FacetAssignmentLineageError("lineage memory commit SHA is invalid")
@@ -409,6 +411,7 @@ class FacetAssignmentLineageIndex:
                 node_path_prefix=FACET_ASSIGNMENT_LINEAGE_NODE_PATH_PREFIX,
                 node_path_sharded=True,
                 read_path_streaming=True,
+                tree_get_budget=tree_get_budget,
             )
             for node_ref in refs
         ]

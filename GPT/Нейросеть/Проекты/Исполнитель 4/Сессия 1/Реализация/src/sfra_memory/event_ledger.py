@@ -1666,9 +1666,9 @@ def audit_event_ledger_stream(
             "to bound exact-prefix EventLedger replay"
         )
 
-    read_exact_file = getattr(port, "read_file_streaming", None)
-    if not callable(read_exact_file):
-        read_exact_file = port.read_file
+    read_exact_file_legacy = getattr(port, "read_file_streaming", None)
+    if not callable(read_exact_file_legacy):
+        read_exact_file_legacy = getattr(port, "read_file", None)
 
     from .github_gitdata import (
         GitHubGitDataPort,
@@ -1886,6 +1886,32 @@ def audit_event_ledger_stream(
         if payload_tree_get_budget is not None
         else None
     )
+    def read_exact_file(pinned_commit: str, path: str) -> bytes | None:
+        if callable(budgeted_exact_read):
+            active_budget = bootstrap_tree_get_budget
+            for namespace in ("interactions", "artifacts"):
+                if path.startswith(f"memory/v1/{namespace}/chunks/"):
+                    active_budget = payload_namespace_tree_get_budgets.get(
+                        namespace,
+                        active_budget,
+                    )
+                    break
+            try:
+                return budgeted_exact_read(
+                    pinned_commit,
+                    path,
+                    tree_get_budget=active_budget,
+                )
+            except Exception as exc:
+                raise EventLedgerStreamAuditError(
+                    f"bounded exact-commit audit read failed: {exc}"
+                ) from exc
+        if network_backed:
+            raise EventLedgerStreamAuditError(
+                "network-backed EventLedger auditing requires read_file_streaming_with_budget()"
+            )
+        return read_exact_file_legacy(pinned_commit, path)
+
     pair, payload_index = _open_event_ledger_audit_indexes(
         port,
         commit_sha,
@@ -2104,6 +2130,7 @@ def audit_event_ledger_stream(
                 port,
                 commit_sha,
                 lineage_root_bytes,
+                tree_get_budget=(bootstrap_tree_get_budget if network_backed else None),
             )
             if (
                 lineage.assignment_event_count != lineage_head["assignment_event_count"]
