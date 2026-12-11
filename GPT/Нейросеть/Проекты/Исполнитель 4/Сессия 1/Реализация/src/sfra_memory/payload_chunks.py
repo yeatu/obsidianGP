@@ -11,7 +11,7 @@ from __future__ import annotations
 import json
 import re
 from dataclasses import dataclass
-from typing import Iterable, Mapping
+from typing import Iterable
 
 from .canonical import canonical_json_bytes
 
@@ -133,9 +133,7 @@ def parse_payload_chunk_location_value(
         raise PayloadChunkPathError("payload chunk location value is empty or oversized")
     try:
         parsed = json.loads(value, object_pairs_hook=_unique_object)
-    except (UnicodeError, json.JSONDecodeError) as exc:
-        if isinstance(exc, PayloadChunkPathError):
-            raise
+    except (UnicodeError, json.JSONDecodeError):
         raise PayloadChunkPathError("payload chunk location is not valid unambiguous JSON") from None
     if (
         not isinstance(parsed, dict)
