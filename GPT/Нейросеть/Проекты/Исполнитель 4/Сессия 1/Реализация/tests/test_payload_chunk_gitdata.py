@@ -1,0 +1,173 @@
+from __future__ import annotations
+
+import base64
+import hashlib
+import json
+from urllib.parse import urlparse
+
+import pytest
+
+from sfra_memory.github_gitdata import GitHubGitDataPort
+from sfra_memory.payload_chunks import (
+    SHA256_PREFIX_2_V1,
+    count_payload_chunk_shards,
+    payload_chunk_path,
+)
+
+
+COMMIT_SHA = "a" * 40
+REPOSITORY = "yeatu/obsidianGP"
+
+
+class FakeResponse:
+    def __init__(self, value: dict) -> None:
+        self.raw = json.dumps(value, separators=(",", ":")).encode("utf-8")
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_args):
+        return False
+
+    def read(self, size: int = -1) -> bytes:
+        return self.raw if size is None or size < 0 else self.raw[:size]
+
+
+class ShardedChunkGitHub:
+    """Small exact-commit GitHub Git API fixture for sharded blob inventory."""
+
+    def __init__(self, files: dict[str, bytes]) -> None:
+        self.blobs: dict[str, bytes] = {}
+        directories = {""}
+        file_entries: dict[str, list[dict]] = {}
+
+        for path, content in files.items():
+            parts = path.split("/")
+            for depth in range(len(parts)):
+                directories.add("/".join(parts[:depth]))
+            parent = "/".join(parts[:-1])
+            blob_sha = self._git_blob_sha(content)
+            self.blobs[blob_sha] = content
+            file_entries.setdefault(parent, []).append({
+                "path": parts[-1],
+                "mode": "100644",
+                "type": "blob",
+                "sha": blob_sha,
+                "size": len(content),
+            })
+
+        self.tree_shas = {
+            path: hashlib.sha1(("synthetic-tree:" + path).encode("utf-8")).hexdigest()
+            for path in directories
+        }
+        self.trees: dict[str, list[dict]] = {}
+        for directory in directories:
+            entries = list(file_entries.get(directory, []))
+            for child in directories:
+                if child and child.rpartition("/")[0] == directory:
+                    entries.append({
+                        "path": child.rsplit("/", 1)[-1],
+                        "mode": "040000",
+                        "type": "tree",
+                        "sha": self.tree_shas[child],
+                    })
+            self.trees[self.tree_shas[directory]] = sorted(
+                entries,
+                key=lambda item: item["path"],
+            )
+        self.root_tree_sha = self.tree_shas[""]
+        self.calls: list[tuple[str, str, str | None]] = []
+
+    @staticmethod
+    def _git_blob_sha(content: bytes) -> str:
+        header = b"blob " + str(len(content)).encode("ascii") + b"\0"
+        return hashlib.sha1(header + content).hexdigest()
+
+    def urlopen(self, request, timeout):
+        parsed = urlparse(request.full_url)
+        method = request.get_method()
+        route = parsed.path
+        self.calls.append((method, route, parsed.query))
+        assert timeout > 0
+        assert request.headers.get("Authorization") == "Bearer synthetic-token"
+
+        if method == "GET" and "/git/commits/" in route:
+            assert route.rsplit("/", 1)[1] == COMMIT_SHA
+            return FakeResponse({"tree": {"sha": self.root_tree_sha}})
+        if method == "GET" and "/git/trees/" in route:
+            tree_sha = route.rsplit("/", 1)[1]
+            return FakeResponse({
+                "truncated": False,
+                "tree": self.trees[tree_sha],
+            })
+        if method == "GET" and "/git/blobs/" in route:
+            blob_sha = route.rsplit("/", 1)[1]
+            return FakeResponse({
+                "encoding": "base64",
+                "content": base64.b64encode(self.blobs[blob_sha]).decode("ascii"),
+            })
+        raise AssertionError(f"unexpected synthetic GitHub request: {method} {route}")
+
+
+def test_chunk_shard_inventory_uses_bounded_tree_walk_and_reads_blobs_by_sha(monkeypatch) -> None:
+    files: dict[str, bytes] = {}
+    expected: dict[str, dict[str, bytes]] = {"interactions": {}, "artifacts": {}}
+    for namespace in ("interactions", "artifacts"):
+        for shard in range(256):
+            digest = "sha256:" + f"{shard:02x}" + f"{shard + 1:062x}"
+            path = payload_chunk_path(namespace, digest, SHA256_PREFIX_2_V1)
+            content = f"synthetic-{namespace}-{shard}".encode("ascii")
+            files[path] = content
+            expected[namespace][path] = content
+
+    fake = ShardedChunkGitHub(files)
+    monkeypatch.setattr(
+        "sfra_memory.github_gitdata.urlopen",
+        fake.urlopen,
+    )
+    port = GitHubGitDataPort(
+        REPOSITORY,
+        "synthetic-token",
+        api_url="https://api.github.com",
+        timeout=1.0,
+    )
+    monkeypatch.setattr(
+        port,
+        "_tree_index",
+        lambda _sha: pytest.fail("payload chunk inventory must not build a global path index"),
+    )
+
+    observed: dict[str, list] = {}
+    for namespace in ("interactions", "artifacts"):
+        prefix = f"memory/v1/{namespace}/chunks/sha256/"
+        entries = list(port.iter_file_entries(COMMIT_SHA, prefix))
+        observed[namespace] = entries
+        assert len(entries) == 256
+        assert all(entry.commit_sha == COMMIT_SHA for entry in entries)
+        counts = count_payload_chunk_shards(
+            (entry.path for entry in entries),
+            namespace=namespace,
+        )
+        assert len(counts) == 256
+        assert counts == (1,) * 256
+
+    tree_gets_before_blob_reads = sum(
+        method == "GET" and "/git/trees/" in route
+        for method, route, _query in fake.calls
+    )
+    assert tree_gets_before_blob_reads <= 524
+
+    for namespace, entries in observed.items():
+        for entry in entries:
+            assert port.read_blob_entry(entry) == expected[namespace][entry.path]
+
+    tree_gets_after_blob_reads = sum(
+        method == "GET" and "/git/trees/" in route
+        for method, route, _query in fake.calls
+    )
+    blob_gets = sum(
+        method == "GET" and "/git/blobs/" in route
+        for method, route, _query in fake.calls
+    )
+    assert tree_gets_after_blob_reads == tree_gets_before_blob_reads
+    assert blob_gets == 512
