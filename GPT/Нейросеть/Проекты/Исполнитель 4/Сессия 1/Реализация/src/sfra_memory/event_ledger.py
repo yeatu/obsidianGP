@@ -1676,12 +1676,12 @@ def audit_event_ledger_stream(
         MAX_V3_PAYLOAD_AUDIT_TREE_GETS,
     )
 
-    # Start the v3 invocation budget before the first exact-commit HEAD read.
-    # HEAD and root path resolution themselves can require multiple uncached
-    # non-recursive Tree GETs, so they belong to the same 4,096-attempt ceiling.
+    # Start the invocation-wide payload Tree GET budget before the first
+    # exact-commit HEAD read. Network-backed v2 and all v3 payload reads share
+    # this ceiling with their fixed namespace/descriptor child budgets.
     bootstrap_tree_get_budget = GitTreeRequestBudget(
         MAX_V3_PAYLOAD_AUDIT_TREE_GETS,
-        purpose="EventLedger v3 payload audit",
+        purpose="EventLedger payload audit",
     )
     budgeted_exact_read = getattr(port, "read_file_streaming_with_budget", None)
     network_backed = (
