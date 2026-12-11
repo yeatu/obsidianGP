@@ -344,7 +344,7 @@ def test_large_event_ledger_fixture_has_bounded_three_root_storage() -> None:
     for tree in (pair.ordered, pair.event_ids, pair.event_digests, pair.payload_chunks):
         assert max(map(len, tree.nodes.values())) < MAX_BLOB_BYTES
     assert len(root_bytes) < MAX_BLOB_BYTES
-    for sequence in (0, 1, 255, 65_537, count - 1):
+    for sequence in (0, 1, 255, 4_097, count - 1):
         digest = event_sha(sequence + 1)
         assert pair.ordered.get(sequence) == digest
         assert pair.event_ids.get(event_id_key(synthetic_id(sequence))) == digest
