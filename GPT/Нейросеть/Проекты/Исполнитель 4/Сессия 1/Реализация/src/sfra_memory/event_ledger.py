@@ -63,6 +63,7 @@ from .facet_assignment_lineage import (
     validate_facet_assignment_lineage_head,
 )
 from .github_gitdata import (
+    MAX_V3_PAYLOAD_MAP_NODE_TREE_GETS,
     MAX_V3_PAYLOAD_PATH_TREE_GETS,
     MEMORY_ROOT,
     _TreeGetBudget,
@@ -1172,6 +1173,8 @@ class EventLedgerStreamAuditResult:
     event_record_file_count: int | None = None
     orphan_event_record_count: int | None = None
     payload_chunks_verified: int = 0
+    payload_path_tree_get_attempts: int | None = None
+    payload_map_node_tree_get_attempts: int | None = None
     payload_chunk_file_count: int | None = None
     orphan_payload_chunk_file_count: int | None = None
     taxonomy_snapshots_verified: int = 0
@@ -1670,21 +1673,44 @@ def audit_event_ledger_stream(
         commit_sha,
         root_bytes,
     )
-    # v3 descriptor resolution during manifest verification and later physical
-    # inventory shares one audit-wide request budget. Exact path reads through
-    # GitHubGitDataPort charge at the actual outbound Tree GET boundary.
+    # v3 exact payload-path work has five independent worst-case walks:
+    # descriptor objects, both manifest-part namespaces, and both physical
+    # chunk namespaces. Each can consume the existing 262-request namespace
+    # ceiling, so one audit-wide counter uses their sum.
     descriptor_tree_budget = (
         _TreeGetBudget(
             MAX_V3_PAYLOAD_PATH_TREE_GETS,
-            purpose="v3 payload descriptor and physical inventory",
+            purpose="v3 payload descriptor/manifest/physical path walks",
+        )
+        if payload_index.schema_version == 3
+        else None
+    )
+    # Payload-map B+ point lookups are a separate workload: they may repeat
+    # across event pages as node caches are cleared. They have an independent
+    # hard ceiling and are surfaced separately in the audit result.
+    payload_map_node_tree_budget = (
+        _TreeGetBudget(
+            MAX_V3_PAYLOAD_MAP_NODE_TREE_GETS,
+            purpose="v3 payload-map B+ node reads",
         )
         if payload_index.schema_version == 3
         else None
     )
     bounded_exact_read = getattr(port, "read_file_streaming_with_budget", None)
+    if payload_index.schema_version == 3:
+        if not callable(bounded_exact_read):
+            raise EventLedgerStreamAuditError(
+                "v3 payload audit requires a budget-aware exact-path reader"
+            )
+        try:
+            payload_index.bind_node_tree_get_budget(payload_map_node_tree_budget)
+        except ValueError as exc:
+            raise EventLedgerStreamAuditError(
+                f"v3 payload-map node request budgeting is unavailable: {exc}"
+            ) from exc
 
     def read_payload_file(pinned_commit: str, path: str) -> bytes | None:
-        if descriptor_tree_budget is not None and callable(bounded_exact_read):
+        if descriptor_tree_budget is not None:
             return bounded_exact_read(
                 pinned_commit,
                 path,
@@ -2646,6 +2672,14 @@ def audit_event_ledger_stream(
                 page_count=page_count,
                 last_event_sha256=last_event_sha,
                 payload_chunks_verified=payload_chunks_verified,
+                payload_path_tree_get_attempts=(
+                    None if descriptor_tree_budget is None else descriptor_tree_budget.used
+                ),
+                payload_map_node_tree_get_attempts=(
+                    None
+                    if payload_map_node_tree_budget is None
+                    else payload_map_node_tree_budget.used
+                ),
                 taxonomy_snapshots_verified=taxonomy_snapshots_verified,
                 facet_assignment_events_verified=facet_assignment_events_verified,
                 facet_assignment_reviews_verified=facet_assignment_reviews_verified,
@@ -3089,11 +3123,16 @@ def audit_event_ledger_stream(
                     "iter_file_entries_with_budget",
                     None,
                 )
-                if (
-                    use_blob_entries
-                    and descriptor_tree_budget is not None
-                    and callable(iter_file_entries_with_budget)
-                ):
+                iter_paths_with_budget = getattr(
+                    port,
+                    "iter_paths_with_budget",
+                    None,
+                )
+                if use_blob_entries and descriptor_tree_budget is not None:
+                    if not callable(iter_file_entries_with_budget):
+                        raise EventLedgerStreamAuditError(
+                            "v3 physical inventory requires a budget-aware blob-entry iterator"
+                        )
                     inventory = iter_file_entries_with_budget(
                         commit_sha,
                         prefix,
@@ -3101,6 +3140,16 @@ def audit_event_ledger_stream(
                     )
                 elif use_blob_entries:
                     inventory = iter_file_entries(commit_sha, prefix)
+                elif descriptor_tree_budget is not None:
+                    if not callable(iter_paths_with_budget):
+                        raise EventLedgerStreamAuditError(
+                            "v3 physical inventory requires a budget-aware exact-path iterator"
+                        )
+                    inventory = iter_paths_with_budget(
+                        commit_sha,
+                        prefix,
+                        tree_get_budget=descriptor_tree_budget,
+                    )
                 else:
                     inventory = iter_paths(commit_sha, prefix)
                 for item in inventory:
@@ -3341,6 +3390,14 @@ def audit_event_ledger_stream(
         event_record_file_count=event_record_file_count,
         orphan_event_record_count=orphan_event_record_count,
         payload_chunks_verified=payload_chunks_verified,
+        payload_path_tree_get_attempts=(
+            None if descriptor_tree_budget is None else descriptor_tree_budget.used
+        ),
+        payload_map_node_tree_get_attempts=(
+            None
+            if payload_map_node_tree_budget is None
+            else payload_map_node_tree_budget.used
+        ),
         payload_chunk_file_count=payload_chunk_file_count,
         orphan_payload_chunk_file_count=orphan_payload_chunk_file_count,
         taxonomy_snapshots_verified=taxonomy_snapshots_verified,
