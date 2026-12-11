@@ -1393,6 +1393,8 @@ def _open_event_ledger_audit_indexes(
     port: Any,
     commit_sha: str,
     root_bytes: bytes,
+    *,
+    tree_get_budget: Any | None = None,
 ):
     """Open event indexes plus the version-aware payload map at one exact commit."""
     from .event_ledger_payload_contract import (
@@ -1417,6 +1419,7 @@ def _open_event_ledger_audit_indexes(
                 commit_sha,
                 2,
                 pair.payload_chunks,
+                tree_get_budget=tree_get_budget,
             )
             return pair, payload_index
 
@@ -1424,6 +1427,7 @@ def _open_event_ledger_audit_indexes(
             port,
             commit_sha,
             root_bytes,
+            tree_get_budget=tree_get_budget,
         )
         root = _strict_json_object(root_bytes, "EventLedger v3 root descriptor")
         legacy_view = dict(root)
@@ -1574,9 +1578,35 @@ def audit_event_ledger_stream(
         raise EventLedgerStreamAuditError(f"invalid event-ledger audit profile: {exc}") from exc
     audit_profile_sha256 = audit_profile.sha256
 
-    read_exact_file = getattr(port, "read_file_streaming", None)
-    if not callable(read_exact_file):
-        read_exact_file = port.read_file
+    raw_read_exact_file = getattr(port, "read_file_streaming", None)
+    if not callable(raw_read_exact_file):
+        raw_read_exact_file = port.read_file
+
+    payload_tree_get_budget = None
+    if scan_orphan_payload_chunks:
+        new_budget = getattr(port, "new_payload_chunk_tree_get_budget", None)
+        if callable(new_budget):
+            try:
+                payload_tree_get_budget = new_budget()
+            except Exception as exc:
+                raise EventLedgerStreamAuditError(
+                    "payload inventory could not allocate its shared tree GET budget"
+                ) from exc
+
+    def read_exact_file(exact_commit_sha: str, exact_path: str):
+        # Chunk bytes read while verifying event manifests share the physical
+        # inventory's tree budget. Blob-entry reads bypass path resolution and
+        # therefore consume no additional Git Tree GETs.
+        if payload_tree_get_budget is not None and (
+            exact_path.startswith("memory/v1/interactions/chunks/")
+            or exact_path.startswith("memory/v1/artifacts/chunks/")
+        ):
+            return raw_read_exact_file(
+                exact_commit_sha,
+                exact_path,
+                tree_get_budget=payload_tree_get_budget,
+            )
+        return raw_read_exact_file(exact_commit_sha, exact_path)
 
     head_bytes = read_exact_file(commit_sha, EVENT_LEDGER_HEAD_PATH)
     if head_bytes is None:
@@ -1657,6 +1687,7 @@ def audit_event_ledger_stream(
         port,
         commit_sha,
         root_bytes,
+        tree_get_budget=payload_tree_get_budget,
     )
     if pair.event_count != event_count:
         raise EventLedgerStreamAuditError("event-ledger HEAD count disagrees with its event index roots")
@@ -3047,11 +3078,26 @@ def audit_event_ledger_stream(
                 # Fixed counters enforce the 256-way physical layout bound without
                 # retaining a corpus-sized set of paths or digests.
                 shard_counts = [0] * 256
-                inventory = (
-                    iter_file_entries(commit_sha, prefix)
-                    if use_blob_entries
-                    else iter_paths(commit_sha, prefix)
-                )
+                if payload_tree_get_budget is None:
+                    inventory = (
+                        iter_file_entries(commit_sha, prefix)
+                        if use_blob_entries
+                        else iter_paths(commit_sha, prefix)
+                    )
+                else:
+                    inventory = (
+                        iter_file_entries(
+                            commit_sha,
+                            prefix,
+                            tree_get_budget=payload_tree_get_budget,
+                        )
+                        if use_blob_entries
+                        else iter_paths(
+                            commit_sha,
+                            prefix,
+                            tree_get_budget=payload_tree_get_budget,
+                        )
+                    )
                 for item in inventory:
                     if use_blob_entries:
                         entry = item
