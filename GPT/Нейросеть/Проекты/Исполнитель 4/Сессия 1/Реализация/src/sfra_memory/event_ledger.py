@@ -3316,12 +3316,19 @@ def audit_event_ledger_stream(
                             next(phase_iterator)
                         except StopIteration:
                             break
-                        if inventory_items_scanned >= max_items_per_invocation:
-                            # A checkpoint at the aggregate limit would have no
-                            # room to verify another item on the next replay.
+                        # The next invocation replays every event manifest part
+                        # and this entire saved event-record prefix before it may
+                        # process another forward batch. Reserve that whole batch
+                        # now; a single free item is not enough to guarantee progress.
+                        if (
+                            inventory_items_scanned
+                            + max_phase_items_per_invocation
+                            > max_items_per_invocation
+                        ):
                             raise EventLedgerStreamAuditError(
-                                "orphan event-record phase exceeds the global inventory "
-                                "budget and cannot make bounded Mode A replay progress"
+                                "orphan event-record phase cannot replay its saved prefix "
+                                "and process the full next forward batch within the global "
+                                "inventory budget"
                             )
                         phase_token = AuditResumeCursor.create(
                             audit_profile,
