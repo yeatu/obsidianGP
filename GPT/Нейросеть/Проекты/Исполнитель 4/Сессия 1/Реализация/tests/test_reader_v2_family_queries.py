@@ -963,3 +963,45 @@ def test_candidate_v2_store_append_round_trips_into_reader_facet_query() -> None
     assert selected["object_sha256"] == appended_artifact.object_sha256
     assert selected["record"]["artifact_id"] == appended_artifact.logical_id
     assert selected["facet_assignments"] == [assignment]
+
+def test_candidate_v2_store_interaction_transcript_round_trips_from_chunks() -> None:
+    from sfra_memory.store import MemoryStore
+    from test_store import (
+        make_v2_fake_port,
+        sample_interaction,
+        seed_candidate_assignment_environment,
+    )
+
+    port = make_v2_fake_port()
+    seed_candidate_assignment_environment(port)
+    store = MemoryStore(port)
+
+    # Cross the candidate Store's 240 KiB inline threshold so the writer must
+    # externalize the transcript into immutable interaction chunk blobs.
+    record = sample_interaction(content="full transcript " + ("x" * 250_000))
+    expected_entries = record["entries"]
+    appended = store.append_interaction_record_v2(
+        record,
+        event_id="reader-store-round-trip-large-interaction",
+        actor_type="user",
+        actor_id="synthetic-test",
+        created_at=record["created_at"],
+    )
+
+    snapshot = port.snapshots[appended.commit_sha]
+    persisted = json.loads(snapshot[appended.object_path])
+    manifest = persisted["transcript_payload"]
+    assert persisted["entries"] == []
+    assert manifest["parts"]
+    assert all(part["path"] in snapshot for part in manifest["parts"])
+
+    restored = MemoryReader(port).load_interaction_transcript(
+        appended.object_sha256,
+        commit_sha=appended.commit_sha,
+    )
+
+    assert restored == expected_entries
+    assert all(
+        len(snapshot[part["path"]]) == part["byte_size"]
+        for part in manifest["parts"]
+    )
