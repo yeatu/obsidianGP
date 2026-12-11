@@ -63,7 +63,7 @@ from .facet_assignment_lineage import (
     validate_facet_assignment_lineage_head,
 )
 from .github_gitdata import (
-    MAX_PAYLOAD_LOCATION_DESCRIPTOR_TREE_GETS,
+    MAX_V3_PAYLOAD_PATH_TREE_GETS,
     MEMORY_ROOT,
     _TreeGetBudget,
 )
@@ -1672,8 +1672,8 @@ def audit_event_ledger_stream(
     # GitHubGitDataPort charge at the actual outbound Tree GET boundary.
     descriptor_tree_budget = (
         _TreeGetBudget(
-            MAX_PAYLOAD_LOCATION_DESCRIPTOR_TREE_GETS,
-            purpose="payload location descriptor and manifest-path resolution",
+            MAX_V3_PAYLOAD_PATH_TREE_GETS,
+            purpose="v3 payload descriptor and physical inventory",
         )
         if payload_index.schema_version == 3
         else None
@@ -3081,11 +3081,25 @@ def audit_event_ledger_stream(
                 # Fixed counters enforce the 256-way physical layout bound without
                 # retaining a corpus-sized set of paths or digests.
                 shard_counts = [0] * 256
-                inventory = (
-                    iter_file_entries(commit_sha, prefix)
-                    if use_blob_entries
-                    else iter_paths(commit_sha, prefix)
+                iter_file_entries_with_budget = getattr(
+                    port,
+                    "iter_file_entries_with_budget",
+                    None,
                 )
+                if (
+                    use_blob_entries
+                    and descriptor_tree_budget is not None
+                    and callable(iter_file_entries_with_budget)
+                ):
+                    inventory = iter_file_entries_with_budget(
+                        commit_sha,
+                        prefix,
+                        tree_get_budget=descriptor_tree_budget,
+                    )
+                elif use_blob_entries:
+                    inventory = iter_file_entries(commit_sha, prefix)
+                else:
+                    inventory = iter_paths(commit_sha, prefix)
                 for item in inventory:
                     if use_blob_entries:
                         entry = item
