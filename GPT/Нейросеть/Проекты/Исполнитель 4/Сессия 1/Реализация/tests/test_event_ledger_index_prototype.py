@@ -2732,6 +2732,7 @@ def test_streaming_event_audit_resumes_by_replaying_exact_prefix() -> None:
         page_size=2,
         scan_orphan_event_records=True,
         max_pages=1,
+        max_work_pages=3,
     )
     assert first.complete is False
     assert first.verified_event_count == 2
@@ -2742,6 +2743,7 @@ def test_streaming_event_audit_resumes_by_replaying_exact_prefix() -> None:
     expected_profile = AuditProfile.for_event_ledger_stream(
         page_size=2,
         max_pages=1,
+        max_work_pages=3,
         scan_orphan_event_records=True,
     )
     assert first.audit_profile_sha256 == expected_profile.sha256
@@ -2760,6 +2762,7 @@ def test_streaming_event_audit_resumes_by_replaying_exact_prefix() -> None:
         scan_orphan_event_records=True,
         resume_cursor=first.next_cursor,
         max_pages=1,
+        max_work_pages=3,
     )
     assert second.complete is False
     assert second.verified_event_count == 4
@@ -2774,6 +2777,7 @@ def test_streaming_event_audit_resumes_by_replaying_exact_prefix() -> None:
         scan_orphan_event_records=True,
         resume_cursor=second.next_cursor,
         max_pages=1,
+        max_work_pages=3,
     )
     assert final.complete is True
     assert final.verified_event_count == 5
@@ -2950,21 +2954,29 @@ def test_streaming_event_audit_forged_later_cursor_position_cannot_skip_prefix()
     assert resumed.replayed_page_count == 4
 
 
-def test_streaming_event_audit_does_not_issue_dead_end_cursor_for_replay_budget() -> None:
+@pytest.mark.parametrize("max_work_pages", [1, 2])
+def test_streaming_event_audit_rejects_work_budget_that_cannot_complete_replay(
+    max_work_pages: int,
+) -> None:
     port, _root = make_empty_atomic_ledger_port()
     for number in range(1, 4):
         append_synthetic_event(port, number)
+    port.read_calls.clear()
 
-    # The first page can be verified, but the bound profile leaves no budget
-    # to replay it and verify a new page on the next invocation.
+    # Three events at page_size=1 need three pages even on the final replay
+    # invocation. A smaller immutable budget can never complete this audit.
     with pytest.raises(EventLedgerStreamAuditError, match="work budget"):
         audit_event_ledger_stream(
             port,
             port.head,
             page_size=1,
             max_pages=1,
-            max_work_pages=1,
+            max_work_pages=max_work_pages,
         )
+
+    # Reject the impossible profile immediately after reading HEAD, before
+    # loading the root descriptor or any B+ tree pages.
+    assert port.read_calls == [(port.head, EVENT_LEDGER_HEAD_PATH)]
 
 
 @pytest.mark.parametrize(
