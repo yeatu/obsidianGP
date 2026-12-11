@@ -57,6 +57,38 @@ def payload_chunk_location_object_path(sha256: str) -> str:
     )
 
 
+_LOCATION_OBJECT_RELATIVE_PATH_RE = re.compile(r"^([0-9a-f]{2})/([0-9a-f]{62})[.]json$")
+
+
+def parse_payload_chunk_location_object_inventory_path(path: str) -> tuple[str, int]:
+    """Parse one canonical descriptor blob path and return its SHA-256 ref and shard.
+
+    Location descriptors use a fixed 256-way two-hex shard layout. The filename
+    is the content digest; aliases, non-canonical prefixes and malformed shards
+    are rejected before the blob is read.
+    """
+    if (
+        not isinstance(path, str)
+        or not path.startswith(PAYLOAD_CHUNK_LOCATION_OBJECT_PATH_PREFIX)
+    ):
+        raise PayloadChunkLocationObjectError(
+            "payload location object inventory path is outside its descriptor directory"
+        )
+    relative = path[len(PAYLOAD_CHUNK_LOCATION_OBJECT_PATH_PREFIX):]
+    match = _LOCATION_OBJECT_RELATIVE_PATH_RE.fullmatch(relative)
+    if match is None:
+        raise PayloadChunkLocationObjectError(
+            "payload location object inventory path is not canonical two-hex sharded form"
+        )
+    shard_hex, suffix = match.groups()
+    object_sha256 = "sha256:" + shard_hex + suffix
+    if path != payload_chunk_location_object_path(object_sha256):
+        raise PayloadChunkLocationObjectError(
+            "payload location object inventory path is not canonical for its content digest"
+        )
+    return object_sha256, int(shard_hex, 16)
+
+
 def build_payload_chunk_location_object(
     namespace: str,
     chunk_sha256: str,
