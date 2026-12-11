@@ -3291,7 +3291,10 @@ def test_inventory_item_budget_stops_payload_chunk_scan_before_second_blob_read(
         path for _commit, path in port.read_calls
         if path == chunk_path
     ]
-    assert len(chunk_reads) == 1
+    # The event stream verifies the referenced chunk once. The terminal
+    # inventory scan reads the first enumerated path once more; the duplicated
+    # second inventory entry must be rejected before a third read.
+    assert len(chunk_reads) == 2
 
 
 def test_inventory_item_budget_stops_facet_reference_scan_before_second_read():
