@@ -15,7 +15,7 @@ from sfra_memory.event_ledger import (
 )
 from sfra_memory.event_ledger_payload_contract import (
     EVENT_LEDGER_V3_FORMAT,
-    PAYLOAD_CHUNK_LOCATION_VALUE_V1,
+    PAYLOAD_CHUNK_LOCATION_REF_VALUE_V1,
 )
 from sfra_memory.event_ledger_payload_index import (
     EventLedgerPayloadChunkIndex,
@@ -159,7 +159,7 @@ def _make_v3_snapshot() -> tuple[dict[str, bytes], bytes, dict[tuple[str, str], 
     root = json.loads(pair.root_descriptor().decode("utf-8"))
     root["format"] = EVENT_LEDGER_V3_FORMAT
     root["schema_version"] = 3
-    root["payload_chunk_value"] = PAYLOAD_CHUNK_LOCATION_VALUE_V1
+    root["payload_chunk_value"] = PAYLOAD_CHUNK_LOCATION_REF_VALUE_V1
     root["payload_chunk_count"] = pair.payload_chunk_count
     root["payload_chunk_root"] = pair.payload_chunks.root.as_json()
     root_bytes = canonical_json_bytes(root)
