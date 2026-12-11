@@ -3882,6 +3882,12 @@ def test_streaming_audit_resumes_terminal_event_record_inventory_phase() -> None
     assert first.verified_event_count == first.event_count == 5
     assert first.event_record_file_count == 2
     assert first.orphan_event_record_count is None
+    # The Entity Registry predecessor must be complete before a terminal
+    # inventory cursor is returned; the partial result never skips that audit.
+    assert first.entity_revisions_verified is not None
+    assert first.entities_verified is not None
+    assert first.relation_revisions_verified is not None
+    assert first.relations_verified is not None
     assert first.resume_phase == "orphan_event_records"
     assert first.verified_phase_items == 2
     assert first.next_cursor is not None
