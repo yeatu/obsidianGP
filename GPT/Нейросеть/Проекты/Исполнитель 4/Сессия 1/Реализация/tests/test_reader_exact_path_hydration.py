@@ -108,7 +108,12 @@ def test_interaction_transcript_chunks_use_exact_path_reads() -> None:
         },
     }
 
-    restored = MemoryReader(port)._load_interaction_entries(COMMIT, record)
+    reader = MemoryReader(port)
+    reader._remember_snapshot(
+        COMMIT,
+        {"format": "sfra.memory.catalogue.v1", "generation": 1},
+    )
+    restored = reader._load_interaction_entries(COMMIT, record)
 
     assert restored == entries
     assert port.streaming_reads == [(COMMIT, path)]
