@@ -1781,7 +1781,7 @@ def test_public_v3_payload_inventory_preflights_reused_manifest_parts_against_un
     assert expected_prefixes.issubset(set(directory_walks))
     assert set(directory_walks).issubset(expected_prefixes)
 
-def def test_public_catalogue_object_inventory_preflights_replay_plus_full_indexed_count(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_public_catalogue_object_inventory_preflights_replay_plus_full_indexed_count(monkeypatch: pytest.MonkeyPatch) -> None:
     from sfra_memory.event_ledger import audit_event_ledger_stream
 
     port, record, _chunks, appended = _append_public_v3_chunked_interaction()
