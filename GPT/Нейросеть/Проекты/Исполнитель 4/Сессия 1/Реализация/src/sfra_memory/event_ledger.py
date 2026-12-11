@@ -1466,11 +1466,11 @@ def _validate_payload_inventory_mode(
     *,
     scan_orphan_payload_chunks: bool,
 ) -> None:
-    """Reject incomplete v3 physical reconciliation until its bounded scanner exists."""
-    if scan_orphan_payload_chunks and getattr(payload_index, "schema_version", None) == 3:
+    """Require an explicitly supported payload-map version for inventory scans."""
+    schema_version = getattr(payload_index, "schema_version", None)
+    if schema_version not in {2, 3}:
         raise EventLedgerStreamAuditError(
-            "v3 payload location directory reconciliation is not available in this audit pass; "
-            "refusing to run the v2 flat-only orphan scan"
+            "payload chunk inventory requires an explicit EventLedger v2 or v3 location contract"
         )
 
 
@@ -1512,9 +1512,9 @@ def audit_event_ledger_stream(
     Set the orphan-scan flags when the port provides paired exact-commit
     iter_file_entries(commit_sha, prefix) and read_blob_entry(entry) methods, or
     the legacy exact-commit iter_paths(commit_sha, prefix) + read_file fallback.
-    Physical orphan scans remain v2-only until descriptor-aware v3 directory
-    reconciliation exists; manifest-backed v2/v3 payloads are still verified
-    against their exact commit's version-aware location index. Taxonomy
+    Physical orphan scans reconcile v2 digest-only entries against flat
+    paths and v3 descriptor entries against their exact flat or sharded paths.
+    Every v3 descriptor is resolved from the same pinned commit. Taxonomy
     proposal/activation snapshots are replayed in event
     order against the initial taxonomy and final catalogue pointer. Facet
     assignment proposals, review transitions, cardinality-one constraints and
@@ -3109,16 +3109,38 @@ def audit_event_ledger_stream(
                         raise EventLedgerStreamAuditError(
                             "payload chunk file is missing, oversized or corrupt"
                         )
-                    # A v2 digest-only root has no path-scheme/location value.
-                    # Its Reader contract therefore resolves only the legacy flat
-                    # location; a sharded physical path is not certified by a digest hit.
-                    if (
-                        _path_scheme != FLAT_SHA256_V1
-                        or pair.payload_chunks.get(payload_chunk_key(namespace, digest)) != digest
-                    ):
-                        orphan_payload_chunk_file_count += 1
+                    if payload_index.schema_version == 3:
+                        # A v3 physical file is indexed only when its exact
+                        # descriptor binds this namespace, digest, path and scheme.
+                        # resolve() validates descriptor bytes/hash/key at commit_sha.
+                        try:
+                            location = payload_index.resolve(namespace, digest)
+                        except ValueError as exc:
+                            raise EventLedgerStreamAuditError(
+                                f"payload chunk location descriptor is invalid: {exc}"
+                            ) from exc
+                        if (
+                            location is None
+                            or location.schema_version != 3
+                            or location.namespace != namespace
+                            or location.sha256 != digest
+                            or location.path != path
+                            or location.path_scheme != _path_scheme
+                        ):
+                            orphan_payload_chunk_file_count += 1
+                        else:
+                            indexed_payload_chunk_file_count += 1
                     else:
-                        indexed_payload_chunk_file_count += 1
+                        # A v2 digest-only root has no path-scheme/location
+                        # value and therefore certifies only the legacy flat
+                        # location. A v2 digest hit never certifies a shard.
+                        if (
+                            _path_scheme != FLAT_SHA256_V1
+                            or pair.payload_chunks.get(payload_chunk_key(namespace, digest)) != digest
+                        ):
+                            orphan_payload_chunk_file_count += 1
+                        else:
+                            indexed_payload_chunk_file_count += 1
                     if payload_chunk_file_count % page_size == 0:
                         clear_audit_index_caches()
         except EventLedgerStreamAuditError:
