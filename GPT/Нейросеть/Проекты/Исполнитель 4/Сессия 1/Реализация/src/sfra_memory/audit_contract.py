@@ -186,6 +186,59 @@ class AuditProfile:
         _require_identifier(self.auditor_contract, "auditor_contract")
         _require_identifier(self.path_traversal_contract, "path_traversal_contract")
 
+    @classmethod
+    def for_event_ledger_stream(
+        cls,
+        *,
+        page_size: int = 256,
+        max_pages: int | None = None,
+        max_work_pages: int | None = None,
+        scan_orphan_event_records: bool = False,
+        scan_orphan_payload_chunks: bool = False,
+        scan_orphan_taxonomy_snapshots: bool = False,
+        scan_orphan_facet_assignment_references: bool = False,
+        scan_catalogue_objects: bool = False,
+        max_items_per_invocation: int = MAX_AUDIT_ITEMS_PER_INVOCATION,
+        max_tree_entries: int = MAX_AUDIT_TREE_ENTRIES,
+        max_response_bytes: int = MAX_AUDIT_RESPONSE_BYTES,
+    ) -> "AuditProfile":
+        """Build the one canonical profile for candidate EventLedger stream runs.
+
+        Scan flags become selected report phases. Cursor advancement and replay
+        budgets are profile inputs too, so a resume cannot silently change them.
+        """
+        scan_options = {
+            "orphan_event_records": scan_orphan_event_records,
+            "orphan_payload_chunks": scan_orphan_payload_chunks,
+            "orphan_taxonomy_snapshots": scan_orphan_taxonomy_snapshots,
+            "orphan_assignment_references": scan_orphan_facet_assignment_references,
+            "catalogue_objects": scan_catalogue_objects,
+        }
+        for label, enabled in scan_options.items():
+            if type(enabled) is not bool:
+                raise AuditContractError(f"{label} scan option must be a boolean")
+
+        selected_phases = {
+            "events",
+            "index_reconciliation",
+            "catalogue_taxonomy_reconciliation",
+            *(phase for phase, enabled in scan_options.items() if enabled),
+        }
+        required_phases = tuple(
+            phase for phase in SUPPORTED_AUDIT_PHASES if phase in selected_phases
+        )
+        return cls(
+            required_phases=required_phases,
+            page_size=page_size,
+            max_items_per_invocation=max_items_per_invocation,
+            max_tree_entries=max_tree_entries,
+            max_response_bytes=max_response_bytes,
+            max_event_pages_per_invocation=max_pages,
+            max_event_work_pages_per_invocation=max_work_pages,
+            auditor_contract=_EVENT_LEDGER_AUDITOR_CONTRACT,
+            path_traversal_contract=_EVENT_LEDGER_TRAVERSAL_CONTRACT,
+        )
+
     def to_payload(self) -> dict[str, Any]:
         """Return the exact canonical JSON payload used to identify this profile."""
         return {
