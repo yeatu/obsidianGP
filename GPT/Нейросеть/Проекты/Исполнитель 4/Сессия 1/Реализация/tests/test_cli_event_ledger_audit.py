@@ -172,6 +172,37 @@ def test_candidate_event_audit_cli_forwards_resume_cursor_and_work_budgets(monke
     assert calls[0]["scan_catalogue_objects"] is True
 
 
+def test_candidate_event_audit_cli_forwards_phase_resume_cursor_and_batch_budget(
+    monkeypatch,
+    capsys,
+):
+    calls = install(monkeypatch)
+    phase_cursor = "sfra.memory.audit-resume-cursor.v1:synthetic"
+
+    assert cli.main([
+        "audit-event-ledger",
+        "--repository", "yeatu/obsidianGP",
+        "--commit-sha", PINNED_SHA,
+        "--scan-orphan-taxonomy-snapshots",
+        "--phase-resume-cursor", phase_cursor,
+        "--max-pages", "4",
+        "--max-work-pages", "4",
+        "--max-items-per-invocation", "10",
+        "--max-phase-items-per-invocation", "1",
+    ]) == 0
+
+    output = capsys.readouterr()
+    assert output.err == ""
+    assert calls[0]["phase_resume_cursor"] == phase_cursor
+    assert calls[0]["resume_cursor"] is None
+    assert calls[0]["scan_orphan_taxonomy_snapshots"] is True
+    assert calls[0]["max_pages"] == 4
+    assert calls[0]["max_work_pages"] == 4
+    assert calls[0]["max_items_per_invocation"] == 10
+    assert calls[0]["max_phase_items_per_invocation"] == 1
+
+
+
 def test_candidate_event_audit_cli_reports_integrity_failures_without_traceback(
     monkeypatch,
     capsys,
