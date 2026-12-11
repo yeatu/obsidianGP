@@ -5,6 +5,8 @@ import pytest
 from sfra_memory.canonical import canonical_json_bytes, content_digest
 from sfra_memory.event_ledger import (
     EVENT_LEDGER_HEAD_PATH,
+    event_id_key,
+    event_ledger_root_path,
     event_payload_object_path,
     event_record_path,
 )
@@ -20,6 +22,7 @@ from sfra_memory.payload_chunk_manifest import (
 from sfra_memory.payload_chunks import FLAT_SHA256_V1, SHA256_PREFIX_2_V1, payload_chunk_path
 from sfra_memory.payload_chunk_location_objects import payload_chunk_location_object_path
 from sfra_memory.store import MemoryStore, MemoryStoreError
+from sfra_memory.event_ledger_v3_store import _load_v3_writer
 from sfra_memory.github_gitdata import BranchConflict, GitHubGitDataPort
 from sfra_memory.catalogue_index import CatalogueIndexError, CatalogueIndexPair
 from sfra_memory.event_ledger_v3_writer_index import EventLedgerV3IndexWriter, EventLedgerV3WriterError
@@ -28,6 +31,7 @@ from types import SimpleNamespace
 
 from test_store import (
     BRANCH,
+    CATALOGUE,
     HEAD_1,
     FakeGitDataPort,
     make_v2_fake_port,
@@ -486,3 +490,109 @@ def test_v3_store_normalizes_writer_adapter_errors(monkeypatch, failure_point):
 
     assert port.head == first.commit_sha
     assert len(port.snapshots) == 2
+
+def test_v3_writer_previous_event_digest_tracks_penultimate_ordered_entry():
+    port = _candidate_port()
+    writer = EventLedgerV3IndexWriter.empty_for_commit(port, port.head)
+
+    assert writer.previous_event_sha256 is None
+
+    first_sha = content_digest(b"first exact event")
+    assert writer.append_event("previous-event-1", first_sha)
+    assert writer.previous_event_sha256 is None
+
+    second_sha = content_digest(b"second exact event")
+    assert writer.append_event("previous-event-2", second_sha)
+    assert writer.previous_event_sha256 == first_sha
+
+
+def test_v3_store_loader_rejects_matching_but_incorrect_tail_predecessor():
+    port = _candidate_port()
+    base_head = port.head
+    writer = EventLedgerV3IndexWriter.empty_for_commit(port, base_head)
+
+    first_event = {
+        "format": "sfra.memory.event.v1",
+        "schema_version": 1,
+        "event_id": "corrupt-chain-event-1",
+        "sequence": 1,
+        "event_type": "interaction_record_added",
+        "created_at": "2026-12-11T12:00:00Z",
+        "actor": {"actor_type": "user", "actor_id": "synthetic-owner"},
+        "target": {"target_type": "interaction", "target_id": "synthetic-1"},
+        "payload_sha256": content_digest(b"synthetic payload 1"),
+        "previous_event_sha256": None,
+        "metadata": {"record_kind": "interaction_record"},
+    }
+    first_bytes = canonical_json_bytes(first_event)
+    first_sha = content_digest(first_bytes)
+    assert writer.append_event(first_event["event_id"], first_sha)
+
+    # HEAD and tail will agree on this false pointer. It is deliberately not
+    # the digest held at the penultimate ordered sequence (event_count - 2).
+    incorrect_previous_sha = content_digest(b"not the previous event")
+    assert incorrect_previous_sha != first_sha
+    tail_event = {
+        "format": "sfra.memory.event.v1",
+        "schema_version": 1,
+        "event_id": "corrupt-chain-event-2",
+        "sequence": 2,
+        "event_type": "interaction_record_added",
+        "created_at": "2026-12-11T12:01:00Z",
+        "actor": {"actor_type": "user", "actor_id": "synthetic-owner"},
+        "target": {"target_type": "interaction", "target_id": "synthetic-2"},
+        "payload_sha256": content_digest(b"synthetic payload 2"),
+        "previous_event_sha256": incorrect_previous_sha,
+        "metadata": {"record_kind": "interaction_record"},
+    }
+    tail_bytes = canonical_json_bytes(tail_event)
+    tail_sha = content_digest(tail_bytes)
+    assert writer.append_event(tail_event["event_id"], tail_sha)
+
+    root_bytes = writer.root_descriptor()
+    root_sha = content_digest(root_bytes)
+    root_path = event_ledger_root_path(root_sha)
+    updates = dict(writer.pending_updates())
+    updates[root_path] = root_bytes
+    updates[event_record_path(first_sha)] = first_bytes
+    updates[event_record_path(tail_sha)] = tail_bytes
+    updates[EVENT_LEDGER_HEAD_PATH] = canonical_json_bytes({
+        "event_count": 2,
+        "event_id_key": event_id_key(tail_event["event_id"]),
+        "event_sha256": tail_sha,
+        "format": "sfra.memory.event-ledger-head.v2",
+        "previous_event_sha256": incorrect_previous_sha,
+        "root_path": root_path,
+        "root_sha256": root_sha,
+        "schema_version": 2,
+        "sequence": 2,
+    })
+    catalogue = json.loads(port.read_file(base_head, CATALOGUE))
+    catalogue["generation"] = 2
+    catalogue["event_head"] = {
+        "sequence": 2,
+        "event_id": tail_event["event_id"],
+        "event_sha256": tail_sha,
+    }
+    catalogue["updated_at"] = "2026-12-11T12:01:00Z"
+    updates[CATALOGUE] = canonical_json_bytes(catalogue)
+
+    exact_head = port.commit_files(
+        updates,
+        expected_head=base_head,
+        message="Synthetic malformed EventLedger predecessor fixture",
+        branch=BRANCH,
+    )
+    exact_catalogue = json.loads(port.read_file(exact_head, CATALOGUE))
+    store = MemoryStore(port)
+    before_snapshot_count = len(port.snapshots)
+
+    with pytest.raises(
+        MemoryStoreError,
+        match="predecessor does not match the penultimate ordered event",
+    ):
+        _load_v3_writer(store, exact_head, exact_catalogue)
+
+    assert port.head == exact_head
+    assert len(port.snapshots) == before_snapshot_count
+

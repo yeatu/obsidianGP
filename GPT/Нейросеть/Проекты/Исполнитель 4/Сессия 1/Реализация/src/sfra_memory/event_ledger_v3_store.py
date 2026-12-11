@@ -209,6 +209,16 @@ def _load_v3_writer(store: Any, head: str, catalogue: Mapping[str, Any]) -> Even
         ) from None
     if writer.event_count != event_count:
         raise MemoryStoreError("candidate v3 EventLedger root count disagrees with HEAD")
+    try:
+        indexed_previous_sha = writer.previous_event_sha256
+    except EventLedgerV3WriterError as exc:
+        raise MemoryStoreError(
+            f"candidate v3 EventLedger predecessor lookup failed: {exc}"
+        ) from None
+    if indexed_previous_sha != previous_sha:
+        raise MemoryStoreError(
+            "candidate v3 EventLedger predecessor does not match the penultimate ordered event"
+        )
 
     tail_bytes = _read_exact(store, head, event_record_path(event_sha))
     if not isinstance(tail_bytes, bytes) or content_digest(tail_bytes) != event_sha:
