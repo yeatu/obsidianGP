@@ -234,3 +234,13 @@ def test_payload_chunk_shard_limit_cannot_be_raised_above_contract() -> None:
             max_files_per_shard=MAX_FILES_PER_PREFIX_SHARD + 1,
         )
 
+@pytest.mark.parametrize("codepoint", [0xD800, 0xDFFF])
+def test_payload_chunk_location_rejects_isolated_unicode_surrogates(codepoint: int) -> None:
+    digest = "sha256:" + "ab" + "c" * 62
+    with pytest.raises(PayloadChunkPathError, match="UTF-8"):
+        parse_payload_chunk_location_value(
+            chr(codepoint),
+            namespace="interactions",
+            digest=digest,
+        )
+
