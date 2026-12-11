@@ -1342,7 +1342,10 @@ def audit_event_ledger_stream(
     and each event's canonical payload object. Interaction/artifact payload
     manifests are checked one chunk at a time, with a 20 MiB per-record bound.
     Tree-node caches are cleared after every page so memory use does not grow
-    with ledger length. Mode A resume cursors carry only a phase position and
+    with ledger length. max_pages limits forward event pages after replay;
+    max_work_pages limits all event pages read in this invocation, including
+    the replayed prefix. Neither setting bounds the later directory orphan scans,
+    which run only during finalization. Mode A resume cursors carry only a phase position and
     exact snapshot/profile bindings. Every resume replays the event prefix from
     sequence zero before advancing; cursor contents never supply semantic state
     and never authorize skipping an earlier page.
@@ -2289,10 +2292,6 @@ def audit_event_ledger_stream(
                 facet_assignment_reviews_verified=facet_assignment_reviews_verified,
                 facet_assignment_id_entries_verified=facet_assignment_id_entries_verified,
                 facet_assignment_cardinality_groups_verified=facet_assignment_cardinality_groups_verified,
-                entity_revisions_verified=entity_revisions_verified,
-                entities_verified=entities_verified,
-                relation_revisions_verified=relation_revisions_verified,
-                relations_verified=relations_verified,
                 complete=False,
                 verified_event_count=expected_sequence - 1,
                 next_cursor=encoded_cursor,
