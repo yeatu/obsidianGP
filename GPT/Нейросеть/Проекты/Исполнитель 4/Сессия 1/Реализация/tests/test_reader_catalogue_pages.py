@@ -207,7 +207,7 @@ def test_v2_catalogue_page_reader_uses_exact_commit_and_bounded_tree_reads():
     assert {commit for commit, _path in port.calls} == {HEAD_A}
 
     node_calls = [path for _commit, path in port.calls if path.startswith(INDEX_NODE_PATH_PREFIX)]
-    assert len(node_calls) < 8  # Only the exact root-to-leaf path(s), not the complete index.
+    assert len(node_calls) < 16  # Includes at most one legacy-path fallback per selected node.
     assert len(node_calls) > 0
 
 
