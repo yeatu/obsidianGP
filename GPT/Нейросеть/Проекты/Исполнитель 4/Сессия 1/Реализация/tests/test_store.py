@@ -1301,6 +1301,21 @@ def test_v2_writer_reloads_after_competing_fast_forward_append():
     assert len(port.snapshots) == 3
     assert port.force_used is False
 
+    # The committed stream retains both writers' identities in append order.
+    snapshot = port.snapshots[result.commit_sha]
+    winning_event = json.loads(
+        snapshot[event_record_path(port.competing_result.event_sha256)]
+    )
+    retried_event = json.loads(snapshot[event_record_path(result.event_sha256)])
+    assert winning_event["event_id"] == "session-27-concurrent-winner"
+    assert winning_event["sequence"] == 1
+    assert retried_event["event_id"] == "session-27-turn-1"
+    assert retried_event["sequence"] == 2
+    assert retried_event["previous_event_sha256"] == port.competing_result.event_sha256
+    persisted_catalogue = json.loads(snapshot[CATALOGUE])
+    assert persisted_catalogue["generation"] == 2
+    assert persisted_catalogue["event_head"]["event_sha256"] == result.event_sha256
+
     from sfra_memory.event_ledger import audit_event_ledger_stream
 
     report = audit_event_ledger_stream(
