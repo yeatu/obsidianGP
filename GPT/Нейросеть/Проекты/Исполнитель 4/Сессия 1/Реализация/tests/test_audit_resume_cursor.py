@@ -389,6 +389,23 @@ def test_event_phase_cursor_position_accumulates_across_forward_page_invocations
     )
     snapshot = make_snapshot()
 
+    insufficient_work_profile = AuditProfile.for_event_ledger_stream(
+        page_size=10,
+        max_pages=1,
+        max_work_pages=2,
+    )
+    with pytest.raises(
+        AuditResumeCursorError,
+        match="max_event_work_pages_per_invocation",
+    ):
+        AuditResumeCursor.create(
+            insufficient_work_profile,
+            snapshot,
+            event_count=30,
+            phase="events",
+            phase_position=20,
+        )
+
     # Invocation 1 can advance one new page and emit position 10.
     first_cursor = AuditResumeCursor.create(
         profile,
