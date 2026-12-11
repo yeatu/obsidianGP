@@ -2681,6 +2681,23 @@ def test_streaming_event_audit_fails_closed_on_orphan_catalogue_object() -> None
         )
 
 
+def test_streaming_event_audit_preflights_assignment_reference_scan_without_lineage() -> None:
+    port, _root = make_empty_atomic_ledger_port()
+
+    with pytest.raises(
+        EventLedgerStreamAuditError,
+        match="orphan_assignment_references phase requires a pinned lineage HEAD and roots",
+    ):
+        audit_event_ledger_stream(
+            port,
+            port.head,
+            scan_orphan_facet_assignment_references=True,
+        )
+
+    # Snapshot/profile binding is checked before any directory scan begins.
+    assert port.path_scan_calls == []
+
+
 def test_streaming_event_audit_fails_closed_when_catalogue_is_missing() -> None:
     port, _root = make_empty_atomic_ledger_port()
     commit_sha = seed_candidate_v2_catalogue(port)
