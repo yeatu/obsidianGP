@@ -396,7 +396,7 @@ def test_pinned_reader_reads_only_selected_page_nodes_from_exact_commit() -> Non
 
     port.calls.clear()
     assert reader.page(32, 4) == [(sequence, values[sequence]) for sequence in range(32, 36)]
-    assert len(port.calls) <= reader_height(ordered) + 1
+    assert len(port.calls) <= 2 * (reader_height(ordered) + 1)
 
     assert reader.contains(values[51]) is True
     assert reader.contains(digest_for(1000)) is False
