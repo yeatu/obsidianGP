@@ -1,0 +1,321 @@
+from __future__ import annotations
+
+import hashlib
+import tracemalloc
+from dataclasses import dataclass
+from types import SimpleNamespace
+
+from sfra_memory.canonical import canonical_json_bytes, content_digest
+from sfra_memory.event_ledger import audit_event_ledger_stream
+from sfra_memory.event_ledger_v3_writer_index import _unused  # type: ignore[attr-defined]
+from sfra_memory.github_gitdata import (
+    GitTreeRequestBudget,
+    MAX_BLOB_BYTES,
+    MAX_PAYLOAD_CHUNK_NAMESPACE_TREE_GETS,
+    MAX_PAYLOAD_LOCATION_DESCRIPTOR_TREE_GETS,
+)
+from sfra_memory.payload_chunk_manifest import (
+    PayloadChunkManifestPart,
+    build_payload_chunk_manifest_v2,
+)
+from sfra_memory.payload_chunks import SHA256_PREFIX_2_V1, payload_chunk_path
+from sfra_memory.store import MemoryStore
+from test_store import sample_interaction
+from test_store_v3 import _append_args, _candidate_port
+
+
+INTERACTION_MEDIA = "application/vnd.sfra.interaction-entries+json"
+PINNED_EVENT_ID = "public-auditor-resource-envelope"
+
+
+class StreamingPublicAuditPort:
+    """Exact-commit synthetic port whose inventory working set is constant-sized.
+
+    The immutable snapshot and its sorted path tuple are built before tracing
+    starts. The iterator then yields one metadata descriptor at a time and
+    never materializes a per-prefix path list. Exact reads are in-memory, so
+    they consume no synthetic Git Tree GET budget units.
+    """
+
+    __slots__ = (
+        "_commit_sha",
+        "_files",
+        "_paths",
+        "_invocation_budget",
+        "_walk_budgets",
+        "_active_entries",
+        "_max_active_entries",
+        "_entry_scan_count",
+        "_blob_read_count",
+        "_exact_read_count",
+        "_max_blob_bytes",
+    )
+
+    def __init__(self, commit_sha: str, files: dict[str, bytes]) -> None:
+        self._commit_sha = commit_sha
+        self._files = files
+        self._paths = tuple(sorted(files))
+        self._invocation_budget: GitTreeRequestBudget | None = None
+        self._walk_budgets: dict[str, GitTreeRequestBudget] = {}
+        self._active_entries = 0
+        self._max_active_entries = 0
+        self._entry_scan_count = 0
+        self._blob_read_count = 0
+        self._exact_read_count = 0
+        self._max_blob_bytes = 0
+
+    def _check_commit(self, commit_sha: str) -> None:
+        if commit_sha != self._commit_sha:
+            raise AssertionError("public Auditor escaped its exact immutable commit")
+
+    @staticmethod
+    def _git_blob_sha(raw: bytes) -> str:
+        header = f"blob {len(raw)}\\x00".encode("ascii")
+        return hashlib.sha1(header + raw).hexdigest()
+
+    def _bind_budget(self, budget: GitTreeRequestBudget) -> None:
+        root = budget if budget.parent is None else budget.parent
+        if self._invocation_budget is None:
+            self._invocation_budget = root
+        elif self._invocation_budget is not root:
+            raise AssertionError("public Auditor used more than one invocation Tree GET budget")
+
+    def read_file_streaming(self, commit_sha: str, path: str) -> bytes | None:
+        self._check_commit(commit_sha)
+        self._exact_read_count += 1
+        return self._files.get(path)
+
+    def read_file(self, commit_sha: str, path: str) -> bytes | None:
+        return self.read_file_streaming(commit_sha, path)
+
+    def read_file_streaming_with_budget(
+        self,
+        commit_sha: str,
+        path: str,
+        *,
+        tree_get_budget: GitTreeRequestBudget,
+    ) -> bytes | None:
+        self._check_commit(commit_sha)
+        self._bind_budget(tree_get_budget)
+        self._exact_read_count += 1
+        return self._files.get(path)
+
+    def iter_file_entries(
+        self,
+        commit_sha: str,
+        prefix: str,
+        *,
+        tree_get_budget: GitTreeRequestBudget,
+    ):
+        self._check_commit(commit_sha)
+        self._bind_budget(tree_get_budget)
+        expected_limits = {
+            "memory/v1/ledger/v3/payload-chunk-locations/sha256/":
+                MAX_PAYLOAD_LOCATION_DESCRIPTOR_TREE_GETS,
+            "memory/v1/interactions/chunks/":
+                MAX_PAYLOAD_CHUNK_NAMESPACE_TREE_GETS,
+            "memory/v1/artifacts/chunks/":
+                MAX_PAYLOAD_CHUNK_NAMESPACE_TREE_GETS,
+        }
+        expected_limit = expected_limits.get(prefix)
+        if expected_limit is None or tree_get_budget.limit != expected_limit:
+            raise AssertionError("public Auditor requested an unexpected inventory prefix/budget")
+        previous = self._walk_budgets.setdefault(prefix, tree_get_budget)
+        if previous is not tree_get_budget:
+            raise AssertionError("a physical prefix did not reuse its invocation-owned child budget")
+
+        self._entry_scan_count += 1
+        for path in self._paths:
+            if not path.startswith(prefix):
+                continue
+            raw = self._files[path]
+            entry = SimpleNamespace(
+                commit_sha=commit_sha,
+                path=path,
+                size=len(raw),
+                blob_sha=self._git_blob_sha(raw),
+            )
+            self._active_entries += 1
+            self._max_active_entries = max(self._max_active_entries, self._active_entries)
+            try:
+                yield entry
+            finally:
+                self._active_entries -= 1
+
+    def read_blob_entry(self, entry) -> bytes:
+        self._check_commit(entry.commit_sha)
+        raw = self._files.get(entry.path)
+        if (
+            not isinstance(raw, bytes)
+            or len(raw) != entry.size
+            or self._git_blob_sha(raw) != entry.blob_sha
+        ):
+            raise ValueError("synthetic Git blob entry is missing or inconsistent")
+        self._blob_read_count += 1
+        self._max_blob_bytes = max(self._max_blob_bytes, len(raw))
+        return raw
+
+
+@dataclass(frozen=True, slots=True)
+class PublicAuditMeasurement:
+    chunk_count: int
+    event_count: int
+    descriptor_and_chunk_blob_reads: int
+    exact_path_reads: int
+    prefix_scans: int
+    max_active_entries: int
+    inventory_items_scanned: int
+    peak_traced_bytes: int
+
+
+def _build_public_v3_snapshot(chunk_count: int) -> tuple[str, dict[str, bytes]]:
+    """Build one candidate v3 interaction with many unique physical chunks."""
+    if type(chunk_count) is not int or chunk_count < 1:
+        raise ValueError("chunk_count must be a positive integer")
+
+    sample = sample_interaction()
+    template = sample["entries"][0]
+    entries = [
+        {
+            **template,
+            "entry_id": f"resource-turn-{number:06d}",
+            "content": f"synthetic resource-envelope payload fragment {number:06d} "
+            + ("x" * 48),
+        }
+        for number in range(chunk_count * 2)
+    ]
+    payload = canonical_json_bytes(entries)
+    chunks = tuple(
+        payload[(len(payload) * index) // chunk_count:
+                (len(payload) * (index + 1)) // chunk_count]
+        for index in range(chunk_count)
+    )
+    if any(not chunk for chunk in chunks):
+        raise AssertionError("resource fixture produced an empty payload chunk")
+
+    record = sample
+    record["entries"] = []
+    parts: list[PayloadChunkManifestPart] = []
+    additional_objects: dict[str, bytes] = {}
+    for chunk in chunks:
+        digest = content_digest(chunk)
+        path = payload_chunk_path("interactions", digest, SHA256_PREFIX_2_V1)
+        if path in additional_objects:
+            raise AssertionError("resource fixture produced duplicate chunk content")
+        parts.append(
+            PayloadChunkManifestPart(
+                path=path,
+                sha256=digest,
+                byte_size=len(chunk),
+                path_scheme=SHA256_PREFIX_2_V1,
+            )
+        )
+        additional_objects[path] = chunk
+
+    record["transcript_payload"] = build_payload_chunk_manifest_v2(
+        namespace="interactions",
+        media_type=INTERACTION_MEDIA,
+        sha256=content_digest(payload),
+        byte_size=len(payload),
+        parts=parts,
+        expected_media_type=INTERACTION_MEDIA,
+    )
+
+    store_port = _candidate_port()
+    result = MemoryStore(store_port).append_record_v3(
+        **_append_args(PINNED_EVENT_ID, record, additional_objects)
+    )
+    snapshot = store_port.snapshots[result.commit_sha]
+    return result.commit_sha, snapshot
+
+
+def _measure_public_audit(chunk_count: int) -> PublicAuditMeasurement:
+    commit_sha, files = _build_public_v3_snapshot(chunk_count)
+    port = StreamingPublicAuditPort(commit_sha, files)
+    budget = GitTreeRequestBudget(
+        4_096,
+        purpose="synthetic public EventLedger v3 resource-envelope audit",
+    )
+    if tracemalloc.is_tracing():
+        raise RuntimeError("public Auditor resource test requires exclusive tracemalloc ownership")
+
+    tracemalloc.start()
+    try:
+        result = audit_event_ledger_stream(
+            port,
+            commit_sha,
+            page_size=32,
+            scan_orphan_payload_chunks=True,
+        )
+        _current_bytes, peak_bytes = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+
+    assert result.complete is True
+    assert result.commit_sha == commit_sha
+    assert result.event_count == result.verified_event_count == 1
+    assert result.payload_chunks_verified == chunk_count
+    assert result.payload_chunk_file_count == chunk_count
+    assert result.orphan_payload_chunk_file_count == 0
+    assert result.inventory_items_scanned == 3 * chunk_count
+    assert port._blob_read_count == 2 * chunk_count
+    assert port._entry_scan_count == 3
+    assert port._max_active_entries == 1
+    assert port._active_entries == 0
+    assert port._invocation_budget is not None
+    assert port._invocation_budget.limit == 4_096
+    assert port._invocation_budget.used == budget.used == 0
+    assert set(port._walk_budgets) == {
+        "memory/v1/ledger/v3/payload-chunk-locations/sha256/",
+        "memory/v1/interactions/chunks/",
+        "memory/v1/artifacts/chunks/",
+    }
+    expected_limits = {
+        "memory/v1/ledger/v3/payload-chunk-locations/sha256/":
+            MAX_PAYLOAD_LOCATION_DESCRIPTOR_TREE_GETS,
+        "memory/v1/interactions/chunks/":
+            MAX_PAYLOAD_CHUNK_NAMESPACE_TREE_GETS,
+        "memory/v1/artifacts/chunks/":
+            MAX_PAYLOAD_CHUNK_NAMESPACE_TREE_GETS,
+    }
+    assert all(
+        child.parent is port._invocation_budget
+        and child.limit == expected_limits[prefix]
+        for prefix, child in port._walk_budgets.items()
+    )
+    assert 0 < port._max_blob_bytes <= MAX_BLOB_BYTES
+
+    return PublicAuditMeasurement(
+        chunk_count=chunk_count,
+        event_count=result.event_count,
+        descriptor_and_chunk_blob_reads=port._blob_read_count,
+        exact_path_reads=port._exact_read_count,
+        prefix_scans=port._entry_scan_count,
+        max_active_entries=port._max_active_entries,
+        inventory_items_scanned=result.inventory_items_scanned,
+        peak_traced_bytes=peak_bytes,
+    )
+
+
+def test_public_v3_auditor_allocation_envelope_includes_replay_and_physical_inventory() -> None:
+    """An 8x larger exact-commit v3 inventory must keep a bounded working set."""
+    small = _measure_public_audit(32)
+    large = _measure_public_audit(256)
+
+    assert large.chunk_count == small.chunk_count * 8
+    assert large.descriptor_and_chunk_blob_reads == small.descriptor_and_chunk_blob_reads * 8
+    assert large.prefix_scans == small.prefix_scans == 3
+    assert large.max_active_entries == small.max_active_entries == 1
+    assert large.inventory_items_scanned == small.inventory_items_scanned * 8
+    assert large.exact_path_reads >= small.exact_path_reads
+
+    # The immutable snapshot/path tuple and Git blobs are prebuilt outside
+    # tracemalloc. The measured public Auditor retains one event/manifest,
+    # bounded B+ traversal state and one SQLite reconciliation row at a time.
+    # tracemalloc excludes SQLite's native pager allocations and process RSS;
+    # this test therefore measures Python working-set growth, not total memory.
+    assert large.peak_traced_bytes <= small.peak_traced_bytes + 768 * 1024, (
+        "public v3 Auditor Python working set grew with physical inventory: "
+        f"32 chunks peak={small.peak_traced_bytes} bytes, "
+        f"256 chunks peak={large.peak_traced_bytes} bytes"
+    )
