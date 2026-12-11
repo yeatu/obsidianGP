@@ -11,6 +11,7 @@ from sfra_memory.catalogue_index import (
     CatalogueIndexError,
     CatalogueIndexPair,
     INDEX_NODE_PATH_PREFIX,
+    catalogue_index_node_path,
     PersistentCatalogueIndexReader,
     MAX_BLOB_BYTES,
     MAX_PAGE_ENTRIES,
@@ -628,3 +629,54 @@ def test_validation_wraps_malformed_but_content_addressed_json() -> None:
 
     with pytest.raises(CatalogueIndexError, match="not valid unambiguous UTF-8 JSON"):
         tree.validate()
+
+def test_legacy_flat_nodes_can_be_appended_and_path_copied_into_shards() -> None:
+    values = [digest_for(number) for number in range(80)]
+    ordered, membership, root_bytes = build_catalogue_indexes(
+        values,
+        leaf_capacity=4,
+        fanout=4,
+    )
+    files = {
+        INDEX_NODE_PATH_PREFIX + digest.split(":", 1)[1] + ".json": raw
+        for tree in (ordered, membership)
+        for digest, raw in tree.nodes.items()
+    }
+    port = InMemoryPinnedReadPort(files)
+    commit_sha = "f" * 40
+
+    pair = CatalogueIndexPair.from_root_descriptor(
+        port,
+        commit_sha,
+        root_bytes,
+    )
+    new_digest = digest_for(10_000)
+    assert pair.append(new_digest)
+
+    created = pair.created_nodes
+    assert created
+    for digest, raw in created.items():
+        sharded_path = catalogue_index_node_path(digest, sharded=True)
+        assert sharded_path not in files
+        files[sharded_path] = raw
+
+    # The new root is a mixed immutable graph: unchanged historical nodes are
+    # still in legacy flat locations, while path-copied nodes are sharded.
+    reopened = PersistentCatalogueIndexReader(
+        port,
+        commit_sha,
+        pair.root_descriptor(),
+    )
+    page = reopened.page(0, 100)
+    assert [digest for _sequence, digest in page] == values + [new_digest]
+    assert any(
+        path.startswith(INDEX_NODE_PATH_PREFIX)
+        and len(path[len(INDEX_NODE_PATH_PREFIX):].split("/")) == 3
+        for _commit, path in port.calls
+    )
+    assert any(
+        path.startswith(INDEX_NODE_PATH_PREFIX)
+        and len(path[len(INDEX_NODE_PATH_PREFIX):].split("/")) == 1
+        for _commit, path in port.calls
+    )
+
