@@ -5477,7 +5477,7 @@ def test_network_payload_inventory_rejects_path_only_adapter_before_reads() -> N
 
     with pytest.raises(
         EventLedgerStreamAuditError,
-        match="network-backed payload inventory requires iter_file_entries\\(\\) and read_blob_entry\\(\\) together",
+        match=r"network-backed payload chunk inventory requires iter_file_entries\\(\\) and read_blob_entry\\(\\) together",
     ):
         audit_event_ledger_stream(
             port,
