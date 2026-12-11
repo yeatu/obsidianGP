@@ -194,6 +194,17 @@ class GitHubApiTransportTests(unittest.IsolatedAsyncioTestCase):
                     await self.transport.get(path, {}, {})
         self.assertEqual(self.factory.connections, [])
 
+    async def test_transport_rejects_non_ascii_numeric_route_segments(self):
+        self.make_transport()
+        for path in (
+            "/repos/yeatu/obsidianGP/pulls/²",
+            "/repos/yeatu/obsidianGP/actions/runs/²/jobs",
+        ):
+            with self.subTest(path=path):
+                with self.assertRaises(ValueError):
+                    await self.transport.get(path, {}, {})
+        self.assertEqual(self.factory.connections, [])
+
     async def test_transport_rejects_non_allowlisted_repository_and_endpoint(self):
         self.make_transport()
         with self.assertRaisesRegex(ValueError, "not allowlisted"):

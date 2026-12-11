@@ -772,7 +772,7 @@ class GatewayService:
             return "repository", repository
         if rest[0] == "branches" and len(rest) == 2:
             return "branch", f"{repository}@{rest[1]}"
-        if rest[0] == "pulls" and len(rest) == 2:
+        if rest[0] == "pulls" and len(rest) == 2 and re.fullmatch(r"[0-9]+", rest[1]):
             return "pull_request", f"{repository}#{rest[1]}"
         if rest[0] == "compare" and len(rest) == 2:
             match = re.fullmatch(r"([0-9a-fA-F]{40})\.\.\.([0-9a-fA-F]{40})", rest[1])
@@ -787,7 +787,12 @@ class GatewayService:
             return "commit", f"{repository}@{rest[1].lower()}"
         if rest == ["actions", "runs"]:
             return "workflow_runs", f"{repository}/actions/runs"
-        if len(rest) == 4 and rest[0:2] == ["actions", "runs"] and rest[3] == "jobs":
+        if (
+            len(rest) == 4
+            and rest[0:2] == ["actions", "runs"]
+            and re.fullmatch(r"[0-9]+", rest[2])
+            and rest[3] == "jobs"
+        ):
             return "workflow_jobs", f"{repository}/actions/runs/{rest[2]}/jobs"
         raise ValueError("Unable to derive a canonical resource identity")
 
@@ -866,7 +871,7 @@ class GatewayService:
             and rest[1] not in {".", ".."}
         ):
             pass
-        elif rest[0] == "pulls" and len(rest) == 2 and rest[1].isdigit():
+        elif rest[0] == "pulls" and len(rest) == 2 and re.fullmatch(r"[0-9]+", rest[1]):
             pass
         elif (
             rest[0] == "compare"
@@ -888,7 +893,7 @@ class GatewayService:
             len(rest) == 4
             and rest[0] == "actions"
             and rest[1] == "runs"
-            and rest[2].isdigit()
+            and re.fullmatch(r"[0-9]+", rest[2])
             and rest[3] == "jobs"
         ):
             pass

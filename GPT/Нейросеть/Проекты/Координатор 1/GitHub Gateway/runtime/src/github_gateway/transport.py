@@ -153,7 +153,7 @@ class GitHubApiTransport:
             and rest[1] not in {".", ".."}
         ):
             pass
-        elif rest[0] == "pulls" and len(rest) == 2 and rest[1].isdigit():
+        elif rest[0] == "pulls" and len(rest) == 2 and re.fullmatch(r"[0-9]+", rest[1]):
             pass
         elif (
             rest[0] == "compare"
@@ -172,7 +172,7 @@ class GitHubApiTransport:
         elif (
             len(rest) == 4
             and rest[0:2] == ["actions", "runs"]
-            and rest[2].isdigit()
+            and re.fullmatch(r"[0-9]+", rest[2])
             and rest[3] == "jobs"
         ):
             pass

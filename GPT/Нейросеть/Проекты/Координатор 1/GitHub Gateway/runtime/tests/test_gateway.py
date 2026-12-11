@@ -616,6 +616,17 @@ class GatewayTests(unittest.IsolatedAsyncioTestCase):
             )
         self.assertEqual(self.transport.calls, 0)
 
+    async def test_non_ascii_numeric_route_segments_are_rejected_before_transport(self):
+        invalid_paths = (
+            "/repos/yeatu/obsidianGP/pulls/²",
+            "/repos/yeatu/obsidianGP/actions/runs/²/jobs",
+        )
+        for path in invalid_paths:
+            with self.subTest(path=path):
+                with self.assertRaises(ValueError):
+                    await self.call(path=path)
+        self.assertEqual(self.transport.calls, 0)
+
     async def test_branch_path_rejects_encoded_separator_and_dot_segments(self):
         for branch_name in ("feature%2Fchild", "..", "."):
             with self.subTest(branch_name=branch_name):
