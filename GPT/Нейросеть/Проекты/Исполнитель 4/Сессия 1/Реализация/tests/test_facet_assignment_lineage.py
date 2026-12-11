@@ -501,10 +501,9 @@ def test_network_backed_reference_reads_use_the_invocation_tree_budget() -> None
     assert budget.used == len(port.budgeted_reads)
 
 
-def test_network_backed_reference_read_rejects_unbudgeted_fallback() -> None:
+@pytest.mark.parametrize("marker", ("network_backed", "is_network_backed"))
+def test_network_backed_reference_read_rejects_unbudgeted_fallback(marker: str) -> None:
     class NetworkPort(MemoryPort):
-        network_backed = True
-
         def __init__(self) -> None:
             super().__init__()
             self.legacy_read_attempts: list[str] = []
@@ -514,6 +513,7 @@ def test_network_backed_reference_read_rejects_unbudgeted_fallback() -> None:
             return super().read_file_streaming(commit_sha, path)
 
     port = NetworkPort()
+    setattr(port, marker, True)
     index = make_index()
     assignment_id = sha(b"network-no-fallback-assignment-id")
     assignment_sha = sha(b"network-no-fallback-assignment-object")
@@ -528,12 +528,12 @@ def test_network_backed_reference_read_rejects_unbudgeted_fallback() -> None:
         FacetAssignmentLineageError,
         match="network-backed facet-assignment lineage requires an invocation",
     ):
+        # Do not opt in manually: the reader must recognize network-backed
+        # adapters and fail before opening any of the four B+ roots.
         FacetAssignmentLineageIndex.from_root_descriptor(
             port,
             COMMIT,
             root_bytes,
-            network_backed=True,
         )
 
-    # Fail before any lazy B+ node read or reference fallback can reach I/O.
     assert port.legacy_read_attempts == []
