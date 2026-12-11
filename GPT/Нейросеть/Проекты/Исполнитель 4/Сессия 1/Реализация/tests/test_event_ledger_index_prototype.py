@@ -4623,10 +4623,14 @@ def test_network_terminal_inventory_rejects_path_only_adapter_before_reads(
     port.network_backed = True
     port.read_file_streaming_with_budget = budgeted_read_must_not_start
     port.iter_paths = iter_paths
+    # Fixture construction may itself read the candidate HEAD and roots.
+    # Reset observations so this assertion covers only the call under test.
+    port.read_calls.clear()
+    port.path_scan_calls.clear()
 
     with pytest.raises(
         EventLedgerStreamAuditError,
-        match="network-backed terminal path inventories require iter_file_entries",
+        match=r"network-backed terminal path inventories require iter_file_entries",
     ):
         audit_event_ledger_stream(
             port,
