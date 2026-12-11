@@ -1517,27 +1517,35 @@ def audit_event_ledger_stream(
     and each event's canonical payload object. Interaction/artifact payload
     manifests are checked one chunk at a time, with a 20 MiB per-record bound.
     Physical chunk inventory reconciles flat/sharded chunk files against the
-    exact-commit EventLedger map and validates every descriptor reached by a
-    map reference. It does not enumerate the descriptor-object directory for
-    unreferenced immutable descriptor blobs; that is a separate audit phase.
-    Tree-node caches are cleared after every page so memory use does not grow
-    with ledger length. max_pages limits forward event pages after replay;
-    max_work_pages limits all event pages read in this invocation, including
-    the replayed prefix. max_items_per_invocation is a shared ceiling across all
-    requested terminal directory/object inventory scans; it counts each enumerated
-    file once before content hydration and is bound into the canonical profile and
-    resume cursor. Payload chunk inventory accepts canonical legacy flat paths and
-    two-hex sharded paths, enforces the 20,000-file shard bound, and prefers exact
-    Git blob-entry reads when the port exposes them. Mode A cursors carry only a phase position
-    and exact snapshot/profile bindings. Every resume replays the prefix from
-    sequence zero; cursor contents never authorize skipping earlier events.
+    exact-commit EventLedger map. Under v2 it preserves digest-only semantics
+    and certifies only canonical flat chunk paths. Under v3 it also enumerates
+    the immutable descriptor-object directory, reconciles every descriptor
+    against the fourth-root map, and rejects missing, corrupt, unreferenced or
+    mismatched descriptor blobs as well as missing, corrupt, duplicate or
+    wrong-location chunk files. Tree-node caches are cleared after every page
+    so memory use does not grow with ledger length. max_pages limits forward
+    event pages after replay; max_work_pages limits all event pages read in this
+    invocation, including the replayed prefix. max_items_per_invocation is a
+    shared ceiling across event manifest parts and requested terminal
+    directory/object inventory scans. Each manifest part is charged before its
+    descriptor/chunk reads; each enumerated inventory file is charged once
+    before content hydration. The ceiling is bound into the canonical profile
+    and resume cursor. Payload chunk inventory accepts canonical legacy flat
+    paths and two-hex sharded paths, enforces the 20,000-file shard bound, and
+    prefers exact Git blob-entry reads. Mode A cursors carry only a phase
+    position and exact snapshot/profile bindings. Every resume replays the
+    prefix from sequence zero; cursor contents never authorize skipping earlier events.
 
-    Set the orphan-scan flags when the port provides paired exact-commit
-    iter_file_entries(commit_sha, prefix) and read_blob_entry(entry) methods, or
-    the legacy exact-commit iter_paths(commit_sha, prefix) + read_file fallback.
-    Physical orphan scans reconcile v2 digest-only entries against flat
-    paths and v3 descriptor entries against their exact flat or sharded paths.
-    Every v3 descriptor is resolved from the same pinned commit. Taxonomy
+    For v2 orphan scans, the port may expose paired exact-commit
+    iter_file_entries(commit_sha, prefix) and read_blob_entry(entry), or the
+    legacy exact-commit iter_paths(commit_sha, prefix) + read_file fallback.
+    V3 audits require read_file_streaming_with_budget() for every persisted
+    B+ node and descriptor exact-path read. When v3 physical inventory is
+    requested, the port must additionally expose paired iter_file_entries()
+    and read_blob_entry(); path-only fallback is not accepted. V3 scans the
+    descriptor-object directory and both physical chunk namespaces at the
+    same pinned commit, with per-directory and aggregate Tree GET budgets.
+    Taxonomy
     proposal/activation snapshots are replayed in event
     order against the initial taxonomy and final catalogue pointer. Facet
     assignment proposals, review transitions, cardinality-one constraints and
