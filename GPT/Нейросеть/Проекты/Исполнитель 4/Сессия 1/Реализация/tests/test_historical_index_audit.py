@@ -422,6 +422,7 @@ def test_historical_audit_enforces_aggregate_node_blob_byte_budget():
         {"max_node_total_bytes": 0},
         {"max_pending_nodes": True},
         {"max_reachable_nodes": 0},
+        {"max_tree_gets": 0},
     ],
 )
 def test_historical_audit_rejects_invalid_resource_bounds(limits):
@@ -523,27 +524,113 @@ def test_historical_audit_uses_real_gitdata_blob_entries_without_global_tree_ind
         lambda _sha: pytest.fail("historical B+ audit must use exact Git blob entries"),
     )
 
+    tree_budgets = []
+    original_iter_entries = port.iter_file_entries
+    original_read_budgeted = port.read_file_streaming_with_budget
+
+    def tracked_iter_entries(commit_sha, prefix, *, tree_get_budget=None):
+        tree_budgets.append(tree_get_budget)
+        yield from original_iter_entries(
+            commit_sha,
+            prefix,
+            tree_get_budget=tree_get_budget,
+        )
+
+    def tracked_read_budgeted(commit_sha, path, *, tree_get_budget):
+        tree_budgets.append(tree_get_budget)
+        return original_read_budgeted(
+            commit_sha,
+            path,
+            tree_get_budget=tree_get_budget,
+        )
+
+    port.iter_file_entries = tracked_iter_entries
+    port.read_file_streaming_with_budget = tracked_read_budgeted
+    call_start = len(fake.calls)
+
     report = audit_historical_index_nodes(port, exact_commit)
 
     assert report.commit_sha == exact_commit
     assert report.orphan_node_count == 0
     assert report.node_file_count == report.reachable_node_count
     assert port._tree_cache == {}
+    assert tree_budgets
+    assert all(budget is tree_budgets[0] for budget in tree_budgets)
+    assert report.tree_get_attempts == tree_budgets[0].used
 
     tree_calls = [
-        call for call in fake.calls
+        call for call in fake.calls[call_start:]
         if call[0] == "GET" and "/git/trees/" in call[1]
     ]
     blob_calls = [
-        call for call in fake.calls
+        call for call in fake.calls[call_start:]
         if call[0] == "GET" and "/git/blobs/" in call[1]
     ]
     assert tree_calls
     assert all(query != "recursive=1" for _method, _route, query, *_rest in tree_calls)
     assert len(tree_calls) <= 128
+    assert report.tree_get_attempts == len(tree_calls)
     # Physical nodes and retained root descriptors are each read once by the
     # adapter's direct blob-entry path; a few exact HEAD pointer reads follow.
     assert len(blob_calls) >= report.node_file_count + report.root_descriptor_count
+
+
+def test_historical_audit_enforces_one_shared_tree_get_cap(monkeypatch) -> None:
+    from test_github_gitdata_integration import FakeGitHubApi, make_port
+
+    fixture = populated_fixture()
+    fake = FakeGitHubApi()
+    port = make_port(monkeypatch, fake)
+    exact_commit = port.commit_files(
+        fixture.files,
+        expected_head=port.branch_head(),
+        message="Synthetic historical B+ shared Tree GET budget exhaustion",
+    )
+    port._tree_cache.clear()
+    monkeypatch.setattr(
+        port,
+        "_tree_index",
+        lambda _sha: pytest.fail("historical B+ audit must not build a recursive tree index"),
+    )
+    call_start = len(fake.calls)
+
+    with pytest.raises(HistoricalIndexAuditError, match="node inventory failed"):
+        audit_historical_index_nodes(
+            port,
+            exact_commit,
+            max_tree_gets=1,
+        )
+
+    tree_calls = [
+        call for call in fake.calls[call_start:]
+        if call[0] == "GET" and "/git/trees/" in call[1]
+    ]
+    assert len(tree_calls) == 1
+
+
+def test_historical_audit_rejects_network_path_only_adapter_before_reads() -> None:
+    port = populated_fixture()
+    port.network_backed = True
+    path_scans = []
+    original_iter_paths = port.iter_paths
+
+    def tracked_iter_paths(commit_sha: str, prefix: str) -> Iterator[str]:
+        path_scans.append((commit_sha, prefix))
+        yield from original_iter_paths(commit_sha, prefix)
+
+    port.iter_paths = tracked_iter_paths
+
+    with pytest.raises(
+        HistoricalIndexAuditError,
+        match="network-backed historical index audit requires iter_file_entries",
+    ):
+        audit_historical_index_nodes(port, PINNED_COMMIT)
+
+    assert port.reads == []
+    assert path_scans == []
+
+
+def test_historical_audit_enforces_node_file_count_limit():
 
 def test_historical_audit_enforces_node_file_count_limit():
     with pytest.raises(HistoricalIndexAuditError, match="file-count bound"):
