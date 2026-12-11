@@ -34,7 +34,7 @@ from sfra_memory.facet_assignment_lineage import (
     facet_assignment_lineage_node_path,
     facet_assignment_lineage_root_path,
 )
-from sfra_memory.github_gitdata import MEMORY_BRANCH, MEMORY_ROOT
+from sfra_memory.github_gitdata import GitDataError, MEMORY_BRANCH, MEMORY_ROOT
 import sfra_memory.historical_index_audit as historical_index_audit
 from sfra_memory.historical_index_audit import (
     HistoricalIndexAuditError,
@@ -615,6 +615,56 @@ def test_historical_audit_enforces_one_shared_tree_get_cap(monkeypatch) -> None:
     ]
     assert len(tree_calls) == 1
 
+
+def test_historical_audit_normalizes_tree_budget_exhaustion_during_root_anchor_reads() -> None:
+    port = populated_fixture()
+    port.network_backed = True
+    anchor_reads: list[str] = []
+
+    def iter_file_entries(commit_sha: str, prefix: str, *, tree_get_budget):
+        assert commit_sha == PINNED_COMMIT
+        for path in sorted(port.files):
+            if path.startswith(prefix):
+                raw = port.files[path]
+                yield SimpleNamespace(
+                    commit_sha=commit_sha,
+                    path=path,
+                    blob_sha="a" * 40,
+                    size=len(raw),
+                )
+
+    def read_blob_entry(entry) -> bytes:
+        return port.files[entry.path]
+
+    def read_file_streaming_with_budget(
+        commit_sha: str,
+        path: str,
+        *,
+        tree_get_budget,
+    ) -> bytes | None:
+        anchor_reads.append(path)
+        tree_get_budget.consume()
+        return port.read_file(commit_sha, path)
+
+    port.iter_file_entries = iter_file_entries
+    port.read_blob_entry = read_blob_entry
+    port.read_file_streaming_with_budget = read_file_streaming_with_budget
+
+    with pytest.raises(
+        HistoricalIndexAuditError,
+        match="historical exact-commit root-anchor read failed",
+    ):
+        audit_historical_index_nodes(
+            port,
+            PINNED_COMMIT,
+            max_tree_gets=1,
+        )
+
+    # The first optional anchor consumes the sole Tree GET slot. The next
+    # exact-path anchor is refused by the shared budget and must not leak the
+    # adapter's GitDataError through the public auditor API.
+    assert len(anchor_reads) == 2
+    assert anchor_reads[0] == CATALOGUE_V2_PATH
 
 def test_historical_audit_rejects_tree_get_limit_above_contract_before_reads() -> None:
     port = populated_fixture()
