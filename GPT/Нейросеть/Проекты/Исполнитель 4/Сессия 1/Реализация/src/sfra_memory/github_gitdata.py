@@ -58,6 +58,7 @@ class _TreeGetBudget:
     limit: int
     used: int = 0
     purpose: str = "payload chunk namespace inventory"
+    parent: "_TreeGetBudget | None" = None
 
     def consume(self) -> None:
         if self.used >= self.limit:
@@ -65,6 +66,11 @@ class _TreeGetBudget:
                 f"{self.purpose} exceeded its "
                 f"{self.limit}-request non-recursive Git tree GET budget"
             )
+        # Charge the aggregate parent before committing this local unit. If
+        # the parent is exhausted, the next outbound GET is rejected and the
+        # child counter remains unchanged.
+        if self.parent is not None:
+            self.parent.consume()
         self.used += 1
 
 
