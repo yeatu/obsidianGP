@@ -89,7 +89,7 @@ class MCPServerTests(unittest.IsolatedAsyncioTestCase):
         payload = result.structured_content
         self.assertEqual(payload["source"], "github")
         self.assertEqual(payload["resource"], "repository")
-        self.assertEqual(payload["resource_id"], "yeatu/obsidianGP")
+        self.assertEqual(payload["resource_id"], "yeatu/obsidiangp")
         self.assertEqual(payload["data"]["path"], "/repos/yeatu/obsidianGP")
         self.assertEqual(payload["upstream_request_id"], "TEST-REQUEST-ID")
 
@@ -155,7 +155,7 @@ class MCPServerTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(result.is_error)
         payload = result.structured_content
         self.assertEqual(payload["resource"], "workflow_jobs")
-        self.assertEqual(payload["resource_id"], "yeatu/obsidianGP/actions/runs/12345/jobs")
+        self.assertEqual(payload["resource_id"], "yeatu/obsidiangp/actions/runs/12345/jobs")
         self.assertNotIn("head_sha", payload)
         self.assertEqual(
             self.transport.calls[-1][0],
