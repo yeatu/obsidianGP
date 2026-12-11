@@ -3727,7 +3727,7 @@ def test_streaming_audit_uses_exact_commit_blob_entries_for_chunk_inventory() ->
             self.exact_read_tree_budgets = []
 
         def read_file_streaming_with_budget(self, commit_sha, path, *, tree_get_budget):
-            self.exact_read_tree_budgets.append(tree_get_budget)
+            self.exact_read_tree_budgets.append((path, tree_get_budget))
             return self.read_file(commit_sha, path)
 
         def iter_file_entries(self, commit_sha, prefix, *, tree_get_budget=None):
@@ -3800,12 +3800,31 @@ def test_streaming_audit_uses_exact_commit_blob_entries_for_chunk_inventory() ->
         (exact_head, "memory/v1/artifacts/chunks/"),
     ]
     assert len(port.exact_read_tree_budgets) > 0
-    shared_tree_budget = port.exact_read_tree_budgets[0]
-    assert all(budget is shared_tree_budget for budget in port.exact_read_tree_budgets)
+    shared_tree_budget = next(
+        budget
+        for path, budget in port.exact_read_tree_budgets
+        if path == EVENT_LEDGER_HEAD_PATH
+    )
+    interaction_budget = next(
+        budget
+        for path, budget in port.exact_read_tree_budgets
+        if path == flat_path
+    )
+    artifact_budget = port.blob_entry_tree_budgets[1]
+    assert all(
+        budget is shared_tree_budget
+        for path, budget in port.exact_read_tree_budgets
+        if path != flat_path
+    )
+    assert interaction_budget.parent is shared_tree_budget
+    assert interaction_budget.limit == 262
     assert port.blob_entry_tree_budgets == [
-        shared_tree_budget,
-        shared_tree_budget,
+        interaction_budget,
+        artifact_budget,
     ]
+    assert artifact_budget.parent is shared_tree_budget
+    assert artifact_budget.limit == 262
+    assert artifact_budget is not interaction_budget
     assert port.blob_entry_reads == [
         (exact_head, flat_path),
         (exact_head, orphan_path),
