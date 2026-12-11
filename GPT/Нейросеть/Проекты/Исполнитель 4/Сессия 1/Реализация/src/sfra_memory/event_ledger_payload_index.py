@@ -136,6 +136,8 @@ class EventLedgerPayloadChunkIndex:
         port: Any,
         commit_sha: str,
         root_bytes: bytes,
+        *,
+        tree_get_budget: Any | None = None,
     ) -> "EventLedgerPayloadChunkIndex":
         """Open only the payload-chunk root at one exact commit.
 
@@ -172,6 +174,7 @@ class EventLedgerPayloadChunkIndex:
                 node_path_prefix=EVENT_LEDGER_NODE_PATH_PREFIX,
                 node_path_sharded=True,
                 read_path_streaming=True,
+                tree_get_budget=tree_get_budget,
             )
             return cls(port, commit_sha, 3, tree)
         except (
