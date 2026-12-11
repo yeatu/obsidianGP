@@ -71,7 +71,10 @@ def _parser() -> argparse.ArgumentParser:
     )
     event_audit.add_argument(
         "--resume-cursor",
-        help="resume a partial audit by replaying its verified event prefix",
+        help=(
+            "resume a partial audit at the same exact commit and with identical audit options; "
+            "the verified event prefix is replayed in full"
+        ),
     )
     event_audit.add_argument(
         "--max-pages",
