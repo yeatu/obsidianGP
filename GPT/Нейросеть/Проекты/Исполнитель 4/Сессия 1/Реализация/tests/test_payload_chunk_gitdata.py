@@ -3,6 +3,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+from urllib.error import HTTPError
 from urllib.parse import urlparse
 
 import pytest
@@ -11,6 +12,7 @@ from sfra_memory.github_gitdata import (
     GitDataError,
     GitHubGitDataPort,
     MAX_PAYLOAD_CHUNK_NAMESPACE_TREE_GETS,
+    _TreeGetBudget,
 )
 from sfra_memory.payload_chunks import (
     MAX_FILES_PER_PREFIX_SHARD,
@@ -286,3 +288,179 @@ def test_one_shard_git_tree_enforces_the_20000_file_boundary(
     )
     assert tree_gets <= 262
     assert blob_gets == 0
+
+
+def test_tree_get_budget_counts_each_retry_attempt_before_urlopen(monkeypatch) -> None:
+    attempts: list[str] = []
+
+    def retry_once_urlopen(request, timeout):
+        attempts.append(request.full_url)
+        assert timeout > 0
+        if len(attempts) == 1:
+            raise HTTPError(
+                request.full_url,
+                503,
+                "synthetic retryable tree failure",
+                hdrs=None,
+                fp=None,
+            )
+        return FakeResponse({"tree": []})
+
+    monkeypatch.setattr(
+        "sfra_memory.github_gitdata.urlopen",
+        retry_once_urlopen,
+    )
+    port = GitHubGitDataPort(
+        REPOSITORY,
+        "synthetic-token",
+        api_url="https://api.github.com",
+        timeout=1.0,
+    )
+    budget = _TreeGetBudget(limit=2)
+
+    result = port._request(
+        "GET",
+        f"/repos/{REPOSITORY}/git/trees/{'a' * 40}",
+        tree_get_budget=budget,
+    )
+
+    assert result == {"tree": []}
+    assert len(attempts) == 2
+    assert budget.used == 2
+
+
+def test_tree_get_retry_that_exceeds_budget_is_rejected_before_network_io(monkeypatch) -> None:
+    attempts: list[str] = []
+
+    def always_retryable_failure(request, timeout):
+        attempts.append(request.full_url)
+        raise HTTPError(
+            request.full_url,
+            503,
+            "synthetic retryable tree failure",
+            hdrs=None,
+            fp=None,
+        )
+
+    monkeypatch.setattr(
+        "sfra_memory.github_gitdata.urlopen",
+        always_retryable_failure,
+    )
+    port = GitHubGitDataPort(
+        REPOSITORY,
+        "synthetic-token",
+        api_url="https://api.github.com",
+        timeout=1.0,
+    )
+    budget = _TreeGetBudget(limit=1)
+
+    with pytest.raises(GitDataError, match="1-request non-recursive Git tree GET budget"):
+        port._request(
+            "GET",
+            f"/repos/{REPOSITORY}/git/trees/{'b' * 40}",
+            tree_get_budget=budget,
+        )
+
+    assert len(attempts) == 1
+    assert budget.used == 1
+
+
+def test_cached_tree_entry_consumes_no_namespace_get_budget(monkeypatch) -> None:
+    port = GitHubGitDataPort(
+        REPOSITORY,
+        "synthetic-token",
+        api_url="https://api.github.com",
+        timeout=1.0,
+    )
+    tree_sha = "c" * 40
+    entries = ({
+        "path": "synthetic-shard",
+        "type": "tree",
+        "mode": "040000",
+        "sha": "d" * 40,
+    },)
+    port._tree_entry_cache[tree_sha] = (entries, 64)
+    port._tree_entry_cache_bytes = 64
+    budget = _TreeGetBudget(limit=1)
+    calls: list[str] = []
+
+    def unexpected_urlopen(request, timeout):
+        calls.append(request.full_url)
+        raise AssertionError("warm immutable tree cache must not issue a GET")
+
+    monkeypatch.setattr(
+        "sfra_memory.github_gitdata.urlopen",
+        unexpected_urlopen,
+    )
+
+    result = port._tree_entries(
+        tree_sha,
+        tree_get_budget=budget,
+    )
+
+    assert result == list(entries)
+    assert budget.used == 0
+    assert calls == []
+
+
+def test_payload_namespace_tree_budget_counts_retry_attempts_and_ignores_warm_cache(monkeypatch) -> None:
+    digest = "sha256:" + "ab" + "1" * 62
+    path = payload_chunk_path("interactions", digest, SHA256_PREFIX_2_V1)
+    fake = ShardedChunkGitHub({path: b"synthetic retry-budget chunk"})
+    tree_sha = fake.tree_shas["memory/v1/interactions/chunks"]
+    tree_route = f"/repos/{REPOSITORY}/git/trees/{tree_sha}"
+    original_urlopen = fake.urlopen
+    attempts = 0
+
+    def retry_once(request, timeout):
+        nonlocal attempts
+        parsed = urlparse(request.full_url)
+        if (
+            request.get_method() == "GET"
+            and parsed.path == tree_route
+            and attempts == 0
+        ):
+            attempts += 1
+            fake.calls.append(("GET", parsed.path, parsed.query))
+            raise HTTPError(
+                request.full_url,
+                503,
+                "synthetic retryable tree failure",
+                None,
+                None,
+            )
+        if request.get_method() == "GET" and parsed.path == tree_route:
+            attempts += 1
+        return original_urlopen(request, timeout)
+
+    monkeypatch.setattr("sfra_memory.github_gitdata.urlopen", retry_once)
+    port = GitHubGitDataPort(
+        REPOSITORY,
+        "synthetic-token",
+        api_url="https://api.github.com",
+        timeout=1.0,
+    )
+    budget = _TreeGetBudget(limit=2)
+
+    # The first actual tree GET receives a retryable 503; the retry consumes
+    # the second slot and succeeds. Both attempts share the same traversal budget.
+    entries = port._tree_entries(tree_sha, tree_get_budget=budget)
+    assert len(entries) == 1
+    assert budget.used == 2
+    assert attempts == 2
+    assert sum(
+        method == "GET" and route == tree_route
+        for method, route, _query in fake.calls
+    ) == 2
+
+    # The immutable tree is now warm in the entry cache. Re-reading it must
+    # not consume another network-attempt slot.
+    cached_entries = port._tree_entries(tree_sha, tree_get_budget=budget)
+    assert cached_entries == entries
+    assert budget.used == 2
+    assert attempts == 2
+    assert sum(
+        method == "GET" and route == tree_route
+        for method, route, _query in fake.calls
+    ) == 2
+
