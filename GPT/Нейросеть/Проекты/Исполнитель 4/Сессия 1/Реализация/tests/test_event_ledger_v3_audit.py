@@ -453,6 +453,7 @@ def test_auditor_verifies_v3_artifact_namespace_and_payload_bytes() -> None:
         root_bytes,
         tree_get_budget=invocation_budget,
     )
+    parent_used_before_payload = invocation_budget.used
     exact_reads: list[tuple[str, object]] = []
 
     def read_artifact_file(commit_sha: str, path: str) -> bytes | None:
@@ -483,7 +484,7 @@ def test_auditor_verifies_v3_artifact_namespace_and_payload_bytes() -> None:
     assert all(budget is artifact_path_budget for _path, budget in exact_reads)
     assert artifact_path_budget.used == len(exact_reads) == len(parts) * 2
     assert artifact_path_budget.parent is invocation_budget
-    assert invocation_budget.used == artifact_path_budget.used
+    assert invocation_budget.used == parent_used_before_payload + artifact_path_budget.used
 
 def test_public_auditor_replays_v3_chunked_interaction_through_exact_location_map():
     from sfra_memory.event_ledger import audit_event_ledger_stream
@@ -561,6 +562,7 @@ def test_public_v3_audit_charges_head_and_root_bootstrap_reads_to_one_shared_bud
         ) -> bytes | None:
             observed.append((id(tree_get_budget), path))
             budget_objects.append(tree_get_budget)
+            budget_paths.append((tree_get_budget, path))
             # The fake snapshot port does not issue a network request itself.
             # Charge one synthetic exact-path Tree GET like the production port
             # does before entering its upstream request path.
