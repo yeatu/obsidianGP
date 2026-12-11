@@ -20,6 +20,19 @@ from typing import Any, Callable, Iterator, Mapping, Protocol
 MAX_CACHE_BODY_BYTES = 8 * 1024 * 1024
 
 
+def _finite_positive_number(value: Any, name: str) -> float:
+    """Normalize a configured duration/TTL to a finite positive float."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{name} must be a finite positive number")
+    try:
+        normalized = float(value)
+    except (OverflowError, TypeError, ValueError):
+        raise ValueError(f"{name} must be a finite positive number") from None
+    if not math.isfinite(normalized) or normalized <= 0:
+        raise ValueError(f"{name} must be a finite positive number")
+    return normalized
+
+
 class GatewayError(RuntimeError):
     """Base class for typed Gateway failures."""
 
@@ -683,8 +696,33 @@ class GatewayService:
     ):
         if not allowed_repositories:
             raise ValueError("At least one repository must be allowlisted")
-        if lease_ttl <= heartbeat_interval or heartbeat_interval <= 0:
-            raise ValueError("lease_ttl must be greater than a positive heartbeat_interval")
+
+        lease_ttl = _finite_positive_number(lease_ttl, "lease_ttl")
+        heartbeat_interval = _finite_positive_number(heartbeat_interval, "heartbeat_interval")
+        upstream_timeout = _finite_positive_number(upstream_timeout, "upstream_timeout")
+        wait_timeout = _finite_positive_number(wait_timeout, "wait_timeout")
+        poll_interval = _finite_positive_number(poll_interval, "poll_interval")
+        backoff_base_seconds = _finite_positive_number(
+            backoff_base_seconds, "backoff_base_seconds"
+        )
+        backoff_cap_seconds = _finite_positive_number(
+            backoff_cap_seconds, "backoff_cap_seconds"
+        )
+        owner_total_timeout = _finite_positive_number(
+            owner_total_timeout, "owner_total_timeout"
+        )
+        secondary_backoff_base_seconds = _finite_positive_number(
+            secondary_backoff_base_seconds, "secondary_backoff_base_seconds"
+        )
+        secondary_backoff_cap_seconds = _finite_positive_number(
+            secondary_backoff_cap_seconds, "secondary_backoff_cap_seconds"
+        )
+        terminal_workflow_ttl_seconds = _finite_positive_number(
+            terminal_workflow_ttl_seconds, "terminal_workflow_ttl_seconds"
+        )
+
+        if lease_ttl <= heartbeat_interval:
+            raise ValueError("lease_ttl must be greater than heartbeat_interval")
         self.store = store
         self.transport = transport
         credential_scope = getattr(transport, "credential_scope", None)
@@ -701,23 +739,16 @@ class GatewayService:
         self.upstream_timeout = upstream_timeout
         self.wait_timeout = wait_timeout
         self.poll_interval = poll_interval
-        if not 1 <= max_upstream_attempts <= 3:
-            raise ValueError("max_upstream_attempts must be between 1 and 3")
-        if backoff_base_seconds <= 0 or backoff_cap_seconds < backoff_base_seconds:
-            raise ValueError("Invalid transient retry backoff bounds")
-        if (
-            isinstance(owner_total_timeout, bool)
-            or not isinstance(owner_total_timeout, (int, float))
-            or not math.isfinite(owner_total_timeout)
-            or owner_total_timeout <= 0
-        ):
-            raise ValueError("owner_total_timeout must be a finite positive number")
+        if type(max_upstream_attempts) is not int or not 1 <= max_upstream_attempts <= 3:
+            raise ValueError("max_upstream_attempts must be an integer between 1 and 3")
+        if backoff_cap_seconds < backoff_base_seconds:
+            raise ValueError("backoff_cap_seconds must be >= backoff_base_seconds")
         if secondary_backoff_base_seconds < 60:
-            raise ValueError("Secondary backoff base must be at least 60 seconds")
+            raise ValueError("secondary_backoff_base_seconds must be at least 60 seconds")
         if secondary_backoff_cap_seconds < secondary_backoff_base_seconds:
-            raise ValueError("Secondary backoff cap must be >= its base")
-        if terminal_workflow_ttl_seconds <= 0:
-            raise ValueError("terminal_workflow_ttl_seconds must be positive")
+            raise ValueError(
+                "secondary_backoff_cap_seconds must be >= secondary_backoff_base_seconds"
+            )
         if type(max_response_bytes) is not int or not 1 <= max_response_bytes <= MAX_CACHE_BODY_BYTES:
             raise ValueError(
                 f"max_response_bytes must be between 1 and {MAX_CACHE_BODY_BYTES}"
@@ -731,17 +762,24 @@ class GatewayService:
         self.secondary_backoff_base_seconds = secondary_backoff_base_seconds
         self.secondary_backoff_cap_seconds = secondary_backoff_cap_seconds
         self.random_source = random_source
-        self.ttl_policy = dict(ttl_policy or {
-            "repository": 15.0,
-            "branch": 15.0,
-            "pull_request": 15.0,
-            "pull_request_files": 60.0,
-            "commit": 600.0,
-            "workflow_runs": 30.0,
-            "workflow_jobs": 30.0,
-        })
-        if any(value <= 0 for value in self.ttl_policy.values()):
-            raise ValueError("All configured TTL values must be positive")
+        try:
+            self.ttl_policy = dict(ttl_policy or {
+                "repository": 15.0,
+                "branch": 15.0,
+                "pull_request": 15.0,
+                "pull_request_files": 60.0,
+                "commit": 600.0,
+                "workflow_runs": 30.0,
+                "workflow_jobs": 30.0,
+            })
+        except (TypeError, ValueError):
+            raise ValueError("ttl_policy must be a mapping of resource names to finite positive TTLs") from None
+        for resource_type, value in self.ttl_policy.items():
+            if not isinstance(resource_type, str) or not resource_type:
+                raise ValueError("ttl_policy resource names must be non-empty strings")
+            self.ttl_policy[resource_type] = _finite_positive_number(
+                value, f"ttl_policy[{resource_type!r}]"
+            )
         self.clock = clock
 
     async def _db(self, method_name: str, *args: Any, **kwargs: Any) -> Any:
