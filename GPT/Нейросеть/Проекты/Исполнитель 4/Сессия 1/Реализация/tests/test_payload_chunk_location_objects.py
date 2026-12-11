@@ -29,7 +29,8 @@ def test_builds_sharded_content_addressed_location_object_for_flat_chunk() -> No
     assert result.sha256 == content_digest(result.raw)
     assert result.path == payload_chunk_location_object_path(result.sha256)
     assert result.path.startswith(PAYLOAD_CHUNK_LOCATION_OBJECT_PATH_PREFIX)
-    assert result.path.endswith(result.sha256.split(":", 1)[1] + ".json")
+    descriptor_hex = result.sha256.split(":", 1)[1]
+    assert result.path.endswith(f"/{descriptor_hex[:2]}/{descriptor_hex[2:]}.json")
     assert result.location.namespace == "interactions"
     assert result.location.sha256 == chunk_sha
     assert result.location.path_scheme == FLAT_SHA256_V1
