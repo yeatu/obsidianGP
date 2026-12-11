@@ -1385,7 +1385,7 @@ def test_public_auditor_resumes_v3_payload_inventory_across_artifact_namespace()
             "repository": "yeatu/obsidianGP",
             "branch": "main",
             "commit_sha": "a" * 40,
-            "scope": "synthetic/",
+            "scope": "ГП/",
         },
         "producer": {
             "component": "v3-auditor-continuation-test",
