@@ -1770,6 +1770,10 @@ def audit_event_ledger_stream(
                         raise EventLedgerStreamAuditError(
                             "v3 payload map contains duplicate descriptor-object references"
                         )
+                    if len(references_by_descriptor_sha) >= max_items_per_invocation:
+                        raise EventLedgerStreamAuditError(
+                            "v3 payload descriptor-reference iteration exceeds the bounded inventory limit"
+                        )
                     references_by_descriptor_sha[descriptor_sha] = map_key
                 if len(references_by_descriptor_sha) != descriptor_reference_count:
                     raise EventLedgerStreamAuditError(
