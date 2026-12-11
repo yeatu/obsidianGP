@@ -925,6 +925,12 @@ def test_streaming_event_ledger_auditor_rejects_broken_previous_event_chain() ->
     )
     root_sha = content_digest(root_bytes)
     files = pair.pending_updates()
+    schema_port, _schema_root = make_empty_atomic_ledger_port()
+    schema_snapshot = schema_port.snapshots[schema_port.head]
+    files.update({
+        path: raw for path, raw in schema_snapshot.items()
+        if path.startswith("memory/v1/schemas/")
+    })
     files[event_record_path(event1_sha)] = event1
     files[event_record_path(event2_sha)] = event2
     files[
