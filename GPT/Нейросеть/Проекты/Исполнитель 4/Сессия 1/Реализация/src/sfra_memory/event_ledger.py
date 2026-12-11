@@ -1554,7 +1554,7 @@ def audit_event_ledger_stream(
     prefers exact Git blob-entry reads. Mode A cursors carry only a phase
     position and exact snapshot/profile bindings. Every resume replays the
     prefix from sequence zero; cursor contents never authorize skipping earlier events.
-    Phase-aware runtime continuation currently supports only orphan_event_records; other terminal inventory phases retain their existing all-or-fail behavior.
+    Phase-aware runtime continuation supports exactly one terminal phase per profile: orphan_event_records or orphan_taxonomy_snapshots. Payload chunks, assignment references and catalogue-object inventories retain their existing all-or-fail behavior.
 
     For v2 orphan scans, the port may expose paired exact-commit
     iter_file_entries(commit_sha, prefix) and read_blob_entry(entry), or the
@@ -1631,17 +1631,27 @@ def audit_event_ledger_stream(
             "phase-aware audit resume requires the same profile-bound "
             "max_phase_items_per_invocation value"
         )
-    if max_phase_items_per_invocation is not None and (
-        not scan_orphan_event_records
-        or scan_orphan_payload_chunks
-        or scan_orphan_taxonomy_snapshots
-        or scan_orphan_facet_assignment_references
-        or scan_catalogue_objects
-    ):
-        raise EventLedgerStreamAuditError(
-            "phase-aware continuation currently supports only the "
-            "orphan_event_records terminal phase"
-        )
+    phase_target: str | None = None
+    if max_phase_items_per_invocation is not None:
+        selected_phase_targets = [
+            phase
+            for phase, enabled in (
+                ("orphan_event_records", scan_orphan_event_records),
+                ("orphan_taxonomy_snapshots", scan_orphan_taxonomy_snapshots),
+            )
+            if enabled
+        ]
+        if (
+            len(selected_phase_targets) != 1
+            or scan_orphan_payload_chunks
+            or scan_orphan_facet_assignment_references
+            or scan_catalogue_objects
+        ):
+            raise EventLedgerStreamAuditError(
+                "phase-aware continuation currently supports exactly one terminal phase: "
+                "orphan_event_records or orphan_taxonomy_snapshots"
+            )
+        phase_target = selected_phase_targets[0]
     if max_phase_items_per_invocation is not None and max_work_pages is None:
         raise EventLedgerStreamAuditError(
             "phase-aware continuation requires a finite max_work_pages value "
@@ -2118,9 +2128,9 @@ def audit_event_ledger_stream(
                 expected_snapshot=audit_snapshot,
                 expected_event_count=event_count,
             )
-            if phase_cursor.phase != "orphan_event_records":
+            if phase_target is None or phase_cursor.phase != phase_target:
                 raise AuditResumeCursorError(
-                    "this runtime slice supports only the orphan_event_records phase"
+                    "phase-aware cursor does not match the one selected terminal inventory phase"
                 )
             replay_plan = build_audit_replay_plan(
                 audit_profile,
@@ -2130,7 +2140,7 @@ def audit_event_ledger_stream(
             )
             if (
                 not replay_plan
-                or replay_plan[-1].phase != "orphan_event_records"
+                or replay_plan[-1].phase != phase_target
                 or replay_plan[-1].stop_after_items != phase_cursor.phase_position
             ):
                 raise AuditResumeCursorError(
@@ -2148,7 +2158,7 @@ def audit_event_ledger_stream(
                 audit_profile,
                 audit_snapshot,
                 event_count=event_count,
-                phase="orphan_event_records",
+                phase=phase_target,
                 phase_position=0,
             )
         except AuditResumeCursorError as exc:
@@ -3116,8 +3126,19 @@ def audit_event_ledger_stream(
         orphan_taxonomy_snapshot_count = 0
         matched_taxonomy_snapshot_count = 0
         prefix = f"{MEMORY_ROOT}taxonomy/"
+        phase_prefix_position = (
+            0
+            if phase_cursor is None or phase_cursor.phase != "orphan_taxonomy_snapshots"
+            else phase_cursor.phase_position
+        )
+        phase_new_items = 0
+        phase_iterator = iter(iter_paths(commit_sha, prefix))
         try:
-            for path in iter_paths(commit_sha, prefix):
+            while True:
+                try:
+                    path = next(phase_iterator)
+                except StopIteration:
+                    break
                 if not isinstance(path, str) or not path.startswith(prefix):
                     raise EventLedgerStreamAuditError(
                         "taxonomy path iterator returned a path outside its prefix"
@@ -3128,12 +3149,88 @@ def audit_event_ledger_stream(
                     matched_taxonomy_snapshot_count += 1
                 else:
                     orphan_taxonomy_snapshot_count += 1
+                if taxonomy_snapshot_file_count % page_size == 0:
+                    clear_audit_index_caches()
+
+                # The saved ordinal is a replay target, never a skip offset.
+                # Re-enumerate the exact-commit prefix before advancing it.
+                if (
+                    phase_target == "orphan_taxonomy_snapshots"
+                    and taxonomy_snapshot_file_count > phase_prefix_position
+                ):
+                    phase_new_items += 1
+                    if phase_new_items >= max_phase_items_per_invocation:
+                        if orphan_taxonomy_snapshot_count:
+                            raise EventLedgerStreamAuditError(
+                                "taxonomy directory contains "
+                                f"{orphan_taxonomy_snapshot_count} orphan snapshot file(s)"
+                            )
+                        # Do not emit a redundant cursor when the batch
+                        # boundary is also the end of the exact-commit inventory.
+                        try:
+                            next(phase_iterator)
+                        except StopIteration:
+                            break
+                        if inventory_items_scanned >= max_items_per_invocation:
+                            raise EventLedgerStreamAuditError(
+                                "orphan taxonomy snapshot phase exceeds the global inventory "
+                                "budget and cannot make bounded Mode A replay progress"
+                            )
+                        phase_token = AuditResumeCursor.create(
+                            audit_profile,
+                            audit_snapshot,
+                            event_count=event_count,
+                            phase="orphan_taxonomy_snapshots",
+                            phase_position=taxonomy_snapshot_file_count,
+                        ).encode()
+                        return EventLedgerStreamAuditResult(
+                            commit_sha=commit_sha,
+                            root_sha256=head["root_sha256"],
+                            event_count=event_count,
+                            page_count=page_count,
+                            last_event_sha256=last_event_sha,
+                            event_record_file_count=None,
+                            orphan_event_record_count=None,
+                            payload_chunks_verified=payload_chunks_verified,
+                            taxonomy_snapshots_verified=taxonomy_snapshots_verified,
+                            taxonomy_snapshot_file_count=taxonomy_snapshot_file_count,
+                            orphan_taxonomy_snapshot_count=None,
+                            facet_assignment_events_verified=facet_assignment_events_verified,
+                            facet_assignment_reviews_verified=facet_assignment_reviews_verified,
+                            facet_assignment_id_entries_verified=facet_assignment_id_entries_verified,
+                            facet_assignment_cardinality_groups_verified=facet_assignment_cardinality_groups_verified,
+                            facet_assignment_reference_file_count=None,
+                            orphan_facet_assignment_reference_count=None,
+                            entity_revisions_verified=entity_registry_summary["entity_revision_count"],
+                            entities_verified=entity_registry_summary["entity_count"],
+                            relation_revisions_verified=entity_registry_summary["relation_revision_count"],
+                            relations_verified=entity_registry_summary["relation_count"],
+                            complete=False,
+                            verified_event_count=event_count,
+                            next_cursor=phase_token,
+                            replayed_page_count=replayed_page_count,
+                            audit_profile_sha256=audit_profile_sha256,
+                            audit_report=build_report(
+                                audit_profile.required_phases[:3]
+                            ),
+                            inventory_items_scanned=inventory_items_scanned,
+                            resume_phase="orphan_taxonomy_snapshots",
+                            verified_phase_items=taxonomy_snapshot_file_count,
+                        )
         except EventLedgerStreamAuditError:
             raise
         except Exception as exc:
             raise EventLedgerStreamAuditError(
                 "streaming taxonomy path enumeration failed"
             ) from exc
+        if (
+            phase_cursor is not None
+            and phase_cursor.phase == "orphan_taxonomy_snapshots"
+            and taxonomy_snapshot_file_count < phase_cursor.phase_position
+        ):
+            raise EventLedgerStreamAuditError(
+                "phase-aware audit cursor position exceeds the exact-commit taxonomy inventory"
+            )
         if matched_taxonomy_snapshot_count != len(taxonomy_snapshot_paths):
             raise EventLedgerStreamAuditError(
                 "taxonomy directory is missing a referenced historical snapshot"
