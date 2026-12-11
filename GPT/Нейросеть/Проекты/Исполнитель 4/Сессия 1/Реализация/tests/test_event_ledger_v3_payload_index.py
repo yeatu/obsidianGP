@@ -310,7 +310,7 @@ def test_v3_root_with_missing_or_wrong_value_marker_fails_closed() -> None:
     port, root_bytes, _refs = make_v3_snapshot([(namespace, digest, FLAT_SHA256_V1)])
     root = json.loads(root_bytes)
 
-    for marker in (None, "sha256-digest-v1"):
+    for marker in (None, "sha256-digest-v1", "sfra.memory.payload-chunk-location.v1"):
         changed = dict(root)
         if marker is None:
             changed.pop("payload_chunk_value")
