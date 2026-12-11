@@ -17,7 +17,6 @@ reconciliation possible through bounded point lookups at one pinned commit.
 from __future__ import annotations
 
 import base64
-import codecs
 import hashlib
 import json
 import re
@@ -1283,22 +1282,33 @@ def _validate_candidate_source_snapshots(catalogue: Mapping[str, Any]) -> None:
 
 
 class _CanonicalJsonObjectArrayStream:
-    """Validate a canonical JSON array of objects without joining its chunks.
+    """Validate a canonical JSON object array with one pass over its bytes.
 
-    The verifier retains at most the current incomplete JSON object. Each
-    completed object is parsed and re-serialized independently, while the
-    payload manifest verifier separately checks the aggregate byte count and
-    SHA-256 across the exact ordered chunk stream.
+    JSON structural characters are ASCII, so framing can be tracked safely at
+    the byte level even when UTF-8 code points cross chunk boundaries. The
+    decoder parses each complete object once; only that current object is
+    retained. The payload-manifest verifier separately checks aggregate size
+    and SHA-256 across the exact ordered chunk stream.
     """
 
-    __slots__ = ("_decoder", "_json_decoder", "_buffer", "_state", "_finished")
+    __slots__ = (
+        "_json_decoder",
+        "_buffer",
+        "_state",
+        "_finished",
+        "_depth",
+        "_in_string",
+        "_escaped",
+    )
 
     def __init__(self) -> None:
-        self._decoder = codecs.getincrementaldecoder("utf-8")("strict")
         self._json_decoder = json.JSONDecoder()
-        self._buffer = ""
+        self._buffer = bytearray()
         self._state = "start"
         self._finished = False
+        self._depth = 0
+        self._in_string = False
+        self._escaped = False
 
     @staticmethod
     def _invalid() -> EventLedgerStreamAuditError:
@@ -1310,118 +1320,113 @@ class _CanonicalJsonObjectArrayStream:
         if self._finished or not isinstance(chunk, bytes):
             raise self._invalid()
         try:
-            self._buffer += self._decoder.decode(chunk, final=False)
-            self._consume(final=False)
+            self._consume(chunk)
         except EventLedgerStreamAuditError:
             raise
-        except (UnicodeDecodeError, ValueError, RecursionError):
+        except (UnicodeDecodeError, ValueError, RecursionError, TypeError):
             raise self._invalid() from None
 
     def finish(self) -> None:
         if self._finished:
             raise self._invalid()
         self._finished = True
-        try:
-            self._buffer += self._decoder.decode(b"", final=True)
-            self._consume(final=True)
-        except EventLedgerStreamAuditError:
-            raise
-        except (UnicodeDecodeError, ValueError, RecursionError):
-            raise self._invalid() from None
-        if self._state != "done" or self._buffer:
+        if (
+            self._state != "done"
+            or self._buffer
+            or self._depth != 0
+            or self._in_string
+            or self._escaped
+        ):
             raise self._invalid()
 
-    def _consume(self, *, final: bool) -> None:
-        while True:
+    def _start_item(self) -> None:
+        self._buffer.clear()
+        self._buffer.append(ord("{"))
+        self._depth = 1
+        self._in_string = False
+        self._escaped = False
+        self._state = "item"
+
+    def _finish_item(self) -> None:
+        raw = bytes(self._buffer)
+        try:
+            text = raw.decode("utf-8", errors="strict")
+            value, end = self._json_decoder.raw_decode(text)
+        except (UnicodeDecodeError, json.JSONDecodeError, RecursionError):
+            raise self._invalid() from None
+        if not isinstance(value, dict) or end != len(text):
+            raise self._invalid()
+        if canonical_json_bytes(value) != raw:
+            raise self._invalid()
+        self._buffer.clear()
+        self._state = "separator"
+
+    def _consume(self, chunk: bytes) -> None:
+        index = 0
+        while index < len(chunk):
+            byte = chunk[index]
+
             if self._state == "start":
-                if not self._buffer:
-                    if final:
-                        raise self._invalid()
-                    return
-                if self._buffer[0] != "[":
+                if byte != ord("["):
                     raise self._invalid()
-                self._buffer = self._buffer[1:]
                 self._state = "first_item_or_end"
+                index += 1
                 continue
 
             if self._state == "first_item_or_end":
-                if not self._buffer:
-                    if final:
-                        raise self._invalid()
-                    return
-                if self._buffer[0] == "]":
-                    self._buffer = self._buffer[1:]
+                if byte == ord("]"):
                     self._state = "done"
-                    continue
-                self._state = "item"
+                elif byte == ord("{"):
+                    self._start_item()
+                else:
+                    raise self._invalid()
+                index += 1
+                continue
+
+            if self._state == "item_start":
+                if byte != ord("{"):
+                    raise self._invalid()
+                self._start_item()
+                index += 1
                 continue
 
             if self._state == "item":
-                if not self._buffer:
-                    if final:
+                self._buffer.append(byte)
+                index += 1
+
+                if self._in_string:
+                    if self._escaped:
+                        self._escaped = False
+                    elif byte == ord("\\"):
+                        self._escaped = True
+                    elif byte == ord('"'):
+                        self._in_string = False
+                    continue
+
+                if byte == ord('"'):
+                    self._in_string = True
+                elif byte in (ord("{"), ord("[")):
+                    self._depth += 1
+                elif byte in (ord("}"), ord("]")):
+                    self._depth -= 1
+                    if self._depth < 0:
                         raise self._invalid()
-                    return
-                try:
-                    value, end = self._json_decoder.raw_decode(self._buffer)
-                except json.JSONDecodeError:
-                    if final:
-                        raise self._invalid()
-                    return
-                if not isinstance(value, dict):
-                    raise self._invalid()
-                encoded = canonical_json_bytes(value).decode("utf-8", errors="strict")
-                raw_object = self._buffer[:end]
-                if raw_object != encoded:
-                    mismatch_at = next(
-                        (
-                            index
-                            for index, (actual, expected) in enumerate(
-                                zip(raw_object, encoded)
-                            )
-                            if actual != expected
-                        ),
-                        min(len(raw_object), len(encoded)),
-                    )
-                    actual_codepoint = (
-                        ord(raw_object[mismatch_at])
-                        if mismatch_at < len(raw_object)
-                        else None
-                    )
-                    expected_codepoint = (
-                        ord(encoded[mismatch_at])
-                        if mismatch_at < len(encoded)
-                        else None
-                    )
-                    raise EventLedgerStreamAuditError(
-                        "chunked interaction transcript is not canonical JSON "
-                        f"(object length {len(raw_object)} vs {len(encoded)}, "
-                        f"first differing code point {mismatch_at}: "
-                        f"{actual_codepoint!r} vs {expected_codepoint!r})"
-                    )
-                self._buffer = self._buffer[end:]
-                self._state = "separator"
+                    if self._depth == 0:
+                        self._finish_item()
                 continue
 
             if self._state == "separator":
-                if not self._buffer:
-                    if final:
-                        raise self._invalid()
-                    return
-                separator = self._buffer[0]
-                if separator == ",":
-                    self._buffer = self._buffer[1:]
-                    self._state = "item"
-                    continue
-                if separator == "]":
-                    self._buffer = self._buffer[1:]
+                if byte == ord(","):
+                    self._state = "item_start"
+                elif byte == ord("]"):
                     self._state = "done"
-                    continue
-                raise self._invalid()
+                else:
+                    raise self._invalid()
+                index += 1
+                continue
 
             if self._state == "done":
-                if self._buffer:
-                    raise self._invalid()
-                return
+                raise self._invalid()
 
             raise self._invalid()
 
