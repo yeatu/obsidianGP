@@ -584,7 +584,7 @@ def test_public_v3_audit_reuses_one_descriptor_tree_budget_across_event_and_inve
     assert report.payload_chunk_file_count == len(chunks)
     assert path_uses and map_uses
     assert path_purposes == {
-        "v3 payload location descriptor reads",
+        "v3 payload location descriptor inventory",
         "v3 interaction manifest-part path reads",
         "v3 interaction physical inventory",
     }
@@ -621,7 +621,7 @@ def test_v3_orphan_scan_fails_closed_without_budgeted_directory_iterator() -> No
 
     with pytest.raises(
         EventLedgerStreamAuditError,
-        match="v3 physical inventory requires a budget-aware exact-path iterator",
+        match="v3 descriptor inventory requires a budget-aware exact-path iterator",
     ):
         audit_event_ledger_stream(
             port,
@@ -803,6 +803,78 @@ def test_public_auditor_fails_closed_on_corrupt_chunk_in_v3_manifest_event() -> 
             page_size=1,
         )
 
+def test_public_auditor_detects_unreferenced_v3_descriptor_blob_before_chunk_reads() -> None:
+    from sfra_memory.event_ledger import audit_event_ledger_stream
+    from sfra_memory.payload_chunk_location_objects import build_payload_chunk_location_object
+    from sfra_memory.store import MemoryStore
+    from test_store_v3 import _append_args, _candidate_port, _chunked_interaction
+
+    port = _candidate_port()
+    record, chunks = _chunked_interaction(path_scheme=SHA256_PREFIX_2_V1)
+    appended = MemoryStore(port).append_record_v3(
+        **_append_args("auditor-v3-orphan-location-descriptor", record, chunks)
+    )
+
+    orphan = build_payload_chunk_location_object(
+        "artifacts",
+        content_digest(b"unreferenced synthetic artifact chunk"),
+        SHA256_PREFIX_2_V1,
+    )
+    orphan_commit = port.commit_files(
+        {orphan.path: orphan.raw},
+        expected_head=appended.commit_sha,
+        message="Synthetic unreferenced v3 location descriptor",
+    )
+
+    with pytest.raises(
+        EventLedgerStreamAuditError,
+        match="unreferenced orphan blob",
+    ):
+        audit_event_ledger_stream(
+            port,
+            orphan_commit,
+            page_size=1,
+            scan_orphan_payload_chunks=True,
+        )
+
+    # The descriptor filename alone proves that it is not referenced by the
+    # B+ map; the orphan's content is not fetched as a side effect.
+    assert (orphan_commit, orphan.path) not in port.read_calls
+
+
+def test_public_auditor_rejects_missing_referenced_v3_descriptor_blob() -> None:
+    from sfra_memory.event_ledger import audit_event_ledger_stream
+    from sfra_memory.store import MemoryStore
+    from test_store_v3 import _append_args, _candidate_port, _chunked_interaction
+
+    port = _candidate_port()
+    record, chunks = _chunked_interaction(path_scheme=SHA256_PREFIX_2_V1)
+    appended = MemoryStore(port).append_record_v3(
+        **_append_args("auditor-v3-missing-location-descriptor", record, chunks)
+    )
+    descriptor_path = next(
+        path
+        for path in port.snapshots[appended.commit_sha]
+        if path.startswith("memory/v1/ledger/v3/payload-chunk-locations/sha256/")
+    )
+    missing_commit = "d" * 40
+    port.snapshots[missing_commit] = {
+        path: value
+        for path, value in port.snapshots[appended.commit_sha].items()
+        if path != descriptor_path
+    }
+
+    with pytest.raises(
+        EventLedgerStreamAuditError,
+        match="missing location descriptor blob",
+    ):
+        audit_event_ledger_stream(
+            port,
+            missing_commit,
+            page_size=1,
+        )
+
+
 def test_public_auditor_rejects_corrupt_v3_descriptor_before_chunk_bytes() -> None:
     from sfra_memory.event_ledger import audit_event_ledger_stream
     from sfra_memory.store import MemoryStore
@@ -846,7 +918,7 @@ def test_public_auditor_rejects_corrupt_v3_descriptor_before_chunk_bytes() -> No
 
     with pytest.raises(
         EventLedgerStreamAuditError,
-        match="payload chunk location index or descriptor is invalid",
+        match="payload location descriptor is malformed or does not match its B+ reference",
     ):
         audit_event_ledger_stream(
             port,
