@@ -6,6 +6,7 @@ import json
 import pytest
 
 from sfra_memory import cli
+from sfra_memory.audit_contract import MAX_AUDIT_ITEMS_PER_INVOCATION
 from sfra_memory.event_ledger import EventLedgerStreamAuditError
 
 
@@ -275,3 +276,13 @@ def test_candidate_event_audit_cli_forwards_catalogue_object_phase_cursor(monkey
     assert calls[0]["max_work_pages"] == 1
     assert calls[0]["max_items_per_invocation"] == 20
     assert calls[0]["max_phase_items_per_invocation"] == 1
+
+
+def test_candidate_event_audit_cli_help_reports_configured_inventory_default(capsys):
+    with pytest.raises(SystemExit) as exit_info:
+        cli.main(["audit-event-ledger", "--help"])
+
+    assert exit_info.value.code == 0
+    output = capsys.readouterr()
+    assert f"default: {MAX_AUDIT_ITEMS_PER_INVOCATION}" in output.out
+    assert "default: 100000" not in output.out
