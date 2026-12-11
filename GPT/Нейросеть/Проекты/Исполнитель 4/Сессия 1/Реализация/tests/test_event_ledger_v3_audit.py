@@ -826,6 +826,14 @@ def test_public_auditor_detects_unreferenced_v3_descriptor_blob_before_chunk_rea
         message="Synthetic unreferenced v3 location descriptor",
     )
 
+    reads: list[tuple[str, str]] = []
+    original_read = port.read_file_streaming
+
+    def tracked_read(commit_sha: str, path: str) -> bytes | None:
+        reads.append((commit_sha, path))
+        return original_read(commit_sha, path)
+
+    port.read_file_streaming = tracked_read
     with pytest.raises(
         EventLedgerStreamAuditError,
         match="unreferenced orphan blob",
@@ -839,7 +847,7 @@ def test_public_auditor_detects_unreferenced_v3_descriptor_blob_before_chunk_rea
 
     # The descriptor filename alone proves that it is not referenced by the
     # B+ map; the orphan's content is not fetched as a side effect.
-    assert (orphan_commit, orphan.path) not in port.read_calls
+    assert (orphan_commit, orphan.path) not in reads
 
 
 def test_public_auditor_rejects_missing_referenced_v3_descriptor_blob() -> None:
