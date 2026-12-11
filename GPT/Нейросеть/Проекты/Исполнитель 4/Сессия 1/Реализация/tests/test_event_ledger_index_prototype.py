@@ -3009,6 +3009,8 @@ def test_streaming_event_audit_rejects_non_boolean_catalogue_object_scan_flag(sc
 
 
 def test_streaming_event_audit_forged_later_cursor_position_cannot_skip_prefix() -> None:
+    from sfra_memory.audit_resume_cursor import AUDIT_RESUME_CURSOR_PREFIX
+
     port, _root = make_empty_atomic_ledger_port()
     for number in range(1, 6):
         append_synthetic_event(port, number)
@@ -3020,7 +3022,7 @@ def test_streaming_event_audit_forged_later_cursor_position_cannot_skip_prefix()
     )
     assert partial.next_cursor is not None
 
-    cursor_prefix = "sfra.memory.audit-cursor.v1:"
+    cursor_prefix = AUDIT_RESUME_CURSOR_PREFIX
     encoded = partial.next_cursor.removeprefix(cursor_prefix)
     raw = base64.urlsafe_b64decode(encoded + ("=" * ((4 - len(encoded) % 4) % 4)))
     cursor = json.loads(raw.decode("utf-8"))
@@ -3074,6 +3076,8 @@ def test_streaming_event_audit_rejects_impossible_replay_budget_before_reading_p
     ],
 )
 def test_streaming_event_audit_cursor_uses_the_canonical_audit_profile(scan_options):
+    from sfra_memory.audit_resume_cursor import AUDIT_RESUME_CURSOR_PREFIX
+
     port, _root = make_empty_atomic_ledger_port()
     for number in range(1, 4):
         append_synthetic_event(port, number)
@@ -3101,7 +3105,7 @@ def test_streaming_event_audit_cursor_uses_the_canonical_audit_profile(scan_opti
 
     assert partial.complete is False
     assert partial.next_cursor is not None
-    encoded = partial.next_cursor.removeprefix("sfra.memory.audit-cursor.v1:")
+    encoded = partial.next_cursor.removeprefix(AUDIT_RESUME_CURSOR_PREFIX)
     raw = base64.urlsafe_b64decode(encoded + ("=" * ((4 - len(encoded) % 4) % 4)))
     cursor = json.loads(raw.decode("utf-8"))
     assert cursor["audit_profile_sha256"] == profile.sha256
