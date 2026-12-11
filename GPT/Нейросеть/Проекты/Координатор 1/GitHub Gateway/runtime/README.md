@@ -1,6 +1,6 @@
 # GitHub Gateway runtime core
 
-This is a synthetic, read-only MVP core for the GitHub Gateway ADR. It includes an opt-in HTTPS GitHub REST transport, but deliberately has no MCP adapter/listener, production credential provider, client authentication, deployment manifest, or production configuration.
+This is a synthetic, read-only MVP for the GitHub Gateway ADR. It includes the shared async request core, an opt-in HTTPS GitHub REST transport, and a local stdio MCP adapter. It deliberately has no remote listener, production credential provider, client authentication, deployment manifest, or production configuration.
 
 ## Scope
 
@@ -26,6 +26,18 @@ From this directory, using Python 3.12+:
     python -m pip install -e .
     python -m unittest discover -s tests -v
 
+## Run the local MCP server
+
+Install the project in an environment where the GitHub credential is provided securely:
+
+    python -m pip install -e .
+    export GITHUB_TOKEN=...
+    obsidiangp-github-gateway
+
+The server uses stdio only. Set GITHUB_GATEWAY_DB to a persistent local SQLite path when multiple local Gateway processes need to share the same single-flight/cache state; otherwise it uses the current user's local application-data directory. Every process uses the same local principal and credential-scope labels. This is a single-user local trust boundary, not client authentication.
+
+The MCP surface exposes only the typed read tools listed in ADR-001 and derives resource identity inside GatewayService. It has no arbitrary URL, token, path, credential-scope, or GitHub write argument. The upstream token is read from the server process environment and is never returned to MCP clients.
+
 ## Not yet implemented
 
-A local or remote MCP adapter, a production token-provider implementation, client authentication/authorization, metrics endpoint, backup/restore procedure, and deployment are intentionally deferred. Do not connect live credentials or deploy this core until independent security and concurrency review is complete.
+A remote Streamable HTTP listener, client authentication/authorization, a production token-provider implementation, metrics endpoint, backup/restore procedure, operational retention scheduling, and deployment are intentionally deferred. Do not expose this server to a network or share its database with untrusted local users. Do not connect production credentials or deploy this core until independent security and concurrency review is complete.

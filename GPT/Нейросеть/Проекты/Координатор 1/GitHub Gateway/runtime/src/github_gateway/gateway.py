@@ -665,6 +665,25 @@ class SQLiteStore:
                 "request_events": events.rowcount,
             }
 
+    def health_check(self) -> dict[str, Any]:
+        """Check SQLite integrity and the exact schema version without exposing its path."""
+        connection = self._connect()
+        try:
+            integrity = connection.execute("PRAGMA quick_check").fetchone()
+            version = connection.execute(
+                "SELECT version FROM schema_meta LIMIT 1"
+            ).fetchone()
+            if (
+                integrity is None
+                or integrity[0] != "ok"
+                or version is None
+                or int(version["version"]) != self.SCHEMA_VERSION
+            ):
+                raise RuntimeError("Gateway SQLite health check failed")
+            return {"storage": "sqlite", "schema_version": self.SCHEMA_VERSION}
+        finally:
+            connection.close()
+
 
 class GatewayService:
     """Read-only request service; transport owns credentials and is injected."""
@@ -987,6 +1006,45 @@ class GatewayService:
             base_sha=base_sha if base_sha is not None else entry.get("base_sha"),
             may_be_truncated=may_be_truncated,
         )
+
+    async def get_resource(
+        self,
+        *,
+        path: str,
+        params: Mapping[str, Any],
+        principal_scope: str,
+        head_sha: str | None = None,
+    ) -> GatewayResult:
+        """Read an allowlisted resource while deriving its provenance identity server-side."""
+        self._validate_request(path, params)
+        resource_type, resource_id = self._expected_resource(path)
+        return await self.get_json(
+            path=path,
+            params=params,
+            principal_scope=principal_scope,
+            resource_type=resource_type,
+            resource_id=resource_id,
+            head_sha=head_sha,
+        )
+
+    async def health(self) -> dict[str, Any]:
+        """Return safe readiness metadata; never expose paths or credential material."""
+        try:
+            storage = await self._db("health_check")
+        except Exception:
+            return {
+                "status": "degraded",
+                "mode": "read-only",
+                "storage": "unavailable",
+            }
+        return {
+            "status": "ok",
+            "mode": "read-only",
+            "storage": storage["storage"],
+            "schema_version": storage["schema_version"],
+            "allowlisted_repositories": sorted(self.allowed_repositories),
+            "credential_provider": "injected",
+        }
 
     async def get_json(
         self,
