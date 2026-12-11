@@ -859,6 +859,48 @@ def test_streaming_event_audit_enforces_exact_commit_interaction_schema() -> Non
         audit_event_ledger_stream(port, exact_head, page_size=1)
 
 
+def test_streaming_event_audit_validates_exact_commit_knowledge_schema() -> None:
+    port, _root = make_empty_atomic_ledger_port()
+    payload_bytes = canonical_json_bytes(
+        {
+            "format": "sfra.knowledge-record.v1",
+            "schema_version": 1,
+            "record_id": "knowledge-1",
+        }
+    )
+    event = json.loads(
+        event_record(
+            synthetic_id(1),
+            1,
+            content_digest(payload_bytes),
+            None,
+            record_kind="knowledge_record",
+            event_type="knowledge_record_added",
+        )
+    )
+    event["target"] = {"target_type": "knowledge", "target_id": "knowledge-1"}
+    event_bytes = canonical_json_bytes(event)
+
+    pair = load_pair_from_atomic_port(port)
+    plan = prepare_event_ledger_commit(
+        pair,
+        expected_head_sha=port.head,
+        event_bytes=event_bytes,
+        payload_object_bytes=payload_bytes,
+    )
+    assert plan is not None
+    exact_head = port.commit_files(
+        plan.updates,
+        expected_head=plan.expected_head_sha,
+        message=plan.message,
+        branch=MEMORY_BRANCH,
+    )
+
+    report = audit_event_ledger_stream(port, exact_head, page_size=1)
+    assert report.event_count == 1
+    assert report.page_count == 1
+
+
 def test_streaming_event_audit_requires_exact_commit_record_schema() -> None:
     port, _root = make_empty_atomic_ledger_port()
     _commit, _event_bytes = append_synthetic_event(port, 1)
