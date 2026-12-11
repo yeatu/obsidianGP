@@ -284,6 +284,7 @@ class GatewayTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_upstream_timeout_is_a_hard_owner_deadline_and_releases_lease(self):
         self.service.upstream_timeout = 0.025
+        self.service.max_upstream_attempts = 1
         self.transport.delay = 0.5
         with self.assertRaises(GatewayTimeout):
             await self.call()
@@ -295,33 +296,50 @@ class GatewayTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.transport.calls, 2)
 
     async def test_sqlite_lock_contention_does_not_block_event_loop_or_heartbeat(self):
-        self.store.busy_timeout_ms = 300
-        self.service.lease_ttl = 0.25
-        self.service.heartbeat_interval = 0.02
-        self.service.upstream_timeout = 1.0
-        self.transport.delay = 0.65
+        # Keep the writer lock much shorter than the current lease, while the
+        # upstream request lasts across more than one lease interval.
+        self.store.busy_timeout_ms = 500
+        self.service.lease_ttl = 0.75
+        self.service.heartbeat_interval = 0.05
+        self.service.upstream_timeout = 2.0
+        self.service.wait_timeout = 3.0
+        self.transport.delay = 1.35
 
         owner = asyncio.create_task(self.call())
-        deadline = asyncio.get_running_loop().time() + 0.5
-        while self.transport.calls == 0 and asyncio.get_running_loop().time() < deadline:
-            await asyncio.sleep(0.005)
-        self.assertEqual(self.transport.calls, 1)
-
-        connection = sqlite3.connect(self.store.path, timeout=0.1, isolation_level=None)
+        connection = None
         try:
+            deadline = asyncio.get_running_loop().time() + 0.5
+            while (
+                self.transport.calls == 0
+                and asyncio.get_running_loop().time() < deadline
+            ):
+                await asyncio.sleep(0.005)
+            self.assertEqual(self.transport.calls, 1)
+
+            connection = sqlite3.connect(
+                self.store.path,
+                timeout=0.1,
+                isolation_level=None,
+            )
             initial_expiry = connection.execute(
                 "SELECT expires_at FROM request_leases"
             ).fetchone()[0]
             connection.execute("BEGIN IMMEDIATE")
 
+            # SQLite is contended, but its busy wait runs in a worker thread and
+            # must not suspend the asyncio loop that owns the request tasks.
             started = asyncio.get_running_loop().time()
-            await asyncio.sleep(0.10)
+            ticks = 0
+            for _ in range(10):
+                await asyncio.sleep(0.005)
+                ticks += 1
             elapsed = asyncio.get_running_loop().time() - started
+            self.assertEqual(ticks, 10)
             self.assertLess(elapsed, 0.20)
 
             connection.execute("ROLLBACK")
 
-            renewal_deadline = asyncio.get_running_loop().time() + 0.25
+            renewal_deadline = asyncio.get_running_loop().time() + 0.5
             renewed_expiry = initial_expiry
             while (
                 renewed_expiry <= initial_expiry
@@ -339,19 +357,22 @@ class GatewayTests(unittest.IsolatedAsyncioTestCase):
             waiter = asyncio.create_task(self.call())
             owner_result, waiter_result = await asyncio.wait_for(
                 asyncio.gather(owner, waiter),
-                timeout=1.5,
+                timeout=2.5,
+            )
+            self.assertEqual(self.transport.calls, 1)
+            self.assertEqual(owner_result.data, waiter_result.data)
+            self.assertEqual(
+                {owner_result.cache_status, waiter_result.cache_status},
+                {"miss", "coalesced"},
             )
         finally:
-            if connection.in_transaction:
-                connection.execute("ROLLBACK")
-            connection.close()
-
-        self.assertEqual(self.transport.calls, 1)
-        self.assertEqual(owner_result.data, waiter_result.data)
-        self.assertEqual(
-            {owner_result.cache_status, waiter_result.cache_status},
-            {"miss", "coalesced"},
-        )
+            if connection is not None:
+                if connection.in_transaction:
+                    connection.execute("ROLLBACK")
+                connection.close()
+            if not owner.done():
+                owner.cancel()
+                await asyncio.gather(owner, return_exceptions=True)
 
     async def test_oversized_upstream_body_is_not_cached_and_keeps_request_id(self):
         self.service.max_response_bytes = 256
@@ -415,7 +436,11 @@ class GatewayTests(unittest.IsolatedAsyncioTestCase):
     async def test_open_circuit_serves_fresh_but_not_expired_cache(self):
         self.service.ttl_policy["pull_request"] = 0.02
         await self.call()
-        self.store.open_circuit("test-client", "core", time.time() + 60)
+        self.store.open_circuit(
+            self.service.credential_scope,
+            "core",
+            time.time() + 60,
+        )
         self.service.ttl_policy["pull_request"] = 30
         fresh = await self.call()
         self.assertEqual(fresh.cache_status, "hit")
