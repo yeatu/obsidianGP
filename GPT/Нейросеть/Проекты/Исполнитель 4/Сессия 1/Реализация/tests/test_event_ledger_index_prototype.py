@@ -449,6 +449,20 @@ class AtomicEventLedgerPort:
         self.read_calls.append((commit_sha, path))
         return self.snapshots.get(commit_sha, {}).get(path)
 
+    def read_file_streaming_with_budget(
+        self,
+        commit_sha: str,
+        path: str,
+        *,
+        tree_get_budget,
+    ) -> bytes | None:
+        if commit_sha not in self.snapshots:
+            raise ValueError("unknown immutable commit")
+        # This test adapter performs no network calls. Consume one synthetic
+        # exact-path allowance, then read only from the pinned snapshot.
+        tree_get_budget.consume()
+        return self.read_file(commit_sha, path)
+
     def iter_paths(self, commit_sha: str, prefix: str):
         self.path_scan_calls.append((commit_sha, prefix))
         snapshot = self.snapshots.get(commit_sha)

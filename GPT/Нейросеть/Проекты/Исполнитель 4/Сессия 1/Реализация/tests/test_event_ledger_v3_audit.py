@@ -543,8 +543,14 @@ def test_public_auditor_rejects_duplicate_v3_chunk_at_unindexed_flat_location() 
             scan_orphan_payload_chunks=True,
         )
 
+    assert flat_path not in port.blob_reads
+    assert sharded_path in port.blob_reads
+
+
 def _enable_synthetic_blob_entry_capability(port) -> None:
     """Expose exact snapshot blobs without simulating network Tree GETs."""
+    port.blob_reads = []
+
     def iter_file_entries(commit_sha: str, prefix: str, *, tree_get_budget=None):
         if commit_sha not in port.snapshots:
             raise AssertionError("synthetic blob listing escaped its immutable commit")
@@ -564,6 +570,7 @@ def _enable_synthetic_blob_entry_capability(port) -> None:
         raw = snapshot.get(entry.path)
         if not isinstance(raw, bytes) or len(raw) != entry.size:
             raise ValueError("synthetic blob entry is missing or changed")
+        port.blob_reads.append(entry.path)
         return raw
 
     port.iter_file_entries = iter_file_entries

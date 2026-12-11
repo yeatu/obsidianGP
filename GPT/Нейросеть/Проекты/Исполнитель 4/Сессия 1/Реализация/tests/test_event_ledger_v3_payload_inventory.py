@@ -448,7 +448,9 @@ def test_v3_inventory_shared_budget_covers_all_three_physical_prefixes():
     assert len(port.tree_budgets) == 3
     assert all(item is budget for item in port.tree_budgets)
     assert budget.used == 2
-    assert port.blob_reads == []
+    assert any(path.startswith("memory/v1/ledger/v3/payload-chunk-locations/sha256/") for path in port.blob_reads)
+    assert any(path.startswith("memory/v1/interactions/chunks/") for path in port.blob_reads)
+    assert not any(path.startswith("memory/v1/artifacts/chunks/") for path in port.blob_reads)
 
 
 def test_v3_inventory_reports_shared_budget_including_bplus_map_reads():

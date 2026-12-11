@@ -472,15 +472,17 @@ def audit_event_ledger_v3_payload_locations(
                             raise EventLedgerV3PayloadInventoryError(
                                 "v3 payload chunk has no verified location descriptor"
                             )
-                        if (
-                            row[0] != namespace
-                            or row[1] != chunk_sha
-                            or row[2] != path
-                            or row[3] != path_scheme
-                        ):
+                        if row[0] != namespace or row[1] != chunk_sha:
                             raise EventLedgerV3PayloadInventoryError(
-                                "v3 physical payload chunk path or scheme disagrees with its location descriptor"
+                                "v3 physical payload chunk namespace or digest disagrees with its location key"
                             )
+                        if row[2] != path or row[3] != path_scheme:
+                            # The map key exists because another canonical path
+                            # carries this digest. This physical path is an
+                            # alternate location with no matching descriptor:
+                            # classify it as an orphan, without downloading it.
+                            orphan_chunk_count += 1
+                            continue
                         if row[5] != 0:
                             raise EventLedgerV3PayloadInventoryError(
                                 "v3 payload location resolves to more than one physical chunk file"
