@@ -4278,10 +4278,29 @@ def test_streaming_audit_resumes_terminal_event_record_inventory_phase() -> None
         "page_size": 2,
         "scan_orphan_event_records": True,
         "max_work_pages": 3,
-        "max_items_per_invocation": 10,
+        "max_items_per_invocation": 5,
         "max_phase_items_per_invocation": 2,
     }
     exact_commit = port.head
+
+    # Five indexed EventRecords require five inventory items. A one-item
+    # smaller profile must fail before opening the physical prefix.
+    port.path_scan_calls.clear()
+    with pytest.raises(
+        EventLedgerStreamAuditError,
+        match="event-record inventory cannot complete under the shared item budget",
+    ):
+        audit_event_ledger_stream(
+            port,
+            exact_commit,
+            **{**common, "max_items_per_invocation": 4},
+        )
+    assert not any(
+        commit == exact_commit and prefix == EVENT_RECORD_PATH_PREFIX
+        for commit, prefix in port.path_scan_calls
+    )
+    port.path_scan_calls.clear()
+
     first = audit_event_ledger_stream(port, exact_commit, **common)
     assert first.complete is False
     assert first.verified_event_count == first.event_count == 5
@@ -5276,6 +5295,113 @@ def test_assignment_reference_profile_preflights_full_event_replay_before_direct
     assert port.path_scan_calls == []
 
 
+
+def test_assignment_reference_inventory_reserves_only_the_remaining_final_batch() -> None:
+    port = make_candidate_assignment_history()
+    catalogue = json.loads(
+        port.read_file(port.head, "memory/v1/catalogue/current.json")
+    )
+    taxonomy_digest = catalogue["taxonomy"]["sha256"]
+    for number in (3, 4):
+        record, chunk_path, chunk_bytes = interaction_chunk_record(number)
+        append_synthetic_payload_event(
+            port,
+            number=number,
+            record_kind="interaction_record",
+            payload_record=record,
+            chunk_path=chunk_path,
+            chunk_bytes=chunk_bytes,
+        )
+
+    proposal_time = "2026-12-10T11:00:00Z"
+    proposal = make_candidate_assignment_record(
+        taxonomy_digest,
+        state="proposed",
+        created_at=proposal_time,
+    )
+    append_candidate_assignment(
+        port,
+        proposal,
+        event_id="phase-inventory-reference-tail-proposal",
+        actor_type="assistant",
+        actor_id="synthetic-model",
+        created_at=proposal_time,
+    )
+    review_time = "2026-12-10T11:15:00Z"
+    review = make_candidate_assignment_record(
+        taxonomy_digest,
+        state="confirmed",
+        created_at=review_time,
+        supersedes=proposal["assignment_id"],
+        review={
+            "reviewer": "owner",
+            "reviewed_at": review_time,
+            "outcome": "confirmed",
+        },
+    )
+    append_candidate_assignment(
+        port,
+        review,
+        event_id="phase-inventory-reference-tail-review",
+        actor_type="user",
+        actor_id="owner",
+        created_at=review_time,
+    )
+    third_time = "2026-12-10T11:30:00Z"
+    third = make_candidate_assignment_record(
+        taxonomy_digest,
+        state="proposed",
+        created_at=third_time,
+    )
+    third["target"]["target_id"] = "interaction-lineage-synthetic-other"
+    third["assignment_id"] = logical_record_id(third, "assignment_id")
+    append_candidate_assignment(
+        port,
+        third,
+        event_id="phase-inventory-reference-tail-third",
+        actor_type="assistant",
+        actor_id="synthetic-model",
+        created_at=third_time,
+    )
+
+    exact_commit = port.head
+    common = {
+        "page_size": 8,
+        "max_pages": 1,
+        "max_work_pages": 1,
+        "scan_orphan_facet_assignment_references": True,
+        "max_items_per_invocation": 5,
+        "max_phase_items_per_invocation": 2,
+    }
+    port.path_scan_calls.clear()
+
+    first = audit_event_ledger_stream(port, exact_commit, **common)
+    assert first.complete is False
+    assert first.resume_phase == "orphan_assignment_references"
+    assert first.verified_phase_items == 2
+    assert first.inventory_items_scanned == 4
+    assert first.next_cursor is not None
+
+    final = audit_event_ledger_stream(
+        port,
+        exact_commit,
+        phase_resume_cursor=first.next_cursor,
+        **common,
+    )
+    assert final.complete is True
+    assert final.next_cursor is None
+    assert final.resume_phase is None
+    assert final.verified_phase_items is None
+    assert final.event_count == 7
+    assert final.facet_assignment_events_verified == 3
+    assert final.facet_assignment_reference_file_count == 3
+    assert final.orphan_facet_assignment_reference_count == 0
+    assert final.inventory_items_scanned == 5
+    assert [
+        prefix for commit, prefix in port.path_scan_calls
+        if commit == exact_commit and prefix == FACET_ASSIGNMENT_LINEAGE_REF_PATH_PREFIX
+    ] == [FACET_ASSIGNMENT_LINEAGE_REF_PATH_PREFIX] * 2
+
 def test_streaming_audit_resumes_terminal_taxonomy_snapshot_inventory_phase() -> None:
     port = make_valid_candidate_taxonomy_history()
     exact_commit = port.head
@@ -6106,12 +6232,12 @@ def test_payload_chunk_inventory_profile_preflights_full_event_replay_before_dir
     assert port.path_scan_calls == []
 
 
-def test_taxonomy_terminal_cursor_reserves_full_next_batch_after_manifest_replay() -> None:
+
+def test_taxonomy_inventory_reserves_only_the_remaining_final_batch() -> None:
     port, _root = make_empty_atomic_ledger_port()
     initial, initial_digest = seed_candidate_taxonomy_catalogue(port)
 
-    # Chunk-manifest work precedes the taxonomy lifecycle so proposal/activation
-    # refresh catalogue.event_head to the final EventLedger sequence.
+    # Two manifest parts precede the three exact taxonomy snapshot files.
     for number in (1, 2):
         record, chunk_path, chunk_bytes = interaction_chunk_record(number)
         append_synthetic_payload_event(
@@ -6163,26 +6289,69 @@ def test_taxonomy_terminal_cursor_reserves_full_next_batch_after_manifest_replay
         reviewed_at=activation_time,
     )
 
-    # Two manifest parts plus two taxonomy prefix items use four of five
-    # aggregate slots. A third taxonomy item remains, but the next two-item
-    # batch cannot be replayed and advanced under this profile.
+    exact_commit = port.head
+    common = {
+        "page_size": 4,
+        "max_pages": 1,
+        "max_work_pages": 1,
+        "scan_orphan_taxonomy_snapshots": True,
+        "max_phase_items_per_invocation": 2,
+    }
+
+    # M=2 replay items plus N=3 referenced taxonomy snapshots. Reject M+N-1
+    # before opening the taxonomy directory.
+    port.path_scan_calls.clear()
     with pytest.raises(
         EventLedgerStreamAuditError,
-        match="taxonomy snapshot phase cannot reserve the full next batch",
+        match="taxonomy snapshot inventory cannot complete under the shared item budget",
     ):
         audit_event_ledger_stream(
             port,
-            port.head,
-            page_size=4,
-            scan_orphan_taxonomy_snapshots=True,
-            max_pages=1,
-            max_work_pages=1,
-            max_items_per_invocation=5,
-            max_phase_items_per_invocation=2,
+            exact_commit,
+            **{**common, "max_items_per_invocation": 4},
         )
+    assert not any(
+        commit == exact_commit and prefix == f"{MEMORY_ROOT}taxonomy/"
+        for commit, prefix in port.path_scan_calls
+    )
+
+    # A two-item first batch leaves one expected snapshot. Reserving only that
+    # final item lets the exact five-item M+N profile finish on the continuation.
+    port.path_scan_calls.clear()
+    first = audit_event_ledger_stream(
+        port,
+        exact_commit,
+        **{**common, "max_items_per_invocation": 5},
+    )
+    assert first.complete is False
+    assert first.resume_phase == "orphan_taxonomy_snapshots"
+    assert first.verified_phase_items == 2
+    assert first.inventory_items_scanned == 4
+    assert first.next_cursor is not None
+
+    final = audit_event_ledger_stream(
+        port,
+        exact_commit,
+        phase_resume_cursor=first.next_cursor,
+        **{**common, "max_items_per_invocation": 5},
+    )
+    assert final.complete is True
+    assert final.next_cursor is None
+    assert final.resume_phase is None
+    assert final.verified_phase_items is None
+    assert final.taxonomy_snapshots_verified == 3
+    assert final.taxonomy_snapshot_file_count == 3
+    assert final.orphan_taxonomy_snapshot_count == 0
+    assert final.inventory_items_scanned == 5
+    assert final.audit_report is not None
+    assert final.audit_report["completion_status"] == "complete"
+    assert [
+        prefix for commit, prefix in port.path_scan_calls
+        if commit == exact_commit and prefix == f"{MEMORY_ROOT}taxonomy/"
+    ] == [f"{MEMORY_ROOT}taxonomy/"] * 2
 
 
-def test_assignment_reference_terminal_cursor_reserves_full_next_batch_after_manifest_replay() -> None:
+def test_assignment_reference_inventory_preflights_replay_plus_full_count() -> None:
     port = make_candidate_assignment_history()
     catalogue = json.loads(
         port.read_file(port.head, "memory/v1/catalogue/current.json")
@@ -6233,24 +6402,29 @@ def test_assignment_reference_terminal_cursor_reserves_full_next_batch_after_man
         actor_id="owner",
         created_at=review_time,
     )
-    # Two manifest parts plus one processed assignment reference consume the
-    # complete aggregate budget. A second reference exists, so the one-item
-    # phase cap must not issue a cursor that has no replay headroom.
+
+    # M=2 replayed manifest parts plus N=2 assignment references require four
+    # items. The smaller profile must fail before the physical reference walk.
+    exact_commit = port.head
+    port.path_scan_calls.clear()
     with pytest.raises(
         EventLedgerStreamAuditError,
-        match="assignment reference phase cannot reserve the full next batch",
+        match="facet-assignment reference inventory cannot complete under the shared item budget",
     ):
         audit_event_ledger_stream(
             port,
-            port.head,
-            page_size=3,
+            exact_commit,
+            page_size=7,
             scan_orphan_facet_assignment_references=True,
-            max_pages=2,
-            max_work_pages=2,
+            max_pages=1,
+            max_work_pages=1,
             max_items_per_invocation=3,
-            max_phase_items_per_invocation=1,
+            max_phase_items_per_invocation=2,
         )
-
+    assert not any(
+        commit == exact_commit and prefix == FACET_ASSIGNMENT_LINEAGE_REF_PATH_PREFIX
+        for commit, prefix in port.path_scan_calls
+    )
 
 def test_network_event_ledger_exact_reads_and_all_index_roots_share_invocation_tree_budget() -> None:
     port = make_candidate_assignment_history()
