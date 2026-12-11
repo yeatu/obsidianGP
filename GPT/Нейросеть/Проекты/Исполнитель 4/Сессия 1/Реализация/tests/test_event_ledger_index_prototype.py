@@ -988,18 +988,25 @@ def append_synthetic_payload_event(
     pair = load_pair_from_atomic_port(port)
     previous_sha = pair.ordered.get(pair.event_count - 1) if pair.event_count else None
     payload_object = canonical_json_bytes(payload_record)
-    event_bytes = event_record(
-        f"payload-event-{number:04d}",
-        pair.event_count + 1,
-        content_digest(payload_object),
-        previous_sha,
-        record_kind=record_kind,
-        event_type=(
-            "computation_artifact_added"
-            if record_kind == "computation_artifact"
-            else "interaction_record_added"
-        ),
+    event_value = json.loads(
+        event_record(
+            f"payload-event-{number:04d}",
+            pair.event_count + 1,
+            content_digest(payload_object),
+            previous_sha,
+            record_kind=record_kind,
+            event_type=(
+                "computation_artifact_added"
+                if record_kind == "computation_artifact"
+                else "interaction_record_added"
+            ),
+        )
     )
+    if record_kind == "computation_artifact":
+        # The payload's logical artifact ID is independent of its event sequence.
+        # Bind the event target to the actual immutable record, not the sequence.
+        event_value["target"]["target_id"] = payload_record.get("artifact_id")
+    event_bytes = canonical_json_bytes(event_value)
     plan = prepare_event_ledger_commit(
         pair,
         expected_head_sha=port.head,
