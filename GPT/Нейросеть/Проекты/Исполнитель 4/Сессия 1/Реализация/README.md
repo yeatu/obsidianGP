@@ -231,6 +231,8 @@ GITHUB_TOKEN=... python -m sfra_memory.cli audit-event-ledger \
 
 A phase cursor is an ordinal replay target, not proof of prior verification and not a seek offset. Every invocation replays the complete pinned EventLedger and re-enumerates the saved terminal directory prefix. Partial reports leave that phase's orphan count unset until the full directory has been checked. The CLI does not resolve branch heads; use only an approved candidate commit SHA from `main`, never the authoritative `sfra-memory` branch without separate owner authorization.
 
+For network-backed adapters, all three supported terminal path inventories enumerate immutable Git tree entries with the same invocation-owned Tree GET budget used by the audit. Assignment-reference inventory also hydrates each file through its exact blob entry and checks its content digest. Event-record and taxonomy-snapshot inventories reconcile immutable paths without a second path lookup. The path-only compatibility fallback is restricted to local synthetic/legacy adapters.
+
 ## Run tests
 
 ```bash
