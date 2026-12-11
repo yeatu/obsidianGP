@@ -159,6 +159,23 @@ class EventLedgerV3IndexWriter:
         except (CatalogueIndexError, EventLedgerIndexError) as exc:
             raise EventLedgerV3WriterError(f"v3 tail event lookup failed: {exc}") from exc
 
+    @property
+    def penultimate_event_sha256(self) -> str | None:
+        """Return the digest immediately before the indexed tail, if one exists."""
+        if self._pair.event_count < 2:
+            return None
+        try:
+            digest = self._pair.ordered.get(self._pair.event_count - 2)
+        except (CatalogueIndexError, EventLedgerIndexError) as exc:
+            raise EventLedgerV3WriterError(
+                f"v3 penultimate event lookup failed: {exc}"
+            ) from exc
+        if not isinstance(digest, str) or not SHA256_REF_RE.fullmatch(digest):
+            raise EventLedgerV3WriterError(
+                "v3 penultimate event index entry is missing or malformed"
+            )
+        return digest
+
     def event_digest_for_id(self, event_id: str) -> str | None:
         """Resolve an event ID through the exact-commit ID index."""
         try:

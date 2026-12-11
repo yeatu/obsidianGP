@@ -5,6 +5,8 @@ import pytest
 from sfra_memory.canonical import canonical_json_bytes, content_digest
 from sfra_memory.event_ledger import (
     EVENT_LEDGER_HEAD_PATH,
+    event_id_key,
+    event_ledger_root_path,
     event_payload_object_path,
     event_record_path,
 )
@@ -23,6 +25,7 @@ from sfra_memory.store import MemoryStore, MemoryStoreError
 from sfra_memory.github_gitdata import BranchConflict, GitHubGitDataPort
 from sfra_memory.catalogue_index import CatalogueIndexError, CatalogueIndexPair
 from sfra_memory.event_ledger_v3_writer_index import EventLedgerV3IndexWriter, EventLedgerV3WriterError
+from sfra_memory.event_ledger_v3_store import _load_v3_writer
 from sfra_memory.payload_chunk_location_objects import build_payload_chunk_location_object
 from types import SimpleNamespace
 
@@ -87,6 +90,102 @@ def test_v3_writer_tail_digest_accessor_remains_a_property():
     )
 
 
+@pytest.mark.parametrize("event_count", [1, 2])
+def test_v3_store_rejects_tail_predecessor_that_disagrees_with_ordered_index(event_count):
+    port = _candidate_port()
+    store = MemoryStore(port)
+    writer = EventLedgerV3IndexWriter.empty_for_commit(port, HEAD_1)
+    event_records = []
+    wrong_predecessor = content_digest(b"wrong synthetic predecessor")
+
+    for sequence in range(1, event_count + 1):
+        event_id = f"synthetic-chain-event-{sequence}"
+        previous = None if sequence == 1 and event_count == 2 else wrong_predecessor
+        event = {
+            "format": "sfra.memory.event.v1",
+            "schema_version": 1,
+            "event_id": event_id,
+            "sequence": sequence,
+            "event_type": "interaction_record_added",
+            "created_at": "2026-12-11T12:00:00Z",
+            "actor": {"actor_type": "user", "actor_id": "synthetic-owner"},
+            "target": {"target_type": "interaction", "target_id": f"synthetic-{sequence}"},
+            "payload_sha256": content_digest(f"synthetic-payload-{sequence}".encode()),
+            "previous_event_sha256": previous,
+            "metadata": {"record_kind": "interaction_record"},
+        }
+        event_bytes = canonical_json_bytes(event)
+        event_sha = content_digest(event_bytes)
+        assert writer.append_event(event_id, event_sha) is True
+        event_records.append((event_sha, event_bytes, event_id))
+
+    root_bytes = writer.root_descriptor()
+    root_sha = content_digest(root_bytes)
+    root_path = event_ledger_root_path(root_sha)
+    tail_sha, _tail_bytes, tail_id = event_records[-1]
+    catalogue_path = "memory/v1/catalogue/current.json"
+    catalogue = json.loads(port.snapshots[HEAD_1][catalogue_path])
+    catalogue["event_head"] = {
+        "sequence": event_count,
+        "event_id": tail_id,
+        "event_sha256": tail_sha,
+    }
+    ledger_head = {
+        "event_count": event_count,
+        "event_id_key": event_id_key(tail_id),
+        "event_sha256": tail_sha,
+        "format": "sfra.memory.event-ledger-head.v2",
+        "previous_event_sha256": wrong_predecessor,
+        "root_path": root_path,
+        "root_sha256": root_sha,
+        "schema_version": 2,
+        "sequence": event_count,
+    }
+    updates = dict(writer.pending_updates())
+    updates[root_path] = root_bytes
+    updates[EVENT_LEDGER_HEAD_PATH] = canonical_json_bytes(ledger_head)
+    updates[catalogue_path] = canonical_json_bytes(catalogue)
+    for digest, raw, _event_id in event_records:
+        updates[event_record_path(digest)] = raw
+
+    corrupted_head = port.commit_files(
+        updates,
+        expected_head=HEAD_1,
+        message="Synthetic internally consistent but broken EventLedger predecessor",
+        branch=BRANCH,
+    )
+    commits_before_attempt = port.commits
+
+    with pytest.raises(
+        MemoryStoreError,
+        match="tail predecessor does not match the penultimate indexed event",
+    ):
+        _load_v3_writer(store, corrupted_head, catalogue)
+
+    assert port.commits == commits_before_attempt
+
+
+def test_v3_writer_penultimate_digest_is_none_for_one_event_and_indexed_for_two():
+    port = _candidate_port()
+    store = MemoryStore(port)
+    record, chunks = _chunked_interaction()
+    first = store.append_record_v3(
+        **_append_args("penultimate-event-one", record, chunks)
+    )
+    first_snapshot = port.snapshots[first.commit_sha]
+    first_catalogue = json.loads(first_snapshot["memory/v1/catalogue/current.json"])
+    first_writer = _load_v3_writer(store, first.commit_sha, first_catalogue)
+    assert first_writer.penultimate_event_sha256 is None
+
+    second = store.append_record_v3(
+        **_append_args("penultimate-event-two", record, chunks)
+    )
+    second_snapshot = port.snapshots[second.commit_sha]
+    second_catalogue = json.loads(second_snapshot["memory/v1/catalogue/current.json"])
+    second_writer = _load_v3_writer(store, second.commit_sha, second_catalogue)
+    assert second_writer.penultimate_event_sha256 == first.event_sha256
+
+
 def _append_args(event_id, record, additional_objects=None):
     return {
         "record": record,
@@ -98,6 +197,129 @@ def _append_args(event_id, record, additional_objects=None):
         "target_type": "interaction",
         "additional_objects": additional_objects,
     }
+
+
+
+
+
+def test_v3_store_appends_third_event_using_the_exact_penultimate_digest():
+    port = _candidate_port()
+    store = MemoryStore(port)
+    record, chunks = _chunked_interaction()
+
+    first = store.append_record_v3(
+        **_append_args("store-v3-chain-1", record, chunks)
+    )
+    second = store.append_record_v3(
+        **_append_args("store-v3-chain-2", record, chunks)
+    )
+    third = store.append_record_v3(
+        **_append_args("store-v3-chain-3", record, chunks)
+    )
+
+    third_snapshot = port.snapshots[third.commit_sha]
+    third_head = json.loads(third_snapshot[EVENT_LEDGER_HEAD_PATH])
+    third_event = json.loads(
+        third_snapshot[event_record_path(third.event_sha256)]
+    )
+
+    assert (first.sequence, second.sequence, third.sequence) == (1, 2, 3)
+    assert third_head["previous_event_sha256"] == second.event_sha256
+    assert third_event["previous_event_sha256"] == second.event_sha256
+
+
+def test_v3_store_public_append_rejects_mutually_consistent_wrong_tail_predecessor():
+    port = _candidate_port()
+    base_head = port.head
+    writer = EventLedgerV3IndexWriter.empty_for_commit(port, base_head)
+    first_event = {
+        "format": "sfra.memory.event.v1",
+        "schema_version": 1,
+        "event_id": "store-v3-corrupt-chain-event-1",
+        "sequence": 1,
+        "event_type": "interaction_record_added",
+        "created_at": "2026-12-11T12:00:00Z",
+        "actor": {"actor_type": "user", "actor_id": "synthetic-owner"},
+        "target": {"target_type": "interaction", "target_id": "synthetic-1"},
+        "payload_sha256": content_digest(b"synthetic payload 1"),
+        "previous_event_sha256": None,
+        "metadata": {"record_kind": "interaction_record"},
+    }
+    first_bytes = canonical_json_bytes(first_event)
+    first_sha = content_digest(first_bytes)
+    assert writer.append_event(first_event["event_id"], first_sha) is True
+
+    # The tail and HEAD agree on this false pointer. The ordered root keeps
+    # the independently verifiable first-event digest at event_count - 2.
+    wrong_predecessor = content_digest(b"not the previous event")
+    assert wrong_predecessor != first_sha
+    tail_event = {
+        "format": "sfra.memory.event.v1",
+        "schema_version": 1,
+        "event_id": "store-v3-corrupt-chain-event-2",
+        "sequence": 2,
+        "event_type": "interaction_record_added",
+        "created_at": "2026-12-11T12:01:00Z",
+        "actor": {"actor_type": "user", "actor_id": "synthetic-owner"},
+        "target": {"target_type": "interaction", "target_id": "synthetic-2"},
+        "payload_sha256": content_digest(b"synthetic payload 2"),
+        "previous_event_sha256": wrong_predecessor,
+        "metadata": {"record_kind": "interaction_record"},
+    }
+    tail_bytes = canonical_json_bytes(tail_event)
+    tail_sha = content_digest(tail_bytes)
+    assert writer.append_event(tail_event["event_id"], tail_sha) is True
+
+    root_bytes = writer.root_descriptor()
+    root_sha = content_digest(root_bytes)
+    root_path = event_ledger_root_path(root_sha)
+    updates = dict(writer.pending_updates())
+    updates[root_path] = root_bytes
+    updates[event_record_path(first_sha)] = first_bytes
+    updates[event_record_path(tail_sha)] = tail_bytes
+    updates[EVENT_LEDGER_HEAD_PATH] = canonical_json_bytes({
+        "event_count": 2,
+        "event_id_key": event_id_key(tail_event["event_id"]),
+        "event_sha256": tail_sha,
+        "format": "sfra.memory.event-ledger-head.v2",
+        "previous_event_sha256": wrong_predecessor,
+        "root_path": root_path,
+        "root_sha256": root_sha,
+        "schema_version": 2,
+        "sequence": 2,
+    })
+
+    catalogue_path = "memory/v1/catalogue/current.json"
+    catalogue = json.loads(port.read_file(base_head, catalogue_path))
+    catalogue["generation"] = 2
+    catalogue["event_head"] = {
+        "sequence": 2,
+        "event_id": tail_event["event_id"],
+        "event_sha256": tail_sha,
+    }
+    catalogue["updated_at"] = tail_event["created_at"]
+    updates[catalogue_path] = canonical_json_bytes(catalogue)
+
+    corrupted_head = port.commit_files(
+        updates,
+        expected_head=base_head,
+        message="Synthetic internally consistent but broken EventLedger predecessor",
+        branch=BRANCH,
+    )
+    store = MemoryStore(port)
+    record, chunks = _chunked_interaction()
+    snapshot_count = len(port.snapshots)
+
+    with pytest.raises(
+        MemoryStoreError,
+        match="tail predecessor does not match the penultimate indexed event",
+    ):
+        store.append_record_v3(
+            **_append_args("store-v3-must-reject-corrupt-predecessor", record, chunks)
+        )
+
+    assert port.head == corrupted_head
+    assert len(port.snapshots) == snapshot_count
 
 
 def test_v3_store_bootstraps_and_commits_object_chunks_descriptors_and_four_roots_atomically():
