@@ -1912,6 +1912,36 @@ def audit_event_ledger_stream(
     if not callable(read_exact_file):
         read_exact_file = port.read_file
 
+    inventory_items_scanned = 0
+
+    def consume_inventory_item(phase: str) -> None:
+        nonlocal inventory_items_scanned
+        if inventory_items_scanned >= max_items_per_invocation:
+            raise EventLedgerStreamAuditError(
+                "event-ledger inventory item budget "
+                f"{max_items_per_invocation} exceeded during {phase}"
+            )
+        inventory_items_scanned += 1
+
+    iter_file_entries = getattr(port, "iter_file_entries", None)
+    read_blob_entry = getattr(port, "read_blob_entry", None)
+    iter_paths = getattr(port, "iter_paths", None)
+    use_blob_entries = False
+    if scan_orphan_payload_chunks:
+        has_file_entries = callable(iter_file_entries)
+        has_blob_reader = callable(read_blob_entry)
+        if has_file_entries != has_blob_reader:
+            raise EventLedgerStreamAuditError(
+                "payload chunk exact-commit blob capability must expose "
+                "iter_file_entries() and read_blob_entry() together"
+            )
+        use_blob_entries = has_file_entries and has_blob_reader
+        if not use_blob_entries and not callable(iter_paths):
+            raise EventLedgerStreamAuditError(
+                "orphan payload-chunk scan requires exact-commit iter_file_entries()/read_blob_entry() "
+                "or iter_paths() support"
+            )
+
     head_bytes = read_exact_file(commit_sha, EVENT_LEDGER_HEAD_PATH)
     if head_bytes is None:
         raise EventLedgerStreamAuditError("candidate v2 event-ledger HEAD is missing")
@@ -1992,6 +2022,21 @@ def audit_event_ledger_stream(
         commit_sha,
         root_bytes,
     )
+    v3_payload_location_inventory = None
+    if scan_orphan_payload_chunks and payload_index.schema_version == 3:
+        v3_payload_location_inventory = _build_v3_payload_location_inventory(
+            port,
+            commit_sha,
+            payload_index,
+            iter_file_entries=iter_file_entries,
+            read_blob_entry=read_blob_entry,
+            use_blob_entries=use_blob_entries,
+            iter_paths=iter_paths,
+            read_exact_file=read_exact_file,
+            consume_inventory_item=consume_inventory_item,
+            max_items_per_invocation=max_items_per_invocation,
+        )
+        payload_index.set_location_resolver(v3_payload_location_inventory.resolve)
     if pair.event_count != event_count:
         raise EventLedgerStreamAuditError("event-ledger HEAD count disagrees with its event index roots")
     _validate_payload_inventory_mode(
@@ -3187,17 +3232,6 @@ def audit_event_ledger_stream(
                 "catalogue taxonomy pointer does not match the final taxonomy event state"
             )
 
-    inventory_items_scanned = 0
-
-    def consume_inventory_item(phase: str) -> None:
-        nonlocal inventory_items_scanned
-        if inventory_items_scanned >= max_items_per_invocation:
-            raise EventLedgerStreamAuditError(
-                "event-ledger inventory item budget "
-                f"{max_items_per_invocation} exceeded during {phase}"
-            )
-        inventory_items_scanned += 1
-
     taxonomy_snapshot_file_count: int | None = None
     orphan_taxonomy_snapshot_count: int | None = None
     if scan_orphan_taxonomy_snapshots:
@@ -3356,22 +3390,6 @@ def audit_event_ledger_stream(
     payload_chunk_file_count: int | None = None
     orphan_payload_chunk_file_count: int | None = None
     if scan_orphan_payload_chunks:
-        iter_file_entries = getattr(port, "iter_file_entries", None)
-        read_blob_entry = getattr(port, "read_blob_entry", None)
-        has_file_entries = callable(iter_file_entries)
-        has_blob_reader = callable(read_blob_entry)
-        if has_file_entries != has_blob_reader:
-            raise EventLedgerStreamAuditError(
-                "payload chunk exact-commit blob capability must expose "
-                "iter_file_entries() and read_blob_entry() together"
-            )
-        use_blob_entries = has_file_entries and has_blob_reader
-        iter_paths = getattr(port, "iter_paths", None)
-        if not use_blob_entries and not callable(iter_paths):
-            raise EventLedgerStreamAuditError(
-                "orphan payload-chunk scan requires exact-commit iter_file_entries()/read_blob_entry() "
-                "or iter_paths() support"
-            )
         payload_chunk_file_count = 0
         orphan_payload_chunk_file_count = 0
         indexed_payload_chunk_file_count = 0
