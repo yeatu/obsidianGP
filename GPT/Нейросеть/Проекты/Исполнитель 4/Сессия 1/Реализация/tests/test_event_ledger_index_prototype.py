@@ -2729,6 +2729,13 @@ def test_streaming_event_audit_resumes_by_replaying_exact_prefix() -> None:
     )
     assert full.audit_profile_sha256 != expected_profile.sha256
     assert first.audit_profile_sha256 == expected_profile.sha256
+    cursor_token = first.next_cursor.removeprefix("sfra.memory.audit-cursor.v1:")
+    cursor_bytes = base64.urlsafe_b64decode(
+        cursor_token + ("=" * ((4 - len(cursor_token) % 4) % 4))
+    )
+    cursor_payload = json.loads(cursor_bytes.decode("utf-8"))
+    assert cursor_payload["audit_profile_sha256"] == expected_profile.sha256
+    assert cursor_payload["auditor_contract"] == expected_profile.auditor_contract
     # Entity Registry is validated only after the complete event stream.
     assert first.entity_revisions_verified is None
     assert first.entities_verified is None
@@ -2850,6 +2857,52 @@ def test_streaming_event_audit_cursor_binds_exact_snapshot_and_audit_profile() -
             page_size=1,
             resume_cursor=partial.next_cursor,
             max_pages=1,
+        )
+
+
+def test_streaming_event_audit_cursor_binds_catalogue_scan_option_in_both_directions() -> None:
+    port = make_valid_candidate_taxonomy_history()
+    exact_head = port.head
+
+    without_catalogue = audit_event_ledger_stream(
+        port,
+        exact_head,
+        page_size=1,
+        max_pages=1,
+        scan_catalogue_objects=False,
+    )
+    assert without_catalogue.complete is False
+    assert without_catalogue.next_cursor is not None
+
+    with pytest.raises(EventLedgerStreamAuditError, match="cursor"):
+        audit_event_ledger_stream(
+            port,
+            exact_head,
+            page_size=1,
+            max_pages=1,
+            scan_catalogue_objects=True,
+            resume_cursor=without_catalogue.next_cursor,
+        )
+
+    with_catalogue = audit_event_ledger_stream(
+        port,
+        exact_head,
+        page_size=1,
+        max_pages=1,
+        scan_catalogue_objects=True,
+    )
+    assert with_catalogue.complete is False
+    assert with_catalogue.next_cursor is not None
+    assert with_catalogue.audit_profile_sha256 != without_catalogue.audit_profile_sha256
+
+    with pytest.raises(EventLedgerStreamAuditError, match="cursor"):
+        audit_event_ledger_stream(
+            port,
+            exact_head,
+            page_size=1,
+            max_pages=1,
+            scan_catalogue_objects=False,
+            resume_cursor=with_catalogue.next_cursor,
         )
 
 
