@@ -232,12 +232,9 @@ def test_v3_payload_index_reads_nodes_and_location_blobs_through_real_exact_comm
     assert len(blob_gets) == len(files)
     assert not any("/git/ref/heads/" in route for _method, route, _query in fake.calls)
 
-    expected_descriptor_paths = {
-        payload_chunk_location_object_path(ref)
+    expected_descriptor_blob_shas = {
+        fake._git_blob_sha(files[payload_chunk_location_object_path(ref)])
         for ref in refs.values()
     }
-    assert expected_descriptor_paths.issuperset({
-        path
-        for path in expected_descriptor_paths
-        if path.startswith("memory/v1/ledger/v3/payload-chunk-locations/")
-    })
+    observed_blob_shas = {route.rsplit("/", 1)[1] for route in blob_gets}
+    assert expected_descriptor_blob_shas.issubset(observed_blob_shas)
