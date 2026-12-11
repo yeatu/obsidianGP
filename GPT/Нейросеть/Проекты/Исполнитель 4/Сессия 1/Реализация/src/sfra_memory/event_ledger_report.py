@@ -225,16 +225,19 @@ def _phase_counts(profile: AuditProfile, result: Any) -> dict[str, dict[str, int
         )
 
     event_count = _required_count(result, "event_count")
-    counts: dict[str, dict[str, int]] = {
-        "events": {
+    counts: dict[str, dict[str, int]] = {}
+    if "events" in profile.required_phases:
+        counts["events"] = {
             "event_count": event_count,
             "page_count": _required_count(result, "page_count"),
-        },
-        "index_reconciliation": {
+        }
+    if "index_reconciliation" in profile.required_phases:
+        counts["index_reconciliation"] = {
             "events_reconciled_with_indexes": event_count,
             "payload_chunks_verified": _required_count(result, "payload_chunks_verified"),
-        },
-        "catalogue_taxonomy_reconciliation": {
+        }
+    if "catalogue_taxonomy_reconciliation" in profile.required_phases:
+        counts["catalogue_taxonomy_reconciliation"] = {
             "taxonomy_snapshots_verified": _required_count(
                 result, "taxonomy_snapshots_verified"
             ),
@@ -258,8 +261,7 @@ def _phase_counts(profile: AuditProfile, result: Any) -> dict[str, dict[str, int
                 result, "relation_revisions_verified"
             ),
             "relations_verified": _required_count(result, "relations_verified"),
-        },
-    }
+        }
 
     optional_fields = {
         "orphan_event_records": (
