@@ -1172,6 +1172,7 @@ class EventLedgerStreamAuditResult:
     catalogue_object_files_verified: int | None = None
     catalogue_object_bytes_verified: int | None = None
     catalogue_object_family_counts: tuple[tuple[str, int], ...] | None = None
+    audit_profile_sha256: str | None = None
 
 
 class EventLedgerStreamAuditError(EventLedgerIndexError):
@@ -2300,6 +2301,17 @@ def audit_event_ledger_stream(
                 raise EventLedgerStreamAuditError(
                     "audit work budget ended before it could advance beyond the replayed prefix"
                 )
+            # Do not issue a cursor that cannot replay its own verified prefix
+            # and still read one new page under the immutable audit profile.
+            phase_position = expected_sequence - 1
+            replay_pages_required = phase_position // page_size
+            if (
+                max_work_pages is not None
+                and max_work_pages <= replay_pages_required
+            ):
+                raise EventLedgerStreamAuditError(
+                    "audit work budget cannot replay the emitted cursor prefix and verify a new page"
+                )
             cursor_payload = {
                 "format": _AUDIT_CURSOR_FORMAT,
                 "schema_version": 1,
@@ -2328,6 +2340,7 @@ def audit_event_ledger_stream(
                 facet_assignment_reviews_verified=facet_assignment_reviews_verified,
                 facet_assignment_id_entries_verified=facet_assignment_id_entries_verified,
                 facet_assignment_cardinality_groups_verified=facet_assignment_cardinality_groups_verified,
+                audit_profile_sha256=audit_profile_sha256,
                 complete=False,
                 verified_event_count=expected_sequence - 1,
                 next_cursor=encoded_cursor,
@@ -2856,6 +2869,7 @@ def audit_event_ledger_stream(
         facet_assignment_cardinality_groups_verified=facet_assignment_cardinality_groups_verified,
         facet_assignment_reference_file_count=facet_assignment_reference_file_count,
         orphan_facet_assignment_reference_count=orphan_facet_assignment_reference_count,
+        audit_profile_sha256=audit_profile_sha256,
         complete=True,
         verified_event_count=event_count,
         next_cursor=None,
