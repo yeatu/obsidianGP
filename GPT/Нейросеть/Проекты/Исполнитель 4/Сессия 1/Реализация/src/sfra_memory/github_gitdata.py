@@ -31,6 +31,10 @@ MAX_PENDING_TREE_NODES = 8_192
 # A canonical payload namespace has four ancestor trees, the chunks tree,
 # the sha256 directory and at most 256 two-hex shard trees.
 MAX_PAYLOAD_CHUNK_NAMESPACE_TREE_GETS = 262
+# Descriptor objects live one directory level deeper than payload chunk
+# namespaces: six prefix-resolution trees + the descriptor-root tree + 256
+# two-hex shard trees = 263 actual non-recursive Tree GETs in the cold-cache case.
+MAX_PAYLOAD_LOCATION_DESCRIPTOR_TREE_GETS = MAX_PAYLOAD_CHUNK_NAMESPACE_TREE_GETS + 1
 MAX_CACHEABLE_DIRECT_TREE_RESPONSE_BYTES = 512 * 1024
 MAX_CACHED_TREE_ENTRY_BYTES = 4 * 1024 * 1024
 _MAX_GET_ATTEMPTS = 3
@@ -375,7 +379,7 @@ class GitHubGitDataPort:
             or not scope
             or len(scope) > 128
             or type(limit) is not int
-            or not 1 <= limit <= MAX_PAYLOAD_CHUNK_NAMESPACE_TREE_GETS
+            or not 1 <= limit <= MAX_PAYLOAD_LOCATION_DESCRIPTOR_TREE_GETS
         ):
             raise ValueError("Git tree request budget scope/limit is invalid")
         return _TreeGetBudget(limit=limit, scope=scope)
