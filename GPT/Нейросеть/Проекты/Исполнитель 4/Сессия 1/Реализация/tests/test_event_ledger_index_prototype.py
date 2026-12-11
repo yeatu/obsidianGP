@@ -864,6 +864,16 @@ def test_streaming_event_audit_requires_exact_commit_record_schema() -> None:
         audit_event_ledger_stream(port, exact_head, page_size=1)
 
 
+def test_streaming_event_audit_rejects_malformed_exact_commit_record_schema() -> None:
+    port, _root = make_empty_atomic_ledger_port()
+    _commit, _event_bytes = append_synthetic_event(port, 1)
+    exact_head = port.head
+    port.snapshots[exact_head]["memory/v1/schemas/interaction-record.schema.json"] = b'{"type":'
+
+    with pytest.raises(EventLedgerStreamAuditError, match="interaction_record schema is invalid"):
+        audit_event_ledger_stream(port, exact_head, page_size=1)
+
+
 def test_streaming_event_ledger_auditor_rejects_missing_corrupt_event_and_payload() -> None:
     from sfra_memory.event_ledger import audit_event_ledger_stream
 
