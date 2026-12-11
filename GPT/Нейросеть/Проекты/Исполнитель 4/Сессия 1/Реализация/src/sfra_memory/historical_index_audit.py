@@ -406,8 +406,81 @@ def _event_ledger_trees(
     commit_sha: str,
     root_bytes: bytes,
 ) -> tuple[list[PersistentBPlusTree], int]:
-    pair = EventLedgerIndexPair.from_root_descriptor(port, commit_sha, root_bytes)
-    return [pair.ordered, pair.event_ids, pair.event_digests, pair.payload_chunks], pair.event_count
+    """Open the four retained EventLedger B+ roots under their declared version.
+
+    v3 changes the fourth-root value contract but intentionally reuses the
+    immutable B+ node format and namespace. Validate the v3 payload-map
+    contract first, then open the unchanged event roots through a strict v2
+    compatibility view and take the fourth tree from the version-aware reader.
+    """
+    from .event_ledger_payload_contract import (
+        EVENT_LEDGER_V2_FORMAT,
+        parse_payload_chunk_root_value_contract,
+    )
+    from .event_ledger_payload_index import (
+        EventLedgerPayloadChunkIndex,
+        EventLedgerPayloadIndexError,
+    )
+
+    try:
+        contract = parse_payload_chunk_root_value_contract(root_bytes)
+        if contract.schema_version == 2:
+            pair = EventLedgerIndexPair.from_root_descriptor(
+                port,
+                commit_sha,
+                root_bytes,
+            )
+            return [
+                pair.ordered,
+                pair.event_ids,
+                pair.event_digests,
+                pair.payload_chunks,
+            ], pair.event_count
+
+        if contract.schema_version != 3:
+            raise HistoricalIndexAuditError(
+                "retained EventLedger root declares an unsupported schema version"
+            )
+
+        root = _strict_json_object(root_bytes, "EventLedger v3 root descriptor")
+        payload_index = EventLedgerPayloadChunkIndex.from_root_descriptor(
+            port,
+            commit_sha,
+            root_bytes,
+        )
+
+        # The ordered, event-ID and event-digest roots keep the v2 descriptor
+        # shape. The fourth root is also the same persisted B+ node format,
+        # but its leaf values are descriptor SHA-256 references. This view is
+        # solely for opening the unchanged first three roots; the fourth tree
+        # returned below comes from the v3-aware parser.
+        legacy_view = dict(root)
+        legacy_view["format"] = EVENT_LEDGER_V2_FORMAT
+        legacy_view["schema_version"] = 2
+        legacy_view.pop("payload_chunk_value", None)
+        pair = EventLedgerIndexPair.from_root_descriptor(
+            port,
+            commit_sha,
+            canonical_json_bytes(legacy_view),
+        )
+        return [
+            pair.ordered,
+            pair.event_ids,
+            pair.event_digests,
+            payload_index._payload_chunks,
+        ], pair.event_count
+    except HistoricalIndexAuditError:
+        raise
+    except (
+        CatalogueIndexError,
+        EventLedgerIndexError,
+        EventLedgerPayloadIndexError,
+        ValueError,
+        TypeError,
+    ) as exc:
+        raise HistoricalIndexAuditError(
+            f"retained EventLedger root is invalid or unsupported: {exc}"
+        ) from None
 
 
 def _lineage_trees(
