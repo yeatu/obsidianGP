@@ -356,6 +356,33 @@ def test_serializer_rejects_coverage_that_disagrees_with_a_valid_profile_digest(
         serialize_audit_report(report)
 
 
+def test_serializer_rejects_unhashable_completion_status() -> None:
+    profile = AuditProfile()
+    report = build_audit_report(
+        profile,
+        make_snapshot(),
+        completed_phases=profile.required_phases,
+    )
+    report["completion_status"] = []
+
+    with pytest.raises(AuditContractError, match="completion_status is invalid"):
+        serialize_audit_report(report)
+
+
+@pytest.mark.parametrize("malformed_phases", [None, [[]], [None]])
+def test_serializer_rejects_malformed_profile_phase_payload(malformed_phases) -> None:
+    profile = AuditProfile()
+    report = build_audit_report(
+        profile,
+        make_snapshot(),
+        completed_phases=profile.required_phases,
+    )
+    report["audit_profile"]["required_phases"] = malformed_phases
+
+    with pytest.raises(AuditContractError, match="audit_profile is invalid"):
+        serialize_audit_report(report)
+
+
 def test_serializer_rejects_forged_completion_status() -> None:
     profile = AuditProfile(
         required_phases=("events", "index_reconciliation", "orphan_payload_chunks")
