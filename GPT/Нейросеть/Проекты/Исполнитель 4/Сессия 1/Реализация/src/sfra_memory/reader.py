@@ -720,12 +720,34 @@ class MemoryReader:
                     ):
                         raise MemoryReadError("v2 facet assignment references are invalid or duplicated")
                     seen_assignment_digests.add(digest)
-                    assignment = self._load_facet_assignment(
-                        head,
-                        digest,
-                        taxonomy,
-                        existing_assignments=prior_assignments,
+                    assignment_path = (
+                        f"{MEMORY_ROOT}objects/sha256/{digest.split(':', 1)[1]}.json"
                     )
+                    assignment_raw = self._read_exact_file(head, assignment_path)
+                    if (
+                        not isinstance(assignment_raw, bytes)
+                        or not assignment_raw
+                        or len(assignment_raw) > MAX_BLOB_BYTES
+                        or content_digest(assignment_raw) != digest
+                    ):
+                        raise MemoryReadError("v2 facet assignment object is missing, oversized or corrupt")
+                    assignment = self._json_object(assignment_raw, "v2 facet assignment object")
+                    if (
+                        canonical_json_bytes(assignment) != assignment_raw
+                        or assignment.get("format") != "sfra.facet-assignment.v1"
+                        or assignment.get("assignment_id") != logical_record_id(assignment, "assignment_id")
+                    ):
+                        raise MemoryReadError("v2 facet assignment canonical form or logical identity is invalid")
+                    try:
+                        validate_facet_assignment(
+                            assignment,
+                            taxonomy,
+                            existing_assignments=prior_assignments,
+                        )
+                    except FacetValidationError:
+                        raise MemoryReadError(
+                            "v2 facet assignment does not validate against its exact taxonomy"
+                        ) from None
                     prior_assignments.append(assignment)
 
                     target = assignment.get("target")
