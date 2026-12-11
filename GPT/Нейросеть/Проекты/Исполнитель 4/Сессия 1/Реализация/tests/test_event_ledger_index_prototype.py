@@ -4720,3 +4720,211 @@ def test_taxonomy_inventory_completes_at_exact_phase_batch_boundary() -> None:
     assert result.inventory_items_scanned == 3
     assert result.audit_report is not None
     assert result.audit_report["completion_status"] == "complete"
+
+
+def _make_two_namespace_payload_inventory_port():
+    port, _root = make_empty_atomic_ledger_port()
+    interaction, interaction_path, interaction_chunk = interaction_chunk_record(101)
+    append_synthetic_payload_event(
+        port,
+        number=101,
+        record_kind="interaction_record",
+        payload_record=interaction,
+        chunk_path=interaction_path,
+        chunk_bytes=interaction_chunk,
+    )
+    artifact, artifact_path, artifact_chunk = artifact_chunk_record(102)
+    append_synthetic_payload_event(
+        port,
+        number=102,
+        record_kind="computation_artifact",
+        payload_record=artifact,
+        chunk_path=artifact_path,
+        chunk_bytes=artifact_chunk,
+    )
+    return port, interaction_path, artifact_path
+
+
+def test_streaming_audit_resumes_terminal_payload_chunk_inventory_phase():
+    port, interaction_path, artifact_path = _make_two_namespace_payload_inventory_port()
+    exact_commit = port.head
+    common = {
+        "page_size": 1,
+        "scan_orphan_payload_chunks": True,
+        "max_pages": 2,
+        "max_work_pages": 2,
+        "max_items_per_invocation": 10,
+        "max_phase_items_per_invocation": 1,
+    }
+
+    full = audit_event_ledger_stream(port, exact_commit, **common)
+    assert full.complete is True
+    assert full.payload_chunk_file_count == 2
+    assert full.orphan_payload_chunk_file_count == 0
+
+    port.read_calls.clear()
+    port.path_scan_calls.clear()
+    first = audit_event_ledger_stream(port, exact_commit, **common)
+    assert first.complete is False
+    assert first.resume_phase == "orphan_payload_chunks"
+    assert first.verified_phase_items == 1
+    assert first.payload_chunk_file_count is None
+    assert first.orphan_payload_chunk_file_count is None
+    assert first.next_cursor is not None
+    assert first.audit_report["phase_counters"]["orphan_payload_chunks"] is None
+
+    cursor = AuditResumeCursor.decode(
+        first.next_cursor,
+        expected_profile=AuditProfile.for_event_ledger_stream(
+            page_size=1,
+            max_pages=2,
+            max_work_pages=2,
+            max_items_per_invocation=10,
+            max_phase_items_per_invocation=1,
+            scan_orphan_payload_chunks=True,
+        ),
+        expected_snapshot=AuditSnapshot(**first.audit_report["snapshot"]),
+        expected_event_count=2,
+    )
+    assert cursor.phase == "orphan_payload_chunks"
+    assert cursor.phase_position == 1
+
+    final = audit_event_ledger_stream(
+        port,
+        exact_commit,
+        phase_resume_cursor=first.next_cursor,
+        **common,
+    )
+    assert final.complete is True
+    assert final.next_cursor is None
+    assert final.resume_phase is None
+    assert final.verified_phase_items is None
+    assert final.payload_chunk_file_count == full.payload_chunk_file_count == 2
+    assert final.orphan_payload_chunk_file_count == full.orphan_payload_chunk_file_count == 0
+    assert final.inventory_items_scanned == 4
+    assert port.path_scan_calls == [
+        (exact_commit, "memory/v1/interactions/chunks/"),
+        (exact_commit, "memory/v1/artifacts/chunks/"),
+        (exact_commit, "memory/v1/interactions/chunks/"),
+        (exact_commit, "memory/v1/artifacts/chunks/"),
+    ]
+    # The prefix chunk is read once during each physical inventory pass, in
+    # addition to the full event/manifest replay on every invocation.
+    assert sum(1 for commit, path in port.read_calls if commit == exact_commit and path == interaction_path) >= 4
+    assert sum(1 for commit, path in port.read_calls if commit == exact_commit and path == artifact_path) >= 2
+
+
+def test_payload_chunk_inventory_exact_batch_boundary_completes_without_extra_cursor():
+    port, _root = make_empty_atomic_ledger_port()
+    interaction, chunk_path, chunk_bytes = interaction_chunk_record(111)
+    append_synthetic_payload_event(
+        port,
+        number=111,
+        record_kind="interaction_record",
+        payload_record=interaction,
+        chunk_path=chunk_path,
+        chunk_bytes=chunk_bytes,
+    )
+
+    result = audit_event_ledger_stream(
+        port,
+        port.head,
+        page_size=1,
+        scan_orphan_payload_chunks=True,
+        max_pages=1,
+        max_work_pages=1,
+        max_items_per_invocation=10,
+        max_phase_items_per_invocation=1,
+    )
+
+    assert result.complete is True
+    assert result.next_cursor is None
+    assert result.resume_phase is None
+    assert result.verified_phase_items is None
+    assert result.payload_chunk_file_count == 1
+    assert result.orphan_payload_chunk_file_count == 0
+    assert result.inventory_items_scanned == 2
+
+
+def test_payload_chunk_resume_fails_closed_on_orphan_in_unscanned_suffix():
+    port, _root = make_empty_atomic_ledger_port()
+    interaction, chunk_path, chunk_bytes = interaction_chunk_record(121)
+    append_synthetic_payload_event(
+        port,
+        number=121,
+        record_kind="interaction_record",
+        payload_record=interaction,
+        chunk_path=chunk_path,
+        chunk_bytes=chunk_bytes,
+    )
+    exact_commit = port.head
+    orphan_bytes = b"orphan physical artifact chunk after the saved inventory prefix"
+    orphan_path = (
+        "memory/v1/artifacts/chunks/"
+        + content_digest(orphan_bytes).split(":", 1)[1]
+        + ".bin"
+    )
+    port.snapshots[exact_commit][orphan_path] = orphan_bytes
+    common = {
+        "page_size": 1,
+        "scan_orphan_payload_chunks": True,
+        "max_pages": 1,
+        "max_work_pages": 1,
+        "max_items_per_invocation": 10,
+        "max_phase_items_per_invocation": 1,
+    }
+
+    first = audit_event_ledger_stream(port, exact_commit, **common)
+    assert first.complete is False
+    assert first.verified_phase_items == 1
+    assert first.next_cursor is not None
+
+    with pytest.raises(EventLedgerStreamAuditError, match="1 unindexed orphan"):
+        audit_event_ledger_stream(
+            port,
+            exact_commit,
+            phase_resume_cursor=first.next_cursor,
+            **common,
+        )
+
+
+def test_payload_chunk_inventory_reserves_the_full_next_batch_against_global_budget():
+    port, _interaction_path, _artifact_path = _make_two_namespace_payload_inventory_port()
+
+    with pytest.raises(
+        EventLedgerStreamAuditError,
+        match="cannot replay its saved prefix and process the full next forward batch",
+    ):
+        audit_event_ledger_stream(
+            port,
+            port.head,
+            page_size=1,
+            scan_orphan_payload_chunks=True,
+            max_pages=2,
+            max_work_pages=2,
+            max_items_per_invocation=3,
+            max_phase_items_per_invocation=1,
+        )
+
+
+def test_payload_chunk_inventory_profile_preflights_full_event_replay_before_directory_scan():
+    port, _interaction_path, _artifact_path = _make_two_namespace_payload_inventory_port()
+    exact_commit = port.head
+    port.path_scan_calls.clear()
+
+    with pytest.raises(
+        EventLedgerStreamAuditError,
+        match="phase-aware audit profile is not replay-feasible.*max_event_pages_per_invocation",
+    ):
+        audit_event_ledger_stream(
+            port,
+            exact_commit,
+            page_size=1,
+            scan_orphan_payload_chunks=True,
+            max_pages=1,
+            max_work_pages=1,
+            max_items_per_invocation=10,
+            max_phase_items_per_invocation=1,
+        )
+
+    assert port.path_scan_calls == []
