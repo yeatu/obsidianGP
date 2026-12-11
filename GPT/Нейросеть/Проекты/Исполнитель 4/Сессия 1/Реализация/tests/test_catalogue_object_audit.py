@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import hashlib
+from dataclasses import dataclass
 from typing import Iterator
 
 import pytest
@@ -41,6 +43,52 @@ class FixturePort:
         if commit_sha != PINNED_COMMIT:
             raise AssertionError("path scan escaped its exact commit")
         yield from sorted(path for path in self.files if path.startswith(prefix))
+
+
+@dataclass(frozen=True)
+class FixtureBlobEntry:
+    commit_sha: str
+    path: str
+    blob_sha: str
+    size: int | None
+
+
+class BlobEntryFixturePort(FixturePort):
+    def __init__(self, files: dict[str, bytes], *, entry_commit_sha: str = PINNED_COMMIT) -> None:
+        super().__init__(files)
+        self.entry_commit_sha = entry_commit_sha
+        self.directory_enumerations = 0
+        self.blob_reads = 0
+        self.object_path_reads = 0
+
+    def read_file(self, commit_sha: str, path: str) -> bytes | None:
+        if path.startswith(OBJECT_DIRECTORY_PREFIX):
+            self.object_path_reads += 1
+        return super().read_file(commit_sha, path)
+
+    def iter_file_entries(self, commit_sha: str, prefix: str) -> Iterator[FixtureBlobEntry]:
+        if commit_sha != PINNED_COMMIT:
+            raise AssertionError("blob-entry iterator escaped its exact commit")
+        if prefix != OBJECT_DIRECTORY_PREFIX:
+            raise AssertionError("blob-entry iterator received an unexpected prefix")
+        self.directory_enumerations += 1
+        for path in sorted(path for path in self.files if path.startswith(prefix)):
+            raw = self.files[path]
+            git_header = f"blob {len(raw)}\\x00".encode("ascii")
+            yield FixtureBlobEntry(
+                commit_sha=self.entry_commit_sha,
+                path=path,
+                blob_sha=hashlib.sha1(git_header + raw).hexdigest(),
+                size=len(raw),
+            )
+
+    def read_blob_entry(self, entry: FixtureBlobEntry) -> bytes:
+        self.blob_reads += 1
+        raw = self.files[entry.path]
+        git_header = f"blob {len(raw)}\\x00".encode("ascii")
+        if hashlib.sha1(git_header + raw).hexdigest() != entry.blob_sha:
+            raise AssertionError("fixture blob SHA does not match content")
+        return raw
 
 
 def object_bytes(family: str, number: int) -> bytes:
@@ -234,3 +282,39 @@ def test_audit_catalogue_objects_rejects_noncanonical_object_json() -> None:
 def test_audit_catalogue_objects_rejects_invalid_page_size(page_size: int) -> None:
     with pytest.raises(CatalogueObjectAuditError, match="page size"):
         audit_catalogue_object_files(populated_fixture(), PINNED_COMMIT, page_size=page_size)
+
+
+
+def test_audit_catalogue_objects_consumes_blob_entries_without_rewalking_object_paths() -> None:
+    objects = {
+        family: [object_bytes(family, number) for number in range(1, 101)]
+        for family in CATALOGUE_FAMILIES
+    }
+    fixture = build_fixture(objects)
+    port = BlobEntryFixturePort(fixture.files)
+
+    report = audit_catalogue_object_files(port, PINNED_COMMIT, page_size=32)
+
+    assert report.object_file_count == 400
+    assert report.family_counts == tuple((family, 100) for family in CATALOGUE_FAMILIES)
+    assert port.directory_enumerations == 1
+    assert port.blob_reads == 400
+    assert port.object_path_reads == 0
+    assert {commit for commit, _path in port.reads} == {PINNED_COMMIT}
+
+
+def test_audit_catalogue_objects_rejects_blob_entry_from_another_commit() -> None:
+    fixture = populated_fixture()
+    port = BlobEntryFixturePort(
+        fixture.files,
+        entry_commit_sha="b" * 40,
+    )
+
+    with pytest.raises(
+        CatalogueObjectAuditError,
+        match="object blob entry is not pinned to the audited commit",
+    ):
+        audit_catalogue_object_files(port, PINNED_COMMIT)
+
+    assert port.directory_enumerations == 1
+    assert port.blob_reads == 0
