@@ -272,20 +272,19 @@ class AuditResumeCursor:
         # event prefix; an events-phase cursor needs its requested prefix only.
         # Reject a profile/cursor pair whose deterministic replay cannot fit
         # the profile's own per-invocation work cap.
+        replay_event_items = (
+            self.phase_position if self.phase == "events" else self.event_count
+        )
+        required_replay_pages = (
+            replay_event_items + self.page_size - 1
+        ) // self.page_size
         work_page_cap = profile.max_event_work_pages_per_invocation
-        if work_page_cap is not None:
-            replay_event_items = (
-                self.phase_position if self.phase == "events" else self.event_count
+        if work_page_cap is not None and required_replay_pages > work_page_cap:
+            raise AuditResumeCursorError(
+                "audit cursor replay requires "
+                f"{required_replay_pages} event work page(s), exceeding "
+                "max_event_work_pages_per_invocation"
             )
-            required_replay_pages = (
-                replay_event_items + self.page_size - 1
-            ) // self.page_size
-            if required_replay_pages > work_page_cap:
-                raise AuditResumeCursorError(
-                    "audit cursor replay requires "
-                    f"{required_replay_pages} event work page(s), exceeding "
-                    "max_event_work_pages_per_invocation"
-                )
         # For a later phase the replay plan must finish the entire event
         # prerequisite before it can reach the target inventory phase. In
         # that invocation every event page is forward work (there is no
