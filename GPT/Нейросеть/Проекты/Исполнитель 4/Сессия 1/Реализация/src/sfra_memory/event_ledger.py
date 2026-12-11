@@ -28,6 +28,7 @@ from typing import Any, Callable, Mapping, Sequence
 from jsonschema import Draft202012Validator, FormatChecker, SchemaError, ValidationError
 
 from .canonical import canonical_json_bytes, content_digest, logical_record_id
+from .audit_contract import AuditContractError, AuditProfile
 from .facet_engine import (
     FacetValidationError,
     validate_assignment_review_transition,
@@ -114,8 +115,7 @@ MAX_EVENT_PAYLOAD_BYTES = 20 * 1024 * 1024
 _AUDIT_CURSOR_FORMAT = "sfra.memory.audit-cursor.v1"
 _AUDIT_CURSOR_PREFIX = _AUDIT_CURSOR_FORMAT + ":"
 _AUDIT_CURSOR_REPOSITORY = "yeatu/obsidianGP"
-_AUDIT_CURSOR_CONTRACT = "sfra.memory.audit-profile.v1"
-_AUDIT_CURSOR_IMPLEMENTATION = "sfra.memory.event-ledger-stream-audit.v1"
+_AUDIT_CURSOR_AUDITOR_CONTRACT = "sfra.memory.event-ledger-stream-audit.v1"
 MAX_AUDIT_CURSOR_BYTES = 4096
 MAX_EVENT_PAYLOAD_PARTS = 50_000
 MAX_EVENT_PAYLOAD_CHUNK_BYTES = MAX_BLOB_BYTES
@@ -1418,39 +1418,20 @@ def audit_event_ledger_stream(
             "event-ledger audit max_work_pages must be a positive integer"
         )
 
-    audit_options = {
-        "scan_orphan_event_records": scan_orphan_event_records,
-        "scan_orphan_payload_chunks": scan_orphan_payload_chunks,
-        "scan_orphan_taxonomy_snapshots": scan_orphan_taxonomy_snapshots,
-        "scan_orphan_facet_assignment_references": scan_orphan_facet_assignment_references,
-        "scan_catalogue_objects": scan_catalogue_objects,
-    }
-    if any(type(value) is not bool for value in audit_options.values()):
-        raise EventLedgerStreamAuditError("event-ledger audit scan options must be booleans")
-    audit_profile = {
-        "format": _AUDIT_CURSOR_CONTRACT,
-        "implementation": _AUDIT_CURSOR_IMPLEMENTATION,
-        "page_size": page_size,
-        "max_new_pages_per_invocation": max_pages,
-        "max_total_event_pages_per_invocation": max_work_pages,
-        "event_traversal": "ordered-bplus-tree-cursor.v1",
-        "phases": [
-            "events",
-            "event-index-reconciliation",
-            "catalogue-taxonomy-reconciliation",
-            *(["orphan-event-records"] if scan_orphan_event_records else []),
-            *(["orphan-payload-chunks"] if scan_orphan_payload_chunks else []),
-            *(["orphan-taxonomy-snapshots"] if scan_orphan_taxonomy_snapshots else []),
-            *(
-                ["orphan-facet-assignment-references"]
-                if scan_orphan_facet_assignment_references
-                else []
-            ),
-            *(["catalogue_objects"] if scan_catalogue_objects else []),
-        ],
-        "orphan_scans": audit_options,
-    }
-    audit_profile_sha256 = content_digest(canonical_json_bytes(audit_profile))
+    try:
+        audit_profile = AuditProfile.for_event_ledger_stream(
+            page_size=page_size,
+            max_pages=max_pages,
+            max_work_pages=max_work_pages,
+            scan_orphan_event_records=scan_orphan_event_records,
+            scan_orphan_payload_chunks=scan_orphan_payload_chunks,
+            scan_orphan_taxonomy_snapshots=scan_orphan_taxonomy_snapshots,
+            scan_orphan_facet_assignment_references=scan_orphan_facet_assignment_references,
+            scan_catalogue_objects=scan_catalogue_objects,
+        )
+    except AuditContractError as exc:
+        raise EventLedgerStreamAuditError(f"invalid event-ledger audit profile: {exc}") from exc
+    audit_profile_sha256 = audit_profile.sha256
 
     read_exact_file = getattr(port, "read_file_streaming", None)
     if not callable(read_exact_file):
@@ -1564,7 +1545,7 @@ def audit_event_ledger_stream(
             or cursor.get("event_root_sha256") != head["root_sha256"]
             or type(cursor.get("event_count")) is not int
             or cursor["event_count"] != event_count
-            or cursor.get("auditor_contract") != _AUDIT_CURSOR_CONTRACT
+            or cursor.get("auditor_contract") != audit_profile.auditor_contract
             or cursor.get("audit_profile_sha256") != audit_profile_sha256
             or type(cursor.get("page_size")) is not int
             or cursor["page_size"] != page_size
@@ -2327,7 +2308,7 @@ def audit_event_ledger_stream(
                 "event_head_sha256": content_digest(head_bytes),
                 "event_root_sha256": head["root_sha256"],
                 "event_count": event_count,
-                "auditor_contract": _AUDIT_CURSOR_CONTRACT,
+                "auditor_contract": audit_profile.auditor_contract,
                 "audit_profile_sha256": audit_profile_sha256,
                 "page_size": page_size,
                 "phase": "events",
