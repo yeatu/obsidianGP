@@ -357,7 +357,9 @@ def test_event_ledger_ordered_index_bulk_loads_one_million_synthetic_references(
     draft = PersistentBPlusTree.bulk_load(
         "ordered",
         ((sequence, event_sha(sequence + 1)) for sequence in range(event_count)),
-        leaf_capacity=1_024,
+        # 4,096 serialized ordered entries remain below the 512 KiB Git blob
+        # ceiling and reduce persisted node count while retaining a fixed bound.
+        leaf_capacity=4_096,
         fanout=128,
     )
 
@@ -407,10 +409,10 @@ def test_event_ledger_ordered_index_bulk_loads_one_million_synthetic_references(
 
     # Boundary and tail pages use the same exact-commit page reader as replay.
     assert index.page(0, 1) == [(0, event_sha(1))]
-    assert index.page(1_023, 3) == [
-        (1_023, event_sha(1_024)),
-        (1_024, event_sha(1_025)),
-        (1_025, event_sha(1_026)),
+    assert index.page(4_095, 3) == [
+        (4_095, event_sha(4_096)),
+        (4_096, event_sha(4_097)),
+        (4_097, event_sha(4_098)),
     ]
     assert index.page(event_count - 10, 10) == [
         (sequence, event_sha(sequence + 1))
