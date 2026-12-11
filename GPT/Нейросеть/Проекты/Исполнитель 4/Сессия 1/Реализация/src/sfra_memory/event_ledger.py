@@ -1170,6 +1170,8 @@ class EventLedgerStreamAuditResult:
     payload_chunks_verified: int = 0
     payload_chunk_file_count: int | None = None
     orphan_payload_chunk_file_count: int | None = None
+    payload_location_descriptor_file_count: int | None = None
+    orphan_payload_location_descriptor_count: int | None = None
     taxonomy_snapshots_verified: int = 0
     taxonomy_snapshot_file_count: int | None = None
     orphan_taxonomy_snapshot_count: int | None = None
@@ -1498,11 +1500,15 @@ def audit_event_ledger_stream(
     and each event's canonical payload object. Interaction/artifact payload
     manifests are checked one chunk at a time, with a 20 MiB per-record bound.
     Physical chunk inventory reconciles flat/sharded chunk files against the
-    exact-commit EventLedger map and validates every descriptor reached by a
-    map reference. It does not enumerate the descriptor-object directory for
-    unreferenced immutable descriptor blobs; that is a separate audit phase.
+    exact-commit EventLedger map. For v3 it also inventories the complete
+    immutable location-descriptor directory, verifies every referenced object,
+    and rejects unreferenced descriptor blobs. Descriptor references and
+    locations are staged in disk-backed SQLite rather than a process-wide set.
     Tree-node caches are cleared after every page so memory use does not grow
-    with ledger length. max_pages limits forward event pages after replay;
+    with ledger length. When a v3 physical payload inventory is requested, the
+    descriptor-object directory is streamed once before event replay; referenced
+    descriptors are staged in disk-backed SQLite and shared by event and chunk
+    verification, avoiding one Git Tree path walk per descriptor. max_pages limits forward event pages after replay;
     max_work_pages limits all event pages read in this invocation, including
     the replayed prefix. max_items_per_invocation is a shared ceiling across all
     requested terminal directory/object inventory scans; it counts each enumerated
@@ -1664,6 +1670,17 @@ def audit_event_ledger_stream(
         payload_index,
         scan_orphan_payload_chunks=scan_orphan_payload_chunks,
     )
+    if payload_index.schema_version == 3:
+        new_tree_get_budget = getattr(port, "new_tree_get_budget", None)
+        if callable(new_tree_get_budget):
+            try:
+                payload_index.set_tree_get_budget(
+                    new_tree_get_budget(scope="v3 payload descriptor path resolution")
+                )
+            except (TypeError, ValueError) as exc:
+                raise EventLedgerStreamAuditError(
+                    f"v3 payload descriptor Tree GET budget cannot be created: {exc}"
+                ) from exc
 
     # Keep both the event-index trees and the version-aware fourth-root cache
     # bounded. For v2 they share the same tree; for v3 the payload map is a
@@ -1683,7 +1700,6 @@ def audit_event_ledger_stream(
         payload_index.clear_cache()
 
     clear_audit_index_caches()
-
 
     resume_position = 0
     if resume_cursor is not None:
@@ -1739,6 +1755,41 @@ def audit_event_ledger_stream(
             raise EventLedgerStreamAuditError(
                 "audit work budget cannot replay the saved prefix and verify one new page"
             )
+
+    inventory_items_scanned = 0
+
+    def consume_inventory_item(phase: str) -> None:
+        nonlocal inventory_items_scanned
+        if inventory_items_scanned >= max_items_per_invocation:
+            raise EventLedgerStreamAuditError(
+                "event-ledger inventory item budget "
+                f"{max_items_per_invocation} exceeded during {phase}"
+            )
+        inventory_items_scanned += 1
+
+    descriptor_inventory = None
+    descriptor_inventory_summary = None
+    if scan_orphan_payload_chunks and payload_index.schema_version == 3:
+        try:
+            from .payload_location_object_audit import (
+                PayloadLocationObjectAuditError,
+                audit_payload_location_descriptor_objects,
+            )
+
+            descriptor_inventory = audit_payload_location_descriptor_objects(
+                port,
+                commit_sha,
+                payload_index,
+                consume_inventory_item=consume_inventory_item,
+            )
+            descriptor_inventory_summary = descriptor_inventory.summary
+            payload_index.set_location_resolver(descriptor_inventory.resolve)
+        except PayloadLocationObjectAuditError as exc:
+            if descriptor_inventory is not None:
+                descriptor_inventory.close()
+            raise EventLedgerStreamAuditError(
+                f"v3 payload location descriptor inventory failed: {exc}"
+            ) from exc
 
     lineage: FacetAssignmentLineageIndex | None = None
     lineage_head: dict[str, Any] | None = None
@@ -2853,17 +2904,6 @@ def audit_event_ledger_stream(
                 "catalogue taxonomy pointer does not match the final taxonomy event state"
             )
 
-    inventory_items_scanned = 0
-
-    def consume_inventory_item(phase: str) -> None:
-        nonlocal inventory_items_scanned
-        if inventory_items_scanned >= max_items_per_invocation:
-            raise EventLedgerStreamAuditError(
-                "event-ledger inventory item budget "
-                f"{max_items_per_invocation} exceeded during {phase}"
-            )
-        inventory_items_scanned += 1
-
     taxonomy_snapshot_file_count: int | None = None
     orphan_taxonomy_snapshot_count: int | None = None
     if scan_orphan_taxonomy_snapshots:
@@ -3021,6 +3061,8 @@ def audit_event_ledger_stream(
 
     payload_chunk_file_count: int | None = None
     orphan_payload_chunk_file_count: int | None = None
+    payload_location_descriptor_file_count: int | None = None
+    orphan_payload_location_descriptor_count: int | None = None
     if scan_orphan_payload_chunks:
         iter_file_entries = getattr(port, "iter_file_entries", None)
         read_blob_entry = getattr(port, "read_blob_entry", None)
@@ -3041,6 +3083,13 @@ def audit_event_ledger_stream(
         payload_chunk_file_count = 0
         orphan_payload_chunk_file_count = 0
         indexed_payload_chunk_file_count = 0
+        if descriptor_inventory is not None:
+            payload_location_descriptor_file_count = (
+                descriptor_inventory_summary.descriptor_file_count
+            )
+            orphan_payload_location_descriptor_count = (
+                descriptor_inventory_summary.orphan_descriptor_count
+            )
         try:
             for namespace in ("interactions", "artifacts"):
                 prefix = f"memory/v1/{namespace}/chunks/"
@@ -3095,6 +3144,40 @@ def audit_event_ledger_stream(
 
                     consume_inventory_item("payload chunks")
                     payload_chunk_file_count += 1
+                    indexed_location = False
+                    if payload_index.schema_version == 3:
+                        # Resolve the immutable descriptor before hydrating chunk
+                        # bytes. Duplicate/wrong-location paths are reported as
+                        # orphans without an unnecessary blob GET.
+                        if descriptor_inventory is None:
+                            raise EventLedgerStreamAuditError(
+                                "v3 payload chunk scan has no completed descriptor-object inventory"
+                            )
+                        location = descriptor_inventory.resolve(namespace, digest)
+                        indexed_location = (
+                            location is not None
+                            and location.schema_version == 3
+                            and location.namespace == namespace
+                            and location.sha256 == digest
+                            and location.location_descriptor_sha256 is not None
+                            and location.path == path
+                            and location.path_scheme == _path_scheme
+                        )
+                    else:
+                        # A v2 digest-only root has no path-scheme/location
+                        # value and therefore certifies only the legacy flat
+                        # location. A v2 digest hit never certifies a shard.
+                        indexed_location = (
+                            _path_scheme == FLAT_SHA256_V1
+                            and pair.payload_chunks.get(payload_chunk_key(namespace, digest)) == digest
+                        )
+
+                    if not indexed_location:
+                        orphan_payload_chunk_file_count += 1
+                        if payload_chunk_file_count % page_size == 0:
+                            clear_audit_index_caches()
+                        continue
+
                     chunk = (
                         read_blob_entry(entry)
                         if use_blob_entries
@@ -3113,45 +3196,16 @@ def audit_event_ledger_stream(
                         raise EventLedgerStreamAuditError(
                             "payload chunk file is missing, oversized or corrupt"
                         )
-                    if payload_index.schema_version == 3:
-                        # A v3 physical file is indexed only when its exact
-                        # descriptor binds this namespace, digest, path and scheme.
-                        # resolve() validates descriptor bytes/hash/key at commit_sha.
-                        try:
-                            location = payload_index.resolve(namespace, digest)
-                        except ValueError as exc:
-                            raise EventLedgerStreamAuditError(
-                                f"payload chunk location descriptor is invalid: {exc}"
-                            ) from exc
-                        if (
-                            location is None
-                            or location.schema_version != 3
-                            or location.namespace != namespace
-                            or location.sha256 != digest
-                            or location.location_descriptor_sha256 is None
-                            or location.path != path
-                            or location.path_scheme != _path_scheme
-                        ):
-                            orphan_payload_chunk_file_count += 1
-                        else:
-                            indexed_payload_chunk_file_count += 1
-                    else:
-                        # A v2 digest-only root has no path-scheme/location
-                        # value and therefore certifies only the legacy flat
-                        # location. A v2 digest hit never certifies a shard.
-                        if (
-                            _path_scheme != FLAT_SHA256_V1
-                            or pair.payload_chunks.get(payload_chunk_key(namespace, digest)) != digest
-                        ):
-                            orphan_payload_chunk_file_count += 1
-                        else:
-                            indexed_payload_chunk_file_count += 1
+                    indexed_payload_chunk_file_count += 1
                     if payload_chunk_file_count % page_size == 0:
                         clear_audit_index_caches()
         except EventLedgerStreamAuditError:
             raise
         except Exception as exc:
             raise EventLedgerStreamAuditError("streaming payload-chunk path enumeration failed") from exc
+        finally:
+            if descriptor_inventory is not None:
+                descriptor_inventory.close()
 
         if orphan_payload_chunk_file_count:
             raise EventLedgerStreamAuditError(
@@ -3227,6 +3281,8 @@ def audit_event_ledger_stream(
         phase_counts["orphan_payload_chunks"] = {
             "file_count": payload_chunk_file_count or 0,
             "orphan_count": orphan_payload_chunk_file_count or 0,
+            "descriptor_object_file_count": payload_location_descriptor_file_count or 0,
+            "descriptor_object_orphan_count": orphan_payload_location_descriptor_count or 0,
         }
     if scan_orphan_taxonomy_snapshots:
         phase_counts["orphan_taxonomy_snapshots"] = {
@@ -3280,6 +3336,8 @@ def audit_event_ledger_stream(
         payload_chunks_verified=payload_chunks_verified,
         payload_chunk_file_count=payload_chunk_file_count,
         orphan_payload_chunk_file_count=orphan_payload_chunk_file_count,
+        payload_location_descriptor_file_count=payload_location_descriptor_file_count,
+        orphan_payload_location_descriptor_count=orphan_payload_location_descriptor_count,
         taxonomy_snapshots_verified=taxonomy_snapshots_verified,
         taxonomy_snapshot_file_count=taxonomy_snapshot_file_count,
         orphan_taxonomy_snapshot_count=orphan_taxonomy_snapshot_count,
