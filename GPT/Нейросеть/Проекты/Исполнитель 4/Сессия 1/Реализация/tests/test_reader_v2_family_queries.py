@@ -1002,6 +1002,7 @@ def test_candidate_v2_store_append_round_trips_into_reader_facet_query() -> None
         page_size=1,
         scan_orphan_event_records=True,
         scan_orphan_payload_chunks=True,
+        scan_orphan_taxonomy_snapshots=True,
         scan_orphan_facet_assignment_references=True,
         scan_catalogue_objects=True,
     )
@@ -1012,6 +1013,8 @@ def test_candidate_v2_store_append_round_trips_into_reader_facet_query() -> None
     assert audited.orphan_event_record_count == 0
     assert audited.payload_chunk_file_count == 2
     assert audited.orphan_payload_chunk_file_count == 0
+    assert audited.taxonomy_snapshot_file_count == 1
+    assert audited.orphan_taxonomy_snapshot_count == 0
     assert audited.facet_assignment_reference_file_count == 1
     assert audited.orphan_facet_assignment_reference_count == 0
     assert audited.catalogue_object_files_verified == 2
