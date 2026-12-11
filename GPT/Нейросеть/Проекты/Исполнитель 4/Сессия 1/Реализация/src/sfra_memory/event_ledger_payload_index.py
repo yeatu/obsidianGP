@@ -13,6 +13,8 @@ from collections.abc import Iterator
 from dataclasses import dataclass
 from typing import Any
 
+from .github_gitdata import GitDataError
+
 from .catalogue_index import (
     CatalogueIndexError,
     MAX_PAGE_ENTRIES,
@@ -314,11 +316,16 @@ class EventLedgerPayloadChunkIndex:
                 raise EventLedgerPayloadIndexError(
                     "bounded v3 descriptor reads require read_file_streaming_with_budget()"
                 )
-            raw = bounded_read(
-                self.commit_sha,
-                descriptor_path,
-                tree_get_budget=active_budget,
-            )
+            try:
+                raw = bounded_read(
+                    self.commit_sha,
+                    descriptor_path,
+                    tree_get_budget=active_budget,
+                )
+            except GitDataError as exc:
+                raise EventLedgerPayloadIndexError(
+                    f"payload location descriptor read exceeded its Tree GET budget: {exc}"
+                ) from exc
         else:
             exact_read = getattr(self._port, "read_file_streaming", None)
             if not callable(exact_read):
