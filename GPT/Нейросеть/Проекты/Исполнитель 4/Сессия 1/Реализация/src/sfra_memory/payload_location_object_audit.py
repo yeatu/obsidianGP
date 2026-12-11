@@ -268,7 +268,12 @@ def audit_payload_location_descriptor_objects(
         raise PayloadLocationObjectAuditError(
             "v3 descriptor map reference ceiling is outside the configured audit bound"
         )
-    expected_reference_count = payload_index.location_reference_count
+    try:
+        expected_reference_count = payload_index.location_reference_count
+    except EventLedgerPayloadIndexError as exc:
+        raise PayloadLocationObjectAuditError(
+            f"v3 payload map reference count cannot be read: {exc}"
+        ) from exc
     if (
         type(expected_reference_count) is not int
         or not 0 <= expected_reference_count <= max_map_references
@@ -487,8 +492,22 @@ def audit_payload_location_descriptor_objects(
                 ),
             )
 
-    except Exception:
+    except PayloadLocationObjectAuditError:
         if connection is not None:
             connection.close()
         temporary_directory.cleanup()
         raise
+    except EventLedgerPayloadIndexError as exc:
+        if connection is not None:
+            connection.close()
+        temporary_directory.cleanup()
+        raise PayloadLocationObjectAuditError(
+            f"v3 payload map reference iteration failed: {exc}"
+        ) from exc
+    except Exception as exc:
+        if connection is not None:
+            connection.close()
+        temporary_directory.cleanup()
+        raise PayloadLocationObjectAuditError(
+            f"v3 descriptor directory inventory failed: {type(exc).__name__}"
+        ) from exc
