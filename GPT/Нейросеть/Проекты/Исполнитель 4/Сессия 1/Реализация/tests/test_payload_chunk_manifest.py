@@ -277,3 +277,32 @@ def test_manifest_part_cannot_exceed_git_blob_size_limit() -> None:
     raw["parts"][0]["byte_size"] = 512 * 1024 + 1
     with pytest.raises(PayloadChunkManifestError, match="byte size"):
         parse_payload_chunk_manifest(raw, namespace="interactions")
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"max_total_bytes": 20 * 1024 * 1024 + 1},
+        {"max_part_bytes": 512 * 1024 + 1},
+        {"max_parts": 50_001},
+    ],
+)
+def test_manifest_parser_cannot_raise_hard_validation_ceilings(overrides: dict) -> None:
+    with pytest.raises(PayloadChunkManifestError, match="hard contract ceilings"):
+        parse_payload_chunk_manifest(
+            v1_manifest(),
+            namespace="interactions",
+            **overrides,
+        )
+
+
+@pytest.mark.parametrize("parts", [None, (), "not-a-parts-sequence", [object()]])
+def test_manifest_v2_builder_rejects_untyped_parts(parts) -> None:
+    with pytest.raises(PayloadChunkManifestError, match="sequence|validated part records"):
+        build_payload_chunk_manifest_v2(
+            namespace="artifacts",
+            media_type="application/octet-stream",
+            sha256=digest("ff"),
+            byte_size=1,
+            parts=parts,
+        )
+
