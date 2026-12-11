@@ -8,6 +8,7 @@ from sfra_memory.payload_chunk_manifest import (
     PayloadChunkManifestPart,
     build_payload_chunk_manifest_v2,
     parse_payload_chunk_manifest,
+    verify_payload_chunk_manifest,
 )
 from sfra_memory.payload_chunks import (
     FLAT_SHA256_V1,
@@ -304,5 +305,116 @@ def test_manifest_v2_builder_rejects_untyped_parts(parts) -> None:
             sha256=digest("ff"),
             byte_size=1,
             parts=parts,
+        )
+
+def _payload_manifest_with_bytes(parts: list[tuple[str, str, bytes]]) -> tuple[dict, dict[str, bytes]]:
+    import hashlib
+
+    descriptors = []
+    content_by_path: dict[str, bytes] = {}
+    payload_hash = hashlib.sha256()
+    payload_size = 0
+    for namespace, scheme, content in parts:
+        part_digest = "sha256:" + hashlib.sha256(content).hexdigest()
+        path = payload_chunk_path(namespace, part_digest, scheme)
+        descriptors.append(PayloadChunkManifestPart(
+            path=path,
+            sha256=part_digest,
+            byte_size=len(content),
+            path_scheme=scheme,
+        ))
+        content_by_path[path] = content
+        payload_hash.update(content)
+        payload_size += len(content)
+    media = INTERACTION_MEDIA if parts[0][0] == "interactions" else "application/octet-stream"
+    raw = build_payload_chunk_manifest_v2(
+        namespace=parts[0][0],
+        media_type=media,
+        sha256="sha256:" + payload_hash.hexdigest(),
+        byte_size=payload_size,
+        parts=descriptors,
+        expected_media_type=INTERACTION_MEDIA if parts[0][0] == "interactions" else None,
+    )
+    return raw, content_by_path
+
+
+def test_manifest_verifier_streams_mixed_parts_and_checks_every_digest_once() -> None:
+    raw, content_by_path = _payload_manifest_with_bytes([
+        ("interactions", FLAT_SHA256_V1, b"old-flat"),
+        ("interactions", SHA256_PREFIX_2_V1, b"new-sharded"),
+    ])
+    parsed = parse_payload_chunk_manifest(
+        raw,
+        namespace="interactions",
+        expected_media_type=INTERACTION_MEDIA,
+    )
+    reads: list[str] = []
+
+    def read_part(part: PayloadChunkManifestPart) -> bytes | None:
+        reads.append(part.path)
+        return content_by_path.get(part.path)
+
+    result = verify_payload_chunk_manifest(parsed, read_part=read_part)
+    assert result.byte_size == len(b"old-flatnew-sharded")
+    assert result.sha256 == raw["sha256"]
+    assert result.verified_parts == 2
+    assert reads == [part.path for part in parsed.parts]
+
+
+def test_manifest_verifier_rejects_missing_and_corrupt_parts() -> None:
+    raw, content_by_path = _payload_manifest_with_bytes([
+        ("artifacts", SHA256_PREFIX_2_V1, b"binary artifact"),
+    ])
+    parsed = parse_payload_chunk_manifest(raw, namespace="artifacts")
+
+    with pytest.raises(PayloadChunkManifestError, match="missing, corrupt"):
+        verify_payload_chunk_manifest(parsed, read_part=lambda _part: None)
+
+    with pytest.raises(PayloadChunkManifestError, match="missing, corrupt"):
+        verify_payload_chunk_manifest(parsed, read_part=lambda _part: b"tampered bytes")
+
+
+def test_manifest_verifier_rejects_aggregate_digest_mismatch() -> None:
+    import hashlib
+
+    raw, content_by_path = _payload_manifest_with_bytes([
+        ("artifacts", FLAT_SHA256_V1, b"chunk-a"),
+        ("artifacts", SHA256_PREFIX_2_V1, b"chunk-b"),
+    ])
+    raw["sha256"] = "sha256:" + hashlib.sha256(b"wrong aggregate").hexdigest()
+    parsed = parse_payload_chunk_manifest(raw, namespace="artifacts")
+    with pytest.raises(PayloadChunkManifestError, match="aggregate digest"):
+        verify_payload_chunk_manifest(
+            parsed,
+            read_part=lambda part: content_by_path[part.path],
+        )
+
+
+def test_manifest_verifier_rejects_non_bytes_and_forged_part_path() -> None:
+    raw, content_by_path = _payload_manifest_with_bytes([
+        ("artifacts", SHA256_PREFIX_2_V1, b"chunk-data"),
+    ])
+    parsed = parse_payload_chunk_manifest(raw, namespace="artifacts")
+    with pytest.raises(PayloadChunkManifestError, match="missing, corrupt"):
+        verify_payload_chunk_manifest(parsed, read_part=lambda _part: "not bytes")
+
+    forged_part = PayloadChunkManifestPart(
+        path="memory/v1/artifacts/chunks/not-the-digest.bin",
+        sha256=parsed.parts[0].sha256,
+        byte_size=parsed.parts[0].byte_size,
+        path_scheme=parsed.parts[0].path_scheme,
+    )
+    forged = type(parsed)(
+        version=parsed.version,
+        namespace=parsed.namespace,
+        media_type=parsed.media_type,
+        sha256=parsed.sha256,
+        byte_size=parsed.byte_size,
+        parts=(forged_part,),
+    )
+    with pytest.raises(PayloadChunkManifestError, match="path is not canonical"):
+        verify_payload_chunk_manifest(
+            forged,
+            read_part=lambda part: content_by_path[parsed.parts[0].path],
         )
 
