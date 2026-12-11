@@ -1324,11 +1324,13 @@ def test_v2_writer_reloads_after_competing_fast_forward_append():
         page_size=1,
         scan_orphan_event_records=True,
         scan_orphan_payload_chunks=True,
+        scan_catalogue_objects=True,
     )
     assert report.complete is True
     assert report.event_count == report.verified_event_count == 2
     assert report.event_record_file_count == 2
     assert report.orphan_event_record_count == 0
+    assert report.catalogue_object_files_verified == 2
 
 
 
@@ -1398,11 +1400,13 @@ def test_v2_writer_concurrent_same_idempotency_key_becomes_exact_replay():
         page_size=1,
         scan_orphan_event_records=True,
         scan_orphan_payload_chunks=True,
+        scan_catalogue_objects=True,
     )
     assert report.complete is True
     assert report.event_count == report.verified_event_count == 1
     assert report.event_record_file_count == 1
     assert report.orphan_event_record_count == 0
+    assert report.catalogue_object_files_verified == 1
 
 
 def test_v2_writer_concurrent_idempotency_key_conflict_keeps_winner_only():
@@ -1472,11 +1476,13 @@ def test_v2_writer_concurrent_idempotency_key_conflict_keeps_winner_only():
         page_size=1,
         scan_orphan_event_records=True,
         scan_orphan_payload_chunks=True,
+        scan_catalogue_objects=True,
     )
     assert report.complete is True
     assert report.event_count == report.verified_event_count == 1
     assert report.event_record_file_count == 1
     assert report.orphan_event_record_count == 0
+    assert report.catalogue_object_files_verified == 1
 
 
 @pytest.mark.parametrize(
