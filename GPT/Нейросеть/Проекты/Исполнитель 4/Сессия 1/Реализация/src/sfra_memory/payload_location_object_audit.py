@@ -372,11 +372,19 @@ def audit_payload_location_descriptor_objects(
             if callable(blob_reader):
                 raw = blob_reader(entry)
             else:
-                if not callable(exact_reader):
-                    raise PayloadLocationObjectAuditError(
-                        "descriptor audit adapter has no exact-commit blob reader"
+                bounded_reader = getattr(port, "read_file_streaming_with_budget", None)
+                if tree_get_budget is not None and callable(bounded_reader):
+                    raw = bounded_reader(
+                        commit_sha,
+                        path,
+                        tree_get_budget=tree_get_budget,
                     )
-                raw = exact_reader(commit_sha, path)
+                else:
+                    if not callable(exact_reader):
+                        raise PayloadLocationObjectAuditError(
+                            "descriptor audit adapter has no exact-commit blob reader"
+                        )
+                    raw = exact_reader(commit_sha, path)
             if (
                 not isinstance(raw, bytes)
                 or not raw
