@@ -1412,3 +1412,151 @@ def test_public_v3_payload_resume_fails_closed_on_orphan_in_unscanned_suffix():
         cursor = result.next_cursor
     else:
         raise AssertionError("orphan suffix was not reached by bounded continuation")
+
+
+def test_public_auditor_resumes_v3_payload_inventory_across_artifact_namespace():
+    from sfra_memory.event_ledger import audit_event_ledger_stream
+    from sfra_memory.store import MemoryStore
+
+    port, _interaction_record, interaction_chunks, _interaction_append = (
+        _append_public_v3_chunked_interaction()
+    )
+
+    artifact_payload = b"synthetic v3 computation artifact continued with interaction chunks"
+    split = max(1, len(artifact_payload) // 2)
+    artifact_chunks = (artifact_payload[:split], artifact_payload[split:])
+    artifact_parts = []
+    artifact_objects = {}
+    for chunk in artifact_chunks:
+        digest = content_digest(chunk)
+        path = payload_chunk_path("artifacts", digest, SHA256_PREFIX_2_V1)
+        artifact_parts.append(
+            PayloadChunkManifestPart(
+                path=path,
+                sha256=digest,
+                byte_size=len(chunk),
+                path_scheme=SHA256_PREFIX_2_V1,
+            )
+        )
+        artifact_objects[path] = chunk
+
+    created_at = "2026-12-11T12:30:00Z"
+    artifact_manifest = build_payload_chunk_manifest_v2(
+        namespace="artifacts",
+        media_type="application/octet-stream",
+        sha256=content_digest(artifact_payload),
+        byte_size=len(artifact_payload),
+        parts=artifact_parts,
+    )
+    artifact_record = {
+        "format": "sfra.computation-artifact.v1",
+        "schema_version": 1,
+        "artifact_kind": "other",
+        "created_at": created_at,
+        "source_binding": {
+            "repository": "yeatu/obsidianGP",
+            "branch": "main",
+            "commit_sha": "a" * 40,
+            "scope": "ГП/",
+        },
+        "producer": {
+            "component": "v3-auditor-continuation-test",
+            "version": "1.0",
+            "schema_version": 1,
+        },
+        "payload": artifact_manifest,
+    }
+    artifact_append = MemoryStore(port).append_record_v3(
+        artifact_record,
+        record_kind="computation_artifact",
+        event_id="auditor-public-v3-artifact-continuation",
+        actor_type="system",
+        actor_id="synthetic-test",
+        created_at=created_at,
+        target_type="artifact",
+        additional_objects=artifact_objects,
+    )
+    exact_commit = artifact_append.commit_sha
+
+    common = {
+        "page_size": 1,
+        "scan_orphan_payload_chunks": True,
+        "max_pages": 2,
+        "max_work_pages": 2,
+        "max_items_per_invocation": 100,
+        "max_phase_items_per_invocation": 1,
+    }
+    first = audit_event_ledger_stream(port, exact_commit, **common)
+    assert first.complete is False
+    assert first.resume_phase == "orphan_payload_chunks"
+    assert first.verified_phase_items == 1
+    assert first.next_cursor is not None
+
+    result = first
+    cursor = first.next_cursor
+    for _ in range(2 * (len(interaction_chunks) + len(artifact_objects)) + 4):
+        if result.complete:
+            break
+        result = audit_event_ledger_stream(
+            port,
+            exact_commit,
+            phase_resume_cursor=cursor,
+            **common,
+        )
+        cursor = result.next_cursor
+
+    expected_chunks = set(interaction_chunks) | set(artifact_objects)
+    expected_physical_files = len(expected_chunks) * 2
+    assert result.complete is True
+    assert result.next_cursor is None
+    assert result.resume_phase is None
+    assert result.verified_phase_items is None
+    assert result.payload_chunk_file_count == len(expected_chunks)
+    assert result.orphan_payload_chunk_file_count == 0
+    counters = result.audit_report["phase_counters"]["orphan_payload_chunks"]
+    assert counters["location_reference_count"] == len(expected_chunks)
+    assert counters["location_descriptor_file_count"] == len(expected_chunks)
+    assert counters["payload_chunk_file_count"] == len(expected_chunks)
+    assert expected_chunks <= set(port.blob_reads)
+    assert any(path.startswith("memory/v1/interactions/chunks/") for path in port.blob_reads)
+    assert any(path.startswith("memory/v1/artifacts/chunks/") for path in port.blob_reads)
+    assert counters["location_descriptor_file_count"] + counters["payload_chunk_file_count"] == expected_physical_files
+
+
+def test_public_v3_payload_resume_reserves_full_next_batch_against_global_inventory_budget():
+    from sfra_memory.event_ledger import audit_event_ledger_stream
+
+    port, _record, chunks, appended = _append_public_v3_chunked_interaction()
+    assert len(chunks) == 2
+    common = {
+        "page_size": 1,
+        "scan_orphan_payload_chunks": True,
+        "max_pages": 1,
+        "max_work_pages": 1,
+        # Two manifest parts + one replayed descriptor + one forward descriptor
+        # fill this invocation. There is no room to reserve another phase item.
+        "max_items_per_invocation": 4,
+        "max_phase_items_per_invocation": 1,
+    }
+
+    first = audit_event_ledger_stream(port, appended.commit_sha, **common)
+    assert first.complete is False
+    assert first.resume_phase == "orphan_payload_chunks"
+    assert first.verified_phase_items == 1
+    assert first.next_cursor is not None
+
+    port.blob_reads.clear()
+    with pytest.raises(
+        EventLedgerStreamAuditError,
+        match="cannot replay its saved prefix and process the full next forward batch",
+    ):
+        audit_event_ledger_stream(
+            port,
+            appended.commit_sha,
+            phase_resume_cursor=first.next_cursor,
+            **common,
+        )
+
+    # The second invocation replays both descriptors, then refuses the next
+    # full batch before hydrating a payload chunk blob.
+    assert not (set(chunks) & set(port.blob_reads))
