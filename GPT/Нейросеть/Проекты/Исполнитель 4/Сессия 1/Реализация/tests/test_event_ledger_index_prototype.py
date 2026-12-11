@@ -47,6 +47,7 @@ from sfra_memory.event_ledger import (
     event_payload_object_path,
     event_record_path,
     event_sequence_key,
+    payload_chunk_key,
     prepare_event_ledger_commit,
     audit_event_ledger_stream,
     EventLedgerStreamAuditError,
@@ -552,6 +553,31 @@ def load_pair_from_atomic_port(port: AtomicEventLedgerPort) -> EventLedgerIndexP
     root_bytes = port.read_file(port.head, head["root_path"])
     assert root_bytes is not None
     return EventLedgerIndexPair.from_root_descriptor(port, port.head, root_bytes)
+
+
+def add_v2_digest_only_payload_reference(
+    port: AtomicEventLedgerPort,
+    namespace: str,
+    digest: str,
+) -> str:
+    """Add one synthetic v2 digest-only fourth-root entry without an event manifest."""
+    pair = load_pair_from_atomic_port(port)
+    pair.payload_chunks.insert(payload_chunk_key(namespace, digest), digest)
+    root_bytes = pair.root_descriptor()
+    root_sha = content_digest(root_bytes)
+    root_path = event_ledger_root_path(root_sha)
+    head = json.loads(port.read_file(port.head, EVENT_LEDGER_HEAD_PATH))
+    head["root_path"] = root_path
+    head["root_sha256"] = root_sha
+    updates = pair.pending_updates()
+    updates[root_path] = root_bytes
+    updates[EVENT_LEDGER_HEAD_PATH] = canonical_json_bytes(head)
+    return port.commit_files(
+        updates,
+        expected_head=port.head,
+        message="Synthetic v2 digest-only payload reference",
+        branch=MEMORY_BRANCH,
+    )
 
 
 def test_prepare_event_ledger_commit_bundles_all_blobs_under_fixed_namespaces() -> None:
@@ -3457,11 +3483,74 @@ def test_streaming_audit_rejects_second_physical_copy_of_an_indexed_chunk() -> N
 
     with pytest.raises(
         EventLedgerStreamAuditError,
-        match="directory counts do not match the payload chunk reference index",
+        match="1 unindexed orphan",
     ):
         audit_event_ledger_stream(
             port,
             exact_head,
+            page_size=1,
+            scan_orphan_payload_chunks=True,
+        )
+
+
+def test_streaming_audit_does_not_treat_v2_digest_hit_as_sharded_location_binding() -> None:
+    port, _root = make_empty_atomic_ledger_port()
+    append_synthetic_event(port, 1)
+    chunk_bytes = b"indexed digest with no v2 path-scheme value"
+    digest = content_digest(chunk_bytes)
+    exact_head = add_v2_digest_only_payload_reference(
+        port,
+        "artifacts",
+        digest,
+    )
+    sharded_path = payload_chunk_path(
+        "artifacts",
+        digest,
+        SHA256_PREFIX_2_V1,
+    )
+    port.snapshots[exact_head][sharded_path] = chunk_bytes
+
+    pair = load_pair_from_atomic_port(port)
+    assert pair.payload_chunks.get(payload_chunk_key("artifacts", digest)) == digest
+
+    with pytest.raises(EventLedgerStreamAuditError, match="1 unindexed orphan"):
+        audit_event_ledger_stream(
+            port,
+            exact_head,
+            page_size=1,
+            scan_orphan_payload_chunks=True,
+        )
+
+
+@pytest.mark.parametrize(
+    ("partial_method", "expose_iter_paths"),
+    [
+        ("iter_file_entries", True),
+        ("read_blob_entry", True),
+        ("iter_file_entries", False),
+        ("read_blob_entry", False),
+    ],
+)
+def test_streaming_audit_rejects_partial_exact_commit_blob_capability(
+    monkeypatch,
+    partial_method: str,
+    expose_iter_paths: bool,
+) -> None:
+    port, _root = make_empty_atomic_ledger_port()
+    if partial_method != "iter_file_entries":
+        monkeypatch.setattr(port, "iter_file_entries", lambda *_args: (), raising=False)
+    if partial_method != "read_blob_entry":
+        monkeypatch.setattr(port, "read_blob_entry", lambda _entry: b"", raising=False)
+    if not expose_iter_paths:
+        monkeypatch.setattr(port, "iter_paths", None)
+
+    with pytest.raises(
+        EventLedgerStreamAuditError,
+        match="blob capability must expose iter_file_entries\\(\\) and read_blob_entry\\(\\) together",
+    ):
+        audit_event_ledger_stream(
+            port,
+            port.head,
             page_size=1,
             scan_orphan_payload_chunks=True,
         )
