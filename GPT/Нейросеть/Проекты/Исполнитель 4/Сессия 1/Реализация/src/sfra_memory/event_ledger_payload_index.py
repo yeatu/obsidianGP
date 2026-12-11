@@ -197,6 +197,7 @@ class EventLedgerPayloadChunkIndex:
             PayloadChunkRootContractError,
             UnicodeDecodeError,
             json.JSONDecodeError,
+            RecursionError,
             KeyError,
             TypeError,
             ValueError,
