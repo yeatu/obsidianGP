@@ -128,6 +128,15 @@ def test_event_ledger_profile_round_trips_through_report_serialization() -> None
         completed_phases=profile.required_phases,
     )
 
+    assert all(
+        report["phase_counters"][phase] == {}
+        for phase in profile.required_phases
+    )
+    assert all(
+        report["phase_counters"][phase] is None
+        for phase in SUPPORTED_AUDIT_PHASES
+        if phase not in profile.required_phases
+    )
     serialized = serialize_audit_report(report)
 
     assert isinstance(serialized, bytes)

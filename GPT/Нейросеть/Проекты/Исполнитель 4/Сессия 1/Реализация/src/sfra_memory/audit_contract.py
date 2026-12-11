@@ -426,7 +426,7 @@ def build_audit_report(
     completion_status = "complete" if not incomplete else "partial"
 
     phase_counters: dict[str, dict[str, int] | None] = {
-        phase: normalized_counts.get(phase) if phase in normalized_counts else None
+        phase: normalized_counts.get(phase, {}) if phase in completed else None
         for phase in SUPPORTED_AUDIT_PHASES
     }
 
