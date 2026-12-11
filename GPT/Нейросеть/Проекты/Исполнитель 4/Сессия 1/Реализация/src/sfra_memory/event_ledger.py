@@ -1285,18 +1285,31 @@ def _validate_candidate_source_snapshots(catalogue: Mapping[str, Any]) -> None:
 class _CanonicalJsonObjectArrayStream:
     """Validate a canonical JSON array of objects without joining its chunks.
 
-    The verifier retains at most the current incomplete JSON object. Each
-    completed object is parsed and re-serialized independently, while the
-    payload manifest verifier separately checks the aggregate byte count and
-    SHA-256 across the exact ordered chunk stream.
+    UTF-8 decoding and JSON framing are incremental. The framing scanner
+    tracks nesting, quoted strings and escapes directly across byte chunks,
+    retaining only the current incomplete object in a bytearray. Each
+    completed object is decoded and canonically re-serialized exactly once;
+    aggregate byte count and SHA-256 remain the manifest verifier's job.
     """
 
-    __slots__ = ("_decoder", "_json_decoder", "_buffer", "_state", "_finished")
+    __slots__ = (
+        "_decoder",
+        "_json_decoder",
+        "_item_buffer",
+        "_item_depth",
+        "_item_in_string",
+        "_item_escape",
+        "_state",
+        "_finished",
+    )
 
     def __init__(self) -> None:
         self._decoder = codecs.getincrementaldecoder("utf-8")("strict")
         self._json_decoder = json.JSONDecoder()
-        self._buffer = ""
+        self._item_buffer = bytearray()
+        self._item_depth = 0
+        self._item_in_string = False
+        self._item_escape = False
         self._state = "start"
         self._finished = False
 
@@ -1310,11 +1323,14 @@ class _CanonicalJsonObjectArrayStream:
         if self._finished or not isinstance(chunk, bytes):
             raise self._invalid()
         try:
-            self._buffer += self._decoder.decode(chunk, final=False)
-            self._consume(final=False)
+            # Validate UTF-8 independently of the byte-oriented JSON framing
+            # scanner. JSON structural characters are ASCII, so bytes >= 0x80
+            # cannot be mistaken for braces, brackets, quotes or escapes.
+            self._decoder.decode(chunk, final=False)
+            self._consume(chunk)
         except EventLedgerStreamAuditError:
             raise
-        except (UnicodeDecodeError, ValueError, RecursionError):
+        except (UnicodeError, ValueError, RecursionError):
             raise self._invalid() from None
 
     def finish(self) -> None:
@@ -1322,106 +1338,90 @@ class _CanonicalJsonObjectArrayStream:
             raise self._invalid()
         self._finished = True
         try:
-            self._buffer += self._decoder.decode(b"", final=True)
-            self._consume(final=True)
-        except EventLedgerStreamAuditError:
-            raise
-        except (UnicodeDecodeError, ValueError, RecursionError):
+            self._decoder.decode(b"", final=True)
+        except UnicodeError:
             raise self._invalid() from None
-        if self._state != "done" or self._buffer:
+        if self._state != "done" or self._item_buffer:
             raise self._invalid()
 
-    def _consume(self, *, final: bool) -> None:
-        while True:
+    def _start_item(self) -> None:
+        self._item_buffer.clear()
+        self._item_buffer.append(ord("{"))
+        self._item_depth = 1
+        self._item_in_string = False
+        self._item_escape = False
+        self._state = "object"
+
+    def _complete_item(self) -> None:
+        raw_object = bytes(self._item_buffer)
+        text_object = raw_object.decode("utf-8", errors="strict")
+        value, end = self._json_decoder.raw_decode(text_object)
+        if not isinstance(value, dict) or end != len(text_object):
+            raise self._invalid()
+        if canonical_json_bytes(value) != raw_object:
+            raise self._invalid()
+        self._item_buffer.clear()
+        self._item_depth = 0
+        self._item_in_string = False
+        self._item_escape = False
+        self._state = "separator"
+
+    def _consume(self, chunk: bytes) -> None:
+        for byte in chunk:
             if self._state == "start":
-                if not self._buffer:
-                    if final:
-                        raise self._invalid()
-                    return
-                if self._buffer[0] != "[":
+                if byte != ord("["):
                     raise self._invalid()
-                self._buffer = self._buffer[1:]
                 self._state = "first_item_or_end"
                 continue
 
             if self._state == "first_item_or_end":
-                if not self._buffer:
-                    if final:
-                        raise self._invalid()
-                    return
-                if self._buffer[0] == "]":
-                    self._buffer = self._buffer[1:]
+                if byte == ord("]"):
                     self._state = "done"
-                    continue
-                self._state = "item"
+                elif byte == ord("{"):
+                    self._start_item()
+                else:
+                    raise self._invalid()
                 continue
 
-            if self._state == "item":
-                if not self._buffer:
-                    if final:
-                        raise self._invalid()
-                    return
-                try:
-                    value, end = self._json_decoder.raw_decode(self._buffer)
-                except json.JSONDecodeError:
-                    if final:
-                        raise self._invalid()
-                    return
-                if not isinstance(value, dict):
+            if self._state == "item_start":
+                if byte != ord("{"):
                     raise self._invalid()
-                encoded = canonical_json_bytes(value).decode("utf-8", errors="strict")
-                raw_object = self._buffer[:end]
-                if raw_object != encoded:
-                    mismatch_at = next(
-                        (
-                            index
-                            for index, (actual, expected) in enumerate(
-                                zip(raw_object, encoded)
-                            )
-                            if actual != expected
-                        ),
-                        min(len(raw_object), len(encoded)),
-                    )
-                    actual_codepoint = (
-                        ord(raw_object[mismatch_at])
-                        if mismatch_at < len(raw_object)
-                        else None
-                    )
-                    expected_codepoint = (
-                        ord(encoded[mismatch_at])
-                        if mismatch_at < len(encoded)
-                        else None
-                    )
-                    raise EventLedgerStreamAuditError(
-                        "chunked interaction transcript is not canonical JSON "
-                        f"(object length {len(raw_object)} vs {len(encoded)}, "
-                        f"first differing code point {mismatch_at}: "
-                        f"{actual_codepoint!r} vs {expected_codepoint!r})"
-                    )
-                self._buffer = self._buffer[end:]
-                self._state = "separator"
+                self._start_item()
+                continue
+
+            if self._state == "object":
+                self._item_buffer.append(byte)
+                if self._item_in_string:
+                    if self._item_escape:
+                        self._item_escape = False
+                    elif byte == ord("\\"):
+                        self._item_escape = True
+                    elif byte == ord('"'):
+                        self._item_in_string = False
+                else:
+                    if byte == ord('"'):
+                        self._item_in_string = True
+                    elif byte in (ord("{"), ord("[")):
+                        self._item_depth += 1
+                    elif byte in (ord("}"), ord("]")):
+                        self._item_depth -= 1
+                        if self._item_depth < 0:
+                            raise self._invalid()
+                        if self._item_depth == 0:
+                            self._complete_item()
                 continue
 
             if self._state == "separator":
-                if not self._buffer:
-                    if final:
-                        raise self._invalid()
-                    return
-                separator = self._buffer[0]
-                if separator == ",":
-                    self._buffer = self._buffer[1:]
-                    self._state = "item"
-                    continue
-                if separator == "]":
-                    self._buffer = self._buffer[1:]
+                if byte == ord(","):
+                    self._state = "item_start"
+                elif byte == ord("]"):
                     self._state = "done"
-                    continue
-                raise self._invalid()
+                else:
+                    raise self._invalid()
+                continue
 
             if self._state == "done":
-                if self._buffer:
-                    raise self._invalid()
-                return
+                raise self._invalid()
 
             raise self._invalid()
 
