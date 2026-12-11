@@ -51,8 +51,22 @@ class ExactCommitPort:
         self.calls.append((commit_sha, path))
         return self.files.get(path)
 
+    def read_file_streaming_with_budget(
+        self,
+        commit_sha: str,
+        path: str,
+        *,
+        tree_get_budget,
+    ) -> bytes | None:
+        # Synthetic exact-commit fixture: one deterministic path-read unit.
+        tree_get_budget.consume()
+        return self.read_file_streaming(commit_sha, path)
+
     def read_file(self, commit_sha: str, path: str) -> bytes | None:
         return self.read_file_streaming(commit_sha, path)
+
+    def iter_paths_with_budget(self, commit_sha: str, prefix: str, *, tree_get_budget):
+        yield from (path for _sha, path in self.calls if _sha == commit_sha and path.startswith(prefix))
 
 
 def _chunked_payload_fixture(
