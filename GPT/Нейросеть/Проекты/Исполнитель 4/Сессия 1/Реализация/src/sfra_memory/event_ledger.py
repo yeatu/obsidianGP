@@ -57,6 +57,7 @@ from .facet_assignment_lineage import (
     FACET_ASSIGNMENT_LINEAGE_REF_PATH_PREFIX,
     FacetAssignmentLineageError,
     FacetAssignmentLineageIndex,
+    FacetAssignmentLineageReference,
     build_facet_assignment_lineage_head,
     cardinality_group_key_for_assignment,
     facet_assignment_cardinality_group_key,
@@ -1631,17 +1632,27 @@ def audit_event_ledger_stream(
             "phase-aware audit resume requires the same profile-bound "
             "max_phase_items_per_invocation value"
         )
-    if max_phase_items_per_invocation is not None and (
-        not scan_orphan_event_records
-        or scan_orphan_payload_chunks
-        or scan_orphan_taxonomy_snapshots
-        or scan_orphan_facet_assignment_references
-        or scan_catalogue_objects
-    ):
-        raise EventLedgerStreamAuditError(
-            "phase-aware continuation currently supports only the "
-            "orphan_event_records terminal phase"
-        )
+    phase_target: str | None = None
+    if max_phase_items_per_invocation is not None:
+        selected_phase_targets = [
+            phase
+            for phase, enabled in (
+                ("orphan_event_records", scan_orphan_event_records),
+                ("orphan_taxonomy_snapshots", scan_orphan_taxonomy_snapshots),
+                ("orphan_assignment_references", scan_orphan_facet_assignment_references),
+            )
+            if enabled
+        ]
+        if (
+            len(selected_phase_targets) != 1
+            or scan_orphan_payload_chunks
+            or scan_catalogue_objects
+        ):
+            raise EventLedgerStreamAuditError(
+                "phase-aware continuation currently supports exactly one terminal phase: "
+                "orphan_event_records, orphan_taxonomy_snapshots or orphan_assignment_references"
+            )
+        phase_target = selected_phase_targets[0]
     if max_phase_items_per_invocation is not None and max_work_pages is None:
         raise EventLedgerStreamAuditError(
             "phase-aware continuation requires a finite max_work_pages value "
@@ -1679,6 +1690,31 @@ def audit_event_ledger_stream(
         raise EventLedgerStreamAuditError(
             "network-backed EventLedger auditing requires read_file_streaming_with_budget()"
         )
+    if network_backed and (
+        scan_orphan_event_records or scan_orphan_taxonomy_snapshots
+    ) and not callable(getattr(port, "iter_file_entries", None)):
+        raise EventLedgerStreamAuditError(
+            "network-backed terminal path inventories require iter_file_entries() "
+            "with the invocation-owned tree request budget"
+        )
+    if network_backed and scan_orphan_facet_assignment_references:
+        entry_iterator = getattr(port, "iter_file_entries", None)
+        blob_reader = getattr(port, "read_blob_entry", None)
+        has_entry_iterator = callable(entry_iterator)
+        has_blob_reader = callable(blob_reader)
+        if has_entry_iterator != has_blob_reader:
+            raise EventLedgerStreamAuditError(
+                "facet-assignment reference scan requires iter_file_entries() and "
+                "read_blob_entry() together"
+            )
+        if not has_entry_iterator:
+            # The capability check belongs before HEAD/profile preflight. A
+            # path-only network adapter must be rejected without spending API
+            # budget on bootstrap reads or attempting a directory walk.
+            raise EventLedgerStreamAuditError(
+                "network-backed facet-assignment reference scan requires "
+                "iter_file_entries() and read_blob_entry() together"
+            )
 
     def read_bootstrap_file(pinned_commit: str, path: str) -> bytes | None:
         if callable(budgeted_exact_read):
@@ -1879,6 +1915,57 @@ def audit_event_ledger_stream(
                 f"{max_items_per_invocation} exceeded during {phase}"
             )
         inventory_items_scanned += 1
+
+    def iter_terminal_inventory_paths(prefix: str, phase: str):
+        """Enumerate a terminal path inventory with the shared Tree GET budget.
+
+        Network-backed ports must expose immutable Git blob entries so the
+        directory walk is charged to the invocation budget. Legacy path-only
+        adapters remain supported for local synthetic fixtures.
+        """
+        entry_iterator = getattr(port, "iter_file_entries", None)
+        if callable(entry_iterator):
+            tree_get_budget = payload_tree_get_budget or bootstrap_tree_get_budget
+
+            def iter_validated_entries():
+                try:
+                    entries = entry_iterator(
+                        commit_sha,
+                        prefix,
+                        tree_get_budget=tree_get_budget,
+                    )
+                    for entry in entries:
+                        entry_commit = getattr(entry, "commit_sha", None)
+                        entry_path = getattr(entry, "path", None)
+                        if entry_commit != commit_sha:
+                            raise EventLedgerStreamAuditError(
+                                f"{phase} blob entry is not pinned to the audited commit"
+                            )
+                        if not isinstance(entry_path, str) or not entry_path.startswith(prefix):
+                            raise EventLedgerStreamAuditError(
+                                f"{phase} blob entry returned a path outside its exact prefix"
+                            )
+                        yield entry_path
+                except EventLedgerStreamAuditError:
+                    raise
+                except Exception as exc:
+                    raise EventLedgerStreamAuditError(
+                        f"{phase} budgeted exact-commit directory enumeration failed: {exc}"
+                    ) from exc
+
+            return iter(iter_validated_entries())
+
+        if network_backed:
+            raise EventLedgerStreamAuditError(
+                f"network-backed {phase} inventory requires iter_file_entries() "
+                "with the invocation-owned tree request budget"
+            )
+        iter_paths = getattr(port, "iter_paths", None)
+        if not callable(iter_paths):
+            raise EventLedgerStreamAuditError(
+                f"{phase} inventory requires exact-commit iter_paths() or iter_file_entries()"
+            )
+        return iter(iter_paths(commit_sha, prefix))
 
     resume_position = 0
     phase_cursor_token = (
@@ -2156,9 +2243,9 @@ def audit_event_ledger_stream(
                 expected_snapshot=audit_snapshot,
                 expected_event_count=event_count,
             )
-            if terminal_phase_cursor.phase != "orphan_event_records":
+            if phase_target is None or terminal_phase_cursor.phase != phase_target:
                 raise AuditResumeCursorError(
-                    "this runtime slice supports only the orphan_event_records phase"
+                    "phase-aware cursor does not match the one selected terminal inventory phase"
                 )
             replay_plan = build_audit_replay_plan(
                 audit_profile,
@@ -2168,7 +2255,7 @@ def audit_event_ledger_stream(
             )
             if (
                 not replay_plan
-                or replay_plan[-1].phase != "orphan_event_records"
+                or replay_plan[-1].phase != phase_target
                 or replay_plan[-1].stop_after_items != terminal_phase_cursor.phase_position
             ):
                 raise AuditResumeCursorError(
@@ -2186,7 +2273,7 @@ def audit_event_ledger_stream(
                 audit_profile,
                 audit_snapshot,
                 event_count=event_count,
-                phase="orphan_event_records",
+                phase=phase_target,
                 phase_position=0,
             )
         except AuditResumeCursorError as exc:
@@ -3083,6 +3170,13 @@ def audit_event_ledger_stream(
     ):
         raise EventLedgerStreamAuditError("event-ledger HEAD tail metadata does not match the streamed final event")
 
+    try:
+        entity_registry_summary = entity_registry_audit.validate()
+    except EntityRegistryStreamAuditError as exc:
+        raise EventLedgerStreamAuditError(
+            f"candidate Entity Registry revision/endpoint audit failed: {exc}"
+        ) from exc
+
     if scan_orphan_taxonomy_snapshots:
         ensure_taxonomy_timeline()
 
@@ -3134,17 +3228,23 @@ def audit_event_ledger_stream(
     taxonomy_snapshot_file_count: int | None = None
     orphan_taxonomy_snapshot_count: int | None = None
     if scan_orphan_taxonomy_snapshots:
-        iter_paths = getattr(port, "iter_paths", None)
-        if not callable(iter_paths):
-            raise EventLedgerStreamAuditError(
-                "orphan taxonomy snapshot scan requires a port with exact-commit iter_paths()"
-            )
         taxonomy_snapshot_file_count = 0
         orphan_taxonomy_snapshot_count = 0
         matched_taxonomy_snapshot_count = 0
         prefix = f"{MEMORY_ROOT}taxonomy/"
+        phase_prefix_position = (
+            0
+            if terminal_phase_cursor is None or terminal_phase_cursor.phase != "orphan_taxonomy_snapshots"
+            else terminal_phase_cursor.phase_position
+        )
+        phase_new_items = 0
+        phase_iterator = iter_terminal_inventory_paths(prefix, "taxonomy snapshot")
         try:
-            for path in iter_paths(commit_sha, prefix):
+            while True:
+                try:
+                    path = next(phase_iterator)
+                except StopIteration:
+                    break
                 if not isinstance(path, str) or not path.startswith(prefix):
                     raise EventLedgerStreamAuditError(
                         "taxonomy path iterator returned a path outside its prefix"
@@ -3155,12 +3255,92 @@ def audit_event_ledger_stream(
                     matched_taxonomy_snapshot_count += 1
                 else:
                     orphan_taxonomy_snapshot_count += 1
+                if taxonomy_snapshot_file_count % page_size == 0:
+                    clear_audit_index_caches()
+
+                # The saved ordinal is a replay target, never a skip offset.
+                # Re-enumerate the exact-commit prefix before advancing it.
+                if (
+                    phase_target == "orphan_taxonomy_snapshots"
+                    and taxonomy_snapshot_file_count > phase_prefix_position
+                ):
+                    phase_new_items += 1
+                    if phase_new_items >= max_phase_items_per_invocation:
+                        if orphan_taxonomy_snapshot_count:
+                            raise EventLedgerStreamAuditError(
+                                "taxonomy directory contains "
+                                f"{orphan_taxonomy_snapshot_count} orphan snapshot file(s)"
+                            )
+                        # Do not emit a redundant cursor when the batch
+                        # boundary is also the end of the exact-commit inventory.
+                        try:
+                            next(phase_iterator)
+                        except StopIteration:
+                            break
+                        if (
+                            inventory_items_scanned
+                            + max_phase_items_per_invocation
+                            > max_items_per_invocation
+                        ):
+                            raise EventLedgerStreamAuditError(
+                                "orphan taxonomy snapshot phase cannot reserve the full next "
+                                "batch within the shared inventory budget"
+                            )
+                        phase_token = AuditResumeCursor.create(
+                            audit_profile,
+                            audit_snapshot,
+                            event_count=event_count,
+                            phase="orphan_taxonomy_snapshots",
+                            phase_position=taxonomy_snapshot_file_count,
+                        ).encode()
+                        return EventLedgerStreamAuditResult(
+                            commit_sha=commit_sha,
+                            root_sha256=head["root_sha256"],
+                            event_count=event_count,
+                            page_count=page_count,
+                            last_event_sha256=last_event_sha,
+                            event_record_file_count=None,
+                            orphan_event_record_count=None,
+                            payload_chunks_verified=payload_chunks_verified,
+                            taxonomy_snapshots_verified=taxonomy_snapshots_verified,
+                            taxonomy_snapshot_file_count=taxonomy_snapshot_file_count,
+                            orphan_taxonomy_snapshot_count=None,
+                            facet_assignment_events_verified=facet_assignment_events_verified,
+                            facet_assignment_reviews_verified=facet_assignment_reviews_verified,
+                            facet_assignment_id_entries_verified=facet_assignment_id_entries_verified,
+                            facet_assignment_cardinality_groups_verified=facet_assignment_cardinality_groups_verified,
+                            facet_assignment_reference_file_count=None,
+                            orphan_facet_assignment_reference_count=None,
+                            entity_revisions_verified=entity_registry_summary["entity_revision_count"],
+                            entities_verified=entity_registry_summary["entity_count"],
+                            relation_revisions_verified=entity_registry_summary["relation_revision_count"],
+                            relations_verified=entity_registry_summary["relation_count"],
+                            complete=False,
+                            verified_event_count=event_count,
+                            next_cursor=phase_token,
+                            replayed_page_count=replayed_page_count,
+                            audit_profile_sha256=audit_profile_sha256,
+                            audit_report=build_report(
+                                audit_profile.required_phases[:3]
+                            ),
+                            inventory_items_scanned=inventory_items_scanned,
+                            resume_phase="orphan_taxonomy_snapshots",
+                            verified_phase_items=taxonomy_snapshot_file_count,
+                        )
         except EventLedgerStreamAuditError:
             raise
         except Exception as exc:
             raise EventLedgerStreamAuditError(
                 "streaming taxonomy path enumeration failed"
             ) from exc
+        if (
+            terminal_phase_cursor is not None
+            and terminal_phase_cursor.phase == "orphan_taxonomy_snapshots"
+            and taxonomy_snapshot_file_count < terminal_phase_cursor.phase_position
+        ):
+            raise EventLedgerStreamAuditError(
+                "phase-aware audit cursor position exceeds the exact-commit taxonomy inventory"
+            )
         if matched_taxonomy_snapshot_count != len(taxonomy_snapshot_paths):
             raise EventLedgerStreamAuditError(
                 "taxonomy directory is missing a referenced historical snapshot"
@@ -3173,20 +3353,86 @@ def audit_event_ledger_stream(
     facet_assignment_reference_file_count: int | None = None
     orphan_facet_assignment_reference_count: int | None = None
     if scan_orphan_facet_assignment_references:
-        iter_paths = getattr(port, "iter_paths", None)
-        if not callable(iter_paths):
+        entry_iterator = getattr(port, "iter_file_entries", None)
+        blob_reader = getattr(port, "read_blob_entry", None)
+        has_entry_iterator = callable(entry_iterator)
+        has_blob_reader = callable(blob_reader)
+        if has_entry_iterator != has_blob_reader:
             raise EventLedgerStreamAuditError(
-                "orphan facet-assignment reference scan requires exact-commit iter_paths()"
+                "facet-assignment reference scan requires iter_file_entries() and "
+                "read_blob_entry() together"
+            )
+        use_blob_entries = has_entry_iterator and has_blob_reader
+        if network_backed and not use_blob_entries:
+            raise EventLedgerStreamAuditError(
+                "network-backed facet-assignment reference scan requires "
+                "iter_file_entries() and read_blob_entry() together"
+            )
+        iter_paths = getattr(port, "iter_paths", None)
+        if not use_blob_entries and not callable(iter_paths):
+            raise EventLedgerStreamAuditError(
+                "orphan facet-assignment reference scan requires exact-commit "
+                "iter_file_entries()/read_blob_entry() or iter_paths() support"
             )
         facet_assignment_reference_file_count = 0
         orphan_facet_assignment_reference_count = 0
         matched_reference_files = 0
         reference_filename_re = re.compile(r"^([0-9a-f]{2})/([0-9a-f]{62})\.json$")
+        phase_prefix_position = (
+            0
+            if terminal_phase_cursor is None or terminal_phase_cursor.phase != "orphan_assignment_references"
+            else terminal_phase_cursor.phase_position
+        )
+        phase_new_items = 0
         try:
-            for reference_path in iter_paths(
-                commit_sha,
-                FACET_ASSIGNMENT_LINEAGE_REF_PATH_PREFIX,
-            ):
+            if use_blob_entries:
+                # For v3 this is the same invocation-wide budget already charged
+                # for HEAD/root, payload-map nodes and manifest descriptor reads.
+                # V2 uses that same invocation-owned budget for this physical walk.
+                assignment_reference_tree_get_budget = (
+                    payload_tree_get_budget or bootstrap_tree_get_budget
+                )
+                phase_iterator = iter(
+                    entry_iterator(
+                        commit_sha,
+                        FACET_ASSIGNMENT_LINEAGE_REF_PATH_PREFIX,
+                        tree_get_budget=assignment_reference_tree_get_budget,
+                    )
+                )
+            else:
+                # Compatibility for synthetic/legacy ports with neither half of
+                # the immutable blob-entry API. Never use this on network-backed
+                # adapters or when a partial pair is exposed.
+                phase_iterator = iter(
+                    iter_paths(commit_sha, FACET_ASSIGNMENT_LINEAGE_REF_PATH_PREFIX)
+                )
+            while True:
+                try:
+                    inventory_item = next(phase_iterator)
+                except StopIteration:
+                    break
+                entry = inventory_item if use_blob_entries else None
+                reference_path = (
+                    getattr(entry, "path", None)
+                    if use_blob_entries
+                    else inventory_item
+                )
+                if use_blob_entries:
+                    declared_size = getattr(entry, "size", None)
+                    if (
+                        getattr(entry, "commit_sha", None) != commit_sha
+                        or not isinstance(reference_path, str)
+                        or (
+                            declared_size is not None
+                            and (
+                                type(declared_size) is not int
+                                or not 1 <= declared_size <= MAX_BLOB_BYTES
+                            )
+                        )
+                    ):
+                        raise EventLedgerStreamAuditError(
+                            "facet-assignment blob entry is invalid or not pinned to the audited commit"
+                        )
                 if (
                     not isinstance(reference_path, str)
                     or not reference_path.startswith(FACET_ASSIGNMENT_LINEAGE_REF_PATH_PREFIX)
@@ -3202,7 +3448,27 @@ def audit_event_ledger_stream(
                     )
                 consume_inventory_item("facet-assignment references")
                 digest = "sha256:" + match.group(1) + match.group(2)
-                raw_reference = read_exact_file(commit_sha, reference_path)
+                if use_blob_entries:
+                    try:
+                        raw_reference = blob_reader(entry)
+                    except Exception as exc:
+                        raise EventLedgerStreamAuditError(
+                            "facet-assignment reference blob entry could not be read"
+                        ) from exc
+                    if (
+                        not isinstance(raw_reference, bytes)
+                        or not raw_reference
+                        or len(raw_reference) > MAX_BLOB_BYTES
+                        or (
+                            declared_size is not None
+                            and len(raw_reference) != declared_size
+                        )
+                    ):
+                        raise EventLedgerStreamAuditError(
+                            "facet-assignment reference blob bytes do not match their exact tree entry"
+                        )
+                else:
+                    raw_reference = read_exact_file(commit_sha, reference_path)
                 if (
                     raw_reference is None
                     or len(raw_reference) > MAX_BLOB_BYTES
@@ -3214,7 +3480,12 @@ def audit_event_ledger_stream(
                 if lineage is None:
                     orphan_facet_assignment_reference_count += 1
                 else:
-                    reference = lineage.read_reference(digest)
+                    # The exact blob bytes were just read and digest-checked
+                    # above. Parse that same canonical payload instead of
+                    # issuing a second exact-path read through lineage.read_reference().
+                    reference = FacetAssignmentLineageReference.from_bytes(
+                        raw_reference
+                    )
                     if lineage.assignment_sequences.get(
                         facet_assignment_sequence_key(reference.sequence)
                     ) == digest:
@@ -3228,12 +3499,88 @@ def audit_event_ledger_stream(
                 ):
                     lineage.assignment_sequences.nodes.clear()
                     lineage.assignment_sequences.refs.clear()
+
+                # Replay every previously verified reference from the exact
+                # pinned snapshot; the ordinal cursor never skips the prefix.
+                if (
+                    phase_target == "orphan_assignment_references"
+                    and facet_assignment_reference_file_count > phase_prefix_position
+                ):
+                    phase_new_items += 1
+                    if phase_new_items >= max_phase_items_per_invocation:
+                        if orphan_facet_assignment_reference_count:
+                            raise EventLedgerStreamAuditError(
+                                "facet-assignment reference directory contains "
+                                f"{orphan_facet_assignment_reference_count} orphan file(s)"
+                            )
+                        try:
+                            next(phase_iterator)
+                        except StopIteration:
+                            break
+                        if (
+                            inventory_items_scanned
+                            + max_phase_items_per_invocation
+                            > max_items_per_invocation
+                        ):
+                            raise EventLedgerStreamAuditError(
+                                "orphan facet-assignment reference phase cannot reserve the "
+                                "full next batch within the shared inventory budget"
+                            )
+                        phase_token = AuditResumeCursor.create(
+                            audit_profile,
+                            audit_snapshot,
+                            event_count=event_count,
+                            phase="orphan_assignment_references",
+                            phase_position=facet_assignment_reference_file_count,
+                        ).encode()
+                        return EventLedgerStreamAuditResult(
+                            commit_sha=commit_sha,
+                            root_sha256=head["root_sha256"],
+                            event_count=event_count,
+                            page_count=page_count,
+                            last_event_sha256=last_event_sha,
+                            event_record_file_count=None,
+                            orphan_event_record_count=None,
+                            payload_chunks_verified=payload_chunks_verified,
+                            taxonomy_snapshots_verified=taxonomy_snapshots_verified,
+                            taxonomy_snapshot_file_count=None,
+                            orphan_taxonomy_snapshot_count=None,
+                            facet_assignment_events_verified=facet_assignment_events_verified,
+                            facet_assignment_reviews_verified=facet_assignment_reviews_verified,
+                            facet_assignment_id_entries_verified=facet_assignment_id_entries_verified,
+                            facet_assignment_cardinality_groups_verified=facet_assignment_cardinality_groups_verified,
+                            facet_assignment_reference_file_count=facet_assignment_reference_file_count,
+                            orphan_facet_assignment_reference_count=None,
+                            entity_revisions_verified=entity_registry_summary["entity_revision_count"],
+                            entities_verified=entity_registry_summary["entity_count"],
+                            relation_revisions_verified=entity_registry_summary["relation_revision_count"],
+                            relations_verified=entity_registry_summary["relation_count"],
+                            complete=False,
+                            verified_event_count=event_count,
+                            next_cursor=phase_token,
+                            replayed_page_count=replayed_page_count,
+                            audit_profile_sha256=audit_profile_sha256,
+                            audit_report=build_report(
+                                audit_profile.required_phases[:3]
+                            ),
+                            inventory_items_scanned=inventory_items_scanned,
+                            resume_phase="orphan_assignment_references",
+                            verified_phase_items=facet_assignment_reference_file_count,
+                        )
         except EventLedgerStreamAuditError:
             raise
         except Exception as exc:
             raise EventLedgerStreamAuditError(
                 "streaming facet-assignment reference enumeration failed"
             ) from exc
+        if (
+            terminal_phase_cursor is not None
+            and terminal_phase_cursor.phase == "orphan_assignment_references"
+            and facet_assignment_reference_file_count < terminal_phase_cursor.phase_position
+        ):
+            raise EventLedgerStreamAuditError(
+                "phase-aware audit cursor position exceeds the exact-commit facet-assignment reference inventory"
+            )
         expected_reference_count = lineage.assignment_event_count if lineage is not None else 0
         if matched_reference_files != expected_reference_count:
             raise EventLedgerStreamAuditError(
@@ -3244,21 +3591,9 @@ def audit_event_ledger_stream(
                 f"facet-assignment reference directory contains {orphan_facet_assignment_reference_count} orphan file(s)"
             )
 
-    try:
-        entity_registry_summary = entity_registry_audit.validate()
-    except EntityRegistryStreamAuditError as exc:
-        raise EventLedgerStreamAuditError(
-            f"candidate Entity Registry revision/endpoint audit failed: {exc}"
-        ) from exc
-
     event_record_file_count: int | None = None
     orphan_event_record_count: int | None = None
     if scan_orphan_event_records:
-        iter_paths = getattr(port, "iter_paths", None)
-        if not callable(iter_paths):
-            raise EventLedgerStreamAuditError(
-                "orphan event-record scan requires a port with exact-commit iter_paths()"
-            )
         event_record_file_count = 0
         orphan_event_record_count = 0
         indexed_event_file_count = 0
@@ -3266,7 +3601,7 @@ def audit_event_ledger_stream(
             0 if terminal_phase_cursor is None else terminal_phase_cursor.phase_position
         )
         phase_new_items = 0
-        phase_iterator = iter(iter_paths(commit_sha, EVENT_RECORD_PATH_PREFIX))
+        phase_iterator = iter_terminal_inventory_paths(EVENT_RECORD_PATH_PREFIX, "event-record")
         try:
             while True:
                 try:
