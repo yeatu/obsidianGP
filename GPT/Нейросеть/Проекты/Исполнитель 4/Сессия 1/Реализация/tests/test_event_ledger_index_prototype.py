@@ -3321,23 +3321,23 @@ def test_inventory_item_budget_stops_payload_chunk_scan_before_second_blob_read(
 
     with pytest.raises(
         EventLedgerStreamAuditError,
-        match="inventory item budget 1 exceeded during payload chunks",
+        match="inventory item budget 2 exceeded during payload chunks",
     ):
         audit_event_ledger_stream(
             port,
             port.head,
             page_size=1,
             scan_orphan_payload_chunks=True,
-            max_items_per_invocation=1,
+            max_items_per_invocation=2,
         )
 
     chunk_reads = [
         path for _commit, path in port.read_calls
         if path == chunk_path
     ]
-    # The event stream verifies the referenced chunk once. The terminal
-    # inventory scan reads the first enumerated path once more; the duplicated
-    # second inventory entry must be rejected before a third read.
+    # The manifest part consumes the first item. The terminal inventory scan
+    # reads the first physical path once more; the duplicate second entry must
+    # be rejected before a third exact-path read.
     assert len(chunk_reads) == 2
 
 

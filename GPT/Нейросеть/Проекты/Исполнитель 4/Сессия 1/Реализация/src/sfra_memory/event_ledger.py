@@ -1279,6 +1279,7 @@ def _verify_event_payload_chunks(
     commit_sha: str,
     read_file,
     payload_index: Any,
+    consume_inventory_item: Any | None = None,
 ) -> int:
     """Verify versioned chunk manifests against the exact v2/v3 payload map.
 
@@ -1328,6 +1329,11 @@ def _verify_event_payload_chunks(
     transcript_bytes = bytearray() if record_kind == "interaction_record" else None
 
     def read_indexed_part(part) -> bytes | None:
+        if consume_inventory_item is not None:
+            # Charge every manifest part before descriptor or payload reads.
+            # Repeated references therefore consume the same invocation cap as
+            # physical descriptor/chunk inventory and cannot amplify reads.
+            consume_inventory_item("event payload manifest parts")
         try:
             location = payload_index.resolve(namespace, part.sha256)
         except ValueError as exc:
@@ -1760,6 +1766,16 @@ def audit_event_ledger_stream(
                 f"bounded exact-commit payload read failed: {exc}"
             ) from exc
 
+    inventory_items_scanned = 0
+
+    def consume_inventory_item(phase: str) -> None:
+        nonlocal inventory_items_scanned
+        if inventory_items_scanned >= max_items_per_invocation:
+            raise EventLedgerStreamAuditError(
+                "event-ledger inventory item budget "
+                f"{max_items_per_invocation} exceeded during {phase}"
+            )
+        inventory_items_scanned += 1
 
     resume_position = 0
     if resume_cursor is not None:
@@ -2458,6 +2474,7 @@ def audit_event_ledger_stream(
                     commit_sha=commit_sha,
                     read_file=read_payload_file,
                     payload_index=payload_index,
+                    consume_inventory_item=consume_inventory_item,
                 )
 
                 if record_kind == "computation_artifact":
@@ -2928,17 +2945,6 @@ def audit_event_ledger_stream(
             raise EventLedgerStreamAuditError(
                 "catalogue taxonomy pointer does not match the final taxonomy event state"
             )
-
-    inventory_items_scanned = 0
-
-    def consume_inventory_item(phase: str) -> None:
-        nonlocal inventory_items_scanned
-        if inventory_items_scanned >= max_items_per_invocation:
-            raise EventLedgerStreamAuditError(
-                "event-ledger inventory item budget "
-                f"{max_items_per_invocation} exceeded during {phase}"
-            )
-        inventory_items_scanned += 1
 
     taxonomy_snapshot_file_count: int | None = None
     orphan_taxonomy_snapshot_count: int | None = None

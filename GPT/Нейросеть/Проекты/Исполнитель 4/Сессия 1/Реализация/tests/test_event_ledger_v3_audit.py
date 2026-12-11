@@ -891,3 +891,51 @@ def test_public_auditor_rejects_corrupt_v3_descriptor_before_chunk_bytes() -> No
         for commit_sha, path in reads
     )
 
+def test_auditor_manifest_parts_consume_shared_inventory_item_budget_before_reads() -> None:
+    port, manifest, _payload, parts, root_bytes = _chunked_payload_fixture(
+        manifest_schemes=(FLAT_SHA256_V1, SHA256_PREFIX_2_V1),
+        index_schemes=(FLAT_SHA256_V1, SHA256_PREFIX_2_V1),
+    )
+    _pair, payload_index = _open_event_ledger_audit_indexes(port, COMMIT, root_bytes)
+    port.calls.clear()
+    consumed: list[str] = []
+
+    def consume_one_part(phase: str) -> None:
+        if consumed:
+            raise EventLedgerStreamAuditError(
+                "event-ledger inventory item budget 1 exceeded during " + phase
+            )
+        consumed.append(phase)
+
+    first_descriptor = build_payload_chunk_location_object(
+        "interactions",
+        parts[0].sha256,
+        parts[0].path_scheme,
+    )
+    second_descriptor = build_payload_chunk_location_object(
+        "interactions",
+        parts[1].sha256,
+        parts[1].path_scheme,
+    )
+
+    with pytest.raises(
+        EventLedgerStreamAuditError,
+        match="inventory item budget 1 exceeded during event payload manifest parts",
+    ):
+        _verify_event_payload_chunks(
+            {"entries": [], "transcript_payload": manifest},
+            record_kind="interaction_record",
+            commit_sha=COMMIT,
+            read_file=port.read_file_streaming,
+            payload_index=payload_index,
+            consume_inventory_item=consume_one_part,
+        )
+
+    assert consumed == ["event payload manifest parts"]
+    assert port.calls == [
+        (COMMIT, first_descriptor.path),
+        (COMMIT, parts[0].path),
+    ]
+    assert (COMMIT, second_descriptor.path) not in port.calls
+    assert (COMMIT, parts[1].path) not in port.calls
+
