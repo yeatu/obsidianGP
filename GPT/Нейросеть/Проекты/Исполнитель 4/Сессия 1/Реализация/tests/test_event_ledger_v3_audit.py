@@ -436,3 +436,65 @@ def test_auditor_verifies_v3_artifact_namespace_and_payload_bytes() -> None:
     assert b"".join(port.files[part.path] for part in parts) == payload
     assert all((COMMIT, part.path) in port.calls for part in parts)
 
+
+
+def test_public_auditor_verifies_chunked_v3_interaction_through_manifest_and_location_map() -> None:
+    from sfra_memory.event_ledger import audit_event_ledger_stream
+    from sfra_memory.store import MemoryStore
+    from test_store_v3 import _append_args, _candidate_port, _chunked_interaction
+
+    port = _candidate_port()
+    record, chunks = _chunked_interaction()
+    appended = MemoryStore(port).append_record_v3(
+        **_append_args("auditor-public-v3-chunked-interaction", record, chunks)
+    )
+
+    reads: list[tuple[str, str]] = []
+    original_read = port.read_file_streaming
+
+    def tracked_read(commit_sha: str, path: str):
+        reads.append((commit_sha, path))
+        return original_read(commit_sha, path)
+
+    port.read_file_streaming = tracked_read
+    report = audit_event_ledger_stream(
+        port,
+        appended.commit_sha,
+        page_size=1,
+    )
+
+    assert report.complete is True
+    assert report.commit_sha == appended.commit_sha
+    assert report.event_count == 1
+    assert report.verified_event_count == 1
+    assert report.payload_chunks_verified == len(chunks)
+    assert all((appended.commit_sha, path) in reads for path in chunks)
+
+
+def test_public_auditor_fails_closed_on_corrupt_chunk_in_v3_manifest_event() -> None:
+    from sfra_memory.event_ledger import audit_event_ledger_stream
+    from sfra_memory.store import MemoryStore
+    from test_store_v3 import _append_args, _candidate_port, _chunked_interaction
+
+    port = _candidate_port()
+    record, chunks = _chunked_interaction()
+    appended = MemoryStore(port).append_record_v3(
+        **_append_args("auditor-public-v3-corrupt-chunk", record, chunks)
+    )
+
+    chunk_path = next(iter(chunks))
+    original = port.snapshots[appended.commit_sha][chunk_path]
+    assert original
+    port.snapshots[appended.commit_sha][chunk_path] = bytes(
+        [original[0] ^ 0x01]
+    ) + original[1:]
+
+    with pytest.raises(
+        EventLedgerStreamAuditError,
+        match="content digest does not match its exact location-map key",
+    ):
+        audit_event_ledger_stream(
+            port,
+            appended.commit_sha,
+            page_size=1,
+        )
