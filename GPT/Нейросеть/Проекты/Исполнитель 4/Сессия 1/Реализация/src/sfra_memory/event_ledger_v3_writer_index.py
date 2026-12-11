@@ -14,6 +14,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from .canonical import canonical_json_bytes, content_digest
+from .catalogue_index import CatalogueIndexError
 from .event_ledger import (
     GIT_SHA_RE,
     MAX_BLOB_BYTES,
@@ -21,7 +22,6 @@ from .event_ledger import (
     EventLedgerIndexError,
     EventLedgerIndexPair,
     empty_event_ledger_pair_for_commit,
-    event_id_key,
     event_ledger_root_path,
     payload_chunk_key,
 )
@@ -231,7 +231,7 @@ class EventLedgerV3IndexWriter:
             for key, descriptor_sha in sorted(locations.items()):
                 if self._pair.payload_chunks.get(key) is None:
                     self._pair.payload_chunks.insert(key, descriptor_sha)
-        except EventLedgerIndexError as exc:
+        except (CatalogueIndexError, EventLedgerIndexError) as exc:
             # The caller discards this in-memory draft on failure. Since no
             # commit has happened, the immutable repository remains unchanged.
             raise EventLedgerV3WriterError(f"v3 payload location index append failed: {exc}") from exc
