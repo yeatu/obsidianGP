@@ -1501,6 +1501,16 @@ def audit_event_ledger_stream(
         ):
             raise EventLedgerStreamAuditError("event-ledger HEAD previous-event digest is invalid")
 
+    # Mode A resumes replay every preceding page. If a fixed work budget is
+    # smaller than the complete page count, no sequence of resumes can finish:
+    # the last invocation must replay N-1 pages and read the final page.
+    total_event_pages = (event_count + page_size - 1) // page_size
+    if max_work_pages is not None and max_work_pages < total_event_pages:
+        raise EventLedgerStreamAuditError(
+            "audit work budget is smaller than the total EventLedger page count; "
+            "replay continuation cannot complete under this profile"
+        )
+
     root_bytes = read_exact_file(commit_sha, head["root_path"])
     if root_bytes is None:
         raise EventLedgerStreamAuditError("candidate v2 event-ledger root descriptor is missing")
@@ -1742,6 +1752,11 @@ def audit_event_ledger_stream(
             raise EventLedgerStreamAuditError(
                 f"event-ledger audit report contract failed: {exc}"
             ) from exc
+
+    # Preflight selected root-dependent phases against this exact snapshot
+    # before replaying events or starting terminal directory scans. Empty
+    # completion is a valid contiguous prefix of every audit profile.
+    build_report(())
 
     # Resume always restarts at the first event. phase_position is a replay
     # target only; it never becomes an index seek or a trusted skip point.
@@ -2418,6 +2433,15 @@ def audit_event_ledger_stream(
                 raise EventLedgerStreamAuditError(
                     "audit work budget ended before it could advance beyond the replayed prefix"
                 )
+            phase_position = expected_sequence - 1
+            replay_pages_required = phase_position // page_size
+            if (
+                max_work_pages is not None
+                and max_work_pages <= replay_pages_required
+            ):
+                raise EventLedgerStreamAuditError(
+                    "audit work budget cannot replay the emitted cursor prefix and verify a new page"
+                )
             cursor_payload = {
                 "format": _AUDIT_CURSOR_FORMAT,
                 "schema_version": 1,
@@ -2430,7 +2454,7 @@ def audit_event_ledger_stream(
                 "audit_profile_sha256": audit_profile_sha256,
                 "page_size": page_size,
                 "phase": "events",
-                "phase_position": expected_sequence - 1,
+                "phase_position": phase_position,
                 "checkpoint_mode": "replay",
             }
             encoded_cursor = _encode_event_ledger_audit_cursor(cursor_payload)
