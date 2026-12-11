@@ -6394,3 +6394,81 @@ def test_catalogue_object_phase_preflights_uncompletable_inventory_before_cursor
         for _commit_sha, path in port.read_calls
     )
 
+def test_catalogue_object_preflight_includes_replayed_manifest_items_before_directory_scan() -> None:
+    port, _root = make_empty_atomic_ledger_port()
+    interaction, chunk_path, chunk_bytes = interaction_chunk_record(1)
+    append_synthetic_payload_event(
+        port,
+        number=1,
+        record_kind="interaction_record",
+        payload_record=interaction,
+        chunk_path=chunk_path,
+        chunk_bytes=chunk_bytes,
+    )
+    seed_candidate_v2_catalogue(
+        port,
+        {
+            "knowledge_records": [
+                synthetic_catalogue_object("knowledge_records", number)
+                for number in range(1, 3)
+            ],
+        },
+        generation=1,
+    )
+    exact_commit = port.head
+    object_prefix = "memory/v1/catalogue/objects/sha256/"
+    common = {
+        "page_size": 1,
+        "max_pages": 1,
+        "max_work_pages": 1,
+        "max_phase_items_per_invocation": 1,
+        "scan_catalogue_objects": True,
+    }
+
+    # M=1 manifest part is replayed and N=2 indexed objects remain to be
+    # reconciled. A budget of two would fit N alone, but cannot fit M + N.
+    port.path_scan_calls.clear()
+    port.read_calls.clear()
+    with pytest.raises(
+        EventLedgerStreamAuditError,
+        match=r"1 replay item\(s\) plus 2 indexed object\(s\) require 3 items",
+    ):
+        audit_event_ledger_stream(
+            port,
+            exact_commit,
+            **common,
+            max_items_per_invocation=2,
+        )
+
+    assert not any(
+        prefix.startswith(object_prefix)
+        for _commit_sha, prefix in port.path_scan_calls
+    )
+    assert not any(
+        path.startswith(object_prefix)
+        for _commit_sha, path in port.read_calls
+    )
+
+    # The exact M+N boundary is completable through the replay-only cursor.
+    first = audit_event_ledger_stream(
+        port,
+        exact_commit,
+        **common,
+        max_items_per_invocation=3,
+    )
+    assert first.complete is False
+    assert first.resume_phase == "catalogue_objects"
+    assert first.next_cursor is not None
+    assert first.catalogue_object_files_verified is None
+
+    final = audit_event_ledger_stream(
+        port,
+        exact_commit,
+        **common,
+        max_items_per_invocation=3,
+        phase_resume_cursor=first.next_cursor,
+    )
+    assert final.complete is True
+    assert final.next_cursor is None
+    assert final.catalogue_object_files_verified == 2
+    assert final.inventory_items_scanned == 3
