@@ -56,6 +56,8 @@ class EventLedgerV3PayloadInventoryResult:
     payload_chunk_file_count: int
     tree_get_attempts: int
     blob_entry_reads: int
+    complete: bool = True
+    next_phase_position: int | None = None
 
 
 def _iter_inventory_entries(
@@ -214,6 +216,9 @@ def audit_event_ledger_v3_payload_locations(
     tree_get_budget: GitTreeRequestBudget | None = None,
     namespace_tree_get_budgets: Mapping[str, GitTreeRequestBudget] | None = None,
     descriptor_tree_get_budget: GitTreeRequestBudget | None = None,
+    phase_position: int = 0,
+    max_phase_items_per_invocation: int | None = None,
+    ensure_next_batch_capacity: Callable[[], None] | None = None,
 ) -> EventLedgerV3PayloadInventoryResult:
     """Reconcile v3 map references, descriptor objects and physical chunks at one commit.
 
@@ -319,6 +324,19 @@ def audit_event_ledger_v3_payload_locations(
         raise EventLedgerV3PayloadInventoryError(
             "v3 payload location map exceeds its bounded reference count"
         )
+    if type(phase_position) is not int or phase_position < 0:
+        raise EventLedgerV3PayloadInventoryError("v3 payload inventory phase position is invalid")
+    if max_phase_items_per_invocation is not None and (
+        type(max_phase_items_per_invocation) is not int
+        or max_phase_items_per_invocation < 1
+    ):
+        raise EventLedgerV3PayloadInventoryError(
+            "v3 payload inventory phase batch limit must be a positive integer"
+        )
+    if max_phase_items_per_invocation is not None and not callable(ensure_next_batch_capacity):
+        raise EventLedgerV3PayloadInventoryError(
+            "resumable v3 payload inventory requires a next-batch budget guard"
+        )
 
     if not callable(getattr(port, "iter_file_entries", None)) or not callable(
         getattr(port, "read_blob_entry", None)
@@ -343,6 +361,18 @@ def audit_event_ledger_v3_payload_locations(
     orphan_descriptor_count = 0
     orphan_chunk_count = 0
     blob_entry_read_count = 0
+    phase_item_position = 0
+
+    def partial_result() -> EventLedgerV3PayloadInventoryResult:
+        return EventLedgerV3PayloadInventoryResult(
+            location_reference_count=reference_count,
+            location_descriptor_file_count=descriptor_file_count,
+            payload_chunk_file_count=chunk_file_count,
+            tree_get_attempts=tree_get_budget.used,
+            blob_entry_reads=blob_entry_read_count,
+            complete=False,
+            next_phase_position=phase_item_position,
+        )
 
     def read_inventory_blob(
         entry: Any,
@@ -424,6 +454,19 @@ def audit_event_ledger_v3_payload_locations(
                     tree_get_budget=descriptor_tree_get_budget,
                 ):
                     descriptor_sha, shard_index = _parse_location_object_path(path)
+                    if (
+                        max_phase_items_per_invocation is not None
+                        and phase_item_position
+                        >= phase_position + max_phase_items_per_invocation
+                    ):
+                        if orphan_descriptor_count:
+                            raise EventLedgerV3PayloadInventoryError(
+                                "v3 payload location directory contains "
+                                f"{orphan_descriptor_count} unreferenced descriptor object(s)"
+                            )
+                        assert ensure_next_batch_capacity is not None
+                        ensure_next_batch_capacity()
+                        return partial_result()
                     descriptor_shard_counts[shard_index] += 1
                     if descriptor_shard_counts[shard_index] > MAX_FILES_PER_PREFIX_SHARD:
                         raise EventLedgerV3PayloadInventoryError(
@@ -432,6 +475,7 @@ def audit_event_ledger_v3_payload_locations(
                         )
                     consume("payload location descriptors")
                     descriptor_file_count += 1
+                    phase_item_position += 1
                     row = connection.execute(
                         "SELECT map_key, descriptor_seen FROM payload_locations "
                         "WHERE descriptor_sha256 = ?",
@@ -478,6 +522,10 @@ def audit_event_ledger_v3_payload_locations(
                     raise EventLedgerV3PayloadInventoryError(
                         f"v3 payload map references {missing_descriptor_count} missing descriptor object(s)"
                     )
+                if orphan_descriptor_count:
+                    raise EventLedgerV3PayloadInventoryError(
+                        f"v3 payload location directory contains {orphan_descriptor_count} unreferenced descriptor object(s)"
+                    )
 
                 for namespace in ("interactions", "artifacts"):
                     chunk_prefix = f"memory/v1/{namespace}/chunks/"
@@ -497,6 +545,18 @@ def audit_event_ledger_v3_payload_locations(
                             raise EventLedgerV3PayloadInventoryError(
                                 f"v3 payload chunk directory contains a non-canonical path: {exc}"
                             ) from None
+                        if (
+                            max_phase_items_per_invocation is not None
+                            and phase_item_position
+                            >= phase_position + max_phase_items_per_invocation
+                        ):
+                            if orphan_chunk_count:
+                                raise EventLedgerV3PayloadInventoryError(
+                                    f"v3 payload chunk directories contain {orphan_chunk_count} unindexed orphan file(s)"
+                                )
+                            assert ensure_next_batch_capacity is not None
+                            ensure_next_batch_capacity()
+                            return partial_result()
                         if shard_index is not None:
                             shard_counts[shard_index] += 1
                             if shard_counts[shard_index] > MAX_FILES_PER_PREFIX_SHARD:
@@ -506,6 +566,7 @@ def audit_event_ledger_v3_payload_locations(
                                 )
                         consume("payload chunks")
                         chunk_file_count += 1
+                        phase_item_position += 1
                         map_key = payload_chunk_key(namespace, chunk_sha)
                         row = connection.execute(
                             "SELECT namespace, chunk_sha256, path, path_scheme, descriptor_seen, chunk_seen "
@@ -558,6 +619,10 @@ def audit_event_ledger_v3_payload_locations(
                 missing_chunk_count = connection.execute(
                     "SELECT COUNT(*) FROM payload_locations WHERE chunk_seen = 0"
                 ).fetchone()[0]
+                if phase_position > phase_item_position:
+                    raise EventLedgerV3PayloadInventoryError(
+                        "phase-aware cursor position exceeds the exact-commit v3 payload inventory"
+                    )
                 if orphan_descriptor_count:
                     raise EventLedgerV3PayloadInventoryError(
                         f"v3 payload location directory contains {orphan_descriptor_count} unreferenced descriptor object(s)"
