@@ -4056,6 +4056,20 @@ def audit_event_ledger_stream(
                 f"against a {max_items_per_invocation}-item invocation ceiling"
             )
 
+        reference_count = payload_index.location_reference_count
+        if type(reference_count) is not int or reference_count < 0:
+            raise EventLedgerStreamAuditError(
+                "v3 payload location map reference count is invalid"
+            )
+        required_inventory_items = inventory_items_scanned + (2 * reference_count)
+        if required_inventory_items > max_items_per_invocation:
+            raise EventLedgerStreamAuditError(
+                "v3 payload inventory cannot complete under the shared invocation item budget: "
+                f"{inventory_items_scanned} replayed event manifest part(s) plus "
+                f"{reference_count} descriptor file(s) and {reference_count} physical chunk file(s) "
+                f"require {required_inventory_items} items, limit is {max_items_per_invocation}"
+            )
+
         try:
             inventory_result = audit_event_ledger_v3_payload_locations(
                 port,
