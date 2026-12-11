@@ -1838,8 +1838,10 @@ def test_public_catalogue_object_inventory_preflights_replay_plus_full_indexed_c
             next_position=None if complete else next_position,
         )
 
+    import sfra_memory.catalogue_object_audit as catalogue_object_audit_module
+
     monkeypatch.setattr(
-        event_ledger_module,
+        catalogue_object_audit_module,
         "audit_catalogue_object_files",
         fake_catalogue_object_audit,
     )
