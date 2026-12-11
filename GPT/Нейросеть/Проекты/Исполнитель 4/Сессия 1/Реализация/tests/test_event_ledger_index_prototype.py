@@ -5,6 +5,7 @@ import json
 import pytest
 
 from sfra_memory.canonical import canonical_json_bytes, content_digest, logical_record_id
+from sfra_memory.entity_registry import entity_id_for, relation_id_for
 from sfra_memory.catalogue_index import CatalogueIndexError, CatalogueIndexReadPort, MAX_BLOB_BYTES, MAX_PAGE_ENTRIES, PersistentBPlusTree, encode_cursor
 from sfra_memory.github_gitdata import BranchConflict, MEMORY_BRANCH
 from sfra_memory.facet_assignment_lineage import (
@@ -1143,6 +1144,8 @@ def append_synthetic_payload_event(
             event_type=(
                 "computation_artifact_added"
                 if record_kind == "computation_artifact"
+                else "knowledge_record_added"
+                if record_kind == "knowledge_record"
                 else "interaction_record_added"
             ),
         )
@@ -1151,6 +1154,11 @@ def append_synthetic_payload_event(
         # The payload's logical artifact ID is independent of its event sequence.
         # Bind the event target to the actual immutable record, not the sequence.
         event_value["target"]["target_id"] = payload_record.get("artifact_id")
+    elif record_kind == "knowledge_record":
+        event_value["target"] = {
+            "target_type": "knowledge",
+            "target_id": payload_record.get("record_id"),
+        }
     event_bytes = canonical_json_bytes(event_value)
     plan = prepare_event_ledger_commit(
         pair,
@@ -2379,4 +2387,122 @@ def test_streaming_audit_rejects_computation_artifact_outside_approved_source_bi
         EventLedgerStreamAuditError,
         match="computation artifact source binding is outside the approved main",
     ):
+        audit_event_ledger_stream(port, port.head, page_size=1)
+
+
+def synthetic_entity_record(identity_key: str, label: str, *, supersedes: str | None = None):
+    identity = {
+        "namespace": "sfra",
+        "entity_type": "person",
+        "identity_key": identity_key,
+    }
+    entity = {
+        "entity_id": entity_id_for(**identity),
+        **identity,
+        "preferred_label": label,
+        "aliases": [],
+    }
+    record = {
+        "format": "sfra.knowledge-record.v1",
+        "schema_version": 1,
+        "record_kind": "entity",
+        "created_at": "2026-12-10T00:00:00Z",
+        "source": None,
+        "body": {"label": label, "content": "synthetic fixture", "entity": entity},
+        "facet_assignments": [],
+        "provenance": [{"origin": "synthetic_fixture"}],
+    }
+    if supersedes is not None:
+        record["supersedes"] = supersedes
+    record["record_id"] = logical_record_id(record, "record_id")
+    return record
+
+
+def synthetic_relation_record(
+    source_entity_id: str,
+    target_entity_id: str,
+    *,
+    supersedes: str | None = None,
+):
+    relation = {
+        "relation_id": relation_id_for("member_of", source_entity_id, target_entity_id, {}),
+        "relation_type": "member_of",
+        "source_entity_id": source_entity_id,
+        "target_entity_id": target_entity_id,
+        "qualifiers": {},
+    }
+    record = {
+        "format": "sfra.knowledge-record.v1",
+        "schema_version": 1,
+        "record_kind": "relation",
+        "created_at": "2026-12-10T00:00:00Z",
+        "source": None,
+        "body": {
+            "label": "Synthetic relation",
+            "content": "synthetic fixture",
+            "relation": relation,
+        },
+        "facet_assignments": [],
+        "provenance": [{"origin": "synthetic_fixture"}],
+    }
+    if supersedes is not None:
+        record["supersedes"] = supersedes
+    record["record_id"] = logical_record_id(record, "record_id")
+    return record
+
+
+def test_streaming_event_audit_integrates_entity_registry_revision_and_endpoint_checks():
+    port, _root = make_empty_atomic_ledger_port()
+    alice_v1 = synthetic_entity_record("alice", "Synthetic Alice")
+    bob_v1 = synthetic_entity_record("bob", "Synthetic Bob")
+    alice_v2 = synthetic_entity_record(
+        "alice",
+        "Synthetic Alice Revised",
+        supersedes=alice_v1["record_id"],
+    )
+    relation = synthetic_relation_record(
+        alice_v1["body"]["entity"]["entity_id"],
+        bob_v1["body"]["entity"]["entity_id"],
+    )
+
+    for number, record in enumerate((alice_v1, bob_v1, alice_v2, relation), start=1):
+        append_synthetic_payload_event(
+            port,
+            number=number,
+            record_kind="knowledge_record",
+            payload_record=record,
+        )
+
+    report = audit_event_ledger_stream(port, port.head, page_size=2)
+
+    assert report.event_count == 4
+    assert report.entity_revisions_verified == 3
+    assert report.entities_verified == 2
+    assert report.relation_revisions_verified == 1
+    assert report.relations_verified == 1
+
+
+def test_streaming_event_audit_rejects_entity_revision_fork_end_to_end():
+    port, _root = make_empty_atomic_ledger_port()
+    root = synthetic_entity_record("forked-entity", "Root")
+    child_a = synthetic_entity_record(
+        "forked-entity",
+        "Child A",
+        supersedes=root["record_id"],
+    )
+    child_b = synthetic_entity_record(
+        "forked-entity",
+        "Child B",
+        supersedes=root["record_id"],
+    )
+
+    for number, record in enumerate((root, child_a, child_b), start=1):
+        append_synthetic_payload_event(
+            port,
+            number=number,
+            record_kind="knowledge_record",
+            payload_record=record,
+        )
+
+    with pytest.raises(EventLedgerStreamAuditError, match="Entity Registry record failed"):
         audit_event_ledger_stream(port, port.head, page_size=1)
