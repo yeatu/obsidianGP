@@ -507,3 +507,38 @@ def test_v2_entity_registry_returns_relation_facet_assignments_on_relation_edges
     edge = result["relations"][0]
     assert edge["relation_id"] == relation_id
     assert edge["facet_assignments"] == [assignment]
+
+def test_v2_entity_registry_rejects_unsupported_facet_assignment_schema_version():
+    entity = _entity_record("fixture/person/assignment-schema", "Synthetic Person")
+    assignment = _assignment(entity["body"]["entity"]["entity_id"])
+    assignment["schema_version"] = 2
+    assignment.pop("assignment_id")
+    assignment["assignment_id"] = logical_record_id(assignment, "assignment_id")
+    port = _registry_port([entity], [assignment])
+
+    with pytest.raises(MemoryReadError, match="assignment schema"):
+        MemoryReader(port).list_entity_registry(commit_sha=COMMIT)
+
+
+def test_v2_entity_registry_rejects_non_string_assignment_target_id():
+    entity = _entity_record("fixture/person/assignment-target-type", "Synthetic Person")
+    assignment = _assignment([entity["body"]["entity"]["entity_id"]])
+    assignment.pop("assignment_id")
+    assignment["assignment_id"] = logical_record_id(assignment, "assignment_id")
+    port = _registry_port([entity], [assignment])
+
+    with pytest.raises(MemoryReadError, match="target identity is malformed"):
+        MemoryReader(port).list_entity_registry(commit_sha=COMMIT)
+
+
+
+def test_v2_entity_registry_rejects_non_string_assignment_target_type():
+    entity = _entity_record("fixture/person/assignment-target-field", "Synthetic Person")
+    assignment = _assignment(entity["body"]["entity"]["entity_id"])
+    assignment["target"]["target_type"] = ["entity"]
+    assignment.pop("assignment_id")
+    assignment["assignment_id"] = logical_record_id(assignment, "assignment_id")
+    port = _registry_port([entity], [assignment])
+
+    with pytest.raises(MemoryReadError, match="target identity is malformed"):
+        MemoryReader(port).list_entity_registry(commit_sha=COMMIT)
