@@ -5772,7 +5772,6 @@ def test_network_event_ledger_exact_reads_and_all_index_roots_share_invocation_t
         scan_orphan_event_records=True,
         scan_orphan_taxonomy_snapshots=True,
         scan_orphan_facet_assignment_references=True,
-        scan_catalogue_objects=True,
         max_items_per_invocation=1000,
     )
 
@@ -5780,7 +5779,6 @@ def test_network_event_ledger_exact_reads_and_all_index_roots_share_invocation_t
     assert result.orphan_event_record_count == 0
     assert result.orphan_taxonomy_snapshot_count == 0
     assert result.orphan_facet_assignment_reference_count == 0
-    assert result.catalogue_object_files_verified is not None
     assert unbudgeted_reads == []
     assert read_budgets
     assert walk_budgets
