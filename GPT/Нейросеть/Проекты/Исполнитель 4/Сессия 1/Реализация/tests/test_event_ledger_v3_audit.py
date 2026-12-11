@@ -716,9 +716,17 @@ def test_public_auditor_fails_closed_on_corrupt_chunk_in_v3_manifest_event() -> 
     chunk_path = next(iter(chunks))
     original = port.snapshots[appended.commit_sha][chunk_path]
     assert original
-    port.snapshots[appended.commit_sha][chunk_path] = bytes(
-        [original[0] ^ 0x01]
-    ) + original[1:]
+    corrupt_chunk = bytes([original[0] ^ 0x01]) + original[1:]
+    corrupt_commit = port.commit_files(
+        {chunk_path: corrupt_chunk},
+        expected_head=appended.commit_sha,
+        message="Synthetic same-length payload chunk corruption in a child commit",
+    )
+
+    # The original immutable commit remains unchanged; corruption exists only
+    # in the child snapshot being audited.
+    assert port.snapshots[appended.commit_sha][chunk_path] == original
+    assert port.snapshots[corrupt_commit][chunk_path] == corrupt_chunk
 
     with pytest.raises(
         EventLedgerStreamAuditError,
@@ -726,7 +734,57 @@ def test_public_auditor_fails_closed_on_corrupt_chunk_in_v3_manifest_event() -> 
     ):
         audit_event_ledger_stream(
             port,
-            appended.commit_sha,
+            corrupt_commit,
             page_size=1,
         )
+
+
+def test_public_auditor_fails_closed_on_corrupt_v3_descriptor_before_chunk_read() -> None:
+    from sfra_memory.event_ledger import audit_event_ledger_stream
+    from sfra_memory.store import MemoryStore
+    from test_store_v3 import _append_args, _candidate_port, _chunked_interaction
+
+    port = _candidate_port()
+    record, chunks = _chunked_interaction(path_scheme=SHA256_PREFIX_2_V1)
+    appended = MemoryStore(port).append_record_v3(
+        **_append_args("auditor-public-v3-corrupt-descriptor", record, chunks)
+    )
+    snapshot = port.snapshots[appended.commit_sha]
+    descriptor_paths = [
+        path
+        for path in snapshot
+        if "/payload-chunk-locations/sha256/" in path
+    ]
+    assert descriptor_paths
+    descriptor_path = descriptor_paths[0]
+    corrupt_descriptor = b'{"format":"corrupt-location-descriptor"}'
+    corrupt_commit = port.commit_files(
+        {descriptor_path: corrupt_descriptor},
+        expected_head=appended.commit_sha,
+        message="Synthetic corrupt v3 payload location descriptor in a child commit",
+    )
+    reads: list[tuple[str, str]] = []
+    exact_reader = port.read_file_streaming
+
+    def tracked_read(commit_sha: str, path: str) -> bytes | None:
+        reads.append((commit_sha, path))
+        return exact_reader(commit_sha, path)
+
+    port.read_file_streaming = tracked_read
+
+    with pytest.raises(
+        EventLedgerStreamAuditError,
+        match="payload chunk location index or descriptor is invalid",
+    ):
+        audit_event_ledger_stream(
+            port,
+            corrupt_commit,
+            page_size=1,
+        )
+
+    assert port.snapshots[appended.commit_sha][descriptor_path] != corrupt_descriptor
+    assert all(
+        (corrupt_commit, chunk_path) not in reads
+        for chunk_path in chunks
+    )
 
