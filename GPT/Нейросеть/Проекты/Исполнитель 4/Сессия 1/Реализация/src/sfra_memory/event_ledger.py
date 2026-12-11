@@ -1399,9 +1399,12 @@ def audit_event_ledger_stream(
     and exact snapshot/profile bindings. Every resume replays the prefix from
     sequence zero; cursor contents never authorize skipping earlier events.
 
-    Set the orphan-scan flags when the port provides iter_paths(commit_sha,
-    prefix). Each scan streams its namespace and performs bounded point
-    lookups. Taxonomy proposal/activation snapshots are replayed in event
+    Set the orphan-scan flags when the port provides exact-commit path
+    enumeration. Payload-chunk scans prefer the paired iter_file_entries() /
+    read_blob_entry() API so each immutable Git blob is hydrated by SHA without
+    repeating its path walk; older synthetic ports may use iter_paths() plus
+    exact-path reads. Each scan performs bounded point lookups. Taxonomy
+    proposal/activation snapshots are replayed in event
     order against the initial taxonomy and final catalogue pointer. Facet
     assignment proposals, review transitions, cardinality-one constraints and
     all four companion-index roots are reconciled without a process-wide
@@ -2897,10 +2900,16 @@ def audit_event_ledger_stream(
     payload_chunk_file_count: int | None = None
     orphan_payload_chunk_file_count: int | None = None
     if scan_orphan_payload_chunks:
-        iter_paths = getattr(port, "iter_paths", None)
-        if not callable(iter_paths):
+        iter_file_entries = getattr(port, "iter_file_entries", None)
+        read_blob_entry = getattr(port, "read_blob_entry", None)
+        if callable(iter_file_entries) != callable(read_blob_entry):
             raise EventLedgerStreamAuditError(
-                "orphan payload-chunk scan requires a port with exact-commit iter_paths()"
+                "orphan payload-chunk scan requires a complete exact-commit blob-entry streaming interface"
+            )
+        iter_paths = getattr(port, "iter_paths", None)
+        if not callable(iter_file_entries) and not callable(iter_paths):
+            raise EventLedgerStreamAuditError(
+                "orphan payload-chunk scan requires exact-commit file-entry or path enumeration"
             )
         payload_chunk_file_count = 0
         orphan_payload_chunk_file_count = 0
@@ -2908,11 +2917,34 @@ def audit_event_ledger_stream(
         try:
             for namespace in ("interactions", "artifacts"):
                 prefix = f"memory/v1/{namespace}/chunks/"
-                for path in iter_paths(commit_sha, prefix):
+                inventory = (
+                    iter_file_entries(commit_sha, prefix)
+                    if callable(iter_file_entries)
+                    else iter_paths(commit_sha, prefix)
+                )
+                for item in inventory:
+                    entry = item if callable(iter_file_entries) else None
+                    path = getattr(entry, "path", None) if entry is not None else item
                     if not isinstance(path, str) or not path.startswith(prefix):
                         raise EventLedgerStreamAuditError(
                             "payload chunk path iterator returned a path outside its namespace"
                         )
+                    entry_size = None
+                    if entry is not None:
+                        entry_commit_sha = getattr(entry, "commit_sha", None)
+                        entry_size = getattr(entry, "size", None)
+                        if entry_commit_sha != commit_sha:
+                            raise EventLedgerStreamAuditError(
+                                "payload chunk blob entry is not bound to the audited exact commit"
+                            )
+                        if entry_size is not None and (
+                            type(entry_size) is not int
+                            or entry_size < 0
+                            or entry_size > MAX_EVENT_PAYLOAD_CHUNK_BYTES
+                        ):
+                            raise EventLedgerStreamAuditError(
+                                "payload chunk blob entry has an invalid or oversized declared size"
+                            )
                     filename = path[len(prefix):]
                     if not re.fullmatch(r"[0-9a-f]{64}\.bin", filename):
                         raise EventLedgerStreamAuditError(
@@ -2921,14 +2953,22 @@ def audit_event_ledger_stream(
                     consume_inventory_item("payload chunks")
                     digest = "sha256:" + filename[:-4]
                     payload_chunk_file_count += 1
-                    chunk = read_exact_file(commit_sha, path)
+                    chunk = (
+                        read_blob_entry(entry)
+                        if entry is not None
+                        else read_exact_file(commit_sha, path)
+                    )
                     if (
-                        chunk is None
+                        not isinstance(chunk, bytes)
                         or not 1 <= len(chunk) <= MAX_EVENT_PAYLOAD_CHUNK_BYTES
                         or content_digest(chunk) != digest
                     ):
                         raise EventLedgerStreamAuditError(
                             "payload chunk file is missing, oversized or corrupt"
+                        )
+                    if entry is not None and entry_size is not None and len(chunk) != entry_size:
+                        raise EventLedgerStreamAuditError(
+                            "payload chunk blob size differs from its exact-commit tree entry"
                         )
                     if pair.payload_chunks.get(payload_chunk_key(namespace, digest)) != digest:
                         orphan_payload_chunk_file_count += 1
