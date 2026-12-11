@@ -129,6 +129,7 @@ class EventLedgerPayloadChunkIndex:
         self.commit_sha = commit_sha
         self.schema_version = schema_version
         self._payload_chunks = payload_chunks
+        self._tree_get_budget = None
 
     @classmethod
     def from_root_descriptor(
@@ -188,6 +189,15 @@ class EventLedgerPayloadChunkIndex:
             if isinstance(exc, EventLedgerPayloadIndexError):
                 raise
             raise EventLedgerPayloadIndexError(f"payload-chunk root cannot be opened: {exc}") from exc
+
+    def set_tree_get_budget(self, budget: Any | None) -> None:
+        """Bind one Tree GET budget to both v3 map nodes and descriptors."""
+        if budget is not None and not callable(getattr(budget, "consume", None)):
+            raise EventLedgerPayloadIndexError("payload index Tree GET budget is invalid")
+        self._tree_get_budget = budget
+        set_reader_budget = getattr(self._payload_chunks, "set_read_tree_get_budget", None)
+        if callable(set_reader_budget):
+            set_reader_budget(budget)
 
     def clear_cache(self) -> None:
         """Drop lazy B+ node/reference caches after one bounded audit page."""
@@ -279,7 +289,10 @@ class EventLedgerPayloadChunkIndex:
             exact_read = getattr(self._port, "read_file", None)
         if not callable(exact_read):
             raise EventLedgerPayloadIndexError("Git-data port has no exact-path file reader")
-        if tree_get_budget is not None:
+        effective_tree_budget = (
+            tree_get_budget if tree_get_budget is not None else self._tree_get_budget
+        )
+        if effective_tree_budget is not None:
             bounded_read = getattr(self._port, "read_file_streaming_with_budget", None)
         else:
             bounded_read = None
@@ -288,7 +301,7 @@ class EventLedgerPayloadChunkIndex:
                 bounded_read(
                     self.commit_sha,
                     descriptor_path,
-                    tree_get_budget=tree_get_budget,
+                    tree_get_budget=effective_tree_budget,
                 )
                 if callable(bounded_read)
                 else exact_read(self.commit_sha, descriptor_path)
