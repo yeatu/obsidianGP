@@ -36,6 +36,11 @@ from .audit_contract import (
     build_audit_report,
     validate_audit_report,
 )
+from .audit_resume_cursor import (
+    AuditResumeCursor,
+    AuditResumeCursorError,
+    build_audit_replay_plan,
+)
 from .facet_engine import (
     FacetValidationError,
     validate_assignment_review_transition,
@@ -1193,6 +1198,8 @@ class EventLedgerStreamAuditResult:
     audit_profile_sha256: str | None = None
     audit_report: dict[str, Any] | None = None
     inventory_items_scanned: int = 0
+    resume_phase: str | None = None
+    verified_phase_items: int | None = None
 
 
 class EventLedgerStreamAuditError(EventLedgerIndexError):
@@ -1486,9 +1493,11 @@ def audit_event_ledger_stream(
     scan_orphan_facet_assignment_references: bool = False,
     scan_catalogue_objects: bool = False,
     resume_cursor: str | None = None,
+    phase_resume_cursor: str | None = None,
     max_pages: int | None = None,
     max_work_pages: int | None = None,
     max_items_per_invocation: int = MAX_AUDIT_ITEMS_PER_INVOCATION,
+    max_phase_items_per_invocation: int | None = None,
 ) -> EventLedgerStreamAuditResult:
     """Audit every indexed event at one exact commit without materializing the ledger.
 
@@ -1564,6 +1573,7 @@ def audit_event_ledger_stream(
             max_pages=max_pages,
             max_work_pages=max_work_pages,
             max_items_per_invocation=max_items_per_invocation,
+            max_phase_items_per_invocation=max_phase_items_per_invocation,
             scan_orphan_event_records=scan_orphan_event_records,
             scan_orphan_payload_chunks=scan_orphan_payload_chunks,
             scan_orphan_taxonomy_snapshots=scan_orphan_taxonomy_snapshots,
