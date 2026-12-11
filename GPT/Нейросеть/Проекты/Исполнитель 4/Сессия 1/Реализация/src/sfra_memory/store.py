@@ -2238,3 +2238,36 @@ class MemoryStore:
             target_type="artifact",
             additional_objects=extra_objects,
         )
+
+    def append_record_v3(
+        self,
+        record: Mapping[str, Any],
+        *,
+        record_kind: str,
+        event_id: str,
+        actor_type: str,
+        actor_id: str,
+        created_at: str,
+        target_type: str,
+        additional_objects: Mapping[str, bytes] | None = None,
+    ) -> AppendResult:
+        """Append an interaction or artifact to the candidate EventLedger v3 atomically.
+
+        This explicit opt-in path is separate from the authoritative v1 Store
+        and candidate v2 writer. Populated v2 EventLedger roots are never
+        migrated or reinterpreted.
+        """
+        from .event_ledger_v3_store import append_record_v3
+
+        return append_record_v3(
+            self,
+            record,
+            record_kind=record_kind,
+            event_id=event_id,
+            actor_type=actor_type,
+            actor_id=actor_id,
+            created_at=created_at,
+            target_type=target_type,
+            additional_objects=additional_objects,
+        )
+
