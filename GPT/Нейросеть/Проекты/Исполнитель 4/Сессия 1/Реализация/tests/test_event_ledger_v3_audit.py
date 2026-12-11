@@ -729,6 +729,7 @@ def test_public_auditor_rejects_corrupt_v3_descriptor_before_chunk_bytes() -> No
             port,
             corrupt_commit,
             page_size=1,
+            scan_orphan_payload_chunks=True,
         )
 
     assert (corrupt_commit, descriptor_path) in reads
