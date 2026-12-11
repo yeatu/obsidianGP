@@ -315,7 +315,7 @@ def audit_catalogue_object_files(
                                     "object blob content size differs from its exact-commit tree entry"
                                 )
                             expected_git_sha = hashlib.sha1(
-                                f"blob {len(raw)}\\x00".encode("ascii") + raw
+                                f"blob {len(raw)}\x00".encode("ascii") + raw
                             ).hexdigest()
                             if expected_git_sha != blob_sha:
                                 raise CatalogueObjectAuditError(
