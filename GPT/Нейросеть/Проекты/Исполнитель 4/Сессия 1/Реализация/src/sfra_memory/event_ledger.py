@@ -3217,8 +3217,9 @@ def audit_event_ledger_stream(
                             > max_items_per_invocation
                         ):
                             raise EventLedgerStreamAuditError(
-                                "orphan taxonomy snapshot phase exceeds the global inventory "
-                                "budget and cannot make bounded Mode A replay progress"
+                                "orphan taxonomy snapshot phase cannot replay its saved prefix "
+                                "and process the full next forward batch within the global "
+                                "inventory budget"
                             )
                         phase_token = AuditResumeCursor.create(
                             audit_profile,
@@ -3380,8 +3381,9 @@ def audit_event_ledger_stream(
                             > max_items_per_invocation
                         ):
                             raise EventLedgerStreamAuditError(
-                                "orphan facet-assignment reference phase exceeds the global "
-                                "inventory budget and cannot make bounded Mode A replay progress"
+                                "orphan facet-assignment reference phase cannot replay its saved prefix "
+                                "and process the full next forward batch within the global "
+                                "inventory budget"
                             )
                         phase_token = AuditResumeCursor.create(
                             audit_profile,
@@ -3520,8 +3522,9 @@ def audit_event_ledger_stream(
                             # Reserve the entire next forward batch after the
                             # exact event/manifest prefix is replayed again.
                             raise EventLedgerStreamAuditError(
-                                "orphan event-record phase exceeds the global inventory "
-                                "budget and cannot make bounded Mode A replay progress"
+                                "orphan event-record phase cannot replay its saved prefix "
+                                "and process the full next forward batch within the global "
+                                "inventory budget"
                             )
                         phase_token = AuditResumeCursor.create(
                             audit_profile,

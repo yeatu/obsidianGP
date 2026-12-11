@@ -4589,6 +4589,81 @@ def test_taxonomy_inventory_profile_preflights_full_event_replay_before_director
     )
     assert port.path_scan_calls == []
 
+def test_taxonomy_inventory_cursor_reserves_full_next_batch_after_manifest_replay() -> None:
+    port, _root = make_empty_atomic_ledger_port()
+    initial, initial_digest = seed_candidate_taxonomy_catalogue(port)
+
+    # Two chunked events each consume one shared manifest-part item during
+    # EventLedger replay, before the taxonomy directory is enumerated.
+    for number in (1, 2):
+        record, chunk_path, chunk_bytes = interaction_chunk_record(number)
+        append_synthetic_payload_event(
+            port,
+            number=number,
+            record_kind="interaction_record",
+            payload_record=record,
+            chunk_path=chunk_path,
+            chunk_bytes=chunk_bytes,
+        )
+
+    created_at = "2026-12-10T10:00:00Z"
+    proposed = dict(initial)
+    proposed.update({
+        "version": 2,
+        "status": "review",
+        "created_at": created_at,
+        "parent_taxonomy": {
+            "taxonomy_id": "sfra.core",
+            "version": 1,
+            "sha256": initial_digest,
+        },
+        "description": "Synthetic review proposal after chunked manifest events.",
+    })
+    append_candidate_taxonomy_event(
+        port,
+        proposed,
+        event_id="taxonomy-proposal-after-chunks",
+        event_type="facet_taxonomy_proposed",
+        created_at=created_at,
+    )
+    activation_time = "2026-12-10T10:15:00Z"
+    activated = dict(proposed)
+    activated.update({
+        "status": "active",
+        "review": {
+            "reviewer": "yeatu",
+            "reviewed_at": activation_time,
+            "outcome": "approved",
+        },
+    })
+    append_candidate_taxonomy_event(
+        port,
+        activated,
+        event_id="taxonomy-activation-after-chunks",
+        event_type="facet_taxonomy_activated",
+        created_at=activation_time,
+        reviewer="yeatu",
+        reviewed_at=activation_time,
+    )
+
+    # Replay charges two manifest parts. The first two taxonomy files consume
+    # two more items, leaving one of five. A two-item next batch cannot fit:
+    # the next invocation must replay those same manifests and prefix again.
+    with pytest.raises(
+        EventLedgerStreamAuditError,
+        match="cannot replay its saved prefix and process the full next forward batch",
+    ):
+        audit_event_ledger_stream(
+            port,
+            port.head,
+            page_size=4,
+            max_pages=1,
+            max_work_pages=1,
+            scan_orphan_taxonomy_snapshots=True,
+            max_items_per_invocation=5,
+            max_phase_items_per_invocation=2,
+        )
+
 def test_taxonomy_inventory_completes_at_exact_phase_batch_boundary() -> None:
     port = make_valid_candidate_taxonomy_history()
     exact_commit = port.head
