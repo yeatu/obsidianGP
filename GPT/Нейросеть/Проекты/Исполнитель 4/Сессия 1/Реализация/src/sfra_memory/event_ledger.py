@@ -1176,6 +1176,8 @@ class EventLedgerStreamAuditResult:
     payload_chunks_verified: int = 0
     payload_chunk_file_count: int | None = None
     orphan_payload_chunk_file_count: int | None = None
+    payload_location_descriptor_file_count: int | None = None
+    orphan_payload_location_descriptor_count: int | None = None
     taxonomy_snapshots_verified: int = 0
     taxonomy_snapshot_file_count: int | None = None
     orphan_taxonomy_snapshot_count: int | None = None
@@ -1280,6 +1282,7 @@ def _verify_event_payload_chunks(
     read_file,
     payload_index: Any,
     tree_get_budget: _TreeGetBudget | None = None,
+    read_file_for_namespace=None,
 ) -> int:
     """Verify versioned chunk manifests against the exact v2/v3 payload map.
 
@@ -1352,7 +1355,11 @@ def _verify_event_payload_chunks(
             raise EventLedgerStreamAuditError(
                 "payload manifest path or scheme disagrees with its exact EventLedger location"
             )
-        chunk = read_file(commit_sha, location.path)
+        chunk = (
+            read_file_for_namespace(commit_sha, location.path, namespace)
+            if callable(read_file_for_namespace)
+            else read_file(commit_sha, location.path)
+        )
         if (
             not isinstance(chunk, bytes)
             or len(chunk) != part.byte_size
@@ -1672,25 +1679,60 @@ def audit_event_ledger_stream(
         commit_sha,
         root_bytes,
     )
-    # v3 descriptor resolution during manifest verification and later physical
-    # inventory shares one audit-wide request budget. Exact path reads through
-    # GitHubGitDataPort charge at the actual outbound Tree GET boundary.
+    # The v3 fourth-root and descriptor directory are one bounded phase.
+    # Its 263 ceiling accounts for the extra directory level and B+ page-node
+    # walks. Interactions and artifacts are independent physical namespaces;
+    # each keeps its own 262-GET limit across manifest reads and inventory.
     descriptor_tree_budget = (
         _TreeGetBudget(
-            MAX_V3_PAYLOAD_PATH_TREE_GETS,
-            purpose="v3 payload descriptor and physical inventory",
+            MAX_V3_PAYLOAD_DESCRIPTOR_TREE_GETS,
+            purpose="v3 payload-map nodes and location descriptor directory",
         )
         if payload_index.schema_version == 3
         else None
     )
+    chunk_tree_budgets = (
+        {
+            namespace: _TreeGetBudget(
+                MAX_PAYLOAD_CHUNK_NAMESPACE_TREE_GETS,
+                purpose=f"v3 {namespace} chunk exact-path and directory inventory",
+            )
+            for namespace in ("interactions", "artifacts")
+        }
+        if payload_index.schema_version == 3
+        else {}
+    )
+    if descriptor_tree_budget is not None:
+        try:
+            payload_index.set_tree_get_budget(descriptor_tree_budget)
+        except Exception as exc:
+            raise EventLedgerStreamAuditError(
+                f"v3 payload B+ node Tree GET budget could not be installed: {exc}"
+            ) from exc
+
     bounded_exact_read = getattr(port, "read_file_streaming_with_budget", None)
 
     def read_payload_file(pinned_commit: str, path: str) -> bytes | None:
+        # Descriptor/map reads use the dedicated descriptor-tree ceiling.
         if descriptor_tree_budget is not None and callable(bounded_exact_read):
             return bounded_exact_read(
                 pinned_commit,
                 path,
                 tree_get_budget=descriptor_tree_budget,
+            )
+        return read_exact_file(pinned_commit, path)
+
+    def read_payload_chunk_file(
+        pinned_commit: str,
+        path: str,
+        namespace: str,
+    ) -> bytes | None:
+        budget = chunk_tree_budgets.get(namespace)
+        if budget is not None and callable(bounded_exact_read):
+            return bounded_exact_read(
+                pinned_commit,
+                path,
+                tree_get_budget=budget,
             )
         return read_exact_file(pinned_commit, path)
 
@@ -1775,6 +1817,51 @@ def audit_event_ledger_stream(
             raise EventLedgerStreamAuditError(
                 "audit work budget cannot replay the saved prefix and verify one new page"
             )
+
+    inventory_items_scanned = 0
+
+    def consume_inventory_item(phase: str) -> None:
+        nonlocal inventory_items_scanned
+        if inventory_items_scanned >= max_items_per_invocation:
+            raise EventLedgerStreamAuditError(
+                "event-ledger inventory item budget "
+                f"{max_items_per_invocation} exceeded during {phase}"
+            )
+        inventory_items_scanned += 1
+
+    descriptor_inventory = None
+    descriptor_inventory_summary = None
+    if scan_orphan_payload_chunks and payload_index.schema_version == 3:
+        try:
+            from .payload_location_object_audit import (
+                PayloadLocationObjectAuditError,
+                audit_payload_location_descriptor_objects,
+            )
+
+            descriptor_inventory = audit_payload_location_descriptor_objects(
+                port,
+                commit_sha,
+                payload_index,
+                tree_get_budget=descriptor_tree_budget,
+                consume_inventory_item=consume_inventory_item,
+            )
+            descriptor_inventory_summary = descriptor_inventory.summary
+            payload_index.set_location_resolver(descriptor_inventory.resolve)
+        except Exception as exc:
+            if descriptor_inventory is not None:
+                descriptor_inventory.close()
+            raise EventLedgerStreamAuditError(
+                f"v3 payload location descriptor inventory failed: {exc}"
+            ) from exc
+
+    payload_location_descriptor_file_count = (
+        None if descriptor_inventory_summary is None
+        else descriptor_inventory_summary.descriptor_file_count
+    )
+    orphan_payload_location_descriptor_count = (
+        None if descriptor_inventory_summary is None
+        else descriptor_inventory_summary.orphan_descriptor_count
+    )
 
     lineage: FacetAssignmentLineageIndex | None = None
     lineage_head: dict[str, Any] | None = None
@@ -2419,6 +2506,7 @@ def audit_event_ledger_stream(
                     read_file=read_payload_file,
                     payload_index=payload_index,
                     tree_get_budget=descriptor_tree_budget,
+                    read_file_for_namespace=read_payload_chunk_file,
                 )
 
                 if record_kind == "computation_artifact":
@@ -2890,17 +2978,6 @@ def audit_event_ledger_stream(
                 "catalogue taxonomy pointer does not match the final taxonomy event state"
             )
 
-    inventory_items_scanned = 0
-
-    def consume_inventory_item(phase: str) -> None:
-        nonlocal inventory_items_scanned
-        if inventory_items_scanned >= max_items_per_invocation:
-            raise EventLedgerStreamAuditError(
-                "event-ledger inventory item budget "
-                f"{max_items_per_invocation} exceeded during {phase}"
-            )
-        inventory_items_scanned += 1
-
     taxonomy_snapshot_file_count: int | None = None
     orphan_taxonomy_snapshot_count: int | None = None
     if scan_orphan_taxonomy_snapshots:
@@ -3091,15 +3168,16 @@ def audit_event_ledger_stream(
                     "iter_file_entries_with_budget",
                     None,
                 )
+                namespace_tree_budget = chunk_tree_budgets.get(namespace)
                 if (
                     use_blob_entries
-                    and descriptor_tree_budget is not None
+                    and namespace_tree_budget is not None
                     and callable(iter_file_entries_with_budget)
                 ):
                     inventory = iter_file_entries_with_budget(
                         commit_sha,
                         prefix,
-                        tree_get_budget=descriptor_tree_budget,
+                        tree_get_budget=namespace_tree_budget,
                     )
                 elif use_blob_entries:
                     inventory = iter_file_entries(commit_sha, prefix)
@@ -3196,7 +3274,7 @@ def audit_event_ledger_stream(
                         chunk = (
                             read_blob_entry(entry)
                             if use_blob_entries
-                            else read_exact_file(commit_sha, path)
+                            else read_payload_chunk_file(commit_sha, path, namespace)
                         )
                         if (
                             not isinstance(chunk, bytes)
@@ -3226,6 +3304,10 @@ def audit_event_ledger_stream(
             raise EventLedgerStreamAuditError(
                 "payload chunk directory counts do not match the payload chunk reference index"
             )
+        if descriptor_inventory is not None:
+            payload_index.set_location_resolver(None)
+            descriptor_inventory.close()
+            descriptor_inventory = None
 
     try:
         entity_registry_summary = entity_registry_audit.validate()
@@ -3292,6 +3374,8 @@ def audit_event_ledger_stream(
         phase_counts["orphan_payload_chunks"] = {
             "file_count": payload_chunk_file_count or 0,
             "orphan_count": orphan_payload_chunk_file_count or 0,
+            "descriptor_object_file_count": payload_location_descriptor_file_count or 0,
+            "descriptor_object_orphan_count": orphan_payload_location_descriptor_count or 0,
         }
     if scan_orphan_taxonomy_snapshots:
         phase_counts["orphan_taxonomy_snapshots"] = {
@@ -3345,6 +3429,8 @@ def audit_event_ledger_stream(
         payload_chunks_verified=payload_chunks_verified,
         payload_chunk_file_count=payload_chunk_file_count,
         orphan_payload_chunk_file_count=orphan_payload_chunk_file_count,
+        payload_location_descriptor_file_count=payload_location_descriptor_file_count,
+        orphan_payload_location_descriptor_count=orphan_payload_location_descriptor_count,
         taxonomy_snapshots_verified=taxonomy_snapshots_verified,
         taxonomy_snapshot_file_count=taxonomy_snapshot_file_count,
         orphan_taxonomy_snapshot_count=orphan_taxonomy_snapshot_count,
