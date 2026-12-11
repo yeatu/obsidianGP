@@ -762,6 +762,8 @@ class GatewayService:
         self.secondary_backoff_base_seconds = secondary_backoff_base_seconds
         self.secondary_backoff_cap_seconds = secondary_backoff_cap_seconds
         self.random_source = random_source
+        if ttl_policy is not None and not isinstance(ttl_policy, Mapping):
+            raise ValueError("ttl_policy must be a mapping of resource names to finite positive TTLs")
         try:
             self.ttl_policy = dict(ttl_policy or {
                 "repository": 15.0,
