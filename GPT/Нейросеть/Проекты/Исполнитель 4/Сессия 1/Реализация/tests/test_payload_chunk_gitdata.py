@@ -465,6 +465,51 @@ def test_payload_namespace_tree_budget_counts_retry_attempts_and_ignores_warm_ca
         for method, route, _query in fake.calls
     ) == 2
 
+def test_shared_audit_budget_does_not_remove_per_namespace_262_get_ceiling(monkeypatch) -> None:
+    files: dict[str, bytes] = {}
+    for shard in range(256):
+        digest = "sha256:" + f"{shard:02x}" + "1" * 62
+        path = payload_chunk_path("interactions", digest, SHA256_PREFIX_2_V1)
+        files[path] = b"synthetic chunk"
+
+    # This extra non-canonical shard makes the directory walk require one
+    # more Tree GET than the fixed 256-way layout permits.
+    files["memory/v1/interactions/chunks/sha256/zz/unexpected.bin"] = b"unexpected"
+
+    fake = ShardedChunkGitHub(files)
+    monkeypatch.setattr("sfra_memory.github_gitdata.urlopen", fake.urlopen)
+    port = GitHubGitDataPort(
+        REPOSITORY,
+        "synthetic-token",
+        api_url="https://api.github.com",
+        timeout=1.0,
+    )
+    invocation_budget = GitTreeRequestBudget(
+        4096,
+        purpose="synthetic whole-audit budget",
+    )
+
+    with pytest.raises(
+        GitDataError,
+        match="interactions payload chunk namespace inventory exceeded its 262-request",
+    ):
+        list(
+            port.iter_file_entries(
+                COMMIT_SHA,
+                "memory/v1/interactions/chunks/",
+                tree_get_budget=invocation_budget,
+            )
+        )
+
+    tree_gets = [
+        call
+        for call in fake.calls
+        if call[0] == "GET" and "/git/trees/" in call[1]
+    ]
+    assert len(tree_gets) == MAX_PAYLOAD_CHUNK_NAMESPACE_TREE_GETS
+    assert invocation_budget.used == MAX_PAYLOAD_CHUNK_NAMESPACE_TREE_GETS
+
+
 def test_budgeted_exact_path_read_counts_tree_gets_separately_from_blob_get(monkeypatch) -> None:
     path = "memory/v1/ledger/v3/payload-chunk-locations/sha256/ab/" + "1" * 62 + ".json"
     payload = b"synthetic descriptor bytes"
