@@ -3291,22 +3291,6 @@ def audit_event_ledger_stream(
     payload_chunk_file_count: int | None = None
     orphan_payload_chunk_file_count: int | None = None
     if scan_orphan_payload_chunks:
-        iter_file_entries = getattr(port, "iter_file_entries", None)
-        read_blob_entry = getattr(port, "read_blob_entry", None)
-        has_file_entries = callable(iter_file_entries)
-        has_blob_reader = callable(read_blob_entry)
-        if has_file_entries != has_blob_reader:
-            raise EventLedgerStreamAuditError(
-                "payload chunk exact-commit blob capability must expose "
-                "iter_file_entries() and read_blob_entry() together"
-            )
-        use_blob_entries = has_file_entries and has_blob_reader
-        iter_paths = getattr(port, "iter_paths", None)
-        if not use_blob_entries and not callable(iter_paths):
-            raise EventLedgerStreamAuditError(
-                "orphan payload-chunk scan requires exact-commit iter_file_entries()/read_blob_entry() "
-                "or iter_paths() support"
-            )
         payload_chunk_file_count = 0
         orphan_payload_chunk_file_count = 0
         indexed_payload_chunk_file_count = 0
@@ -3317,12 +3301,16 @@ def audit_event_ledger_stream(
                 # retaining a corpus-sized set of paths or digests.
                 shard_counts = [0] * 256
                 inventory = (
-                    iter_file_entries(commit_sha, prefix)
-                    if use_blob_entries
-                    else iter_paths(commit_sha, prefix)
+                    inventory_iter_file_entries(
+                        commit_sha,
+                        prefix,
+                        tree_get_budget=inventory_tree_get_budget,
+                    )
+                    if inventory_blob_entries
+                    else inventory_iter_paths(commit_sha, prefix)
                 )
                 for item in inventory:
-                    if use_blob_entries:
+                    if inventory_blob_entries:
                         entry = item
                         path = getattr(entry, "path", None)
                         if (
@@ -3345,7 +3333,7 @@ def audit_event_ledger_stream(
                         path = item
                         declared_size = None
                     try:
-                        digest, _path_scheme, shard_index = parse_payload_chunk_inventory_path(
+                        digest, path_scheme, shard_index = parse_payload_chunk_inventory_path(
                             path,
                             namespace=namespace,
                         )
@@ -3364,63 +3352,64 @@ def audit_event_ledger_stream(
 
                     consume_inventory_item("payload chunks")
                     payload_chunk_file_count += 1
-                    chunk = (
-                        read_blob_entry(entry)
-                        if use_blob_entries
-                        else read_exact_file(commit_sha, path)
-                    )
-                    if (
-                        not isinstance(chunk, bytes)
-                        or not 1 <= len(chunk) <= MAX_EVENT_PAYLOAD_CHUNK_BYTES
-                        or (
-                            use_blob_entries
-                            and declared_size is not None
-                            and len(chunk) != declared_size
-                        )
-                        or content_digest(chunk) != digest
-                    ):
-                        raise EventLedgerStreamAuditError(
-                            "payload chunk file is missing, oversized or corrupt"
-                        )
+
+                    # Resolve membership and physical location before hydrating chunk
+                    # bytes. Unindexed duplicates and path/scheme mismatches are
+                    # counted as orphans but never fetched.
+                    indexed_location = False
                     if payload_index.schema_version == 3:
-                        # A v3 physical file is indexed only when its exact
-                        # descriptor binds this namespace, digest, path and scheme.
-                        # resolve() validates descriptor bytes/hash/key at commit_sha.
                         try:
                             location = payload_index.resolve(namespace, digest)
                         except ValueError as exc:
                             raise EventLedgerStreamAuditError(
                                 f"payload chunk location descriptor is invalid: {exc}"
                             ) from exc
-                        if (
-                            location is None
-                            or location.schema_version != 3
-                            or location.namespace != namespace
-                            or location.sha256 != digest
-                            or location.location_descriptor_sha256 is None
-                            or location.path != path
-                            or location.path_scheme != _path_scheme
-                        ):
-                            orphan_payload_chunk_file_count += 1
-                        else:
-                            indexed_payload_chunk_file_count += 1
+                        indexed_location = (
+                            location is not None
+                            and location.schema_version == 3
+                            and location.namespace == namespace
+                            and location.sha256 == digest
+                            and location.location_descriptor_sha256 is not None
+                            and location.path == path
+                            and location.path_scheme == path_scheme
+                        )
                     else:
-                        # A v2 digest-only root has no path-scheme/location
-                        # value and therefore certifies only the legacy flat
-                        # location. A v2 digest hit never certifies a shard.
+                        indexed_location = (
+                            path_scheme == FLAT_SHA256_V1
+                            and pair.payload_chunks.get(payload_chunk_key(namespace, digest)) == digest
+                        )
+
+                    if not indexed_location:
+                        orphan_payload_chunk_file_count += 1
+                    else:
+                        chunk = (
+                            inventory_read_blob_entry(entry)
+                            if inventory_blob_entries
+                            else read_exact_file(commit_sha, path)
+                        )
                         if (
-                            _path_scheme != FLAT_SHA256_V1
-                            or pair.payload_chunks.get(payload_chunk_key(namespace, digest)) != digest
+                            not isinstance(chunk, bytes)
+                            or not 1 <= len(chunk) <= MAX_EVENT_PAYLOAD_CHUNK_BYTES
+                            or (
+                                inventory_blob_entries
+                                and declared_size is not None
+                                and len(chunk) != declared_size
+                            )
+                            or content_digest(chunk) != digest
                         ):
-                            orphan_payload_chunk_file_count += 1
-                        else:
-                            indexed_payload_chunk_file_count += 1
+                            raise EventLedgerStreamAuditError(
+                                "payload chunk file is missing, oversized or corrupt"
+                            )
+                        indexed_payload_chunk_file_count += 1
+
                     if payload_chunk_file_count % page_size == 0:
                         clear_audit_index_caches()
         except EventLedgerStreamAuditError:
             raise
         except Exception as exc:
-            raise EventLedgerStreamAuditError("streaming payload-chunk path enumeration failed") from exc
+            raise EventLedgerStreamAuditError(
+                "streaming payload-chunk path enumeration failed"
+            ) from exc
 
         if orphan_payload_chunk_file_count:
             raise EventLedgerStreamAuditError(
