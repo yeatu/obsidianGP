@@ -185,7 +185,7 @@ def test_v3_inventory_rejects_an_unreferenced_descriptor_object():
 
 
 def test_v3_inventory_rejects_an_unindexed_orphan_chunk_file():
-    port, index, _entries, _chunks = _inventory_fixture()
+    port, index, _entries, _chunks, _root_bytes = _inventory_fixture()
     orphan_chunk = b"unindexed synthetic v3 chunk only"
     orphan_digest = content_digest(orphan_chunk)
     orphan_path = payload_chunk_path(
