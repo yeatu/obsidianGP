@@ -5813,14 +5813,18 @@ def test_network_event_ledger_exact_reads_and_all_index_roots_share_invocation_t
 
 def test_chunked_interaction_transcript_stream_accepts_arbitrary_utf8_boundaries() -> None:
     entries = [
-        {"content": "Привет, мир", "entry_id": "entry-1"},
+        {
+            "content": 'Привет, мир { [ ] } and "quoted"',
+            "entry_id": "entry-1",
+            "nested": {"items": [{"ok": True}]},
+        },
         {"entry_id": "entry-2", "content": "emoji: 🙂"},
     ]
     raw = canonical_json_bytes(entries)
     verifier = event_ledger_module._CanonicalJsonObjectArrayStream()
 
     # Splitting every byte forces multibyte UTF-8 sequences and JSON tokens
-    # across feed boundaries without allowing the verifier to join the payload.
+    # across feed boundaries, including quoted structural characters.
     for byte in raw:
         verifier.feed(bytes([byte]))
     verifier.finish()
@@ -5831,6 +5835,57 @@ def test_chunked_interaction_transcript_stream_accepts_empty_array() -> None:
     verifier.feed(b"[")
     verifier.feed(b"]")
     verifier.finish()
+
+
+def test_chunked_interaction_transcript_stream_retains_only_one_incomplete_entry() -> None:
+    entries = [
+        {
+            "content": f"transcript fragment {index:05d}",
+            "entry_id": f"entry-{index:05d}",
+        }
+        for index in range(300)
+    ]
+    raw = canonical_json_bytes(entries)
+    verifier = event_ledger_module._CanonicalJsonObjectArrayStream()
+    max_buffer_bytes = 0
+
+    for offset in range(0, len(raw), 17):
+        verifier.feed(raw[offset:offset + 17])
+        max_buffer_bytes = max(max_buffer_bytes, len(verifier._item_buffer))
+    verifier.finish()
+
+    assert len(raw) > max_buffer_bytes * 20
+    assert not verifier._item_buffer
+
+
+def test_chunked_interaction_transcript_stream_parses_fragmented_entry_once(monkeypatch) -> None:
+    original_decoder = event_ledger_module.json.JSONDecoder
+    decoder_input_sizes: list[int] = []
+
+    class CountingJSONDecoder:
+        def __init__(self) -> None:
+            self._delegate = original_decoder()
+
+        def raw_decode(self, value: str, idx: int = 0):
+            decoder_input_sizes.append(len(value.encode("utf-8")))
+            return self._delegate.raw_decode(value, idx)
+
+    monkeypatch.setattr(event_ledger_module.json, "JSONDecoder", CountingJSONDecoder)
+    entry = {
+        "content": "x" * (128 * 1024),
+        "entry_id": "large-fragmented-entry",
+    }
+    entry_bytes = canonical_json_bytes(entry)
+    raw = b"[" + entry_bytes + b"]"
+    verifier = event_ledger_module._CanonicalJsonObjectArrayStream()
+
+    for offset in range(0, len(raw), 64):
+        verifier.feed(raw[offset:offset + 64])
+    verifier.finish()
+
+    # The JSON decoder sees the complete object exactly once instead of
+    # every growing prefix as successive manifest chunks arrive.
+    assert decoder_input_sizes == [len(entry_bytes)]
 
 
 @pytest.mark.parametrize(
@@ -5845,6 +5900,7 @@ def test_chunked_interaction_transcript_stream_accepts_empty_array() -> None:
         b'[{"a":1}] trailing',    # trailing bytes after the array
         b'[{"a":1}',               # unterminated array
         b'[{"a":"unterminated}]', # unterminated JSON string/object
+        b'[{"content":"\\ud800"}]', # unpaired Unicode surrogate
     ],
 )
 def test_chunked_interaction_transcript_stream_rejects_noncanonical_json(raw: bytes) -> None:
@@ -5860,4 +5916,3 @@ def test_chunked_interaction_transcript_stream_rejects_invalid_utf8() -> None:
     with pytest.raises(EventLedgerStreamAuditError):
         verifier.feed(b'[{"content":"\xff"}]')
         verifier.finish()
-
