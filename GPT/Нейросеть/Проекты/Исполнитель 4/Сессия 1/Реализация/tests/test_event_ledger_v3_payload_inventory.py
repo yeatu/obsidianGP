@@ -169,8 +169,14 @@ def test_v3_inventory_reconciles_map_descriptors_and_flat_sharded_chunk_files():
     assert all(commit == COMMIT_SHA for commit, _path in port.read_calls)
     assert result.tree_get_attempts == 3
     assert len(port.tree_budgets) == 3
-    assert port.tree_budgets[0] is port.tree_budgets[1] is port.tree_budgets[2]
-    assert port.tree_budgets[0].used == 3
+    descriptor_budget, interaction_budget, artifact_budget = port.tree_budgets
+    invocation_budget = descriptor_budget.parent
+    assert interaction_budget.parent is invocation_budget
+    assert artifact_budget.parent is invocation_budget
+    assert descriptor_budget.limit == 263
+    assert interaction_budget.limit == artifact_budget.limit == 262
+    assert descriptor_budget.used == interaction_budget.used == artifact_budget.used == 1
+    assert invocation_budget.used == result.tree_get_attempts == 3
     assert index._payload_chunks.nodes == {}
     assert index._payload_chunks.refs == {}
 
@@ -375,6 +381,7 @@ def test_v3_inventory_rejects_an_incomplete_blob_entry_capability():
 
 def test_v3_inventory_uses_one_aggregate_tree_get_budget_across_all_prefixes():
     port, index, _entries, chunks, _root_bytes = _inventory_fixture()
+    budget = GitTreeRequestBudget(2, purpose="synthetic shared prefix budget")
 
     with pytest.raises(
         EventLedgerV3PayloadInventoryError,
@@ -384,6 +391,7 @@ def test_v3_inventory_uses_one_aggregate_tree_get_budget_across_all_prefixes():
             port,
             COMMIT_SHA,
             index,
+            tree_get_budget=budget,
             max_tree_gets=2,
         )
 
