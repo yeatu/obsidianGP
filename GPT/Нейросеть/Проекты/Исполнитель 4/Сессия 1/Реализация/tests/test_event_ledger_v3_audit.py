@@ -1780,3 +1780,121 @@ def test_public_v3_payload_inventory_preflights_reused_manifest_parts_against_un
     }
     assert expected_prefixes.issubset(set(directory_walks))
     assert set(directory_walks).issubset(expected_prefixes)
+
+def def test_public_catalogue_object_inventory_preflights_replay_plus_full_indexed_count(monkeypatch: pytest.MonkeyPatch) -> None:
+    from sfra_memory.event_ledger import audit_event_ledger_stream
+
+    port, record, _chunks, appended = _append_public_v3_chunked_interaction()
+    manifest_part_count = len(record["transcript_payload"]["parts"])
+    indexed_object_count = 2
+    exact_inventory_size = manifest_part_count + indexed_object_count
+    physical_scans: list[tuple[str, int]] = []
+    preflight_counts: list[int] = []
+    phase_invocations: list[tuple[int, int]] = []
+    family_counts = (
+        ("knowledge_records", 1),
+        ("interaction_records", 1),
+        ("facet_assignments", 0),
+        ("computation_artifacts", 0),
+    )
+
+    def fake_catalogue_object_audit(
+        port_arg,
+        commit_sha: str,
+        *,
+        consume_inventory_item,
+        preflight_total_items,
+        phase_position: int = 0,
+        max_phase_items_per_invocation: int | None = None,
+        reserve_next_batch=None,
+        **_kwargs,
+    ):
+        # The public Auditor passes the exact catalogue-root count to this
+        # callback before opening the physical object directory.
+        preflight_counts.append(indexed_object_count)
+        preflight_total_items(indexed_object_count)
+        physical_scans.append((commit_sha, phase_position))
+        assert max_phase_items_per_invocation == 1
+        remaining = indexed_object_count - phase_position
+        batch_count = min(max_phase_items_per_invocation, remaining)
+
+        # Simulate exact-prefix replay plus the new bounded suffix. The public
+        # Auditor's inventory counter already contains every replayed manifest
+        # part when this helper is entered.
+        for _ in range(phase_position + batch_count):
+            consume_inventory_item("catalogue objects")
+        next_position = phase_position + batch_count
+        complete = next_position == indexed_object_count
+        if not complete:
+            assert callable(reserve_next_batch)
+            reserve_next_batch(batch_count)
+        phase_invocations.append((phase_position, batch_count))
+        return SimpleNamespace(
+            commit_sha=commit_sha,
+            family_counts=family_counts,
+            object_file_count=next_position,
+            object_total_bytes=0,
+            complete=complete,
+            next_position=None if complete else next_position,
+        )
+
+    monkeypatch.setattr(
+        event_ledger_module,
+        "audit_catalogue_object_files",
+        fake_catalogue_object_audit,
+    )
+
+    common = {
+        "page_size": 1,
+        "max_pages": 1,
+        "max_work_pages": 1,
+        "scan_catalogue_objects": True,
+        "max_phase_items_per_invocation": 1,
+    }
+
+    # The first unsupported profile is one item below M+N. Replay still
+    # consumes M manifest-part occurrences, but the object directory is not
+    # opened and no resumable cursor can be returned.
+    with pytest.raises(
+        EventLedgerStreamAuditError,
+        match="catalogue object inventory cannot complete under the shared item budget",
+    ):
+        audit_event_ledger_stream(
+            port,
+            appended.commit_sha,
+            max_items_per_invocation=exact_inventory_size - 1,
+            **common,
+        )
+    assert preflight_counts == [indexed_object_count]
+    assert physical_scans == []
+    assert phase_invocations == []
+
+    # At the exact M+N boundary, the full two-object catalogue inventory
+    # completes across two invocations. The second invocation replays M again
+    # and charges the saved one-object prefix before the final object.
+    first = audit_event_ledger_stream(
+        port,
+        appended.commit_sha,
+        max_items_per_invocation=exact_inventory_size,
+        **common,
+    )
+    assert first.complete is False
+    assert first.resume_phase == "catalogue_objects"
+    assert first.next_cursor is not None
+
+    result = audit_event_ledger_stream(
+        port,
+        appended.commit_sha,
+        phase_resume_cursor=first.next_cursor,
+        max_items_per_invocation=exact_inventory_size,
+        **common,
+    )
+    assert result.complete is True
+    assert result.next_cursor is None
+    assert result.resume_phase is None
+    assert result.catalogue_object_files_verified == indexed_object_count
+    assert result.catalogue_object_family_counts == family_counts
+    assert preflight_counts == [indexed_object_count] * 3
+    assert phase_invocations == [(0, 1), (0, 1), (1, 1)]
+    assert len(physical_scans) == 2
+
