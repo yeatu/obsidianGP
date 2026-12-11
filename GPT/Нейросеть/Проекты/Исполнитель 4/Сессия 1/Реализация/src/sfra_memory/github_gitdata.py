@@ -29,11 +29,14 @@ MAX_PENDING_TREE_NODES = 8_192
 # A canonical payload namespace has four ancestor trees, the chunks tree,
 # the sha256 directory and at most 256 two-hex shard trees.
 MAX_PAYLOAD_CHUNK_NAMESPACE_TREE_GETS = 262
-# One shared v3 payload path budget covers five bounded directory walks:
-# descriptor objects, interaction manifest parts, artifact manifest parts,
-# interaction physical inventory, and artifact physical inventory.
-# Each walk is capped at the existing 262-attempt namespace ceiling.
-MAX_V3_PAYLOAD_PATH_TREE_GETS = 5 * MAX_PAYLOAD_CHUNK_NAMESPACE_TREE_GETS
+# The descriptor-object directory has six ancestor trees, one sha256
+# directory tree, and up to 256 two-hex shard trees: 263 GET attempts cold.
+# The other four v3 payload path walks each retain the 262 namespace ceiling.
+MAX_PAYLOAD_LOCATION_DESCRIPTOR_TREE_GETS = 7 + 256
+MAX_V3_PAYLOAD_PATH_TREE_GETS = (
+    MAX_PAYLOAD_LOCATION_DESCRIPTOR_TREE_GETS
+    + 4 * MAX_PAYLOAD_CHUNK_NAMESPACE_TREE_GETS
+)
 # B+ payload-map point lookups use a separate explicit budget. They are not
 # part of the five payload path walks above and can repeat after page-cache clears.
 MAX_V3_PAYLOAD_MAP_NODE_TREE_GETS = 1_000_000
