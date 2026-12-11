@@ -605,6 +605,57 @@ def test_decode_rejects_deeply_nested_json_within_size_limit() -> None:
         )
 
 
+def test_later_phase_cursor_requires_full_event_replay_to_fit_forward_page_cap() -> None:
+    snapshot = make_snapshot()
+    too_small = AuditProfile(
+        required_phases=("events", "index_reconciliation", "orphan_event_records"),
+        page_size=10,
+        max_items_per_invocation=100,
+        max_event_pages_per_invocation=2,
+    )
+
+    # Twenty-five events require three full prerequisite pages before a
+    # later inventory phase can begin. A smaller forward-page cap makes that
+    # phase cursor impossible to execute under the immutable profile.
+    with pytest.raises(
+        AuditResumeCursorError,
+        match="max_event_pages_per_invocation",
+    ):
+        AuditResumeCursor.create(
+            too_small,
+            snapshot,
+            event_count=25,
+            phase="orphan_event_records",
+            phase_position=0,
+        )
+
+    exact_boundary = AuditProfile(
+        required_phases=("events", "index_reconciliation", "orphan_event_records"),
+        page_size=10,
+        max_items_per_invocation=100,
+        max_event_pages_per_invocation=3,
+    )
+    later_cursor = AuditResumeCursor.create(
+        exact_boundary,
+        snapshot,
+        event_count=25,
+        phase="orphan_event_records",
+        phase_position=0,
+    )
+    assert later_cursor.phase == "orphan_event_records"
+
+    # For an events-phase cursor, max_event_pages_per_invocation limits only
+    # new pages after its replayed prefix; it must not reject the prefix itself.
+    event_cursor = AuditResumeCursor.create(
+        too_small,
+        snapshot,
+        event_count=25,
+        phase="events",
+        phase_position=20,
+    )
+    assert event_cursor.phase_position == 20
+
+
 def test_cursor_has_no_paths_semantic_state_or_authentication_material() -> None:
     profile = profile_with("orphan_payload_chunks")
     cursor = AuditResumeCursor.create(
