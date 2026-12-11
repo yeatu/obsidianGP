@@ -207,8 +207,6 @@ class MemoryStore:
         self,
         head: str,
         event_pair: EventLedgerIndexPair,
-        *,
-        incoming_record_kind: str,
     ) -> FacetAssignmentLineageIndex | None:
         """Open the exact-commit companion sidecar or bootstrap it for the first assignment."""
         raw_head = self._read_exact_candidate_file(
@@ -216,8 +214,10 @@ class MemoryStore:
             FACET_ASSIGNMENT_LINEAGE_HEAD_PATH,
         )
         if raw_head is None:
-            if incoming_record_kind != "facet_assignment":
-                return None
+            # The sidecar must be present for every candidate v2 commit after
+            # the first append. Bootstrap an empty sidecar on the first write,
+            # and fail closed if an older event history already contains
+            # assignments whose lineage sidecar is absent.
             if self._candidate_event_history_has_facet_assignments(head, event_pair):
                 raise MemoryStoreError(
                     "candidate assignment history exists without its required lineage sidecar"
@@ -1629,19 +1629,31 @@ class MemoryStore:
                     or type(event_ledger_head.get("schema_version")) is not int
                     or event_ledger_head.get("schema_version") != 2
                     or type(event_count) is not int
-                    or event_count < 1
+                    or event_count < 0
                     or type(event_sequence) is not int
                     or event_sequence != event_count
                     or event_sequence != sequence_now
-                    or not isinstance(event_ledger_head.get("event_id_key"), str)
-                    or not re.fullmatch(r"^sha256:[0-9a-f]{64}$", event_ledger_head["event_id_key"])
-                    or not isinstance(event_sha, str)
-                    or not re.fullmatch(r"^sha256:[0-9a-f]{64}$", event_sha)
                     or (
-                        previous_event_sha is not None
+                        event_count == 0
+                        and any(
+                            event_ledger_head.get(field) is not None
+                            for field in ("event_id_key", "event_sha256", "previous_event_sha256")
+                        )
+                    )
+                    or (
+                        event_count > 0
                         and (
-                            not isinstance(previous_event_sha, str)
-                            or not re.fullmatch(r"^sha256:[0-9a-f]{64}$", previous_event_sha)
+                            not isinstance(event_ledger_head.get("event_id_key"), str)
+                            or not re.fullmatch(r"^sha256:[0-9a-f]{64}$", event_ledger_head["event_id_key"])
+                            or not isinstance(event_sha, str)
+                            or not re.fullmatch(r"^sha256:[0-9a-f]{64}$", event_sha)
+                            or (
+                                previous_event_sha is not None
+                                and (
+                                    not isinstance(previous_event_sha, str)
+                                    or not re.fullmatch(r"^sha256:[0-9a-f]{64}$", previous_event_sha)
+                                )
+                            )
                         )
                     )
                     or not isinstance(root_sha, str)
@@ -1657,31 +1669,35 @@ class MemoryStore:
                     event_pair = EventLedgerIndexPair.from_root_descriptor(self.port, head, root_bytes)
                     if event_pair.event_count != event_count:
                         raise MemoryStoreError("v2 event-ledger root count disagrees with HEAD")
-                    tail_event_bytes = read_exact(head, event_record_path(event_sha))
-                    if (
-                        not isinstance(tail_event_bytes, bytes)
-                        or content_digest(tail_event_bytes) != event_sha
-                    ):
-                        raise MemoryStoreError("current event ledger references a missing or corrupt tail event")
-                    tail_event = self._json_object(tail_event_bytes, "v2 event-ledger tail event")
-                    tail_event_id = tail_event.get("event_id")
-                    if (
-                        canonical_json_bytes(tail_event) != tail_event_bytes
-                        or tail_event.get("format") != "sfra.memory.event.v1"
-                        or type(tail_event.get("schema_version")) is not int
-                        or tail_event.get("schema_version") != 1
-                        or type(tail_event.get("sequence")) is not int
-                        or tail_event.get("sequence") != event_count
-                        or not isinstance(tail_event_id, str)
-                        or event_id_key(tail_event_id) != event_ledger_head["event_id_key"]
-                        or tail_event.get("previous_event_sha256") != previous_event_sha
-                    ):
-                        raise MemoryStoreError("v2 event-ledger tail event does not match HEAD")
-                    event_pair.verify_event(tail_event_id, event_sha, event_count)
+                    if event_count == 0:
+                        if catalogue_event_head is not None:
+                            raise MemoryStoreError("empty v2 event ledger has non-empty catalogue event metadata")
+                    else:
+                        tail_event_bytes = read_exact(head, event_record_path(event_sha))
+                        if (
+                            not isinstance(tail_event_bytes, bytes)
+                            or content_digest(tail_event_bytes) != event_sha
+                        ):
+                            raise MemoryStoreError("current event ledger references a missing or corrupt tail event")
+                        tail_event = self._json_object(tail_event_bytes, "v2 event-ledger tail event")
+                        tail_event_id = tail_event.get("event_id")
+                        if (
+                            canonical_json_bytes(tail_event) != tail_event_bytes
+                            or tail_event.get("format") != "sfra.memory.event.v1"
+                            or type(tail_event.get("schema_version")) is not int
+                            or tail_event.get("schema_version") != 1
+                            or type(tail_event.get("sequence")) is not int
+                            or tail_event.get("sequence") != event_count
+                            or not isinstance(tail_event_id, str)
+                            or event_id_key(tail_event_id) != event_ledger_head["event_id_key"]
+                            or tail_event.get("previous_event_sha256") != previous_event_sha
+                        ):
+                            raise MemoryStoreError("v2 event-ledger tail event does not match HEAD")
+                        event_pair.verify_event(tail_event_id, event_sha, event_count)
                 except EventLedgerIndexError as exc:
                     raise MemoryStoreError(f"v2 event-ledger validation failed: {exc}") from None
 
-                if (
+                if event_count > 0 and (
                     not isinstance(catalogue_event_head, Mapping)
                     or set(catalogue_event_head) != {"event_id", "event_sha256", "sequence"}
                     or catalogue_event_head.get("sequence") != event_count
@@ -1696,7 +1712,6 @@ class MemoryStore:
             lineage_index = self._load_candidate_facet_assignment_lineage(
                 head,
                 event_pair,
-                incoming_record_kind=record_kind,
             )
 
             indexes = catalogue.get("catalogue_indexes")
