@@ -9,7 +9,7 @@ key before its exact physical path is returned.
 from __future__ import annotations
 
 import json
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
 from typing import Any
 
@@ -129,6 +129,29 @@ class EventLedgerPayloadChunkIndex:
         self.commit_sha = commit_sha
         self.schema_version = schema_version
         self._payload_chunks = payload_chunks
+        self._verified_locations: (
+            Mapping[tuple[str, str], ResolvedPayloadChunkLocation] | None
+        ) = None
+
+    def install_verified_locations(
+        self,
+        locations: Mapping[tuple[str, str], ResolvedPayloadChunkLocation],
+    ) -> None:
+        """Install the bounded descriptor inventory verified at this exact commit.
+
+        When the Auditor has completed a full descriptor-directory reconciliation,
+        resolve() can use these verified values without re-reading every descriptor
+        by path. The caller owns the bounded mapping for the lifetime of the audit.
+        """
+        if self.schema_version != 3:
+            raise EventLedgerPayloadIndexError(
+                "verified location cache requires an EventLedger v3 payload map"
+            )
+        if not isinstance(locations, Mapping):
+            raise EventLedgerPayloadIndexError(
+                "verified location inventory must be a mapping"
+            )
+        self._verified_locations = locations
 
     @classmethod
     def from_root_descriptor(
@@ -234,9 +257,18 @@ class EventLedgerPayloadChunkIndex:
         """Resolve a namespace-qualified chunk digest to one exact canonical path."""
         try:
             key = payload_chunk_key(namespace, digest)
+        except ValueError as exc:
+            raise EventLedgerPayloadIndexError(
+                f"payload-chunk index lookup is invalid: {exc}"
+            ) from exc
+        if self._verified_locations is not None:
+            return self._verified_locations.get((namespace, digest))
+        try:
             value = self._payload_chunks.get(key)
-        except (CatalogueIndexError, EventLedgerIndexError, ValueError) as exc:
-            raise EventLedgerPayloadIndexError(f"payload-chunk index lookup is invalid: {exc}") from exc
+        except (CatalogueIndexError, EventLedgerIndexError) as exc:
+            raise EventLedgerPayloadIndexError(
+                f"payload-chunk index lookup is invalid: {exc}"
+            ) from exc
         if value is None:
             return None
 
