@@ -273,7 +273,7 @@ def test_reader_rejects_sharded_path_in_unversioned_v1_before_chunk_read() -> No
     first["path"] = payload_chunk_path("interactions", first["sha256"], SHA256_PREFIX_2_V1)
     _rewrite_interaction(port, record)
 
-    with pytest.raises(MemoryReadError, match="manifest is invalid"):
+    with pytest.raises(MemoryReadError, match="payload manifest or chunk integrity verification failed"):
         MemoryReader(port).restore_session("session-reader-manifest", commit_sha=PINNED_COMMIT)
 
     assert not any(path in blobs for _commit, path in port.read_calls)
