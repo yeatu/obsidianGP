@@ -324,7 +324,7 @@ def test_reader_rejects_chunked_transcript_with_nonempty_inline_entries() -> Non
     record["entries"] = [{"entry_id": "inline-injection"}]
     _rewrite_interaction(port, record)
 
-    with pytest.raises(MemoryReadError, match="inline entries"):
+    with pytest.raises(MemoryReadError, match="inline transcript entries"):
         MemoryReader(port).restore_session("session-reader-manifest", commit_sha=PINNED_COMMIT)
 
     assert not any(path in blobs for _commit, path in port.read_calls)
