@@ -73,6 +73,7 @@ def profile_with(*phases: str, max_items: int = 100) -> AuditProfile:
         required_phases=("events", "index_reconciliation", *phases),
         page_size=10,
         max_items_per_invocation=max_items,
+        max_new_inventory_items_per_invocation=min(1_000, max_items),
     )
 
 
@@ -605,12 +606,49 @@ def test_decode_rejects_deeply_nested_json_within_size_limit() -> None:
         )
 
 
+def test_later_phase_cursor_requires_an_explicit_inventory_forward_budget() -> None:
+    snapshot = make_snapshot()
+    profile = AuditProfile(
+        required_phases=("events", "index_reconciliation", "orphan_event_records"),
+        page_size=10,
+        max_items_per_invocation=100,
+    )
+
+    with pytest.raises(
+        AuditResumeCursorError,
+        match="max_new_inventory_items_per_invocation",
+    ):
+        AuditResumeCursor.create(
+            profile,
+            snapshot,
+            event_count=25,
+            phase="orphan_event_records",
+            phase_position=0,
+        )
+
+    bounded_profile = AuditProfile(
+        required_phases=("events", "index_reconciliation", "orphan_event_records"),
+        page_size=10,
+        max_items_per_invocation=100,
+        max_new_inventory_items_per_invocation=10,
+    )
+    cursor = AuditResumeCursor.create(
+        bounded_profile,
+        snapshot,
+        event_count=25,
+        phase="orphan_event_records",
+        phase_position=0,
+    )
+    assert cursor.phase == "orphan_event_records"
+
+
 def test_later_phase_cursor_requires_full_event_replay_to_fit_forward_page_cap() -> None:
     snapshot = make_snapshot()
     too_small = AuditProfile(
         required_phases=("events", "index_reconciliation", "orphan_event_records"),
         page_size=10,
         max_items_per_invocation=100,
+        max_new_inventory_items_per_invocation=10,
         max_event_pages_per_invocation=2,
     )
 
@@ -633,6 +671,7 @@ def test_later_phase_cursor_requires_full_event_replay_to_fit_forward_page_cap()
         required_phases=("events", "index_reconciliation", "orphan_event_records"),
         page_size=10,
         max_items_per_invocation=100,
+        max_new_inventory_items_per_invocation=10,
         max_event_pages_per_invocation=3,
     )
     later_cursor = AuditResumeCursor.create(
