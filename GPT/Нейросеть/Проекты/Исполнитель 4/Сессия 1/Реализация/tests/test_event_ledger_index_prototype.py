@@ -3616,7 +3616,7 @@ def test_streaming_audit_detects_orphan_sharded_payload_chunk_files() -> None:
     with pytest.raises(EventLedgerStreamAuditError, match="1 unindexed orphan"):
         audit_event_ledger_stream(
             port,
-            exact_commit,
+            port.head,
             page_size=1,
             scan_orphan_payload_chunks=True,
         )
