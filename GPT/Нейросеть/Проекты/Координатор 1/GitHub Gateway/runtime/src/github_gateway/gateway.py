@@ -4,9 +4,11 @@ import asyncio
 import hashlib
 import json
 import math
+import os
 import re
 import random
 import sqlite3
+import stat
 import time
 import uuid
 from contextlib import contextmanager
@@ -158,20 +160,121 @@ def request_fingerprint(
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
+def _prepare_private_sqlite_path(path: str | Path) -> Path:
+    """Create or validate an owner-only SQLite path before SQLite opens it.
+
+    On POSIX, the containing directory is required to be an owned 0700
+    directory. This also protects SQLite's transient WAL/SHM sidecars. The
+    database itself is created with O_EXCL/O_NOFOLLOW and 0600, or an existing
+    regular, single-link database is tightened to 0600 before it is opened.
+    """
+    database_path = Path(path).expanduser().absolute()
+    parent = database_path.parent
+    try:
+        parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    except OSError:
+        raise ValueError("Gateway SQLite parent directory cannot be created safely") from None
+
+    if os.name == "posix":
+        try:
+            parent_info = os.lstat(parent)
+        except OSError:
+            raise ValueError("Gateway SQLite parent directory cannot be inspected safely") from None
+        if (
+            not stat.S_ISDIR(parent_info.st_mode)
+            or stat.S_ISLNK(parent_info.st_mode)
+            or parent_info.st_uid != os.geteuid()
+            or stat.S_IMODE(parent_info.st_mode) != 0o700
+        ):
+            raise ValueError(
+                "Gateway SQLite parent directory must be owned by the current user "
+                "and have POSIX mode 0700"
+            )
+
+        no_follow = getattr(os, "O_NOFOLLOW", 0)
+        try:
+            existing_info = os.lstat(database_path)
+        except FileNotFoundError:
+            try:
+                descriptor = os.open(
+                    database_path,
+                    os.O_RDWR | os.O_CREAT | os.O_EXCL | no_follow,
+                    0o600,
+                )
+            except FileExistsError:
+                existing_info = os.lstat(database_path)
+            except OSError:
+                raise ValueError("Gateway SQLite database cannot be created safely") from None
+        except OSError:
+            raise ValueError("Gateway SQLite database cannot be inspected safely") from None
+
+        if "existing_info" in locals():
+            if (
+                not stat.S_ISREG(existing_info.st_mode)
+                or stat.S_ISLNK(existing_info.st_mode)
+                or existing_info.st_uid != os.geteuid()
+                or existing_info.st_nlink != 1
+            ):
+                raise ValueError(
+                    "Gateway SQLite database must be a regular, single-link file "
+                    "owned by the current user"
+                )
+            try:
+                descriptor = os.open(database_path, os.O_RDWR | no_follow)
+            except OSError:
+                raise ValueError(
+                    "Gateway SQLite database must be a regular, non-symlink file"
+                ) from None
+
+        try:
+            database_info = os.fstat(descriptor)
+            if (
+                not stat.S_ISREG(database_info.st_mode)
+                or database_info.st_uid != os.geteuid()
+                or database_info.st_nlink != 1
+            ):
+                raise ValueError(
+                    "Gateway SQLite database must be a regular, single-link file "
+                    "owned by the current user"
+                )
+            os.fchmod(descriptor, 0o600)
+        finally:
+            os.close(descriptor)
+    else:
+        # Windows ACLs, rather than POSIX mode bits, govern local file access.
+        # Still refuse an obvious database symlink or non-regular existing path.
+        try:
+            existing = os.lstat(database_path)
+        except FileNotFoundError:
+            descriptor = os.open(
+                database_path,
+                os.O_RDWR | os.O_CREAT | os.O_EXCL,
+                0o600,
+            )
+            os.close(descriptor)
+        except OSError:
+            raise ValueError("Gateway SQLite database cannot be inspected safely") from None
+        else:
+            if stat.S_ISLNK(existing.st_mode) or not stat.S_ISREG(existing.st_mode):
+                raise ValueError("Gateway SQLite database must be a regular, non-symlink file")
+
+    return database_path
+
+
 class SQLiteStore:
     """Short-transaction SQLite store. No transaction spans a network call or sleep."""
 
     SCHEMA_VERSION = 3
 
     def __init__(self, path: str | Path, busy_timeout_ms: int = 5000):
-        self.path = str(path)
-        if self.path == ":memory:":
+        raw_path = str(path)
+        if raw_path == ":memory:":
             raise ValueError(
                 "SQLiteStore requires a persistent database path; per-operation connections "
                 "cannot share an in-memory database"
             )
+        self.path = str(_prepare_private_sqlite_path(raw_path))
         self.busy_timeout_ms = busy_timeout_ms
-        Path(self.path).parent.mkdir(parents=True, exist_ok=True)
         self._initialize()
 
     def _connect(self) -> sqlite3.Connection:
