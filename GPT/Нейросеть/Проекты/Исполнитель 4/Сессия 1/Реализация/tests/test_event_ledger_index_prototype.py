@@ -4061,7 +4061,7 @@ def test_phase_inventory_profile_preflights_full_event_replay_before_page_reads(
 
     with pytest.raises(
         EventLedgerStreamAuditError,
-        match="phase-aware audit profile is not replay-feasible.*max_event_pages_per_invocation",
+        match="later-phase audit cursor requires 2 prerequisite event page(s), exceeding max_event_pages_per_invocation",
     ):
         audit_event_ledger_stream(
             port,
@@ -4724,10 +4724,10 @@ def test_taxonomy_inventory_completes_at_exact_phase_batch_boundary() -> None:
 
 def _make_two_namespace_payload_inventory_port():
     port, _root = make_empty_atomic_ledger_port()
-    interaction, interaction_path, interaction_chunk = interaction_chunk_record(101)
+    interaction, interaction_path, interaction_chunk = interaction_chunk_record(1)
     append_synthetic_payload_event(
         port,
-        number=101,
+        number=1,
         record_kind="interaction_record",
         payload_record=interaction,
         chunk_path=interaction_path,
@@ -4824,10 +4824,10 @@ def test_streaming_audit_resumes_terminal_payload_chunk_inventory_phase():
 
 def test_payload_chunk_inventory_exact_batch_boundary_completes_without_extra_cursor():
     port, _root = make_empty_atomic_ledger_port()
-    interaction, chunk_path, chunk_bytes = interaction_chunk_record(111)
+    interaction, chunk_path, chunk_bytes = interaction_chunk_record(1)
     append_synthetic_payload_event(
         port,
-        number=111,
+        number=1,
         record_kind="interaction_record",
         payload_record=interaction,
         chunk_path=chunk_path,
@@ -4856,10 +4856,10 @@ def test_payload_chunk_inventory_exact_batch_boundary_completes_without_extra_cu
 
 def test_payload_chunk_resume_fails_closed_on_orphan_in_unscanned_suffix():
     port, _root = make_empty_atomic_ledger_port()
-    interaction, chunk_path, chunk_bytes = interaction_chunk_record(121)
+    interaction, chunk_path, chunk_bytes = interaction_chunk_record(1)
     append_synthetic_payload_event(
         port,
-        number=121,
+        number=1,
         record_kind="interaction_record",
         payload_record=interaction,
         chunk_path=chunk_path,
@@ -4936,7 +4936,7 @@ def test_payload_chunk_inventory_profile_preflights_full_event_replay_before_dir
             page_size=1,
             scan_orphan_payload_chunks=True,
             max_pages=1,
-            max_work_pages=1,
+            max_work_pages=2,
             max_items_per_invocation=10,
             max_phase_items_per_invocation=1,
         )
