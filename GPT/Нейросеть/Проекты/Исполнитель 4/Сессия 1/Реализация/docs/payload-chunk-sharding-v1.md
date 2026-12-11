@@ -163,30 +163,33 @@ Current main: `f02f6629fa67d986f9501d74b768b2e015785789`.
 - #776: shared per-invocation inventory-item ceiling, bound into the audit profile/cursor.
 - #786: candidate-only atomic EventLedger v3 Store append; no implicit populated-v2 migration or production write enablement.
 - #790/#795: exact-commit Reader verification through v2/v3 payload maps and fail-closed snapshot reclassification after metadata-LRU eviction.
-- #797/#798: paired immutable Git blob-entry enumeration/read capability and v2 flat-only physical inventory semantics.
-- #801: public v2/v3 manifest-to-exact-location-map verification through the streaming Auditor.
+- #797/#798: paired immutable Git blob-entry enumeration/read capability and V2 flat-only physical inventory semantics.
+- #801: public V2/V3 manifest-to-exact-location-map verification through the streaming Auditor.
 - #807/#822: actual outbound Tree GET accounting, 262-request child ceilings for interaction/artifact namespaces, retries charged before I/O, immutable cache hits excluded, and exact-head retry/cache regressions.
-- #812: bounded B+ streaming of v3 namespace-key/descriptor-SHA references with per-node cache clearing.
-- #819: exact-commit physical chunk inventory/reconciliation for v2/v3, preserving v2 digest-only flat-path semantics.
-- #833: merged v3 descriptor-object inventory and public Auditor integration. It adds the 4,096 invocation-wide Tree GET parent, 263 descriptor / 262 interaction / 262 artifact child ceilings, SQLite-backed reconciliation and fail-before-bootstrap network capability checks.
-- #867: merged synthetic resource-envelope regression for the isolated v3 inventory helper. This is not a full public Auditor network/process allocation benchmark.
+- #812: bounded B+ streaming of V3 namespace-key/descriptor-SHA references with per-node cache clearing.
+- #819: exact-commit physical chunk inventory/reconciliation for V2/V3, preserving V2 digest-only flat-path semantics.
+- #833: merged V3 descriptor-object inventory and public Auditor integration. It adds the 4,096 invocation-wide Tree GET parent, 263 descriptor / 262 interaction / 262 artifact child ceilings, SQLite-backed reconciliation and fail-before-bootstrap network capability checks.
+- #867: merged synthetic resource-envelope regression for the isolated V3 inventory helper. This is not a full public Auditor network/process allocation benchmark.
 - #870: merged canonical replay/phase cursor contract and feasibility guards.
 - #874: merged phase-aware continuation for taxonomy-snapshot and assignment-reference inventory. Current main includes its exact-commit and shared Tree budget guards for terminal directory scans.
 
-### Phase-aware inventory continuation currently under review
+### Phase-aware inventory continuation under review
 
-- **#885:** current Draft v2/v3 payload-chunk continuation candidate, based directly on main `f02f6629fa67d986f9501d74b768b2e015785789`. Exact head `9ee7b813bb5fe601a1110b9a5a12a96329c007c0`; Foundation passed (836 tests, run `48870321095`) and Producer Integration passed (2 tests, run `48870320994`). It replays the exact saved prefix, rebuilds the temporary v3 SQLite reconciliation map each invocation, and keeps v2 flat-only digest semantics. Network-backed scans require paired immutable blob-entry reads; all directory Tree traversals use the invocation-owned budget.
-- **#883:** current Draft catalogue-object continuation candidate, based directly on main `f02f6629fa67d986f9501d74b768b2e015785789`. Exact head `a2753426dd709be9da1815a0b2a02875c93a3d66`; Producer Integration passed (`48870604895`), Foundation is still running (`48870605035`). It uses metadata-only lookahead, deferred blob hydration, full-next-batch reservation and the shared invocation Tree GET budget across catalogue roots/B+ nodes/object directory.
-- **#882:** closed unmerged as a duplicate of #885 after its single network-capability regex failure. The prior #879 branch was also closed unmerged after its implementation was consolidated and restacked.
-- **#880:** remains an older catalogue-object stack on the #874 branch. #883 is the selected current-main restack; use #883's exact-head checks for current acceptance status.
+- **#885, V2/V3 payload-chunk continuation:** Draft on current main at exact head `1ee80a7984f022363211a58339022baff5a28392`. Foundation **838 passed** (run `48871348540`); Synthetic Producer Integration **2 passed** (run `48871348577`). It replays the complete saved prefix, rebuilds temporary V3 SQLite reconciliation on every invocation, preserves V2 digest-only flat-path behavior, uses immutable blob entries for network-backed inventory, and shares the invocation Tree GET budget.
+- **#883, catalogue-object continuation:** Draft on current main at exact head `a2753426dd709be9da1815a0b2a02875c93a3d66`. Foundation **838 passed** (run `48870605035`); Synthetic Producer Integration **2 passed** (run `48870604895`). It defers object hydration until after item charging, uses metadata-only suffix lookahead, reserves the full next batch and shares the invocation Tree GET budget across catalogue roots, lazy B+ nodes and object-directory traversal.
+- **#890, catalogue-object Python allocation envelope:** Draft test-only stack on #883 exact parent `a2753426dd709be9da1815a0b2a02875c93a3d66`. It compares 512 and 4,096 objects with `tracemalloc`, excluding fixture construction; it does not claim to measure SQLite native allocations or process RSS. Producer Integration passed (run `48871888349`); Foundation is running (run `48871888585`).
+- **#887, historical B+ reachability Tree budget:** Draft on current main at exact head `89d670ad3f51769b32b404fd6e99fa29f9dc3254`. Producer Integration passed (run `48871884496`); Foundation is running (run `48871884432`). It adds one 4,096-attempt Tree GET budget across retained roots, node prefixes and current HEAD/catalogue anchors.
+- Superseded duplicates #879/#882/#880/#886/#888 are closed unmerged. Active targets are #883, #885, #887 and #890.
 
 ### Resource and correctness boundaries
 
-- The 4,096 Tree GET ceiling applies to one v3 audit invocation, including bootstrap, B+ node, descriptor, manifest and physical-inventory Tree GET attempts. Blob-content GETs are accounted separately and remain proportional to the number of referenced blobs.
-- Each payload chunk namespace retains its 262-attempt ceiling across both replay and its later physical walk. The descriptor-object namespace has a separate 263-attempt ceiling because its canonical directory path is one prefix level deeper.
+- The 4,096 Tree GET ceiling applies to one V3 audit invocation, including bootstrap, B+ node, descriptor, manifest and physical-inventory Tree GET attempts. Blob-content GETs are accounted separately and remain proportional to the number of referenced blobs.
+- Each payload chunk namespace retains its 262-attempt ceiling across replay and the later physical walk. The descriptor-object namespace has a separate 263-attempt ceiling because its canonical directory path is one prefix level deeper.
 - The 20,000-file-per-prefix-shard ceiling, per-response byte/entry bounds, pending-tree frontier bound, exact-commit pinning and shared inventory-item budget remain independent fail-closed limits.
-- Current main supports phase-aware continuation for event records, taxonomy snapshots and assignment references. Payload-chunk and catalogue-object continuations remain Draft in #885 and #883 until their exact-head Foundation/Producer checks, independent review and owner acceptance are complete.
+- Current main supports phase-aware continuation for event records, taxonomy snapshots and assignment references. Payload-chunk and catalogue-object continuations are implemented only in Draft #885 and #883 pending independent review and owner acceptance.
+- The payload continuation (#885) and catalogue-object continuation (#883) currently remain separate Draft candidates. Before both are integrated for release, restack the selector/runtime onto one combined branch and rerun exact-head CI so both phases remain selectable without regressing either one.
+- Historical reachability Tree GET budgeting is under review in #887. The catalogue-object Python allocation regression is under review in #890.
 - Mode B remains gated on a separately approved trust anchor, key lifecycle, revocation model and recovery policy.
-- No populated-v2 conversion is automatic. Any v2-to-v3 migration requires a separate owner-authorized atomic plan and acceptance run.
+- No populated-V2 conversion is automatic. Any V2-to-V3 migration requires a separate owner-authorized atomic plan and acceptance run.
 
 All implementation remains candidate/synthetic and read-only. No production-v1 activation, live `sfra-memory` access/writes, migration, Vault/source/`ГП/` reads, taxonomy approvals, workflow/permission changes or repository-setting changes are included.
