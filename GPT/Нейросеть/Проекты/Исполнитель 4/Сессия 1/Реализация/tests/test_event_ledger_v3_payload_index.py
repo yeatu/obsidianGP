@@ -26,6 +26,8 @@ from sfra_memory.payload_chunks import (
     FLAT_SHA256_V1,
     SHA256_PREFIX_2_V1,
     build_payload_chunk_location_value,
+    parse_payload_chunk_location_value,
+    PayloadChunkPathError,
     payload_chunk_path,
 )
 
@@ -308,3 +310,25 @@ def test_v3_index_never_uses_the_v2_node_path_namespace() -> None:
     read_paths = [path for _commit, path in port.calls]
     assert read_paths
     assert all("/ledger/v2/index-nodes/" not in path for path in read_paths)
+
+
+@pytest.mark.parametrize("codepoint", [0xD800, 0xDFFF])
+def test_v3_location_descriptor_parser_normalizes_isolated_surrogates(codepoint: int) -> None:
+    digest = "sha256:" + "a" * 64
+    with pytest.raises(PayloadChunkPathError, match="UTF-8"):
+        parse_payload_chunk_location_value(
+            chr(codepoint),
+            namespace="interactions",
+            digest=digest,
+        )
+
+
+def test_v3_location_descriptor_parser_normalizes_excessive_json_nesting() -> None:
+    digest = "sha256:" + "a" * 64
+    nested = '{"format":' + "[" * 1200 + "0" + "]" * 1200 + "}"
+    with pytest.raises(PayloadChunkPathError, match="unambiguous JSON"):
+        parse_payload_chunk_location_value(
+            nested,
+            namespace="interactions",
+            digest=digest,
+        )
