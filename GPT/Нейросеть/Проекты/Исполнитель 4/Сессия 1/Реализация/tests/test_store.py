@@ -1908,3 +1908,72 @@ def test_v2_writer_refreshes_existing_sidecar_anchor_for_non_assignment_append()
     assert sidecar_head["event_ledger_root_sha256"] != json.loads(
         port.snapshots[first.commit_sha][EVENT_LEDGER_HEAD_PATH]
     )["root_sha256"]
+
+
+def test_v2_writer_bootstraps_an_empty_lineage_sidecar_on_first_ordinary_append() -> None:
+    from sfra_memory.facet_assignment_lineage import FACET_ASSIGNMENT_LINEAGE_HEAD_PATH
+
+    port = make_v2_fake_port()
+    result = MemoryStore(port).append_record_v2(
+        sample_interaction("ordinary first event before any facet assignments"),
+        record_kind="interaction_record",
+        event_id="interaction-before-first-assignment",
+        actor_type="user",
+        actor_id="owner",
+        created_at="2026-12-09T12:00:00Z",
+        target_type="interaction",
+    )
+
+    snapshot = port.snapshots[result.commit_sha]
+    lineage_head_bytes = snapshot.get(FACET_ASSIGNMENT_LINEAGE_HEAD_PATH)
+    assert isinstance(lineage_head_bytes, bytes)
+    lineage_head = json.loads(lineage_head_bytes)
+    event_head = json.loads(snapshot[EVENT_LEDGER_HEAD_PATH])
+    assert lineage_head["event_count"] == 1
+    assert lineage_head["assignment_event_count"] == 0
+    assert lineage_head["event_ledger_root_sha256"] == event_head["root_sha256"]
+
+    report = audit_event_ledger_stream(port, result.commit_sha, page_size=1)
+    assert report.event_count == 1
+    assert report.facet_assignment_events_verified == 0
+
+
+def test_v2_writer_rejects_ordinary_append_when_assignment_history_loses_its_sidecar() -> None:
+    from sfra_memory.facet_assignment_lineage import FACET_ASSIGNMENT_LINEAGE_HEAD_PATH
+
+    port = make_v2_fake_port()
+    taxonomy_sha = seed_candidate_assignment_environment(port)
+    store = MemoryStore(port)
+    proposal = make_candidate_assignment()
+    proposal["taxonomy"]["taxonomy_sha256"] = taxonomy_sha
+    proposal["assignment_id"] = logical_record_id(proposal, "assignment_id")
+    first = store.append_record_v2(
+        proposal,
+        record_kind="facet_assignment",
+        event_id="facet-proposal-before-sidecar-loss",
+        actor_type="assistant",
+        actor_id="model",
+        created_at=proposal["created_at"],
+        target_type="facet_assignment",
+    )
+
+    del port.snapshots[first.commit_sha][FACET_ASSIGNMENT_LINEAGE_HEAD_PATH]
+    before_head = port.head
+    before_snapshot_count = len(port.snapshots)
+
+    with pytest.raises(
+        MemoryStoreError,
+        match="candidate assignment history exists without its required lineage sidecar",
+    ):
+        store.append_record_v2(
+            sample_interaction("ordinary append must not extend a ledger with a missing assignment sidecar"),
+            record_kind="interaction_record",
+            event_id="interaction-after-sidecar-loss",
+            actor_type="user",
+            actor_id="owner",
+            created_at="2026-12-09T12:30:00Z",
+            target_type="interaction",
+        )
+
+    assert port.head == before_head
+    assert len(port.snapshots) == before_snapshot_count
