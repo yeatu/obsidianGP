@@ -3012,12 +3012,24 @@ def test_streaming_event_audit_runs_catalogue_scan_only_after_resumed_stream_com
     assert first.catalogue_object_files_verified is None
     assert first.next_cursor is not None
 
+    second = audit_event_ledger_stream(
+        port,
+        port.head,
+        page_size=1,
+        max_pages=1,
+        resume_cursor=first.next_cursor,
+        scan_catalogue_objects=True,
+    )
+    assert second.complete is False
+    assert second.catalogue_object_files_verified is None
+    assert second.next_cursor is not None
+
     final = audit_event_ledger_stream(
         port,
         port.head,
         page_size=1,
-        max_pages=3,
-        resume_cursor=first.next_cursor,
+        max_pages=1,
+        resume_cursor=second.next_cursor,
         scan_catalogue_objects=True,
     )
     assert final.complete is True
