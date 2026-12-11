@@ -234,10 +234,12 @@ def test_file_entry_rejects_tree_entry_size_mismatch(monkeypatch):
     fake = FakeGitHubApi()
     port = make_port(monkeypatch, fake)
     entry = next(port.iter_file_entries(COMMIT_SHA, PREFIX))
-    mismatched = replace(entry, size=entry.size + 1)
+    # Keep the adapter-issued descriptor intact; simulate a corrupt/inconsistent
+    # GitHub blob response whose bytes do not match the size recorded in the tree.
+    fake.blobs[entry.blob_sha] = fake.blobs[entry.blob_sha] + b"!"
 
     with pytest.raises(GitDataError, match="size differs from its exact-commit tree entry"):
-        port.read_blob_entry(mismatched)
+        port.read_blob_entry(entry)
 
 
 def test_file_entry_iterator_rejects_symlink_modes(monkeypatch):
