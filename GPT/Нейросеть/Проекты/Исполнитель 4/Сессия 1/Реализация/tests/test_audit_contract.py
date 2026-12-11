@@ -206,6 +206,81 @@ def test_partial_report_does_not_treat_incomplete_or_unrequested_phases_as_empty
     assert counters["catalogue_objects"] is None
 
 
+def test_catalogue_object_phase_requires_exact_catalogue_roots() -> None:
+    profile = AuditProfile(
+        required_phases=("events", "index_reconciliation", "catalogue_objects")
+    )
+    with pytest.raises(AuditContractError, match="catalogue_objects phase requires"):
+        build_audit_report(
+            profile,
+            make_snapshot(),
+            completed_phases=("events", "index_reconciliation"),
+        )
+
+    roots = {family: D1 for family in CATALOGUE_FAMILIES}
+    snapshot = make_snapshot(
+        catalogue_descriptor_sha256=D2,
+        catalogue_family_root_sha256=roots,
+    )
+    report = build_audit_report(
+        profile,
+        snapshot,
+        completed_phases=("events", "index_reconciliation"),
+    )
+    assert report["snapshot"]["catalogue_descriptor_sha256"] == D2
+
+
+def test_assignment_reference_phase_requires_exact_lineage_roots() -> None:
+    profile = AuditProfile(
+        required_phases=(
+            "events",
+            "index_reconciliation",
+            "orphan_assignment_references",
+        )
+    )
+    with pytest.raises(AuditContractError, match="orphan_assignment_references phase requires"):
+        build_audit_report(
+            profile,
+            make_snapshot(),
+            completed_phases=("events", "index_reconciliation"),
+        )
+
+    roots = {root: D3 for root in LINEAGE_ROOTS}
+    snapshot = make_snapshot(
+        facet_assignment_lineage_head_sha256=D2,
+        facet_assignment_lineage_root_sha256=roots,
+    )
+    report = build_audit_report(
+        profile,
+        snapshot,
+        completed_phases=("events", "index_reconciliation"),
+    )
+    assert report["snapshot"]["facet_assignment_lineage_head_sha256"] == D2
+
+
+def test_serializer_rejects_required_catalogue_phase_with_removed_snapshot_roots() -> None:
+    profile = AuditProfile(
+        required_phases=("events", "index_reconciliation", "catalogue_objects")
+    )
+    roots = {family: D1 for family in CATALOGUE_FAMILIES}
+    snapshot = make_snapshot(
+        catalogue_descriptor_sha256=D2,
+        catalogue_family_root_sha256=roots,
+    )
+    report = build_audit_report(
+        profile,
+        snapshot,
+        completed_phases=profile.required_phases,
+    )
+    report["snapshot"]["catalogue_descriptor_sha256"] = None
+    report["snapshot"]["catalogue_family_root_sha256"] = {
+        family: None for family in CATALOGUE_FAMILIES
+    }
+
+    with pytest.raises(AuditContractError, match="catalogue_objects phase requires"):
+        serialize_audit_report(report)
+
+
 def test_complete_report_distinguishes_zero_findings_from_unrequested_scan() -> None:
     profile = AuditProfile(
         required_phases=(
