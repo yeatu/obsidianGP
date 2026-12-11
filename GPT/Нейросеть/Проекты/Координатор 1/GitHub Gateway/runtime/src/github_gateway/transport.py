@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import http.client
 import json
+import math
 import re
 import ssl
 import threading
@@ -63,6 +64,19 @@ class _RequestControl:
         self._close(connection)
 
 
+def _finite_positive_timeout(value: Any, name: str) -> float:
+    """Normalize a timeout to a finite positive float before using it."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{name} must be a finite positive number")
+    try:
+        normalized = float(value)
+    except (OverflowError, TypeError, ValueError):
+        raise ValueError(f"{name} must be a finite positive number") from None
+    if not math.isfinite(normalized) or normalized <= 0:
+        raise ValueError(f"{name} must be a finite positive number")
+    return normalized
+
+
 class GitHubApiTransport:
     """HTTPS-only GitHub REST transport with a fixed origin and no redirect following.
 
@@ -106,8 +120,7 @@ class GitHubApiTransport:
             raise ValueError("credential_scope must be a non-empty server-side identity")
         if not allowed_repositories:
             raise ValueError("At least one repository must be allowlisted")
-        if timeout_seconds <= 0:
-            raise ValueError("timeout_seconds must be positive")
+        timeout_seconds = _finite_positive_timeout(timeout_seconds, "timeout_seconds")
         if type(max_response_bytes) is not int or not 1 <= max_response_bytes <= MAX_CACHE_BODY_BYTES:
             raise ValueError(
                 f"max_response_bytes must be between 1 and {MAX_CACHE_BODY_BYTES}"
@@ -138,11 +151,12 @@ class GitHubApiTransport:
         *,
         timeout_seconds: float | None = None,
     ) -> HttpResponse:
-        effective_timeout = (
+        requested_timeout = (
             self.timeout_seconds
             if timeout_seconds is None
-            else min(self.timeout_seconds, timeout_seconds)
+            else _finite_positive_timeout(timeout_seconds, "timeout_seconds")
         )
+        effective_timeout = min(self.timeout_seconds, requested_timeout)
         if effective_timeout <= 0:
             raise GatewayTimeout("GitHub transport received an expired request deadline")
         control = _RequestControl()
