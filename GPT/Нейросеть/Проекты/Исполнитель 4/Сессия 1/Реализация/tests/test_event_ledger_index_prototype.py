@@ -31,6 +31,7 @@ from sfra_memory.event_ledger import (
     EVENT_LEDGER_NODE_PATH_PREFIX,
     EVENT_OBJECT_PATH_PREFIX,
     EVENT_RECORD_PATH_PREFIX,
+    FACET_ASSIGNMENT_LINEAGE_REF_PATH_PREFIX,
     DuplicateEventDigest,
     EventIdempotencyConflict,
     EventLedgerIndexError,
@@ -3170,3 +3171,239 @@ def test_streaming_event_audit_runs_catalogue_scan_only_after_resumed_stream_com
         value is not None
         for value in final.audit_report["snapshot"]["catalogue_family_root_sha256"].values()
     )
+
+
+
+
+
+def _duplicate_first_inventory_path(port, target_prefix):
+    original_iter_paths = port.iter_paths
+
+    def duplicate(commit_sha, prefix):
+        paths = iter(original_iter_paths(commit_sha, prefix))
+        if prefix != target_prefix:
+            yield from paths
+            return
+        first = next(paths, None)
+        if first is None:
+            return
+        yield first
+        yield first
+        yield from paths
+
+    port.iter_paths = duplicate
+
+
+def test_inventory_item_budget_exact_boundary_succeeds_for_taxonomy_snapshots():
+    port = make_valid_candidate_taxonomy_history()
+
+    report = audit_event_ledger_stream(
+        port,
+        port.head,
+        page_size=1,
+        scan_orphan_taxonomy_snapshots=True,
+        max_items_per_invocation=3,
+    )
+
+    assert report.complete is True
+    assert report.taxonomy_snapshot_file_count == 3
+    assert report.inventory_items_scanned == 3
+
+
+def test_inventory_item_budget_fails_before_processing_excess_taxonomy_snapshot():
+    port = make_valid_candidate_taxonomy_history()
+
+    with pytest.raises(
+        EventLedgerStreamAuditError,
+        match="inventory item budget 2 exceeded during taxonomy snapshots",
+    ):
+        audit_event_ledger_stream(
+            port,
+            port.head,
+            page_size=1,
+            scan_orphan_taxonomy_snapshots=True,
+            max_items_per_invocation=2,
+        )
+
+
+def test_inventory_item_budget_is_shared_across_taxonomy_and_event_record_scans():
+    port = make_valid_candidate_taxonomy_history()
+
+    with pytest.raises(
+        EventLedgerStreamAuditError,
+        match="inventory item budget 3 exceeded during event records",
+    ):
+        audit_event_ledger_stream(
+            port,
+            port.head,
+            page_size=1,
+            scan_orphan_taxonomy_snapshots=True,
+            scan_orphan_event_records=True,
+            max_items_per_invocation=3,
+        )
+
+
+def test_inventory_item_budget_stops_event_record_scan_at_the_shared_limit():
+    port, _root = make_empty_atomic_ledger_port()
+    append_synthetic_event(port, 1)
+    _duplicate_first_inventory_path(port, EVENT_RECORD_PATH_PREFIX)
+
+    with pytest.raises(
+        EventLedgerStreamAuditError,
+        match="inventory item budget 1 exceeded during event records",
+    ):
+        audit_event_ledger_stream(
+            port,
+            port.head,
+            page_size=1,
+            scan_orphan_event_records=True,
+            max_items_per_invocation=1,
+        )
+
+
+def test_inventory_item_budget_stops_payload_chunk_scan_before_second_blob_read():
+    port, _root = make_empty_atomic_ledger_port()
+    payload_record, chunk_path, chunk_bytes = interaction_chunk_record(1)
+    append_synthetic_payload_event(
+        port,
+        number=1,
+        record_kind="interaction_record",
+        payload_record=payload_record,
+        chunk_path=chunk_path,
+        chunk_bytes=chunk_bytes,
+    )
+    prefix = chunk_path.rsplit("/", 1)[0] + "/"
+    _duplicate_first_inventory_path(port, prefix)
+
+    with pytest.raises(
+        EventLedgerStreamAuditError,
+        match="inventory item budget 1 exceeded during payload chunks",
+    ):
+        audit_event_ledger_stream(
+            port,
+            port.head,
+            page_size=1,
+            scan_orphan_payload_chunks=True,
+            max_items_per_invocation=1,
+        )
+
+    chunk_reads = [
+        path for _commit, path in port.read_calls
+        if path == chunk_path
+    ]
+    assert len(chunk_reads) == 1
+
+
+def test_inventory_item_budget_stops_facet_reference_scan_before_second_read():
+    port = make_candidate_assignment_history()
+    catalogue = json.loads(
+        port.read_file(port.head, "memory/v1/catalogue/current.json")
+    )
+    taxonomy_digest = catalogue["taxonomy"]["sha256"]
+    proposal_time = "2026-12-10T11:00:00Z"
+    proposal = make_candidate_assignment_record(
+        taxonomy_digest,
+        state="proposed",
+        created_at=proposal_time,
+    )
+    append_candidate_assignment(
+        port,
+        proposal,
+        event_id="inventory-budget-facet-reference",
+        actor_type="assistant",
+        actor_id="synthetic-model",
+        created_at=proposal_time,
+    )
+    _duplicate_first_inventory_path(
+        port,
+        FACET_ASSIGNMENT_LINEAGE_REF_PATH_PREFIX,
+    )
+
+    with pytest.raises(
+        EventLedgerStreamAuditError,
+        match="inventory item budget 1 exceeded during facet-assignment references",
+    ):
+        audit_event_ledger_stream(
+            port,
+            port.head,
+            page_size=1,
+            scan_orphan_facet_assignment_references=True,
+            max_items_per_invocation=1,
+        )
+
+
+def test_inventory_item_budget_stops_catalogue_object_scan_before_excess_hydration():
+    port, _root = make_empty_atomic_ledger_port()
+    knowledge = synthetic_catalogue_object("knowledge_records", 301)
+    artifact = synthetic_catalogue_object("computation_artifacts", 302)
+    commit_sha = seed_candidate_v2_catalogue(
+        port,
+        {
+            "knowledge_records": [knowledge],
+            "computation_artifacts": [artifact],
+        },
+    )
+
+    with pytest.raises(
+        EventLedgerStreamAuditError,
+        match="catalogue object inventory audit failed: event-ledger inventory item budget 1 exceeded during catalogue objects",
+    ):
+        audit_event_ledger_stream(
+            port,
+            commit_sha,
+            page_size=1,
+            scan_catalogue_objects=True,
+            max_items_per_invocation=1,
+        )
+
+    object_reads = [
+        path for _commit, path in port.read_calls
+        if path.startswith(OBJECT_DIRECTORY_PREFIX)
+    ]
+    assert len(object_reads) == 1
+
+
+def test_inventory_item_budget_changes_the_cursor_profile_and_resume_binding():
+    port, _root = make_empty_atomic_ledger_port()
+    append_synthetic_event(port, 1)
+    append_synthetic_event(port, 2)
+    profile = AuditProfile.for_event_ledger_stream(
+        page_size=1,
+        max_pages=1,
+        max_items_per_invocation=17,
+    )
+
+    partial = audit_event_ledger_stream(
+        port,
+        port.head,
+        page_size=1,
+        max_pages=1,
+        max_items_per_invocation=17,
+    )
+    assert partial.complete is False
+    assert partial.next_cursor is not None
+    assert partial.audit_profile_sha256 == profile.sha256
+
+    with pytest.raises(EventLedgerStreamAuditError, match="cursor"):
+        audit_event_ledger_stream(
+            port,
+            port.head,
+            page_size=1,
+            max_pages=1,
+            max_items_per_invocation=18,
+            resume_cursor=partial.next_cursor,
+        )
+
+
+@pytest.mark.parametrize("value", [0, -1, True, 100_001, "3"])
+def test_inventory_item_budget_rejects_invalid_bounds(value):
+    port, _root = make_empty_atomic_ledger_port()
+    with pytest.raises(
+        EventLedgerStreamAuditError,
+        match="max_items_per_invocation",
+    ):
+        audit_event_ledger_stream(
+            port,
+            port.head,
+            max_items_per_invocation=value,
+        )
