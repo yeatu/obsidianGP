@@ -10,7 +10,6 @@ from sfra_memory.event_ledger import (
     EVENT_OBJECT_PATH_PREFIX,
     EVENT_RECORD_PATH_PREFIX,
     EVENT_LEDGER_NODE_PATH_PREFIX,
-    MAX_EVENT_PAYLOAD_CHUNK_BYTES,
     EventLedgerStreamAuditResult,
     audit_event_ledger_stream,
     build_event_ledger_indexes,
