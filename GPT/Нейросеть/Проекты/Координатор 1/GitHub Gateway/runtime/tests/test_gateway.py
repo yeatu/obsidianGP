@@ -162,6 +162,27 @@ class GatewayTests(unittest.IsolatedAsyncioTestCase):
                         max_upstream_attempts=invalid,
                     )
 
+    async def test_ttl_policy_requires_a_mapping_with_named_resources(self):
+        for invalid in (42, "repository", [("repository", 15.0)]):
+            with self.subTest(value=invalid):
+                with self.assertRaisesRegex(ValueError, "must be a mapping"):
+                    GatewayService(
+                        self.store,
+                        self.transport,
+                        allowed_repositories={"yeatu/obsidianGP"},
+                        ttl_policy=invalid,
+                    )
+
+        for invalid in ({1: 15.0}, {"": 15.0}):
+            with self.subTest(value=invalid):
+                with self.assertRaisesRegex(ValueError, "resource names"):
+                    GatewayService(
+                        self.store,
+                        self.transport,
+                        allowed_repositories={"yeatu/obsidianGP"},
+                        ttl_policy=invalid,
+                    )
+
     async def test_service_timing_relations_are_preserved_after_normalization(self):
         invalid_kwargs = (
             {"lease_ttl": 1.0, "heartbeat_interval": 1.0},
