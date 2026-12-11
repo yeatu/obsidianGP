@@ -339,6 +339,16 @@ class FacetAssignmentLineageIndex:
     ) -> "FacetAssignmentLineageIndex":
         if not isinstance(commit_sha, str) or not GIT_SHA_RE.fullmatch(commit_sha):
             raise FacetAssignmentLineageError("lineage memory commit SHA is invalid")
+        if type(network_backed) is not bool:
+            raise FacetAssignmentLineageError("network-backed lineage reader marker is invalid")
+        if network_backed and (
+            tree_get_budget is None
+            or not callable(getattr(port, "read_file_streaming_with_budget", None))
+        ):
+            raise FacetAssignmentLineageError(
+                "network-backed facet-assignment lineage requires an invocation "
+                "Tree GET budget and read_file_streaming_with_budget()"
+            )
         if not isinstance(root_bytes, bytes) or not root_bytes or len(root_bytes) > MAX_BLOB_BYTES:
             raise FacetAssignmentLineageError("lineage root is empty or oversized")
         root = _strict_json_object(root_bytes, "facet-assignment lineage root")
