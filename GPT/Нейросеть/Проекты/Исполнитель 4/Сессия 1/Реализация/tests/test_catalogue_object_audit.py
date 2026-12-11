@@ -376,3 +376,54 @@ def test_audit_catalogue_objects_rejects_file_entry_from_another_commit() -> Non
 
     assert port.blob_reads == []
     assert port.object_path_reads == []
+
+
+
+def test_audit_catalogue_objects_consumes_shared_budget_before_blob_hydration() -> None:
+    fixture = populated_fixture()
+    port = BlobEntryFixturePort(fixture.files)
+    consumed = 0
+
+    def consume_item() -> bool:
+        nonlocal consumed
+        if consumed >= 7:
+            return False
+        consumed += 1
+        return True
+
+    with pytest.raises(
+        CatalogueObjectAuditError,
+        match="shared max_items_per_invocation budget before blob hydration",
+    ):
+        audit_catalogue_object_files(
+            port,
+            PINNED_COMMIT,
+            page_size=2,
+            consume_inventory_item=consume_item,
+        )
+
+    assert consumed == 7
+    assert len(port.blob_reads) == 7
+    assert len(port.entry_paths) == 8
+
+
+def test_audit_catalogue_objects_succeeds_when_shared_budget_matches_file_count() -> None:
+    fixture = populated_fixture()
+    port = BlobEntryFixturePort(fixture.files)
+    consumed = 0
+
+    def consume_item() -> bool:
+        nonlocal consumed
+        consumed += 1
+        return consumed <= 8
+
+    report = audit_catalogue_object_files(
+        port,
+        PINNED_COMMIT,
+        page_size=2,
+        consume_inventory_item=consume_item,
+    )
+
+    assert consumed == 8
+    assert report.object_file_count == 8
+    assert len(port.blob_reads) == 8
