@@ -4403,6 +4403,7 @@ def test_assignment_reference_inventory_uses_budgeted_blob_entries_without_path_
     walked_budgets: list[GitTreeRequestBudget] = []
     blob_entry_reads: list[str] = []
     reference_path_reads: list[str] = []
+    inventory_started = False
 
     def read_file_streaming_with_budget(
         commit_sha: str,
@@ -4423,8 +4424,10 @@ def test_assignment_reference_inventory_uses_budgeted_blob_entries_without_path_
         *,
         tree_get_budget: GitTreeRequestBudget,
     ):
+        nonlocal inventory_started
         assert commit_sha == exact_commit
         assert prefix == FACET_ASSIGNMENT_LINEAGE_REF_PATH_PREFIX
+        inventory_started = True
         walked_budgets.append(tree_get_budget)
         # Model the iterator's non-recursive tree walk with the exact shared
         # invocation budget supplied by the Auditor.
@@ -4447,7 +4450,12 @@ def test_assignment_reference_inventory_uses_budgeted_blob_entries_without_path_
         return raw
 
     def read_file(commit_sha: str, reference_path: str) -> bytes | None:
-        if reference_path.startswith(FACET_ASSIGNMENT_LINEAGE_REF_PATH_PREFIX):
+        # Event replay legitimately loads references while validating assignment
+        # chronology. The terminal inventory must not re-resolve them by path.
+        if (
+            inventory_started
+            and reference_path.startswith(FACET_ASSIGNMENT_LINEAGE_REF_PATH_PREFIX)
+        ):
             reference_path_reads.append(reference_path)
             raise AssertionError("assignment reference blob was re-resolved by path")
         return original_read_file(commit_sha, reference_path)
