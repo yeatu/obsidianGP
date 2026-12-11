@@ -331,10 +331,115 @@ def build_audit_report(
     }
 
 
-def serialize_audit_report(report: Mapping[str, Any]) -> bytes:
-    """Return canonical report JSON for persistence or digesting."""
+def validate_audit_report(report: Mapping[str, Any]) -> None:
+    """Reject incomplete, inconsistent, or extended report envelopes."""
     if not isinstance(report, Mapping):
         raise AuditContractError("report must be a mapping")
+    required_report_keys = {
+        "auditor_contract",
+        "audit_profile_sha256",
+        "completion_status",
+        "format",
+        "phase_counters",
+        "phase_coverage",
+        "schema_version",
+        "snapshot",
+    }
+    if set(report) != required_report_keys:
+        raise AuditContractError("report fields do not match the strict v1 envelope")
+    if report.get("format") != AUDIT_REPORT_FORMAT:
+        raise AuditContractError("report format is unsupported")
+    if type(report.get("schema_version")) is not int or report["schema_version"] != 1:
+        raise AuditContractError("report schema_version is unsupported")
+    _require_identifier(report.get("auditor_contract"), "auditor_contract")
+    _require_digest(report.get("audit_profile_sha256"), "audit_profile_sha256")
+    if report.get("completion_status") not in {"partial", "complete"}:
+        raise AuditContractError("report completion_status is invalid")
+
+    coverage = report.get("phase_coverage")
+    coverage_keys = {"completed", "incomplete", "not_requested", "required"}
+    if not isinstance(coverage, Mapping) or set(coverage) != coverage_keys:
+        raise AuditContractError("report phase_coverage fields are invalid")
+
+    def phase_list(value: object, label: str) -> tuple[str, ...]:
+        if not isinstance(value, list):
+            raise AuditContractError(f"report phase_coverage.{label} must be an array")
+        phases = tuple(value)
+        if any(not isinstance(phase, str) for phase in phases):
+            raise AuditContractError(f"report phase_coverage.{label} contains a non-string")
+        if len(set(phases)) != len(phases):
+            raise AuditContractError(f"report phase_coverage.{label} contains duplicates")
+        if any(phase not in SUPPORTED_AUDIT_PHASES for phase in phases):
+            raise AuditContractError(f"report phase_coverage.{label} contains an unsupported phase")
+        if tuple(phase for phase in SUPPORTED_AUDIT_PHASES if phase in phases) != phases:
+            raise AuditContractError(f"report phase_coverage.{label} is out of order")
+        return phases
+
+    required = phase_list(coverage["required"], "required")
+    completed = phase_list(coverage["completed"], "completed")
+    incomplete = phase_list(coverage["incomplete"], "incomplete")
+    not_requested = phase_list(coverage["not_requested"], "not_requested")
+    if any(phase not in required for phase in _REQUIRED_BASE_PHASES):
+        raise AuditContractError("report required phases omit a mandatory audit phase")
+    if any(phase not in required for phase in completed):
+        raise AuditContractError("report completed phases include a phase outside its profile")
+    expected_incomplete = tuple(phase for phase in required if phase not in completed)
+    expected_not_requested = tuple(
+        phase for phase in SUPPORTED_AUDIT_PHASES if phase not in required
+    )
+    if incomplete != expected_incomplete or not_requested != expected_not_requested:
+        raise AuditContractError("report phase coverage is not a disjoint complete partition")
+    expected_status = "complete" if not incomplete else "partial"
+    if report["completion_status"] != expected_status:
+        raise AuditContractError("report completion_status disagrees with phase coverage")
+
+    counters = report.get("phase_counters")
+    if not isinstance(counters, Mapping) or set(counters) != set(SUPPORTED_AUDIT_PHASES):
+        raise AuditContractError("report phase_counters must name every supported phase")
+    for phase in SUPPORTED_AUDIT_PHASES:
+        values = counters[phase]
+        if phase not in completed:
+            if values is not None:
+                raise AuditContractError(
+                    f"report phase_counters.{phase} must be null until the phase completes"
+                )
+            continue
+        if not isinstance(values, Mapping):
+            raise AuditContractError(
+                f"report phase_counters.{phase} must be a metric mapping for a completed phase"
+            )
+        for metric, count in values.items():
+            if not isinstance(metric, str) or not _METRIC_RE.fullmatch(metric):
+                raise AuditContractError(
+                    f"report phase_counters.{phase} contains an invalid metric name"
+                )
+            if type(count) is not int or count < 0:
+                raise AuditContractError(
+                    f"report phase_counters.{phase}.{metric} must be a non-negative integer"
+                )
+
+    snapshot = report.get("snapshot")
+    snapshot_keys = {
+        "catalogue_descriptor_sha256",
+        "catalogue_family_root_sha256",
+        "event_head_sha256",
+        "event_root_sha256",
+        "facet_assignment_lineage_head_sha256",
+        "facet_assignment_lineage_root_sha256",
+        "memory_commit_sha",
+        "repository",
+    }
+    if not isinstance(snapshot, Mapping) or set(snapshot) != snapshot_keys:
+        raise AuditContractError("report snapshot fields do not match the strict v1 envelope")
+    try:
+        AuditSnapshot(**dict(snapshot))
+    except TypeError as exc:
+        raise AuditContractError("report snapshot fields are malformed") from exc
+
+
+def serialize_audit_report(report: Mapping[str, Any]) -> bytes:
+    """Validate and return canonical report JSON for persistence or digesting."""
+    validate_audit_report(report)
     try:
         return canonical_json_bytes(report)
     except (TypeError, ValueError) as exc:
