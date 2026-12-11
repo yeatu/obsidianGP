@@ -1757,7 +1757,7 @@ def audit_event_ledger_stream(
     def tree_budget_for_path(path: str) -> GitTreeRequestBudget:
         if (
             payload_descriptor_tree_get_budget is not None
-            and path.startswith("memory/v1/payload-chunk-locations/")
+            and path.startswith("memory/v1/ledger/v3/payload-chunk-locations/sha256/")
         ):
             return payload_descriptor_tree_get_budget
         for namespace in ("interactions", "artifacts"):
