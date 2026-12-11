@@ -200,7 +200,7 @@ The candidate `audit-event-ledger` command exposes two distinct untrusted replay
 - `--resume-cursor` continues the event-page prefix.
 - `--phase-resume-cursor` continues one terminal inventory phase after the full exact-commit EventLedger replay.
 
-Do not pass both cursor options together. Phase continuation requires a finite `--max-work-pages` and a positive `--max-phase-items-per-invocation`. Exactly one terminal phase may be selected per run: `--scan-orphan-event-records`, `--scan-orphan-taxonomy-snapshots`, or `--scan-orphan-facet-assignment-references`. Payload-chunk and catalogue-object inventories remain all-or-fail.
+Do not pass both cursor options together. Phase continuation requires a finite `--max-work-pages` and a positive `--max-phase-items-per-invocation`. For phase-aware continuation (`--phase-resume-cursor` with `--max-phase-items-per-invocation`), exactly one terminal phase may be selected per run; a non-cursor audit may combine multiple terminal scan options: `--scan-orphan-event-records`, `--scan-orphan-payload-chunks`, `--scan-orphan-taxonomy-snapshots`, `--scan-orphan-facet-assignment-references`, or `--scan-catalogue-objects`. Payload continuation uses one ordinal across v3 location-descriptor objects, interaction chunks, then artifact chunks (v2 starts at interaction chunks); every resume rebuilds the v3 SQLite reconciliation and replays the complete saved physical prefix at the same commit. Before V2 physical chunk inventory, the Auditor preflights `inventory_items_scanned + pair.payload_chunk_count` (`M+R`: replayed manifest-part occurrences plus the exact pinned V2 digest-reference count) against the selected item budget and rejects an uncompletable snapshot before either namespace walk. V3 uses the corresponding `M+2R` lower bound because each unique map reference also requires one descriptor and one physical chunk file. Catalogue-object continuation replays and revalidates the complete saved object-directory prefix at the same exact commit. Before the object-directory walk, the Auditor sums the four pinned catalogue root counts and preflights `inventory_items_scanned + indexed_count` against `--max-items-per-invocation`. A valid catalogue that cannot fit in one replay invocation is rejected before a phase cursor or physical directory walk; per-batch reservation remains an additional forward-progress check. Event Record, Taxonomy Snapshot and Assignment Reference inventories also preflight their complete indexed lower bounds before opening the corresponding physical inventory: EventRecord uses `inventory_items_scanned + event_count`; Taxonomy Snapshot uses `inventory_items_scanned + len(taxonomy_snapshot_paths)` for the exact pinned set accumulated during replay; Assignment Reference uses `inventory_items_scanned + lineage.assignment_event_count` (zero when no lineage root exists). Each phase fails closed when that lower bound exceeds the invocation item budget. For these three phases, a returned cursor reserves `min(max_phase_items_per_invocation, max(1, expected_remaining))`: the final reservation shrinks to the expected suffix but retains a one-item probe so an unexpected unindexed file is still detected on resume. The cursor never authorizes a seek or an unchecked skip.
 
 Example for the assignment-reference inventory:
 
@@ -211,7 +211,7 @@ GITHUB_TOKEN=... python -m sfra_memory.cli audit-event-ledger \
   --scan-orphan-facet-assignment-references \
   --max-pages 4 \
   --max-work-pages 4 \
-  --max-items-per-invocation 100000 \
+  --max-items-per-invocation 300000 \
   --max-phase-items-per-invocation 100
 ```
 
@@ -224,14 +224,29 @@ GITHUB_TOKEN=... python -m sfra_memory.cli audit-event-ledger \
   --scan-orphan-facet-assignment-references \
   --max-pages 4 \
   --max-work-pages 4 \
-  --max-items-per-invocation 100000 \
+  --max-items-per-invocation 300000 \
   --max-phase-items-per-invocation 100 \
   --phase-resume-cursor "$NEXT_CURSOR"
 ```
 
 A phase cursor is an ordinal replay target, not proof of prior verification and not a seek offset. Every invocation replays the complete pinned EventLedger and re-enumerates the saved terminal directory prefix. Partial reports leave that phase's orphan count unset until the full directory has been checked. The CLI does not resolve branch heads; use only an approved candidate commit SHA from `main`, never the authoritative `sfra-memory` branch without separate owner authorization.
 
-For network-backed adapters, all three supported terminal path inventories enumerate immutable Git tree entries with the same invocation-owned Tree GET budget used by the audit. Assignment-reference inventory also hydrates each file through its exact blob entry and checks its content digest. Event-record and taxonomy-snapshot inventories reconcile immutable paths without a second path lookup. The path-only compatibility fallback is restricted to local synthetic/legacy adapters.
+Example for bounded catalogue-object reconciliation (resume with the same commit and options):
+
+```bash
+GITHUB_TOKEN=... python -m sfra_memory.cli audit-event-ledger \\
+  --repository yeatu/obsidianGP \\
+  --commit-sha <full-40-character-candidate-commit-sha> \\
+  --scan-catalogue-objects \\
+  --max-pages 4 \\
+  --max-work-pages 4 \\
+  --max-items-per-invocation 300000 \\
+  --max-phase-items-per-invocation 100
+```
+
+When this returns `complete: false`, resume with `--phase-resume-cursor "$NEXT_CURSOR"` and keep the exact commit SHA, profile and all budgets unchanged.
+
+For network-backed adapters, all five supported terminal inventory phases share one invocation-wide Tree GET ceiling of 4,096 attempts. V3 payload auditing also has separate persistent child ceilings: 263 attempts for location-descriptor exact-path reads plus descriptor-directory inventory, and 262 each for interaction and artifact chunk-body reads plus their physical directory inventories. V2 chunk-body reads and physical walks share the same 262-attempt child per namespace. All child budgets consume the same invocation parent; EventLedger roots/B+ nodes, bootstrap and catalogue-object reads remain within the parent ceiling. Event-record and taxonomy-snapshot scans enumerate immutable Git tree entries; payload-chunk, assignment-reference and catalogue-object scans also hydrate exact blob entries without re-resolving paths. Network-backed adapters without the required budgeted exact reader and immutable blob-entry capability fail before bootstrap reads or directory iteration. Path-only compatibility is restricted to local synthetic/legacy adapters.
 
 ## Run tests
 

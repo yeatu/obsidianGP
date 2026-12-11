@@ -8,8 +8,10 @@ import pytest
 
 from sfra_memory.canonical import canonical_json_bytes, content_digest
 from sfra_memory.catalogue_index import (
+    CatalogueIndexError,
     CatalogueIndexPair,
     INDEX_NODE_PATH_PREFIX,
+    PersistentBPlusTree,
     build_catalogue_indexes,
 )
 from sfra_memory.catalogue_object_audit import (
@@ -18,7 +20,11 @@ from sfra_memory.catalogue_object_audit import (
     CatalogueObjectAuditError,
     audit_catalogue_object_files,
 )
-from sfra_memory.github_gitdata import MEMORY_BRANCH, MEMORY_ROOT
+from sfra_memory.github_gitdata import (
+    GitTreeRequestBudget,
+    MEMORY_BRANCH,
+    MEMORY_ROOT,
+)
 
 
 PINNED_COMMIT = "a" * 40
@@ -228,6 +234,19 @@ def test_audit_catalogue_objects_reconciles_all_four_families_at_exact_commit() 
     assert {commit for commit, _path in port.reads} == {PINNED_COMMIT}
 
 
+def test_audit_catalogue_objects_normalizes_lazy_bplus_read_failures(monkeypatch) -> None:
+    def fail_lazy_iteration(self, *, clear_cache_after_node: bool = False):
+        raise CatalogueIndexError("simulated late child-node read failure")
+
+    monkeypatch.setattr(PersistentBPlusTree, "iter_items", fail_lazy_iteration)
+
+    with pytest.raises(
+        CatalogueObjectAuditError,
+        match="candidate v2 catalogue B\\+ index traversal failed",
+    ):
+        audit_catalogue_object_files(populated_fixture(), PINNED_COMMIT)
+
+
 def test_audit_catalogue_objects_accepts_four_empty_membership_roots() -> None:
     port = build_fixture({})
 
@@ -386,6 +405,7 @@ def test_inventory_budget_callback_runs_before_exact_blob_hydration() -> None:
             PINNED_COMMIT,
             page_size=2,
             consume_inventory_item=consume_inventory_item,
+            preflight_total_items=lambda _count: None,
         )
 
     assert consumed == ["catalogue objects", "catalogue objects"]
@@ -405,3 +425,252 @@ def test_audit_catalogue_objects_rejects_file_entry_from_another_commit() -> Non
 
     assert port.blob_reads == []
     assert port.object_path_reads == []
+
+
+def test_audit_catalogue_objects_resumes_by_replaying_exact_prefix() -> None:
+    fixture = populated_fixture()
+    port = BlobEntryFixturePort(fixture.files)
+    reservations: list[int] = []
+    results = []
+    phase_position = 0
+
+    while True:
+        result = audit_catalogue_object_files(
+            port,
+            PINNED_COMMIT,
+            page_size=2,
+            phase_position=phase_position,
+            max_phase_items_per_invocation=2,
+            reserve_next_batch=reservations.append,
+        )
+        results.append(result)
+        if result.complete:
+            assert result.next_position is None
+            break
+        assert result.next_position == result.object_file_count
+        phase_position = result.next_position
+
+    assert [result.object_file_count for result in results] == [2, 4, 6, 8]
+    assert [result.complete for result in results] == [False, False, False, True]
+    assert [result.next_position for result in results] == [2, 4, 6, None]
+    assert reservations == [2, 2, 2]
+    # Each invocation rehydrates its entire saved prefix plus its new batch.
+    assert len(port.blob_reads) == 2 + 4 + 6 + 8
+    # The one-path lookahead is metadata-only and never hydrates the next blob.
+    assert len(port.entry_paths) == 3 + 5 + 7 + 8
+    assert results[-1].family_counts == tuple(
+        (family, 2) for family in CATALOGUE_FAMILIES
+    )
+
+
+def test_audit_catalogue_objects_reserves_only_the_remaining_final_batch() -> None:
+    fixture = populated_fixture()
+    port = BlobEntryFixturePort(fixture.files)
+    reservations: list[int] = []
+    results = []
+    phase_position = 0
+
+    while True:
+        result = audit_catalogue_object_files(
+            port,
+            PINNED_COMMIT,
+            page_size=2,
+            phase_position=phase_position,
+            max_phase_items_per_invocation=3,
+            reserve_next_batch=reservations.append,
+        )
+        results.append(result)
+        if result.complete:
+            break
+        assert result.next_position == result.object_file_count
+        phase_position = result.next_position
+
+    assert [result.object_file_count for result in results] == [3, 6, 8]
+    assert [result.complete for result in results] == [False, False, True]
+    assert [result.next_position for result in results] == [3, 6, None]
+    assert reservations == [3, 2]
+    assert len(port.blob_reads) == 3 + 6 + 8
+
+
+def test_audit_catalogue_objects_reserves_next_batch_before_blob_hydration() -> None:
+    fixture = populated_fixture()
+    port = BlobEntryFixturePort(fixture.files)
+
+    def reject_reservation(item_count: int) -> None:
+        assert item_count == 2
+        raise CatalogueObjectAuditError(
+            "catalogue object audit cannot reserve the next full batch"
+        )
+
+    with pytest.raises(
+        CatalogueObjectAuditError,
+        match="cannot reserve the next full batch",
+    ):
+        audit_catalogue_object_files(
+            port,
+            PINNED_COMMIT,
+            page_size=2,
+            max_phase_items_per_invocation=2,
+            reserve_next_batch=reject_reservation,
+        )
+
+    # The iterator has exposed one next entry, but the batch reservation fails
+    # before its blob reader is invoked.
+    assert len(port.entry_paths) == 3
+    assert len(port.blob_reads) == 2
+
+
+def test_audit_catalogue_objects_rejects_cursor_beyond_exact_inventory() -> None:
+    with pytest.raises(
+        CatalogueObjectAuditError,
+        match="cursor position exceeds the exact-commit catalogue object inventory",
+    ):
+        audit_catalogue_object_files(
+            populated_fixture(),
+            PINNED_COMMIT,
+            phase_position=9,
+            max_phase_items_per_invocation=2,
+            reserve_next_batch=lambda _count: None,
+        )
+
+
+def test_audit_catalogue_objects_rejects_phase_position_without_batch_limit() -> None:
+    with pytest.raises(
+        CatalogueObjectAuditError,
+        match="replay position requires a phase item limit",
+    ):
+        audit_catalogue_object_files(
+            populated_fixture(),
+            PINNED_COMMIT,
+            phase_position=1,
+        )
+
+class BudgetedBlobEntryFixturePort(BlobEntryFixturePort):
+    """Network-like port proving directory and node walks share one budget."""
+
+    network_backed = True
+
+    def __init__(self, files: dict[str, bytes]) -> None:
+        super().__init__(files)
+        self.walk_budgets: list[GitTreeRequestBudget] = []
+        self.read_budgets: list[GitTreeRequestBudget] = []
+
+    def read_file_streaming_with_budget(
+        self,
+        commit_sha: str,
+        path: str,
+        *,
+        tree_get_budget: GitTreeRequestBudget,
+    ) -> bytes | None:
+        self.read_budgets.append(tree_get_budget)
+        tree_get_budget.consume()
+        return super().read_file(commit_sha, path)
+
+    def iter_file_entries(
+        self,
+        commit_sha: str,
+        prefix: str,
+        *,
+        tree_get_budget: GitTreeRequestBudget,
+    ):
+        self.walk_budgets.append(tree_get_budget)
+        tree_get_budget.consume()
+        yield from super().iter_file_entries(commit_sha, prefix)
+
+
+class NetworkPathOnlyFixturePort(FixturePort):
+    network_backed = True
+
+    def __init__(self, files: dict[str, bytes]) -> None:
+        super().__init__(files)
+        self.iteration_calls: list[str] = []
+
+    def iter_paths(self, commit_sha: str, prefix: str) -> Iterator[str]:
+        self.iteration_calls.append(prefix)
+        raise AssertionError("network-backed path-only adapter must fail before walking")
+        yield  # pragma: no cover
+
+
+def test_audit_catalogue_objects_share_invocation_tree_budget_with_blob_walk() -> None:
+    port = BudgetedBlobEntryFixturePort(populated_fixture().files)
+    budget = GitTreeRequestBudget(128, purpose="synthetic catalogue object audit")
+
+    result = audit_catalogue_object_files(
+        port,
+        PINNED_COMMIT,
+        page_size=2,
+        tree_get_budget=budget,
+    )
+
+    assert result.complete is True
+    assert result.object_file_count == 8
+    assert len(port.walk_budgets) == 1
+    assert port.walk_budgets[0] is budget
+    assert port.read_budgets
+    assert all(item is budget for item in port.read_budgets)
+    assert budget.used > len(port.walk_budgets)
+
+
+def test_audit_catalogue_objects_rejects_network_path_only_adapter_before_reads() -> None:
+    port = NetworkPathOnlyFixturePort(populated_fixture().files)
+    budget = GitTreeRequestBudget(128, purpose="synthetic network-only guard")
+
+    with pytest.raises(
+        CatalogueObjectAuditError,
+        match="network-backed catalogue object audit requires iter_file_entries",
+    ):
+        audit_catalogue_object_files(
+            port,
+            PINNED_COMMIT,
+            tree_get_budget=budget,
+        )
+
+    assert port.reads == []
+    assert port.iteration_calls == []
+
+
+def test_audit_catalogue_objects_rejects_partial_blob_entry_capability_before_reads() -> None:
+    class PartialBlobEntryPort(FixturePort):
+        def iter_file_entries(self, commit_sha: str, prefix: str):
+            raise AssertionError("partial blob-entry capability must fail before iteration")
+            yield  # pragma: no cover
+
+    port = PartialBlobEntryPort(populated_fixture().files)
+
+    with pytest.raises(
+        CatalogueObjectAuditError,
+        match="incomplete blob-entry streaming interface",
+    ):
+        audit_catalogue_object_files(port, PINNED_COMMIT)
+
+    assert port.reads == []
+
+
+def test_catalogue_object_audit_preflights_full_indexed_count_before_directory_scan() -> None:
+    source = populated_fixture()
+    port = BlobEntryFixturePort(source.files)
+    observed_counts: list[int] = []
+
+    def reject_full_inventory(item_count: int) -> None:
+        observed_counts.append(item_count)
+        raise CatalogueObjectAuditError(
+            "catalogue object inventory cannot complete under the shared item budget"
+        )
+
+    with pytest.raises(
+        CatalogueObjectAuditError,
+        match="cannot complete under the shared item budget",
+    ):
+        audit_catalogue_object_files(
+            port,
+            PINNED_COMMIT,
+            consume_inventory_item=lambda _phase: None,
+            preflight_total_items=reject_full_inventory,
+        )
+
+    # The four exact root counts are known, but the physical object directory
+    # must not be opened once the complete replay cost is known to exceed budget.
+    assert observed_counts == [8]
+    assert port.entry_paths == []
+    assert port.blob_reads == []
+

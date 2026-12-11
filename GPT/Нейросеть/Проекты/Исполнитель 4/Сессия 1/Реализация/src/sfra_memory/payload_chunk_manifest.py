@@ -221,7 +221,9 @@ def verify_payload_chunk_manifest(
 
     The callback must read the descriptor's path from the exact commit pinned by
     its caller. This function keeps only the current part bytes and a running
-    SHA-256 state; it never materializes the complete payload or a path set.
+    SHA-256 state; it never materializes the complete payload or a second raw
+    manifest list/tuple. Two duplicate-detection sets remain bounded by the
+    configured maximum manifest part count.
     """
     if not isinstance(manifest, PayloadChunkManifest):
         raise PayloadChunkManifestError("payload manifest must be parsed before content verification")
@@ -240,64 +242,40 @@ def verify_payload_chunk_manifest(
     ):
         raise PayloadChunkManifestError("parsed payload manifest metadata is malformed")
 
-    raw_parts: list[dict[str, Any]] = []
-    for part in manifest.parts:
-        if not isinstance(part, PayloadChunkManifestPart):
-            raise PayloadChunkManifestError("parsed payload manifest contains an invalid part record")
-        raw_part: dict[str, Any] = {
-            "path": part.path,
-            "sha256": part.sha256,
-            "byte_size": part.byte_size,
-        }
-        if manifest.version == 2:
-            raw_part["path_scheme"] = part.path_scheme
-        raw_parts.append(raw_part)
+    # Public dataclass constructors are not a trust boundary. Revalidate the
+    # immutable metadata tuple directly instead of serializing it to a second
+    # list of dictionaries and parsing that list into another tuple. This
+    # preserves all parser guarantees while keeping only the original parts
+    # tuple plus the duplicate-detection sets alive during verification.
+    if (
+        not isinstance(manifest.namespace, str)
+        or manifest.namespace not in PAYLOAD_CHUNK_NAMESPACES
+        or not isinstance(manifest.media_type, str)
+        or not manifest.media_type.strip()
+    ):
+        raise PayloadChunkManifestError("parsed payload manifest metadata is malformed")
 
-    if manifest.version == 1:
-        raw_manifest: dict[str, Any] = {
-            "media_type": manifest.media_type,
-            "sha256": manifest.sha256,
-            "byte_size": manifest.byte_size,
-            "parts": raw_parts,
-        }
-    else:
-        raw_manifest = {
-            "format": PAYLOAD_CHUNK_MANIFEST_V2_FORMAT,
-            "schema_version": 2,
-            "media_type": manifest.media_type,
-            "sha256": manifest.sha256,
-            "byte_size": manifest.byte_size,
-            "parts": raw_parts,
-        }
-
-    # Public dataclass constructors are not a trust boundary. Re-run the
-    # complete metadata contract before invoking the exact-commit byte reader;
-    # this also enforces v1-flat-only and duplicate path/digest rejection.
-    manifest = parse_payload_chunk_manifest(
-        raw_manifest,
-        namespace=manifest.namespace,
-        max_total_bytes=MAX_PAYLOAD_MANIFEST_BYTES,
-        max_part_bytes=MAX_BLOB_BYTES,
-        max_parts=MAX_PAYLOAD_MANIFEST_PARTS,
-    )
-
-    running_hash = hashlib.sha256()
-    observed_total = 0
+    seen_paths: set[str] = set()
+    seen_digests: set[str] = set()
+    observed_metadata_size = 0
     for part in manifest.parts:
         if not isinstance(part, PayloadChunkManifestPart):
             raise PayloadChunkManifestError("parsed payload manifest contains an invalid part record")
         if (
             not isinstance(part.sha256, str)
             or _SHA256_REF_RE.fullmatch(part.sha256) is None
+            or not isinstance(part.path, str)
             or type(part.byte_size) is not int
             or not 1 <= part.byte_size <= MAX_BLOB_BYTES
             or not isinstance(part.path_scheme, str)
         ):
             raise PayloadChunkManifestError("parsed payload manifest part metadata is malformed")
-        if part.path_scheme not in _SUPPORTED_PATH_SCHEMES:
+        if manifest.version == 1 and part.path_scheme != FLAT_SHA256_V1:
+            raise PayloadChunkManifestError("parsed payload manifest part path is not canonical")
+        if manifest.version == 2 and part.path_scheme not in _SUPPORTED_PATH_SCHEMES:
             raise PayloadChunkManifestError("parsed payload manifest part scheme is unsupported")
         try:
-            validate_payload_chunk_path(
+            canonical_path = validate_payload_chunk_path(
                 part.path,
                 namespace=manifest.namespace,
                 digest=part.sha256,
@@ -305,7 +283,29 @@ def verify_payload_chunk_manifest(
             )
         except PayloadChunkPathError:
             raise PayloadChunkManifestError("parsed payload manifest part path is not canonical") from None
+        if (
+            canonical_path != part.path
+            or canonical_path in seen_paths
+            or part.sha256 in seen_digests
+        ):
+            raise PayloadChunkManifestError(
+                "payload manifest contains duplicate physical paths or namespace-qualified chunk digests"
+            )
+        seen_paths.add(canonical_path)
+        seen_digests.add(part.sha256)
+        observed_metadata_size += part.byte_size
+        if (
+            observed_metadata_size > manifest.byte_size
+            or observed_metadata_size > MAX_PAYLOAD_MANIFEST_BYTES
+        ):
+            raise PayloadChunkManifestError("payload chunk part sizes exceed the aggregate manifest size")
 
+    if observed_metadata_size != manifest.byte_size:
+        raise PayloadChunkManifestError("payload chunk part sizes do not equal the aggregate manifest size")
+
+    running_hash = hashlib.sha256()
+    observed_total = 0
+    for part in manifest.parts:
         chunk = read_part(part)
         if (
             not isinstance(chunk, bytes)

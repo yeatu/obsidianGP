@@ -33,6 +33,7 @@ from sfra_memory.catalogue_object_audit import CATALOGUE_FAMILIES, OBJECT_DIRECT
 from sfra_memory.github_gitdata import (
     BranchConflict,
     GitTreeRequestBudget,
+    MAX_PAYLOAD_CHUNK_NAMESPACE_TREE_GETS,
     MEMORY_BRANCH,
     MEMORY_ROOT,
 )
@@ -328,50 +329,205 @@ def test_event_ledger_cursor_rejects_wrong_commit_or_root() -> None:
         loaded.page_from_cursor(forged_out_of_range, 5)
 
 
-def test_million_event_ledger_fixture_has_bounded_three_root_storage() -> None:
-    count = 1_000_000
+def test_large_event_ledger_fixture_has_bounded_three_root_storage() -> None:
+    # Keep the coordinated three-root contract at a representative scale.
+    # The one-million acceptance case below isolates the ordered sequence root.
+    count = 20_000
+    rows = [(synthetic_id(sequence), event_sha(sequence + 1)) for sequence in range(count)]
+    index_options = {"leaf_capacity": 1024, "fanout": 128}
+
+    # Build each root with the linear bulk loader. Calling pair.validate() here
+    # would perform one full B+ leaf decode for every event-digest point lookup;
+    # its cost grows with both the event count and leaf capacity. This scale
+    # fixture instead validates each immutable tree once and streams all three
+    # mappings against the expected rows in key order. Small pair.validate()
+    # contract tests continue to exercise the point-lookup path.
+    event_id_entries = sorted(
+        (event_id_key(event_id), digest)
+        for event_id, digest in rows
+    )
+    event_digest_entries = sorted(
+        (digest, event_sequence_key(sequence + 1))
+        for sequence, (_event_id, digest) in enumerate(rows)
+    )
     ordered = PersistentBPlusTree.bulk_load(
         "ordered",
-        ((sequence, event_sha(sequence + 1)) for sequence in range(count)),
-        leaf_capacity=1024,
-        fanout=128,
+        (
+            (sequence, digest)
+            for sequence, (_event_id, digest) in enumerate(rows)
+        ),
+        **index_options,
     )
     event_ids = PersistentBPlusTree.bulk_load(
         "mapping",
-        (
-            (f"sha256:{count + sequence:064x}", event_sha(sequence + 1))
-            for sequence in range(count)
-        ),
-        leaf_capacity=1024,
-        fanout=128,
+        event_id_entries,
+        **index_options,
     )
     event_digests = PersistentBPlusTree.bulk_load(
         "mapping",
-        (
-            (event_sha(sequence + 1), f"sha256:{2 * count + sequence:064x}")
-            for sequence in range(count)
-        ),
-        leaf_capacity=1024,
-        fanout=128,
+        event_digest_entries,
+        **index_options,
     )
-    payload_chunks = PersistentBPlusTree.bulk_load("mapping", (), leaf_capacity=1024, fanout=128)
+    payload_chunks = PersistentBPlusTree.bulk_load("mapping", (), **index_options)
     pair = EventLedgerIndexPair(ordered, event_ids, event_digests, payload_chunks)
-    root = pair.root_descriptor()
+    root_bytes = pair.root_descriptor()
+    root = json.loads(root_bytes)
 
     assert pair.event_count == count
-    assert ordered.height == event_ids.height == event_digests.height == 2
-    assert max(map(len, ordered.nodes.values())) < MAX_BLOB_BYTES
-    assert max(map(len, event_ids.nodes.values())) < MAX_BLOB_BYTES
-    assert max(map(len, event_digests.nodes.values())) < MAX_BLOB_BYTES
-    assert len(root) < MAX_BLOB_BYTES
-    assert len(ordered.nodes) < 1100
-    assert len(event_ids.nodes) < 1100
-    assert len(event_digests.nodes) < 1100
-    for sequence in (0, 1, 255, 65_537, count - 1):
-        digest = event_sha(sequence + 1)
-        assert ordered.get(sequence) == digest
-        assert event_ids.get(f"sha256:{count + sequence:064x}") == digest
-        assert event_digests.get(digest) == f"sha256:{2 * count + sequence:064x}"
+    assert pair.ordered.height == pair.event_ids.height == pair.event_digests.height
+    assert root["event_count"] == count
+    for tree in (pair.ordered, pair.event_ids, pair.event_digests, pair.payload_chunks):
+        assert tree.validate().count == tree.root.count
+        assert max(map(len, tree.nodes.values())) < MAX_BLOB_BYTES
+    assert len(root_bytes) < MAX_BLOB_BYTES
+
+    # Verify every sequence, event-ID and digest reference in one streaming
+    # pass per root. This preserves full cross-root coverage without repeatedly
+    # re-parsing the same bounded B+ leaf through point lookups.
+    for sequence, actual in enumerate(pair.ordered.iter_items()):
+        assert actual == (sequence, rows[sequence][1])
+    for actual, expected in zip(pair.event_ids.iter_items(), event_id_entries, strict=True):
+        assert actual == expected
+    for actual, expected in zip(pair.event_digests.iter_items(), event_digest_entries, strict=True):
+        assert actual == expected
+
+def test_bulk_load_keeps_only_nodes_reachable_from_root() -> None:
+    cases = (
+        ([], 4),
+        ([(0, event_sha(1))], 4),
+        ([(sequence, event_sha(sequence + 1)) for sequence in range(9)], 2),
+    )
+    for entries, leaf_capacity in cases:
+        tree = PersistentBPlusTree.bulk_load(
+            "ordered",
+            entries,
+            leaf_capacity=leaf_capacity,
+            fanout=3,
+        )
+        tree.validate()
+        reachable = tree.reachable_node_hashes()
+        assert set(tree.nodes) == reachable
+        assert set(tree.refs) == reachable
+        assert set(tree.created_nodes) == reachable
+
+
+def test_event_ledger_ordered_index_bulk_loads_one_million_synthetic_references() -> None:
+    """Exercise one million ordered event references through a persisted stream."""
+    event_count = 1_000_000
+    draft = PersistentBPlusTree.bulk_load(
+        "ordered",
+        ((sequence, event_sha(sequence + 1)) for sequence in range(event_count)),
+        # 4,096 serialized ordered entries remain below the 512 KiB Git blob
+        # ceiling and reduce persisted node count while retaining a fixed bound.
+        leaf_capacity=4_096,
+        fanout=128,
+    )
+
+    assert draft.root.count == event_count
+    assert (draft.root.minimum, draft.root.maximum) == (0, event_count - 1)
+    assert draft.height == 2
+    assert len(draft.nodes) < 1_100
+    assert all(len(raw) <= MAX_BLOB_BYTES for raw in draft.nodes.values())
+
+    root_ref = draft.root
+    node_files = {
+        event_ledger_node_path(digest): raw
+        for digest, raw in draft.created_nodes.items()
+    }
+    assert len(node_files) == len(draft.nodes)
+    del draft
+
+    class ExactNodePort:
+        __slots__ = ("files", "read_count")
+
+        def __init__(self, files: dict[str, bytes]) -> None:
+            self.files = files
+            self.read_count = 0
+
+        def read_file(self, commit_sha: str, path: str) -> bytes | None:
+            if commit_sha != "a" * 40:
+                raise AssertionError("ordered index reader escaped its pinned commit")
+            self.read_count += 1
+            return self.files.get(path)
+
+        def read_file_streaming(self, commit_sha: str, path: str) -> bytes | None:
+            return self.read_file(commit_sha, path)
+
+    port = ExactNodePort(node_files)
+    index = PersistentBPlusTree.from_persisted_root(
+        "ordered",
+        root_ref,
+        leaf_capacity=4_096,
+        fanout=128,
+        port=port,
+        commit_sha="a" * 40,
+        node_path_prefix=EVENT_LEDGER_NODE_PATH_PREFIX,
+        node_path_sharded=True,
+        read_path_streaming=True,
+    )
+    assert not index.created_nodes
+
+    # Boundary and tail pages use the same exact-commit page reader as replay.
+    # Exercise each important page against a cold lazy cache. This proves
+    # immutable exact-commit root/node reads stay within one B+ path per page.
+    page_cases = (
+        (0, 1, [(0, event_sha(1))]),
+        (
+            4_095,
+            3,
+            [
+                (4_095, event_sha(4_096)),
+                (4_096, event_sha(4_097)),
+                (4_097, event_sha(4_098)),
+            ],
+        ),
+        (
+            event_count - 10,
+            10,
+            [
+                (sequence, event_sha(sequence + 1))
+                for sequence in range(event_count - 10, event_count)
+            ],
+        ),
+    )
+    tree_height = index.height
+    index.nodes.clear()
+    index.refs.clear()
+    for start_position, page_limit, expected in page_cases:
+        index.nodes.clear()
+        index.refs.clear()
+        reads_before_page = port.read_count
+        assert index.page(start_position, page_limit) == expected
+        # A page touches only the root-to-leaf path, not the million-entry tree.
+        assert port.read_count - reads_before_page <= tree_height + 2
+        assert len(index.nodes) <= tree_height + 2
+        assert len(index.refs) <= tree_height + 2
+        assert not index.created_nodes
+
+    assert index.root.count == event_count
+    index.nodes.clear()
+    index.refs.clear()
+    assert not index.nodes
+    assert not index.refs
+    assert not index.created_nodes
+
+    # Stream the entire persisted tree once with caches cleared before each
+    # bounded leaf batch is yielded. Do not collect the million-item output.
+    index.nodes.clear()
+    index.refs.clear()
+    reads_before_stream = port.read_count
+    scanned = 0
+    for scanned, (sequence, digest_value) in enumerate(
+        index.iter_items(clear_cache_after_node=True),
+        start=0,
+    ):
+        assert sequence == scanned
+        assert not index.nodes and not index.refs and not index.created_nodes
+        if scanned in (0, event_count // 2, event_count - 1):
+            assert digest_value == event_sha(scanned + 1)
+    assert scanned + 1 == event_count
+    assert port.read_count - reads_before_stream == len(node_files)
+    assert not index.nodes and not index.refs and not index.created_nodes
 
 
 def test_unpersisted_event_ledger_draft_cannot_issue_or_serve_persisted_cursors() -> None:
@@ -3403,35 +3559,50 @@ def test_inventory_item_budget_exact_boundary_succeeds_for_taxonomy_snapshots():
 
 def test_inventory_item_budget_fails_before_processing_excess_taxonomy_snapshot():
     port = make_valid_candidate_taxonomy_history()
+    exact_commit = port.head
+    port.path_scan_calls.clear()
 
     with pytest.raises(
         EventLedgerStreamAuditError,
-        match="inventory item budget 2 exceeded during taxonomy snapshots",
+        match="taxonomy snapshot inventory cannot complete under the shared item budget",
     ):
         audit_event_ledger_stream(
             port,
-            port.head,
+            exact_commit,
             page_size=1,
             scan_orphan_taxonomy_snapshots=True,
             max_items_per_invocation=2,
         )
 
+    # The exact referenced snapshot count is known from the event replay, so
+    # the auditor rejects before opening the physical taxonomy directory.
+    assert port.path_scan_calls == []
+
 
 def test_inventory_item_budget_is_shared_across_taxonomy_and_event_record_scans():
     port = make_valid_candidate_taxonomy_history()
+    exact_commit = port.head
+    port.path_scan_calls.clear()
 
     with pytest.raises(
         EventLedgerStreamAuditError,
-        match="inventory item budget 3 exceeded during event records",
+        match="event-record inventory cannot complete under the shared item budget",
     ):
         audit_event_ledger_stream(
             port,
-            port.head,
+            exact_commit,
             page_size=1,
             scan_orphan_taxonomy_snapshots=True,
             scan_orphan_event_records=True,
             max_items_per_invocation=3,
         )
+
+    taxonomy_prefix = f"{MEMORY_ROOT}taxonomy/"
+    assert (exact_commit, taxonomy_prefix) in port.path_scan_calls
+    assert not any(
+        commit == exact_commit and prefix == EVENT_RECORD_PATH_PREFIX
+        for commit, prefix in port.path_scan_calls
+    )
 
 
 def test_inventory_item_budget_stops_event_record_scan_at_the_shared_limit():
@@ -3540,7 +3711,7 @@ def test_inventory_item_budget_stops_catalogue_object_scan_before_excess_hydrati
 
     with pytest.raises(
         EventLedgerStreamAuditError,
-        match="catalogue object inventory audit failed: event-ledger inventory item budget 1 exceeded during catalogue objects",
+        match="catalogue object inventory audit failed: catalogue object inventory cannot complete under the shared item budget",
     ):
         audit_event_ledger_stream(
             port,
@@ -3554,7 +3725,8 @@ def test_inventory_item_budget_stops_catalogue_object_scan_before_excess_hydrati
         path for _commit, path in port.read_calls
         if path.startswith(OBJECT_DIRECTORY_PREFIX)
     ]
-    assert len(object_reads) == 1
+    assert object_reads == []
+    assert port.path_scan_calls == []
 
 
 def test_inventory_item_budget_changes_the_cursor_profile_and_resume_binding():
@@ -3589,7 +3761,7 @@ def test_inventory_item_budget_changes_the_cursor_profile_and_resume_binding():
         )
 
 
-@pytest.mark.parametrize("value", [0, -1, True, 100_001, "3"])
+@pytest.mark.parametrize("value", [0, -1, True, 300_001, "3"])
 def test_inventory_item_budget_rejects_invalid_bounds(value):
     port, _root = make_empty_atomic_ledger_port()
     with pytest.raises(
@@ -3723,9 +3895,27 @@ def test_streaming_audit_uses_exact_commit_blob_entries_for_chunk_inventory() ->
             super().__init__(initial_head, initial_files)
             self.blob_entry_scans = []
             self.blob_entry_reads = []
+            self.blob_entry_tree_budgets = []
+            self.directory_child_budgets = []
+            self.exact_read_tree_budgets = []
+            self.exact_read_calls = []
 
-        def iter_file_entries(self, commit_sha, prefix):
+        def read_file_streaming_with_budget(self, commit_sha, path, *, tree_get_budget):
+            self.exact_read_tree_budgets.append(tree_get_budget)
+            self.exact_read_calls.append((commit_sha, path, tree_get_budget))
+            tree_get_budget.consume()
+            return self.read_file(commit_sha, path)
+
+        def iter_file_entries(self, commit_sha, prefix, *, tree_get_budget=None):
             self.blob_entry_scans.append((commit_sha, prefix))
+            self.blob_entry_tree_budgets.append((prefix, tree_get_budget))
+            if prefix.startswith(("memory/v1/interactions/chunks/", "memory/v1/artifacts/chunks/")):
+                walk_budget = tree_get_budget.child(
+                    MAX_PAYLOAD_CHUNK_NAMESPACE_TREE_GETS,
+                    purpose=f"synthetic {prefix} physical walk",
+                )
+                self.directory_child_budgets.append((prefix, walk_budget))
+                walk_budget.consume()
             snapshot = self.snapshots.get(commit_sha)
             if snapshot is None:
                 raise ValueError("unknown immutable commit")
@@ -3769,7 +3959,12 @@ def test_streaming_audit_uses_exact_commit_blob_entries_for_chunk_inventory() ->
         orphan_digest,
         SHA256_PREFIX_2_V1,
     )
-    port.snapshots[exact_head][orphan_path] = orphan_bytes
+    exact_head = port.commit_files(
+        {orphan_path: orphan_bytes},
+        expected_head=exact_head,
+        message="Synthetic immutable payload inventory snapshot with orphan chunk",
+    )
+    port.network_backed = True
     port.read_calls.clear()
     port.path_scan_calls.clear()
     port.blob_entry_scans.clear()
@@ -3787,6 +3982,36 @@ def test_streaming_audit_uses_exact_commit_blob_entries_for_chunk_inventory() ->
         (exact_head, "memory/v1/interactions/chunks/"),
         (exact_head, "memory/v1/artifacts/chunks/"),
     ]
+    assert len(port.exact_read_tree_budgets) > 0
+    shared_tree_budget = port.exact_read_tree_budgets[0]
+    chunk_budgeted_reads = [
+        (path, budget)
+        for commit, path, budget in port.exact_read_calls
+        if commit == exact_head and path == flat_path
+    ]
+    assert len(chunk_budgeted_reads) == 1
+    chunk_budget = chunk_budgeted_reads[0][1]
+    assert all(
+        budget is shared_tree_budget
+        or (
+            budget.parent is shared_tree_budget
+            and budget.limit == MAX_PAYLOAD_CHUNK_NAMESPACE_TREE_GETS
+        )
+        for budget in port.exact_read_tree_budgets
+    )
+    assert len(port.blob_entry_tree_budgets) == 2
+    assert len(port.directory_child_budgets) == 2
+    assert port.blob_entry_tree_budgets[0][0] == "memory/v1/interactions/chunks/"
+    assert port.blob_entry_tree_budgets[1][0] == "memory/v1/artifacts/chunks/"
+    assert port.blob_entry_tree_budgets[0][1] is chunk_budget
+    artifact_namespace_budget = port.blob_entry_tree_budgets[1][1]
+    assert artifact_namespace_budget is not chunk_budget
+    assert artifact_namespace_budget.parent is shared_tree_budget
+    assert artifact_namespace_budget.limit == MAX_PAYLOAD_CHUNK_NAMESPACE_TREE_GETS
+    assert port.directory_child_budgets[0][0] == "memory/v1/interactions/chunks/"
+    assert port.directory_child_budgets[0][1].parent is chunk_budget
+    assert port.directory_child_budgets[1][0] == "memory/v1/artifacts/chunks/"
+    assert port.directory_child_budgets[1][1].parent is artifact_namespace_budget
     assert port.blob_entry_reads == [
         (exact_head, flat_path),
         (exact_head, orphan_path),
@@ -3796,6 +4021,190 @@ def test_streaming_audit_uses_exact_commit_blob_entries_for_chunk_inventory() ->
     # either path through the Git tree.
     assert port.read_calls.count((exact_head, flat_path)) == 1
     assert (exact_head, orphan_path) not in port.read_calls
+    # The manifest's indexed B+ lookup and the exact chunk read must use a
+    # namespace child of the invocation-wide budget, not the unmetered v2
+    # compatibility reader. This catches regressions hidden by the bootstrap
+    # reads above, which already use the invocation parent.
+    assert chunk_budget is not shared_tree_budget
+    assert chunk_budget.parent is shared_tree_budget
+    assert chunk_budget.limit == MAX_PAYLOAD_CHUNK_NAMESPACE_TREE_GETS
+    assert port.path_scan_calls == []
+
+
+
+def test_local_legacy_adapter_without_budgeted_reader_uses_exact_commit_reader() -> None:
+    port, _root = make_empty_atomic_ledger_port()
+
+    class LegacyLocalPort:
+        def __getattr__(self, name):
+            if name == "read_file_streaming_with_budget":
+                raise AttributeError(name)
+            return getattr(port, name)
+
+    result = audit_event_ledger_stream(
+        LegacyLocalPort(),
+        port.head,
+        page_size=1,
+    )
+
+    assert result.complete is True
+    assert result.commit_sha == port.head
+
+
+@pytest.mark.parametrize(
+    ("namespace", "record_kind", "record_factory"),
+    (
+        ("interactions", "interaction_record", interaction_chunk_record),
+        ("artifacts", "computation_artifact", artifact_chunk_record),
+    ),
+)
+def test_v2_payload_replay_and_physical_walk_share_one_namespace_tree_budget(
+    monkeypatch,
+    namespace,
+    record_kind,
+    record_factory,
+) -> None:
+    import sfra_memory.github_gitdata as github_gitdata_module
+
+    monkeypatch.setattr(
+        github_gitdata_module,
+        "MAX_PAYLOAD_CHUNK_NAMESPACE_TREE_GETS",
+        1,
+    )
+
+    class ColdCacheNetworkPort(AtomicEventLedgerPort):
+        def __init__(self, initial_head, initial_files):
+            super().__init__(initial_head, initial_files)
+            self.exact_budget_reads = []
+            self.walk_parent_budgets = []
+            self.physical_tree_gets = 0
+            self.blocked_prefix = None
+            self.blob_reads = []
+
+        def read_file_streaming_with_budget(self, commit_sha, path, *, tree_get_budget):
+            self.exact_budget_reads.append((commit_sha, path, tree_get_budget))
+            tree_get_budget.consume()
+            return self.read_file(commit_sha, path)
+
+        def iter_file_entries(self, commit_sha, prefix, *, tree_get_budget):
+            self.walk_parent_budgets.append((prefix, tree_get_budget))
+            if prefix.startswith((
+                "memory/v1/interactions/chunks/",
+                "memory/v1/artifacts/chunks/",
+            )):
+                # GitHubGitDataPort adds its own physical-walk child below the
+                # persistent namespace child shared with exact manifest reads.
+                walk_budget = tree_get_budget.child(
+                    github_gitdata_module.MAX_PAYLOAD_CHUNK_NAMESPACE_TREE_GETS,
+                    purpose=f"synthetic {namespace} physical walk",
+                )
+                try:
+                    walk_budget.consume()
+                except github_gitdata_module.GitDataError:
+                    self.blocked_prefix = prefix
+                    raise
+                # Count only after consume(), matching charge-before-I/O.
+                self.physical_tree_gets += 1
+            snapshot = self.snapshots[commit_sha]
+            for path in sorted(snapshot):
+                if path.startswith(prefix):
+                    yield SimpleNamespace(
+                        commit_sha=commit_sha,
+                        path=path,
+                        size=len(snapshot[path]),
+                        blob_sha="a" * 40,
+                    )
+
+        def read_blob_entry(self, entry):
+            raw = self.snapshots[entry.commit_sha].get(entry.path)
+            if raw is None or len(raw) != entry.size:
+                raise ValueError("immutable blob entry is missing or changed")
+            self.blob_reads.append(entry.path)
+            return raw
+
+    base_port, _root = make_empty_atomic_ledger_port()
+    port = ColdCacheNetworkPort(
+        base_port.head,
+        base_port.snapshots[base_port.head],
+    )
+    payload_record, flat_path, chunk_bytes = record_factory(1)
+    append_synthetic_payload_event(
+        port,
+        number=1,
+        record_kind=record_kind,
+        payload_record=payload_record,
+        chunk_path=flat_path,
+        chunk_bytes=chunk_bytes,
+    )
+    exact_commit = port.head
+    port.network_backed = True
+
+    with pytest.raises(EventLedgerStreamAuditError):
+        audit_event_ledger_stream(
+            port,
+            exact_commit,
+            page_size=1,
+            scan_orphan_payload_chunks=True,
+        )
+
+    replay_reads = [
+        budget
+        for commit_sha, path, budget in port.exact_budget_reads
+        if commit_sha == exact_commit and path == flat_path
+    ]
+    assert len(replay_reads) == 1
+    namespace_budget = replay_reads[0]
+    assert namespace_budget.limit == 1
+    assert namespace_budget.used == 1
+    assert namespace_budget.parent is not None
+
+    target_prefix = f"memory/v1/{namespace}/chunks/"
+    assert port.walk_parent_budgets[-1][0] == target_prefix
+    # Dataclass equality intentionally ignores the parent field, so identity
+    # is required here: replay and the physical walk must receive the same
+    # persistent namespace child, not a freshly reset budget with equal values.
+    assert port.walk_parent_budgets[-1][1] is namespace_budget
+    assert port.blocked_prefix == target_prefix
+    if namespace == "artifacts":
+        # The empty interactions prefix is allowed under its distinct child,
+        # which still shares the same invocation-wide parent.
+        assert port.walk_parent_budgets[0][0] == "memory/v1/interactions/chunks/"
+        interaction_budget = port.walk_parent_budgets[0][1]
+        assert interaction_budget is not namespace_budget
+        assert interaction_budget.parent is namespace_budget.parent
+    # The artifact case first walks the empty interaction namespace under its
+    # own child; the exhausted artifact child then rejects before its GET.
+    expected_successful_walks = 0 if namespace == "interactions" else 1
+    assert port.physical_tree_gets == expected_successful_walks
+    assert port.blob_reads == []
+
+
+def test_network_payload_inventory_rejects_path_only_adapter_before_reads() -> None:
+    port, _root = make_empty_atomic_ledger_port()
+    exact_commit = port.head
+    port.network_backed = True
+
+    def unexpected_budgeted_read(_commit_sha, _path, *, tree_get_budget):
+        raise AssertionError("network payload capability preflight must run before reads")
+
+    port.read_file_streaming_with_budget = unexpected_budgeted_read
+    # The fixture's head property reads the snapshot by path. Keep that
+    # setup observation outside the capability-preflight assertion.
+    port.read_calls.clear()
+    port.path_scan_calls.clear()
+
+    with pytest.raises(
+        EventLedgerStreamAuditError,
+        match="network-backed payload inventory requires iter_file_entries\\(\\) and read_blob_entry\\(\\) together",
+    ):
+        audit_event_ledger_stream(
+            port,
+            exact_commit,
+            page_size=1,
+            scan_orphan_payload_chunks=True,
+        )
+
+    assert port.read_calls == []
     assert port.path_scan_calls == []
 
 
@@ -3885,10 +4294,33 @@ def test_streaming_audit_resumes_terminal_event_record_inventory_phase() -> None
         "page_size": 2,
         "scan_orphan_event_records": True,
         "max_work_pages": 3,
-        "max_items_per_invocation": 10,
+        "max_items_per_invocation": 5,
         "max_phase_items_per_invocation": 2,
     }
     exact_commit = port.head
+
+    # Five indexed EventRecords require five inventory items. A one-item
+    # smaller profile must fail before opening the physical prefix.
+    port.path_scan_calls.clear()
+    with pytest.raises(
+        EventLedgerStreamAuditError,
+        match="event-record inventory cannot complete under the shared item budget",
+    ):
+        audit_event_ledger_stream(
+            port,
+            exact_commit,
+            **{**common, "max_items_per_invocation": 4},
+        )
+    assert not any(
+        commit == exact_commit and prefix == EVENT_RECORD_PATH_PREFIX
+        for commit, prefix in port.path_scan_calls
+    )
+    port.path_scan_calls.clear()
+    # The rejected under-capacity call still replayed the EventLedger before
+    # its terminal inventory preflight. Keep the next invocation's read
+    # measurements isolated from that intentional replay.
+    port.read_calls.clear()
+
     first = audit_event_ledger_stream(port, exact_commit, **common)
     assert first.complete is False
     assert first.verified_event_count == first.event_count == 5
@@ -3975,7 +4407,8 @@ def test_streaming_audit_resumes_terminal_event_record_inventory_phase() -> None
     assert port.path_scan_calls[-1] == (exact_commit, EVENT_RECORD_PATH_PREFIX)
 
 
-def test_terminal_event_cursor_reserves_full_next_batch_after_manifest_replay() -> None:
+
+def test_terminal_event_cursor_reserves_one_item_floor_for_unexpected_suffix() -> None:
     port, _root = make_empty_atomic_ledger_port()
     for number in (1, 2):
         record, chunk_path, chunk_bytes = interaction_chunk_record(number)
@@ -3993,39 +4426,45 @@ def test_terminal_event_cursor_reserves_full_next_batch_after_manifest_replay() 
         for path in port.snapshots[port.head]
         if path.startswith(EVENT_RECORD_PATH_PREFIX)
     )
-    orphan_digests = (
-        "sha256:" + "f" * 64,
-        "sha256:" + "f" * 63 + "e",
-    )
-    orphan_paths = tuple(event_record_path(digest) for digest in orphan_digests)
-    assert max(existing_event_paths) < min(orphan_paths)
-    port.commit_files(
-        {
-            orphan_paths[0]: b"synthetic orphan event record one",
-            orphan_paths[1]: b"synthetic orphan event record two",
-        },
+    orphan_digest = "sha256:" + "f" * 64
+    orphan_path = event_record_path(orphan_digest)
+    assert max(existing_event_paths) < orphan_path
+    exact_commit = port.commit_files(
+        {orphan_path: b"synthetic orphan event record"},
         expected_head=port.head,
-        message="Synthetic phase-resume aggregate-budget regression",
+        message="Synthetic phase-resume one-item reservation regression",
     )
 
-    # Event replay consumes two manifest parts. The first terminal batch
-    # consumes two indexed event-record paths, leaving only one slot in the
-    # aggregate budget. A two-item forward cap cannot be replayed safely:
-    # the next invocation would repeat both manifests and the two-item prefix.
+    # Event replay consumes M=2 manifest parts, and the two indexed physical
+    # EventRecords consume two more items. The remaining expected inventory is
+    # zero, but the one-item reservation floor allows the Auditor to continue
+    # once and identify an unexpected extra path rather than issue an
+    # unsupported cursor or silently accept an unscanned suffix.
+    common = {
+        "page_size": 2,
+        "scan_orphan_event_records": True,
+        "max_work_pages": 1,
+        "max_items_per_invocation": 5,
+        "max_phase_items_per_invocation": 2,
+    }
+    first = audit_event_ledger_stream(port, exact_commit, **common)
+    assert first.complete is False
+    assert first.resume_phase == "orphan_event_records"
+    assert first.verified_phase_items == 2
+    assert first.inventory_items_scanned == 4
+    assert first.next_cursor is not None
+    assert first.orphan_event_record_count is None
+
     with pytest.raises(
         EventLedgerStreamAuditError,
-        match="cannot replay its saved prefix and process the full next forward batch",
+        match="event-record directory contains 1 unindexed orphan file",
     ):
         audit_event_ledger_stream(
             port,
-            port.head,
-            page_size=2,
-            scan_orphan_event_records=True,
-            max_work_pages=1,
-            max_items_per_invocation=5,
-            max_phase_items_per_invocation=2,
+            exact_commit,
+            phase_resume_cursor=first.next_cursor,
+            **common,
         )
-
 
 def test_phase_inventory_cursor_rejects_changed_batch_profile_or_snapshot() -> None:
     port, _root = make_empty_atomic_ledger_port()
@@ -4132,6 +4571,28 @@ def test_phase_inventory_cursor_is_restricted_to_its_current_runtime_slice() -> 
             phase_resume_cursor="phase",
         )
 
+
+    for phase_flags in (
+        {
+            "scan_orphan_payload_chunks": True,
+            "scan_catalogue_objects": True,
+        },
+        {
+            "scan_orphan_facet_assignment_references": True,
+            "scan_catalogue_objects": True,
+        },
+    ):
+        with pytest.raises(
+            EventLedgerStreamAuditError,
+            match="exactly one terminal phase",
+        ):
+            audit_event_ledger_stream(
+                port,
+                port.head,
+                max_work_pages=1,
+                max_phase_items_per_invocation=1,
+                **phase_flags,
+            )
 
 def test_streaming_audit_resumes_terminal_assignment_reference_inventory_phase() -> None:
     port = make_candidate_assignment_history()
@@ -4596,8 +5057,10 @@ def test_assignment_reference_inventory_rejects_network_path_only_adapter_before
     "inventory_flag",
     ["scan_orphan_event_records", "scan_orphan_taxonomy_snapshots"],
 )
-def test_network_terminal_inventory_rejects_path_only_adapter_before_reads(
+@pytest.mark.parametrize("capability_mode", ["path_only", "half_pair"])
+def test_network_terminal_inventory_rejects_incomplete_blob_entry_capability_before_reads(
     inventory_flag: str,
+    capability_mode: str,
 ) -> None:
     if inventory_flag == "scan_orphan_event_records":
         port, _root = make_empty_atomic_ledger_port()
@@ -4608,7 +5071,6 @@ def test_network_terminal_inventory_rejects_path_only_adapter_before_reads(
     # Resolve the synthetic port's exact commit before clearing observations;
     # reading port.head itself goes through the fixture's exact-path reader.
     exact_commit = port.head
-
     iterator_calls: list[str] = []
 
     def budgeted_read_must_not_start(
@@ -4617,16 +5079,33 @@ def test_network_terminal_inventory_rejects_path_only_adapter_before_reads(
         *,
         tree_get_budget: GitTreeRequestBudget,
     ) -> bytes | None:
-        raise AssertionError("path-only network inventory must fail before bootstrap reads")
+        raise AssertionError(
+            "incomplete network blob-entry capability must fail before bootstrap reads"
+        )
 
     def iter_paths(commit_sha: str, prefix: str):
         iterator_calls.append(prefix)
         raise AssertionError("path-only network inventory must fail before iteration")
         yield  # pragma: no cover
 
+    def iter_file_entries(
+        commit_sha: str,
+        prefix: str,
+        *,
+        tree_get_budget: GitTreeRequestBudget,
+    ):
+        iterator_calls.append(prefix)
+        raise AssertionError("half-advertised blob-entry capability must fail before iteration")
+        yield  # pragma: no cover
+
     port.network_backed = True
     port.read_file_streaming_with_budget = budgeted_read_must_not_start
-    port.iter_paths = iter_paths
+    port.read_blob_entry = None
+    if capability_mode == "path_only":
+        port.iter_paths = iter_paths
+    else:
+        port.iter_file_entries = iter_file_entries
+
     # Fixture construction may itself read the candidate HEAD and roots.
     # Reset observations so this assertion covers only the call under test.
     port.read_calls.clear()
@@ -4634,7 +5113,7 @@ def test_network_terminal_inventory_rejects_path_only_adapter_before_reads(
 
     with pytest.raises(
         EventLedgerStreamAuditError,
-        match=r"network-backed terminal path inventories require iter_file_entries",
+        match=r"network-backed terminal path inventories require iter_file_entries\(\) and read_blob_entry\(\) together",
     ):
         audit_event_ledger_stream(
             port,
@@ -4687,10 +5166,17 @@ def test_network_terminal_path_inventories_share_invocation_tree_budget() -> Non
                     size=len(snapshot[entry_path]),
                 )
 
+    def read_blob_entry(entry):
+        assert entry.commit_sha == exact_commit
+        raw = snapshot.get(entry.path)
+        assert raw is not None and len(raw) == entry.size
+        return raw
+
     port.network_backed = True
     port.read_file_streaming_with_budget = read_file_streaming_with_budget
-    # These path-only scans need tree-entry metadata, not blob contents.
+    # These path-only scans still advertise the complete immutable-entry pair.
     port.iter_file_entries = iter_file_entries
+    port.read_blob_entry = read_blob_entry
 
     result = audit_event_ledger_stream(
         port,
@@ -4842,6 +5328,113 @@ def test_assignment_reference_profile_preflights_full_event_replay_before_direct
     )
     assert port.path_scan_calls == []
 
+
+
+def test_assignment_reference_inventory_reserves_only_the_remaining_final_batch() -> None:
+    port = make_candidate_assignment_history()
+    catalogue = json.loads(
+        port.read_file(port.head, "memory/v1/catalogue/current.json")
+    )
+    taxonomy_digest = catalogue["taxonomy"]["sha256"]
+    for number in (3, 4):
+        record, chunk_path, chunk_bytes = interaction_chunk_record(number)
+        append_synthetic_payload_event(
+            port,
+            number=number,
+            record_kind="interaction_record",
+            payload_record=record,
+            chunk_path=chunk_path,
+            chunk_bytes=chunk_bytes,
+        )
+
+    proposal_time = "2026-12-10T11:00:00Z"
+    proposal = make_candidate_assignment_record(
+        taxonomy_digest,
+        state="proposed",
+        created_at=proposal_time,
+    )
+    append_candidate_assignment(
+        port,
+        proposal,
+        event_id="phase-inventory-reference-tail-proposal",
+        actor_type="assistant",
+        actor_id="synthetic-model",
+        created_at=proposal_time,
+    )
+    review_time = "2026-12-10T11:15:00Z"
+    review = make_candidate_assignment_record(
+        taxonomy_digest,
+        state="confirmed",
+        created_at=review_time,
+        supersedes=proposal["assignment_id"],
+        review={
+            "reviewer": "owner",
+            "reviewed_at": review_time,
+            "outcome": "confirmed",
+        },
+    )
+    append_candidate_assignment(
+        port,
+        review,
+        event_id="phase-inventory-reference-tail-review",
+        actor_type="user",
+        actor_id="owner",
+        created_at=review_time,
+    )
+    third_time = "2026-12-10T11:30:00Z"
+    third = make_candidate_assignment_record(
+        taxonomy_digest,
+        state="proposed",
+        created_at=third_time,
+    )
+    third["target"]["target_id"] = "interaction-lineage-synthetic-other"
+    third["assignment_id"] = logical_record_id(third, "assignment_id")
+    append_candidate_assignment(
+        port,
+        third,
+        event_id="phase-inventory-reference-tail-third",
+        actor_type="assistant",
+        actor_id="synthetic-model",
+        created_at=third_time,
+    )
+
+    exact_commit = port.head
+    common = {
+        "page_size": 5,
+        "max_pages": 2,
+        "max_work_pages": 2,
+        "scan_orphan_facet_assignment_references": True,
+        "max_items_per_invocation": 5,
+        "max_phase_items_per_invocation": 2,
+    }
+    port.path_scan_calls.clear()
+
+    first = audit_event_ledger_stream(port, exact_commit, **common)
+    assert first.complete is False
+    assert first.resume_phase == "orphan_assignment_references"
+    assert first.verified_phase_items == 2
+    assert first.inventory_items_scanned == 4
+    assert first.next_cursor is not None
+
+    final = audit_event_ledger_stream(
+        port,
+        exact_commit,
+        phase_resume_cursor=first.next_cursor,
+        **common,
+    )
+    assert final.complete is True
+    assert final.next_cursor is None
+    assert final.resume_phase is None
+    assert final.verified_phase_items is None
+    assert final.event_count == 7
+    assert final.facet_assignment_events_verified == 3
+    assert final.facet_assignment_reference_file_count == 3
+    assert final.orphan_facet_assignment_reference_count == 0
+    assert final.inventory_items_scanned == 5
+    assert [
+        prefix for commit, prefix in port.path_scan_calls
+        if commit == exact_commit and prefix == FACET_ASSIGNMENT_LINEAGE_REF_PATH_PREFIX
+    ] == [FACET_ASSIGNMENT_LINEAGE_REF_PATH_PREFIX] * 2
 
 def test_streaming_audit_resumes_terminal_taxonomy_snapshot_inventory_phase() -> None:
     port = make_valid_candidate_taxonomy_history()
@@ -5101,12 +5694,588 @@ def test_taxonomy_inventory_completes_at_exact_phase_batch_boundary() -> None:
     assert result.audit_report["completion_status"] == "complete"
 
 
-def test_taxonomy_terminal_cursor_reserves_full_next_batch_after_manifest_replay() -> None:
+def _make_two_namespace_payload_inventory_port():
+    port, _root = make_empty_atomic_ledger_port()
+    interaction, interaction_path, interaction_chunk = interaction_chunk_record(1)
+    append_synthetic_payload_event(
+        port,
+        number=1,
+        record_kind="interaction_record",
+        payload_record=interaction,
+        chunk_path=interaction_path,
+        chunk_bytes=interaction_chunk,
+    )
+    artifact, artifact_path, artifact_chunk = artifact_chunk_record(102)
+    append_synthetic_payload_event(
+        port,
+        number=102,
+        record_kind="computation_artifact",
+        payload_record=artifact,
+        chunk_path=artifact_path,
+        chunk_bytes=artifact_chunk,
+    )
+    return port, interaction_path, artifact_path
+
+
+def test_streaming_audit_resumes_terminal_payload_chunk_inventory_phase():
+    port, interaction_path, artifact_path = _make_two_namespace_payload_inventory_port()
+    exact_commit = port.head
+    # Two EventRecords each replay one manifest part (M=2); their exact V2
+    # payload map has two unique references (R=2), so M+R=4 is the minimum.
+    common = {
+        "page_size": 1,
+        "scan_orphan_payload_chunks": True,
+        "max_pages": 2,
+        "max_work_pages": 2,
+        "max_items_per_invocation": 4,
+        "max_phase_items_per_invocation": 1,
+    }
+
+    full = audit_event_ledger_stream(
+        port,
+        exact_commit,
+        page_size=1,
+        scan_orphan_payload_chunks=True,
+        max_pages=2,
+        max_work_pages=2,
+        max_items_per_invocation=4,
+    )
+    assert full.complete is True
+    assert full.payload_chunk_file_count == 2
+    assert full.orphan_payload_chunk_file_count == 0
+
+    port.read_calls.clear()
+    port.path_scan_calls.clear()
+    first = audit_event_ledger_stream(port, exact_commit, **common)
+    assert first.complete is False
+    assert first.resume_phase == "orphan_payload_chunks"
+    assert first.verified_phase_items == 1
+    assert first.payload_chunk_file_count is None
+    assert first.orphan_payload_chunk_file_count is None
+    assert first.next_cursor is not None
+    assert first.audit_report["phase_counters"]["orphan_payload_chunks"] is None
+
+    cursor = AuditResumeCursor.decode(
+        first.next_cursor,
+        expected_profile=AuditProfile.for_event_ledger_stream(
+            page_size=1,
+            max_pages=2,
+            max_work_pages=2,
+            max_items_per_invocation=4,
+            max_phase_items_per_invocation=1,
+            scan_orphan_payload_chunks=True,
+        ),
+        expected_snapshot=AuditSnapshot(**first.audit_report["snapshot"]),
+        expected_event_count=2,
+    )
+    assert cursor.phase == "orphan_payload_chunks"
+    assert cursor.phase_position == 1
+
+    final = audit_event_ledger_stream(
+        port,
+        exact_commit,
+        phase_resume_cursor=first.next_cursor,
+        **common,
+    )
+    assert final.complete is True
+    assert final.next_cursor is None
+    assert final.resume_phase is None
+    assert final.verified_phase_items is None
+    assert final.payload_chunk_file_count == full.payload_chunk_file_count == 2
+    assert final.orphan_payload_chunk_file_count == full.orphan_payload_chunk_file_count == 0
+    assert final.inventory_items_scanned == 4
+    assert port.path_scan_calls == [
+        (exact_commit, "memory/v1/interactions/chunks/"),
+        (exact_commit, "memory/v1/artifacts/chunks/"),
+        (exact_commit, "memory/v1/interactions/chunks/"),
+        (exact_commit, "memory/v1/artifacts/chunks/"),
+    ]
+    # The prefix chunk is read once during each physical inventory pass, in
+    # addition to the full event/manifest replay on every invocation.
+    assert sum(1 for commit, path in port.read_calls if commit == exact_commit and path == interaction_path) >= 4
+    assert sum(1 for commit, path in port.read_calls if commit == exact_commit and path == artifact_path) >= 2
+
+
+def test_payload_chunk_inventory_exact_batch_boundary_completes_without_extra_cursor():
+    port, _root = make_empty_atomic_ledger_port()
+    interaction, chunk_path, chunk_bytes = interaction_chunk_record(1)
+    append_synthetic_payload_event(
+        port,
+        number=1,
+        record_kind="interaction_record",
+        payload_record=interaction,
+        chunk_path=chunk_path,
+        chunk_bytes=chunk_bytes,
+    )
+
+    result = audit_event_ledger_stream(
+        port,
+        port.head,
+        page_size=1,
+        scan_orphan_payload_chunks=True,
+        max_pages=1,
+        max_work_pages=1,
+        max_items_per_invocation=10,
+        max_phase_items_per_invocation=1,
+    )
+
+    assert result.complete is True
+    assert result.next_cursor is None
+    assert result.resume_phase is None
+    assert result.verified_phase_items is None
+    assert result.payload_chunk_file_count == 1
+    assert result.orphan_payload_chunk_file_count == 0
+    assert result.inventory_items_scanned == 2
+
+
+def test_payload_chunk_resume_fails_closed_on_orphan_in_unscanned_suffix():
+    port, _root = make_empty_atomic_ledger_port()
+    interaction, chunk_path, chunk_bytes = interaction_chunk_record(1)
+    append_synthetic_payload_event(
+        port,
+        number=1,
+        record_kind="interaction_record",
+        payload_record=interaction,
+        chunk_path=chunk_path,
+        chunk_bytes=chunk_bytes,
+    )
+    orphan_bytes = b"orphan physical artifact chunk after the saved inventory prefix"
+    orphan_path = (
+        "memory/v1/artifacts/chunks/"
+        + content_digest(orphan_bytes).split(":", 1)[1]
+        + ".bin"
+    )
+    # Publish a new immutable snapshot. Never mutate bytes behind an existing
+    # commit SHA, because phase cursors bind to that exact commit identity.
+    exact_commit = port.commit_files(
+        {orphan_path: orphan_bytes},
+        expected_head=port.head,
+        message="Synthetic immutable snapshot with an orphan payload chunk",
+        branch=MEMORY_BRANCH,
+    )
+    common = {
+        "page_size": 1,
+        "scan_orphan_payload_chunks": True,
+        "max_pages": 1,
+        "max_work_pages": 1,
+        "max_items_per_invocation": 10,
+        "max_phase_items_per_invocation": 1,
+    }
+
+    first = audit_event_ledger_stream(port, exact_commit, **common)
+    assert first.complete is False
+    assert first.verified_phase_items == 1
+    assert first.next_cursor is not None
+
+    with pytest.raises(EventLedgerStreamAuditError, match="1 unindexed orphan"):
+        audit_event_ledger_stream(
+            port,
+            exact_commit,
+            phase_resume_cursor=first.next_cursor,
+            **common,
+        )
+
+
+def test_payload_chunk_inventory_preflights_replayed_manifests_plus_full_map_before_directory_scan():
+    port, interaction_path, artifact_path = _make_two_namespace_payload_inventory_port()
+    port.path_scan_calls.clear()
+    port.read_calls.clear()
+
+    # M=2 replayed manifest parts plus R=2 indexed physical chunks require
+    # four items. A three-item profile must fail before either namespace walk.
+    with pytest.raises(
+        EventLedgerStreamAuditError,
+        match=(
+            r"v2 payload inventory cannot complete under the shared item budget: "
+            r"2 manifest-part occurrence\(s\) were replayed and 2 physical chunk file\(s\) "
+            r"require at least 4 items, but the selected profile allows 3"
+        ),
+    ):
+        audit_event_ledger_stream(
+            port,
+            port.head,
+            page_size=1,
+            scan_orphan_payload_chunks=True,
+            max_pages=2,
+            max_work_pages=2,
+            max_items_per_invocation=3,
+            max_phase_items_per_invocation=1,
+        )
+
+    assert port.path_scan_calls == []
+    # Event replay must hydrate each referenced payload chunk once to verify
+    # its manifest. The capacity preflight prevents the separate terminal
+    # directory walk; it does not skip required replay reads.
+    replayed_chunk_reads = [
+        path for _commit, path in port.read_calls
+        if path in {interaction_path, artifact_path}
+    ]
+    assert sorted(replayed_chunk_reads) == sorted([interaction_path, artifact_path])
+
+
+def test_streaming_event_audit_resumes_catalogue_objects_from_exact_prefix() -> None:
+    port, _root = make_empty_atomic_ledger_port()
+    seed_candidate_v2_catalogue(
+        port,
+        {
+            "knowledge_records": [
+                synthetic_catalogue_object("knowledge_records", number)
+                for number in range(1, 4)
+            ],
+        },
+    )
+    common = {
+        "page_size": 1,
+        "max_work_pages": 1,
+        "max_items_per_invocation": 3,
+        "max_phase_items_per_invocation": 1,
+        "scan_catalogue_objects": True,
+    }
+
+    first = audit_event_ledger_stream(port, port.head, **common)
+    assert first.complete is False
+    assert first.resume_phase == "catalogue_objects"
+    assert first.verified_phase_items == 1
+    assert first.catalogue_object_files_verified is None
+    assert first.catalogue_object_bytes_verified is None
+    assert first.next_cursor is not None
+    assert first.audit_report is not None
+    assert first.audit_report["completion_status"] == "partial"
+    assert first.audit_report["phase_coverage"]["completed"] == [
+        "events",
+        "index_reconciliation",
+        "catalogue_taxonomy_reconciliation",
+    ]
+    assert first.audit_report["phase_counters"]["catalogue_objects"] is None
+
+    second = audit_event_ledger_stream(
+        port,
+        port.head,
+        **common,
+        phase_resume_cursor=first.next_cursor,
+    )
+    assert second.complete is False
+    assert second.resume_phase == "catalogue_objects"
+    assert second.verified_phase_items == 2
+    assert second.catalogue_object_files_verified is None
+    assert second.next_cursor is not None
+
+    final = audit_event_ledger_stream(
+        port,
+        port.head,
+        **common,
+        phase_resume_cursor=second.next_cursor,
+    )
+    assert final.complete is True
+    assert final.resume_phase is None
+    assert final.verified_phase_items is None
+    assert final.next_cursor is None
+    assert final.catalogue_object_files_verified == 3
+    assert final.catalogue_object_bytes_verified > 0
+    assert dict(final.catalogue_object_family_counts)["knowledge_records"] == 3
+    assert final.audit_report is not None
+    assert final.audit_report["completion_status"] == "complete"
+    assert "catalogue_objects" in final.audit_report["phase_coverage"]["completed"]
+    assert final.audit_report["phase_counters"]["catalogue_objects"]["object_file_count"] == 3
+
+
+def test_streaming_event_audit_completes_catalogue_objects_at_exact_batch_boundary() -> None:
+    port, _root = make_empty_atomic_ledger_port()
+    seed_candidate_v2_catalogue(
+        port,
+        {
+            "knowledge_records": [
+                synthetic_catalogue_object("knowledge_records", number)
+                for number in range(1, 3)
+            ],
+        },
+    )
+    common = {
+        "page_size": 1,
+        "max_work_pages": 1,
+        "max_items_per_invocation": 20,
+        "max_phase_items_per_invocation": 1,
+        "scan_catalogue_objects": True,
+    }
+
+    first = audit_event_ledger_stream(port, port.head, **common)
+    assert first.complete is False
+    assert first.resume_phase == "catalogue_objects"
+    assert first.verified_phase_items == 1
+    assert first.next_cursor is not None
+    assert first.catalogue_object_files_verified is None
+
+    final = audit_event_ledger_stream(
+        port,
+        port.head,
+        **common,
+        phase_resume_cursor=first.next_cursor,
+    )
+
+    # The final item exactly fills the resumed batch. The public Auditor must
+    # detect iterator exhaustion without reserving or emitting an empty batch.
+    assert final.complete is True
+    assert final.next_cursor is None
+    assert final.resume_phase is None
+    assert final.verified_phase_items is None
+    assert final.catalogue_object_files_verified == 2
+    assert final.catalogue_object_bytes_verified is not None
+    assert dict(final.catalogue_object_family_counts)["knowledge_records"] == 2
+    assert final.audit_report is not None
+    assert final.audit_report["completion_status"] == "complete"
+    assert final.audit_report["phase_counters"]["catalogue_objects"]["object_file_count"] == 2
+
+
+def test_streaming_event_audit_preflights_full_catalogue_inventory_before_cursor() -> None:
+    port, _root = make_empty_atomic_ledger_port()
+    seed_candidate_v2_catalogue(
+        port,
+        {
+            "knowledge_records": [
+                synthetic_catalogue_object("knowledge_records", number)
+                for number in range(1, 4)
+            ],
+        },
+    )
+    port.path_scan_calls.clear()
+    port.read_calls.clear()
+
+    with pytest.raises(
+        EventLedgerStreamAuditError,
+        match=(
+            r"catalogue object inventory audit failed: catalogue object inventory cannot complete "
+            r"under the shared item budget: 0 replay item\(s\) plus 3 indexed object\(s\) "
+            r"require 3 items, but the selected profile allows 2"
+        ),
+    ):
+        audit_event_ledger_stream(
+            port,
+            port.head,
+            page_size=1,
+            max_work_pages=1,
+            max_items_per_invocation=2,
+            max_phase_items_per_invocation=1,
+            scan_catalogue_objects=True,
+        )
+
+    # A valid three-object catalogue cannot complete under a two-item replay
+    # budget. Reject it before scanning the physical object directory or
+    # hydrating any object, rather than issuing a cursor that can never finish.
+    assert not any(
+        prefix == OBJECT_DIRECTORY_PREFIX
+        for _commit, prefix in port.path_scan_calls
+    )
+    assert not [
+        path for _commit, path in port.read_calls
+        if path.startswith(OBJECT_DIRECTORY_PREFIX)
+    ]
+
+
+def test_catalogue_object_preflight_accounts_for_replayed_manifest_parts() -> None:
+    port, _root = make_empty_atomic_ledger_port()
+    interaction, chunk_path, chunk_bytes = interaction_chunk_record(1)
+    append_synthetic_payload_event(
+        port,
+        number=1,
+        record_kind="interaction_record",
+        payload_record=interaction,
+        chunk_path=chunk_path,
+        chunk_bytes=chunk_bytes,
+    )
+    seed_candidate_v2_catalogue(
+        port,
+        {
+            "knowledge_records": [
+                synthetic_catalogue_object("knowledge_records", number)
+                for number in range(1, 3)
+            ],
+            # The replayed EventRecord's immutable payload object is itself a
+            # physical catalogue object, so count it in the exact interaction
+            # family root rather than leaving an unrelated orphan in the scan.
+            "interaction_records": [canonical_json_bytes(interaction)],
+        },
+        generation=1,
+    )
+    exact_commit = port.head
+    port.path_scan_calls.clear()
+    port.read_calls.clear()
+
+    # One manifest-part occurrence (M=1) plus three indexed objects (N=3)
+    # cannot finish inside a three-item invocation. Reject before the physical
+    # object walk or any saved-prefix cursor can be returned.
+    with pytest.raises(
+        EventLedgerStreamAuditError,
+        match=(
+            r"catalogue object inventory audit failed: catalogue object inventory cannot complete "
+            r"under the shared item budget: 1 replay item\(s\) plus 3 indexed object\(s\) "
+            r"require 4 items, but the selected profile allows 3"
+        ),
+    ):
+        audit_event_ledger_stream(
+            port,
+            exact_commit,
+            page_size=1,
+            max_work_pages=1,
+            max_items_per_invocation=3,
+            max_phase_items_per_invocation=1,
+            scan_catalogue_objects=True,
+        )
+
+    assert not any(
+        prefix == OBJECT_DIRECTORY_PREFIX
+        for _commit, prefix in port.path_scan_calls
+    )
+    assert not any(
+        path.startswith(OBJECT_DIRECTORY_PREFIX)
+        for _commit, path in port.read_calls
+    )
+
+    # The exact four-item M+N lower bound is completable. Each continuation
+    # replays the single manifest part and the saved object prefix, then checks
+    # the next batch reservation against the same invocation ceiling.
+    common = {
+        "page_size": 1,
+        "max_work_pages": 1,
+        "max_items_per_invocation": 4,
+        "max_phase_items_per_invocation": 1,
+        "scan_catalogue_objects": True,
+    }
+    report = audit_event_ledger_stream(port, exact_commit, **common)
+    resumes = 0
+    while not report.complete:
+        assert report.next_cursor is not None
+        report = audit_event_ledger_stream(
+            port,
+            exact_commit,
+            **common,
+            phase_resume_cursor=report.next_cursor,
+        )
+        resumes += 1
+        assert resumes <= 2
+
+    assert resumes == 2
+    assert report.complete is True
+    assert report.next_cursor is None
+    assert report.catalogue_object_files_verified == 3
+    assert report.inventory_items_scanned == 4
+
+
+def test_streaming_event_audit_resumes_catalogue_objects_at_exact_shared_budget() -> None:
+    port, _root = make_empty_atomic_ledger_port()
+    seed_candidate_v2_catalogue(
+        port,
+        {
+            "knowledge_records": [
+                synthetic_catalogue_object("knowledge_records", number)
+                for number in range(1, 4)
+            ],
+        },
+    )
+    common = {
+        "page_size": 1,
+        "max_work_pages": 1,
+        "max_items_per_invocation": 3,
+        "max_phase_items_per_invocation": 1,
+        "scan_catalogue_objects": True,
+    }
+
+    report = audit_event_ledger_stream(port, port.head, **common)
+    resumes = 0
+    while not report.complete:
+        assert report.next_cursor is not None
+        report = audit_event_ledger_stream(
+            port,
+            port.head,
+            **common,
+            phase_resume_cursor=report.next_cursor,
+        )
+        resumes += 1
+        assert resumes <= 2
+
+    assert report.complete is True
+    assert report.next_cursor is None
+    assert report.catalogue_object_files_verified == 3
+    assert report.inventory_items_scanned == 3
+    assert resumes == 2
+
+def test_network_catalogue_object_inventory_rejects_path_only_adapter_before_reads() -> None:
+    port, _root = make_empty_atomic_ledger_port()
+    seed_candidate_v2_catalogue(
+        port,
+        {
+            "knowledge_records": [
+                synthetic_catalogue_object("knowledge_records", number)
+                for number in range(1, 3)
+            ],
+        },
+    )
+    iterator_calls: list[str] = []
+
+    def budgeted_read_must_not_start(
+        commit_sha: str,
+        path: str,
+        *,
+        tree_get_budget: GitTreeRequestBudget,
+    ) -> bytes | None:
+        raise AssertionError("network catalogue preflight must fail before exact reads")
+
+    def iter_paths(commit_sha: str, prefix: str):
+        iterator_calls.append(prefix)
+        raise AssertionError("network catalogue preflight must fail before path iteration")
+        yield  # pragma: no cover
+
+    exact_commit = port.head
+    port.network_backed = True
+    port.read_file_streaming_with_budget = budgeted_read_must_not_start
+    port.iter_paths = iter_paths
+    # Exclude fixture construction from the measured audit operation.
+    port.read_calls.clear()
+    port.path_scan_calls.clear()
+
+    with pytest.raises(
+        EventLedgerStreamAuditError,
+        match="network-backed catalogue object scan requires iter_file_entries",
+    ):
+        audit_event_ledger_stream(
+            port,
+            exact_commit,
+            scan_catalogue_objects=True,
+        )
+
+    assert port.read_calls == []
+    assert port.path_scan_calls == []
+    assert iterator_calls == []
+
+
+def test_payload_chunk_inventory_profile_preflights_full_event_replay_before_directory_scan():
+    port, _interaction_path, _artifact_path = _make_two_namespace_payload_inventory_port()
+    exact_commit = port.head
+    port.path_scan_calls.clear()
+
+    with pytest.raises(
+        EventLedgerStreamAuditError,
+        match="phase-aware audit profile is not replay-feasible.*max_event_pages_per_invocation",
+    ):
+        audit_event_ledger_stream(
+            port,
+            exact_commit,
+            page_size=1,
+            scan_orphan_payload_chunks=True,
+            max_pages=1,
+            max_work_pages=2,
+            max_items_per_invocation=10,
+            max_phase_items_per_invocation=1,
+        )
+
+    assert port.path_scan_calls == []
+
+
+
+def test_taxonomy_inventory_reserves_only_the_remaining_final_batch() -> None:
     port, _root = make_empty_atomic_ledger_port()
     initial, initial_digest = seed_candidate_taxonomy_catalogue(port)
 
-    # Chunk-manifest work precedes the taxonomy lifecycle so proposal/activation
-    # refresh catalogue.event_head to the final EventLedger sequence.
+    # Two manifest parts precede the three exact taxonomy snapshot files.
     for number in (1, 2):
         record, chunk_path, chunk_bytes = interaction_chunk_record(number)
         append_synthetic_payload_event(
@@ -5158,26 +6327,69 @@ def test_taxonomy_terminal_cursor_reserves_full_next_batch_after_manifest_replay
         reviewed_at=activation_time,
     )
 
-    # Two manifest parts plus two taxonomy prefix items use four of five
-    # aggregate slots. A third taxonomy item remains, but the next two-item
-    # batch cannot be replayed and advanced under this profile.
+    exact_commit = port.head
+    common = {
+        "page_size": 4,
+        "max_pages": 1,
+        "max_work_pages": 1,
+        "scan_orphan_taxonomy_snapshots": True,
+        "max_phase_items_per_invocation": 2,
+    }
+
+    # M=2 replay items plus N=3 referenced taxonomy snapshots. Reject M+N-1
+    # before opening the taxonomy directory.
+    port.path_scan_calls.clear()
     with pytest.raises(
         EventLedgerStreamAuditError,
-        match="taxonomy snapshot phase cannot reserve the full next batch",
+        match="taxonomy snapshot inventory cannot complete under the shared item budget",
     ):
         audit_event_ledger_stream(
             port,
-            port.head,
-            page_size=4,
-            scan_orphan_taxonomy_snapshots=True,
-            max_pages=1,
-            max_work_pages=1,
-            max_items_per_invocation=5,
-            max_phase_items_per_invocation=2,
+            exact_commit,
+            **{**common, "max_items_per_invocation": 4},
         )
+    assert not any(
+        commit == exact_commit and prefix == f"{MEMORY_ROOT}taxonomy/"
+        for commit, prefix in port.path_scan_calls
+    )
+
+    # A two-item first batch leaves one expected snapshot. Reserving only that
+    # final item lets the exact five-item M+N profile finish on the continuation.
+    port.path_scan_calls.clear()
+    first = audit_event_ledger_stream(
+        port,
+        exact_commit,
+        **{**common, "max_items_per_invocation": 5},
+    )
+    assert first.complete is False
+    assert first.resume_phase == "orphan_taxonomy_snapshots"
+    assert first.verified_phase_items == 2
+    assert first.inventory_items_scanned == 4
+    assert first.next_cursor is not None
+
+    final = audit_event_ledger_stream(
+        port,
+        exact_commit,
+        phase_resume_cursor=first.next_cursor,
+        **{**common, "max_items_per_invocation": 5},
+    )
+    assert final.complete is True
+    assert final.next_cursor is None
+    assert final.resume_phase is None
+    assert final.verified_phase_items is None
+    assert final.taxonomy_snapshots_verified == 3
+    assert final.taxonomy_snapshot_file_count == 3
+    assert final.orphan_taxonomy_snapshot_count == 0
+    assert final.inventory_items_scanned == 5
+    assert final.audit_report is not None
+    assert final.audit_report["completion_status"] == "complete"
+    assert [
+        prefix for commit, prefix in port.path_scan_calls
+        if commit == exact_commit and prefix == f"{MEMORY_ROOT}taxonomy/"
+    ] == [f"{MEMORY_ROOT}taxonomy/"] * 2
 
 
-def test_assignment_reference_terminal_cursor_reserves_full_next_batch_after_manifest_replay() -> None:
+def test_assignment_reference_inventory_preflights_replay_plus_full_count() -> None:
     port = make_candidate_assignment_history()
     catalogue = json.loads(
         port.read_file(port.head, "memory/v1/catalogue/current.json")
@@ -5228,21 +6440,516 @@ def test_assignment_reference_terminal_cursor_reserves_full_next_batch_after_man
         actor_id="owner",
         created_at=review_time,
     )
-    # Two manifest parts plus one processed assignment reference consume the
-    # complete aggregate budget. A second reference exists, so the one-item
-    # phase cap must not issue a cursor that has no replay headroom.
+
+    # M=2 replayed manifest parts plus N=2 assignment references require four
+    # items. The smaller profile must fail before the physical reference walk.
+    exact_commit = port.head
+    port.path_scan_calls.clear()
     with pytest.raises(
         EventLedgerStreamAuditError,
-        match="assignment reference phase cannot reserve the full next batch",
+        match="facet-assignment reference inventory cannot complete under the shared item budget",
     ):
         audit_event_ledger_stream(
             port,
-            port.head,
+            exact_commit,
             page_size=3,
             scan_orphan_facet_assignment_references=True,
             max_pages=2,
             max_work_pages=2,
             max_items_per_invocation=3,
-            max_phase_items_per_invocation=1,
+            max_phase_items_per_invocation=2,
+        )
+    assert not any(
+        commit == exact_commit and prefix == FACET_ASSIGNMENT_LINEAGE_REF_PATH_PREFIX
+        for commit, prefix in port.path_scan_calls
+    )
+
+def test_network_event_ledger_exact_reads_and_all_index_roots_share_invocation_tree_budget() -> None:
+    port = make_candidate_assignment_history()
+    catalogue = json.loads(
+        port.read_file(port.head, "memory/v1/catalogue/current.json")
+    )
+    taxonomy_digest = catalogue["taxonomy"]["sha256"]
+    proposal_time = "2026-12-11T13:00:00Z"
+    proposal = make_candidate_assignment_record(
+        taxonomy_digest,
+        state="proposed",
+        created_at=proposal_time,
+    )
+    append_candidate_assignment(
+        port,
+        proposal,
+        event_id="network-tree-budget-shared-proposal",
+        actor_type="assistant",
+        actor_id="synthetic-model",
+        created_at=proposal_time,
+    )
+    exact_commit = port.head
+    snapshot = dict(port.snapshots[exact_commit])
+    original_read_file = port.read_file
+
+    read_budgets: list[GitTreeRequestBudget] = []
+    exact_read_paths: list[str] = []
+    walk_budgets: list[tuple[str, GitTreeRequestBudget]] = []
+    blob_entry_reads: list[str] = []
+    unbudgeted_reads: list[str] = []
+
+    def budgeted_read(
+        commit_sha: str,
+        path: str,
+        *,
+        tree_get_budget: GitTreeRequestBudget,
+    ) -> bytes | None:
+        assert commit_sha == exact_commit
+        read_budgets.append(tree_get_budget)
+        exact_read_paths.append(path)
+        tree_get_budget.consume()
+        return original_read_file(commit_sha, path)
+
+    def unbudgeted_read(commit_sha: str, path: str) -> bytes | None:
+        unbudgeted_reads.append(path)
+        raise AssertionError(
+            f"network audit attempted an unbudgeted exact-path read: {path}"
         )
 
+    def iter_file_entries(
+        commit_sha: str,
+        prefix: str,
+        *,
+        tree_get_budget: GitTreeRequestBudget,
+    ):
+        assert commit_sha == exact_commit
+        walk_budgets.append((prefix, tree_get_budget))
+        tree_get_budget.consume()
+        for path in sorted(snapshot):
+            if path.startswith(prefix):
+                yield SimpleNamespace(
+                    commit_sha=commit_sha,
+                    path=path,
+                    size=len(snapshot[path]),
+                    blob_sha="a" * 40,
+                )
+
+    def read_blob_entry(entry) -> bytes:
+        assert entry.commit_sha == exact_commit
+        blob_entry_reads.append(entry.path)
+        raw = snapshot.get(entry.path)
+        assert raw is not None
+        return raw
+
+    # Expose all required network capabilities, while making either legacy
+    # reader fail. Every exact path must use the same invocation-owned budget.
+    port.network_backed = True
+    port.read_file = unbudgeted_read
+    port.read_file_streaming = unbudgeted_read
+    port.read_file_streaming_with_budget = budgeted_read
+    port.iter_file_entries = iter_file_entries
+    port.read_blob_entry = read_blob_entry
+
+    result = audit_event_ledger_stream(
+        port,
+        exact_commit,
+        page_size=2,
+        scan_orphan_event_records=True,
+        scan_orphan_taxonomy_snapshots=True,
+        scan_orphan_facet_assignment_references=True,
+        max_items_per_invocation=1000,
+    )
+
+    assert result.complete is True
+    assert result.orphan_event_record_count == 0
+    assert result.orphan_taxonomy_snapshot_count == 0
+    assert result.orphan_facet_assignment_reference_count == 0
+    assert unbudgeted_reads == []
+    assert read_budgets
+    assert walk_budgets
+    shared_budget = read_budgets[0]
+    assert all(budget is shared_budget for budget in read_budgets)
+    assert all(budget is shared_budget for _prefix, budget in walk_budgets)
+    assert shared_budget.used >= len(read_budgets) + len(walk_budgets)
+    assert "memory/v1/catalogue/current.json" in exact_read_paths
+    assert "memory/v1/ledger/facet-assignment-lineage/v1/HEAD.json" in exact_read_paths
+    assert any("facet-assignment-lineage" in path and "/index-nodes/" in path for path in exact_read_paths)
+    assert blob_entry_reads
+
+
+def test_chunked_interaction_transcript_stream_accepts_arbitrary_utf8_boundaries() -> None:
+    entries = [
+        {
+            "content": 'Привет, мир { [ ] } and "quoted"',
+            "entry_id": "entry-1",
+            "nested": {"items": [{"ok": True}]},
+        },
+        {"entry_id": "entry-2", "content": "emoji: 🙂"},
+    ]
+    raw = canonical_json_bytes(entries)
+    verifier = event_ledger_module._CanonicalJsonObjectArrayStream()
+
+    # Splitting every byte forces multibyte UTF-8 sequences and JSON tokens
+    # across feed boundaries, including quoted structural characters.
+    for byte in raw:
+        verifier.feed(bytes([byte]))
+    verifier.finish()
+
+
+def test_chunked_interaction_transcript_stream_accepts_empty_array() -> None:
+    verifier = event_ledger_module._CanonicalJsonObjectArrayStream()
+    verifier.feed(b"[")
+    verifier.feed(b"]")
+    verifier.finish()
+
+
+def test_chunked_interaction_transcript_stream_retains_only_one_incomplete_entry() -> None:
+    entries = [
+        {
+            "content": f"transcript fragment {index:05d}",
+            "entry_id": f"entry-{index:05d}",
+        }
+        for index in range(300)
+    ]
+    raw = canonical_json_bytes(entries)
+    verifier = event_ledger_module._CanonicalJsonObjectArrayStream()
+    max_buffer_bytes = 0
+
+    for offset in range(0, len(raw), 17):
+        verifier.feed(raw[offset:offset + 17])
+        max_buffer_bytes = max(max_buffer_bytes, len(verifier._buffer))
+    verifier.finish()
+
+    assert len(raw) > max_buffer_bytes * 20
+    assert not verifier._buffer
+
+
+def test_chunked_interaction_transcript_stream_parses_fragmented_entry_once(monkeypatch) -> None:
+    original_decoder = event_ledger_module.json.JSONDecoder
+    decoder_input_sizes: list[int] = []
+
+    class CountingJSONDecoder:
+        def __init__(self) -> None:
+            self._delegate = original_decoder()
+
+        def raw_decode(self, value: str, idx: int = 0):
+            decoder_input_sizes.append(len(value.encode("utf-8")))
+            return self._delegate.raw_decode(value, idx)
+
+    monkeypatch.setattr(event_ledger_module.json, "JSONDecoder", CountingJSONDecoder)
+    entry = {
+        "content": "x" * (128 * 1024),
+        "entry_id": "large-fragmented-entry",
+    }
+    entry_bytes = canonical_json_bytes(entry)
+    raw = b"[" + entry_bytes + b"]"
+    verifier = event_ledger_module._CanonicalJsonObjectArrayStream()
+
+    for offset in range(0, len(raw), 64):
+        verifier.feed(raw[offset:offset + 64])
+    verifier.finish()
+
+    # The JSON decoder sees the complete object exactly once instead of
+    # every growing prefix as successive manifest chunks arrive.
+    assert decoder_input_sizes == [len(entry_bytes)]
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        b'[{"b":1,"a":2}]',       # keys are not in canonical order
+        b'[{"a": 1}]',            # insignificant whitespace is not canonical
+        b'[1]',                   # entries must be JSON objects
+        b'[{"a":1},]',             # trailing comma
+        b'[{"a":1,"a":1}]',       # duplicate keys
+        b'[{"a":NaN}]',            # non-finite numbers are not canonical JSON
+        b'[{"a":1}] trailing',    # trailing bytes after the array
+        b'[{"a":1}',               # unterminated array
+        b'[{"a":"unterminated}]', # unterminated JSON string/object
+        b'[{"content":"\\ud800"}]', # unpaired Unicode surrogate
+    ],
+)
+def test_chunked_interaction_transcript_stream_rejects_noncanonical_json(raw: bytes) -> None:
+    verifier = event_ledger_module._CanonicalJsonObjectArrayStream()
+    with pytest.raises(EventLedgerStreamAuditError):
+        for offset in range(0, len(raw), 3):
+            verifier.feed(raw[offset:offset + 3])
+        verifier.finish()
+
+
+def test_chunked_interaction_transcript_stream_rejects_invalid_utf8() -> None:
+    verifier = event_ledger_module._CanonicalJsonObjectArrayStream()
+    with pytest.raises(EventLedgerStreamAuditError):
+        verifier.feed(b'[{"content":"\xff"}]')
+        verifier.finish()
+
+
+def test_chunked_interaction_transcript_parser_decodes_each_entry_only_once() -> None:
+    class CountingDecoder:
+        def __init__(self) -> None:
+            self._decoder = json.JSONDecoder()
+            self.calls = 0
+            self.input_characters = 0
+
+        def raw_decode(self, value: str, idx: int = 0):
+            self.calls += 1
+            self.input_characters += len(value) - idx
+            return self._decoder.raw_decode(value, idx)
+
+    entry = {
+        "content": "x" * (1024 * 1024),
+        "entry_id": "one-large-entry",
+    }
+    raw = canonical_json_bytes([entry])
+    object_bytes = canonical_json_bytes(entry)
+    verifier = event_ledger_module._CanonicalJsonObjectArrayStream()
+    decoder = CountingDecoder()
+    verifier._json_decoder = decoder
+
+    for offset in range(0, len(raw), 4_096):
+        verifier.feed(raw[offset:offset + 4_096])
+    verifier.finish()
+
+    # One large object fragmented into many chunks must be parsed once, not
+    # reparsed from byte zero after every incomplete chunk.
+    assert decoder.calls == 1
+    assert decoder.input_characters == len(object_bytes)
+    assert verifier._buffer == bytearray()
+
+
+def test_catalogue_object_phase_preflights_uncompletable_inventory_before_cursor() -> None:
+    port, _root = make_empty_atomic_ledger_port()
+    seed_candidate_v2_catalogue(
+        port,
+        {
+            "knowledge_records": [
+                synthetic_catalogue_object("knowledge_records", number)
+                for number in range(1, 4)
+            ],
+        },
+    )
+    exact_commit = port.head
+    port.path_scan_calls.clear()
+
+    with pytest.raises(
+        EventLedgerStreamAuditError,
+        match="catalogue object inventory audit failed: catalogue object inventory cannot complete",
+    ):
+        audit_event_ledger_stream(
+            port,
+            exact_commit,
+            page_size=1,
+            max_work_pages=1,
+            max_items_per_invocation=2,
+            max_phase_items_per_invocation=1,
+            scan_catalogue_objects=True,
+        )
+
+    from sfra_memory.catalogue_object_audit import OBJECT_DIRECTORY_PREFIX
+
+    assert not any(
+        prefix.startswith(OBJECT_DIRECTORY_PREFIX)
+        for _commit_sha, prefix in port.path_scan_calls
+    )
+    assert not any(
+        path.startswith(OBJECT_DIRECTORY_PREFIX)
+        for _commit_sha, path in port.read_calls
+    )
+
+def test_v2_payload_inventory_preflights_replayed_occurrences_plus_unique_refs() -> None:
+    port, _root = make_empty_atomic_ledger_port()
+
+    # Two interaction manifests and two artifact manifests each reuse one
+    # immutable chunk within their namespace: M=4 occurrences but only R=2
+    # unique namespace+digest references in the exact V2 payload index.
+    interaction_one, interaction_path, interaction_bytes = interaction_chunk_record(1)
+    append_synthetic_payload_event(
+        port,
+        number=1,
+        record_kind="interaction_record",
+        payload_record=interaction_one,
+        chunk_path=interaction_path,
+        chunk_bytes=interaction_bytes,
+    )
+    interaction_two = dict(interaction_one)
+    interaction_two["interaction_id"] = "interaction-2-reusing-chunk-1"
+    interaction_two["record_key"] = "payload-0002"
+    interaction_two["value"] = "synthetic payload reusing interaction chunk"
+    append_synthetic_payload_event(
+        port,
+        number=2,
+        record_kind="interaction_record",
+        payload_record=interaction_two,
+        chunk_path=None,
+        chunk_bytes=None,
+    )
+
+    artifact_one, artifact_path, artifact_bytes = artifact_chunk_record(3)
+    append_synthetic_payload_event(
+        port,
+        number=3,
+        record_kind="computation_artifact",
+        payload_record=artifact_one,
+        chunk_path=artifact_path,
+        chunk_bytes=artifact_bytes,
+    )
+    artifact_two = dict(artifact_one)
+    artifact_two["artifact_id"] = "artifact-4-reusing-chunk-3"
+    append_synthetic_payload_event(
+        port,
+        number=4,
+        record_kind="computation_artifact",
+        payload_record=artifact_two,
+        chunk_path=None,
+        chunk_bytes=None,
+    )
+
+    interaction_three, interaction_path_two, interaction_bytes_two = interaction_chunk_record(5)
+    append_synthetic_payload_event(
+        port,
+        number=5,
+        record_kind="interaction_record",
+        payload_record=interaction_three,
+        chunk_path=interaction_path_two,
+        chunk_bytes=interaction_bytes_two,
+    )
+
+    exact_commit = port.head
+    pair = load_pair_from_atomic_port(port)
+    assert pair.payload_chunk_count == 3
+    port.path_scan_calls.clear()
+
+    common = {
+        "page_size": 1,
+        "max_pages": 5,
+        "max_work_pages": 5,
+        "max_phase_items_per_invocation": 2,
+        "scan_orphan_payload_chunks": True,
+    }
+
+    # Five manifest-part occurrences plus three unique physical chunk files
+    # require eight items. A seven-item profile must reject before either
+    # namespace is walked or a continuation cursor is issued.
+    with pytest.raises(
+        EventLedgerStreamAuditError,
+        match=(
+            r"v2 payload inventory cannot complete under the shared item budget: "
+            r".*5 manifest-part occurrence.*3 physical chunk file.*8 items.*selected profile allows 7"
+        ),
+    ):
+        audit_event_ledger_stream(
+            port,
+            exact_commit,
+            max_items_per_invocation=7,
+            **common,
+        )
+
+    chunk_prefixes = {
+        "memory/v1/interactions/chunks/",
+        "memory/v1/artifacts/chunks/",
+    }
+    assert not any(
+        prefix in chunk_prefixes
+        for _commit_sha, prefix in port.path_scan_calls
+    )
+
+    # The exact M+R boundary completes with a two-item batch and a one-item tail.
+    first = audit_event_ledger_stream(
+        port,
+        exact_commit,
+        max_items_per_invocation=8,
+        **common,
+    )
+    assert first.complete is False
+    assert first.resume_phase == "orphan_payload_chunks"
+    assert first.verified_phase_items == 2
+    assert first.inventory_items_scanned == 7
+    assert first.next_cursor is not None
+
+    final = audit_event_ledger_stream(
+        port,
+        exact_commit,
+        max_items_per_invocation=8,
+        phase_resume_cursor=first.next_cursor,
+        **common,
+    )
+    assert final.complete is True
+    assert final.next_cursor is None
+    assert final.resume_phase is None
+    assert final.payload_chunk_file_count == 3
+    assert final.orphan_payload_chunk_file_count == 0
+    assert final.inventory_items_scanned == 8
+
+    # Each resume replays the saved physical prefix from the exact commit.
+    walked_prefixes = [
+        prefix
+        for _commit_sha, prefix in port.path_scan_calls
+        if prefix in chunk_prefixes
+    ]
+    assert walked_prefixes == [
+        "memory/v1/interactions/chunks/",
+        "memory/v1/artifacts/chunks/",
+        "memory/v1/interactions/chunks/",
+        "memory/v1/artifacts/chunks/",
+    ]
+    read_paths = [path for _commit_sha, path in port.read_calls]
+    assert interaction_path in read_paths
+    assert interaction_path_two in read_paths
+    assert artifact_path in read_paths
+
+
+
+def test_v2_store_chunked_transcript_auditor_inventory_and_reader_share_exact_commit() -> None:
+    from sfra_memory.reader import MemoryReader
+    from sfra_memory.store import MemoryStore
+    from test_store import make_v2_fake_port, sample_interaction
+
+    port = make_v2_fake_port()
+    store = MemoryStore(port)
+
+    # Cross the 240 KiB inline threshold and the 480 KiB chunk size so
+    # Store must persist multiple immutable chunks plus their manifest.
+    record = sample_interaction(content="synthetic transcript " + ("x" * 1_000_000))
+    expected_entries = record["entries"]
+    appended = store.append_interaction_record_v2(
+        record,
+        event_id="auditor-reader-exact-commit-chunked-transcript",
+        actor_type="user",
+        actor_id="synthetic-test",
+        created_at=record["created_at"],
+    )
+    exact_commit = appended.commit_sha
+
+    # Reconcile all requested terminal inventories against the same immutable
+    # Store commit: EventRecord files, physical V2 payload chunks and all four
+    # catalogue-object membership roots.
+    report = audit_event_ledger_stream(
+        port,
+        exact_commit,
+        page_size=1,
+        scan_orphan_event_records=True,
+        scan_orphan_payload_chunks=True,
+        scan_catalogue_objects=True,
+        max_pages=2,
+        max_work_pages=2,
+        max_items_per_invocation=100,
+    )
+
+    assert report.complete is True
+    assert report.commit_sha == exact_commit
+    assert report.event_count == 1
+    assert report.event_record_file_count == 1
+    assert report.orphan_event_record_count == 0
+    assert report.payload_chunk_file_count == 3
+    assert report.orphan_payload_chunk_file_count == 0
+    stored_record = json.loads(port.read_file(exact_commit, appended.object_path))
+    assert stored_record["entries"] == []
+    assert len(stored_record["transcript_payload"]["parts"]) == 3
+    phase_counts = report.audit_report["phase_counters"]
+    assert phase_counts["catalogue_objects"]["object_file_count"] == 1
+    assert phase_counts["catalogue_objects"]["interaction_records"] == 1
+    assert phase_counts["orphan_event_records"]["file_count"] == 1
+    assert phase_counts["orphan_payload_chunks"]["file_count"] == 3
+
+    # Reader restores the complete transcript from the very same exact SHA.
+    restored_entries = MemoryReader(port).load_interaction_transcript(
+        appended.object_sha256,
+        commit_sha=exact_commit,
+    )
+    assert restored_entries == expected_entries
