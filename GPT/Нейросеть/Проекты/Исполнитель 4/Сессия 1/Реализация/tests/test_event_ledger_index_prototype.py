@@ -6380,13 +6380,14 @@ def test_catalogue_object_phase_preflights_uncompletable_inventory_before_cursor
             scan_catalogue_objects=True,
         )
 
-    object_prefix = "memory/v1/catalogue/objects/sha256/"
+    from sfra_memory.catalogue_object_audit import OBJECT_DIRECTORY_PREFIX
+
     assert not any(
-        prefix.startswith(object_prefix)
+        prefix.startswith(OBJECT_DIRECTORY_PREFIX)
         for _commit_sha, prefix in port.path_scan_calls
     )
     assert not any(
-        path.startswith(object_prefix)
+        path.startswith(OBJECT_DIRECTORY_PREFIX)
         for _commit_sha, path in port.read_calls
     )
 
