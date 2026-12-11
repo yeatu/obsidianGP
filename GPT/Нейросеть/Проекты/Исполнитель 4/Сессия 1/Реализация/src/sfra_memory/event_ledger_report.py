@@ -108,6 +108,8 @@ def _required_count(result: Any, field: str) -> int:
 def _catalogue_snapshot(
     port: ExactCommitReadPort,
     commit_sha: str,
+    *,
+    event_count: int,
 ) -> tuple[str | None, dict[str, str | None]]:
     raw = _read_exact(port, commit_sha, CATALOGUE_V2_PATH)
     empty_roots = {family: None for family in CATALOGUE_FAMILIES}
@@ -119,6 +121,10 @@ def _catalogue_snapshot(
         catalogue.get("format") != "sfra.memory.catalogue.v2"
         or type(catalogue.get("schema_version")) is not int
         or catalogue.get("schema_version") != 2
+        or catalogue.get("branch") != MEMORY_BRANCH
+        or catalogue.get("root") != MEMORY_ROOT.rstrip("/")
+        or type(catalogue.get("generation")) is not int
+        or catalogue.get("generation") != event_count
     ):
         raise EventLedgerAuditReportError("candidate v2 catalogue identity is unsupported")
 
@@ -432,7 +438,11 @@ def build_event_ledger_audit_report(
         )
 
     if "catalogue_objects" in profile.required_phases:
-        catalogue_digest, catalogue_roots = _catalogue_snapshot(port, commit_sha)
+        catalogue_digest, catalogue_roots = _catalogue_snapshot(
+            port,
+            commit_sha,
+            event_count=event_count,
+        )
     else:
         catalogue_digest = None
         catalogue_roots = {family: None for family in CATALOGUE_FAMILIES}
