@@ -455,10 +455,23 @@ def test_auditor_verifies_v3_artifact_namespace_and_payload_bytes() -> None:
     )
     parent_used_before_payload = invocation_budget.used
     exact_reads: list[tuple[str, object]] = []
+    descriptor_reads: list[tuple[str, object]] = []
+    original_budget_reader = port.read_file_streaming_with_budget
+
+    def tracked_budget_reader(commit_sha: str, path: str, *, tree_get_budget):
+        if path in descriptor_bytes:
+            descriptor_reads.append((path, tree_get_budget))
+        return original_budget_reader(
+            commit_sha,
+            path,
+            tree_get_budget=tree_get_budget,
+        )
+
+    port.read_file_streaming_with_budget = tracked_budget_reader
 
     def read_artifact_file(commit_sha: str, path: str) -> bytes | None:
         exact_reads.append((path, artifact_path_budget))
-        return port.read_file_streaming_with_budget(
+        return tracked_budget_reader(
             commit_sha,
             path,
             tree_get_budget=artifact_path_budget,
@@ -477,12 +490,13 @@ def test_auditor_verifies_v3_artifact_namespace_and_payload_bytes() -> None:
     assert payload_index.schema_version == 3
     assert verified == len(parts)
     assert b"".join(port.files[part.path] for part in parts) == payload
-    assert {path for path, _budget in exact_reads} == (
-        {part.path for part in parts}
-        | set(descriptor_bytes)
-    )
+    assert {path for path, _budget in exact_reads} == {part.path for part in parts}
+    assert {path for path, _budget in descriptor_reads} == set(descriptor_bytes)
     assert all(budget is artifact_path_budget for _path, budget in exact_reads)
-    assert artifact_path_budget.used == len(exact_reads) == len(parts) * 2
+    assert all(budget is artifact_path_budget for _path, budget in descriptor_reads)
+    assert artifact_path_budget.used == (
+        len(exact_reads) + len(descriptor_reads) == len(parts) * 2
+    )
     assert artifact_path_budget.parent is invocation_budget
     assert invocation_budget.used == parent_used_before_payload + artifact_path_budget.used
 
@@ -540,8 +554,12 @@ def test_public_auditor_replays_v3_chunked_interaction_through_exact_location_ma
     assert expected_descriptor_paths <= actual_exact_reads
     assert all(commit_sha == appended.commit_sha for commit_sha, _path in reads)
 
-def test_public_v3_audit_charges_head_and_root_bootstrap_reads_to_one_shared_budget() -> None:
+def test_public_v3_audit_reuses_namespace_budgets_across_replay_and_inventory() -> None:
     from sfra_memory.event_ledger import EVENT_LEDGER_HEAD_PATH, audit_event_ledger_stream
+    from sfra_memory.github_gitdata import (
+        MAX_PAYLOAD_CHUNK_NAMESPACE_TREE_GETS,
+        MAX_PAYLOAD_LOCATION_DESCRIPTOR_TREE_GETS,
+    )
 
     port, _record, chunks, result = _append_public_v3_chunked_interaction()
     observed: list[tuple[int, str]] = []
@@ -563,9 +581,7 @@ def test_public_v3_audit_charges_head_and_root_bootstrap_reads_to_one_shared_bud
             observed.append((id(tree_get_budget), path))
             budget_objects.append(tree_get_budget)
             budget_paths.append((tree_get_budget, path))
-            # The fake snapshot port does not issue a network request itself.
-            # Charge one synthetic exact-path Tree GET like the production port
-            # does before entering its upstream request path.
+            # Model one cold exact-path Tree GET; each child charges its parent.
             tree_get_budget.consume()
             return original_read(
                 commit_sha,
@@ -583,7 +599,8 @@ def test_public_v3_audit_charges_head_and_root_bootstrap_reads_to_one_shared_bud
             observed.append((id(tree_get_budget), "inventory:" + prefix))
             budget_objects.append(tree_get_budget)
             budget_paths.append((tree_get_budget, "inventory:" + prefix))
-            # The in-memory adapter models one directory Tree GET per prefix.
+            # This in-memory adapter models one directory GET and receives the
+            # persistent budget created before replay, not a fresh local quota.
             tree_get_budget.consume()
             yield from port.iter_file_entries(
                 commit_sha,
@@ -600,52 +617,63 @@ def test_public_v3_audit_charges_head_and_root_bootstrap_reads_to_one_shared_bud
 
     head = json.loads(port.read_file_streaming(result.commit_sha, EVENT_LEDGER_HEAD_PATH))
     assert report.complete is True
-    assert len(observed) > 3
     assert observed[0][1] == EVENT_LEDGER_HEAD_PATH
     assert observed[1][1] == head["root_path"]
-    assert len({budget_id for budget_id, _path in observed}) == 1
-    assert any("/payload-chunk-locations/sha256/" in path for _id, path in observed)
-    assert any(path in chunks for _id, path in observed)
-    assert {
-        path.removeprefix("inventory:")
-        for _budget_id, path in observed
-        if path.startswith("inventory:")
-    } == {
-        "memory/v1/ledger/v3/payload-chunk-locations/sha256/",
-        "memory/v1/interactions/chunks/",
-        "memory/v1/artifacts/chunks/",
-    }
-    assert len({id(budget) for budget in budget_objects}) == 1
-    counters = report.audit_report["phase_counters"]["orphan_payload_chunks"]
-    assert counters["tree_get_attempts"] == budget_objects[0].used
-    inventory_walks = [
-        path for _budget_id, path in observed
-        if path.startswith("inventory:")
-    ]
-    assert len(inventory_walks) == 3
-    assert counters["tree_get_attempts"] > len(inventory_walks)
-    parent_budget = next(
-        budget
-        for budget, path in budget_paths
-        if path == EVENT_LEDGER_HEAD_PATH
+    parent_budget = observed[0] and next(
+        budget for budget, path in budget_paths if path == EVENT_LEDGER_HEAD_PATH
     )
-    interaction_path_reads = [
-        (budget, path)
-        for budget, path in budget_paths
-        if "/payload-chunk-locations/sha256/" in path
-        or path.startswith("memory/v1/interactions/chunks/")
-    ]
-    assert interaction_path_reads
-    interaction_budget = interaction_path_reads[0][0]
-    assert interaction_budget is not parent_budget
-    assert interaction_budget.parent is parent_budget
-    assert interaction_budget.limit == 262
-    assert all(budget is interaction_budget for budget, _path in interaction_path_reads)
+    assert parent_budget.parent is None
     assert all(
         budget is parent_budget
         for budget, path in budget_paths
-        if path.startswith("inventory:")
+        if path in {EVENT_LEDGER_HEAD_PATH, head["root_path"]}
     )
+
+    descriptor_prefix = "memory/v1/ledger/v3/payload-chunk-locations/sha256/"
+    interaction_prefix = "memory/v1/interactions/chunks/"
+    artifact_prefix = "memory/v1/artifacts/chunks/"
+    interaction_exact_reads = [
+        (budget, path)
+        for budget, path in budget_paths
+        if path.startswith(descriptor_prefix) or path.startswith(interaction_prefix)
+    ]
+    assert interaction_exact_reads
+    interaction_budget = interaction_exact_reads[0][0]
+    assert all(budget is interaction_budget for budget, _path in interaction_exact_reads)
+    assert interaction_budget.parent is parent_budget
+    assert interaction_budget.limit == MAX_PAYLOAD_CHUNK_NAMESPACE_TREE_GETS
+    assert any(path in chunks for _budget, path in interaction_exact_reads)
+    assert any(path.startswith(descriptor_prefix) for _budget, path in interaction_exact_reads)
+
+    inventory_budgets = {
+        path.removeprefix("inventory:"): budget
+        for budget, path in budget_paths
+        if path.startswith("inventory:")
+    }
+    assert set(inventory_budgets) == {
+        descriptor_prefix,
+        interaction_prefix,
+        artifact_prefix,
+    }
+    assert inventory_budgets[descriptor_prefix].parent is parent_budget
+    assert inventory_budgets[descriptor_prefix].limit == MAX_PAYLOAD_LOCATION_DESCRIPTOR_TREE_GETS
+    assert inventory_budgets[interaction_prefix] is interaction_budget
+    assert inventory_budgets[artifact_prefix].parent is parent_budget
+    assert inventory_budgets[artifact_prefix].limit == MAX_PAYLOAD_CHUNK_NAMESPACE_TREE_GETS
+    assert inventory_budgets[artifact_prefix] is not interaction_budget
+
+    children = (
+        interaction_budget,
+        inventory_budgets[artifact_prefix],
+        inventory_budgets[descriptor_prefix],
+    )
+    assert len({id(budget) for budget in (parent_budget, *children)}) == 4
+    assert all(budget.parent is parent_budget for budget in children)
+
+    counters = report.audit_report["phase_counters"]["orphan_payload_chunks"]
+    assert counters["tree_get_attempts"] == parent_budget.used
+    assert len([path for _id, path in observed if path.startswith("inventory:")]) == 3
+    assert len(budget_objects) > 3
 
 
 @pytest.mark.parametrize(
@@ -820,8 +848,12 @@ def test_public_auditor_rejects_v3_manifest_location_mismatch_before_chunk_read(
         )
         original_resolve = payload_index.resolve
 
-        def resolve(namespace: str, digest: str):
-            location = original_resolve(namespace, digest)
+        def resolve(namespace: str, digest: str, *, tree_get_budget=None):
+            location = original_resolve(
+                namespace,
+                digest,
+                tree_get_budget=tree_get_budget,
+            )
             if location is None or digest != part["sha256"]:
                 return location
             return SimpleNamespace(
@@ -1011,4 +1043,39 @@ def test_auditor_manifest_parts_consume_shared_inventory_item_budget_before_read
     ]
     assert (COMMIT, second_descriptor.path) not in port.calls
     assert (COMMIT, parts[1].path) not in port.calls
+
+
+def test_public_v3_auditor_rejects_network_adapter_without_budgeted_reader_before_bootstrap() -> None:
+    from sfra_memory.event_ledger import audit_event_ledger_stream
+
+    delegate, _record, _chunks, result = _append_public_v3_chunked_interaction()
+
+    class NetworkBackedPortWithoutBudget:
+        network_backed = True
+
+        def __init__(self, wrapped):
+            self.wrapped = wrapped
+            self.read_attempts = []
+
+        def __getattr__(self, name):
+            if name == "read_file_streaming_with_budget":
+                raise AttributeError(name)
+            return getattr(self.wrapped, name)
+
+        def read_file_streaming(self, commit_sha, path):
+            self.read_attempts.append(path)
+            return self.wrapped.read_file_streaming(commit_sha, path)
+
+    port = NetworkBackedPortWithoutBudget(delegate)
+    with pytest.raises(
+        EventLedgerStreamAuditError,
+        match="network-backed EventLedger auditing requires read_file_streaming_with_budget",
+    ):
+        audit_event_ledger_stream(
+            port,
+            result.commit_sha,
+            page_size=1,
+        )
+
+    assert port.read_attempts == []
 
