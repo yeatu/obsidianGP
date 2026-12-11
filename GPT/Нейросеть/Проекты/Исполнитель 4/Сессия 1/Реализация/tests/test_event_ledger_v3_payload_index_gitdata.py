@@ -500,7 +500,7 @@ def test_descriptor_inventory_walk_budget_covers_all_256_shards(monkeypatch) -> 
     assert descriptor_budget.used == len(tree_gets) == 263
     assert descriptor_budget.used == MAX_PAYLOAD_LOCATION_DESCRIPTOR_TREE_GETS
     assert MAX_V3_PAYLOAD_PATH_TREE_GETS == (
-        MAX_V3_DESCRIPTOR_OBJECT_TREE_GETS
+        MAX_PAYLOAD_LOCATION_DESCRIPTOR_TREE_GETS
         + 4 * MAX_PAYLOAD_CHUNK_NAMESPACE_TREE_GETS
     )
     assert MAX_V3_PAYLOAD_PATH_TREE_GETS == 1_311
