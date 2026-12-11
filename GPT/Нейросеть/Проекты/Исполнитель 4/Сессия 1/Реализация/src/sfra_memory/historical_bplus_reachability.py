@@ -16,7 +16,7 @@ import sqlite3
 import tempfile
 from typing import Any, Iterator
 
-from .canonical import content_digest
+from .canonical import canonical_json_bytes, content_digest
 from .catalogue_index import (
     CatalogueIndexError,
     CatalogueIndexPair,
@@ -270,9 +270,10 @@ def _walk_tree(
                 raise HistoricalBPlusReachabilityError(
                     "reachable B+ graph exceeded the configured node budget"
                 )
+        expected_ref_json = canonical_json_bytes(ref.as_json()).decode("utf-8")
         existing = db.execute(
             """
-            SELECT 1 FROM validated_nodes
+            SELECT ref_json FROM validated_nodes
             WHERE namespace=? AND digest=? AND kind=? AND leaf_capacity=?
               AND fanout=? AND path_prefix=? AND sharded=?
             """,
@@ -287,6 +288,10 @@ def _walk_tree(
             ),
         ).fetchone()
         if existing is not None:
+            if existing[0] != expected_ref_json:
+                raise HistoricalBPlusReachabilityError(
+                    "historical B+ roots disagree about a shared node's min/max/count descriptor"
+                )
             continue
 
         if counters["node_reads"] >= max_node_reads:
@@ -317,8 +322,8 @@ def _walk_tree(
         db.execute(
             """
             INSERT INTO validated_nodes(
-                namespace, digest, kind, leaf_capacity, fanout, path_prefix, sharded
-            ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                namespace, digest, kind, leaf_capacity, fanout, path_prefix, sharded, ref_json
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 namespace,
@@ -328,6 +333,7 @@ def _walk_tree(
                 tree.fanout,
                 tree._read_node_path_prefix,
                 int(bool(tree._read_node_path_sharded)),
+                expected_ref_json,
             ),
         )
         tree.nodes.clear()
@@ -544,6 +550,7 @@ def audit_historical_bplus_reachability(
                     fanout INTEGER NOT NULL,
                     path_prefix TEXT NOT NULL,
                     sharded INTEGER NOT NULL,
+                    ref_json TEXT NOT NULL,
                     PRIMARY KEY(namespace, digest, kind, leaf_capacity, fanout, path_prefix, sharded)
                 )
                 """
