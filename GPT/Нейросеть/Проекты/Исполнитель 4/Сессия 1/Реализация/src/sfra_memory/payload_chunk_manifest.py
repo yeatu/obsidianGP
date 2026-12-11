@@ -220,8 +220,10 @@ def verify_payload_chunk_manifest(
     """Verify every part and the aggregate digest without joining the payload.
 
     The callback must read the descriptor's path from the exact commit pinned by
-    its caller. This function keeps only the current part bytes and a running
-    SHA-256 state; it never materializes the complete payload or a path set.
+    its caller. This function does not join the payload or create a second full
+    manifest representation. It retains the original bounded parts tuple,
+    duplicate-detection path/digest sets, the current part bytes and a running
+    SHA-256 state.
     """
     if not isinstance(manifest, PayloadChunkManifest):
         raise PayloadChunkManifestError("payload manifest must be parsed before content verification")
