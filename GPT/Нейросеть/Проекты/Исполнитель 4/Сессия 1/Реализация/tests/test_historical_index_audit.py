@@ -15,16 +15,17 @@ from sfra_memory.event_ledger import (
     build_event_ledger_indexes,
     event_id_key,
     event_ledger_root_path,
-    payload_chunk_key,
+    event_record_path,
+    event_payload_object_path,
 )
-from sfra_memory.event_ledger_payload_contract import (
-    EVENT_LEDGER_V3_FORMAT,
-    PAYLOAD_CHUNK_LOCATION_REF_VALUE_V1,
+from sfra_memory.event_ledger_v3_writer_index import (
+    EventLedgerV3IndexWriter,
+    PayloadChunkLocationRef,
 )
 from sfra_memory.payload_chunk_location_objects import (
     build_payload_chunk_location_object,
 )
-from sfra_memory.payload_chunks import SHA256_PREFIX_2_V1
+from sfra_memory.payload_chunks import SHA256_PREFIX_2_V1, payload_chunk_path
 from sfra_memory.facet_assignment_lineage import (
     FACET_ASSIGNMENT_LINEAGE_HEAD_PATH,
     FACET_ASSIGNMENT_LINEAGE_NODE_PATH_PREFIX,
@@ -142,55 +143,101 @@ def add_event_ledger_root(
     return root_sha
 
 
-def add_event_ledger_v3_root(files: dict[str, bytes]) -> tuple[str, object]:
-    """Add one synthetic v3 EventLedger root with a non-empty fourth B+ map."""
-    pair, _ = build_event_ledger_indexes(
-        [],
-        payload_chunks=[],
-        leaf_capacity=2,
-        fanout=3,
+def add_event_ledger_v3_root(files: dict[str, bytes]) -> tuple[str, dict[str, object]]:
+    """Add one synthetic v3 event and its matching payload-location reference."""
+    chunk_raw = b"synthetic historical v3 payload chunk"
+    chunk_digest = content_digest(chunk_raw)
+    chunk_path = payload_chunk_path(
+        "interactions",
+        chunk_digest,
+        SHA256_PREFIX_2_V1,
     )
-    chunk_digest = content_digest(b"synthetic historical v3 payload chunk")
     location = build_payload_chunk_location_object(
         "interactions",
         chunk_digest,
         SHA256_PREFIX_2_V1,
     )
-    assert pair.payload_chunks.insert(
-        payload_chunk_key("interactions", chunk_digest),
-        location.sha256,
+    manifest = {
+        "format": "sfra.memory.payload-chunk-manifest.v2",
+        "schema_version": 2,
+        "media_type": "application/vnd.sfra.interaction-entries+json",
+        "sha256": chunk_digest,
+        "byte_size": len(chunk_raw),
+        "parts": [{
+            "path": chunk_path,
+            "sha256": chunk_digest,
+            "byte_size": len(chunk_raw),
+            "path_scheme": SHA256_PREFIX_2_V1,
+        }],
+    }
+    payload_object_raw = canonical_json_bytes({
+        "entries": [],
+        "transcript_payload": manifest,
+    })
+    payload_sha = content_digest(payload_object_raw)
+    event_id = "historical-v3-interaction"
+    event_raw = canonical_json_bytes({
+        "actor": {"actor_id": "synthetic-auditor", "actor_type": "system"},
+        "created_at": "2026-12-11T12:00:00Z",
+        "event_id": event_id,
+        "event_type": "interaction_record_added",
+        "format": "sfra.memory.event.v1",
+        "metadata": {"record_kind": "interaction_record"},
+        "payload_sha256": payload_sha,
+        "previous_event_sha256": None,
+        "schema_version": 1,
+        "sequence": 1,
+        "target": {
+            "target_id": "historical-v3-interaction",
+            "target_type": "interaction",
+        },
+    })
+    event_sha = content_digest(event_raw)
+
+    # Use the same production writer that emits the candidate v3 root. This
+    # keeps event_count, event indexes, payload_chunk_count and the fourth-root
+    # location reference tied to one event instead of hand-editing an
+    # internally inconsistent descriptor.
+    empty_port = FixturePort({})
+    writer = EventLedgerV3IndexWriter.empty_for_commit(empty_port, PINNED_COMMIT)
+    assert writer.append_event(
+        event_id,
+        event_sha,
+        chunk_locations=[PayloadChunkLocationRef(
+            namespace="interactions",
+            chunk_sha256=chunk_digest,
+            location_descriptor_sha256=location.sha256,
+        )],
     )
+    root_bytes = writer.root_descriptor()
+    root = json.loads(root_bytes)
+    files.update(writer.pending_updates())
 
-    root = json.loads(pair.root_descriptor())
-    root["format"] = EVENT_LEDGER_V3_FORMAT
-    root["schema_version"] = 3
-    root["payload_chunk_value"] = PAYLOAD_CHUNK_LOCATION_REF_VALUE_V1
-    root_bytes = canonical_json_bytes(root)
-
-    for tree in (pair.ordered, pair.event_ids, pair.event_digests, pair.payload_chunks):
-        for digest, raw in tree.created_nodes.items():
-            files[event_ledger_root_node_path(digest)] = raw
-
-    # The historical B+ audit reconciles the node graph, not payload blobs;
-    # storing the descriptor makes this a realistic, internally consistent v3
-    # root while leaving payload-object inventory to its dedicated audit.
+    # Keep the matching event payload object, chunk and location descriptor in
+    # the synthetic snapshot. This historical audit validates B+ reachability,
+    # not the payload object contents; the fixture nevertheless preserves the
+    # normal EventLedger reference chain.
     files[location.path] = location.raw
+    files[chunk_path] = chunk_raw
+    files[event_payload_object_path(payload_sha)] = payload_object_raw
+    files[event_record_path(event_sha)] = event_raw
+
     root_sha = content_digest(root_bytes)
     root_path = event_ledger_root_path(root_sha)
     files[root_path] = root_bytes
     files[EVENT_LEDGER_HEAD_PATH] = canonical_json_bytes({
         "format": "sfra.memory.event-ledger-head.v2",
         "schema_version": 2,
-        "sequence": 0,
-        "event_count": 0,
-        "event_id_key": None,
-        "event_sha256": None,
+        "sequence": 1,
+        "event_count": 1,
+        "event_id_key": event_id_key(event_id),
+        "event_sha256": event_sha,
         "previous_event_sha256": None,
         "root_path": root_path,
         "root_sha256": root_sha,
     })
-    add_lineage_root(files, root_sha, event_count=0)
-    return root_sha, pair
+    add_lineage_root(files, root_sha, event_count=1)
+    return root_sha, root
 
 
 def event_ledger_root_node_path(digest: str) -> str:
@@ -280,11 +327,12 @@ def test_historical_audit_reaches_every_retained_path_copy_root_without_false_or
 
 def test_historical_audit_reaches_all_four_v3_event_ledger_roots() -> None:
     port = populated_fixture()
-    root_sha, pair = add_event_ledger_v3_root(port.files)
+    root_sha, root = add_event_ledger_v3_root(port.files)
 
-    payload_root_path = event_ledger_root_node_path(pair.payload_chunks.root.sha256)
+    payload_root_path = event_ledger_root_node_path(root["payload_chunk_root"]["sha256"])
     assert payload_root_path in port.files
-    assert pair.payload_chunks.root.count == 1
+    assert root["event_count"] == 1
+    assert root["payload_chunk_count"] == 1
 
     report = audit_historical_index_nodes(port, PINNED_COMMIT)
 
