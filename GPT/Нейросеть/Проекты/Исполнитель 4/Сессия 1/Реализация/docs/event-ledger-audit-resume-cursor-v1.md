@@ -25,7 +25,7 @@ A resumable audit must preserve all of the following:
 3. **Hash-chain continuity.** The first event has the required null predecessor; every subsequent event links to the exact digest of the preceding verified event; the terminal digest and sequence agree with the pinned HEAD.
 4. **Semantic state continuity.** Taxonomy chronology, assignment lineage, entity/relation revision state, and any other order-dependent validation must continue from verified prior state, not from caller-supplied claims.
 5. **Phase completeness.** A result is complete only after all phases required by the selected audit profile have finished, including index reconciliation and any requested orphan scans.
-6. **Bounded resources.** Each invocation processes a bounded number of pages, retains bounded per-page state, and clears B+ node caches at page boundaries. A checkpoint must not contain an unbounded list of event IDs, digests, paths, or prior pages.
+6. **Bounded resources.** Every individual page, directory response, and scan unit has an explicit bound; caches are cleared at page boundaries. A checkpoint must not contain an unbounded list of event IDs, digests, paths, or prior pages. Stateless replay has an important limitation: re-verifying a long prefix can exceed any fixed per-invocation work budget. Mode A therefore cannot promise both restart-safe verification and bounded total work per resumed call for arbitrarily large snapshots. That trade-off is made explicit below; only a trusted checkpoint can skip the verified prefix safely.
 7. **Fail closed.** A stale, malformed, unsupported, cross-profile, or unverifiable checkpoint is rejected. It must not silently restart against a newer branch head or return a partial report as a successful full audit.
 
 ## Two trust modes
@@ -34,9 +34,11 @@ The checkpoint needs a trust model before it can be allowed to skip already-proc
 
 ### Mode A: stateless replay (safe baseline)
 
-A cursor carries only a continuation position and snapshot/profile identifiers. On resume, the Auditor replays the prefix from ordinal zero up to that position, rebuilding the bounded rolling state and rechecking every earlier page before continuing.
+A cursor carries only a continuation position and snapshot/profile identifiers. On resume, the Auditor replays prior work from the beginning, rebuilding rolling semantic state and rechecking every unit before continuing. This applies to **every phase**, not just event sequence pages: index reconciliation, event/object/chunk orphan scans, taxonomy snapshot scans, assignment-reference scans, historical-node reachability and catalogue-object scans must each restart from their deterministic beginning and replay up to the stored position. For a later phase, all prerequisite phases are replayed to completion first; then the current phase is replayed through its stored position. No cursor field is accepted as proof that a prior phase or prefix has completed.
 
-This mode is restart-safe and memory-bounded. It does **not** save the CPU or API work for the verified prefix, so it must not be marketed as an efficient checkpoint. Its value is deterministic recovery, bounded invocations, and a protocol that cannot accept unverified caller state.
+For event pages, the replay position is the next zero-based event ordinal. For path/index scans, it is a count of fully verified entries in the deterministic traversal defined by the pinned auditor contract. The implementation restarts the exact-commit iterator at its root and re-verifies each preceding entry before advancing. It must not trust a caller-supplied path, last digest, count, or semantic-state snapshot as a skip point.
+
+This mode is restart-safe and memory-bounded, but it does **not** save CPU or API work for the replayed prefix. For a sufficiently large prefix, replay may exceed the invocation work budget and make no forward progress. Mode A is therefore a safe correctness baseline and a useful recovery protocol for bounded histories, **not** a solution to bounded-cost resumption at arbitrary scale. A large-snapshot implementation must either accept the replay cost explicitly or wait for separately authorized Mode B; it must never quietly relax the verification rules to meet a time or request budget.
 
 ### Mode B: authenticated checkpoint (future optimization)
 
@@ -104,6 +106,8 @@ A future resumable implementation should expose explicit phases rather than trea
 6. `orphan_assignment_references` and `historical_node_reachability`: required when selected by the audit profile.
 7. `complete`: a terminal state, never a resumable partial state.
 
+A Mode A cursor records the current phase and a phase-local verified-item count. On resume, all earlier required phases are replayed fully, then the current phase's prefix is replayed up to that count. This rule also applies when the cursor sits at the first item of a phase: prerequisite phases are still replayed and revalidated. Traversal order is part of the auditor contract and is bound by the auditor/profile version. A phase that cannot offer deterministic exact-commit traversal cannot support Mode A skip-by-count and must restart from its beginning on every invocation.
+
 An audit profile must decide which phases are mandatory for its named assurance level. Omitting an optional scan must be visible in the result; it must not be confused with a completed full-integrity profile.
 
 A partial invocation returns only progress metadata and a continuation cursor. It must not return `success=true`, a final integrity report, or a result that callers can mistake for a complete audit. The terminal result is emitted only when all required phases finish and all streamed counts reconcile with the pinned roots/HEAD.
@@ -121,7 +125,10 @@ A partial invocation returns only progress metadata and a continuation cursor. I
 ## Synthetic acceptance matrix
 
 - Empty ledger; one event; exact page boundary; page plus one; multiple pages; maximum accepted page size.
-- Resume at every page boundary in replay mode and prove the same terminal report as a fresh audit.
+- Resume at every event-page boundary in replay mode and prove the same terminal report as a fresh audit.
+- Resume at every item boundary in each non-event phase; verify that all earlier phases and the current phase prefix are actually replayed from their beginnings.
+- Use reordered, missing and extra entries in synthetic directory/index fixtures to prove the traversal contract is deterministic and exact-commit pinned.
+- Set a small invocation work budget and prove that Mode A rejects/defers progress when prefix replay would exceed it; never skip prior work merely to satisfy the budget.
 - Tamper each envelope field, duplicate a JSON key, add an unknown field, use noncanonical JSON/base64, and use an unsupported version.
 - Reuse a cursor against another commit, HEAD, root, event count, audit profile, page size, or auditor contract.
 - Advance the moving branch head while keeping the pinned commit available; resume against the pinned commit only.
@@ -134,6 +141,6 @@ A partial invocation returns only progress metadata and a continuation cursor. I
 
 ## Recommendation and open decision
 
-Adopt the cursor envelope and phase model only after the project chooses the checkpoint trust mode. The immediate safe implementation target is Mode A replay, because it requires no new credential, service, write permission, or production state. Mode B may later reduce repeated work, but it introduces a new trust boundary and should be reviewed as a separate security-sensitive design decision.
+Adopt the cursor envelope and phase model only after the project chooses the checkpoint trust mode. The immediate safe implementation target is Mode A replay for fixtures and snapshots whose repeated-prefix cost fits the configured work budget. It requires no new credential, service, write permission, or production state. It does not guarantee bounded-cost resumption for arbitrarily large histories. Mode B may later reduce repeated work, but it introduces a new trust boundary and should be reviewed as a separate security-sensitive design decision.
 
 This proposal is candidate-only. It does not change the production v1 Auditor, read or write the live `sfra-memory` branch, migrate memory, access Vault/source/`ГП/`, alter taxonomy decisions, or change W1, workflows, permissions, triggers, or repository settings.
