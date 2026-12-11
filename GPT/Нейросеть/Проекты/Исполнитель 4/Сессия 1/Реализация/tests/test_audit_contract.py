@@ -323,5 +323,57 @@ def test_report_serialization_is_canonical_and_json_safe() -> None:
 
 
 def test_serializer_rejects_non_json_report_values() -> None:
-    with pytest.raises(AuditContractError, match="canonical JSON"):
+    with pytest.raises(AuditContractError, match="strict v1 envelope"):
         serialize_audit_report({"non_json": object()})
+
+
+def test_serializer_rejects_forged_completion_status() -> None:
+    profile = AuditProfile(
+        required_phases=("events", "index_reconciliation", "orphan_payload_chunks")
+    )
+    report = build_audit_report(
+        profile,
+        make_snapshot(),
+        completed_phases=("events", "index_reconciliation"),
+    )
+    report["completion_status"] = "complete"
+
+    with pytest.raises(AuditContractError, match="completion_status disagrees"):
+        serialize_audit_report(report)
+
+
+def test_serializer_rejects_counter_claim_for_an_uncompleted_or_unrequested_phase() -> None:
+    profile = AuditProfile(
+        required_phases=("events", "index_reconciliation", "orphan_payload_chunks")
+    )
+    report = build_audit_report(
+        profile,
+        make_snapshot(),
+        completed_phases=("events", "index_reconciliation"),
+    )
+    report["phase_counters"]["orphan_payload_chunks"] = {"orphan_count": 0}
+
+    with pytest.raises(AuditContractError, match="must be null until the phase completes"):
+        serialize_audit_report(report)
+
+
+def test_serializer_rejects_missing_snapshot_root_or_unknown_report_extension() -> None:
+    profile = AuditProfile()
+    report = build_audit_report(
+        profile,
+        make_snapshot(),
+        completed_phases=profile.required_phases,
+    )
+    report["snapshot"]["event_root_sha256"] = None
+
+    with pytest.raises(AuditContractError, match="event_root_sha256"):
+        serialize_audit_report(report)
+
+    valid_report = build_audit_report(
+        profile,
+        make_snapshot(),
+        completed_phases=profile.required_phases,
+    )
+    valid_report["unreviewed_extension"] = True
+    with pytest.raises(AuditContractError, match="strict v1 envelope"):
+        serialize_audit_report(valid_report)
