@@ -238,13 +238,13 @@ GITHUB_TOKEN=... python -m sfra_memory.cli audit-event-ledger \
 Example for bounded catalogue-object reconciliation:
 
 ```bash
-GITHUB_TOKEN=... python -m sfra_memory.cli audit-event-ledger \\
-  --repository yeatu/obsidianGP \\
-  --commit-sha <full-40-character-candidate-commit-sha> \\
-  --scan-catalogue-objects \\
-  --max-pages 4 \\
-  --max-work-pages 4 \\
-  --max-items-per-invocation 100000 \\
+GITHUB_TOKEN=... python -m sfra_memory.cli audit-event-ledger \
+  --repository yeatu/obsidianGP \
+  --commit-sha <full-40-character-candidate-commit-sha> \
+  --scan-catalogue-objects \
+  --max-pages 4 \
+  --max-work-pages 4 \
+  --max-items-per-invocation 100000 \
   --max-phase-items-per-invocation 100
 ```
 
