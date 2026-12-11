@@ -642,8 +642,11 @@ def test_public_v3_audit_charges_head_and_root_bootstrap_reads_to_one_shared_bud
     interaction_path_reads = [
         (budget, path)
         for budget, path in budget_paths
-        if "/payload-chunk-locations/sha256/" in path
-        or path.startswith(interaction_prefix)
+        if not path.startswith(("inventory:", "inventory_scope:"))
+        and (
+            "/payload-chunk-locations/sha256/" in path
+            or path.startswith(interaction_prefix)
+        )
     ]
     assert interaction_path_reads
     interaction_budget = interaction_path_reads[0][0]
@@ -672,6 +675,7 @@ def test_public_v3_audit_charges_head_and_root_bootstrap_reads_to_one_shared_bud
 
     assert walk_budgets[descriptor_prefix].parent is descriptor_budget
     assert walk_budgets[descriptor_prefix].limit == 263
+    assert descriptor_budget.used == walk_budgets[descriptor_prefix].used
     assert walk_budgets[interaction_prefix].parent is interaction_budget
     assert walk_budgets[interaction_prefix].limit == 262
     assert walk_budgets[artifact_prefix].parent is artifact_budget
