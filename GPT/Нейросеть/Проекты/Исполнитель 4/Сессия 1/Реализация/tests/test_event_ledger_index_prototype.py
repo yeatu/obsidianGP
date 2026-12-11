@@ -4302,7 +4302,7 @@ def test_phase_inventory_cursor_requires_exactly_one_supported_terminal_phase() 
 
 
 def test_taxonomy_inventory_cursor_reserves_full_next_batch_after_manifest_replay() -> None:
-    port, _root = make_valid_candidate_taxonomy_history()
+    port = make_valid_candidate_taxonomy_history()
     # Two manifest parts are consumed during exact-commit EventLedger replay.
     # The taxonomy inventory then processes two snapshot paths. With five
     # aggregate slots and a two-item forward cap, replaying both manifests and
