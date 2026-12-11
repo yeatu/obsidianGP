@@ -1505,7 +1505,10 @@ def audit_event_ledger_stream(
     and rejects unreferenced descriptor blobs. Descriptor references and
     locations are staged in disk-backed SQLite rather than a process-wide set.
     Tree-node caches are cleared after every page so memory use does not grow
-    with ledger length. max_pages limits forward event pages after replay;
+    with ledger length. When a v3 physical payload inventory is requested, the
+    descriptor-object directory is streamed once before event replay; referenced
+    descriptors are staged in disk-backed SQLite and shared by event and chunk
+    verification, avoiding one Git Tree path walk per descriptor. max_pages limits forward event pages after replay;
     max_work_pages limits all event pages read in this invocation, including
     the replayed prefix. max_items_per_invocation is a shared ceiling across all
     requested terminal directory/object inventory scans; it counts each enumerated
@@ -3141,6 +3144,40 @@ def audit_event_ledger_stream(
 
                     consume_inventory_item("payload chunks")
                     payload_chunk_file_count += 1
+                    indexed_location = False
+                    if payload_index.schema_version == 3:
+                        # Resolve the immutable descriptor before hydrating chunk
+                        # bytes. Duplicate/wrong-location paths are reported as
+                        # orphans without an unnecessary blob GET.
+                        if descriptor_inventory is None:
+                            raise EventLedgerStreamAuditError(
+                                "v3 payload chunk scan has no completed descriptor-object inventory"
+                            )
+                        location = descriptor_inventory.resolve(namespace, digest)
+                        indexed_location = (
+                            location is not None
+                            and location.schema_version == 3
+                            and location.namespace == namespace
+                            and location.sha256 == digest
+                            and location.location_descriptor_sha256 is not None
+                            and location.path == path
+                            and location.path_scheme == _path_scheme
+                        )
+                    else:
+                        # A v2 digest-only root has no path-scheme/location
+                        # value and therefore certifies only the legacy flat
+                        # location. A v2 digest hit never certifies a shard.
+                        indexed_location = (
+                            _path_scheme == FLAT_SHA256_V1
+                            and pair.payload_chunks.get(payload_chunk_key(namespace, digest)) == digest
+                        )
+
+                    if not indexed_location:
+                        orphan_payload_chunk_file_count += 1
+                        if payload_chunk_file_count % page_size == 0:
+                            clear_audit_index_caches()
+                        continue
+
                     chunk = (
                         read_blob_entry(entry)
                         if use_blob_entries
@@ -3159,38 +3196,7 @@ def audit_event_ledger_stream(
                         raise EventLedgerStreamAuditError(
                             "payload chunk file is missing, oversized or corrupt"
                         )
-                    if payload_index.schema_version == 3:
-                        # A v3 physical file is indexed only when its exact
-                        # descriptor binds this namespace, digest, path and scheme.
-                        # resolve() validates descriptor bytes/hash/key at commit_sha.
-                        if descriptor_inventory is None:
-                            raise EventLedgerStreamAuditError(
-                                "v3 payload chunk scan has no completed descriptor-object inventory"
-                            )
-                        location = descriptor_inventory.resolve(namespace, digest)
-                        if (
-                            location is None
-                            or location.schema_version != 3
-                            or location.namespace != namespace
-                            or location.sha256 != digest
-                            or location.location_descriptor_sha256 is None
-                            or location.path != path
-                            or location.path_scheme != _path_scheme
-                        ):
-                            orphan_payload_chunk_file_count += 1
-                        else:
-                            indexed_payload_chunk_file_count += 1
-                    else:
-                        # A v2 digest-only root has no path-scheme/location
-                        # value and therefore certifies only the legacy flat
-                        # location. A v2 digest hit never certifies a shard.
-                        if (
-                            _path_scheme != FLAT_SHA256_V1
-                            or pair.payload_chunks.get(payload_chunk_key(namespace, digest)) != digest
-                        ):
-                            orphan_payload_chunk_file_count += 1
-                        else:
-                            indexed_payload_chunk_file_count += 1
+                    indexed_payload_chunk_file_count += 1
                     if payload_chunk_file_count % page_size == 0:
                         clear_audit_index_caches()
         except EventLedgerStreamAuditError:
