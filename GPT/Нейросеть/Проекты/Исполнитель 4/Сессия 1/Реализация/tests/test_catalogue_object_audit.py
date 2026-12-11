@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import hashlib
+from dataclasses import dataclass
 from typing import Iterator
 
 import pytest
@@ -48,6 +50,91 @@ class FixturePort:
         if commit_sha != PINNED_COMMIT:
             raise AssertionError("path scan escaped its exact commit")
         yield from sorted(path for path in self.files if path.startswith(prefix))
+
+
+class OutsideObjectPathFixturePort(FixturePort):
+    """A path-only adapter must not read a path outside the object namespace."""
+
+    def __init__(self, files: dict[str, bytes]) -> None:
+        super().__init__(files)
+        self.outside_path = f"{MEMORY_ROOT}schemas/knowledge-record.schema.json"
+        self.outside_path_reads: list[str] = []
+
+    def iter_paths(self, commit_sha: str, prefix: str) -> Iterator[str]:
+        if commit_sha != PINNED_COMMIT:
+            raise AssertionError("path scan escaped its exact commit")
+        if prefix == OBJECT_DIRECTORY_PREFIX:
+            yield self.outside_path
+            return
+        yield from super().iter_paths(commit_sha, prefix)
+
+    def read_file(self, commit_sha: str, path: str) -> bytes | None:
+        if path == self.outside_path:
+            self.outside_path_reads.append(path)
+        return super().read_file(commit_sha, path)
+
+
+@dataclass(frozen=True)
+class FakeBlobEntry:
+    commit_sha: str
+    path: str
+    blob_sha: str
+    size: int | None
+
+
+class BlobEntryFixturePort(FixturePort):
+    """Port double proving object blobs are read from entries, not paths."""
+
+    def __init__(
+        self,
+        files: dict[str, bytes],
+        *,
+        tamper_commit: bool = False,
+        tamper_path: bool = False,
+    ) -> None:
+        super().__init__(files)
+        self.tamper_commit = tamper_commit
+        self.tamper_path = tamper_path
+        self.entry_paths: list[str] = []
+        self.blob_reads: list[str] = []
+        self.object_path_reads: list[str] = []
+
+    def read_file(self, commit_sha: str, path: str) -> bytes | None:
+        if path.startswith(OBJECT_DIRECTORY_PREFIX):
+            self.object_path_reads.append(path)
+            raise AssertionError("object blob must be read by its streamed Git blob entry")
+        return super().read_file(commit_sha, path)
+
+    def iter_file_entries(self, commit_sha: str, prefix: str):
+        if commit_sha != PINNED_COMMIT:
+            raise AssertionError("file-entry iterator escaped its exact commit")
+        for index, path in enumerate(sorted(p for p in self.files if p.startswith(prefix))):
+            raw = self.files[path]
+            blob_sha = hashlib.sha1(
+                f"blob {len(raw)}".encode("ascii") + bytes([0]) + raw
+            ).hexdigest()
+            self.entry_paths.append(path)
+            entry_commit = "b" * 40 if self.tamper_commit and index == 0 else commit_sha
+            entry_path = (
+                f"{MEMORY_ROOT}unrelated/not-an-object.json"
+                if self.tamper_path and index == 0
+                else path
+            )
+            yield FakeBlobEntry(entry_commit, entry_path, blob_sha, len(raw))
+
+    def read_blob_entry(self, entry: FakeBlobEntry) -> bytes:
+        if entry.commit_sha != PINNED_COMMIT:
+            raise AssertionError("read_blob_entry received a non-pinned entry")
+        self.blob_reads.append(entry.path)
+        raw = self.files.get(entry.path)
+        if raw is None:
+            raise AssertionError("synthetic blob is missing")
+        actual_sha = hashlib.sha1(
+            f"blob {len(raw)}".encode("ascii") + bytes([0]) + raw
+        ).hexdigest()
+        if actual_sha != entry.blob_sha or len(raw) != entry.size:
+            raise AssertionError("synthetic Git blob identity mismatch")
+        return raw
 
 
 def object_bytes(family: str, number: int) -> bytes:
@@ -218,6 +305,50 @@ def test_audit_catalogue_objects_rejects_duplicate_cross_family_membership() -> 
         audit_catalogue_object_files(port, PINNED_COMMIT)
 
 
+def test_audit_catalogue_objects_rejects_out_of_scope_path_before_read() -> None:
+    fixture = populated_fixture()
+    port = OutsideObjectPathFixturePort(fixture.files)
+
+    with pytest.raises(
+        CatalogueObjectAuditError,
+        match="out-of-scope or non-content-addressed path",
+    ):
+        audit_catalogue_object_files(port, PINNED_COMMIT)
+
+    assert port.outside_path_reads == []
+
+
+def test_audit_catalogue_objects_rejects_object_indexed_under_wrong_family() -> None:
+    knowledge_object = object_bytes("knowledge_records", 1)
+    port = build_fixture({
+        "interaction_records": [knowledge_object],
+    })
+
+    with pytest.raises(
+        CatalogueObjectAuditError,
+        match="object type or schema version does not match its indexed interaction_records family",
+    ):
+        audit_catalogue_object_files(port, PINNED_COMMIT)
+
+
+def test_audit_catalogue_objects_rejects_wrong_family_schema_version() -> None:
+    raw = canonical_json_bytes({
+        "format": "sfra.knowledge-record.v1",
+        "schema_version": 2,
+        "synthetic_id": "knowledge-1",
+        "value": 1,
+    })
+    port = build_fixture({
+        "knowledge_records": [raw],
+    })
+
+    with pytest.raises(
+        CatalogueObjectAuditError,
+        match="object type or schema version does not match its indexed knowledge_records family",
+    ):
+        audit_catalogue_object_files(port, PINNED_COMMIT)
+
+
 def test_audit_catalogue_objects_rejects_noncanonical_object_json() -> None:
     raw = b'{"format":"sfra.object.v1","schema_version":1,"schema_version":1}'
     digest = content_digest(raw)
@@ -231,6 +362,48 @@ def test_audit_catalogue_objects_rejects_noncanonical_object_json() -> None:
 def test_audit_catalogue_objects_rejects_invalid_page_size(page_size: int) -> None:
     with pytest.raises(CatalogueObjectAuditError, match="page size"):
         audit_catalogue_object_files(populated_fixture(), PINNED_COMMIT, page_size=page_size)
+
+
+def test_audit_catalogue_objects_uses_blob_entries_without_path_reresolution() -> None:
+    fixture = populated_fixture()
+    port = BlobEntryFixturePort(fixture.files)
+
+    report = audit_catalogue_object_files(port, PINNED_COMMIT, page_size=2)
+
+    assert report.object_file_count == 8
+    assert report.family_counts == tuple((family, 2) for family in CATALOGUE_FAMILIES)
+    assert len(port.entry_paths) == 8
+    assert len(port.blob_reads) == 8
+    assert port.object_path_reads == []
+    assert set(port.blob_reads) == set(port.entry_paths)
+
+
+def test_audit_catalogue_objects_rejects_out_of_scope_blob_entry_before_read() -> None:
+    fixture = populated_fixture()
+    port = BlobEntryFixturePort(fixture.files, tamper_path=True)
+
+    with pytest.raises(
+        CatalogueObjectAuditError,
+        match="out-of-scope or non-content-addressed path",
+    ):
+        audit_catalogue_object_files(port, PINNED_COMMIT)
+
+    assert port.blob_reads == []
+    assert port.object_path_reads == []
+
+
+def test_audit_catalogue_objects_rejects_file_entry_from_another_commit() -> None:
+    fixture = populated_fixture()
+    port = BlobEntryFixturePort(fixture.files, tamper_commit=True)
+
+    with pytest.raises(
+        CatalogueObjectAuditError,
+        match="invalid or differently pinned blob entry",
+    ):
+        audit_catalogue_object_files(port, PINNED_COMMIT)
+
+    assert port.blob_reads == []
+    assert port.object_path_reads == []
 
 
 def test_streaming_event_audit_can_include_catalogue_object_inventory() -> None:
