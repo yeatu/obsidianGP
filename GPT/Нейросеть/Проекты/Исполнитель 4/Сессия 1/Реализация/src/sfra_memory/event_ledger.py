@@ -1480,17 +1480,6 @@ def audit_event_ledger_stream(
             for field in ("event_id_key", "event_sha256", "previous_event_sha256")
         ):
             raise EventLedgerStreamAuditError("empty event ledger has non-empty tail metadata")
-
-    # Every continuation invocation replays from sequence zero. Therefore a
-    # finite per-invocation work budget smaller than the full page count can
-    # never complete this audit under its immutable profile, regardless of
-    # how many partial cursors are issued.
-    total_event_pages = (event_count + page_size - 1) // page_size
-    if max_work_pages is not None and max_work_pages < total_event_pages:
-        raise EventLedgerStreamAuditError(
-            "audit work budget is smaller than the total EventLedger page count; "
-            "replay continuation cannot complete under this profile"
-        )
     else:
         if (
             not isinstance(head.get("event_id_key"), str)
@@ -1505,6 +1494,17 @@ def audit_event_ledger_stream(
         ):
             raise EventLedgerStreamAuditError("event-ledger HEAD previous-event digest is invalid")
 
+
+    # Every continuation invocation replays from sequence zero. Therefore a
+    # finite per-invocation work budget smaller than the full page count can
+    # never complete this audit under its immutable profile, regardless of
+    # how many partial cursors are issued.
+    total_event_pages = (event_count + page_size - 1) // page_size
+    if max_work_pages is not None and max_work_pages < total_event_pages:
+        raise EventLedgerStreamAuditError(
+            "audit work budget is smaller than the total EventLedger page count; "
+            "replay continuation cannot complete under this profile"
+        )
     root_bytes = read_exact_file(commit_sha, head["root_path"])
     if root_bytes is None:
         raise EventLedgerStreamAuditError("candidate v2 event-ledger root descriptor is missing")
