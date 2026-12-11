@@ -1554,7 +1554,7 @@ def audit_event_ledger_stream(
     prefers exact Git blob-entry reads. Mode A cursors carry only a phase
     position and exact snapshot/profile bindings. Every resume replays the
     prefix from sequence zero; cursor contents never authorize skipping earlier events.
-    Phase-aware runtime continuation currently supports only orphan_event_records; other terminal inventory phases retain their existing all-or-fail behavior.
+    Phase-aware runtime continuation supports exactly one terminal phase per profile: orphan_event_records or orphan_taxonomy_snapshots. Payload chunks, assignment references and catalogue-object inventories retain their existing all-or-fail behavior.
 
     For v2 orphan scans, the port may expose paired exact-commit
     iter_file_entries(commit_sha, prefix) and read_blob_entry(entry), or the
