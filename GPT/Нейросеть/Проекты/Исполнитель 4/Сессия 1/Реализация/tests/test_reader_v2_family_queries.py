@@ -982,7 +982,10 @@ def test_candidate_v2_store_append_round_trips_into_reader_facet_query() -> None
     assert audited.event_count == audited.verified_event_count == 2
     assert audited.event_record_file_count == 2
     assert audited.orphan_event_record_count == 0
+    assert audited.payload_chunk_file_count == 1
     assert audited.orphan_payload_chunk_file_count == 0
+    assert audited.facet_assignment_reference_file_count == 1
+    assert audited.orphan_facet_assignment_reference_count == 0
     assert audited.catalogue_object_files_verified == 2
     assert audited.audit_report is not None
     assert audited.audit_report["completion_status"] == "complete"
