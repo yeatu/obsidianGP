@@ -74,10 +74,10 @@ def _parser() -> argparse.ArgumentParser:
     event_audit.add_argument("--max-pages", type=int, help="maximum new event pages to verify in this invocation")
     event_audit.add_argument("--max-work-pages", type=int, help="maximum event pages to read in this invocation, including replay")
     event_audit.add_argument(
-        "--max-items",
+        "--max-items-per-invocation",
         type=int,
         default=MAX_AUDIT_ITEMS_PER_INVOCATION,
-        help="maximum files/objects enumerated across requested inventory scans in this invocation",
+        help="maximum inventory files/objects across all requested scans in this invocation (default: 100000)",
     )
 
     preview = commands.add_parser(
