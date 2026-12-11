@@ -116,6 +116,7 @@ def test_interaction_reader_hydrates_v2_manifest_with_mixed_flat_and_sharded_par
     payload = canonical_json_bytes(entries)
     manifest, files = v2_manifest("interactions", payload, INTERACTION_MEDIA)
     port = ExactCommitPort(files)
+    add_v1_catalogue(port)
     reader = MemoryReader(port)
 
     restored = reader._load_interaction_entries(
@@ -128,7 +129,9 @@ def test_interaction_reader_hydrates_v2_manifest_with_mixed_flat_and_sharded_par
 
     assert restored == entries
     expected_paths = [part["path"] for part in manifest["parts"]]
-    assert port.calls == [(COMMIT, path) for path in expected_paths]
+    assert port.calls == [(COMMIT, CATALOGUE_PATH)] + [
+        (COMMIT, path) for path in expected_paths
+    ]
     assert any("/interactions/chunks/" in path for path in expected_paths)
     assert any(
         len(path.split("/")) > len(expected_paths[0].split("/"))
@@ -216,6 +219,7 @@ def test_interaction_reader_preserves_legacy_v1_flat_manifest_compatibility() ->
     payload = canonical_json_bytes(entries)
     manifest, files = v1_manifest("interactions", payload, INTERACTION_MEDIA)
     port = ExactCommitPort(files)
+    add_v1_catalogue(port)
     reader = MemoryReader(port)
 
     restored = reader._load_interaction_entries(
@@ -224,7 +228,10 @@ def test_interaction_reader_preserves_legacy_v1_flat_manifest_compatibility() ->
     )
 
     assert restored == entries
-    assert port.calls == [(COMMIT, manifest["parts"][0]["path"])]
+    assert port.calls == [
+        (COMMIT, CATALOGUE_PATH),
+        (COMMIT, manifest["parts"][0]["path"]),
+    ]
 
 
 def test_reader_rejects_unknown_v2_path_scheme_before_any_chunk_read() -> None:
@@ -236,6 +243,7 @@ def test_reader_rejects_unknown_v2_path_scheme_before_any_chunk_read() -> None:
     manifest, files = v2_manifest("interactions", payload, INTERACTION_MEDIA)
     manifest["parts"][0]["path_scheme"] = "sha256-prefix-3-v1"
     port = ExactCommitPort(files)
+    add_v1_catalogue(port)
     reader = MemoryReader(port)
 
     with pytest.raises(MemoryReadError, match="payload manifest or chunk integrity"):
@@ -265,7 +273,9 @@ def test_reader_rejects_aggregate_digest_mismatch_after_part_verification() -> N
         )
 
     expected_paths = [part["path"] for part in manifest["parts"]]
-    assert port.calls == [(COMMIT, path) for path in expected_paths]
+    assert port.calls == [(COMMIT, CATALOGUE_PATH)] + [
+        (COMMIT, path) for path in expected_paths
+    ]
 
 def test_interaction_reader_rejects_nonempty_inline_entries_when_manifest_is_present() -> None:
     entries = [{"entry_id": "chunked-1", "role": "assistant", "content": "chunked"}]
@@ -297,6 +307,7 @@ def test_interaction_reader_treats_missing_inline_entries_as_empty_for_chunked_m
     payload = canonical_json_bytes(entries)
     manifest, _files = v2_manifest("interactions", payload, INTERACTION_MEDIA)
     port = ExactCommitPort(_files)
+    add_v1_catalogue(port)
     reader = MemoryReader(port)
 
     restored = reader._load_interaction_entries(
@@ -306,5 +317,7 @@ def test_interaction_reader_treats_missing_inline_entries_as_empty_for_chunked_m
 
     assert restored == entries
     expected_paths = [part["path"] for part in manifest["parts"]]
-    assert port.calls == [(COMMIT, path) for path in expected_paths]
+    assert port.calls == [(COMMIT, CATALOGUE_PATH)] + [
+        (COMMIT, path) for path in expected_paths
+    ]
 
