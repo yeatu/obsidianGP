@@ -522,6 +522,42 @@ def test_public_auditor_verifies_v3_chunked_event_and_physical_inventory() -> No
     assert report.orphan_payload_chunk_file_count == 0
 
 
+def test_public_v3_audit_reuses_one_descriptor_tree_budget_across_event_and_inventory_reads() -> None:
+    from sfra_memory.event_ledger import audit_event_ledger_stream
+
+    port, record, chunks, result = _append_public_v3_chunked_interaction()
+    budget_uses: list[tuple[int, str]] = []
+    original_read = port.read_file_streaming
+
+    def read_with_shared_budget(
+        commit_sha: str,
+        path: str,
+        *,
+        tree_get_budget,
+    ) -> bytes | None:
+        # Exact synthetic ports do not perform HTTP Tree GETs. Charge one
+        # deterministic unit per exact-path walk and record budget identity.
+        tree_get_budget.consume()
+        budget_uses.append((id(tree_get_budget), path))
+        return original_read(commit_sha, path)
+
+    port.read_file_streaming_with_budget = read_with_shared_budget
+
+    report = audit_event_ledger_stream(
+        port,
+        result.commit_sha,
+        page_size=1,
+        scan_orphan_payload_chunks=True,
+    )
+
+    assert report.complete is True
+    assert report.payload_chunk_file_count == len(chunks)
+    assert len(budget_uses) == 3 * len(chunks)
+    assert len({budget_id for budget_id, _path in budget_uses}) == 1
+    assert any("/payload-chunk-locations/sha256/" in path for _id, path in budget_uses)
+    assert any("/chunks/" in path for _id, path in budget_uses)
+
+
 def test_public_auditor_rejects_duplicate_v3_chunk_at_unindexed_flat_location() -> None:
     from sfra_memory.event_ledger import audit_event_ledger_stream
     from sfra_memory.store import MemoryStore
@@ -547,6 +583,14 @@ def test_public_auditor_rejects_duplicate_v3_chunk_at_unindexed_flat_location() 
         message="Synthetic duplicate v3 chunk at unindexed flat path",
     )
 
+    reads: list[tuple[str, str]] = []
+    original_read = port.read_file_streaming
+
+    def tracked_read(commit_sha: str, path: str) -> bytes | None:
+        reads.append((commit_sha, path))
+        return original_read(commit_sha, path)
+
+    port.read_file_streaming = tracked_read
     with pytest.raises(EventLedgerStreamAuditError, match="unindexed orphan file"):
         audit_event_ledger_stream(
             port,
@@ -554,6 +598,10 @@ def test_public_auditor_rejects_duplicate_v3_chunk_at_unindexed_flat_location() 
             page_size=1,
             scan_orphan_payload_chunks=True,
         )
+
+    # The flat copy has no matching v3 location descriptor. It must be
+    # classified as an orphan before any chunk bytes are fetched.
+    assert (duplicate_commit, flat_path) not in reads
 
 def _append_public_v3_chunked_interaction():
     """Persist one synthetic sharded interaction through the public Store API."""
@@ -591,8 +639,12 @@ def test_public_auditor_rejects_v3_manifest_location_mismatch_before_chunk_read(
         pair, payload_index = original_open(port_arg, commit_sha, root_bytes)
         original_resolve = payload_index.resolve
 
-        def resolve(namespace: str, digest: str):
-            location = original_resolve(namespace, digest)
+        def resolve(namespace: str, digest: str, *, tree_get_budget=None):
+            location = original_resolve(
+                namespace,
+                digest,
+                tree_get_budget=tree_get_budget,
+            )
             if location is None or digest != part["sha256"]:
                 return location
             return SimpleNamespace(
