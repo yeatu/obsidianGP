@@ -212,8 +212,12 @@ def build_payload_chunk_manifest_v2(
     expected_media_type: str | None = None,
 ) -> dict[str, Any]:
     """Build a v2 JSON mapping and validate it before returning."""
-    if not isinstance(parts, Sequence) or isinstance(parts, (str, bytes)):
-        raise PayloadChunkManifestError("payload manifest parts must be a sequence of validated part records")
+    if (
+        not isinstance(parts, Sequence)
+        or isinstance(parts, (str, bytes))
+        or not parts
+    ):
+        raise PayloadChunkManifestError("payload manifest parts must be a non-empty sequence of validated part records")
     if any(not isinstance(part, PayloadChunkManifestPart) for part in parts):
         raise PayloadChunkManifestError("payload manifest parts must be validated part records")
     raw_parts = [
