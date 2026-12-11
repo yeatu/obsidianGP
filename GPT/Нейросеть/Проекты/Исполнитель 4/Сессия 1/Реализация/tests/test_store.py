@@ -2447,9 +2447,9 @@ def test_v3_store_commits_location_descriptors_chunks_event_and_catalogue_atomic
     assert head["sequence"] == head["event_count"] == 1
     root_raw = snapshot[head["root_path"]]
     root = json.loads(root_raw)
-    assert root["format"] == "sfra.memory.event-ledger.v3"
+    assert root["format"] == "sfra.memory.event-ledger-index.v3"
     assert root["schema_version"] == 3
-    assert root["payload_chunk_value"] == "sha256(payload-location-descriptor-object-v1)"
+    assert root["payload_chunk_value"] == "sha256-reference-to-sfra.memory.payload-chunk-location.v1"
     descriptor = build_payload_chunk_location_object("interactions", chunk_sha, SHA256_PREFIX_2_V1)
     assert snapshot[descriptor.path] == descriptor.raw
     payload_index = EventLedgerPayloadChunkIndex.from_root_descriptor(port, result.commit_sha, root_raw)
