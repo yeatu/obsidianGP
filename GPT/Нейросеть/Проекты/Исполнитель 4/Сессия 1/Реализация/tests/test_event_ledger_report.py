@@ -311,6 +311,8 @@ def test_pins_catalogue_family_roots_and_lineage_roots_when_their_phases_are_sel
     inconsistent_result = _result(
         profile,
         event_root_sha256,
+        facet_assignment_reference_file_count=1,
+        orphan_facet_assignment_reference_count=0,
         catalogue_object_files_verified=1,
         catalogue_object_bytes_verified=0,
         catalogue_object_family_counts=tuple(
@@ -367,7 +369,7 @@ def test_rejects_head_root_or_count_that_does_not_match_audit_result() -> None:
         "sha256:" + "9" * 64,
     )
 
-    with pytest.raises(EventLedgerAuditReportError, match="HEAD root"):
+    with pytest.raises(EventLedgerAuditReportError, match="HEAD identity/root"):
         build_event_ledger_audit_report(port, profile, result)
 
     matching_result = _result(profile, event_root_sha256, event_count=2)
