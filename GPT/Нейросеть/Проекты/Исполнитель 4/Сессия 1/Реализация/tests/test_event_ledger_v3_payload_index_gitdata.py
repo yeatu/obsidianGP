@@ -96,8 +96,6 @@ class ExactCommitGitHub:
 
         self.root_tree_sha = self.tree_sha_by_path[""]
         self.commits = {COMMIT_SHA: {"tree": self.root_tree_sha}}
-        # A mutable branch head is deliberately unrelated to the pinned snapshot.
-        self.branch_head = "b" * 40
 
     @staticmethod
     def _git_blob_sha(content: bytes) -> str:
@@ -190,9 +188,8 @@ def test_v3_payload_index_reads_nodes_and_location_blobs_through_real_exact_comm
         lambda _sha: pytest.fail("v3 payload index must not build a global tree path index"),
     )
 
-    # Move the mutable branch head after the snapshot was constructed. The
-    # reader must still use only COMMIT_SHA and must never resolve branch HEAD.
-    fake.branch_head = "c" * 40
+    # The fake exposes only exact commit/tree/blob endpoints; any ref lookup
+    # fails immediately, and every successful read below is pinned to COMMIT_SHA.
     index = EventLedgerPayloadChunkIndex.from_root_descriptor(
         port,
         COMMIT_SHA,
