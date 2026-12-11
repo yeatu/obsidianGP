@@ -617,6 +617,23 @@ def test_historical_audit_enforces_one_shared_tree_get_cap(monkeypatch) -> None:
 
 
 @pytest.mark.parametrize("marker", ("network_backed", "is_network_backed"))
+def test_historical_audit_rejects_tree_get_limit_above_contract_before_reads() -> None:
+    port = populated_fixture()
+
+    with pytest.raises(
+        HistoricalIndexAuditError,
+        match="historical Tree GET limit is outside its configured bound",
+    ):
+        audit_historical_index_nodes(
+            port,
+            PINNED_COMMIT,
+            max_tree_gets=historical_index_audit.MAX_HISTORICAL_INDEX_AUDIT_TREE_GETS + 1,
+        )
+
+    # Invalid resource profiles fail before any exact-commit file read.
+    assert port.reads == []
+
+
 def test_historical_audit_rejects_network_path_only_adapter_before_reads(marker: str) -> None:
     port = populated_fixture()
     setattr(port, marker, True)
