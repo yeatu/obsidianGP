@@ -521,10 +521,25 @@ def test_public_v3_audit_charges_head_and_root_bootstrap_reads_to_one_shared_bud
                 tree_get_budget=tree_get_budget,
             )
 
+        def iter_file_entries(
+            self,
+            commit_sha: str,
+            prefix: str,
+            *,
+            tree_get_budget,
+        ):
+            observed.append((id(tree_get_budget), "inventory:" + prefix))
+            yield from port.iter_file_entries(
+                commit_sha,
+                prefix,
+                tree_get_budget=tree_get_budget,
+            )
+
     report = audit_event_ledger_stream(
         TrackingBudgetPort(),
         result.commit_sha,
         page_size=1,
+        scan_orphan_payload_chunks=True,
     )
 
     head = json.loads(port.read_file_streaming(result.commit_sha, EVENT_LEDGER_HEAD_PATH))
@@ -535,6 +550,15 @@ def test_public_v3_audit_charges_head_and_root_bootstrap_reads_to_one_shared_bud
     assert len({budget_id for budget_id, _path in observed}) == 1
     assert any("/payload-chunk-locations/sha256/" in path for _id, path in observed)
     assert any(path in chunks for _id, path in observed)
+    assert {
+        path.removeprefix("inventory:")
+        for _budget_id, path in observed
+        if path.startswith("inventory:")
+    } == {
+        "memory/v1/ledger/v3/payload-chunk-locations/sha256/",
+        "memory/v1/interactions/chunks/",
+        "memory/v1/artifacts/chunks/",
+    }
 
 
 @pytest.mark.parametrize(
