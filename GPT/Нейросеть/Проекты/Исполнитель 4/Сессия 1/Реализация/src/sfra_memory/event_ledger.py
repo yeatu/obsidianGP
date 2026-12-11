@@ -4051,13 +4051,6 @@ def audit_event_ledger_stream(
         # for every exact-pinned map reference. A phase cursor does not reduce
         # this work: each continuation replays the full event history and the
         # saved terminal prefix, so the complete lower bound is M + 2R.
-        manifest_part_count = payload_chunks_verified
-        if manifest_part_count > MAX_EVENT_LEDGER_V3_MANIFEST_PART_REFERENCES:
-            raise EventLedgerStreamAuditError(
-                "v3 payload inventory replay exceeds the supported manifest-part reference ceiling: "
-                f"{manifest_part_count} part(s) against a "
-                f"{MAX_EVENT_LEDGER_V3_MANIFEST_PART_REFERENCES}-part limit"
-            )
         reference_count = payload_index.location_reference_count
         if type(reference_count) is not int or reference_count < 0:
             raise EventLedgerStreamAuditError(
