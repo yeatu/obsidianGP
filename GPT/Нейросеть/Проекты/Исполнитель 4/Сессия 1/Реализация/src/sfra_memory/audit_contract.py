@@ -113,13 +113,13 @@ class AuditProfile:
     required_phases: tuple[str, ...] = _REQUIRED_BASE_PHASES
     page_size: int = 100
     max_items_per_invocation: int = 10_000
-    max_new_inventory_items_per_invocation: int | None = None
     max_tree_entries: int = MAX_AUDIT_TREE_ENTRIES
     max_response_bytes: int = MAX_AUDIT_RESPONSE_BYTES
     max_event_pages_per_invocation: int | None = None
     max_event_work_pages_per_invocation: int | None = None
     auditor_contract: str = DEFAULT_AUDITOR_CONTRACT
     path_traversal_contract: str = "gitdata.iter_paths.depth-first.nonlexical.v1"
+    max_new_inventory_items_per_invocation: int | None = None
 
     def __post_init__(self) -> None:
         phases = self.required_phases
@@ -517,7 +517,7 @@ def validate_audit_report(report: Mapping[str, Any]) -> None:
         "supported_phases",
     }
     if not isinstance(profile_payload, Mapping) or set(profile_payload) != profile_keys:
-        raise AuditContractError("report audit_profile does not match the strict v1 profile")
+        raise AuditContractError("report audit_profile does not match the strict v2 profile")
     if profile_payload.get("format") != AUDIT_PROFILE_FORMAT:
         raise AuditContractError("report audit_profile format is unsupported")
     if (
