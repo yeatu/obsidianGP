@@ -53,7 +53,7 @@ class FakeGitHubApi:
         self.first_sha = git_blob_sha(self.first_bytes)
         self.second_sha = git_blob_sha(self.second_bytes)
         self.blobs = {
-            self.first_sha: b"corrupted content" if corrupt_blob else self.first_bytes,
+            self.first_sha: (b"X" * len(self.first_bytes)) if corrupt_blob else self.first_bytes,
             self.second_sha: self.second_bytes,
         }
         self.commit_sha = COMMIT_SHA
