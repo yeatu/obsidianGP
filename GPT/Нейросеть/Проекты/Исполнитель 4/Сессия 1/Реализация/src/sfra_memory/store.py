@@ -1323,10 +1323,10 @@ class MemoryStore:
     ) -> AppendResult:
         """Append a record to a candidate v2 catalogue in one atomic Git commit.
 
-        This opt-in path is intentionally limited to Knowledge, Interaction and
-        Computation Artifact records. Facet assignment/taxonomy writes remain
-        on the v1 writer until their order-sensitive review contracts and the
-        v2 Auditor are integrated. The live v1 append path is unchanged.
+        This opt-in path supports Knowledge, Interaction, Computation Artifact
+        and candidate facet-assignment records. Candidate facet assignments
+        use exact-commit taxonomy checks and bounded lineage sidecar lookups.
+        The live v1 Store/Auditor path remains unchanged.
         """
         if record_kind not in {"knowledge_record", "interaction_record", "computation_artifact", "facet_assignment"}:
             raise ValueError(
@@ -1531,7 +1531,12 @@ class MemoryStore:
 
         for _attempt in range(self.max_retries):
             head = self.port.branch_head(MEMORY_BRANCH)
-            self._schema_validate(head, schema_name, supplied)
+            self._schema_validate(
+                head,
+                schema_name,
+                supplied,
+                validate_facet_semantics=(record_kind != "facet_assignment"),
+            )
             for extra_path, extra_payload in extra_objects.items():
                 observed_extra = read_exact(head, extra_path)
                 if observed_extra is not None and observed_extra != extra_payload:
