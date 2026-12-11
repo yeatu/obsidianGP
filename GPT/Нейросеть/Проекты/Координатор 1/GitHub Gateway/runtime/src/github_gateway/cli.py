@@ -1,6 +1,7 @@
 """Command-line entrypoint for the local stdio Gateway."""
 from __future__ import annotations
 
+import hashlib
 import os
 from pathlib import Path
 
@@ -34,9 +35,10 @@ def main() -> None:
     db_path = Path(os.environ.get("GITHUB_GATEWAY_DB", str(default_db))).expanduser()
     allowed_repositories = {"yeatu/obsidianGP"}
 
+    credential_scope = "local-" + hashlib.sha256(token.encode("utf-8")).hexdigest()[:24]
     transport = GitHubApiTransport(
         token_provider=_StaticTokenProvider(token),
-        credential_scope="local-default",
+        credential_scope=credential_scope,
         allowed_repositories=allowed_repositories,
     )
     service = GatewayService(
