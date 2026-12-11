@@ -18,6 +18,8 @@ from .canonical import content_digest
 from .github_gitdata import (
     GitTreeRequestBudget,
     MAX_BLOB_BYTES,
+    MAX_PAYLOAD_CHUNK_NAMESPACE_TREE_GETS,
+    MAX_PAYLOAD_LOCATION_DESCRIPTOR_TREE_GETS,
     MAX_V3_PAYLOAD_AUDIT_TREE_GETS,
 )
 from .payload_chunk_location_objects import (
@@ -210,6 +212,8 @@ def audit_event_ledger_v3_payload_locations(
     max_map_references: int = 100_000,
     max_tree_gets: int = MAX_V3_PAYLOAD_AUDIT_TREE_GETS,
     tree_get_budget: GitTreeRequestBudget | None = None,
+    namespace_tree_get_budgets: dict[str, GitTreeRequestBudget] | None = None,
+    descriptor_tree_get_budget: GitTreeRequestBudget | None = None,
 ) -> EventLedgerV3PayloadInventoryResult:
     """Reconcile v3 map references, descriptor objects and physical chunks at one commit.
 
@@ -263,6 +267,44 @@ def audit_event_ledger_v3_payload_locations(
         )
     if tree_get_budget.used > tree_get_budget.limit:
         raise EventLedgerV3PayloadInventoryError("v3 payload inventory Tree GET budget state is invalid")
+
+    # These persistent children span both event replay and the later physical
+    # scans. The GitHub adapter may add a local per-walk child beneath them, but
+    # it must never reset the namespace allowance between phases.
+    if namespace_tree_get_budgets is None:
+        namespace_tree_get_budgets = {
+            namespace: tree_get_budget.child(
+                MAX_PAYLOAD_CHUNK_NAMESPACE_TREE_GETS,
+                purpose=f"{namespace} payload descriptor/chunk inventory",
+            )
+            for namespace in ("interactions", "artifacts")
+        }
+    elif (
+        set(namespace_tree_get_budgets) != {"interactions", "artifacts"}
+        or any(
+            not isinstance(budget, GitTreeRequestBudget)
+            or budget.parent is not tree_get_budget
+            or budget.limit != MAX_PAYLOAD_CHUNK_NAMESPACE_TREE_GETS
+            for budget in namespace_tree_get_budgets.values()
+        )
+    ):
+        raise EventLedgerV3PayloadInventoryError(
+            "v3 payload inventory namespace budgets must be 262-attempt children of the invocation budget"
+        )
+
+    if descriptor_tree_get_budget is None:
+        descriptor_tree_get_budget = tree_get_budget.child(
+            MAX_PAYLOAD_LOCATION_DESCRIPTOR_TREE_GETS,
+            purpose="v3 payload location descriptor inventory",
+        )
+    elif (
+        not isinstance(descriptor_tree_get_budget, GitTreeRequestBudget)
+        or descriptor_tree_get_budget.parent is not tree_get_budget
+        or descriptor_tree_get_budget.limit != MAX_PAYLOAD_LOCATION_DESCRIPTOR_TREE_GETS
+    ):
+        raise EventLedgerV3PayloadInventoryError(
+            "v3 descriptor inventory budget must be a 263-attempt child of the invocation budget"
+        )
 
     reference_count = payload_index.location_reference_count
     if type(reference_count) is not int or not 0 <= reference_count <= max_map_references:
@@ -371,7 +413,7 @@ def audit_event_ledger_v3_payload_locations(
                     port,
                     commit_sha,
                     descriptor_prefix,
-                    tree_get_budget=tree_get_budget,
+                    tree_get_budget=descriptor_tree_get_budget,
                 ):
                     descriptor_sha, shard_index = _parse_location_object_path(path)
                     descriptor_shard_counts[shard_index] += 1
@@ -436,7 +478,7 @@ def audit_event_ledger_v3_payload_locations(
                         port,
                         commit_sha,
                         chunk_prefix,
-                        tree_get_budget=tree_get_budget,
+                        tree_get_budget=namespace_tree_get_budgets[namespace],
                     ):
                         try:
                             chunk_sha, path_scheme, shard_index = parse_payload_chunk_inventory_path(
