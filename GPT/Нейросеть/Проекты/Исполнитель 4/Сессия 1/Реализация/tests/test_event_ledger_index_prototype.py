@@ -2380,3 +2380,117 @@ def test_streaming_audit_rejects_computation_artifact_outside_approved_source_bi
         match="computation artifact source binding is outside the approved main",
     ):
         audit_event_ledger_stream(port, port.head, page_size=1)
+
+
+
+def test_candidate_v2_audit_accepts_source_snapshots_in_the_approved_scope() -> None:
+    port, _root = make_empty_atomic_ledger_port()
+    seed_candidate_taxonomy_catalogue(port)
+    catalogue_path = "memory/v1/catalogue/current.json"
+    catalogue = json.loads(port.snapshots[port.head][catalogue_path])
+    catalogue["source_snapshots"] = [
+        {
+            "repository": "yeatu/obsidianGP",
+            "branch": "main",
+            "commit_sha": "a" * 40,
+            "scope": "ГП/",
+        },
+        {
+            "repository": "yeatu/obsidianGP",
+            "branch": "main",
+            "commit_sha": "b" * 40,
+            "scope": "ГП/",
+            "artifact_id": "source-export-20261211",
+        },
+    ]
+    port.snapshots[port.head][catalogue_path] = canonical_json_bytes(catalogue)
+
+    report = audit_event_ledger_stream(port, port.head, page_size=1)
+
+    assert report.event_count == 0
+    assert report.page_count == 0
+
+
+@pytest.mark.parametrize(
+    "source_snapshot",
+    [
+        {},
+        {
+            "repository": "another-owner/another-repo",
+            "branch": "main",
+            "commit_sha": "a" * 40,
+            "scope": "ГП/",
+        },
+        {
+            "repository": "yeatu/obsidianGP",
+            "branch": "develop",
+            "commit_sha": "a" * 40,
+            "scope": "ГП/",
+        },
+        {
+            "repository": "yeatu/obsidianGP",
+            "branch": "main",
+            "commit_sha": "a" * 40,
+            "scope": "other/",
+        },
+        {
+            "repository": "yeatu/obsidianGP",
+            "branch": "main",
+            "commit_sha": "a" * 39,
+            "scope": "ГП/",
+        },
+        {
+            "repository": "yeatu/obsidianGP",
+            "branch": "main",
+            "commit_sha": "A" * 40,
+            "scope": "ГП/",
+        },
+        {
+            "repository": "yeatu/obsidianGP",
+            "branch": "main",
+            "commit_sha": "a" * 40,
+            "scope": "ГП/",
+            "unexpected": True,
+        },
+        {
+            "repository": "yeatu/obsidianGP",
+            "branch": "main",
+            "commit_sha": "a" * 40,
+            "scope": "ГП/",
+            "artifact_id": 42,
+        },
+    ],
+)
+def test_candidate_v2_audit_rejects_out_of_scope_source_snapshots(
+    source_snapshot: dict[str, object],
+) -> None:
+    port, _root = make_empty_atomic_ledger_port()
+    seed_candidate_taxonomy_catalogue(port)
+    catalogue_path = "memory/v1/catalogue/current.json"
+    catalogue = json.loads(port.snapshots[port.head][catalogue_path])
+    catalogue["source_snapshots"] = [source_snapshot]
+    port.snapshots[port.head][catalogue_path] = canonical_json_bytes(catalogue)
+
+    with pytest.raises(
+        EventLedgerStreamAuditError,
+        match="catalogue source snapshot is outside the approved main:ГП scope",
+    ):
+        audit_event_ledger_stream(port, port.head, page_size=1)
+
+
+@pytest.mark.parametrize("source_snapshots", [None, {}, "not-an-array", 7])
+def test_candidate_v2_audit_requires_source_snapshots_array(
+    source_snapshots: object,
+) -> None:
+    port, _root = make_empty_atomic_ledger_port()
+    seed_candidate_taxonomy_catalogue(port)
+    catalogue_path = "memory/v1/catalogue/current.json"
+    catalogue = json.loads(port.snapshots[port.head][catalogue_path])
+    catalogue["source_snapshots"] = source_snapshots
+    port.snapshots[port.head][catalogue_path] = canonical_json_bytes(catalogue)
+
+    with pytest.raises(
+        EventLedgerStreamAuditError,
+        match="candidate v2 catalogue source_snapshots must be an array",
+    ):
+        audit_event_ledger_stream(port, port.head, page_size=1)
