@@ -1370,8 +1370,34 @@ class _CanonicalJsonObjectArrayStream:
                 if not isinstance(value, dict):
                     raise self._invalid()
                 encoded = canonical_json_bytes(value).decode("utf-8", errors="strict")
-                if self._buffer[:end] != encoded:
-                    raise self._invalid()
+                raw_object = self._buffer[:end]
+                if raw_object != encoded:
+                    mismatch_at = next(
+                        (
+                            index
+                            for index, (actual, expected) in enumerate(
+                                zip(raw_object, encoded)
+                            )
+                            if actual != expected
+                        ),
+                        min(len(raw_object), len(encoded)),
+                    )
+                    actual_codepoint = (
+                        ord(raw_object[mismatch_at])
+                        if mismatch_at < len(raw_object)
+                        else None
+                    )
+                    expected_codepoint = (
+                        ord(encoded[mismatch_at])
+                        if mismatch_at < len(encoded)
+                        else None
+                    )
+                    raise EventLedgerStreamAuditError(
+                        "chunked interaction transcript is not canonical JSON "
+                        f"(object length {len(raw_object)} vs {len(encoded)}, "
+                        f"first differing code point {mismatch_at}: "
+                        f"{actual_codepoint!r} vs {expected_codepoint!r})"
+                    )
                 self._buffer = self._buffer[end:]
                 self._state = "separator"
                 continue
