@@ -123,7 +123,7 @@ def test_event_ledger_profile_digest_binds_cursor_budgets_and_scan_options() -> 
     assert base.sha256 != changed_work_budget.sha256
     assert base.sha256 != changed_scan.sha256
     assert base.sha256 != changed_phase_batch.sha256
-    assert AuditProfile.for_event_ledger_stream().sha256 == base_profile_digest_without_optional_phase_cap()
+    assert "max_phase_items_per_invocation" not in base.to_payload()
 
 
 
