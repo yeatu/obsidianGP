@@ -29,6 +29,9 @@ MAX_PENDING_TREE_NODES = 8_192
 # A canonical payload namespace has four ancestor trees, the chunks tree,
 # the sha256 directory and at most 256 two-hex shard trees.
 MAX_PAYLOAD_CHUNK_NAMESPACE_TREE_GETS = 262
+# Descriptor objects use one separate sharded namespace walk, or repeated
+# exact-path reads when resolving individual v3 locations.
+MAX_PAYLOAD_LOCATION_DESCRIPTOR_TREE_GETS = 262
 MAX_CACHEABLE_DIRECT_TREE_RESPONSE_BYTES = 512 * 1024
 MAX_CACHED_TREE_ENTRY_BYTES = 4 * 1024 * 1024
 _MAX_GET_ATTEMPTS = 3
@@ -45,15 +48,16 @@ class BranchConflict(GitDataError):
 
 @dataclass(slots=True)
 class _TreeGetBudget:
-    """Count actual non-recursive Git tree GET attempts for one namespace walk."""
+    """Count actual non-recursive Git tree GET attempts for one bounded walk."""
 
     limit: int
     used: int = 0
+    purpose: str = "payload chunk namespace inventory"
 
     def consume(self) -> None:
         if self.used >= self.limit:
             raise GitDataError(
-                "payload chunk namespace inventory exceeded its "
+                f"{self.purpose} exceeded its "
                 f"{self.limit}-request non-recursive Git tree GET budget"
             )
         self.used += 1
@@ -397,7 +401,10 @@ class GitHubGitDataPort:
             and prefix_parts[3] == "chunks"
         )
         tree_get_budget = (
-            _TreeGetBudget(MAX_PAYLOAD_CHUNK_NAMESPACE_TREE_GETS)
+            _TreeGetBudget(
+                MAX_PAYLOAD_CHUNK_NAMESPACE_TREE_GETS,
+                purpose="payload chunk namespace inventory",
+            )
             if is_payload_chunk_namespace
             else None
         )
@@ -573,17 +580,50 @@ class GitHubGitDataPort:
         return content
 
     def read_file_streaming(self, commit_sha: str, path: str) -> bytes | None:
-        """Read one regular memory blob by walking only its exact path at a pinned commit.
+        """Read one regular memory blob by walking its exact path at a pinned commit.
 
         Unlike read_file(), this method never constructs the commit-wide path
         dictionary. Each direct tree response is bounded and small immutable
         directory responses are cached under a separate global entry budget.
         """
+        return self._read_file_streaming(commit_sha, path, tree_get_budget=None)
+
+    def read_file_streaming_with_budget(
+        self,
+        commit_sha: str,
+        path: str,
+        *,
+        tree_get_budget: _TreeGetBudget,
+    ) -> bytes | None:
+        """Read one exact path while charging every uncached tree GET attempt.
+
+        The caller owns and reuses the budget across related descriptor reads.
+        Cache hits consume nothing; retries consume once per outbound tree GET.
+        Blob-content GETs are intentionally not charged to this directory budget.
+        """
+        if not isinstance(tree_get_budget, _TreeGetBudget):
+            raise TypeError("tree_get_budget must be a GitDataPort tree request budget")
+        return self._read_file_streaming(
+            commit_sha,
+            path,
+            tree_get_budget=tree_get_budget,
+        )
+
+    def _read_file_streaming(
+        self,
+        commit_sha: str,
+        path: str,
+        *,
+        tree_get_budget: _TreeGetBudget | None,
+    ) -> bytes | None:
         self._validate_memory_path(path)
         tree_sha = self._commit_tree_sha(commit_sha)
         parts = path.split("/")
         for index, name in enumerate(parts):
-            entries = self._tree_entries(tree_sha)
+            entries = self._tree_entries(
+                tree_sha,
+                tree_get_budget=tree_get_budget,
+            )
             entry = next((item for item in entries if item["path"] == name), None)
             if entry is None:
                 return None
