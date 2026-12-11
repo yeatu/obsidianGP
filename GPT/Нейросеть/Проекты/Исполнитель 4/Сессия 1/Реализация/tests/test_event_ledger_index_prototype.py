@@ -33,6 +33,7 @@ from sfra_memory.catalogue_object_audit import CATALOGUE_FAMILIES, OBJECT_DIRECT
 from sfra_memory.github_gitdata import (
     BranchConflict,
     GitTreeRequestBudget,
+    MAX_PAYLOAD_CHUNK_NAMESPACE_TREE_GETS,
     MEMORY_BRANCH,
     MEMORY_ROOT,
 )
@@ -3725,9 +3726,11 @@ def test_streaming_audit_uses_exact_commit_blob_entries_for_chunk_inventory() ->
             self.blob_entry_reads = []
             self.blob_entry_tree_budgets = []
             self.exact_read_tree_budgets = []
+            self.exact_read_calls = []
 
         def read_file_streaming_with_budget(self, commit_sha, path, *, tree_get_budget):
             self.exact_read_tree_budgets.append(tree_get_budget)
+            self.exact_read_calls.append((commit_sha, path, tree_get_budget))
             return self.read_file(commit_sha, path)
 
         def iter_file_entries(self, commit_sha, prefix, *, tree_get_budget=None):
@@ -3815,6 +3818,20 @@ def test_streaming_audit_uses_exact_commit_blob_entries_for_chunk_inventory() ->
     # either path through the Git tree.
     assert port.read_calls.count((exact_head, flat_path)) == 1
     assert (exact_head, orphan_path) not in port.read_calls
+    # The manifest's indexed B+ lookup and the exact chunk read must use a
+    # namespace child of the invocation-wide budget, not the unmetered v2
+    # compatibility reader. This catches regressions hidden by the bootstrap
+    # reads above, which already use the invocation parent.
+    chunk_budgeted_reads = [
+        (path, budget)
+        for commit, path, budget in port.exact_read_calls
+        if commit == exact_head and path == flat_path
+    ]
+    assert len(chunk_budgeted_reads) == 1
+    chunk_budget = chunk_budgeted_reads[0][1]
+    assert chunk_budget is not shared_tree_budget
+    assert chunk_budget.parent is shared_tree_budget
+    assert chunk_budget.limit == MAX_PAYLOAD_CHUNK_NAMESPACE_TREE_GETS
     assert port.path_scan_calls == []
 
 
