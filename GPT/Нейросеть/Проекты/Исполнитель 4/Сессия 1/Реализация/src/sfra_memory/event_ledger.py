@@ -1983,6 +1983,21 @@ def audit_event_ledger_stream(
             raise EventLedgerStreamAuditError(
                 f"phase-aware audit cursor is invalid: {exc}"
             ) from exc
+    elif max_phase_items_per_invocation is not None:
+        # Fail before event-page reads when the full prerequisite replay cannot
+        # fit the profile's own work/forward-page caps.
+        try:
+            AuditResumeCursor.create(
+                audit_profile,
+                audit_snapshot,
+                event_count=event_count,
+                phase="orphan_event_records",
+                phase_position=0,
+            )
+        except AuditResumeCursorError as exc:
+            raise EventLedgerStreamAuditError(
+                f"phase-aware audit profile is not replay-feasible: {exc}"
+            ) from exc
 
     # Resume always restarts at the first event. phase_position is a replay
     # target only; it never becomes an index seek or a trusted skip point.
