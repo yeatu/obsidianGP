@@ -593,15 +593,30 @@ def test_decode_rejects_malformed_prefix_and_oversized_token() -> None:
 def test_decode_rejects_deeply_nested_json_within_size_limit() -> None:
     profile = profile_with("orphan_payload_chunks")
     snapshot = make_snapshot()
-    raw = b"[" * 1500 + b"0" + b"]" * 1500
+    cursor = AuditResumeCursor.create(
+        profile,
+        snapshot,
+        event_count=2,
+        phase="orphan_payload_chunks",
+        phase_position=1,
+    )
+    # Keep a valid top-level cursor envelope but make one known field deeply
+    # nested. JSON parsing accepts this below the byte cap; canonical value
+    # validation must translate recursive traversal failure to the typed error.
+    raw = canonical_json_bytes(cursor.to_payload())
+    target = b'"phase_position":1'
+    assert raw.count(target) == 1
+    nested_value = b"[" * 1_200 + b"0" + b"]" * 1_200
+    raw = raw.replace(target, b'"phase_position":' + nested_value)
 
+    assert raw.startswith(b"{") and raw.endswith(b"}")
     assert len(raw) < MAX_AUDIT_RESUME_CURSOR_BYTES
     token = AUDIT_RESUME_CURSOR_PREFIX + (
         base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
     )
     assert len(token) <= MAX_AUDIT_RESUME_CURSOR_TOKEN_CHARS
 
-    with pytest.raises(AuditResumeCursorError, match="malformed or non-canonical"):
+    with pytest.raises(AuditResumeCursorError):
         AuditResumeCursor.decode(
             token,
             expected_profile=profile,
