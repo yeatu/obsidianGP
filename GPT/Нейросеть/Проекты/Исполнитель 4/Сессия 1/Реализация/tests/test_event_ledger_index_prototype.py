@@ -351,6 +351,25 @@ def test_large_event_ledger_fixture_has_bounded_three_root_storage() -> None:
         assert pair.event_digests.get(digest) is not None
 
 
+def test_bulk_load_keeps_only_nodes_reachable_from_root() -> None:
+    cases = (
+        ([], 4),
+        ([(0, event_sha(1))], 4),
+        ([(sequence, event_sha(sequence + 1)) for sequence in range(9)], 2),
+    )
+    for entries, leaf_capacity in cases:
+        tree = PersistentBPlusTree.bulk_load(
+            "ordered",
+            entries,
+            leaf_capacity=leaf_capacity,
+            fanout=2,
+        )
+        reachable = tree.reachable_node_hashes()
+        assert set(tree.nodes) == reachable
+        assert set(tree.refs) == reachable
+        assert set(tree.created_nodes) == reachable
+
+
 def test_event_ledger_ordered_index_bulk_loads_one_million_synthetic_references() -> None:
     """Exercise one million ordered event references through a persisted stream."""
     event_count = 1_000_000
