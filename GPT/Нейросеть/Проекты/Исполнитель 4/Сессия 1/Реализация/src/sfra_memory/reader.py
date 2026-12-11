@@ -952,7 +952,6 @@ class MemoryReader:
                     "entity_id": target_id,
                     "preferred_label": target["preferred_label"],
                 },
-                "facet_assignments": item["facet_assignments"],
                 "qualifiers": relation["qualifiers"],
                 "facet_assignments": item["facet_assignments"],
             })
