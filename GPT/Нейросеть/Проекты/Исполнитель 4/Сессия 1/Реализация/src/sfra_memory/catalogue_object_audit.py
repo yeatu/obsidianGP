@@ -198,7 +198,9 @@ def audit_catalogue_object_files(
     regular content-addressed object files, with every digest represented in
     exactly one family membership root. It streams B+ entries and Git paths,
     and stores only SHA-256 metadata in a temporary SQLite database on disk.
-    No repository writes or live-branch resolution occur.
+    The optional consume_inventory_item callback is invoked once per physical
+    object file before its blob bytes are hydrated. No repository writes or
+    live-branch resolution occur.
     """
     if not isinstance(commit_sha, str) or not GIT_SHA_RE.fullmatch(commit_sha):
         raise CatalogueObjectAuditError("catalogue object audit commit SHA is invalid")
