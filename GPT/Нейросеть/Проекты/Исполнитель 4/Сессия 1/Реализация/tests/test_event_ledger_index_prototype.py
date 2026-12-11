@@ -331,25 +331,65 @@ def test_event_ledger_cursor_rejects_wrong_commit_or_root() -> None:
 
 def test_large_event_ledger_fixture_has_bounded_three_root_storage() -> None:
     # Keep the coordinated three-root contract at a representative scale.
-    # The one-million acceptance case below isolates the ordered sequence root
-    # so CI does not validate three million regex-heavy references redundantly.
+    # The one-million acceptance case below isolates the ordered sequence root.
     count = 20_000
     rows = [(synthetic_id(sequence), event_sha(sequence + 1)) for sequence in range(count)]
-    pair, root_bytes = build_event_ledger_indexes(rows, leaf_capacity=1024, fanout=128)
+    index_options = {"leaf_capacity": 1024, "fanout": 128}
+
+    # Build each root with the linear bulk loader. Calling pair.validate() here
+    # would perform one full B+ leaf decode for every event-digest point lookup;
+    # its cost grows with both the event count and leaf capacity. This scale
+    # fixture instead validates each immutable tree once and streams all three
+    # mappings against the expected rows in key order. Small pair.validate()
+    # contract tests continue to exercise the point-lookup path.
+    event_id_entries = sorted(
+        (event_id_key(event_id), digest)
+        for event_id, digest in rows
+    )
+    event_digest_entries = sorted(
+        (digest, event_sequence_key(sequence + 1))
+        for sequence, (_event_id, digest) in enumerate(rows)
+    )
+    ordered = PersistentBPlusTree.bulk_load(
+        "ordered",
+        (
+            (sequence, digest)
+            for sequence, (_event_id, digest) in enumerate(rows)
+        ),
+        **index_options,
+    )
+    event_ids = PersistentBPlusTree.bulk_load(
+        "mapping",
+        event_id_entries,
+        **index_options,
+    )
+    event_digests = PersistentBPlusTree.bulk_load(
+        "mapping",
+        event_digest_entries,
+        **index_options,
+    )
+    payload_chunks = PersistentBPlusTree.bulk_load("mapping", (), **index_options)
+    pair = EventLedgerIndexPair(ordered, event_ids, event_digests, payload_chunks)
+    root_bytes = pair.root_descriptor()
     root = json.loads(root_bytes)
 
     assert pair.event_count == count
     assert pair.ordered.height == pair.event_ids.height == pair.event_digests.height
     assert root["event_count"] == count
     for tree in (pair.ordered, pair.event_ids, pair.event_digests, pair.payload_chunks):
+        assert tree.validate().count == tree.root.count
         assert max(map(len, tree.nodes.values())) < MAX_BLOB_BYTES
     assert len(root_bytes) < MAX_BLOB_BYTES
-    for sequence in (0, 1, 255, 4_097, count - 1):
-        digest = event_sha(sequence + 1)
-        assert pair.ordered.get(sequence) == digest
-        assert pair.event_ids.get(event_id_key(synthetic_id(sequence))) == digest
-        assert pair.event_digests.get(digest) is not None
 
+    # Verify every sequence, event-ID and digest reference in one streaming
+    # pass per root. This preserves full cross-root coverage without repeatedly
+    # re-parsing the same bounded B+ leaf through point lookups.
+    for sequence, actual in enumerate(pair.ordered.iter_items()):
+        assert actual == (sequence, rows[sequence][1])
+    for actual, expected in zip(pair.event_ids.iter_items(), event_id_entries, strict=True):
+        assert actual == expected
+    for actual, expected in zip(pair.event_digests.iter_items(), event_digest_entries, strict=True):
+        assert actual == expected
 
 def test_bulk_load_keeps_only_nodes_reachable_from_root() -> None:
     cases = (
