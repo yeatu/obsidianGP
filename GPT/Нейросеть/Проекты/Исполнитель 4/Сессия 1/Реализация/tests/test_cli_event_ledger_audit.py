@@ -193,3 +193,118 @@ def test_candidate_event_audit_cli_reports_integrity_failures_without_traceback(
     assert "SFRA_MEMORY_EVENT_LEDGER_AUDIT_FAILED" in output.err
     assert "synthetic integrity failure" in output.err
     assert "Traceback" not in output.err
+
+def test_candidate_event_audit_cli_forwards_phase_resume_cursor_and_batch_budget(monkeypatch, capsys):
+    calls = install(monkeypatch)
+    phase_cursor = "sfra.memory.audit-resume-cursor.v1:synthetic"
+
+    assert cli.main([
+        "audit-event-ledger",
+        "--repository", "yeatu/obsidianGP",
+        "--commit-sha", PINNED_SHA,
+        "--scan-orphan-facet-assignment-references",
+        "--phase-resume-cursor", phase_cursor,
+        "--max-pages", "4",
+        "--max-work-pages", "4",
+        "--max-items-per-invocation", "10",
+        "--max-phase-items-per-invocation", "1",
+    ]) == 0
+
+    output = capsys.readouterr()
+    assert output.err == ""
+    assert calls[0]["phase_resume_cursor"] == phase_cursor
+    assert calls[0]["resume_cursor"] is None
+    assert calls[0]["max_pages"] == 4
+    assert calls[0]["max_work_pages"] == 4
+    assert calls[0]["max_items_per_invocation"] == 10
+    assert calls[0]["max_phase_items_per_invocation"] == 1
+    assert calls[0]["scan_orphan_facet_assignment_references"] is True
+
+
+def test_candidate_event_audit_cli_keeps_event_and_phase_cursors_mutually_exclusive(
+    monkeypatch,
+    capsys,
+):
+    install(monkeypatch)
+    event_cursor = "sfra.memory.audit-cursor.v1:legacy"
+    phase_cursor = "sfra.memory.audit-resume-cursor.v1:synthetic"
+
+    assert cli.main([
+        "audit-event-ledger",
+        "--repository", "yeatu/obsidianGP",
+        "--commit-sha", PINNED_SHA,
+        "--resume-cursor", event_cursor,
+        "--phase-resume-cursor", phase_cursor,
+    ]) == 1
+
+    output = capsys.readouterr()
+    assert output.out == ""
+    assert "event-page and phase-aware audit cursors cannot be used together" in output.err
+    assert "Traceback" not in output.err
+
+
+def test_candidate_event_audit_cli_reports_integrity_failures_without_traceback(
+    monkeypatch,
+    capsys,
+):
+    monkeypatch.setenv("GITHUB_TOKEN", "test-read-token")
+    monkeypatch.setattr(cli, "GitHubGitDataPort", FakePort)
+
+    def fail_closed(*_args, **_kwargs):
+        raise EventLedgerStreamAuditError("synthetic integrity failure")
+
+    monkeypatch.setattr(cli, "audit_event_ledger_stream", fail_closed)
+    assert cli.main([
+        "audit-event-ledger",
+        "--repository", "yeatu/obsidianGP",
+        "--commit-sha", PINNED_SHA,
+    ]) == 1
+    output = capsys.readouterr()
+    assert output.out == ""
+    assert "SFRA_MEMORY_EVENT_LEDGER_AUDIT_FAILED" in output.err
+    assert "synthetic integrity failure" in output.err
+    assert "Traceback" not in output.err
+
+def test_candidate_event_audit_cli_keeps_event_and_phase_cursors_mutually_exclusive(
+    monkeypatch,
+    capsys,
+):
+    install(monkeypatch)
+    event_cursor = "sfra.memory.audit-cursor.v1:legacy"
+    phase_cursor = "sfra.memory.audit-resume-cursor.v1:synthetic"
+
+    assert cli.main([
+        "audit-event-ledger",
+        "--repository", "yeatu/obsidianGP",
+        "--commit-sha", PINNED_SHA,
+        "--resume-cursor", event_cursor,
+        "--phase-resume-cursor", phase_cursor,
+    ]) == 1
+
+    output = capsys.readouterr()
+    assert output.out == ""
+    assert "event-page and phase-aware audit cursors cannot be used together" in output.err
+    assert "Traceback" not in output.err
+
+
+def test_candidate_event_audit_cli_reports_integrity_failures_without_traceback(
+    monkeypatch,
+    capsys,
+):
+    monkeypatch.setenv("GITHUB_TOKEN", "test-read-token")
+    monkeypatch.setattr(cli, "GitHubGitDataPort", FakePort)
+
+    def fail_closed(*_args, **_kwargs):
+        raise EventLedgerStreamAuditError("synthetic integrity failure")
+
+    monkeypatch.setattr(cli, "audit_event_ledger_stream", fail_closed)
+    assert cli.main([
+        "audit-event-ledger",
+        "--repository", "yeatu/obsidianGP",
+        "--commit-sha", PINNED_SHA,
+    ]) == 1
+    output = capsys.readouterr()
+    assert output.out == ""
+    assert "SFRA_MEMORY_EVENT_LEDGER_AUDIT_FAILED" in output.err
+    assert "synthetic integrity failure" in output.err
+    assert "Traceback" not in output.err
