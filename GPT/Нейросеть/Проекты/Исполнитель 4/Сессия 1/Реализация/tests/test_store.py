@@ -1340,6 +1340,130 @@ def test_v2_writer_reloads_after_competing_fast_forward_append():
 
 
 
+def test_v2_writer_exhausts_retry_budget_without_partial_loser_commit():
+    class ContinuouslyCompetingPort(FakeGitDataPort):
+        def __init__(self):
+            super().__init__()
+            self.races_remaining = 2
+            self.in_competitor_commit = False
+            self.competitor_results = []
+            self.original_commit_attempts = 0
+            self.competitor_commit_attempts = 0
+
+        def commit_files(self, updates, *, expected_head, message, branch=BRANCH):
+            if self.in_competitor_commit:
+                self.competitor_commit_attempts += 1
+                return super().commit_files(
+                    updates,
+                    expected_head=expected_head,
+                    message=message,
+                    branch=branch,
+                )
+
+            self.original_commit_attempts += 1
+            if self.races_remaining:
+                winner_number = len(self.competitor_results) + 1
+                self.races_remaining -= 1
+                self.in_competitor_commit = True
+                try:
+                    winner = MemoryStore(self).append_record_v2(
+                        sample_interaction(
+                            f"concurrent writer {winner_number} wins this retry"
+                        ),
+                        record_kind="interaction_record",
+                        event_id=f"session-27-retry-exhaustion-winner-{winner_number}",
+                        actor_type="system",
+                        actor_id=f"concurrent-writer-{winner_number}",
+                        created_at=f"2026-12-09T12:00:0{winner_number}Z",
+                        target_type="interaction",
+                    )
+                    self.competitor_results.append(winner)
+                finally:
+                    self.in_competitor_commit = False
+
+            # The competitor above has advanced the real branch HEAD. The
+            # original writer's expected_head is now stale on every attempt.
+            return super().commit_files(
+                updates,
+                expected_head=expected_head,
+                message=message,
+                branch=branch,
+            )
+
+    port = make_v2_fake_port(ContinuouslyCompetingPort())
+    losing_event_id = "session-27-retry-exhaustion-loser"
+    losing_record = sample_interaction("writer must not partially persist this record")
+
+    with pytest.raises(BranchConflict, match="memory branch changed during each bounded v2 write attempt"):
+        MemoryStore(port, max_retries=2).append_record_v2(
+            losing_record,
+            record_kind="interaction_record",
+            event_id=losing_event_id,
+            actor_type="user",
+            actor_id="owner",
+            created_at="2026-12-09T12:00:03Z",
+            target_type="interaction",
+        )
+
+    assert [result.sequence for result in port.competitor_results] == [1, 2]
+    assert [result.event_id for result in port.competitor_results] == [
+        "session-27-retry-exhaustion-winner-1",
+        "session-27-retry-exhaustion-winner-2",
+    ]
+    assert [result.commit_sha for result in port.competitor_results] == [
+        result.commit_sha for result in port.competitor_results
+    ]
+    assert port.original_commit_attempts == 2
+    assert port.competitor_commit_attempts == 2
+    assert port.races_remaining == 0
+    assert port.commits == 2
+    assert len(port.snapshots) == 3
+    assert port.force_used is False
+
+    snapshot = port.snapshots[port.head]
+    persisted_events = [
+        json.loads(snapshot[path])
+        for path in snapshot
+        if path.startswith(EVENT_RECORD_PATH_PREFIX)
+    ]
+    persisted_events.sort(key=lambda event: event["sequence"])
+    assert [event["event_id"] for event in persisted_events] == [
+        "session-27-retry-exhaustion-winner-1",
+        "session-27-retry-exhaustion-winner-2",
+    ]
+    assert [event["sequence"] for event in persisted_events] == [1, 2]
+    assert persisted_events[1]["previous_event_sha256"] == self_event_sha(persisted_events[0])
+
+    persisted_catalogue = json.loads(snapshot[CATALOGUE])
+    assert persisted_catalogue["generation"] == 2
+    assert persisted_catalogue["event_head"]["event_id"] == persisted_events[1]["event_id"]
+    assert persisted_catalogue["event_head"]["sequence"] == 2
+
+    report = audit_event_ledger_stream(
+        port,
+        port.head,
+        page_size=1,
+        scan_orphan_event_records=True,
+        scan_orphan_payload_chunks=True,
+        scan_catalogue_objects=True,
+    )
+    assert report.complete is True
+    assert report.event_count == report.verified_event_count == 2
+    assert report.event_record_file_count == 2
+    assert report.orphan_event_record_count == 0
+    assert report.catalogue_object_files_verified == 2
+    assert dict(report.catalogue_object_family_counts or ()) == {
+        "knowledge_records": 0,
+        "interaction_records": 2,
+        "facet_assignments": 0,
+        "computation_artifacts": 0,
+    }
+
+
+def self_event_sha(event: dict) -> str:
+    return content_digest(canonical_json_bytes(event))
+
+
 def test_v2_writer_concurrent_same_idempotency_key_becomes_exact_replay():
     event_id = "session-27-concurrent-same-event"
     record = sample_interaction("identical concurrent idempotency payload")
