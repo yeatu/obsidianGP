@@ -130,12 +130,12 @@ class EventLedgerPayloadChunkIndex:
         self.schema_version = schema_version
         self._payload_chunks = payload_chunks
         self._verified_locations: (
-            Mapping[tuple[str, str], ResolvedPayloadChunkLocation] | None
+            Mapping[str, ResolvedPayloadChunkLocation] | None
         ) = None
 
     def install_verified_locations(
         self,
-        locations: Mapping[tuple[str, str], ResolvedPayloadChunkLocation],
+        locations: Mapping[str, ResolvedPayloadChunkLocation],
     ) -> None:
         """Install the bounded descriptor inventory verified at this exact commit.
 
@@ -262,7 +262,7 @@ class EventLedgerPayloadChunkIndex:
                 f"payload-chunk index lookup is invalid: {exc}"
             ) from exc
         if self._verified_locations is not None:
-            return self._verified_locations.get((namespace, digest))
+            return self._verified_locations.get(key)
         try:
             value = self._payload_chunks.get(key)
         except (CatalogueIndexError, EventLedgerIndexError) as exc:
