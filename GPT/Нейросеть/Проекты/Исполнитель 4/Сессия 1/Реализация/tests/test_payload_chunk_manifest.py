@@ -3,6 +3,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 
 import pytest
+import sfra_memory.payload_chunk_manifest as payload_chunk_manifest_module
 
 from sfra_memory.payload_chunk_manifest import (
     PAYLOAD_CHUNK_MANIFEST_V2_FORMAT,
@@ -516,3 +517,32 @@ def test_manifest_verifier_revalidates_public_dataclass_metadata_before_reads(
             forged,
             read_part=lambda _part: pytest.fail("untrusted metadata must fail before exact-commit reads"),
         )
+
+
+def test_manifest_verifier_reuses_validated_parts_without_round_trip_parse(monkeypatch) -> None:
+    raw, content_by_path = _payload_manifest_with_bytes([
+        ("interactions", FLAT_SHA256_V1, b"first chunk"),
+        ("interactions", SHA256_PREFIX_2_V1, b"second chunk"),
+    ])
+    parsed = parse_payload_chunk_manifest(
+        raw,
+        namespace="interactions",
+        expected_media_type=INTERACTION_MEDIA,
+    )
+
+    def reject_reparse(*_args, **_kwargs):
+        pytest.fail("verification must validate the immutable parts tuple directly")
+
+    monkeypatch.setattr(
+        payload_chunk_manifest_module,
+        "parse_payload_chunk_manifest",
+        reject_reparse,
+    )
+    result = verify_payload_chunk_manifest(
+        parsed,
+        read_part=lambda part: content_by_path[part.path],
+    )
+
+    assert result.verified_parts == 2
+    assert result.byte_size == raw["byte_size"]
+    assert result.sha256 == raw["sha256"]
