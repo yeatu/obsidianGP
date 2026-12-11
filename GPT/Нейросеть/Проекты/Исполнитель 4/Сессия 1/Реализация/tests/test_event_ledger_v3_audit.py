@@ -520,6 +520,8 @@ def test_public_auditor_verifies_v3_chunked_event_and_physical_inventory() -> No
     assert report.payload_chunks_verified == len(chunks)
     assert report.payload_chunk_file_count == len(chunks)
     assert report.orphan_payload_chunk_file_count == 0
+    assert report.payload_chunk_descriptor_file_count == len(chunks)
+    assert report.orphan_payload_chunk_descriptor_count == 0
 
 
 def test_public_auditor_rejects_duplicate_v3_chunk_at_unindexed_flat_location() -> None:
@@ -721,7 +723,7 @@ def test_public_auditor_rejects_corrupt_v3_descriptor_before_chunk_bytes() -> No
 
     with pytest.raises(
         EventLedgerStreamAuditError,
-        match="payload chunk location index or descriptor is invalid",
+        match="payload location descriptor is malformed",
     ):
         audit_event_ledger_stream(
             port,
@@ -735,3 +737,84 @@ def test_public_auditor_rejects_corrupt_v3_descriptor_before_chunk_bytes() -> No
         for commit_sha, path in reads
     )
 
+
+
+def test_public_auditor_rejects_unreferenced_v3_descriptor_blob() -> None:
+    from sfra_memory.event_ledger import audit_event_ledger_stream
+    from sfra_memory.store import MemoryStore
+    from test_store_v3 import _append_args, _candidate_port, _chunked_interaction
+
+    port = _candidate_port()
+    record, chunks = _chunked_interaction(path_scheme=SHA256_PREFIX_2_V1)
+    appended = MemoryStore(port).append_record_v3(
+        **_append_args("auditor-v3-orphan-location-descriptor", record, chunks)
+    )
+    unreferenced = build_payload_chunk_location_object(
+        "interactions",
+        content_digest(b"synthetic chunk absent from the v3 payload map"),
+        SHA256_PREFIX_2_V1,
+    )
+    child_commit = port.commit_files(
+        {unreferenced.path: unreferenced.raw},
+        expected_head=appended.commit_sha,
+        message="Synthetic unreferenced v3 location descriptor",
+    )
+
+    assert unreferenced.path in port.snapshots[child_commit]
+    with pytest.raises(
+        EventLedgerStreamAuditError,
+        match="unreferenced orphan blob",
+    ):
+        audit_event_ledger_stream(
+            port,
+            child_commit,
+            page_size=1,
+            scan_orphan_payload_chunks=True,
+        )
+
+
+def test_public_auditor_rejects_missing_v3_descriptor_before_chunk_bytes() -> None:
+    from sfra_memory.event_ledger import audit_event_ledger_stream
+    from sfra_memory.store import MemoryStore
+    from test_store_v3 import _append_args, _candidate_port, _chunked_interaction
+
+    port = _candidate_port()
+    record, chunks = _chunked_interaction(path_scheme=SHA256_PREFIX_2_V1)
+    appended = MemoryStore(port).append_record_v3(
+        **_append_args("auditor-v3-missing-location-descriptor", record, chunks)
+    )
+    descriptor_paths = [
+        path
+        for path in port.snapshots[appended.commit_sha]
+        if path.startswith("memory/v1/ledger/v3/payload-chunk-locations/sha256/")
+    ]
+    assert descriptor_paths
+    missing_path = descriptor_paths[0]
+
+    reads: list[tuple[str, str]] = []
+    original_read = port.read_file_streaming
+
+    def hide_descriptor(commit_sha: str, path: str) -> bytes | None:
+        reads.append((commit_sha, path))
+        if commit_sha == appended.commit_sha and path == missing_path:
+            return None
+        return original_read(commit_sha, path)
+
+    port.read_file_streaming = hide_descriptor
+
+    with pytest.raises(
+        EventLedgerStreamAuditError,
+        match="referenced payload location descriptor is missing",
+    ):
+        audit_event_ledger_stream(
+            port,
+            appended.commit_sha,
+            page_size=1,
+            scan_orphan_payload_chunks=True,
+        )
+
+    assert (appended.commit_sha, missing_path) in reads
+    assert not any(
+        commit_sha == appended.commit_sha and path in chunks
+        for commit_sha, path in reads
+    )
