@@ -1843,6 +1843,19 @@ def audit_event_ledger_stream(
                     verify_chunk=verify_chunk_reference,
                 )
 
+                if record_kind == "computation_artifact":
+                    source_binding = payload_record.get("source_binding")
+                    if not isinstance(source_binding, Mapping) or (
+                        source_binding.get("repository") != "yeatu/obsidianGP"
+                        or source_binding.get("branch") != "main"
+                        or source_binding.get("scope") != "ГП/"
+                        or not isinstance(source_binding.get("commit_sha"), str)
+                        or not GIT_SHA_RE.fullmatch(source_binding["commit_sha"])
+                    ):
+                        raise EventLedgerStreamAuditError(
+                            "computation artifact source binding is outside the approved main:ГП scope"
+                        )
+
                 if record_kind == "facet_assignment":
                     if lineage is None:
                         raise EventLedgerStreamAuditError(
