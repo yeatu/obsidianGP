@@ -628,3 +628,29 @@ def test_validation_wraps_malformed_but_content_addressed_json() -> None:
 
     with pytest.raises(CatalogueIndexError, match="not valid unambiguous UTF-8 JSON"):
         tree.validate()
+
+def test_bplus_item_iterator_can_clear_each_node_without_changing_default_cache_behavior() -> None:
+    entries = [(number, digest_for(number)) for number in range(37)]
+    tree = PersistentBPlusTree.bulk_load(
+        "ordered",
+        entries,
+        leaf_capacity=4,
+        fanout=4,
+    )
+
+    tree.nodes.clear()
+    tree.refs.clear()
+    streamed = list(tree.iter_items(clear_cache_after_node=True))
+
+    assert streamed == entries
+    assert tree.nodes == {}
+    assert tree.refs == {}
+
+    cached = list(tree.iter_items())
+    assert cached == entries
+    assert tree.nodes
+    assert tree.refs
+
+    with pytest.raises(CatalogueIndexError, match="must be a boolean"):
+        list(tree.iter_items(clear_cache_after_node=1))
+
