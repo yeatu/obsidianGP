@@ -203,7 +203,7 @@ def test_v3_inventory_rejects_an_unindexed_orphan_chunk_file():
 
 
 def test_v3_inventory_rejects_a_missing_indexed_descriptor():
-    port, index, _entries, _chunks = _inventory_fixture()
+    port, index, _entries, _chunks, _root_bytes = _inventory_fixture()
     descriptor_path = next(
         path
         for path in port.files
