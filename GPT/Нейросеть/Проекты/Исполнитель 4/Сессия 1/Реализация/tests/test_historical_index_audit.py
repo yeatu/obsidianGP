@@ -518,6 +518,10 @@ def test_historical_audit_uses_real_gitdata_blob_entries_without_global_tree_ind
 
     # The whole-commit path dictionary is forbidden throughout the audit.
     port._tree_cache.clear()
+    # iter_file_entries() has a separate bounded direct-tree cache; clear it too
+    # so this integration test measures network Tree GET attempts, not cache hits.
+    port._tree_entry_cache.clear()
+    port._tree_entry_cache_bytes = 0
     monkeypatch.setattr(
         port,
         "_tree_index",
@@ -587,6 +591,10 @@ def test_historical_audit_enforces_one_shared_tree_get_cap(monkeypatch) -> None:
         message="Synthetic historical B+ shared Tree GET budget exhaustion",
     )
     port._tree_cache.clear()
+    # iter_file_entries() has a separate bounded direct-tree cache; clear it too
+    # so this integration test measures network Tree GET attempts, not cache hits.
+    port._tree_entry_cache.clear()
+    port._tree_entry_cache_bytes = 0
     monkeypatch.setattr(
         port,
         "_tree_index",
