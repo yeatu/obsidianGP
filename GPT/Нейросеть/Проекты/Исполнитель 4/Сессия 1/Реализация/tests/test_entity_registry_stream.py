@@ -123,17 +123,14 @@ def test_entity_revision_missing_predecessor_is_rejected():
         audit.validate()
 
 
-def test_entity_revision_disconnected_cycle_is_rejected():
-    root = entity_record("person-3", "Root")
-    cycle_b = entity_record("person-3", "Cycle B", supersedes="sha256:" + "a" * 64)
-    cycle_c = entity_record("person-3", "Cycle C", supersedes=cycle_b["record_id"])
-    # Bind the second cycle edge back to B, leaving the single declared root disconnected.
-    cycle_b = entity_record("person-3", "Cycle B", supersedes=cycle_c["record_id"])
+def test_entity_revision_requires_exactly_one_root():
+    root_a = entity_record("person-3", "Root A")
+    root_b = entity_record("person-3", "Root B")
 
     audit = EntityRegistryStreamAudit()
-    for item in (root, cycle_b, cycle_c):
-        audit.add_knowledge_record(item)
-    with pytest.raises(EntityRegistryStreamAuditError, match="disconnected|cyclic"):
+    audit.add_knowledge_record(root_a)
+    audit.add_knowledge_record(root_b)
+    with pytest.raises(EntityRegistryStreamAuditError, match="exactly one root"):
         audit.validate()
 
 
@@ -157,7 +154,6 @@ def test_relation_revision_chain_and_both_endpoints_must_resolve():
     valid.add_knowledge_record(edge_v1)
     valid.add_knowledge_record(edge_v2)
     assert valid.validate()["relation_count"] == 1
-    assert valid.validate if False else True  # validate is a one-shot finalization
 
     missing_endpoint = EntityRegistryStreamAudit()
     missing_endpoint.add_knowledge_record(entity_a)
