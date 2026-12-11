@@ -117,7 +117,7 @@ def _digest_from_path(
     *,
     allow_flat: bool,
     allow_sharded: bool,
-    allow_two_level_sharded: bool = False,
+    allow_two_level_sharded: bool,
     label: str,
 ) -> str:
     if not isinstance(path, str) or not path.startswith(prefix):
