@@ -537,3 +537,30 @@ def test_network_backed_reference_read_rejects_unbudgeted_fallback(marker: str) 
         )
 
     assert port.legacy_read_attempts == []
+
+
+def test_github_gitdata_port_is_detected_before_any_lineage_root_read(monkeypatch) -> None:
+    from sfra_memory.github_gitdata import GitHubGitDataPort
+
+    memory_port = MemoryPort()
+    index = make_index()
+    root_bytes, _root_sha = persist(index, memory_port)
+    github_port = GitHubGitDataPort("yeatu/obsidianGP", "synthetic-test-token")
+    requests: list[str] = []
+
+    def reject_unbudgeted_request(*args, **kwargs):
+        requests.append(str(args[1] if len(args) > 1 else "unknown"))
+        raise AssertionError("lineage preflight must happen before GitHub I/O")
+
+    monkeypatch.setattr(github_port, "_request", reject_unbudgeted_request)
+    with pytest.raises(
+        FacetAssignmentLineageError,
+        match="network-backed facet-assignment lineage requires an invocation",
+    ):
+        FacetAssignmentLineageIndex.from_root_descriptor(
+            github_port,
+            COMMIT,
+            root_bytes,
+        )
+
+    assert requests == []
