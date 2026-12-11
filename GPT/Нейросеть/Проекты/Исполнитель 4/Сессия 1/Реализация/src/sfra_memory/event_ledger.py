@@ -64,9 +64,11 @@ from .facet_assignment_lineage import (
 )
 from .github_gitdata import (
     MAX_PAYLOAD_CHUNK_NAMESPACE_TREE_GETS,
+    MAX_PAYLOAD_LOCATION_DESCRIPTOR_TREE_GETS,
     MAX_V3_PAYLOAD_MAP_NODE_TREE_GETS,
     MAX_V3_PAYLOAD_PATH_TREE_GETS,
     MEMORY_ROOT,
+    PAYLOAD_LOCATION_DESCRIPTOR_DIRECTORY,
     _TreeGetBudget,
 )
 from .payload_chunk_manifest import (
@@ -77,8 +79,15 @@ from .payload_chunk_manifest import (
 from .payload_chunks import (
     FLAT_SHA256_V1,
     MAX_FILES_PER_PREFIX_SHARD,
+    PAYLOAD_CHUNK_LOCATION_FORMAT,
     PayloadChunkPathError,
     parse_payload_chunk_inventory_path,
+)
+from .payload_chunk_location_objects import (
+    MAX_PAYLOAD_CHUNK_LOCATION_OBJECT_BYTES,
+    PayloadChunkLocationObjectError,
+    parse_payload_chunk_location_object,
+    parse_payload_chunk_location_object_inventory_path,
 )
 from .catalogue_index import (
     CatalogueIndexError,
