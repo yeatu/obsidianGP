@@ -45,7 +45,7 @@ class MCPServerTests(unittest.IsolatedAsyncioTestCase):
         self.service = GatewayService(
             SQLiteStore(Path(self.temp_dir.name) / "gateway.sqlite3"),
             self.transport,
-            allowed_repositories={"yeatu/obsidianGP"},
+            allowed_repositories={"yeatu/obsidiangp"},
             lease_ttl=0.2,
             heartbeat_interval=0.05,
             upstream_timeout=0.1,
