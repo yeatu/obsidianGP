@@ -1218,12 +1218,31 @@ def append_synthetic_payload_event(
         # Bind the event target to the actual immutable record, not the sequence.
         event_value["target"]["target_id"] = payload_record.get("artifact_id")
     event_bytes = canonical_json_bytes(event_value)
+    lineage = None
+    lineage_head_bytes = port.read_file(
+        port.head,
+        FACET_ASSIGNMENT_LINEAGE_HEAD_PATH,
+    )
+    if lineage_head_bytes is not None:
+        lineage_head = json.loads(lineage_head_bytes)
+        lineage_root_bytes = port.read_file(
+            port.head,
+            lineage_head["lineage_root_path"],
+        )
+        assert lineage_root_bytes is not None
+        lineage = FacetAssignmentLineageIndex.from_root_descriptor(
+            port,
+            port.head,
+            lineage_root_bytes,
+        )
+
     plan = prepare_event_ledger_commit(
         pair,
         expected_head_sha=port.head,
         event_bytes=event_bytes,
         payload_object_bytes=payload_object,
         additional_blobs=additional_blobs,
+        facet_assignment_lineage=lineage,
     )
     assert plan is not None
     return port.commit_files(
