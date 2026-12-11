@@ -1606,6 +1606,7 @@ def audit_event_ledger_stream(
         read_exact_file = port.read_file
 
     from .github_gitdata import (
+        GitHubGitDataPort,
         GitTreeRequestBudget,
         MAX_V3_PAYLOAD_AUDIT_TREE_GETS,
     )
@@ -1618,6 +1619,17 @@ def audit_event_ledger_stream(
         purpose="EventLedger v3 payload audit",
     )
     budgeted_exact_read = getattr(port, "read_file_streaming_with_budget", None)
+    network_backed = (
+        isinstance(port, GitHubGitDataPort)
+        or getattr(port, "network_backed", False) is True
+        or getattr(port, "is_network_backed", False) is True
+    )
+    if network_backed and not callable(budgeted_exact_read):
+        # Refuse before HEAD/root path resolution: even those reads can issue
+        # multiple Tree GETs and must never run outside the invocation budget.
+        raise EventLedgerStreamAuditError(
+            "network-backed EventLedger auditing requires read_file_streaming_with_budget()"
+        )
 
     def read_bootstrap_file(pinned_commit: str, path: str) -> bytes | None:
         if callable(budgeted_exact_read):
@@ -1716,6 +1728,12 @@ def audit_event_ledger_stream(
         raise EventLedgerStreamAuditError(
             f"event-ledger payload root contract is invalid: {exc}"
         ) from exc
+    if payload_root_contract.schema_version == 3 and not callable(budgeted_exact_read):
+        # Preserve legacy v2 synthetic adapters, but never allow v3 path reads
+        # to proceed without a budget-aware exact-commit capability.
+        raise EventLedgerStreamAuditError(
+            "v3 EventLedger auditing requires budget-aware exact-commit reads"
+        )
     # v3 reuses the very same budget already charged for HEAD and root reads.
     # v2 retains its existing per-namespace inventory contract.
     payload_tree_get_budget = (
