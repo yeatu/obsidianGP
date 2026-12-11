@@ -60,6 +60,80 @@ def test_profile_digest_is_deterministic_and_binds_all_work_limits() -> None:
     assert profile.sha256 != changed_phase_set.sha256
 
 
+def test_event_ledger_profile_factory_binds_scan_phases_and_replay_budgets() -> None:
+    profile = AuditProfile.for_event_ledger_stream(
+        page_size=32,
+        max_pages=2,
+        max_work_pages=4,
+        scan_orphan_event_records=True,
+        scan_orphan_taxonomy_snapshots=True,
+        scan_catalogue_objects=True,
+    )
+
+    assert profile.required_phases == (
+        "events",
+        "index_reconciliation",
+        "catalogue_taxonomy_reconciliation",
+        "orphan_event_records",
+        "orphan_taxonomy_snapshots",
+        "catalogue_objects",
+    )
+    assert profile.max_event_pages_per_invocation == 2
+    assert profile.max_event_work_pages_per_invocation == 4
+    assert profile.auditor_contract == "sfra.memory.event-ledger-stream-audit.v1"
+    assert profile.path_traversal_contract == "sfra.memory.event-ledger-bplus-cursor.v1"
+
+
+def test_event_ledger_profile_factory_rejects_non_boolean_scan_options() -> None:
+    with pytest.raises(AuditContractError, match="catalogue_objects scan option must be a boolean"):
+        AuditProfile.for_event_ledger_stream(scan_catalogue_objects=1)
+    with pytest.raises(AuditContractError, match="orphan_event_records scan option must be a boolean"):
+        AuditProfile.for_event_ledger_stream(scan_orphan_event_records=None)
+
+
+def test_event_ledger_profile_digest_binds_cursor_budgets_and_scan_options() -> None:
+    base = AuditProfile.for_event_ledger_stream(page_size=32, max_pages=2, max_work_pages=4)
+    changed_forward_budget = AuditProfile.for_event_ledger_stream(
+        page_size=32,
+        max_pages=1,
+        max_work_pages=4,
+    )
+    changed_work_budget = AuditProfile.for_event_ledger_stream(
+        page_size=32,
+        max_pages=2,
+        max_work_pages=5,
+    )
+    changed_scan = AuditProfile.for_event_ledger_stream(
+        page_size=32,
+        max_pages=2,
+        max_work_pages=4,
+        scan_catalogue_objects=True,
+    )
+
+    assert base.sha256 != changed_forward_budget.sha256
+    assert base.sha256 != changed_work_budget.sha256
+    assert base.sha256 != changed_scan.sha256
+
+
+def test_event_ledger_profile_round_trips_through_report_serialization() -> None:
+    profile = AuditProfile.for_event_ledger_stream(
+        page_size=32,
+        max_pages=2,
+        max_work_pages=4,
+        scan_orphan_event_records=True,
+    )
+    report = build_audit_report(
+        profile,
+        make_snapshot(),
+        completed_phases=profile.required_phases,
+    )
+
+    serialized = serialize_audit_report(report)
+
+    assert isinstance(serialized, bytes)
+    assert profile.sha256 in serialized.decode("utf-8")
+
+
 @pytest.mark.parametrize(
     "kwargs, message",
     [
@@ -87,6 +161,21 @@ def test_profile_digest_is_deterministic_and_binds_all_work_limits() -> None:
         ({"max_items_per_invocation": 0}, "max_items_per_invocation must be an integer"),
         ({"max_tree_entries": 250001}, "max_tree_entries must be an integer"),
         ({"max_response_bytes": 16 * 1024 * 1024 + 1}, "max_response_bytes must be an integer"),
+        (
+            {"max_event_pages_per_invocation": True},
+            "max_event_pages_per_invocation must be null or an integer",
+        ),
+        (
+            {"max_event_work_pages_per_invocation": 0},
+            "max_event_work_pages_per_invocation must be null or an integer",
+        ),
+        (
+            {
+                "max_event_pages_per_invocation": 5,
+                "max_event_work_pages_per_invocation": 4,
+            },
+            "max_event_pages_per_invocation cannot exceed",
+        ),
         ({"auditor_contract": "BadContract"}, "auditor_contract must be a stable"),
         (
             {"path_traversal_contract": "gitdata iter paths"},
