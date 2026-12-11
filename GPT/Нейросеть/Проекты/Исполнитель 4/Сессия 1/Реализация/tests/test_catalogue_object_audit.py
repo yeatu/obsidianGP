@@ -45,6 +45,28 @@ class FixturePort:
         yield from sorted(path for path in self.files if path.startswith(prefix))
 
 
+class OutsideObjectPathFixturePort(FixturePort):
+    """A path-only adapter must not read a path outside the object namespace."""
+
+    def __init__(self, files: dict[str, bytes]) -> None:
+        super().__init__(files)
+        self.outside_path = f"{MEMORY_ROOT}schemas/knowledge-record.schema.json"
+        self.outside_path_reads: list[str] = []
+
+    def iter_paths(self, commit_sha: str, prefix: str) -> Iterator[str]:
+        if commit_sha != PINNED_COMMIT:
+            raise AssertionError("path scan escaped its exact commit")
+        if prefix == OBJECT_DIRECTORY_PREFIX:
+            yield self.outside_path
+            return
+        yield from super().iter_paths(commit_sha, prefix)
+
+    def read_file(self, commit_sha: str, path: str) -> bytes | None:
+        if path == self.outside_path:
+            self.outside_path_reads.append(path)
+        return super().read_file(commit_sha, path)
+
+
 @dataclass(frozen=True)
 class FakeBlobEntry:
     commit_sha: str
@@ -253,6 +275,19 @@ def test_audit_catalogue_objects_rejects_duplicate_cross_family_membership() -> 
 
     with pytest.raises(CatalogueObjectAuditError, match="duplicate object digest"):
         audit_catalogue_object_files(port, PINNED_COMMIT)
+
+
+def test_audit_catalogue_objects_rejects_out_of_scope_path_before_read() -> None:
+    fixture = populated_fixture()
+    port = OutsideObjectPathFixturePort(fixture.files)
+
+    with pytest.raises(
+        CatalogueObjectAuditError,
+        match="out-of-scope or non-content-addressed path",
+    ):
+        audit_catalogue_object_files(port, PINNED_COMMIT)
+
+    assert port.outside_path_reads == []
 
 
 def test_audit_catalogue_objects_rejects_object_indexed_under_wrong_family() -> None:
