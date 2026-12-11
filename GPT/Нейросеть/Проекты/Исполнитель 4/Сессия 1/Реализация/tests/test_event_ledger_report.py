@@ -420,3 +420,26 @@ def test_requires_catalogue_and_lineage_snapshot_roots_for_selected_phases() -> 
             lineage_profile,
             _result(lineage_profile, event_root_sha256),
         )
+
+@pytest.mark.parametrize(
+    "missing_field",
+    [
+        "complete",
+        "next_cursor",
+        "audit_profile_sha256",
+        "verified_event_count",
+    ],
+)
+def test_rejects_result_missing_explicit_completion_evidence(missing_field: str) -> None:
+    profile = AuditProfile.for_event_ledger_stream(page_size=16)
+    head_bytes, event_root_sha256 = _event_head()
+    port = FakePort({EVENT_LEDGER_HEAD_PATH: head_bytes})
+    result = _result(profile, event_root_sha256)
+    delattr(result, missing_field)
+
+    with pytest.raises(EventLedgerAuditReportError):
+        build_event_ledger_audit_report(port, profile, result)
+
+    # Completion/profile evidence is preflighted before any exact-commit reads.
+    assert port.reads == []
+
