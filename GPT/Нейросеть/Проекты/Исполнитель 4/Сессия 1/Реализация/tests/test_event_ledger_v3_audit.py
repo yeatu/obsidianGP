@@ -1554,41 +1554,70 @@ def test_public_auditor_resumes_v3_payload_inventory_across_artifact_namespace()
     assert any(path.startswith("memory/v1/artifacts/chunks/") for path in port.blob_reads)
     assert counters["location_descriptor_file_count"] + counters["payload_chunk_file_count"] == expected_physical_files
 
-
-def test_public_v3_payload_resume_reserves_full_next_batch_against_global_inventory_budget():
+def test_public_v3_payload_inventory_preflights_minimum_completion_capacity() -> None:
     from sfra_memory.event_ledger import audit_event_ledger_stream
 
-    port, _record, chunks, appended = _append_public_v3_chunked_interaction()
-    assert len(chunks) == 2
+    port, _record, _chunks, appended = _append_public_v3_chunked_interaction()
+    directory_walks: list[str] = []
+    original_iterator = port.iter_file_entries
+
+    def tracked_iter_file_entries(commit_sha, prefix, *, tree_get_budget):
+        directory_walks.append(prefix)
+        yield from original_iterator(
+            commit_sha,
+            prefix,
+            tree_get_budget=tree_get_budget,
+        )
+
+    port.iter_file_entries = tracked_iter_file_entries
     common = {
         "page_size": 1,
         "scan_orphan_payload_chunks": True,
         "max_pages": 1,
         "max_work_pages": 1,
-        # Two manifest parts + one replayed descriptor + one forward descriptor
-        # fill this invocation. There is no room to reserve another phase item.
-        "max_items_per_invocation": 4,
         "max_phase_items_per_invocation": 1,
     }
 
-    first = audit_event_ledger_stream(port, appended.commit_sha, **common)
-    assert first.complete is False
-    assert first.resume_phase == "orphan_payload_chunks"
-    assert first.verified_phase_items == 1
-    assert first.next_cursor is not None
-
-    port.blob_reads.clear()
+    # Two manifest parts were charged during EventLedger replay. The exact map
+    # has two references, requiring at least two descriptors and two physical
+    # chunk paths. Five items cannot complete the valid six-item inventory and
+    # must be rejected before any terminal-phase directory walk or cursor.
     with pytest.raises(
         EventLedgerStreamAuditError,
-        match="cannot replay its saved prefix and process the full next forward batch",
+        match=r"cannot complete under the shared item budget: 2 manifest part.*at least 6 item.*5-item",
     ):
         audit_event_ledger_stream(
             port,
             appended.commit_sha,
-            phase_resume_cursor=first.next_cursor,
-            **common,
+            **{**common, "max_items_per_invocation": 5},
         )
+    assert directory_walks == []
 
-    # The second invocation replays both descriptors, then refuses the next
-    # full batch before hydrating a payload chunk blob.
-    assert not (set(chunks) & set(port.blob_reads))
+    # The exact minimum boundary is sufficient. A one-item forward batch may
+    # resume from a replayed prefix until all two descriptors and two physical
+    # chunk paths have been reconciled.
+    report = audit_event_ledger_stream(
+        port,
+        appended.commit_sha,
+        **{**common, "max_items_per_invocation": 6},
+    )
+    resumes = 0
+    while not report.complete:
+        assert report.next_cursor is not None
+        report = audit_event_ledger_stream(
+            port,
+            appended.commit_sha,
+            phase_resume_cursor=report.next_cursor,
+            **{**common, "max_items_per_invocation": 6},
+        )
+        resumes += 1
+        assert resumes <= 3
+
+    assert resumes == 3
+    assert report.payload_chunks_verified == 2
+    assert report.payload_chunk_file_count == 2
+    assert report.payload_location_inventory_summary["location_reference_count"] == 2
+    assert report.payload_location_inventory_summary["location_descriptor_file_count"] == 2
+    assert report.inventory_items_scanned == 6
+    assert len(directory_walks) >= 4
+
