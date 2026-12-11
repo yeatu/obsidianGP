@@ -4720,3 +4720,107 @@ def test_taxonomy_inventory_completes_at_exact_phase_batch_boundary() -> None:
     assert result.inventory_items_scanned == 3
     assert result.audit_report is not None
     assert result.audit_report["completion_status"] == "complete"
+
+
+def test_taxonomy_terminal_cursor_reserves_full_next_batch_after_manifest_replay() -> None:
+    port = make_valid_candidate_taxonomy_history()
+    for number in (101, 102):
+        record, chunk_path, chunk_bytes = interaction_chunk_record(number)
+        append_synthetic_payload_event(
+            port,
+            number=number,
+            record_kind="interaction_record",
+            payload_record=record,
+            chunk_path=chunk_path,
+            chunk_bytes=chunk_bytes,
+        )
+
+    # Two EventLedger manifest parts are replayed before terminal inventory.
+    # Two taxonomy paths are processed in the first forward batch; a third
+    # path remains. With aggregate budget 5, a two-item next batch cannot be
+    # replayed together with those same manifest and directory-prefix items.
+    with pytest.raises(
+        EventLedgerStreamAuditError,
+        match="taxonomy snapshot phase cannot reserve the full next batch",
+    ):
+        audit_event_ledger_stream(
+            port,
+            port.head,
+            page_size=10,
+            scan_orphan_taxonomy_snapshots=True,
+            max_pages=1,
+            max_work_pages=1,
+            max_items_per_invocation=5,
+            max_phase_items_per_invocation=2,
+        )
+
+
+def test_assignment_reference_terminal_cursor_reserves_full_next_batch_after_manifest_replay() -> None:
+    port = make_candidate_assignment_history()
+    catalogue = json.loads(
+        port.read_file(port.head, "memory/v1/catalogue/current.json")
+    )
+    taxonomy_digest = catalogue["taxonomy"]["sha256"]
+    proposal_time = "2026-12-10T11:00:00Z"
+    proposal = make_candidate_assignment_record(
+        taxonomy_digest,
+        state="proposed",
+        created_at=proposal_time,
+    )
+    append_candidate_assignment(
+        port,
+        proposal,
+        event_id="phase-inventory-reference-budget-proposal",
+        actor_type="assistant",
+        actor_id="synthetic-model",
+        created_at=proposal_time,
+    )
+    review_time = "2026-12-10T11:15:00Z"
+    review = make_candidate_assignment_record(
+        taxonomy_digest,
+        state="confirmed",
+        created_at=review_time,
+        supersedes=proposal["assignment_id"],
+        review={
+            "reviewer": "owner",
+            "reviewed_at": review_time,
+            "outcome": "confirmed",
+        },
+    )
+    append_candidate_assignment(
+        port,
+        review,
+        event_id="phase-inventory-reference-budget-review",
+        actor_type="user",
+        actor_id="owner",
+        created_at=review_time,
+    )
+    for number in (101, 102):
+        record, chunk_path, chunk_bytes = interaction_chunk_record(number)
+        append_synthetic_payload_event(
+            port,
+            number=number,
+            record_kind="interaction_record",
+            payload_record=record,
+            chunk_path=chunk_path,
+            chunk_bytes=chunk_bytes,
+        )
+
+    # Two manifest parts plus one processed assignment reference consume the
+    # complete aggregate budget. A second reference exists, so the one-item
+    # phase cap must not issue a cursor that has no replay headroom.
+    with pytest.raises(
+        EventLedgerStreamAuditError,
+        match="assignment reference phase cannot reserve the full next batch",
+    ):
+        audit_event_ledger_stream(
+            port,
+            port.head,
+            page_size=10,
+            scan_orphan_facet_assignment_references=True,
+            max_pages=1,
+            max_work_pages=1,
+            max_items_per_invocation=3,
+            max_phase_items_per_invocation=1,
+        )
+
