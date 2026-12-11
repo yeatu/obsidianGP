@@ -1,26 +1,26 @@
-## Implementation status (2026-12-11, current-main snapshot)
+## Implementation status (2026-12-12, current-main snapshot)
 
 Main: `f02f6629fa67d986f9501d74b768b2e015785789`.
 
 ### Merged foundations
 
 - **#746:** event-only Mode A continuation through `audit_event_ledger_stream(resume_cursor=...)`. Resumes replay the exact event prefix from sequence zero; a cursor never authorizes skipping validation.
-- **#833:** merged V3 descriptor-aware payload inventory and public Auditor integration. It adds disk-backed descriptor/chunk reconciliation and an invocation-wide 4,096 Git Tree GET budget, including 263 descriptor-directory and 262-per-interaction/artifact child ceilings.
-- **#867:** merged synthetic resource-envelope regression for the isolated V3 inventory helper. It measures the helper's Python allocation behavior, not the complete public Auditor's process RSS.
+- **#833:** merged V3 descriptor-aware payload inventory and public Auditor integration. It adds disk-backed descriptor/chunk reconciliation and an invocation-wide 4,096 Git Tree GET budget, including 263 descriptor-directory and 262-per-interaction/artifact namespace child ceilings.
+- **#867:** merged synthetic resource-envelope regression for the isolated V3 inventory helper. This measures the helper's Python allocation behavior, not total process RSS.
 - **#870:** merged canonical event/phase cursor contract and replay-feasibility checks. It binds the exact snapshot/profile and defines replay-only phase positions.
-- **#874:** merged phase-aware continuation for taxonomy-snapshot and assignment-reference inventories. Exact pre-merge head `ed9b404901bb97e36b6acf56f40e0d5e704730ae` passed Foundation (827 tests, run `48869191982`) and Synthetic Producer Integration (2 tests, run `48869191898`). It also enforces shared Tree budgets and immutable blob-entry reads for network-backed terminal directory scans.
-- **Historical B+ reachability:** the read-only `audit-historical-index` CLI and auditor are present in main. PR #887 adds an invocation-wide Tree GET budget without changing retained-root semantics.
+- **#874:** merged phase-aware continuation for taxonomy-snapshot and assignment-reference inventories. Exact pre-merge HEAD `ed9b404901bb97e36b6acf56f40e0d5e704730ae` passed Foundation (**827 tests**) and Synthetic Producer Integration (**2 tests**). It also enforces shared Tree budgets and immutable blob-entry reads for network-backed terminal directory scans.
 
-### Phase-aware runtime work under review
+### Active candidate work
 
-- **#885, combined payload and catalogue-object inventory:** Draft on current main `f02f6629fa67d986f9501d74b768b2e015785789`. It combines the V2/V3 `orphan_payload_chunks` continuation from the previous payload candidate with the `catalogue_objects` continuation from #883. Exactly one terminal phase is selected per profile: event records, payload chunks, taxonomy snapshots, assignment references or catalogue objects. All resumes use the canonical exact-snapshot/profile-bound cursor, replay the full saved prefix, keep partial counters null and reserve the full next batch. Latest exact head `795f185b94b9ba0d587061e4cc74f24a5e8c9348` includes the catalogue-object resource-envelope regression from #890; Foundation and Synthetic Producer workflows are running (`48873154856`, `48873155072`).
-- **#887, historical reachability Tree GET budget:** Draft on current main, exact head `89d670ad3f51769b32b404fd6e99fa29f9dc3254`. Foundation **832 passed** (run `48871884432`) and Synthetic Producer Integration **2 passed** (run `48871884496`). One 4,096-attempt budget is shared across retained roots, node prefixes and current HEAD/catalogue anchors; network-backed path-only adapters fail before reads.
-- **#884:** this document refresh is kept separate and design/status-only. Its current exact head is `200fa032227b1e00c0511ac64469b219d2094c31`; Foundation and Synthetic Producer Integration passed.
-- #883's catalogue runtime and #890's allocation regression are now incorporated into #885. Their standalone PRs remain open only until the combined exact-head checks finish.
+- **#891, unified payload + catalogue continuation:** the single active Draft candidate for all five terminal phases: `orphan_event_records`, `orphan_payload_chunks`, `orphan_taxonomy_snapshots`, `orphan_assignment_references` and `catalogue_objects`. It is based directly on current `main` at `f02f6629fa67d986f9501d74b768b2e015785789`. Latest exact HEAD: `06f30cdcf9d420a0518f580355c3c235be4ca84f`. Synthetic Producer Integration passed (run `48876053143`); Foundation is still running (run `48876052913`). Keep Draft until the current exact-head Foundation result and independent review are complete.
+- **#893, payload-manifest verifier memory optimization:** incorporated into #891. It validates the immutable manifest-part tuple directly and avoids constructing a second raw-dictionary list, raw manifest mapping and reparsed tuple. Its standalone exact HEAD `e7bcf5b9fdee15690f119440320adf6bb0fc942c` passed Foundation (**832 tests**) and Producer Integration (**2 tests**).
+- **Public V3 resource envelope:** #892 is incorporated into #891. Its standalone child HEAD `04225abd61609395a99b5ef0189dda26f4a35965`, stacked on #893, passed Foundation (**833 tests**) and Producer Integration (**2 tests**). It measures a 1-to-8-event, 32-manifest-parts-per-event workload and retains the original 768 KiB additive Python-allocation allowance.
+- **Catalogue-object resource envelope:** the 512-to-4,096 object scaling test is included in #891. Its independent #890 run was cancelled during stack replacement; the current unified #891 Foundation run is the relevant validation for this test.
+- **#887, historical B+ reachability Tree GET budget:** separate Draft candidate on current `main`, exact HEAD `89d670ad3f51769b32b404fd6e99fa29f9dc3254`. Foundation passed (**832 tests**) and Producer Integration passed (**2 tests**). A review found no blocking issue in the examined diff. It adds one 4,096-attempt budget across retained roots, node prefixes and current HEAD/catalogue anchors. It is not merged.
 
-### Actual runtime boundary
+### Runtime and trust boundaries
 
-Current main supports event-page continuation and terminal inventory continuation for `orphan_event_records`, `orphan_taxonomy_snapshots` and `orphan_assignment_references`. The V2/V3 payload-chunk and catalogue-object continuations are implemented together in Draft #885, but are not merged. Historical reachability resource budgeting is under review in #887.
+Current `main` supports event-page continuation and terminal inventory continuation for `orphan_event_records`, `orphan_taxonomy_snapshots` and `orphan_assignment_references`. Payload-chunk and catalogue-object continuation are implemented together in Draft #891, not yet merged. Historical reachability resource budgeting remains in Draft #887.
 
 Mode A remains replay-only: every resume revalidates the complete prerequisite EventLedger history and the saved prefix of the selected phase at the same immutable commit. A cursor position is a replay target, not proof that work was completed. Large prefixes may exhaust a fixed per-invocation work budget and fail to make forward progress; this is an explicit trade-off, not permission to skip checks.
 
