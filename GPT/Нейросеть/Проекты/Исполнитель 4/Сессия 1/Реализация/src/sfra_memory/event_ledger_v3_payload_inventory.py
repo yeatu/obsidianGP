@@ -320,7 +320,7 @@ def audit_event_ledger_v3_payload_locations(
                         observed_references += 1
                         if observed_references % 512 == 0:
                             connection.commit()
-                except EventLedgerPayloadInventoryError:
+                except EventLedgerV3PayloadInventoryError:
                     raise
                 if observed_references != reference_count:
                     raise EventLedgerV3PayloadInventoryError(
