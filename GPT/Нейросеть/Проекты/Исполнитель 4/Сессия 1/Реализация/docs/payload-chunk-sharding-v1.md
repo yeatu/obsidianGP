@@ -166,34 +166,48 @@ Current main: `c9432e324d6e65a893849aec6960492ac77b1bc5`.
 - #790/#795: exact-commit Reader verification through the v2/v3 payload map and fail-closed reclassification after snapshot metadata-LRU eviction.
 - #797/#798: paired immutable blob-entry enumeration/read capability and v2 flat-only physical inventory semantics.
 - #801: public v2/v3 manifest-to-exact-location-map verification through the streaming Auditor.
-- #807: hard 262 actual Git Tree GET attempts per interaction/artifact chunk namespace; retries consume slots before I/O, immutable cache hits do not.
+- #807: hard 262 actual Tree GET attempts per interaction/artifact chunk namespace; retries consume slots before I/O, immutable cache hits do not.
 - #812: bounded B+ iteration of v3 location references with per-node cache clearing.
-- #819: exact-commit physical chunk inventory/reconciliation for v2/v3. It detects missing, corrupt, orphaned, duplicate and unindexed physical chunk files while preserving v2 digest-only flat-path semantics. Exact-head Foundation run `48831311226` and Synthetic Producer Integration run `48831311205` passed.
-- #822: tests-only acceptance for retry and cache behavior of the #807 actual-request budget. Exact-head Foundation and Synthetic Producer Integration passed on `ab59b7dcddf223c6da8dee40b97b128aeeced410`.
+- #819: exact-commit physical chunk inventory/reconciliation for v2/v3. It detects missing, corrupt, orphaned, duplicate and unindexed physical chunk files while preserving v2 digest-only flat-path semantics.
+- #822: tests-only acceptance for retry/cache behavior of the #807 actual-request budget. Exact-head Foundation and Synthetic Producer Integration passed on `ab59b7dcddf223c6da8dee40b97b128aeeced410`.
 
-### Current descriptor-object inventory candidate
+### Current v3 descriptor-object inventory integration
 
 Draft PR #833 is the consolidated implementation line for the v3 descriptor-object directory and public physical-inventory integration:
 
-- Exact HEAD: `b08c3281ac945180d4bcc73506e1da3bf8deb498`, based on current main `c9432e324d6e65a893849aec6960492ac77b1bc5`.
-- Synthetic Producer Integration: in progress, run `48845013450`.
-- Foundation: in progress, run `48845013443`; no acceptance claim until it completes on this exact SHA.
-- Descriptor enumeration uses a 263-request per-directory child budget; interaction and artifact chunk walks each use 262. Every outbound attempt consumes both its local child counter and the shared 4,096-invocation counter.
-- The shared budget is created before the initial EventLedger HEAD/root reads and reused through B+ map nodes, event-manifest exact-path reads, descriptor enumeration and physical chunk inventory.
-- Budget exhaustion from persisted B+ reads is normalized to `CatalogueIndexError`; descriptor reads to `EventLedgerPayloadIndexError`; the public Auditor converts these to `EventLedgerStreamAuditError`.
-- The implementation stages v3 namespace-key/descriptor-SHA references in temporary SQLite, validates descriptor objects against their content-addressed path and map key, reconciles physical flat/sharded chunks, and rejects missing, corrupt, unreferenced or wrong-location entries without downloading blobs already classified as orphans.
-- The public cross-phase regression tracks one budget instance across HEAD/root bootstrap, event replay and descriptor/interactions/artifacts inventory; it asserts that the final reported `tree_get_attempts` equals the shared counter's final `used` value.
-- The shared `max_items_per_invocation` ceiling also charges each event-manifest part before descriptor/chunk reads, in addition to terminal inventory entries.
+- Exact HEAD: `b2e855d9de5806745cdaced57f261a48a141d80b`, based on main `c9432e324d6e65a893849aec6960492ac77b1bc5`.
+- Foundation: SUCCESS, run `48848244558`.
+- Synthetic Producer Integration: SUCCESS, run `48848244423`.
+- A 4,096 invocation-wide Tree GET parent is charged before HEAD/root bootstrap and shared through B+ node reads, descriptor resolution, event-manifest reads and terminal physical inventory.
+- The same persistent 262 child is reused for each namespace across replay and its later physical walk: `interactions` and `artifacts` are independent children. Descriptor-directory enumeration has a separate 263 child. B+ map-node reads remain on the aggregate parent.
+- Budget exhaustion before an outbound request is normalized to typed audit failure; network-backed adapters without the budget-aware exact reader fail before HEAD/root I/O.
+- V3 descriptor objects are validated against their content-addressed path and namespace+digest map key; physical flat/sharded chunks are reconciled against those immutable locations.
 
-The bootstrap-accounting, typed-error and cross-phase budget-identity review gaps are addressed in this exact candidate head. The PR remains Draft pending exact-head Foundation and final review.
+Stacked PR #847 adds explicit identity assertions that the interaction and artifact namespace children are distinct objects, despite their equal 262 limits:
 
-The older split #824/#829 candidates remain open as predecessor branches but are no longer the consolidated integration line. #827 is closed/superseded. Do not merge or mark #833 ready until both exact-head checks pass.
+- Exact test HEAD: `4aaa48aa0529b241054e186ba11d0c800229a350`.
+- Producer Integration: SUCCESS, run `48848548878`.
+- Foundation: in progress, run `48848548885`.
+
+Keep #833 Draft until the stacked regression completes exact-head Foundation, independent review is complete and the owner accepts the result.
+
+### Resource-envelope validation
+
+Draft PR #838 measures the isolated v3 inventory helper's allocation envelope; it is not a full public Auditor/EventLedger replay benchmark.
+
+- Exact HEAD: `1d6d8f68c9487e119a0035dae098710f9b921d37`.
+- Base is stale: #833 predecessor `68b030a029bca06bf58b3f7062f42d4b385c0016`, not the current #833 integration head.
+- Producer Integration: SUCCESS, run `48845910768`.
+- Foundation: FAILURE, run `48845910880`.
+
+Restack and rerun both checks before treating #838 as acceptance evidence.
 
 ### Remaining acceptance boundaries
 
-- Keep the 20,000-file-per-prefix-shard ceiling, 262/263 per-directory Tree GET ceilings, aggregate invocation budget, shared inventory-item ceiling, exact-commit pinning and fail-closed partial blob capability.
-- Keep Tree GET attempts distinct from Git blob-content GETs. Content verification remains O(N) in the number of referenced blobs, with each blob size separately bounded.
-- Phase-complete inventory continuation is not implemented. The merged #746 cursor is event-only Mode A replay from sequence zero. Mode B remains gated on a separately approved trust anchor, key lifecycle and revocation model.
+- Keep the 20,000-file-per-prefix-shard ceiling, 262-per-namespace replay-plus-physical-walk ceilings, 263 descriptor-directory ceiling, aggregate 4,096 invocation budget, shared inventory-item ceiling, exact-commit pinning and fail-closed partial blob capability.
+- Keep Tree GET attempts distinct from Git blob-content GETs. Content verification remains O(N) in referenced blobs, with each blob size separately bounded.
+- Event-only Mode A is implemented by #746. Phase-aware cursor primitives in #840 are pure contract code only; the multi-phase runtime/CLI integration is not implemented. #844 is a test-only deep-JSON regression for those primitives.
+- Mode B remains gated on a separately approved trust anchor, key lifecycle and revocation model.
 - No populated-v2 conversion is automatic. Any v2-to-v3 migration requires a separate owner-authorized atomic plan and acceptance run.
 
 All implementation remains candidate/synthetic only. No production-v1 activation, live `sfra-memory` access/writes, migration, Vault/source/`ГП/` reads, taxonomy approvals, workflow/permission changes or repository-setting changes are included.

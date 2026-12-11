@@ -194,7 +194,7 @@ A partial invocation returns only progress metadata and a continuation cursor. I
 
 ## Implementation status (2026-12-11)
 
-This is a design contract for **phase-complete** audit continuation. It does not claim that runtime checkpointing across every inventory/reconciliation phase has been implemented.
+This is a design contract for **phase-complete** audit continuation. It does not claim that runtime checkpointing across every inventory/reconciliation phase has been integrated.
 
 ### Implemented: event-only Mode A
 
@@ -205,7 +205,7 @@ Merged PR #746 provides `audit_event_ledger_stream(resume_cursor=...)` and `next
 - `max_work_pages` bounds replayed plus forward event pages; `max_pages` bounds forward progress after replay.
 - The cursor and canonical partial report attest only to event-page progress. They do not preserve completion of later directory inventories or produce a phase-complete snapshot attestation.
 
-### Merged foundations
+### Merged implementation foundations
 
 - #776: shared per-invocation inventory-item ceiling, bound into the canonical profile/cursor.
 - #786: candidate-only atomic EventLedger v3 Store append, without implicit v2 migration or production write enablement.
@@ -220,25 +220,34 @@ Merged PR #746 provides `audit_event_ledger_stream(resume_cursor=...)` and `next
 
 Draft PR #833 is the consolidated current candidate for independent v3 descriptor-object inventory and public Auditor integration:
 
-- Current exact HEAD: `b08c3281ac945180d4bcc73506e1da3bf8deb498`, based on main `c9432e324d6e65a893849aec6960492ac77b1bc5`.
-- Synthetic Producer Integration: in progress, run `48845013450`.
-- Foundation: in progress, run `48845013443`.
-- The 262-request interaction/artifact child budgets and 263-request descriptor-directory child budget are composed with one shared 4,096-request invocation budget.
-- The candidate creates that budget before reading EventLedger HEAD/root and reuses it through B+ node reads, event-manifest descriptor/chunk reads and the three terminal inventory walks.
-- Persisted B+ read exhaustion is normalized to `CatalogueIndexError`; descriptor read exhaustion to `EventLedgerPayloadIndexError`; the public opener converts these to `EventLedgerStreamAuditError`.
-- A public cross-phase regression enables `scan_orphan_payload_chunks=True`, tracks the same budget object through bootstrap, event replay and all three inventory walks, and asserts that final `tree_get_attempts` telemetry equals the shared counter's `used` value.
-- `max_items_per_invocation` now counts each event-manifest part before descriptor/chunk reads as well as each enumerated terminal inventory item, so repeated manifest references cannot amplify exact-path reads outside the common item ceiling.
+- Exact HEAD: `b2e855d9de5806745cdaced57f261a48a141d80b`, based on main `c9432e324d6e65a893849aec6960492ac77b1bc5`.
+- Foundation: SUCCESS, run `48848244558`.
+- Synthetic Producer Integration: SUCCESS, run `48848244423`.
+- The 4,096 invocation-wide Tree GET parent is created before EventLedger HEAD/root reads. Network-backed adapters without a budget-aware exact-path reader fail before the first bootstrap read.
+- Persistent 262-attempt children for `interactions` and `artifacts` are reused across event-manifest descriptor/chunk reads and the later physical namespace inventory walks. The descriptor-object directory has its separate 263-attempt child; B+ map-node reads remain on the 4,096 parent.
+- Budget exhaustion during persisted B+ and descriptor reads is normalized to typed audit errors. The public cross-phase test records the parent/child hierarchy and final parent usage.
+- The inventory item ceiling is applied before descriptor/chunk hydration as well as before terminal inventory item processing.
 
-The previously identified bootstrap, error-boundary and cross-phase budget coverage gaps are addressed in this candidate. This is still a Draft PR, not an accepted or merged runtime. Keep #833 Draft until Foundation passes on this exact HEAD and the remaining review is resolved.
+Stacked PR #847 adds one final test-only assertion that the interaction and artifact child budgets are distinct objects despite sharing the same 262 limit:
 
-The older split #824/#829 branches are predecessor implementation candidates, not the current integration line. #827 is closed as superseded.
+- Exact test HEAD: `4aaa48aa0529b241054e186ba11d0c800229a350`, base #833 `b2e855d9de5806745cdaced57f261a48a141d80b`.
+- Synthetic Producer Integration: SUCCESS, run `48848548878`.
+- Foundation: in progress, run `48848548885`.
 
-### What is still design-only
+#833 remains Draft pending the stacked namespace-identity regression, final independent review and owner acceptance. Green CI is exact-head evidence, not merge authorization.
+
+### Other active bounded validation
+
+- #838 is a resource-envelope benchmark for the isolated v3 inventory helper, not a full public Auditor benchmark. Its head `1d6d8f68c9487e119a0035dae098710f9b921d37` is still based on an older #833 head `68b030a029bca06bf58b3f7062f42d4b385c0016`; Producer passed, Foundation failed. It must be restacked and revalidated before it can support an acceptance claim.
+- #840 provides phase-aware Mode A cursor **contract primitives only**. Exact HEAD `2a0966ba4f552d2e0f6623be459b2fc4ae8eaf9f`; Foundation passed (759 tests, run `48847341189`) and Synthetic Producer Integration passed (run `48847341089`). The primitives bind snapshot/profile/auditor contract and reject replay plans that exceed `max_event_work_pages_per_invocation`.
+- #844 is a test-only stacked regression that checks deeply nested JSON inside an otherwise valid cursor envelope while staying below the 4,096-byte raw cursor limit. Exact HEAD `08610650d6c35f4ca1081a17476d5f648069d76f`; Foundation passed (run `48847571157`) and Synthetic Producer Integration passed (run `48847571127`).
+
+### What is still not implemented
 
 The runtime does **not** yet support one resumable report spanning event replay, index reconciliation, descriptor inventory, physical chunk inventory, taxonomy snapshots, assignment references, historical node reachability and catalogue-object scans.
 
-The future Mode A implementation must replay every prerequisite phase from its deterministic exact-commit root, then replay the saved phase-local verified-item count before advancing. It must never accept a caller-selected path, last digest or claimed completed phase as proof. This is safe but can fail to make progress when replay exceeds the configured invocation work budget.
+#840 defines pure phase-aware replay-cursor primitives, but they are not wired into `audit_event_ledger_stream`, the CLI or the physical inventory phases. Runtime phase-complete continuation remains a separate implementation and acceptance task. A future Mode A runtime must replay every prerequisite phase from its deterministic exact-commit root, then replay the saved phase-local verified-item count before advancing. It must never accept a caller-selected path, last digest or claimed completed phase as proof. This is safe but can fail to make progress when replay exceeds the configured invocation work budget.
 
 Mode B remains a separate future optimization requiring an explicitly approved trust anchor, key lifecycle, revocation model and recovery policy. No HMAC secret, checkpoint service or remote trust infrastructure is authorized here.
 
-No phase-complete cursor may cause production-v1 activation, live `sfra-memory` access/writes, migration, Vault/source/`ГП/` access, workflow/permission changes or taxonomy decisions. All work remains candidate/synthetic only.
+No cursor or inventory work may cause production-v1 activation, live `sfra-memory` access/writes, migration, Vault/source/`ГП/` access, workflow/permission changes or taxonomy decisions. All work remains candidate/synthetic only.
