@@ -289,7 +289,7 @@ def test_descriptor_inventory_walk_charges_all_256_shard_tree_gets(monkeypatch) 
     )
 
     entries = list(
-        port.iter_file_entries_with_budget(
+        port.iter_file_entries(
             COMMIT_SHA,
             "memory/v1/ledger/v3/payload-chunk-locations/sha256/",
             tree_get_budget=budget,
