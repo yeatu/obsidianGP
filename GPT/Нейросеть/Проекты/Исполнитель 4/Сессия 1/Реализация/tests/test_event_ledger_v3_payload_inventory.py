@@ -178,6 +178,9 @@ def test_v3_inventory_reconciles_map_descriptors_and_flat_sharded_chunk_files():
     assert descriptor_budget.parent is invocation_budget
     assert interaction_budget.parent is invocation_budget
     assert artifact_budget.parent is invocation_budget
+    assert descriptor_budget is not interaction_budget
+    assert interaction_budget is not artifact_budget
+    assert artifact_budget is not descriptor_budget
     assert descriptor_budget.limit == 263
     assert interaction_budget.limit == artifact_budget.limit == 262
     assert descriptor_budget.used == interaction_budget.used == artifact_budget.used == 1
