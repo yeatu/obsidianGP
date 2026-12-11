@@ -247,9 +247,11 @@ def audit_event_ledger_v3_payload_locations(
         )
     if (
         type(max_map_references) is not int
-        or max_map_references < 0
+        or not 0 <= max_map_references <= MAX_EVENT_LEDGER_V3_PAYLOAD_MAP_REFERENCES
     ):
-        raise EventLedgerV3PayloadInventoryError("v3 payload map reference bound is invalid")
+        raise EventLedgerV3PayloadInventoryError(
+            "v3 payload map reference bound must be within the supported aggregate item ceiling"
+        )
     if (
         type(max_tree_gets) is not int
         or not 1 <= max_tree_gets <= MAX_V3_PAYLOAD_AUDIT_TREE_GETS
