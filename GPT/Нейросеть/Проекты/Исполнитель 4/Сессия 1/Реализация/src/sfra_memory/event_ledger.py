@@ -1616,8 +1616,10 @@ def audit_event_ledger_stream(
         read_exact_file = port.read_file
 
     from .github_gitdata import (
+        GitHubGitDataPort,
         GitTreeRequestBudget,
         MAX_PAYLOAD_CHUNK_NAMESPACE_TREE_GETS,
+        MAX_PAYLOAD_LOCATION_DESCRIPTOR_TREE_GETS,
         MAX_V3_PAYLOAD_AUDIT_TREE_GETS,
     )
 
@@ -1629,6 +1631,17 @@ def audit_event_ledger_stream(
         purpose="EventLedger v3 payload audit",
     )
     budgeted_exact_read = getattr(port, "read_file_streaming_with_budget", None)
+    network_backed = (
+        isinstance(port, GitHubGitDataPort)
+        or getattr(port, "network_backed", False) is True
+        or getattr(port, "is_network_backed", False) is True
+    )
+    if network_backed and not callable(budgeted_exact_read):
+        # Refuse before HEAD/root path resolution: even bootstrap reads can
+        # require multiple uncached Tree GETs and must remain budgeted.
+        raise EventLedgerStreamAuditError(
+            "network-backed EventLedger auditing requires read_file_streaming_with_budget()"
+        )
 
     def read_bootstrap_file(pinned_commit: str, path: str) -> bytes | None:
         if callable(budgeted_exact_read):
@@ -1727,6 +1740,11 @@ def audit_event_ledger_stream(
         raise EventLedgerStreamAuditError(
             f"event-ledger payload root contract is invalid: {exc}"
         ) from exc
+    if payload_root_contract.schema_version == 3 and not callable(budgeted_exact_read):
+        # Keep legacy unbudgeted fallback restricted to non-network v2 adapters.
+        raise EventLedgerStreamAuditError(
+            "v3 EventLedger auditing requires budget-aware exact-commit reads"
+        )
     # v3 reuses the very same budget already charged for HEAD and root reads.
     # v2 retains its existing per-namespace inventory contract.
     payload_tree_get_budget = (
@@ -1747,6 +1765,14 @@ def audit_event_ledger_stream(
         }
         if payload_tree_get_budget is not None
         else {}
+    )
+    payload_descriptor_tree_get_budget = (
+        payload_tree_get_budget.child(
+            MAX_PAYLOAD_LOCATION_DESCRIPTOR_TREE_GETS,
+            purpose="v3 payload location descriptor inventory",
+        )
+        if payload_tree_get_budget is not None
+        else None
     )
     pair, payload_index = _open_event_ledger_audit_indexes(
         port,
@@ -3155,6 +3181,8 @@ def audit_event_ledger_stream(
                 commit_sha,
                 payload_index,
                 tree_get_budget=payload_tree_get_budget,
+                namespace_tree_get_budgets=payload_namespace_tree_get_budgets,
+                descriptor_tree_get_budget=payload_descriptor_tree_get_budget,
                 consume_inventory_item=consume_inventory_item,
             )
         except EventLedgerV3PayloadInventoryError as exc:
