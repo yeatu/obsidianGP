@@ -490,3 +490,62 @@ def test_public_auditor_replays_v3_chunked_interaction_through_exact_location_ma
     assert expected_descriptor_paths <= actual_exact_reads
     assert all(commit_sha == appended.commit_sha for commit_sha, _path in reads)
 
+def test_public_auditor_reconciles_v3_descriptor_and_physical_chunk_inventories():
+    from sfra_memory.event_ledger import audit_event_ledger_stream
+    from sfra_memory.store import MemoryStore
+    from test_store_v3 import _append_args, _candidate_port, _chunked_interaction
+
+    port = _candidate_port()
+    record, chunks = _chunked_interaction()
+    appended = MemoryStore(port).append_record_v3(
+        **_append_args("auditor-public-v3-location-inventory", record, chunks)
+    )
+
+    path_scans = []
+    reads = []
+    original_iter_paths = port.iter_paths
+    original_read = port.read_file_streaming
+
+    def tracked_iter_paths(commit_sha, prefix):
+        path_scans.append((commit_sha, prefix))
+        yield from original_iter_paths(commit_sha, prefix)
+
+    def tracked_read(commit_sha, path):
+        reads.append((commit_sha, path))
+        return original_read(commit_sha, path)
+
+    port.iter_paths = tracked_iter_paths
+    port.read_file_streaming = tracked_read
+
+    result = audit_event_ledger_stream(
+        port,
+        appended.commit_sha,
+        page_size=1,
+        scan_orphan_payload_chunks=True,
+    )
+
+    part_count = len(record["transcript_payload"]["parts"])
+    descriptor_prefix = "memory/v1/ledger/v3/payload-chunk-locations/sha256/"
+    assert result.complete is True
+    assert result.commit_sha == appended.commit_sha
+    assert result.event_count == 1
+    assert result.payload_chunks_verified == part_count
+    assert result.payload_chunk_file_count == part_count
+    assert result.orphan_payload_chunk_file_count == 0
+    assert result.payload_location_descriptor_file_count == part_count
+    assert result.payload_location_references_verified == part_count
+    assert result.inventory_items_scanned == 2 * part_count
+
+    assert path_scans == [
+        (appended.commit_sha, descriptor_prefix),
+        (appended.commit_sha, "memory/v1/interactions/chunks/"),
+        (appended.commit_sha, "memory/v1/artifacts/chunks/"),
+    ]
+    counters = result.audit_report["phase_counters"]["orphan_payload_chunks"]
+    assert counters["file_count"] == part_count
+    assert counters["orphan_count"] == 0
+    assert counters["location_descriptor_file_count"] == part_count
+    assert counters["location_references_verified"] == part_count
+    assert all(commit_sha == appended.commit_sha for commit_sha, _path in reads)
+    assert any(path.startswith(descriptor_prefix) for _commit, path in reads)
+
