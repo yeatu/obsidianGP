@@ -1,8 +1,10 @@
 """Version gate for EventLedger payload-chunk mapping values.
 
 This pure contract module keeps the existing v2 digest-only map distinct from
-an explicitly versioned v3 exact-location map. It is not wired into the v2
-Store, Reader or Auditor and performs no migration or persistence operation.
+an explicitly versioned v3 exact-location map. A v3 B+ value is a SHA-256
+reference to a separate immutable location-descriptor blob; the descriptor
+JSON has its own format marker. It is not wired into the v2 Store, Reader or
+Auditor and performs no migration or persistence operation.
 """
 
 from __future__ import annotations
@@ -52,8 +54,9 @@ def payload_chunk_root_contract_fields(schema_version: int) -> dict[str, str]:
     """Return only the payload-map contract fields for a new root descriptor.
 
     v2 deliberately omits a value marker because its historical values are the
-    digest strings themselves. v3 must declare the canonical location-value
-    format explicitly. This helper does not create or publish a full root.
+    digest strings themselves. v3 must declare that map values are SHA-256
+    references to canonical location-descriptor blobs. This helper does not
+    create or publish a full root.
     """
     if type(schema_version) is not int:
         raise PayloadChunkRootContractError("EventLedger schema version must be an integer")
