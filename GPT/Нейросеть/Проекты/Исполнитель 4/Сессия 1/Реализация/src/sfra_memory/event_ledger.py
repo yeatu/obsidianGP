@@ -3124,19 +3124,15 @@ def audit_event_ledger_stream(
                                 f"event-record directory contains {orphan_event_record_count} "
                                 "unindexed orphan file(s)"
                             )
-                        # A batch boundary is not proof that the directory has
-                        # a suffix. Probe one path so an inventory whose size is
-                        # exactly divisible by the phase cap completes in this
-                        # invocation instead of emitting a useless replay token.
-                        # The probe is deliberately not consumed: the next
-                        # invocation replays the exact prefix and validates it.
-                        try:
-                            next(phase_iterator)
-                        except StopIteration:
-                            break
                         if inventory_items_scanned >= max_items_per_invocation:
                             # A checkpoint at the aggregate limit would have no
                             # room to verify another item on the next replay.
+                            # Probe only the next path: exact exhaustion at the
+                            # final item is complete; otherwise fail closed.
+                            try:
+                                next(phase_iterator)
+                            except StopIteration:
+                                break
                             raise EventLedgerStreamAuditError(
                                 "orphan event-record phase exceeds the global inventory "
                                 "budget and cannot make bounded Mode A replay progress"
