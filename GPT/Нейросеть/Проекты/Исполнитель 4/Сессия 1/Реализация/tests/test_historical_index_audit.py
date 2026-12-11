@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from types import SimpleNamespace
 from typing import Iterator
 
 import pytest
@@ -8,7 +9,7 @@ import pytest
 from sfra_memory.canonical import canonical_json_bytes, content_digest
 from sfra_memory.catalogue_index import INDEX_NODE_PATH_PREFIX, catalogue_index_node_path
 from sfra_memory.catalogue_index import CatalogueIndexPair, PersistentBPlusTree
-from sfra_memory.catalogue_object_audit import CATALOGUE_FAMILIES
+from sfra_memory.catalogue_object_audit import CATALOGUE_FAMILIES, CATALOGUE_V2_PATH
 from sfra_memory.event_ledger import (
     EVENT_LEDGER_HEAD_PATH,
     EVENT_LEDGER_NODE_PATH_PREFIX,
@@ -34,7 +35,7 @@ from sfra_memory.facet_assignment_lineage import (
     facet_assignment_lineage_node_path,
     facet_assignment_lineage_root_path,
 )
-from sfra_memory.github_gitdata import GitDataError, MEMORY_BRANCH, MEMORY_ROOT
+from sfra_memory.github_gitdata import MEMORY_BRANCH, MEMORY_ROOT
 import sfra_memory.historical_index_audit as historical_index_audit
 from sfra_memory.historical_index_audit import (
     HistoricalIndexAuditError,
