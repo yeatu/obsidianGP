@@ -311,7 +311,7 @@ class AuditResumeCursor:
         if work_page_cap is not None and total_event_pages > work_page_cap:
             raise AuditResumeCursorError(
                 "audit cursor profile cannot complete the pinned EventLedger: "
-                f"{total_event_pages} total event page(s) exceed "
+                f"{total_event_pages} total event page(s), exceeding "
                 "max_event_work_pages_per_invocation"
             )
         if work_page_cap is not None and required_work_pages > work_page_cap:
