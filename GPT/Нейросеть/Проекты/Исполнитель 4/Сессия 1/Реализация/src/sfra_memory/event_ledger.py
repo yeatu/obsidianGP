@@ -1674,6 +1674,7 @@ def audit_event_ledger_stream(
             or catalogue.get("schema_version") != 2
             or catalogue.get("branch") != "sfra-memory"
             or catalogue.get("root") != "memory/v1"
+            or type(catalogue.get("generation")) is not int
             or catalogue.get("generation") != event_count
         ):
             raise EventLedgerStreamAuditError(
