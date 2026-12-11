@@ -74,7 +74,7 @@ class BlobEntryFixturePort(FixturePort):
         self.directory_enumerations += 1
         for path in sorted(path for path in self.files if path.startswith(prefix)):
             raw = self.files[path]
-            git_header = f"blob {len(raw)}\\x00".encode("ascii")
+            git_header = f"blob {len(raw)}\x00".encode("ascii")
             yield FixtureBlobEntry(
                 commit_sha=self.entry_commit_sha,
                 path=path,
@@ -85,7 +85,7 @@ class BlobEntryFixturePort(FixturePort):
     def read_blob_entry(self, entry: FixtureBlobEntry) -> bytes:
         self.blob_reads += 1
         raw = self.files[entry.path]
-        git_header = f"blob {len(raw)}\\x00".encode("ascii")
+        git_header = f"blob {len(raw)}\x00".encode("ascii")
         if hashlib.sha1(git_header + raw).hexdigest() != entry.blob_sha:
             raise AssertionError("fixture blob SHA does not match content")
         return raw
