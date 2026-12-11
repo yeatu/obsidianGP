@@ -1,6 +1,6 @@
 # Facet-assignment lineage sidecar v1
 
-**Status:** synthetic candidate index primitives and unit tests only. Store/EventLedger append and streaming audit integration are not part of this change. The v1 Store/Auditor remain authoritative.
+**Status:** the synthetic candidate sidecar, EventLedger/Store append integration, and streaming Auditor integration are implemented and merged in PR #686. The v1 Store/Auditor remain authoritative; this candidate path is not production-enabled.
 
 ## Why a sidecar instead of an EventLedger v3 root
 
@@ -94,6 +94,6 @@ After the event pass, the Auditor streams each mapping root and reconciles entri
 ## Explicit scope boundary
 
 - No live `sfra-memory` writes, v1 Store/Auditor changes, production switch, W1/workflow/settings/permission change, or Vault/source/`ГП/` reads.
-- The PR remains synthetic-only and draft until exact-HEAD CI and review acceptance.
+- PR #686 is merged. Exact-head CI passed: 296 foundation tests and 2 synthetic producer integration tests. The implementation remains synthetic-only; merge does not authorize production activation.
 - There is no v1 import, adoption or migration. EventLedger v2 remains byte-contract compatible.
 - The sidecar's presence does not authorize taxonomy decisions or a production switch.
