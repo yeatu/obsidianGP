@@ -230,8 +230,18 @@ class EventLedgerPayloadChunkIndex:
                 f"EventLedger v3 payload-reference iteration failed: {exc}"
             ) from exc
 
-    def resolve(self, namespace: str, digest: str) -> ResolvedPayloadChunkLocation | None:
-        """Resolve a namespace-qualified chunk digest to one exact canonical path."""
+    def resolve(
+        self,
+        namespace: str,
+        digest: str,
+        *,
+        tree_get_budget: Any | None = None,
+    ) -> ResolvedPayloadChunkLocation | None:
+        """Resolve a namespace-qualified digest to its exact canonical path.
+
+        tree_get_budget is an optional shared Git tree-read budget supplied by
+        the streaming Auditor. It is used only for v3 descriptor path hydration.
+        """
         try:
             key = payload_chunk_key(namespace, digest)
             value = self._payload_chunks.get(key)
@@ -263,12 +273,29 @@ class EventLedgerPayloadChunkIndex:
                 "EventLedger v3 payload-chunk map value is not a location-descriptor SHA-256 reference"
             )
         descriptor_path = payload_chunk_location_object_path(value)
-        exact_read = getattr(self._port, "read_file_streaming", None)
-        if not callable(exact_read):
-            exact_read = getattr(self._port, "read_file", None)
-        if not callable(exact_read):
-            raise EventLedgerPayloadIndexError("Git-data port has no exact-path file reader")
-        raw = exact_read(self.commit_sha, descriptor_path)
+        streaming_read = getattr(self._port, "read_file_streaming", None)
+        if tree_get_budget is not None:
+            if not callable(streaming_read):
+                raise EventLedgerPayloadIndexError(
+                    "budgeted v3 descriptor resolution requires read_file_streaming()"
+                )
+            try:
+                raw = streaming_read(
+                    self.commit_sha,
+                    descriptor_path,
+                    tree_get_budget=tree_get_budget,
+                )
+            except TypeError as exc:
+                raise EventLedgerPayloadIndexError(
+                    "Git-data port cannot enforce the shared v3 descriptor tree-read budget"
+                ) from exc
+        else:
+            exact_read = streaming_read
+            if not callable(exact_read):
+                exact_read = getattr(self._port, "read_file", None)
+            if not callable(exact_read):
+                raise EventLedgerPayloadIndexError("Git-data port has no exact-path file reader")
+            raw = exact_read(self.commit_sha, descriptor_path)
         try:
             location_object = parse_payload_chunk_location_object(
                 raw,
