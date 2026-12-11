@@ -296,14 +296,14 @@ def test_family_queries_select_newest_created_records_before_applying_limit(monk
     reader = MemoryReader(InteractionFacetPort())
     taxonomy = _taxonomy()
     knowledge_items = [
-        _knowledge_item("2026-12-09T12:00:03Z", "a"),
-        _knowledge_item("2026-12-09T12:00:01Z", "b"),
-        _knowledge_item("2026-12-09T12:00:02Z", "c"),
+        _knowledge_item("2026-12-09T10:00:00+09:00", "a"),
+        _knowledge_item("2026-12-09T02:00:00Z", "b"),
+        _knowledge_item("2026-12-09T01:30:00Z", "c"),
     ]
     interaction_items = [
-        _interaction_item("2026-12-09T12:00:03Z", "d"),
-        _interaction_item("2026-12-09T12:00:01Z", "e"),
-        _interaction_item("2026-12-09T12:00:02Z", "f"),
+        _interaction_item("2026-12-09T10:00:00+09:00", "d"),
+        _interaction_item("2026-12-09T02:00:00Z", "e"),
+        _interaction_item("2026-12-09T01:30:00Z", "f"),
     ]
 
     monkeypatch.setattr(reader, "_load_current_taxonomy", lambda head, catalogue: taxonomy)
@@ -318,8 +318,8 @@ def test_family_queries_select_newest_created_records_before_applying_limit(monk
     knowledge = reader.query_knowledge_records(limit=2)
     interactions = reader.query_interactions(limit=2)
 
-    assert [item["object_sha256"][-1] for item in knowledge["results"]] == ["a", "c"]
-    assert [item["object_sha256"][-1] for item in interactions["results"]] == ["d", "f"]
+    assert [item["object_sha256"][-1] for item in knowledge["results"]] == ["b", "c"]
+    assert [item["object_sha256"][-1] for item in interactions["results"]] == ["e", "f"]
 
 
 def test_artifact_query_scans_bounded_family_before_selecting_newest_window(monkeypatch):
@@ -327,9 +327,9 @@ def test_artifact_query_scans_bounded_family_before_selecting_newest_window(monk
     artifacts = []
     artifacts_by_digest = {}
     for marker, created_at in (
-        ("a", "2026-12-09T12:00:03Z"),
-        ("b", "2026-12-09T12:00:01Z"),
-        ("c", "2026-12-09T12:00:02Z"),
+        ("a", "2026-12-09T10:00:00+09:00"),
+        ("b", "2026-12-09T01:30:00Z"),
+        ("c", "2026-12-09T02:00:00Z"),
         ("d", None),
     ):
         record = {
@@ -373,7 +373,7 @@ def test_artifact_query_scans_bounded_family_before_selecting_newest_window(monk
     result = reader.query_artifacts(required_facets=[INTERACTION_FACET], limit=2)
     full_result = reader.query_artifacts(required_facets=[INTERACTION_FACET], limit=4)
 
-    expected = [artifacts[0], artifacts[2], artifacts[1], artifacts[3]]
+    expected = [artifacts[2], artifacts[1], artifacts[0], artifacts[3]]
     assert [item["object_sha256"] for item in no_filter_result] == expected[:2]
     assert [item["object_sha256"] for item in no_filter_full_result] == expected
     assert [item["object_sha256"] for item in result] == expected[:2]
@@ -395,7 +395,7 @@ def test_query_memory_sorts_legacy_candidates_without_string_timestamps_last(mon
         }
 
     def fake_artifacts(**kwargs):
-        return [_artifact_item("2026-12-09T12:00:03Z", "c")]
+        return [_artifact_item("2026-12-09T10:00:00+09:00", "c")]
 
     monkeypatch.setattr(reader, "query_knowledge_records", fake_knowledge)
     monkeypatch.setattr(reader, "query_artifacts", fake_artifacts)
@@ -408,8 +408,8 @@ def test_query_memory_sorts_legacy_candidates_without_string_timestamps_last(mon
     )
 
     assert [item["object_sha256"] for item in result["results"]] == [
-        "sha256:" + "c" * 64,
         "sha256:" + "b" * 64,
+        "sha256:" + "c" * 64,
         "sha256:" + "a" * 64,
     ]
 
