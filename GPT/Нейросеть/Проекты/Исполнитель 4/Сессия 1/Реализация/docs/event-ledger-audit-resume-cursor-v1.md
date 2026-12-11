@@ -68,14 +68,14 @@ The proposed versioned envelope is:
   "audit_profile_sha256": "sha256:<64-hex>",
   "page_size": 100,
   "phase": "events",
-  "next_ordinal": 100,
+  "phase_position": 100,
   "checkpoint_mode": "replay"
 }
 ```
 
-This is an illustrative shape, not a committed JSON Schema or runtime API.
+This is an illustrative shape, not a committed JSON Schema or runtime API. `phase_position` is an untrusted, phase-local count: event ordinal for `events`, verified-item count for a deterministic scan phase. It is only a replay target, never proof that the prefix or any earlier phase completed.
 
-The audit-profile digest must bind every option that changes the work or result, including page size, schema-validation profile, and whether event-record, payload-chunk, taxonomy-snapshot, assignment-reference, historical-node, and catalogue-object orphan scans are required. The auditor implementation/contract version must also be bound so a cursor cannot silently continue under different validation rules.
+The audit-profile digest must bind every option that changes the work or result, including page size, schema-validation profile, required phase order, traversal contract, configured work budget, and whether event-record, payload-chunk, taxonomy-snapshot, assignment-reference, historical-node, and catalogue-object orphan scans are required. The auditor implementation/contract version must also be bound so a cursor cannot silently continue under different validation rules. A work budget may stop or defer replay; it must never allow the Auditor to jump over a prefix that has not been reverified.
 
 The exact commit, HEAD digest, root digest and event count are re-read and compared at every invocation. A branch-head advance does not invalidate an audit pinned to an immutable commit. A different commit, HEAD, root, event count, profile, or incompatible auditor contract does.
 
