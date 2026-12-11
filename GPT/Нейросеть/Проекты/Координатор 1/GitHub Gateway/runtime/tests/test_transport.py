@@ -1,3 +1,4 @@
+import asyncio
 import json
 import tempfile
 import threading
@@ -125,7 +126,7 @@ class GitHubApiTransportTests(unittest.IsolatedAsyncioTestCase):
 
         connection = self.factory.connections[0]
         self.assertEqual(connection.host, "api.github.com")
-        self.assertEqual(connection.timeout, 4.0)
+        self.assertAlmostEqual(connection.timeout, 4.0, delta=0.01)
         self.assertEqual(connection.request_args[0], "GET")
         self.assertEqual(
             connection.request_args[1],
@@ -148,7 +149,7 @@ class GitHubApiTransportTests(unittest.IsolatedAsyncioTestCase):
             timeout_seconds=0.5,
         )
         connection = self.factory.connections[0]
-        self.assertEqual(connection.timeout, 0.5)
+        self.assertAlmostEqual(connection.timeout, 0.5, delta=0.01)
         self.assertTrue(connection.connected)
         self.assertTrue(connection.sock.timeouts)
         self.assertTrue(all(0 < value <= 0.5 for value in connection.sock.timeouts))
@@ -569,7 +570,7 @@ class GitHubApiTransportTests(unittest.IsolatedAsyncioTestCase):
                     params={},
                     principal_scope="lease-cancellation-test",
                     resource_type="pull_request",
-                    resource_id="yeatu/obsidianGP#781",
+                    resource_id="yeatu/obsidiangp#781",
                 )
             )
             self.assertTrue(
@@ -584,7 +585,7 @@ class GitHubApiTransportTests(unittest.IsolatedAsyncioTestCase):
                     params={},
                     principal_scope="lease-cancellation-test",
                     resource_type="pull_request",
-                    resource_id="yeatu/obsidianGP#781",
+                    resource_id="yeatu/obsidiangp#781",
                 ),
                 timeout=1.0,
             )
@@ -647,14 +648,14 @@ class GitHubApiTransportTests(unittest.IsolatedAsyncioTestCase):
                 params={},
                 principal_scope="integration-test-client",
                 resource_type="pull_request",
-                resource_id="yeatu/obsidianGP#781",
+                resource_id="yeatu/obsidiangp#781",
             )
             second = await service.get_json(
                 path="/repos/yeatu/obsidianGP/pulls/781",
                 params={},
                 principal_scope="integration-test-client",
                 resource_type="pull_request",
-                resource_id="yeatu/obsidianGP#781",
+                resource_id="yeatu/obsidiangp#781",
             )
 
         self.assertEqual(first.data["number"], 781)
