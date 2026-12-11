@@ -197,6 +197,10 @@ class EventLedgerPayloadChunkIndex:
             raise EventLedgerPayloadIndexError("payload index Tree GET budget is invalid")
         self._tree_get_budget = budget
         set_reader_budget = getattr(self._payload_chunks, "set_read_tree_get_budget", None)
+        if budget is not None and not callable(set_reader_budget):
+            raise EventLedgerPayloadIndexError(
+                "payload index B+ reader cannot enforce the caller Tree GET budget"
+            )
         if callable(set_reader_budget):
             set_reader_budget(budget)
 
