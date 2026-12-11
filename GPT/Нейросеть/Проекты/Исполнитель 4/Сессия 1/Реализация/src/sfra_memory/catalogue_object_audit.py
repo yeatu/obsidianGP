@@ -250,6 +250,7 @@ def audit_catalogue_object_files(
     *,
     page_size: int = MAX_PAGE_ENTRIES,
     consume_inventory_item: Callable[[str], None] | None = None,
+    preflight_total_items: Callable[[int], None] | None = None,
     phase_position: int = 0,
     max_phase_items_per_invocation: int | None = None,
     reserve_next_batch: Callable[[int], None] | None = None,
@@ -263,10 +264,14 @@ def audit_catalogue_object_files(
     exactly one family membership root. It streams B+ entries and Git paths,
     and stores only SHA-256 metadata in a temporary SQLite database on disk.
     The optional consume_inventory_item callback is invoked once per physical
-    object file before its blob bytes are hydrated. A phase_position is always
-    replayed from the start; max_phase_items_per_invocation limits only the new
-    suffix. A next-batch reservation is required before returning a partial
-    result. No repository writes or live-branch resolution occur.
+    object file before its blob bytes are hydrated. When item-budget accounting
+    is enabled, preflight_total_items receives the exact aggregate count from the
+    four pinned catalogue roots before the physical object directory is walked.
+    This proves the full valid catalogue can fit in one replay invocation, not
+    merely the next continuation batch. A phase_position is always replayed from
+    the start; max_phase_items_per_invocation limits only the new suffix. A
+    next-batch reservation is still required before returning a partial result.
+    No repository writes or live-branch resolution occur.
     """
     if not isinstance(commit_sha, str) or not GIT_SHA_RE.fullmatch(commit_sha):
         raise CatalogueObjectAuditError("catalogue object audit commit SHA is invalid")
@@ -299,6 +304,14 @@ def audit_catalogue_object_files(
     elif not callable(reserve_next_batch):
         raise CatalogueObjectAuditError(
             "catalogue object audit continuation requires a next-batch reservation callback"
+        )
+    if preflight_total_items is not None and not callable(preflight_total_items):
+        raise CatalogueObjectAuditError(
+            "catalogue object audit total-item preflight must be callable"
+        )
+    if consume_inventory_item is not None and not callable(preflight_total_items):
+        raise CatalogueObjectAuditError(
+            "budgeted catalogue object audit requires a full-inventory capacity preflight"
         )
     entry_iterator = getattr(port, "iter_file_entries", None)
     blob_reader = getattr(port, "read_blob_entry", None)
@@ -399,6 +412,15 @@ def audit_catalogue_object_files(
         family_counts[family] = root_count
 
     indexed_count = sum(family_counts.values())
+    if preflight_total_items is not None:
+        try:
+            preflight_total_items(indexed_count)
+        except CatalogueObjectAuditError:
+            raise
+        except Exception as exc:
+            raise CatalogueObjectAuditError(
+                "catalogue object full-inventory capacity preflight failed"
+            ) from exc
     object_file_count = 0
     object_total_bytes = 0
     file_counts = {family: 0 for family in CATALOGUE_FAMILIES}
