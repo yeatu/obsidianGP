@@ -430,5 +430,5 @@ def test_newest_candidate_sort_compares_timezone_offsets_as_absolute_time():
 def test_newest_candidate_sort_rejects_invalid_or_timezone_naive_timestamps(created_at: str) -> None:
     malformed = _knowledge_item(created_at, "a")
 
-    with pytest.raises(MemoryReadError, match="created_at") :
+    with pytest.raises(MemoryReadError, match="created_at"):
         reader_module._sort_candidates_newest([malformed])
