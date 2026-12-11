@@ -3480,7 +3480,9 @@ def audit_event_ledger_stream(
         )
         phase_new_items = 0
         expected_taxonomy_snapshot_count = len(taxonomy_snapshot_paths)
-        required_taxonomy_items = inventory_items_scanned + expected_taxonomy_snapshot_count
+        required_taxonomy_items = (
+            inventory_items_scanned + expected_taxonomy_snapshot_count
+        )
         if required_taxonomy_items > max_items_per_invocation:
             raise EventLedgerStreamAuditError(
                 "taxonomy snapshot inventory cannot complete under the shared item budget: "
@@ -3536,7 +3538,10 @@ def audit_event_ledger_stream(
                             max_phase_items_per_invocation,
                             max(1, remaining_taxonomy_items),
                         )
-                        if inventory_items_scanned + next_taxonomy_batch_items > max_items_per_invocation:
+                        if (
+                            inventory_items_scanned + next_taxonomy_batch_items
+                            > max_items_per_invocation
+                        ):
                             raise EventLedgerStreamAuditError(
                                 "orphan taxonomy snapshot phase cannot replay its saved prefix "
                                 "and reserve the next forward batch within the shared inventory budget"
@@ -3792,7 +3797,10 @@ def audit_event_ledger_stream(
                             max_phase_items_per_invocation,
                             max(1, remaining_reference_items),
                         )
-                        if inventory_items_scanned + next_reference_batch_items > max_items_per_invocation:
+                        if (
+                            inventory_items_scanned + next_reference_batch_items
+                            > max_items_per_invocation
+                        ):
                             raise EventLedgerStreamAuditError(
                                 "orphan facet-assignment reference phase cannot replay its saved prefix "
                                 "and reserve the next forward batch within the shared inventory budget"
@@ -3930,15 +3938,18 @@ def audit_event_ledger_stream(
                         except StopIteration:
                             break
                         # The next invocation replays every event manifest part
-                        # and this entire saved event-record prefix before it may
-                        # process another forward batch. Reserve that whole batch
-                        # now; a single free item is not enough to guarantee progress.
+                        # and this saved event-record prefix before advancing.
+                        # Reserve the expected next suffix, with a one-item floor
+                        # so an extra physical path cannot be silently skipped.
                         remaining_event_records = max(0, event_count - event_record_file_count)
                         next_event_record_batch_items = min(
                             max_phase_items_per_invocation,
                             max(1, remaining_event_records),
                         )
-                        if inventory_items_scanned + next_event_record_batch_items > max_items_per_invocation:
+                        if (
+                            inventory_items_scanned + next_event_record_batch_items
+                            > max_items_per_invocation
+                        ):
                             raise EventLedgerStreamAuditError(
                                 "orphan event-record phase cannot replay its saved prefix "
                                 "and reserve the next forward batch within the global inventory budget"
