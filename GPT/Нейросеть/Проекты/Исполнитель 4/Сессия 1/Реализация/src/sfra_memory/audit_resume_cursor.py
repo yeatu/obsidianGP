@@ -267,6 +267,23 @@ class AuditResumeCursor:
                 "event replay cursor position must be on a page boundary or at the event count"
             )
 
+        # The replay plan always reconstructs the event prefix before it can
+        # advance a later phase. Refuse cursors whose required replay itself
+        # cannot fit in the profile's per-invocation work-page ceiling.
+        replay_event_items = (
+            self.phase_position if self.phase == "events" else self.event_count
+        )
+        replay_event_pages = (
+            replay_event_items + self.page_size - 1
+        ) // self.page_size
+        work_page_limit = profile.max_event_work_pages_per_invocation
+        if work_page_limit is not None and replay_event_pages > work_page_limit:
+            raise AuditResumeCursorError(
+                "audit replay requires "
+                f"{replay_event_pages} event page(s), exceeding the profile's "
+                f"max_event_work_pages_per_invocation={work_page_limit}"
+            )
+
     def to_payload(self) -> dict[str, Any]:
         """Return the strict canonical payload; no paths or semantic state are stored."""
         return {
