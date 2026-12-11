@@ -4,7 +4,8 @@ import json
 
 import pytest
 
-from sfra_memory.canonical import canonical_json_bytes, content_digest
+from sfra_memory.catalogue_index import CatalogueIndexError
+from sfra_memory.canonical import content_digest
 from sfra_memory.event_ledger import (
     build_event_ledger_indexes,
     event_ledger_root_path,
@@ -27,18 +28,22 @@ from sfra_memory.payload_chunks import (
 
 
 COMMIT_SHA = "a" * 40
+PUBLISHED_COMMIT_SHA = "b" * 40
 
 
 class ExactCommitPort:
+    """Synthetic GitDataPort with immutable snapshots keyed by commit SHA."""
+
     def __init__(self) -> None:
-        self.files: dict[str, bytes] = {}
+        self.snapshots: dict[str, dict[str, bytes]] = {COMMIT_SHA: {}}
         self.calls: list[tuple[str, str]] = []
 
     def read_file_streaming(self, commit_sha: str, path: str) -> bytes | None:
         self.calls.append((commit_sha, path))
-        if commit_sha != COMMIT_SHA:
-            raise AssertionError("EventLedger v3 writer escaped its exact commit")
-        return self.files.get(path)
+        snapshot = self.snapshots.get(commit_sha)
+        if snapshot is None:
+            raise AssertionError("EventLedger v3 writer escaped its exact commit snapshots")
+        return snapshot.get(path)
 
     def read_file(self, commit_sha: str, path: str) -> bytes | None:
         return self.read_file_streaming(commit_sha, path)
@@ -55,13 +60,25 @@ def location_ref(namespace: str, digest: str, scheme: str) -> tuple[str, str, st
     )
 
 
-def persist_index(port: ExactCommitPort, writer: EventLedgerV3IndexWriter) -> bytes:
+def persist_index(
+    port: ExactCommitPort,
+    writer: EventLedgerV3IndexWriter,
+    *,
+    extra_files: dict[str, bytes] | None = None,
+) -> tuple[bytes, str]:
+    """Create a new immutable synthetic commit snapshot; never rewrite its parent."""
     root_bytes = writer.root_descriptor()
     updates = writer.pending_updates()
     root_sha = content_digest(root_bytes)
-    port.files.update(updates)
-    port.files[event_ledger_root_path(root_sha)] = root_bytes
-    return root_bytes
+    snapshot = dict(port.snapshots[writer.commit_sha])
+    snapshot.update(updates)
+    snapshot[event_ledger_root_path(root_sha)] = root_bytes
+    if extra_files:
+        snapshot.update(extra_files)
+    if PUBLISHED_COMMIT_SHA in port.snapshots:
+        raise AssertionError("synthetic commit SHA must identify exactly one snapshot")
+    port.snapshots[PUBLISHED_COMMIT_SHA] = snapshot
+    return root_bytes, PUBLISHED_COMMIT_SHA
 
 
 def test_v3_writer_bootstraps_location_reference_root_and_reopens_exact_commit() -> None:
@@ -87,20 +104,29 @@ def test_v3_writer_bootstraps_location_reference_root_and_reopens_exact_commit()
         ],
     )
 
-    root_bytes = persist_index(port, writer)
+    root_bytes, published_commit_sha = persist_index(
+        port,
+        writer,
+        extra_files={
+            interaction[3]: interaction[4],
+            artifact[3]: artifact[4],
+        },
+    )
     root = json.loads(root_bytes)
+    assert port.snapshots[COMMIT_SHA] == {}
+    root_path = event_ledger_root_path(content_digest(root_bytes))
+    assert port.read_file(COMMIT_SHA, root_path) is None
+    assert port.read_file(published_commit_sha, root_path) == root_bytes
+    port.calls.clear()
     assert root["format"] == EVENT_LEDGER_V3_FORMAT
     assert root["schema_version"] == 3
     assert root["payload_chunk_value"] == PAYLOAD_CHUNK_LOCATION_REF_VALUE_V1
     assert root["event_count"] == 1
     assert root["payload_chunk_count"] == 2
 
-    port.files[interaction[3]] = interaction[4]
-    port.files[artifact[3]] = artifact[4]
-
     reader = EventLedgerPayloadChunkIndex.from_root_descriptor(
         port,
-        COMMIT_SHA,
+        published_commit_sha,
         root_bytes,
     )
     for item, expected_scheme in (
@@ -116,13 +142,13 @@ def test_v3_writer_bootstraps_location_reference_root_and_reopens_exact_commit()
 
     reopened = EventLedgerV3IndexWriter.from_root_descriptor(
         port,
-        COMMIT_SHA,
+        published_commit_sha,
         root_bytes,
     )
     assert reopened.root_sha256 == content_digest(root_bytes)
     assert reopened.event_count == 1
     assert reopened.payload_chunk_count == 2
-    assert all(commit == COMMIT_SHA for commit, _path in port.calls)
+    assert all(commit == published_commit_sha for commit, _path in port.calls)
 
 
 def test_v3_writer_reuses_exact_existing_location_and_rejects_rebinding() -> None:
@@ -139,11 +165,16 @@ def test_v3_writer_reuses_exact_existing_location_and_rejects_rebinding() -> Non
         event_sha,
         chunk_locations=[(item[0], item[1], item[2])],
     )
-    root_bytes = persist_index(port, writer)
+    root_bytes, published_commit_sha = persist_index(
+        port,
+        writer,
+        extra_files={item[3]: item[4]},
+    )
+    assert port.snapshots[COMMIT_SHA] == {}
 
     reopened = EventLedgerV3IndexWriter.from_root_descriptor(
         port,
-        COMMIT_SHA,
+        published_commit_sha,
         root_bytes,
     )
     assert reopened.append_event(
@@ -224,3 +255,27 @@ def test_v3_writer_rejects_conflicting_duplicate_location_refs_before_event_muta
         )
     assert writer.event_count == 0
     assert writer.payload_chunk_count == 0
+
+
+def test_v3_writer_normalizes_catalogue_index_insert_errors(monkeypatch: pytest.MonkeyPatch) -> None:
+    writer = EventLedgerV3IndexWriter.empty_for_commit(ExactCommitPort(), COMMIT_SHA)
+    item = location_ref(
+        "interactions",
+        "sha256:" + "f" * 64,
+        FLAT_SHA256_V1,
+    )
+
+    def fail_insert(_key: str, _value: str) -> bool:
+        raise CatalogueIndexError("synthetic B+ tree insertion failure")
+
+    monkeypatch.setattr(writer._pair.payload_chunks, "insert", fail_insert)
+    with pytest.raises(
+        EventLedgerV3WriterError,
+        match=r"v3 payload location index append failed: synthetic B\+ tree insertion failure",
+    ):
+        writer.append_event(
+            "event-catalogue-error",
+            content_digest(b"event-catalogue-error"),
+            chunk_locations=[(item[0], item[1], item[2])],
+        )
+
