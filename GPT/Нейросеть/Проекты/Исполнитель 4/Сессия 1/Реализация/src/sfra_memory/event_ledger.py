@@ -3479,6 +3479,16 @@ def audit_event_ledger_stream(
             else terminal_phase_cursor.phase_position
         )
         phase_new_items = 0
+        expected_taxonomy_snapshot_count = len(taxonomy_snapshot_paths)
+        required_taxonomy_items = inventory_items_scanned + expected_taxonomy_snapshot_count
+        if required_taxonomy_items > max_items_per_invocation:
+            raise EventLedgerStreamAuditError(
+                "taxonomy snapshot inventory cannot complete under the shared item budget: "
+                f"{inventory_items_scanned} replay item(s) plus "
+                f"{expected_taxonomy_snapshot_count} indexed snapshot(s) require "
+                f"{required_taxonomy_items} items, but the selected profile allows "
+                f"{max_items_per_invocation}"
+            )
         phase_iterator = iter_terminal_inventory_paths(prefix, "taxonomy snapshot")
         try:
             while True:
@@ -3518,14 +3528,18 @@ def audit_event_ledger_stream(
                             next(phase_iterator)
                         except StopIteration:
                             break
-                        if (
-                            inventory_items_scanned
-                            + max_phase_items_per_invocation
-                            > max_items_per_invocation
-                        ):
+                        remaining_taxonomy_items = max(
+                            0,
+                            expected_taxonomy_snapshot_count - taxonomy_snapshot_file_count,
+                        )
+                        next_taxonomy_batch_items = min(
+                            max_phase_items_per_invocation,
+                            max(1, remaining_taxonomy_items),
+                        )
+                        if inventory_items_scanned + next_taxonomy_batch_items > max_items_per_invocation:
                             raise EventLedgerStreamAuditError(
-                                "orphan taxonomy snapshot phase cannot reserve the full next "
-                                "batch within the shared inventory budget"
+                                "orphan taxonomy snapshot phase cannot replay its saved prefix "
+                                "and reserve the next forward batch within the shared inventory budget"
                             )
                         phase_token = AuditResumeCursor.create(
                             audit_profile,
@@ -3625,6 +3639,18 @@ def audit_event_ledger_stream(
             else terminal_phase_cursor.phase_position
         )
         phase_new_items = 0
+        expected_reference_count = (
+            lineage.assignment_event_count if lineage is not None else 0
+        )
+        required_reference_items = inventory_items_scanned + expected_reference_count
+        if required_reference_items > max_items_per_invocation:
+            raise EventLedgerStreamAuditError(
+                "facet-assignment reference inventory cannot complete under the shared item budget: "
+                f"{inventory_items_scanned} replay item(s) plus "
+                f"{expected_reference_count} indexed reference(s) require "
+                f"{required_reference_items} items, but the selected profile allows "
+                f"{max_items_per_invocation}"
+            )
         try:
             if use_blob_entries:
                 # For v3 this is the same invocation-wide budget already charged
@@ -3758,14 +3784,18 @@ def audit_event_ledger_stream(
                             next(phase_iterator)
                         except StopIteration:
                             break
-                        if (
-                            inventory_items_scanned
-                            + max_phase_items_per_invocation
-                            > max_items_per_invocation
-                        ):
+                        remaining_reference_items = max(
+                            0,
+                            expected_reference_count - facet_assignment_reference_file_count,
+                        )
+                        next_reference_batch_items = min(
+                            max_phase_items_per_invocation,
+                            max(1, remaining_reference_items),
+                        )
+                        if inventory_items_scanned + next_reference_batch_items > max_items_per_invocation:
                             raise EventLedgerStreamAuditError(
-                                "orphan facet-assignment reference phase cannot reserve the "
-                                "full next batch within the shared inventory budget"
+                                "orphan facet-assignment reference phase cannot replay its saved prefix "
+                                "and reserve the next forward batch within the shared inventory budget"
                             )
                         phase_token = AuditResumeCursor.create(
                             audit_profile,
@@ -3822,7 +3852,6 @@ def audit_event_ledger_stream(
             raise EventLedgerStreamAuditError(
                 "phase-aware audit cursor position exceeds the exact-commit facet-assignment reference inventory"
             )
-        expected_reference_count = lineage.assignment_event_count if lineage is not None else 0
         if matched_reference_files != expected_reference_count:
             raise EventLedgerStreamAuditError(
                 "facet-assignment reference directory is missing a referenced event object"
@@ -3842,6 +3871,14 @@ def audit_event_ledger_stream(
             0 if terminal_phase_cursor is None else terminal_phase_cursor.phase_position
         )
         phase_new_items = 0
+        required_event_record_items = inventory_items_scanned + event_count
+        if required_event_record_items > max_items_per_invocation:
+            raise EventLedgerStreamAuditError(
+                "event-record inventory cannot complete under the shared item budget: "
+                f"{inventory_items_scanned} replay item(s) plus {event_count} indexed event record(s) "
+                f"require {required_event_record_items} items, but the selected profile allows "
+                f"{max_items_per_invocation}"
+            )
         phase_iterator = iter_terminal_inventory_paths(EVENT_RECORD_PATH_PREFIX, "event-record")
         try:
             while True:
@@ -3896,15 +3933,15 @@ def audit_event_ledger_stream(
                         # and this entire saved event-record prefix before it may
                         # process another forward batch. Reserve that whole batch
                         # now; a single free item is not enough to guarantee progress.
-                        if (
-                            inventory_items_scanned
-                            + max_phase_items_per_invocation
-                            > max_items_per_invocation
-                        ):
+                        remaining_event_records = max(0, event_count - event_record_file_count)
+                        next_event_record_batch_items = min(
+                            max_phase_items_per_invocation,
+                            max(1, remaining_event_records),
+                        )
+                        if inventory_items_scanned + next_event_record_batch_items > max_items_per_invocation:
                             raise EventLedgerStreamAuditError(
                                 "orphan event-record phase cannot replay its saved prefix "
-                                "and process the full next forward batch within the global "
-                                "inventory budget"
+                                "and reserve the next forward batch within the global inventory budget"
                             )
                         phase_token = AuditResumeCursor.create(
                             audit_profile,
