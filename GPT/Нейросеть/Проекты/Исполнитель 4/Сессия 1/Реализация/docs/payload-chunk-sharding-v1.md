@@ -39,8 +39,9 @@ The current fourth EventLedger root maps the domain-separated namespace+digest k
 
 Preserve the current four-root layout but introduce a versioned EventLedger root-descriptor contract for the sharded-path stage:
 
-- In the new descriptor version, the fourth root remains keyed by the same namespace+digest key, but its value becomes a canonical location descriptor containing the digest, path scheme and exact path.
-- Existing v2 root descriptors retain their current digest-only value semantics and remain read-only. Do not reinterpret them as location descriptors or mutate them in place.
+- In the new descriptor version, the fourth root remains keyed by the same namespace+digest key, but its value becomes a canonical JSON string with this shape: {"format":"sfra.memory.payload-chunk-location.v1","sha256":"sha256:<64 lowercase hex>","path_scheme":"flat-sha256-v1|sha256-prefix-2x2-v1","path":"<exact canonical path>"}.
+- The root descriptor identifies this value contract explicitly (for example, payload_chunk_value = "sfra.memory.payload-chunk-location.v1"). The B+ mapping remains string-to-string; the canonical JSON is the string value.
+- Existing v2 root descriptors retain their current digest-only value semantics and remain read-only. Do not reinterpret them as location descriptors or mutate them in place. A v3 writer must not silently upgrade a v2 root; bootstrapping/converting a populated v2 root requires a separate explicit migration design and approval.
 - The new writer uses the location descriptor as the authority for reuse. It reads the exact stored path at the pinned commit and verifies the digest before reuse.
 - A new, not-yet-indexed chunk is written to the sharded path and its location descriptor is committed atomically with the other roots.
 - A missing file at the indexed path, a descriptor whose path does not match its scheme/digest, or a second physical path for the same namespace+digest is an integrity failure.
