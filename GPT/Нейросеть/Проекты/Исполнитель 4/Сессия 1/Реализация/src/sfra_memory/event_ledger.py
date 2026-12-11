@@ -28,7 +28,11 @@ from typing import Any, Callable, Mapping, Sequence
 from jsonschema import Draft202012Validator, FormatChecker, SchemaError, ValidationError
 
 from .canonical import canonical_json_bytes, content_digest, logical_record_id
-from .audit_contract import AuditContractError, AuditProfile
+from .audit_contract import (
+    MAX_AUDIT_ITEMS_PER_INVOCATION,
+    AuditContractError,
+    AuditProfile,
+)
 from .facet_engine import (
     FacetValidationError,
     validate_assignment_review_transition,
@@ -1172,6 +1176,7 @@ class EventLedgerStreamAuditResult:
     catalogue_object_bytes_verified: int | None = None
     catalogue_object_family_counts: tuple[tuple[str, int], ...] | None = None
     audit_profile_sha256: str | None = None
+    inventory_items_scanned: int = 0
 
 
 class EventLedgerStreamAuditError(EventLedgerIndexError):
@@ -1370,6 +1375,7 @@ def audit_event_ledger_stream(
     resume_cursor: str | None = None,
     max_pages: int | None = None,
     max_work_pages: int | None = None,
+    max_items_per_invocation: int = MAX_AUDIT_ITEMS_PER_INVOCATION,
 ) -> EventLedgerStreamAuditResult:
     """Audit every indexed event at one exact commit without materializing the ledger.
 
@@ -1381,8 +1387,10 @@ def audit_event_ledger_stream(
     Tree-node caches are cleared after every page so memory use does not grow
     with ledger length. max_pages limits forward event pages after replay;
     max_work_pages limits all event pages read in this invocation, including
-    the replayed prefix. Neither setting bounds the later directory orphan scans,
-    which run only during finalization. Mode A cursors carry only a phase position
+    the replayed prefix. max_items_per_invocation is a shared ceiling across all
+    requested terminal directory/object inventory scans; it counts each enumerated
+    file once before content hydration and is bound into the canonical profile and
+    resume cursor. Mode A cursors carry only a phase position
     and exact snapshot/profile bindings. Every resume replays the prefix from
     sequence zero; cursor contents never authorize skipping earlier events.
 
@@ -1417,12 +1425,21 @@ def audit_event_ledger_stream(
         raise EventLedgerStreamAuditError(
             "event-ledger audit max_work_pages must be a positive integer"
         )
+    if (
+        type(max_items_per_invocation) is not int
+        or not 1 <= max_items_per_invocation <= MAX_AUDIT_ITEMS_PER_INVOCATION
+    ):
+        raise EventLedgerStreamAuditError(
+            "event-ledger audit max_items_per_invocation must be an integer in "
+            f"[1, {MAX_AUDIT_ITEMS_PER_INVOCATION}]"
+        )
 
     try:
         audit_profile = AuditProfile.for_event_ledger_stream(
             page_size=page_size,
             max_pages=max_pages,
             max_work_pages=max_work_pages,
+            max_items_per_invocation=max_items_per_invocation,
             scan_orphan_event_records=scan_orphan_event_records,
             scan_orphan_payload_chunks=scan_orphan_payload_chunks,
             scan_orphan_taxonomy_snapshots=scan_orphan_taxonomy_snapshots,
@@ -2607,6 +2624,17 @@ def audit_event_ledger_stream(
                 "catalogue taxonomy pointer does not match the final taxonomy event state"
             )
 
+    inventory_items_scanned = 0
+
+    def consume_inventory_item(phase: str) -> None:
+        nonlocal inventory_items_scanned
+        if inventory_items_scanned >= max_items_per_invocation:
+            raise EventLedgerStreamAuditError(
+                "event-ledger inventory item budget "
+                f"{max_items_per_invocation} exceeded during {phase}"
+            )
+        inventory_items_scanned += 1
+
     taxonomy_snapshot_file_count: int | None = None
     orphan_taxonomy_snapshot_count: int | None = None
     if scan_orphan_taxonomy_snapshots:
@@ -2625,6 +2653,7 @@ def audit_event_ledger_stream(
                     raise EventLedgerStreamAuditError(
                         "taxonomy path iterator returned a path outside its prefix"
                     )
+                consume_inventory_item("taxonomy snapshots")
                 taxonomy_snapshot_file_count += 1
                 if path in taxonomy_snapshot_paths:
                     matched_taxonomy_snapshot_count += 1
@@ -2675,6 +2704,7 @@ def audit_event_ledger_stream(
                     raise EventLedgerStreamAuditError(
                         "facet-assignment reference directory contains a non-sharded filename"
                     )
+                consume_inventory_item("facet-assignment references")
                 digest = "sha256:" + match.group(1) + match.group(2)
                 raw_reference = read_exact_file(commit_sha, reference_path)
                 if (
@@ -2737,6 +2767,7 @@ def audit_event_ledger_stream(
                 match = _EVENT_RECORD_FILENAME_RE.fullmatch(filename)
                 if match is None:
                     raise EventLedgerStreamAuditError("event-record directory contains a non-sharded digest filename")
+                consume_inventory_item("event records")
                 event_sha = "sha256:" + match.group(1) + match.group(2)
                 event_record_file_count += 1
                 if pair.event_digests.get(event_sha) is None:
@@ -2785,6 +2816,7 @@ def audit_event_ledger_stream(
                         raise EventLedgerStreamAuditError(
                             "payload chunk directory contains a non-content-addressed filename"
                         )
+                    consume_inventory_item("payload chunks")
                     digest = "sha256:" + filename[:-4]
                     payload_chunk_file_count += 1
                     chunk = read_exact_file(commit_sha, path)
@@ -2833,10 +2865,17 @@ def audit_event_ledger_stream(
                 audit_catalogue_object_files,
             )
 
+            def consume_catalogue_object_item(_phase: str) -> None:
+                try:
+                    consume_inventory_item("catalogue objects")
+                except EventLedgerStreamAuditError as exc:
+                    raise CatalogueObjectAuditError(str(exc)) from exc
+
             catalogue_object_summary = audit_catalogue_object_files(
                 port,
                 commit_sha,
                 page_size=page_size,
+                consume_inventory_item=consume_catalogue_object_item,
             )
         except CatalogueObjectAuditError as exc:
             raise EventLedgerStreamAuditError(
@@ -2884,6 +2923,7 @@ def audit_event_ledger_stream(
         verified_event_count=event_count,
         next_cursor=None,
         replayed_page_count=replayed_page_count,
+        inventory_items_scanned=inventory_items_scanned,
     )
 
 
