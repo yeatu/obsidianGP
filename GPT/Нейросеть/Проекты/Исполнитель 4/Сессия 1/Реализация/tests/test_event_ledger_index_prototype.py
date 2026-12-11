@@ -2940,25 +2940,43 @@ def test_streaming_event_audit_forged_later_cursor_position_cannot_skip_prefix()
     assert resumed.replayed_page_count == 4
 
 
-def test_streaming_event_audit_rejects_resume_when_replay_exceeds_work_budget() -> None:
+def test_streaming_event_audit_does_not_issue_unresumable_cursor_with_one_page_work_budget() -> None:
     port, _root = make_empty_atomic_ledger_port()
     for number in range(1, 4):
         append_synthetic_event(port, number)
-    partial = audit_event_ledger_stream(
-        port,
-        port.head,
-        page_size=1,
-        max_pages=1,
-        max_work_pages=1,
-    )
-    assert partial.complete is False
-    assert partial.next_cursor is not None
-    with pytest.raises(EventLedgerStreamAuditError, match="work budget"):
+
+    with pytest.raises(EventLedgerStreamAuditError, match="work budget cannot issue a cursor"):
         audit_event_ledger_stream(
             port,
             port.head,
             page_size=1,
-            resume_cursor=partial.next_cursor,
             max_pages=1,
             max_work_pages=1,
+        )
+
+
+def test_streaming_event_audit_does_not_issue_dead_end_cursor_after_resume_prefix_grows() -> None:
+    port, _root = make_empty_atomic_ledger_port()
+    for number in range(1, 4):
+        append_synthetic_event(port, number)
+
+    first = audit_event_ledger_stream(
+        port,
+        port.head,
+        page_size=1,
+        max_pages=1,
+        max_work_pages=2,
+    )
+    assert first.complete is False
+    assert first.verified_event_count == 1
+    assert first.next_cursor is not None
+
+    with pytest.raises(EventLedgerStreamAuditError, match="work budget cannot issue a cursor"):
+        audit_event_ledger_stream(
+            port,
+            port.head,
+            page_size=1,
+            resume_cursor=first.next_cursor,
+            max_pages=1,
+            max_work_pages=2,
         )
