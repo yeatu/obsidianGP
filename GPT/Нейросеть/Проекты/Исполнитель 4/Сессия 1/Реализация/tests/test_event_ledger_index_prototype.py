@@ -5851,11 +5851,11 @@ def test_chunked_interaction_transcript_stream_retains_only_one_incomplete_entry
 
     for offset in range(0, len(raw), 17):
         verifier.feed(raw[offset:offset + 17])
-        max_buffer_bytes = max(max_buffer_bytes, len(verifier._item_buffer))
+        max_buffer_bytes = max(max_buffer_bytes, len(verifier._buffer))
     verifier.finish()
 
     assert len(raw) > max_buffer_bytes * 20
-    assert not verifier._item_buffer
+    assert not verifier._buffer
 
 
 def test_chunked_interaction_transcript_stream_parses_fragmented_entry_once(monkeypatch) -> None:
