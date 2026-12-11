@@ -29,6 +29,16 @@ MAX_PENDING_TREE_NODES = 8_192
 # A canonical payload namespace has four ancestor trees, the chunks tree,
 # the sha256 directory and at most 256 two-hex shard trees.
 MAX_PAYLOAD_CHUNK_NAMESPACE_TREE_GETS = 262
+# The v3 descriptor directory has one additional ancestor before its sha256
+# directory, followed by the same fixed 256-way shard fan-out.
+MAX_PAYLOAD_LOCATION_DESCRIPTOR_TREE_GETS = 263
+MAX_PAYLOAD_INVENTORY_TREE_GETS = (
+    2 * MAX_PAYLOAD_CHUNK_NAMESPACE_TREE_GETS
+    + MAX_PAYLOAD_LOCATION_DESCRIPTOR_TREE_GETS
+)
+PAYLOAD_LOCATION_DESCRIPTOR_DIRECTORY = (
+    f"{MEMORY_ROOT}ledger/v3/payload-chunk-locations/sha256"
+)
 MAX_CACHEABLE_DIRECT_TREE_RESPONSE_BYTES = 512 * 1024
 MAX_CACHED_TREE_ENTRY_BYTES = 4 * 1024 * 1024
 _MAX_GET_ATTEMPTS = 3
@@ -107,6 +117,10 @@ class GitHubGitDataPort:
             str, tuple[tuple[dict[str, Any], ...], int]
         ] = OrderedDict()
         self._tree_entry_cache_bytes = 0
+
+    def new_payload_inventory_tree_get_budget(self) -> _TreeGetBudget:
+        """Create one budget shared by descriptor, interaction and artifact tree walks."""
+        return _TreeGetBudget(MAX_PAYLOAD_INVENTORY_TREE_GETS)
 
     def _request(
         self,
@@ -368,6 +382,8 @@ class GitHubGitDataPort:
         self,
         commit_sha: str,
         prefix: str = MEMORY_ROOT,
+        *,
+        tree_get_budget: _TreeGetBudget | None = None,
     ) -> Iterator[GitBlobEntry]:
         """Yield path and immutable blob identity below a safe exact-commit prefix.
 
@@ -396,11 +412,18 @@ class GitHubGitDataPort:
             and prefix_parts[2] in {"interactions", "artifacts"}
             and prefix_parts[3] == "chunks"
         )
-        tree_get_budget = (
-            _TreeGetBudget(MAX_PAYLOAD_CHUNK_NAMESPACE_TREE_GETS)
-            if is_payload_chunk_namespace
-            else None
+        is_payload_location_directory = (
+            normalized_prefix == PAYLOAD_LOCATION_DESCRIPTOR_DIRECTORY
         )
+        if tree_get_budget is None:
+            if is_payload_chunk_namespace:
+                tree_get_budget = _TreeGetBudget(
+                    MAX_PAYLOAD_CHUNK_NAMESPACE_TREE_GETS
+                )
+            elif is_payload_location_directory:
+                tree_get_budget = _TreeGetBudget(
+                    MAX_PAYLOAD_LOCATION_DESCRIPTOR_TREE_GETS
+                )
 
         def read_tree(tree_sha: str) -> list[dict[str, Any]]:
             return self._tree_entries(
