@@ -33,17 +33,27 @@ The path is deterministic. The writer must recompute it from the digest and reje
 
 The fourth EventLedger root remains keyed by the existing domain-separated namespace+digest key. Physical path sharding does not change logical identity, deduplication, or namespace separation.
 
-## Explicit manifest compatibility
+## Exact-path reuse and versioned location identity
 
-Do not silently reinterpret existing manifests or add optional fields to the strict v1 shape.
+The current fourth EventLedger root maps the domain-separated namespace+digest key to the digest itself. That proves membership, but it does not identify the one physical path at which an already indexed chunk was committed. A path-layout change must not make a later writer copy the same bytes to a second location or lose the ability to reuse the original path.
+
+Preserve the current four-root layout but introduce a versioned EventLedger root-descriptor contract for the sharded-path stage:
+
+- In the new descriptor version, the fourth root remains keyed by the same namespace+digest key, but its value becomes a canonical location descriptor containing the digest, path scheme and exact path.
+- Existing v2 root descriptors retain their current digest-only value semantics and remain read-only. Do not reinterpret them as location descriptors or mutate them in place.
+- The new writer uses the location descriptor as the authority for reuse. It reads the exact stored path at the pinned commit and verifies the digest before reuse.
+- A new, not-yet-indexed chunk is written to the sharded path and its location descriptor is committed atomically with the other roots.
+- A missing file at the indexed path, a descriptor whose path does not match its scheme/digest, or a second physical path for the same namespace+digest is an integrity failure.
+
+Manifest compatibility is explicit and per part:
 
 - Manifest v1 retains the current flat path rule and remains readable.
-- Manifest v2 has an explicit format/version marker and uses only the sharded path rule above.
-- A reader selects the path rule from the manifest version, then verifies that the computed path, namespace, chunk size, per-chunk SHA-256, aggregate size and aggregate SHA-256 all agree.
-- Unknown manifest versions and mixed path rules within one manifest fail closed.
-- The writer emits one manifest version per record. It must not write the same part under both schemes as an implicit migration.
+- Manifest v2 has an explicit format/version marker and each part carries a required path-scheme identifier plus its exact path.
+- The supported v2 part schemes initially are flat-sha256-v1 and sha256-prefix-2x2-v1. This permits a new record to reuse an older flat-path chunk while storing newly created chunks under the sharded scheme.
+- The reader validates each part path against its own declared scheme, namespace and digest, then verifies chunk size, per-chunk SHA-256, aggregate size and aggregate SHA-256.
+- Unknown manifest versions, unknown per-part schemes and non-canonical paths fail closed. Mixed known schemes are permitted only because each part explicitly declares its own scheme and the location index binds it to one exact path.
 
-This is a physical-layout version only. It does not change record IDs, event IDs, EventLedger v2 roots, catalogue roots, event ordering, or payload bytes.
+This is a physical-layout version only. It does not change record IDs, event IDs, catalogue roots, event ordering, or payload bytes. The EventLedger root descriptor version change is required specifically because the fourth-root value semantics are changing; there is no silent reinterpretation of existing v2 roots.
 
 ## Bounded enumeration and orphan reconciliation
 
@@ -66,8 +76,8 @@ The iterator walks the 256 first-level directories, their 256 second-level direc
 
 1. Validates each yielded path against the canonical digest-derived path and expected namespace.
 2. Reads the bytes at the pinned commit and verifies the declared size and SHA-256.
-3. Derives the namespace+digest index key and performs a bounded fourth-root point lookup.
-4. Counts indexed and unindexed files. After the stream ends, compares the physical file count with the fourth-root count. Missing indexed files and unindexed physical files both fail the audit.
+3. Derives the namespace+digest key and performs a bounded fourth-root point lookup. The returned location descriptor must name this exact path and scheme.
+4. Counts indexed and unindexed files. After the stream ends, compares the physical file count with the location-root count. A second physical path for one key fails because only the one descriptor path can match; missing indexed files and unindexed physical files also fail.
 5. Clears B+ node caches at bounded intervals, as the existing streaming audit does.
 
 The path layout bounds direct directory responses rather than imposing a cap on the total number of chunks in a namespace. Hash distribution is not treated as a proof: any individual directory that exceeds the configured direct-entry, response-byte or traversal-frontier bound fails closed. The auditor must not fall back to a global tree index.
@@ -77,8 +87,9 @@ The selected depth is a versioned capacity choice, not an assumption that hashin
 ## Append and recovery semantics
 
 - New v2 manifests and their chunk blobs are included in the same expected-head commit as the record object, event object, catalogue roots, EventLedger roots and HEAD descriptors.
-- Reused chunks are read and verified at the same exact pinned commit before reuse.
-- The chunk-reference index is updated atomically with the other EventLedger roots; repeated references do not inflate its count.
+- For a reused chunk, the versioned fourth-root location descriptor supplies the exact original path and scheme. The writer reads and verifies that exact path at the pinned commit; it does not guess a new path or copy the bytes into another layout.
+- For a new chunk, the writer selects the sharded scheme, writes the derived path, and stores the location descriptor in the same expected-head commit.
+- The chunk-reference/location index is updated atomically with the other EventLedger roots; repeated references do not inflate its count.
 - A stale expected head discards the complete draft plan. The caller reloads the new exact head and rebuilds the plan; no partial root or chunk publication is allowed.
 - No force push, branch-head fallback, or read from a moving branch ref is permitted during verification.
 
@@ -90,6 +101,9 @@ The selected depth is a versioned capacity choice, not an assumption that hashin
 - Manifest v1 flat-path compatibility and manifest v2 sharded-path compatibility at the same exact commit.
 - Reject unknown manifest versions and mixed path rules.
 - Verify identical digest reuse within one namespace and namespace separation across interactions / artifacts.
+- Verify a chunk first stored under flat-sha256-v1 is reused at that exact flat path by a later manifest v2, while newly introduced chunks in the same manifest use sha256-prefix-2x2-v1.
+- Reject a second physical copy of the same namespace+digest, even when both copies contain identical bytes.
+- Reject v2 digest-only root descriptors where location descriptors are required; preserve read-only v2 compatibility without silent conversion.
 - Detect missing referenced files, corrupt bytes, wrong filenames, unindexed orphan files and index entries with no physical file.
 - Exercise a shard just below, at, and above its configured enumeration bound; above-bound behavior must fail closed without building a global path index.
 - Verify exact-commit reads when the branch head advances after the audited snapshot is pinned.
