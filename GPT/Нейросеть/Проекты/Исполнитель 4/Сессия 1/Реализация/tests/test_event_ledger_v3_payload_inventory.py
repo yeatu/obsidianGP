@@ -234,6 +234,10 @@ def test_v3_inventory_rejects_an_unreferenced_descriptor_object():
     ):
         audit_event_ledger_v3_payload_locations(port, COMMIT_SHA, index)
 
+    # Descriptor-directory orphans are counted from their content-addressed
+    # path and SQLite membership; their blob bytes are never downloaded.
+    assert orphan.path not in port.blob_reads
+
 
 def test_v3_inventory_rejects_an_unindexed_orphan_chunk_file():
     port, index, _entries, _chunks, _root_bytes = _inventory_fixture()
