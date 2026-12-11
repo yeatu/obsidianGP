@@ -44,11 +44,22 @@ class BranchConflict(GitDataError):
 
 
 @dataclass(slots=True)
-class _TreeGetBudget:
-    """Count actual non-recursive Git tree GET attempts for one namespace walk."""
+class GitTreeRequestBudget:
+    """Share one cap across actual non-recursive Git tree GET attempts.
+
+    The counter is consumed inside the request/retry loop, so a failed attempt
+    counts even when it never returns a tree response. Blob GETs do not consume
+    this budget.
+    """
 
     limit: int
     used: int = 0
+
+    def __post_init__(self) -> None:
+        if type(self.limit) is not int or self.limit < 1:
+            raise ValueError("Git tree request budget limit must be a positive integer")
+        if type(self.used) is not int or not 0 <= self.used <= self.limit:
+            raise ValueError("Git tree request budget usage is invalid")
 
     def consume(self) -> None:
         if self.used >= self.limit:
@@ -57,6 +68,10 @@ class _TreeGetBudget:
                 f"{self.limit}-request non-recursive Git tree GET budget"
             )
         self.used += 1
+
+
+# Keep the historic private name as an alias for internal callers/tests.
+_TreeGetBudget = GitTreeRequestBudget
 
 
 @dataclass(frozen=True, slots=True)
@@ -368,12 +383,19 @@ class GitHubGitDataPort:
         self,
         commit_sha: str,
         prefix: str = MEMORY_ROOT,
+        *,
+        tree_get_budget: GitTreeRequestBudget | None = None,
     ) -> Iterator[GitBlobEntry]:
         """Yield path and immutable blob identity below a safe exact-commit prefix.
 
         Each result comes directly from the non-recursive Git tree entry that
         was read while walking this pinned commit. Call read_blob_entry(entry)
         to fetch and verify the blob without resolving the path again.
+
+        Pass one shared `tree_get_budget` to multiple prefix walks when their
+        aggregate Git Tree request/retry cost must remain under one ceiling.
+        Without an explicit budget, payload chunk and v3 location-descriptor
+        prefixes receive their own default per-walk budget.
         """
         if (
             not isinstance(prefix, str)
@@ -390,17 +412,30 @@ class GitHubGitDataPort:
 
         normalized_prefix = prefix.rstrip("/")
         prefix_parts = normalized_prefix.split("/")
+        if tree_get_budget is not None and not isinstance(tree_get_budget, GitTreeRequestBudget):
+            raise ValueError("tree_get_budget must be a GitTreeRequestBudget")
+
         is_payload_chunk_namespace = (
             len(prefix_parts) >= 4
             and prefix_parts[:2] == ["memory", "v1"]
             and prefix_parts[2] in {"interactions", "artifacts"}
             and prefix_parts[3] == "chunks"
         )
-        tree_get_budget = (
-            _TreeGetBudget(MAX_PAYLOAD_CHUNK_NAMESPACE_TREE_GETS)
-            if is_payload_chunk_namespace
-            else None
+        is_payload_location_descriptor_directory = (
+            len(prefix_parts) >= 6
+            and prefix_parts[:5] == [
+                "memory",
+                "v1",
+                "ledger",
+                "v3",
+                "payload-chunk-locations",
+            ]
+            and prefix_parts[5] == "sha256"
         )
+        if tree_get_budget is None and (
+            is_payload_chunk_namespace or is_payload_location_descriptor_directory
+        ):
+            tree_get_budget = GitTreeRequestBudget(MAX_PAYLOAD_CHUNK_NAMESPACE_TREE_GETS)
 
         def read_tree(tree_sha: str) -> list[dict[str, Any]]:
             return self._tree_entries(
