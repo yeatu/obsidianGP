@@ -141,7 +141,11 @@ def _rewrite_interaction(
 ) -> str:
     """Persist a mutated synthetic interaction with a matching logical identity."""
     record["interaction_id"] = logical_record_id(record, "interaction_id")
-    _rewrite_interaction(port, record)
+    raw = canonical_json_bytes(record)
+    object_digest = content_digest(raw)
+    object_path = f"{MEMORY_ROOT}objects/sha256/{object_digest.split(':', 1)[1]}.json"
+    port.snapshots[PINNED_COMMIT][object_path] = raw
+    _seed_catalogue(port, interaction_digests=[object_digest])
     return object_digest
 
 
@@ -318,11 +322,7 @@ def test_reader_rejects_chunked_transcript_with_nonempty_inline_entries() -> Non
     entries = _sample_entries()
     _object_digest, record, blobs = _seed_interaction(port, entries, version=2)
     record["entries"] = [{"entry_id": "inline-injection"}]
-    raw = canonical_json_bytes(record)
-    object_digest = content_digest(raw)
-    object_path = f"{MEMORY_ROOT}objects/sha256/{object_digest.split(':', 1)[1]}.json"
-    port.snapshots[PINNED_COMMIT][object_path] = raw
-    _seed_catalogue(port, interaction_digests=[object_digest])
+    _rewrite_interaction(port, record)
 
     with pytest.raises(MemoryReadError, match="inline entries"):
         MemoryReader(port).restore_session("session-reader-manifest", commit_sha=PINNED_COMMIT)
