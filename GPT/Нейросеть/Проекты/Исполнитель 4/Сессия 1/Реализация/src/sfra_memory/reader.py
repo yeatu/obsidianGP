@@ -1192,7 +1192,7 @@ class MemoryReader:
             if not isinstance(entries, list) or any(not isinstance(item, dict) for item in entries):
                 raise MemoryReadError("interaction record entries are invalid")
             return entries
-        if record.get("entries") != []:
+        if entries != []:
             raise MemoryReadError("chunked interaction also contains inline transcript entries")
         if not isinstance(manifest, Mapping):
             raise MemoryReadError("interaction transcript manifest is invalid")
