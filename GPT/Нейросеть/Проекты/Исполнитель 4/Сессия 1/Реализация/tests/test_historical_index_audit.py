@@ -667,6 +667,7 @@ def test_historical_audit_normalizes_tree_budget_exhaustion_during_root_anchor_r
     assert len(anchor_reads) == 2
     assert anchor_reads[0] == CATALOGUE_V2_PATH
 
+
 def test_historical_audit_rejects_tree_get_limit_above_contract_before_reads() -> None:
     port = populated_fixture()
 
