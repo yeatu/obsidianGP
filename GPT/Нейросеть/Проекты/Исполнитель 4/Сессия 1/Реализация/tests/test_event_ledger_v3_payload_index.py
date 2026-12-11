@@ -190,6 +190,33 @@ def test_v3_index_resolves_mixed_flat_and_sharded_location_objects() -> None:
     assert all(commit == COMMIT_SHA for commit, _path in port.calls)
 
 
+
+
+def test_v3_empty_payload_index_opens_at_the_exact_commit() -> None:
+    port, root_bytes, _refs = make_v3_snapshot([])
+    index = EventLedgerPayloadChunkIndex.from_root_descriptor(port, COMMIT_SHA, root_bytes)
+
+    assert index.schema_version == 3
+    assert index._payload_chunks.root.count == 0
+    assert index.resolve("interactions", "sha256:" + "a" * 64) is None
+    assert port.calls
+    assert all(commit == COMMIT_SHA for commit, _path in port.calls)
+
+
+def test_v3_root_rejects_event_index_reference_count_mismatch() -> None:
+    namespace = "interactions"
+    digest = "sha256:" + "6" * 64
+    port, root_bytes, _refs = make_v3_snapshot([(namespace, digest, FLAT_SHA256_V1)])
+    root = json.loads(root_bytes)
+    root["event_id_index_root"]["count"] += 1
+
+    with pytest.raises(EventLedgerPayloadIndexError, match="event-index root is malformed"):
+        EventLedgerPayloadChunkIndex.from_root_descriptor(
+            port,
+            COMMIT_SHA,
+            canonical_json_bytes(root),
+        )
+
 def test_v3_missing_key_returns_none() -> None:
     entries = [("interactions", "sha256:" + "a" * 64, SHA256_PREFIX_2_V1)]
     port, root_bytes, _refs = make_v3_snapshot(entries)
