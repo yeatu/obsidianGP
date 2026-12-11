@@ -12,7 +12,11 @@ from typing import Any, Mapping, Protocol
 from jsonschema import Draft202012Validator, FormatChecker, SchemaError, ValidationError
 
 from .canonical import canonical_json_bytes, content_digest, logical_record_id
-from .catalogue_index import CatalogueIndexError, CatalogueIndexPair, INDEX_NODE_PATH_PREFIX
+from .catalogue_index import (
+    CatalogueIndexError,
+    CatalogueIndexPair,
+    catalogue_index_node_path,
+)
 from .event_ledger import (
     EVENT_LEDGER_HEAD_PATH,
     EventIdempotencyConflict as EventLedgerIdempotencyConflict,
@@ -1941,7 +1945,7 @@ class MemoryStore:
             if index_changed:
                 updates[new_root_path] = new_root_bytes
                 for node_digest, node_bytes in index_pair.created_nodes.items():
-                    node_path = INDEX_NODE_PATH_PREFIX + node_digest.split(":")[1] + ".json"
+                    node_path = catalogue_index_node_path(node_digest, sharded=True)
                     existing_node = read_exact(head, node_path)
                     if existing_node is not None and existing_node != node_bytes:
                         raise MemoryStoreError("content-addressed index node path collision")
