@@ -517,6 +517,10 @@ def test_public_v3_audit_charges_head_and_root_bootstrap_reads_to_one_shared_bud
         ) -> bytes | None:
             observed.append((id(tree_get_budget), path))
             budget_objects.append(tree_get_budget)
+            # The fake snapshot port does not issue a network request itself.
+            # Charge one synthetic exact-path Tree GET like the production port
+            # does before entering its upstream request path.
+            tree_get_budget.consume()
             return original_read(
                 commit_sha,
                 path,
