@@ -4036,38 +4036,25 @@ def audit_event_ledger_stream(
             audit_event_ledger_v3_payload_locations,
         )
 
-        # A complete V3 terminal audit must charge every manifest part replayed
-        # from the EventLedger, every location descriptor and every physical
-        # chunk path. Phase cursors replay the full event history and saved
-        # inventory prefix on each invocation, so a profile that cannot cover
-        # M + 2R items can never finish and must fail before issuing a cursor or
-        # starting either physical directory walk.
-        reference_count = payload_index._payload_chunks.root.count
-        minimum_complete_inventory_items = (
-            inventory_items_scanned + 2 * reference_count
-        )
-        if minimum_complete_inventory_items > max_items_per_invocation:
-            raise EventLedgerStreamAuditError(
-                "v3 payload inventory cannot complete under the shared item budget: "
-                f"{payload_chunks_verified} manifest part(s) were verified during "
-                f"EventLedger replay, {reference_count} descriptor file(s) and "
-                f"{reference_count} physical chunk file(s) are required by the exact "
-                f"payload map, for at least {minimum_complete_inventory_items} item(s) "
-                f"against a {max_items_per_invocation}-item invocation ceiling"
-            )
-
+        # Event replay has already charged every manifest part to this
+        # invocation's shared inventory budget. A complete V3 terminal audit
+        # must additionally enumerate one descriptor and one physical chunk
+        # for every exact-pinned map reference. A phase cursor does not reduce
+        # this work: each continuation replays the full event history and the
+        # saved terminal prefix, so the complete lower bound is M + 2R.
         reference_count = payload_index.location_reference_count
         if type(reference_count) is not int or reference_count < 0:
             raise EventLedgerStreamAuditError(
                 "v3 payload location map reference count is invalid"
             )
-        required_inventory_items = inventory_items_scanned + (2 * reference_count)
-        if required_inventory_items > max_items_per_invocation:
+        minimum_complete_items = inventory_items_scanned + (2 * reference_count)
+        if minimum_complete_items > max_items_per_invocation:
             raise EventLedgerStreamAuditError(
-                "v3 payload inventory cannot complete under the shared invocation item budget: "
-                f"{inventory_items_scanned} replayed event manifest part(s) plus "
+                "v3 payload inventory cannot complete under the shared item budget: "
+                f"{inventory_items_scanned} manifest part(s) were verified during replay, "
                 f"{reference_count} descriptor file(s) and {reference_count} physical chunk file(s) "
-                f"require {required_inventory_items} items, limit is {max_items_per_invocation}"
+                f"require at least {minimum_complete_items} items, but the selected profile has a "
+                f"{max_items_per_invocation}-item invocation ceiling"
             )
 
         try:
@@ -4075,10 +4062,7 @@ def audit_event_ledger_stream(
                 port,
                 commit_sha,
                 payload_index,
-                max_map_references=min(
-                    MAX_EVENT_LEDGER_V3_PAYLOAD_MAP_REFERENCES,
-                    max_items_per_invocation // 3,
-                ),
+                max_map_references=MAX_EVENT_LEDGER_V3_PAYLOAD_MAP_REFERENCES,
                 tree_get_budget=payload_tree_get_budget,
                 namespace_tree_get_budgets=payload_namespace_tree_get_budgets,
                 descriptor_tree_get_budget=payload_descriptor_tree_get_budget,
