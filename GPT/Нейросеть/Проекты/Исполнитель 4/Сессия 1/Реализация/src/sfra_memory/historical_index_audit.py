@@ -36,6 +36,11 @@ from .event_ledger import (
     EventLedgerIndexPair,
     event_ledger_root_path,
 )
+from .event_ledger_payload_contract import parse_payload_chunk_root_value_contract
+from .event_ledger_v3_writer_index import (
+    EventLedgerV3IndexWriter,
+    EventLedgerV3WriterError,
+)
 from .facet_assignment_lineage import (
     FACET_ASSIGNMENT_LINEAGE_HEAD_PATH,
     FACET_ASSIGNMENT_LINEAGE_NODE_PATH_PREFIX,
@@ -406,7 +411,35 @@ def _event_ledger_trees(
     commit_sha: str,
     root_bytes: bytes,
 ) -> tuple[list[PersistentBPlusTree], int]:
-    pair = EventLedgerIndexPair.from_root_descriptor(port, commit_sha, root_bytes)
+    """Open v2 or v3 EventLedger roots and expose all four persisted B+ trees."""
+    try:
+        contract = parse_payload_chunk_root_value_contract(root_bytes)
+        if contract.schema_version == 2:
+            pair = EventLedgerIndexPair.from_root_descriptor(
+                port,
+                commit_sha,
+                root_bytes,
+            )
+        elif contract.schema_version == 3:
+            # The v3 writer adapter validates the location-reference value
+            # contract, then opens the same four immutable B+ roots and node
+            # encoding through a temporary v2-shaped view.
+            writer = EventLedgerV3IndexWriter.from_root_descriptor(
+                port,
+                commit_sha,
+                root_bytes,
+            )
+            pair = writer._pair
+        else:
+            raise HistoricalIndexAuditError(
+                "retained EventLedger root uses an unsupported schema version"
+            )
+    except HistoricalIndexAuditError:
+        raise
+    except (EventLedgerIndexError, EventLedgerV3WriterError, ValueError) as exc:
+        raise HistoricalIndexAuditError(
+            f"retained EventLedger v2/v3 root descriptor is invalid: {exc}"
+        ) from None
     return [pair.ordered, pair.event_ids, pair.event_digests, pair.payload_chunks], pair.event_count
 
 

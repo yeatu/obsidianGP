@@ -14,7 +14,14 @@ from sfra_memory.event_ledger import (
     build_event_ledger_indexes,
     event_id_key,
     event_ledger_root_path,
+    event_record_path,
 )
+from sfra_memory.event_ledger_v3_writer_index import (
+    EventLedgerV3IndexWriter,
+    PayloadChunkLocationRef,
+)
+from sfra_memory.payload_chunk_location_objects import build_payload_chunk_location_object
+from sfra_memory.payload_chunks import SHA256_PREFIX_2_V1
 from sfra_memory.facet_assignment_lineage import (
     FACET_ASSIGNMENT_LINEAGE_HEAD_PATH,
     FACET_ASSIGNMENT_LINEAGE_NODE_PATH_PREFIX,
@@ -124,6 +131,60 @@ def event_ledger_root_node_path(digest: str) -> str:
     return EVENT_LEDGER_NODE_PATH_PREFIX + hex_digest[:2] + "/" + hex_digest[2:] + ".json"
 
 
+def add_v3_event_ledger_root(files: dict[str, bytes]) -> str:
+    """Add a canonical v3 EventLedger, including a non-empty location-reference root."""
+    port = FixturePort(files)
+    writer = EventLedgerV3IndexWriter.empty_for_commit(port, PINNED_COMMIT)
+    chunk = b"synthetic historical v3 payload chunk"
+    chunk_sha256 = content_digest(chunk)
+    location = build_payload_chunk_location_object(
+        "interactions",
+        chunk_sha256,
+        SHA256_PREFIX_2_V1,
+    )
+    files[location.path] = location.raw
+    files[location.location.path] = chunk
+
+    event_id = "historical-v3-event"
+    event_raw = canonical_json_bytes({
+        "event_id": event_id,
+        "format": "sfra.memory.event.v1",
+        "previous_event_sha256": None,
+        "schema_version": 1,
+        "sequence": 1,
+    })
+    event_sha256 = content_digest(event_raw)
+    files[event_record_path(event_sha256)] = event_raw
+    writer.append_event(
+        event_id,
+        event_sha256,
+        chunk_locations=[
+            PayloadChunkLocationRef(
+                namespace="interactions",
+                chunk_sha256=chunk_sha256,
+                location_descriptor_sha256=location.sha256,
+            )
+        ],
+    )
+    files.update(writer.pending_updates())
+    root_bytes = writer.root_descriptor()
+    root_sha256 = content_digest(root_bytes)
+    root_path = event_ledger_root_path(root_sha256)
+    files[root_path] = root_bytes
+    files[EVENT_LEDGER_HEAD_PATH] = canonical_json_bytes({
+        "format": "sfra.memory.event-ledger-head.v2",
+        "schema_version": 2,
+        "sequence": 1,
+        "event_count": 1,
+        "event_id_key": event_id_key(event_id),
+        "event_sha256": event_sha256,
+        "previous_event_sha256": None,
+        "root_path": root_path,
+        "root_sha256": root_sha256,
+    })
+    return root_sha256
+
+
 def add_lineage_root(
     files: dict[str, bytes],
     event_root_sha: str,
@@ -153,15 +214,26 @@ def add_lineage_root(
     files[facet_assignment_lineage_root_path(root_sha)] = root_bytes
 
 
-def populated_fixture(events: list[tuple[str, str]] | None = None) -> FixturePort:
+def populated_fixture(
+    events: list[tuple[str, str]] | None = None,
+    *,
+    use_v3_event_ledger: bool = False,
+) -> FixturePort:
     events = [] if events is None else events
     files: dict[str, bytes] = {}
     indexes = {
         family: add_catalogue_history(files, family)
         for family in CATALOGUE_FAMILIES
     }
-    event_root_sha = add_event_ledger_root(files, events)
-    add_lineage_root(files, event_root_sha, event_count=len(events))
+    if use_v3_event_ledger:
+        if events:
+            raise ValueError("v3 historical fixture owns its single synthetic event")
+        event_root_sha = add_v3_event_ledger_root(files)
+        event_count = 1
+    else:
+        event_root_sha = add_event_ledger_root(files, events)
+        event_count = len(events)
+    add_lineage_root(files, event_root_sha, event_count=event_count)
     files[f"{MEMORY_ROOT}catalogue/current.json"] = canonical_json_bytes({
         "format": "sfra.memory.catalogue.v2",
         "schema_version": 2,
@@ -202,6 +274,31 @@ def test_historical_audit_reaches_every_retained_path_copy_root_without_false_or
     assert dict(report.namespace_node_counts)["facet_lineage"] >= 1
     assert port.reads
     assert {sha for sha, _path in port.reads} == {PINNED_COMMIT}
+
+
+def test_historical_audit_reaches_v3_location_reference_fourth_root() -> None:
+    port = populated_fixture(use_v3_event_ledger=True)
+    head = __import__("json").loads(port.files[EVENT_LEDGER_HEAD_PATH])
+    root = __import__("json").loads(port.files[head["root_path"]])
+    assert root["format"] == "sfra.memory.event-ledger-index.v3"
+    assert root["schema_version"] == 3
+    assert root["payload_chunk_count"] == 1
+
+    # The fourth root is non-empty and its physical B+ node must be marked
+    # reachable, not reported as an orphan alongside the other three roots.
+    location_root_digest = root["payload_chunk_root"]["sha256"]
+    assert event_ledger_root_node_path(location_root_digest) in port.files
+
+    report = audit_historical_index_nodes(port, PINNED_COMMIT)
+
+    assert report.event_ledger_root_descriptor_count == 1
+    event_nodes = [
+        path for path in port.files
+        if path.startswith(EVENT_LEDGER_NODE_PATH_PREFIX)
+    ]
+    assert dict(report.namespace_node_counts)["event_ledger"] == len(event_nodes)
+    assert report.node_file_count == report.reachable_node_count
+    assert report.orphan_node_count == 0
 
 
 def test_historical_audit_rejects_a_node_file_not_reachable_from_any_retained_root():

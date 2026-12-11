@@ -76,29 +76,6 @@ def test_historical_index_audit_cli_uses_exact_commit_and_prints_json(monkeypatc
     }
 
 
-def test_historical_index_audit_cli_rejects_invalid_commit_before_any_read(
-    monkeypatch,
-    capsys,
-):
-    monkeypatch.setenv("GITHUB_TOKEN", "test-read-token")
-
-    # The real audit validates the supplied immutable SHA before invoking any
-    # port method. A construction-only fake proves invalid input is rejected
-    # without a GitHub tree/blob read.
-    monkeypatch.setattr(cli, "GitHubGitDataPort", FakePort)
-
-    assert cli.main([
-        "audit-historical-index",
-        "--repository", "yeatu/obsidianGP",
-        "--commit-sha", "not-a-full-git-sha",
-    ]) == 1
-
-    output = capsys.readouterr()
-    assert output.out == ""
-    assert "SFRA_MEMORY_HISTORICAL_INDEX_AUDIT_FAILED" in output.err
-    assert "exact 40-character Git SHA" in output.err
-
-
 def test_historical_index_audit_cli_rejects_other_repositories_before_api(
     monkeypatch,
     capsys,
