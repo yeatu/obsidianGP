@@ -195,7 +195,10 @@ def _build_public_v3_snapshot(chunk_count: int) -> tuple[str, dict[str, bytes]]:
                 "entry_id": f"resource-turn-{event_number:06d}-{part_number:06d}",
                 "content": (
                     f"synthetic resource-envelope event {event_number:06d} "
-                    f"fragment {part_number:06d} " + ("x" * 48)
+                    f"fragment {part_number:06d} "
+                    + hashlib.sha256(
+                        f"resource-chunk-{event_number:06d}-{part_number:06d}".encode("ascii")
+                    ).hexdigest() * 2
                 ),
             }
             for part_number in range(parts_per_event)
