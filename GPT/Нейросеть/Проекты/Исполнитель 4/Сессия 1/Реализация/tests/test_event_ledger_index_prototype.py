@@ -5842,3 +5842,75 @@ def test_assignment_reference_terminal_cursor_reserves_full_next_batch_after_man
             max_phase_items_per_invocation=1,
         )
 
+
+
+def test_chunked_interaction_transcript_stream_accepts_arbitrary_utf8_boundaries() -> None:
+    entries = [
+        {"content": "Привет, мир", "entry_id": "entry-1"},
+        {"entry_id": "entry-2", "content": "emoji: 🙂"},
+    ]
+    raw = canonical_json_bytes(entries)
+    verifier = event_ledger_module._CanonicalJsonObjectArrayStream()
+
+    for byte in raw:
+        verifier.feed(bytes([byte]))
+    verifier.finish()
+
+
+def test_chunked_interaction_transcript_stream_accepts_empty_array() -> None:
+    verifier = event_ledger_module._CanonicalJsonObjectArrayStream()
+    verifier.feed(b"[")
+    verifier.feed(b"]")
+    verifier.finish()
+
+
+def test_chunked_interaction_transcript_stream_retains_only_one_incomplete_entry() -> None:
+    entries = [
+        {
+            "content": f"transcript fragment {index:05d}",
+            "entry_id": f"entry-{index:05d}",
+        }
+        for index in range(300)
+    ]
+    raw = canonical_json_bytes(entries)
+    verifier = event_ledger_module._CanonicalJsonObjectArrayStream()
+    max_buffer_chars = 0
+
+    for offset in range(0, len(raw), 17):
+        verifier.feed(raw[offset:offset + 17])
+        max_buffer_chars = max(max_buffer_chars, len(verifier._buffer))
+    verifier.finish()
+
+    assert len(raw) > max_buffer_chars * 20
+    assert verifier._buffer == ""
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        b'[{"b":1,"a":2}]',
+        b'[{"a": 1}]',
+        b'[1]',
+        b'[{"a":1},]',
+        b'[{"a":1,"a":1}]',
+        b'[{"a":NaN}]',
+        b'[{"a":1}] trailing',
+        b'[{"a":1}',
+        b'[{"a":"unterminated}]',
+        b'[{"content":"\\ud800"}]',
+    ],
+)
+def test_chunked_interaction_transcript_stream_rejects_noncanonical_json(raw: bytes) -> None:
+    verifier = event_ledger_module._CanonicalJsonObjectArrayStream()
+    with pytest.raises(EventLedgerStreamAuditError):
+        for offset in range(0, len(raw), 3):
+            verifier.feed(raw[offset:offset + 3])
+        verifier.finish()
+
+
+def test_chunked_interaction_transcript_stream_rejects_invalid_utf8() -> None:
+    verifier = event_ledger_module._CanonicalJsonObjectArrayStream()
+    raw = b'[{"content":"' + bytes([0xFF]) + b'"}]'
+    with pytest.raises(EventLedgerStreamAuditError):
+        verifier.feed(raw)
+        verifier.finish()
