@@ -4605,6 +4605,10 @@ def test_network_terminal_inventory_rejects_path_only_adapter_before_reads(
     else:
         port = make_valid_candidate_taxonomy_history()
 
+    # Resolve the synthetic port's exact commit before clearing observations;
+    # reading port.head itself goes through the fixture's exact-path reader.
+    exact_commit = port.head
+
     iterator_calls: list[str] = []
 
     def budgeted_read_must_not_start(
@@ -4634,7 +4638,7 @@ def test_network_terminal_inventory_rejects_path_only_adapter_before_reads(
     ):
         audit_event_ledger_stream(
             port,
-            port.head,
+            exact_commit,
             **{inventory_flag: True},
         )
 
