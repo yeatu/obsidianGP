@@ -4088,7 +4088,7 @@ def test_phase_inventory_cursor_is_restricted_to_its_current_runtime_slice() -> 
     port, _root = make_empty_atomic_ledger_port()
     with pytest.raises(
         EventLedgerStreamAuditError,
-        match="currently supports only the orphan_event_records terminal phase",
+        match="exactly one terminal phase",
     ):
         audit_event_ledger_stream(
             port,
@@ -4746,7 +4746,7 @@ def test_taxonomy_terminal_cursor_reserves_full_next_batch_after_manifest_replay
         audit_event_ledger_stream(
             port,
             port.head,
-            page_size=10,
+            page_size=5,
             scan_orphan_taxonomy_snapshots=True,
             max_pages=1,
             max_work_pages=1,
@@ -4761,6 +4761,17 @@ def test_assignment_reference_terminal_cursor_reserves_full_next_batch_after_man
         port.read_file(port.head, "memory/v1/catalogue/current.json")
     )
     taxonomy_digest = catalogue["taxonomy"]["sha256"]
+    for number in (101, 102):
+        record, chunk_path, chunk_bytes = interaction_chunk_record(number)
+        append_synthetic_payload_event(
+            port,
+            number=number,
+            record_kind="interaction_record",
+            payload_record=record,
+            chunk_path=chunk_path,
+            chunk_bytes=chunk_bytes,
+        )
+
     proposal_time = "2026-12-10T11:00:00Z"
     proposal = make_candidate_assignment_record(
         taxonomy_digest,
@@ -4795,17 +4806,6 @@ def test_assignment_reference_terminal_cursor_reserves_full_next_batch_after_man
         actor_id="owner",
         created_at=review_time,
     )
-    for number in (101, 102):
-        record, chunk_path, chunk_bytes = interaction_chunk_record(number)
-        append_synthetic_payload_event(
-            port,
-            number=number,
-            record_kind="interaction_record",
-            payload_record=record,
-            chunk_path=chunk_path,
-            chunk_bytes=chunk_bytes,
-        )
-
     # Two manifest parts plus one processed assignment reference consume the
     # complete aggregate budget. A second reference exists, so the one-item
     # phase cap must not issue a cursor that has no replay headroom.
@@ -4816,10 +4816,10 @@ def test_assignment_reference_terminal_cursor_reserves_full_next_batch_after_man
         audit_event_ledger_stream(
             port,
             port.head,
-            page_size=10,
+            page_size=3,
             scan_orphan_facet_assignment_references=True,
-            max_pages=1,
-            max_work_pages=1,
+            max_pages=2,
+            max_work_pages=2,
             max_items_per_invocation=3,
             max_phase_items_per_invocation=1,
         )
