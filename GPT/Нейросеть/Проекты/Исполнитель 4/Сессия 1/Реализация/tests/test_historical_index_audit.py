@@ -242,3 +242,50 @@ def test_historical_audit_checks_current_catalogue_root_anchors():
 def test_historical_audit_rejects_invalid_resource_bounds(limits):
     with pytest.raises(HistoricalIndexAuditError, match="configured bound"):
         audit_historical_index_nodes(populated_fixture(), PINNED_COMMIT, **limits)
+
+
+def test_historical_audit_uses_real_gitdata_blob_entries_without_global_tree_index(monkeypatch) -> None:
+    # Reuse the repository's fake GitHub Git-Data transport, but run the actual
+    # GitHubGitDataPort adapter and its HMAC-bound exact-commit blob entries.
+    from test_github_gitdata_integration import FakeGitHubApi, make_port
+
+    fixture = populated_fixture()
+    fake = FakeGitHubApi()
+    port = make_port(monkeypatch, fake)
+    initial_head = port.branch_head()
+    exact_commit = port.commit_files(
+        fixture.files,
+        expected_head=initial_head,
+        message="Synthetic historical B+ root and node inventory",
+    )
+    assert fake.branch_head == exact_commit
+
+    # The whole-commit path dictionary is forbidden throughout the audit.
+    port._tree_cache.clear()
+    monkeypatch.setattr(
+        port,
+        "_tree_index",
+        lambda _sha: pytest.fail("historical B+ audit must use exact Git blob entries"),
+    )
+
+    report = audit_historical_index_nodes(port, exact_commit)
+
+    assert report.commit_sha == exact_commit
+    assert report.orphan_node_count == 0
+    assert report.node_file_count == report.reachable_node_count
+    assert port._tree_cache == {}
+
+    tree_calls = [
+        call for call in fake.calls
+        if call[0] == "GET" and "/git/trees/" in call[1]
+    ]
+    blob_calls = [
+        call for call in fake.calls
+        if call[0] == "GET" and "/git/blobs/" in call[1]
+    ]
+    assert tree_calls
+    assert all(query != "recursive=1" for _method, _route, query, *_rest in tree_calls)
+    assert len(tree_calls) <= 128
+    # Physical nodes and retained root descriptors are each read once by the
+    # adapter's direct blob-entry path; a few exact HEAD pointer reads follow.
+    assert len(blob_calls) >= report.node_file_count + report.root_descriptor_count
