@@ -1399,20 +1399,28 @@ def test_public_v3_payload_inventory_exact_batch_boundary_completes_without_extr
     assert counters["location_descriptor_file_count"] + counters["payload_chunk_file_count"] == exact_inventory_size
 
 
-def test_public_v3_payload_inventory_accounts_for_reused_manifest_parts_before_cursor():
+def test_public_v3_manifest_part_reference_ceiling_fails_before_terminal_walk(monkeypatch):
+    import sfra_memory.event_ledger as event_ledger_module
     from sfra_memory.event_ledger import EventLedgerStreamAuditError, audit_event_ledger_stream
     from sfra_memory.store import MemoryStore
     from test_store_v3 import _append_args
 
     port, record, chunks, first_append = _append_public_v3_chunked_interaction()
-    assert len(chunks) == 2
-    # Reuse the same immutable chunks from a second EventRecord. Manifest work
-    # is M=4 occurrences, while the deduplicated v3 map still has R=2 keys.
     second_append = MemoryStore(port).append_record_v3(
-        **_append_args("auditor-public-v3-reused-payload", record, chunks)
+        **_append_args("auditor-public-v3-manifest-part-limit", record, chunks)
     )
-    exact_commit = second_append.commit_sha
+    assert first_append.sequence == 1
+    assert second_append.sequence == 2
+    assert len(chunks) == 2
 
+    # Two events reuse the same two immutable chunks: M=4 manifest-part
+    # occurrences but R=2 unique map keys. Lower only the explicit M ceiling
+    # to three so the fourth occurrence is the first unsupported reference.
+    monkeypatch.setattr(
+        event_ledger_module,
+        "MAX_EVENT_LEDGER_V3_MANIFEST_PART_REFERENCES",
+        3,
+    )
     directory_walks: list[str] = []
     original_iterator = port.iter_file_entries
 
@@ -1426,62 +1434,26 @@ def test_public_v3_payload_inventory_accounts_for_reused_manifest_parts_before_c
 
     port.iter_file_entries = track_directory_walk
     port.blob_reads.clear()
-    common = {
-        "page_size": 1,
-        "scan_orphan_payload_chunks": True,
-        "max_pages": 1,
-        "max_work_pages": 1,
-        "max_phase_items_per_invocation": 1,
-    }
 
-    # M + 2R = 4 + 2*2 = 8. One item below that bound must fail before
-    # issuing an unusable cursor or beginning either physical directory walk.
     with pytest.raises(
         EventLedgerStreamAuditError,
-        match=r"4 manifest part.*2 descriptor.*2 physical chunk.*8 items.*7-item",
+        match="v3 payload manifest part count exceeds its configured bound of 3",
     ):
         audit_event_ledger_stream(
             port,
-            exact_commit,
-            **common,
-            max_items_per_invocation=7,
+            second_append.commit_sha,
+            page_size=1,
+            scan_orphan_payload_chunks=True,
+            max_pages=1,
+            max_work_pages=1,
+            max_items_per_invocation=8,
+            max_phase_items_per_invocation=1,
         )
+
     assert directory_walks == []
     assert port.blob_reads == []
 
-    report = audit_event_ledger_stream(
-        port,
-        exact_commit,
-        **common,
-        max_items_per_invocation=8,
-    )
-    resumes = 0
-    while not report.complete:
-        assert report.next_cursor is not None
-        report = audit_event_ledger_stream(
-            port,
-            exact_commit,
-            phase_resume_cursor=report.next_cursor,
-            **common,
-            max_items_per_invocation=8,
-        )
-        resumes += 1
-        assert resumes <= 4
 
-    assert resumes == 3
-    assert report.next_cursor is None
-    assert report.payload_chunks_verified == 4
-    assert report.payload_chunk_file_count == 2
-    assert report.orphan_payload_chunk_file_count == 0
-    counters = report.audit_report["phase_counters"]["orphan_payload_chunks"]
-    assert counters["location_reference_count"] == 2
-    assert counters["location_descriptor_file_count"] == 2
-    assert counters["payload_chunk_file_count"] == 2
-    assert report.inventory_items_scanned == 8
-    assert set(chunks) <= set(port.blob_reads)
-    assert directory_walks
-
-    
 def test_public_v3_payload_resume_fails_closed_on_orphan_in_unscanned_suffix():
     from sfra_memory.event_ledger import audit_event_ledger_stream
 
