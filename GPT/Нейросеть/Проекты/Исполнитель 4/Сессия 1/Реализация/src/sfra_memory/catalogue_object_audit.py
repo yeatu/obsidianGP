@@ -24,7 +24,7 @@ from .catalogue_index import (
     MAX_PAGE_ENTRIES,
     SHA256_REF_RE,
 )
-from .github_gitdata import MAX_BLOB_BYTES, MEMORY_BRANCH, MEMORY_ROOT
+from .github_gitdata import GitTreeRequestBudget, MAX_BLOB_BYTES, MEMORY_BRANCH, MEMORY_ROOT
 
 
 CATALOGUE_V2_PATH = f"{MEMORY_ROOT}catalogue/current.json"
@@ -47,6 +47,14 @@ class CatalogueObjectAuditError(RuntimeError):
     """The candidate catalogue and its exact-commit object directory disagree."""
 
 
+class _CatalogueObjectAuditPartial(Exception):
+    """Internal signal that one bounded replay batch has been verified."""
+
+    def __init__(self, next_phase_position: int) -> None:
+        super().__init__("catalogue object inventory batch completed")
+        self.next_phase_position = next_phase_position
+
+
 class CatalogueObjectAuditPort(Protocol):
     def read_file(self, commit_sha: str, path: str) -> bytes | None: ...
 
@@ -61,9 +69,28 @@ class CatalogueObjectAuditResult:
     family_counts: tuple[tuple[str, int], ...]
     object_file_count: int
     object_total_bytes: int
+    complete: bool = True
+    next_phase_position: int | None = None
 
 
-def _read_exact(port: CatalogueObjectAuditPort, commit_sha: str, path: str) -> bytes | None:
+def _read_exact(
+    port: CatalogueObjectAuditPort,
+    commit_sha: str,
+    path: str,
+    *,
+    tree_get_budget: GitTreeRequestBudget | None = None,
+) -> bytes | None:
+    if tree_get_budget is not None:
+        bounded_reader = getattr(port, "read_file_streaming_with_budget", None)
+        if not callable(bounded_reader):
+            raise CatalogueObjectAuditError(
+                "bounded catalogue object audit requires read_file_streaming_with_budget()"
+            )
+        return bounded_reader(
+            commit_sha,
+            path,
+            tree_get_budget=tree_get_budget,
+        )
     reader = getattr(port, "read_file_streaming", None)
     if not callable(reader):
         reader = port.read_file
@@ -129,6 +156,9 @@ def _iter_object_file_contents(
     commit_sha: str,
     *,
     consume_inventory_item: Callable[[str], None] | None = None,
+    phase_position: int = 0,
+    max_phase_items_per_invocation: int | None = None,
+    tree_get_budget: GitTreeRequestBudget | None = None,
 ):
     """Yield exact-commit object paths and bytes without re-resolving streamed blob paths.
 
@@ -144,8 +174,27 @@ def _iter_object_file_contents(
             "object audit adapter exposes an incomplete blob-entry streaming interface"
         )
 
+    phase_item_position = 0
+
+    def preflight_next_item() -> None:
+        if (
+            max_phase_items_per_invocation is not None
+            and phase_item_position >= phase_position + max_phase_items_per_invocation
+        ):
+            # The iterator has yielded a real suffix entry. Do not charge or
+            # hydrate it; the next invocation must replay the saved prefix.
+            raise _CatalogueObjectAuditPartial(phase_item_position)
+
     if has_iterator:
-        for entry in entry_iterator(commit_sha, OBJECT_DIRECTORY_PREFIX):
+        if tree_get_budget is None:
+            entries = entry_iterator(commit_sha, OBJECT_DIRECTORY_PREFIX)
+        else:
+            entries = entry_iterator(
+                commit_sha,
+                OBJECT_DIRECTORY_PREFIX,
+                tree_get_budget=tree_get_budget,
+            )
+        for entry in entries:
             entry_commit = getattr(entry, "commit_sha", None)
             object_path = getattr(entry, "path", None)
             blob_sha = getattr(entry, "blob_sha", None)
@@ -163,8 +212,10 @@ def _iter_object_file_contents(
                 raise CatalogueObjectAuditError(
                     "object file iterator returned an invalid or differently pinned blob entry"
                 )
+            preflight_next_item()
             if consume_inventory_item is not None:
                 consume_inventory_item("catalogue objects")
+            phase_item_position += 1
             raw = blob_reader(entry)
             if not isinstance(raw, bytes) or (size is not None and len(raw) != size):
                 raise CatalogueObjectAuditError(
@@ -180,9 +231,16 @@ def _iter_object_file_contents(
         )
     for object_path in iter_paths(commit_sha, OBJECT_DIRECTORY_PREFIX):
         _validate_object_directory_path(object_path)
+        preflight_next_item()
         if consume_inventory_item is not None:
             consume_inventory_item("catalogue objects")
-        yield object_path, _read_exact(port, commit_sha, object_path)
+        phase_item_position += 1
+        yield object_path, _read_exact(
+            port,
+            commit_sha,
+            object_path,
+            tree_get_budget=tree_get_budget,
+        )
 
 
 def audit_catalogue_object_files(
@@ -191,6 +249,10 @@ def audit_catalogue_object_files(
     *,
     page_size: int = MAX_PAGE_ENTRIES,
     consume_inventory_item: Callable[[str], None] | None = None,
+    phase_position: int = 0,
+    max_phase_items_per_invocation: int | None = None,
+    ensure_next_batch_capacity: Callable[[], None] | None = None,
+    tree_get_budget: GitTreeRequestBudget | None = None,
 ) -> CatalogueObjectAuditResult:
     """Reconcile all v2 catalogue membership roots with exact object files.
 
@@ -206,6 +268,23 @@ def audit_catalogue_object_files(
         raise CatalogueObjectAuditError("catalogue object audit commit SHA is invalid")
     if type(page_size) is not int or not 1 <= page_size <= MAX_PAGE_ENTRIES:
         raise CatalogueObjectAuditError("catalogue object audit page size is outside the bounded range")
+    if type(phase_position) is not int or phase_position < 0:
+        raise CatalogueObjectAuditError("catalogue object audit phase position is invalid")
+    if max_phase_items_per_invocation is not None and (
+        type(max_phase_items_per_invocation) is not int
+        or max_phase_items_per_invocation < 1
+    ):
+        raise CatalogueObjectAuditError(
+            "catalogue object audit phase batch limit must be a positive integer"
+        )
+    if max_phase_items_per_invocation is not None and not callable(ensure_next_batch_capacity):
+        raise CatalogueObjectAuditError(
+            "resumable catalogue object audit requires a next-batch budget guard"
+        )
+    if tree_get_budget is not None and not isinstance(tree_get_budget, GitTreeRequestBudget):
+        raise CatalogueObjectAuditError(
+            "catalogue object audit Tree GET budget has an invalid type"
+        )
     entry_iterator = getattr(port, "iter_file_entries", None)
     blob_reader = getattr(port, "read_blob_entry", None)
     if callable(entry_iterator) != callable(blob_reader):
@@ -217,7 +296,12 @@ def audit_catalogue_object_files(
             "catalogue object audit requires exact-commit iter_paths() or file-entry streaming"
         )
 
-    catalogue_bytes = _read_exact(port, commit_sha, CATALOGUE_V2_PATH)
+    catalogue_bytes = _read_exact(
+        port,
+        commit_sha,
+        CATALOGUE_V2_PATH,
+        tree_get_budget=tree_get_budget,
+    )
     if catalogue_bytes is None or not 0 < len(catalogue_bytes) <= MAX_BLOB_BYTES:
         raise CatalogueObjectAuditError("candidate v2 catalogue is missing, empty or oversized")
     catalogue = _strict_json_object(catalogue_bytes, "candidate v2 catalogue")
@@ -254,7 +338,12 @@ def audit_catalogue_object_files(
             or root_count < 0
         ):
             raise CatalogueObjectAuditError(f"candidate v2 {family} root pointer identity is invalid")
-        root_bytes = _read_exact(port, commit_sha, expected_root_path)
+        root_bytes = _read_exact(
+            port,
+            commit_sha,
+            expected_root_path,
+            tree_get_budget=tree_get_budget,
+        )
         if (
             root_bytes is None
             or not 0 < len(root_bytes) <= MAX_BLOB_BYTES
@@ -267,6 +356,7 @@ def audit_catalogue_object_files(
                 commit_sha,
                 root_bytes,
                 read_path_streaming=streaming_reads,
+                tree_get_budget=tree_get_budget,
             )
         except CatalogueIndexError as exc:
             raise CatalogueObjectAuditError(
@@ -285,6 +375,7 @@ def audit_catalogue_object_files(
     object_total_bytes = 0
     file_counts = {family: 0 for family in CATALOGUE_FAMILIES}
 
+    partial_position: int | None = None
     try:
         with tempfile.TemporaryDirectory(prefix="sfra-catalogue-object-audit-") as temporary_directory:
             database_path = f"{temporary_directory}/indexed-objects.sqlite3"
@@ -344,6 +435,9 @@ def audit_catalogue_object_files(
                         port,
                         commit_sha,
                         consume_inventory_item=consume_inventory_item,
+                        phase_position=phase_position,
+                        max_phase_items_per_invocation=max_phase_items_per_invocation,
+                        tree_get_budget=tree_get_budget,
                     )
                     for object_path, raw in object_files:
                         if not isinstance(object_path, str) or not object_path.startswith(OBJECT_DIRECTORY_PREFIX):
@@ -398,6 +492,8 @@ def audit_catalogue_object_files(
                         if object_file_count % page_size == 0:
                             connection.commit()
                             _clear_pair_caches(pairs)
+                except _CatalogueObjectAuditPartial:
+                    raise
                 except CatalogueObjectAuditError:
                     raise
                 except Exception:
@@ -421,10 +517,28 @@ def audit_catalogue_object_files(
                     )
             finally:
                 connection.close()
+    except _CatalogueObjectAuditPartial as partial:
+        partial_position = partial.next_phase_position
     except CatalogueObjectAuditError:
         raise
     except (OSError, sqlite3.Error):
         raise CatalogueObjectAuditError("candidate catalogue object audit temporary index failed") from None
+
+    if partial_position is not None:
+        assert ensure_next_batch_capacity is not None
+        ensure_next_batch_capacity()
+        return CatalogueObjectAuditResult(
+            commit_sha=commit_sha,
+            family_counts=tuple((family, file_counts[family]) for family in CATALOGUE_FAMILIES),
+            object_file_count=object_file_count,
+            object_total_bytes=object_total_bytes,
+            complete=False,
+            next_phase_position=partial_position,
+        )
+    if phase_position > object_file_count:
+        raise CatalogueObjectAuditError(
+            "phase-aware cursor position exceeds the exact-commit catalogue object inventory"
+        )
 
     if object_file_count != indexed_count:
         raise CatalogueObjectAuditError("candidate object file count does not match catalogue family counts")
