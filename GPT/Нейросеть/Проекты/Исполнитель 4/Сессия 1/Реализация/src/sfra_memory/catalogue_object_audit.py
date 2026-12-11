@@ -7,6 +7,7 @@ the Python process does not retain a commit-wide object set.
 from __future__ import annotations
 
 from dataclasses import dataclass
+import hashlib
 import json
 import re
 import sqlite3
@@ -128,8 +129,13 @@ def audit_catalogue_object_files(
     if type(page_size) is not int or not 1 <= page_size <= MAX_PAGE_ENTRIES:
         raise CatalogueObjectAuditError("catalogue object audit page size is outside the bounded range")
     iter_paths = getattr(port, "iter_paths", None)
-    if not callable(iter_paths):
-        raise CatalogueObjectAuditError("catalogue object audit requires exact-commit iter_paths()")
+    iter_file_entries = getattr(port, "iter_file_entries", None)
+    read_blob_entry = getattr(port, "read_blob_entry", None)
+    use_blob_entry_api = callable(iter_file_entries) and callable(read_blob_entry)
+    if not use_blob_entry_api and not callable(iter_paths):
+        raise CatalogueObjectAuditError(
+            "catalogue object audit requires exact-commit iter_paths() or the blob-entry reader pair"
+        )
 
     catalogue_bytes = _read_exact(port, commit_sha, CATALOGUE_V2_PATH)
     if catalogue_bytes is None or not 0 < len(catalogue_bytes) <= MAX_BLOB_BYTES:
@@ -254,19 +260,47 @@ def audit_catalogue_object_files(
                 # Every physical file must match exactly one catalogue family
                 # and one streamed ordered reference.
                 try:
-                    paths = iter_paths(commit_sha, OBJECT_DIRECTORY_PREFIX)
-                    for object_path in paths:
+                    if use_blob_entry_api:
+                        object_entries = iter_file_entries(commit_sha, OBJECT_DIRECTORY_PREFIX)
+                    else:
+                        object_entries = iter_paths(commit_sha, OBJECT_DIRECTORY_PREFIX)
+                    for object_item in object_entries:
+                        blob_entry = object_item if use_blob_entry_api else None
+                        object_path = getattr(blob_entry, "path", None) if use_blob_entry_api else object_item
                         if not isinstance(object_path, str) or not object_path.startswith(OBJECT_DIRECTORY_PREFIX):
                             raise CatalogueObjectAuditError(
                                 "object path iterator returned a path outside the candidate object directory"
                             )
+                        if blob_entry is not None:
+                            if getattr(blob_entry, "commit_sha", None) != commit_sha:
+                                raise CatalogueObjectAuditError(
+                                    "object blob entry is not pinned to the audited commit"
+                                )
+                            blob_sha = getattr(blob_entry, "blob_sha", None)
+                            blob_size = getattr(blob_entry, "size", None)
+                            if not isinstance(blob_sha, str) or not GIT_SHA_RE.fullmatch(blob_sha):
+                                raise CatalogueObjectAuditError(
+                                    "object blob entry contains an invalid Git blob SHA"
+                                )
+                            if blob_size is not None and (
+                                type(blob_size) is not int
+                                or blob_size < 0
+                                or blob_size > MAX_BLOB_BYTES
+                            ):
+                                raise CatalogueObjectAuditError(
+                                    "object blob entry contains an invalid declared size"
+                                )
                         filename = object_path[len(OBJECT_DIRECTORY_PREFIX):]
                         if not re.fullmatch(r"[0-9a-f]{64}\.json", filename):
                             raise CatalogueObjectAuditError(
                                 "candidate object directory contains a non-content-addressed file path"
                             )
                         digest = "sha256:" + filename[:-5]
-                        raw = _read_exact(port, commit_sha, object_path)
+                        raw = (
+                            read_blob_entry(blob_entry)
+                            if blob_entry is not None
+                            else _read_exact(port, commit_sha, object_path)
+                        )
                         if (
                             not isinstance(raw, bytes)
                             or not 0 < len(raw) <= MAX_BLOB_BYTES
@@ -275,6 +309,18 @@ def audit_catalogue_object_files(
                             raise CatalogueObjectAuditError(
                                 "candidate object file is missing, oversized or has a digest mismatch"
                             )
+                        if blob_entry is not None:
+                            if blob_size is not None and len(raw) != blob_size:
+                                raise CatalogueObjectAuditError(
+                                    "object blob content size differs from its exact-commit tree entry"
+                                )
+                            expected_git_sha = hashlib.sha1(
+                                f"blob {len(raw)}\\x00".encode("ascii") + raw
+                            ).hexdigest()
+                            if expected_git_sha != blob_sha:
+                                raise CatalogueObjectAuditError(
+                                    "object blob content does not match its exact-commit Git blob SHA"
+                                )
                         object_value = _strict_json_object(raw, "candidate content-addressed object")
 
                         matched_families = [
