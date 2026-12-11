@@ -94,6 +94,10 @@ def test_v3_root_fails_closed_when_location_marker_is_missing_or_wrong() -> None
         parse_payload_chunk_root_value_contract(
             descriptor(3, payload_chunk_value=PAYLOAD_CHUNK_DIGEST_VALUE_V1)
         )
+    with pytest.raises(PayloadChunkRootContractError, match="explicitly declare"):
+        parse_payload_chunk_root_value_contract(
+            descriptor(3, payload_chunk_value="sfra.memory.payload-chunk-location.v1")
+        )
 
 
 @pytest.mark.parametrize(
