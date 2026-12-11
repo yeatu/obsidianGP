@@ -18,6 +18,18 @@ from .catalogue_object_audit import (
     CatalogueObjectAuditResult,
     audit_catalogue_object_files,
 )
+from .payload_chunks import (
+    FLAT_SHA256_V1,
+    MAX_FILES_PER_PREFIX_SHARD,
+    SHA256_PREFIX_2_V1,
+    PayloadChunkLocation,
+    PayloadChunkPathError,
+    build_payload_chunk_location_value,
+    count_payload_chunk_shards,
+    parse_payload_chunk_location_value,
+    payload_chunk_path,
+    validate_payload_chunk_path,
+)
 
 __all__ = [
     "AppendResult",
@@ -40,6 +52,16 @@ __all__ = [
     "CatalogueObjectAuditError",
     "CatalogueObjectAuditResult",
     "audit_catalogue_object_files",
+    "FLAT_SHA256_V1",
+    "MAX_FILES_PER_PREFIX_SHARD",
+    "SHA256_PREFIX_2_V1",
+    "PayloadChunkLocation",
+    "PayloadChunkPathError",
+    "build_payload_chunk_location_value",
+    "count_payload_chunk_shards",
+    "parse_payload_chunk_location_value",
+    "payload_chunk_path",
+    "validate_payload_chunk_path",
     "MemoryWriteRequestError",
     "process_write_request",
     "canonical_json_bytes",
