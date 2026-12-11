@@ -10,6 +10,8 @@ import re
 import secrets
 import time
 from collections import OrderedDict
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from typing import Any, Iterator, Mapping
 from urllib.error import HTTPError, URLError
@@ -58,6 +60,12 @@ class _TreeGetBudget:
                 f"{self.limit}-request non-recursive Git tree GET budget"
             )
         self.used += 1
+
+
+_TREE_GET_BUDGET_CONTEXT: ContextVar[tuple[int, _TreeGetBudget] | None] = ContextVar(
+    "sfra_git_tree_get_budget",
+    default=None,
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -359,9 +367,8 @@ class GitHubGitDataPort:
     ) -> _TreeGetBudget:
         """Create one shareable budget for actual non-recursive Git Tree GET attempts.
 
-        Pass the same object to read_file_streaming() and iter_file_entries()
-        when several exact-commit paths belong to one bounded inventory phase.
-        Blob GETs and warm immutable tree-cache hits do not consume this budget.
+        Retries consume slots before outbound I/O; warm immutable tree-cache
+        hits consume none. Blob GETs are not Git Tree GET attempts.
         """
         if (
             not isinstance(scope, str)
@@ -372,6 +379,23 @@ class GitHubGitDataPort:
         ):
             raise ValueError("Git tree request budget scope/limit is invalid")
         return _TreeGetBudget(limit=limit, scope=scope)
+
+    @contextmanager
+    def use_tree_get_budget(self, budget: _TreeGetBudget):
+        """Apply one Tree GET budget to nested iterator and exact-path reads in this context."""
+        if not isinstance(budget, _TreeGetBudget):
+            raise TypeError("budget must be created by new_tree_get_budget()")
+        token = _TREE_GET_BUDGET_CONTEXT.set((id(self), budget))
+        try:
+            yield budget
+        finally:
+            _TREE_GET_BUDGET_CONTEXT.reset(token)
+
+    def _active_tree_get_budget(self) -> _TreeGetBudget | None:
+        value = _TREE_GET_BUDGET_CONTEXT.get()
+        if value is None or value[0] != id(self):
+            return None
+        return value[1]
 
     def _blob_entry_signature(
         self,
@@ -423,6 +447,8 @@ class GitHubGitDataPort:
         )
         if tree_get_budget is not None and not isinstance(tree_get_budget, _TreeGetBudget):
             raise ValueError("tree_get_budget must be created by new_tree_get_budget()")
+        if tree_get_budget is None:
+            tree_get_budget = self._active_tree_get_budget()
         if tree_get_budget is None and is_payload_chunk_namespace:
             tree_get_budget = self.new_tree_get_budget(
                 scope="payload chunk namespace inventory",
@@ -614,6 +640,8 @@ class GitHubGitDataPort:
         self._validate_memory_path(path)
         if tree_get_budget is not None and not isinstance(tree_get_budget, _TreeGetBudget):
             raise ValueError("tree_get_budget must be created by new_tree_get_budget()")
+        if tree_get_budget is None:
+            tree_get_budget = self._active_tree_get_budget()
         tree_sha = self._commit_tree_sha(commit_sha)
         parts = path.split("/")
         for index, name in enumerate(parts):
