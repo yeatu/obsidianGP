@@ -2883,6 +2883,11 @@ def test_streaming_audit_resumes_terminal_event_record_inventory_phase() -> None
     assert full.complete is True
     assert full.event_record_file_count == 5
 
+    # The baseline one-shot audit is not part of the per-invocation cursor
+    # measurements below. Keep the counters local to each partial/resume call.
+    port.read_calls.clear()
+    port.path_scan_calls.clear()
+
     common = {
         "page_size": 2,
         "scan_orphan_event_records": True,
