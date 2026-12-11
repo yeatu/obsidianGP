@@ -68,7 +68,7 @@ def test_terminal_event_record_inventory_resumes_with_one_canonical_cursor() -> 
     second = audit_event_ledger_stream(
         port,
         exact_commit,
-        resume_cursor=first.next_cursor,
+        phase_resume_cursor=first.next_cursor,
         **common,
     )
     assert second.complete is False
@@ -84,7 +84,7 @@ def test_terminal_event_record_inventory_resumes_with_one_canonical_cursor() -> 
     final = audit_event_ledger_stream(
         port,
         exact_commit,
-        resume_cursor=second.next_cursor,
+        phase_resume_cursor=second.next_cursor,
         **common,
     )
     assert final.complete is True
@@ -124,7 +124,7 @@ def test_terminal_event_record_cursor_is_bound_to_exact_profile_and_snapshot() -
             port,
             exact_commit,
             **{**common, "max_phase_items_per_invocation": 1},
-            resume_cursor=partial.next_cursor,
+            phase_resume_cursor=partial.next_cursor,
         )
 
     next_commit = port.commit_files(
@@ -136,7 +136,7 @@ def test_terminal_event_record_cursor_is_bound_to_exact_profile_and_snapshot() -
         audit_event_ledger_stream(
             port,
             next_commit,
-            resume_cursor=partial.next_cursor,
+            phase_resume_cursor=partial.next_cursor,
             **common,
         )
 
