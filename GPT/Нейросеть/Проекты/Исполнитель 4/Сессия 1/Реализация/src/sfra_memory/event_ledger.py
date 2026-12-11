@@ -1439,9 +1439,12 @@ def _open_event_ledger_audit_indexes(
             commit_sha,
             canonical_json_bytes(legacy_view),
         )
-        # Cursor and snapshot identity must bind to the persisted v3 root, not
-        # the temporary v2 compatibility view used to open the other roots.
-        pair.root_sha = content_digest(root_bytes)
+        # Keep the lower-level B+ page cursor pinned to the canonical v2
+        # compatibility view consumed by EventLedgerIndexPair. The outer Mode A
+        # audit cursor separately binds the persisted v3 root digest from HEAD.
+        # Overwriting pair.root_sha with the v3 descriptor digest would make
+        # pair.cursor() compare two different root envelopes and fail before
+        # a non-empty v3 audit can issue its initial cursor.
         return pair, payload_index
     except EventLedgerStreamAuditError:
         raise
