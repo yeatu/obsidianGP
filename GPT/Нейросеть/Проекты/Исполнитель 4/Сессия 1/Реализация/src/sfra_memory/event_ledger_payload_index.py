@@ -9,6 +9,7 @@ key before its exact physical path is returned.
 from __future__ import annotations
 
 import json
+from collections.abc import Iterator
 from dataclasses import dataclass
 from typing import Any
 
@@ -192,6 +193,38 @@ class EventLedgerPayloadChunkIndex:
         """Drop lazy B+ node/reference caches after one bounded audit page."""
         self._payload_chunks.nodes.clear()
         self._payload_chunks.refs.clear()
+
+    @property
+    def location_reference_count(self) -> int:
+        """Return the exact fourth-root membership count without loading nodes."""
+        return self._payload_chunks.root.count
+
+    def iter_location_references(self) -> Iterator[tuple[str, str]]:
+        """Stream v3 namespace-key to immutable descriptor-SHA references.
+
+        Only the v3 value contract defines descriptor references. The iterator
+        clears each loaded B+ node from its cache before yielding leaf entries,
+        keeping the lazy-node cache bounded by traversal depth and fan-out.
+        """
+        if self.schema_version != 3:
+            raise EventLedgerPayloadIndexError(
+                "location-reference iteration requires an EventLedger v3 payload map"
+            )
+        try:
+            for key, value in self._payload_chunks.iter_items(clear_cache_after_node=True):
+                if (
+                    not isinstance(key, str)
+                    or not isinstance(value, str)
+                    or not SHA256_REF_RE.fullmatch(value)
+                ):
+                    raise EventLedgerPayloadIndexError(
+                        "EventLedger v3 payload map contains a malformed descriptor reference"
+                    )
+                yield key, value
+        except (CatalogueIndexError, EventLedgerIndexError) as exc:
+            raise EventLedgerPayloadIndexError(
+                f"EventLedger v3 payload-reference iteration failed: {exc}"
+            ) from exc
 
     def resolve(self, namespace: str, digest: str) -> ResolvedPayloadChunkLocation | None:
         """Resolve a namespace-qualified chunk digest to one exact canonical path."""
