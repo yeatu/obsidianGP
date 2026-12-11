@@ -616,7 +616,6 @@ def test_historical_audit_enforces_one_shared_tree_get_cap(monkeypatch) -> None:
     assert len(tree_calls) == 1
 
 
-@pytest.mark.parametrize("marker", ("network_backed", "is_network_backed"))
 def test_historical_audit_rejects_tree_get_limit_above_contract_before_reads() -> None:
     port = populated_fixture()
 
@@ -634,6 +633,7 @@ def test_historical_audit_rejects_tree_get_limit_above_contract_before_reads() -
     assert port.reads == []
 
 
+@pytest.mark.parametrize("marker", ("network_backed", "is_network_backed"))
 def test_historical_audit_rejects_network_path_only_adapter_before_reads(marker: str) -> None:
     port = populated_fixture()
     setattr(port, marker, True)
