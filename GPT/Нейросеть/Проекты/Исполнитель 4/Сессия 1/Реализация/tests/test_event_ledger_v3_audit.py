@@ -1412,3 +1412,42 @@ def test_public_v3_payload_resume_fails_closed_on_orphan_in_unscanned_suffix():
         cursor = result.next_cursor
     else:
         raise AssertionError("orphan suffix was not reached by bounded continuation")
+
+
+def test_public_v3_payload_resume_reserves_full_next_batch_against_global_inventory_budget():
+    from sfra_memory.event_ledger import audit_event_ledger_stream
+
+    port, _record, chunks, appended = _append_public_v3_chunked_interaction()
+    assert len(chunks) == 2
+    common = {
+        "page_size": 1,
+        "scan_orphan_payload_chunks": True,
+        "max_pages": 1,
+        "max_work_pages": 1,
+        # Two manifest parts + one replayed descriptor + one forward descriptor
+        # fill this invocation. There is no room to reserve another phase item.
+        "max_items_per_invocation": 4,
+        "max_phase_items_per_invocation": 1,
+    }
+
+    first = audit_event_ledger_stream(port, appended.commit_sha, **common)
+    assert first.complete is False
+    assert first.resume_phase == "orphan_payload_chunks"
+    assert first.verified_phase_items == 1
+    assert first.next_cursor is not None
+
+    port.blob_reads.clear()
+    with pytest.raises(
+        EventLedgerStreamAuditError,
+        match="cannot replay its saved prefix and process the full next forward batch",
+    ):
+        audit_event_ledger_stream(
+            port,
+            appended.commit_sha,
+            phase_resume_cursor=first.next_cursor,
+            **common,
+        )
+
+    # The second invocation replays both descriptors, then refuses the next
+    # full batch before hydrating a payload chunk blob.
+    assert not (set(chunks) & set(port.blob_reads))
