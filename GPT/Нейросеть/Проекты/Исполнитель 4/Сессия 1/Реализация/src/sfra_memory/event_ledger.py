@@ -62,7 +62,11 @@ from .facet_assignment_lineage import (
     validate_cardinality_one_assignment,
     validate_facet_assignment_lineage_head,
 )
-from .github_gitdata import MEMORY_ROOT
+from .github_gitdata import (
+    MAX_PAYLOAD_LOCATION_DESCRIPTOR_TREE_GETS,
+    MEMORY_ROOT,
+    _TreeGetBudget,
+)
 from .payload_chunk_manifest import (
     PayloadChunkManifestError,
     parse_payload_chunk_manifest,
@@ -3041,6 +3045,17 @@ def audit_event_ledger_stream(
         payload_chunk_file_count = 0
         orphan_payload_chunk_file_count = 0
         indexed_payload_chunk_file_count = 0
+        # All v3 descriptor path resolutions in both physical namespaces share
+        # one request budget. GitHubGitDataPort consumes this at each outbound
+        # non-recursive Tree GET attempt, including retries; cache hits are free.
+        descriptor_tree_budget = (
+            _TreeGetBudget(
+                MAX_PAYLOAD_LOCATION_DESCRIPTOR_TREE_GETS,
+                purpose="payload location descriptor resolution",
+            )
+            if payload_index.schema_version == 3
+            else None
+        )
         try:
             for namespace in ("interactions", "artifacts"):
                 prefix = f"memory/v1/{namespace}/chunks/"
@@ -3095,30 +3110,20 @@ def audit_event_ledger_stream(
 
                     consume_inventory_item("payload chunks")
                     payload_chunk_file_count += 1
-                    chunk = (
-                        read_blob_entry(entry)
-                        if use_blob_entries
-                        else read_exact_file(commit_sha, path)
-                    )
-                    if (
-                        not isinstance(chunk, bytes)
-                        or not 1 <= len(chunk) <= MAX_EVENT_PAYLOAD_CHUNK_BYTES
-                        or (
-                            use_blob_entries
-                            and declared_size is not None
-                            and len(chunk) != declared_size
-                        )
-                        or content_digest(chunk) != digest
-                    ):
-                        raise EventLedgerStreamAuditError(
-                            "payload chunk file is missing, oversized or corrupt"
-                        )
+
+                    # Resolve the namespace+digest membership and exact physical
+                    # location before downloading chunk bytes. Unindexed copies
+                    # are already proven orphans by the path and map identity.
+                    indexed_location = True
                     if payload_index.schema_version == 3:
-                        # A v3 physical file is indexed only when its exact
-                        # descriptor binds this namespace, digest, path and scheme.
-                        # resolve() validates descriptor bytes/hash/key at commit_sha.
+                        # One shared descriptor budget bounds all exact-path
+                        # walks caused by resolving v3 location objects.
                         try:
-                            location = payload_index.resolve(namespace, digest)
+                            location = payload_index.resolve(
+                                namespace,
+                                digest,
+                                tree_get_budget=descriptor_tree_budget,
+                            )
                         except ValueError as exc:
                             raise EventLedgerStreamAuditError(
                                 f"payload chunk location descriptor is invalid: {exc}"
@@ -3133,6 +3138,7 @@ def audit_event_ledger_stream(
                             or location.path_scheme != _path_scheme
                         ):
                             orphan_payload_chunk_file_count += 1
+                            indexed_location = False
                         else:
                             indexed_payload_chunk_file_count += 1
                     else:
@@ -3144,8 +3150,29 @@ def audit_event_ledger_stream(
                             or pair.payload_chunks.get(payload_chunk_key(namespace, digest)) != digest
                         ):
                             orphan_payload_chunk_file_count += 1
+                            indexed_location = False
                         else:
                             indexed_payload_chunk_file_count += 1
+
+                    if indexed_location:
+                        chunk = (
+                            read_blob_entry(entry)
+                            if use_blob_entries
+                            else read_exact_file(commit_sha, path)
+                        )
+                        if (
+                            not isinstance(chunk, bytes)
+                            or not 1 <= len(chunk) <= MAX_EVENT_PAYLOAD_CHUNK_BYTES
+                            or (
+                                use_blob_entries
+                                and declared_size is not None
+                                and len(chunk) != declared_size
+                            )
+                            or content_digest(chunk) != digest
+                        ):
+                            raise EventLedgerStreamAuditError(
+                                "payload chunk file is missing, oversized or corrupt"
+                            )
                     if payload_chunk_file_count % page_size == 0:
                         clear_audit_index_caches()
         except EventLedgerStreamAuditError:
