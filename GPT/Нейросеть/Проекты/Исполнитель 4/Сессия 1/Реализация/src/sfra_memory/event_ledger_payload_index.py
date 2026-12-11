@@ -9,11 +9,9 @@ key before its exact physical path is returned.
 from __future__ import annotations
 
 import json
-import re
 from dataclasses import dataclass
 from typing import Any
 
-from .canonical import content_digest
 from .catalogue_index import (
     CatalogueIndexError,
     MAX_PAGE_ENTRIES,
@@ -25,7 +23,6 @@ from .event_ledger import (
     EventLedgerIndexError,
     EventLedgerIndexPair,
     GIT_SHA_RE,
-    MAX_BLOB_BYTES,
     SHA256_REF_RE,
     _node_ref,
     payload_chunk_key,
@@ -35,18 +32,17 @@ from .event_ledger_payload_contract import (
     PayloadChunkRootContractError,
     parse_payload_chunk_root_value_contract,
 )
-from .github_gitdata import MEMORY_ROOT
+from .payload_chunk_location_objects import (
+    PAYLOAD_CHUNK_LOCATION_OBJECT_PATH_PREFIX,
+    PayloadChunkLocationObjectError,
+    parse_payload_chunk_location_object,
+    payload_chunk_location_object_path,
+)
 from .payload_chunks import (
     FLAT_SHA256_V1,
     PayloadChunkPathError,
-    parse_payload_chunk_location_value,
     payload_chunk_path,
 )
-
-PAYLOAD_CHUNK_LOCATION_OBJECT_PATH_PREFIX = (
-    f"{MEMORY_ROOT}ledger/v3/payload-chunk-locations/sha256/"
-)
-_SHA256_HEX_RE = re.compile(r"^sha256:([0-9a-f]{64})$")
 
 
 class EventLedgerPayloadIndexError(ValueError):
@@ -63,21 +59,6 @@ class ResolvedPayloadChunkLocation:
     path_scheme: str
     path: str
     location_descriptor_sha256: str | None
-
-
-def payload_chunk_location_object_path(location_sha256: str) -> str:
-    """Return the canonical v3 path for one content-addressed location descriptor."""
-    match = _SHA256_HEX_RE.fullmatch(location_sha256) if isinstance(location_sha256, str) else None
-    if match is None:
-        raise EventLedgerPayloadIndexError("payload location descriptor SHA-256 is invalid")
-    digest_hex = match.group(1)
-    return (
-        PAYLOAD_CHUNK_LOCATION_OBJECT_PATH_PREFIX
-        + digest_hex[:2]
-        + "/"
-        + digest_hex[2:]
-        + ".json"
-    )
 
 
 def _validate_v3_root_shape(root: dict[str, Any]) -> tuple[int, int]:
@@ -246,25 +227,22 @@ class EventLedgerPayloadChunkIndex:
         if not callable(exact_read):
             raise EventLedgerPayloadIndexError("Git-data port has no exact-path file reader")
         raw = exact_read(self.commit_sha, descriptor_path)
-        if (
-            not isinstance(raw, bytes)
-            or not raw
-            or len(raw) > MAX_BLOB_BYTES
-            or content_digest(raw) != value
-        ):
+        try:
+            location_object = parse_payload_chunk_location_object(
+                raw,
+                expected_object_sha256=value,
+                namespace=namespace,
+                chunk_sha256=digest,
+            )
+        except PayloadChunkLocationObjectError as exc:
+            if "external namespace+digest key" in str(exc):
+                raise EventLedgerPayloadIndexError(
+                    f"payload location descriptor does not match its namespace+digest key: {exc}"
+                ) from exc
             raise EventLedgerPayloadIndexError(
                 "payload location descriptor is missing, oversized or corrupt at the exact commit"
-            )
-        try:
-            location = parse_payload_chunk_location_value(
-                raw.decode("utf-8", errors="strict"),
-                namespace=namespace,
-                digest=digest,
-            )
-        except (UnicodeDecodeError, PayloadChunkPathError, ValueError) as exc:
-            raise EventLedgerPayloadIndexError(
-                f"payload location descriptor does not match its namespace+digest key: {exc}"
             ) from exc
+        location = location_object.location
         return ResolvedPayloadChunkLocation(
             schema_version=3,
             namespace=location.namespace,
