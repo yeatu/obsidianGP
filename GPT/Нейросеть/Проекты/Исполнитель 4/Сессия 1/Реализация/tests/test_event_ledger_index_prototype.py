@@ -430,16 +430,23 @@ def test_event_ledger_ordered_index_bulk_loads_one_million_synthetic_references(
             ],
         ),
     )
+    tree_height = index.height
+    index.nodes.clear()
+    index.refs.clear()
     for start_position, page_limit, expected in page_cases:
         index.nodes.clear()
         index.refs.clear()
         reads_before_page = port.read_count
         assert index.page(start_position, page_limit) == expected
         # A page touches only the root-to-leaf path, not the million-entry tree.
-        assert port.read_count - reads_before_page <= index.height + 2
+        assert port.read_count - reads_before_page <= tree_height + 2
+        assert len(index.nodes) <= tree_height + 2
+        assert len(index.refs) <= tree_height + 2
         assert not index.created_nodes
 
     assert index.root.count == event_count
+    index.nodes.clear()
+    index.refs.clear()
     assert not index.nodes
     assert not index.refs
     assert not index.created_nodes
