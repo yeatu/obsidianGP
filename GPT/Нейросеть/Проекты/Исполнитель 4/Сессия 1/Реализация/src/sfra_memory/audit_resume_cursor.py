@@ -152,6 +152,18 @@ class AuditResumeCursor:
             raise AuditResumeCursorError("only replay-mode checkpoints are supported")
         if self.phase == "complete":
             raise AuditResumeCursorError("complete is a terminal state, not a resumable phase")
+        if self.phase == "events":
+            if self.phase_position > self.event_count:
+                raise AuditResumeCursorError(
+                    "event phase_position exceeds the pinned event_count"
+                )
+            if (
+                self.phase_position not in (0, self.event_count)
+                and self.phase_position % self.page_size != 0
+            ):
+                raise AuditResumeCursorError(
+                    "event replay cursor position must be on a page boundary or at the event count"
+                )
 
         # Reuse the canonical profile/snapshot contract for root-dependent
         # phases. An empty completed prefix performs only binding preflight.
