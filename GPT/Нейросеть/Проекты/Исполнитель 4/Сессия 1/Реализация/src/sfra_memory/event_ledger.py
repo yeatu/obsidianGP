@@ -30,6 +30,7 @@ from jsonschema import Draft202012Validator, FormatChecker, SchemaError, Validat
 from .canonical import canonical_json_bytes, content_digest, logical_record_id
 from .audit_contract import (
     MAX_AUDIT_ITEMS_PER_INVOCATION,
+    MAX_EVENT_LEDGER_V3_PAYLOAD_MAP_REFERENCES,
     AuditContractError,
     AuditProfile,
     AuditSnapshot,
@@ -4040,6 +4041,10 @@ def audit_event_ledger_stream(
                 port,
                 commit_sha,
                 payload_index,
+                max_map_references=min(
+                    MAX_EVENT_LEDGER_V3_PAYLOAD_MAP_REFERENCES,
+                    max_items_per_invocation // 3,
+                ),
                 tree_get_budget=payload_tree_get_budget,
                 namespace_tree_get_budgets=payload_namespace_tree_get_budgets,
                 descriptor_tree_get_budget=payload_descriptor_tree_get_budget,
