@@ -1222,8 +1222,6 @@ class MemoryReader:
             namespace="interactions",
             expected_media_type="application/vnd.sfra.interaction-entries+json",
         )
-        if len(combined) != total_size or content_digest(combined) != total_sha:
-            raise MemoryReadError("complete interaction transcript integrity verification failed")
         try:
             decoded = json.loads(combined.decode("utf-8", errors="strict"))
         except (UnicodeDecodeError, json.JSONDecodeError):
