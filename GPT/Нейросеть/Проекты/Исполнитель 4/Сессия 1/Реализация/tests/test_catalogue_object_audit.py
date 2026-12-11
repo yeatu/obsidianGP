@@ -463,6 +463,35 @@ def test_audit_catalogue_objects_resumes_by_replaying_exact_prefix() -> None:
     )
 
 
+def test_audit_catalogue_objects_reserves_only_the_remaining_final_batch() -> None:
+    fixture = populated_fixture()
+    port = BlobEntryFixturePort(fixture.files)
+    reservations: list[int] = []
+    results = []
+    phase_position = 0
+
+    while True:
+        result = audit_catalogue_object_files(
+            port,
+            PINNED_COMMIT,
+            page_size=2,
+            phase_position=phase_position,
+            max_phase_items_per_invocation=3,
+            reserve_next_batch=reservations.append,
+        )
+        results.append(result)
+        if result.complete:
+            break
+        assert result.next_position == result.object_file_count
+        phase_position = result.next_position
+
+    assert [result.object_file_count for result in results] == [3, 6, 8]
+    assert [result.complete for result in results] == [False, False, True]
+    assert [result.next_position for result in results] == [3, 6, None]
+    assert reservations == [3, 2]
+    assert len(port.blob_reads) == 3 + 6 + 8
+
+
 def test_audit_catalogue_objects_reserves_next_batch_before_blob_hydration() -> None:
     fixture = populated_fixture()
     port = BlobEntryFixturePort(fixture.files)

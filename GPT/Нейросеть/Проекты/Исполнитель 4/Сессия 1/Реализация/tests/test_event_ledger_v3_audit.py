@@ -1630,7 +1630,7 @@ def test_public_v3_payload_inventory_preflights_minimum_completion_capacity() ->
         "scan_orphan_payload_chunks": True,
         "max_pages": 1,
         "max_work_pages": 1,
-        "max_phase_items_per_invocation": 1,
+        "max_phase_items_per_invocation": 3,
     }
 
     # Two manifest parts were charged during EventLedger replay. The exact map
@@ -1648,9 +1648,9 @@ def test_public_v3_payload_inventory_preflights_minimum_completion_capacity() ->
         )
     assert directory_walks == []
 
-    # The exact minimum boundary is sufficient. A one-item forward batch may
-    # resume from a replayed prefix until all two descriptors and two physical
-    # chunk paths have been reconciled.
+    # The exact minimum boundary is sufficient. A three-item batch leaves one
+    # physical file in the final suffix; the continuation reserves only that
+    # final item instead of another full three-item batch.
     report = audit_event_ledger_stream(
         port,
         appended.commit_sha,
@@ -1666,9 +1666,9 @@ def test_public_v3_payload_inventory_preflights_minimum_completion_capacity() ->
             **{**common, "max_items_per_invocation": 6},
         )
         resumes += 1
-        assert resumes <= 3
+        assert resumes <= 1
 
-    assert resumes == 3
+    assert resumes == 1
     assert report.payload_chunks_verified == 2
     assert report.payload_chunk_file_count == 2
     assert report.payload_location_inventory_summary["location_reference_count"] == 2
@@ -1786,13 +1786,13 @@ def test_public_catalogue_object_inventory_preflights_replay_plus_full_indexed_c
 
     port, record, _chunks, appended = _append_public_v3_chunked_interaction()
     manifest_part_count = len(record["transcript_payload"]["parts"])
-    indexed_object_count = 2
+    indexed_object_count = 3
     exact_inventory_size = manifest_part_count + indexed_object_count
     physical_scans: list[tuple[str, int]] = []
     preflight_counts: list[int] = []
     phase_invocations: list[tuple[int, int]] = []
     family_counts = (
-        ("knowledge_records", 1),
+        ("knowledge_records", 2),
         ("interaction_records", 1),
         ("facet_assignments", 0),
         ("computation_artifacts", 0),
@@ -1827,7 +1827,12 @@ def test_public_catalogue_object_inventory_preflights_replay_plus_full_indexed_c
         complete = next_position == indexed_object_count
         if not complete:
             assert callable(reserve_next_batch)
-            reserve_next_batch(batch_count)
+            remaining_expected = max(0, indexed_object_count - next_position)
+            next_batch_items = min(
+                max_phase_items_per_invocation,
+                max(1, remaining_expected),
+            )
+            reserve_next_batch(next_batch_items)
         phase_invocations.append((phase_position, batch_count))
         return SimpleNamespace(
             commit_sha=commit_sha,
@@ -1851,7 +1856,7 @@ def test_public_catalogue_object_inventory_preflights_replay_plus_full_indexed_c
         "max_pages": 1,
         "max_work_pages": 1,
         "scan_catalogue_objects": True,
-        "max_phase_items_per_invocation": 1,
+        "max_phase_items_per_invocation": 2,
     }
 
     # The first unsupported profile is one item below M+N. Replay still
@@ -1871,9 +1876,9 @@ def test_public_catalogue_object_inventory_preflights_replay_plus_full_indexed_c
     assert physical_scans == []
     assert phase_invocations == []
 
-    # At the exact M+N boundary, the full two-object catalogue inventory
-    # completes across two invocations. The second invocation replays M again
-    # and charges the saved one-object prefix before the final object.
+    # At the exact M+N boundary, the three-object catalogue inventory
+    # completes across two invocations: a two-object batch and one-item tail.
+    # The second invocation replays M and the saved two-object prefix.
     first = audit_event_ledger_stream(
         port,
         appended.commit_sha,
@@ -1897,6 +1902,6 @@ def test_public_catalogue_object_inventory_preflights_replay_plus_full_indexed_c
     assert result.catalogue_object_files_verified == indexed_object_count
     assert result.catalogue_object_family_counts == family_counts
     assert preflight_counts == [indexed_object_count] * 3
-    assert phase_invocations == [(0, 1), (1, 1)]
+    assert phase_invocations == [(0, 2), (2, 1)]
     assert len(physical_scans) == 2
 

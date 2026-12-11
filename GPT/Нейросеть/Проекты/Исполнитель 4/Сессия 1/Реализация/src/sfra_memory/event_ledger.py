@@ -3968,18 +3968,22 @@ def audit_event_ledger_stream(
     orphan_payload_chunk_file_count: int | None = None
     payload_location_inventory_summary: dict[str, int] | None = None
 
-    def ensure_payload_phase_next_batch_capacity() -> None:
+    def ensure_payload_phase_next_batch_capacity(item_count: int) -> None:
         if max_phase_items_per_invocation is None:
             raise EventLedgerStreamAuditError(
                 "payload inventory continuation requires a finite phase batch limit"
             )
         if (
-            inventory_items_scanned + max_phase_items_per_invocation
-            > max_items_per_invocation
+            type(item_count) is not int
+            or not 1 <= item_count <= max_phase_items_per_invocation
         ):
             raise EventLedgerStreamAuditError(
+                "payload inventory continuation next-batch reservation is invalid"
+            )
+        if inventory_items_scanned + item_count > max_items_per_invocation:
+            raise EventLedgerStreamAuditError(
                 "orphan payload chunk phase cannot replay its saved prefix "
-                "and process the full next forward batch within the global "
+                "and reserve the next forward batch within the global "
                 "inventory budget"
             )
 
@@ -4231,7 +4235,15 @@ def audit_event_ledger_stream(
                                 "payload chunk inventory contains "
                                 f"{orphan_payload_chunk_file_count} unindexed orphan file(s)"
                             )
-                        ensure_payload_phase_next_batch_capacity()
+                        remaining_v2_files = max(
+                            0,
+                            v2_reference_count - payload_phase_item_position,
+                        )
+                        next_v2_batch_items = min(
+                            max_phase_items_per_invocation,
+                            max(1, remaining_v2_files),
+                        )
+                        ensure_payload_phase_next_batch_capacity(next_v2_batch_items)
                         return build_partial_payload_inventory_result(
                             payload_phase_item_position
                         )

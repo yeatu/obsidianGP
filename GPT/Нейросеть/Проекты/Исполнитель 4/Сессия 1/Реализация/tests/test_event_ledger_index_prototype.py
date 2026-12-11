@@ -6547,33 +6547,43 @@ def test_v2_payload_inventory_preflights_replayed_occurrences_plus_unique_refs()
         chunk_bytes=artifact_bytes,
     )
 
+    interaction_three, interaction_path_two, interaction_bytes_two = interaction_chunk_record(5)
+    append_synthetic_payload_event(
+        port,
+        number=5,
+        record_kind="interaction_record",
+        payload_record=interaction_three,
+        chunk_path=interaction_path_two,
+        chunk_bytes=interaction_bytes_two,
+    )
+
     exact_commit = port.head
     pair = load_pair_from_atomic_port(port)
-    assert pair.payload_chunk_count == 2
+    assert pair.payload_chunk_count == 3
     port.path_scan_calls.clear()
 
     common = {
         "page_size": 1,
-        "max_pages": 4,
-        "max_work_pages": 4,
-        "max_phase_items_per_invocation": 1,
+        "max_pages": 5,
+        "max_work_pages": 5,
+        "max_phase_items_per_invocation": 2,
         "scan_orphan_payload_chunks": True,
     }
 
-    # Four manifest-part occurrences plus two unique physical chunk files
-    # require six items. A five-item profile must reject before either
+    # Five manifest-part occurrences plus three unique physical chunk files
+    # require eight items. A seven-item profile must reject before either
     # namespace is walked or a continuation cursor is issued.
     with pytest.raises(
         EventLedgerStreamAuditError,
         match=(
             r"v2 payload inventory cannot complete under the shared item budget: "
-            r".*4 manifest-part occurrence.*2 physical chunk file.*6 items.*selected profile allows 5"
+            r".*5 manifest-part occurrence.*3 physical chunk file.*8 items.*selected profile allows 7"
         ),
     ):
         audit_event_ledger_stream(
             port,
             exact_commit,
-            max_items_per_invocation=5,
+            max_items_per_invocation=7,
             **common,
         )
 
@@ -6586,32 +6596,32 @@ def test_v2_payload_inventory_preflights_replayed_occurrences_plus_unique_refs()
         for _commit_sha, prefix in port.path_scan_calls
     )
 
-    # The exact M+R boundary completes across two one-item continuations.
+    # The exact M+R boundary completes with a two-item batch and a one-item tail.
     first = audit_event_ledger_stream(
         port,
         exact_commit,
-        max_items_per_invocation=6,
+        max_items_per_invocation=8,
         **common,
     )
     assert first.complete is False
     assert first.resume_phase == "orphan_payload_chunks"
-    assert first.verified_phase_items == 1
-    assert first.inventory_items_scanned == 5
+    assert first.verified_phase_items == 2
+    assert first.inventory_items_scanned == 7
     assert first.next_cursor is not None
 
     final = audit_event_ledger_stream(
         port,
         exact_commit,
-        max_items_per_invocation=6,
+        max_items_per_invocation=8,
         phase_resume_cursor=first.next_cursor,
         **common,
     )
     assert final.complete is True
     assert final.next_cursor is None
     assert final.resume_phase is None
-    assert final.payload_chunk_file_count == 2
+    assert final.payload_chunk_file_count == 3
     assert final.orphan_payload_chunk_file_count == 0
-    assert final.inventory_items_scanned == 6
+    assert final.inventory_items_scanned == 8
 
     # Each resume replays the saved physical prefix from the exact commit.
     walked_prefixes = [
@@ -6625,5 +6635,7 @@ def test_v2_payload_inventory_preflights_replayed_occurrences_plus_unique_refs()
         "memory/v1/interactions/chunks/",
         "memory/v1/artifacts/chunks/",
     ]
-    assert interaction_path in [path for _commit_sha, path in port.read_calls]
-    assert artifact_path in [path for _commit_sha, path in port.read_calls]
+    read_paths = [path for _commit_sha, path in port.read_calls]
+    assert interaction_path in read_paths
+    assert interaction_path_two in read_paths
+    assert artifact_path in read_paths

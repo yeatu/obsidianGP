@@ -219,7 +219,7 @@ def audit_event_ledger_v3_payload_locations(
     descriptor_tree_get_budget: GitTreeRequestBudget | None = None,
     phase_position: int = 0,
     max_phase_items_per_invocation: int | None = None,
-    ensure_next_batch_capacity: Callable[[], None] | None = None,
+    ensure_next_batch_capacity: Callable[[int], None] | None = None,
 ) -> EventLedgerV3PayloadInventoryResult:
     """Reconcile v3 map references, descriptor objects and physical chunks at one commit.
 
@@ -366,6 +366,19 @@ def audit_event_ledger_v3_payload_locations(
     blob_entry_read_count = 0
     phase_item_position = 0
 
+    def reserve_next_phase_batch() -> None:
+        if max_phase_items_per_invocation is None or ensure_next_batch_capacity is None:
+            raise EventLedgerV3PayloadInventoryError(
+                "resumable v3 payload inventory has no next-batch reservation"
+            )
+        expected_physical_files = 2 * reference_count
+        remaining_expected_files = max(0, expected_physical_files - phase_item_position)
+        next_batch_items = min(
+            max_phase_items_per_invocation,
+            max(1, remaining_expected_files),
+        )
+        ensure_next_batch_capacity(next_batch_items)
+
     def partial_result() -> EventLedgerV3PayloadInventoryResult:
         return EventLedgerV3PayloadInventoryResult(
             location_reference_count=reference_count,
@@ -468,7 +481,7 @@ def audit_event_ledger_v3_payload_locations(
                                 f"{orphan_descriptor_count} unreferenced descriptor object(s)"
                             )
                         assert ensure_next_batch_capacity is not None
-                        ensure_next_batch_capacity()
+                        reserve_next_phase_batch()
                         return partial_result()
                     descriptor_shard_counts[shard_index] += 1
                     if descriptor_shard_counts[shard_index] > MAX_FILES_PER_PREFIX_SHARD:
@@ -558,7 +571,7 @@ def audit_event_ledger_v3_payload_locations(
                                     f"v3 payload chunk directories contain {orphan_chunk_count} unindexed orphan file(s)"
                                 )
                             assert ensure_next_batch_capacity is not None
-                            ensure_next_batch_capacity()
+                            reserve_next_phase_batch()
                             return partial_result()
                         if shard_index is not None:
                             shard_counts[shard_index] += 1

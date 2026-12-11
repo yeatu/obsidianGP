@@ -502,7 +502,15 @@ def audit_catalogue_object_files(
                             and object_file_count
                             >= phase_position + max_phase_items_per_invocation
                         ):
-                            reserve_next_batch(max_phase_items_per_invocation)
+                            remaining_indexed_items = max(
+                                0,
+                                indexed_count - object_file_count,
+                            )
+                            next_batch_items = min(
+                                max_phase_items_per_invocation,
+                                max(1, remaining_indexed_items),
+                            )
+                            reserve_next_batch(next_batch_items)
                             return CatalogueObjectAuditResult(
                                 commit_sha=commit_sha,
                                 family_counts=tuple(
