@@ -1,5 +1,8 @@
+import os
 import sqlite3
+import stat
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -418,6 +421,64 @@ class StoreLeaseTests(unittest.TestCase):
 
         with self.assertRaisesRegex(RuntimeError, "request-event table"):
             SQLiteStore(database)
+
+
+
+    @unittest.skipUnless(os.name == "posix", "POSIX filesystem permission contract")
+    def test_database_and_parent_directory_are_owner_only(self):
+        self.assertEqual(stat.S_IMODE(self.database.parent.stat().st_mode), 0o700)
+        self.assertEqual(stat.S_IMODE(self.database.stat().st_mode), 0o600)
+
+        # The directory protects WAL/SHM sidecars as well as the main database.
+        keeper = self.store._connect()
+        try:
+            self.store.open_circuit("private-test", "core", time.time() + 60)
+            self.assertEqual(stat.S_IMODE(self.database.parent.stat().st_mode), 0o700)
+        finally:
+            keeper.close()
+
+    @unittest.skipUnless(os.name == "posix", "POSIX filesystem permission contract")
+    def test_existing_permissive_database_is_tightened_before_open(self):
+        database = Path(self.temp.name) / "permissive-existing.sqlite3"
+        connection = sqlite3.connect(database)
+        connection.close()
+        database.chmod(0o644)
+
+        SQLiteStore(database)
+
+        self.assertEqual(stat.S_IMODE(database.stat().st_mode), 0o600)
+
+    @unittest.skipUnless(os.name == "posix", "POSIX filesystem permission contract")
+    def test_insecure_database_parent_is_rejected(self):
+        parent = Path(self.temp.name) / "shared-directory"
+        parent.mkdir(mode=0o700)
+        parent.chmod(0o755)
+
+        with self.assertRaisesRegex(ValueError, "parent directory.*mode 0700"):
+            SQLiteStore(parent / "gateway.sqlite3")
+
+    @unittest.skipUnless(os.name == "posix", "POSIX filesystem permission contract")
+    def test_database_symlink_is_rejected_without_opening_target(self):
+        target = Path(self.temp.name) / "target.sqlite3"
+        sqlite3.connect(target).close()
+        link = Path(self.temp.name) / "linked.sqlite3"
+        link.symlink_to(target)
+        original_size = target.stat().st_size
+
+        with self.assertRaisesRegex(ValueError, "regular, non-symlink"):
+            SQLiteStore(link)
+
+        self.assertEqual(target.stat().st_size, original_size)
+
+    @unittest.skipUnless(os.name == "posix", "POSIX filesystem permission contract")
+    def test_database_hard_link_is_rejected(self):
+        target = Path(self.temp.name) / "target-hardlink.sqlite3"
+        sqlite3.connect(target).close()
+        linked = Path(self.temp.name) / "linked-hardlink.sqlite3"
+        os.link(target, linked)
+
+        with self.assertRaisesRegex(ValueError, "single-link"):
+            SQLiteStore(linked)
 
 
 if __name__ == "__main__":
