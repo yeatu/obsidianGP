@@ -3485,6 +3485,8 @@ def audit_event_ledger_stream(
         phase_counts["orphan_payload_chunks"] = {
             "file_count": payload_chunk_file_count or 0,
             "orphan_count": orphan_payload_chunk_file_count or 0,
+            "descriptor_file_count": payload_chunk_descriptor_file_count or 0,
+            "descriptor_orphan_count": orphan_payload_chunk_descriptor_count or 0,
         }
     if scan_orphan_taxonomy_snapshots:
         phase_counts["orphan_taxonomy_snapshots"] = {
@@ -3538,6 +3540,8 @@ def audit_event_ledger_stream(
         payload_chunks_verified=payload_chunks_verified,
         payload_chunk_file_count=payload_chunk_file_count,
         orphan_payload_chunk_file_count=orphan_payload_chunk_file_count,
+        payload_chunk_descriptor_file_count=payload_chunk_descriptor_file_count,
+        orphan_payload_chunk_descriptor_count=orphan_payload_chunk_descriptor_count,
         taxonomy_snapshots_verified=taxonomy_snapshots_verified,
         taxonomy_snapshot_file_count=taxonomy_snapshot_file_count,
         orphan_taxonomy_snapshot_count=orphan_taxonomy_snapshot_count,
