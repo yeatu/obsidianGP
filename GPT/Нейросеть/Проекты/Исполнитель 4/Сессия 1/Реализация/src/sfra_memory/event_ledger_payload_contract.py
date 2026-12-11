@@ -20,7 +20,7 @@ PAYLOAD_CHUNK_KEY_V1 = (
     "sha256(domain-separated-payload-chunk-namespace-and-digest-v1)"
 )
 PAYLOAD_CHUNK_DIGEST_VALUE_V1 = "sha256-digest-v1"
-PAYLOAD_CHUNK_LOCATION_VALUE_V1 = "sfra.memory.payload-chunk-location.v1"
+PAYLOAD_CHUNK_LOCATION_REF_VALUE_V1 = "sha256-reference-to-sfra.memory.payload-chunk-location.v1"
 MAX_ROOT_DESCRIPTOR_BYTES = 512 * 1024
 _SHA256_REF_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
 
@@ -39,7 +39,7 @@ class PayloadChunkRootValueContract:
 
     @property
     def uses_exact_locations(self) -> bool:
-        return self.value_format == PAYLOAD_CHUNK_LOCATION_VALUE_V1
+        return self.value_format == PAYLOAD_CHUNK_LOCATION_REF_VALUE_V1
 
 
 def payload_chunk_root_contract_fields(schema_version: int) -> dict[str, str]:
@@ -56,7 +56,7 @@ def payload_chunk_root_contract_fields(schema_version: int) -> dict[str, str]:
     if schema_version == 3:
         return {
             "payload_chunk_key": PAYLOAD_CHUNK_KEY_V1,
-            "payload_chunk_value": PAYLOAD_CHUNK_LOCATION_VALUE_V1,
+            "payload_chunk_value": PAYLOAD_CHUNK_LOCATION_REF_VALUE_V1,
         }
     raise PayloadChunkRootContractError("unsupported EventLedger payload-chunk root version")
 
@@ -93,16 +93,14 @@ def parse_payload_chunk_root_value_contract(
             root_bytes.decode("utf-8", errors="strict"),
             object_pairs_hook=_unique_object,
         )
+        canonical_root = canonical_json_bytes(root)
     except PayloadChunkRootContractError:
         raise
-    except (UnicodeDecodeError, json.JSONDecodeError, ValueError):
+    except (UnicodeDecodeError, json.JSONDecodeError, ValueError, RecursionError):
         raise PayloadChunkRootContractError(
             "EventLedger root descriptor is not valid unambiguous UTF-8 JSON"
         ) from None
-    if (
-        not isinstance(root, dict)
-        or canonical_json_bytes(root) != root_bytes
-    ):
+    if not isinstance(root, dict) or canonical_root != root_bytes:
         raise PayloadChunkRootContractError(
             "EventLedger root descriptor is not a canonical JSON object"
         )
@@ -154,14 +152,14 @@ def parse_payload_chunk_root_value_contract(
         )
 
     if schema_version == 3 and ledger_format == EVENT_LEDGER_V3_FORMAT:
-        if root.get("payload_chunk_value") != PAYLOAD_CHUNK_LOCATION_VALUE_V1:
+        if root.get("payload_chunk_value") != PAYLOAD_CHUNK_LOCATION_REF_VALUE_V1:
             raise PayloadChunkRootContractError(
-                "EventLedger v3 must explicitly declare the payload-chunk location value format"
+                "EventLedger v3 must explicitly declare the location-descriptor SHA-256 reference value format"
             )
         return PayloadChunkRootValueContract(
             schema_version=3,
             key_format=PAYLOAD_CHUNK_KEY_V1,
-            value_format=PAYLOAD_CHUNK_LOCATION_VALUE_V1,
+            value_format=PAYLOAD_CHUNK_LOCATION_REF_VALUE_V1,
         )
 
     raise PayloadChunkRootContractError(
