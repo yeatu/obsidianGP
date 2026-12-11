@@ -5841,7 +5841,10 @@ def test_streaming_event_audit_preflights_full_catalogue_inventory_before_cursor
     # A valid three-object catalogue cannot complete under a two-item replay
     # budget. Reject it before scanning the physical object directory or
     # hydrating any object, rather than issuing a cursor that can never finish.
-    assert OBJECT_DIRECTORY_PREFIX not in port.path_scan_calls
+    assert not any(
+        prefix == OBJECT_DIRECTORY_PREFIX
+        for _commit, prefix in port.path_scan_calls
+    )
     assert not [
         path for _commit, path in port.read_calls
         if path.startswith(OBJECT_DIRECTORY_PREFIX)
