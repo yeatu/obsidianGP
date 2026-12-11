@@ -785,9 +785,9 @@ def test_public_v3_audit_combines_interaction_replay_and_inventory_under_one_262
 
     def capture_child(self, limit: int, *, purpose: str):
         child = original_child(self, limit, purpose=purpose)
-        if purpose == "interactions event manifest chunk exact-path reads":
+        if purpose == "interactions manifest chunk reads and physical inventory":
             created_budgets["interactions"] = child
-        elif purpose == "artifacts event manifest chunk exact-path reads":
+        elif purpose == "artifacts manifest chunk reads and physical inventory":
             created_budgets["artifacts"] = child
         elif purpose == "v3 descriptor exact-path reads and directory inventory":
             created_budgets["descriptors"] = child
