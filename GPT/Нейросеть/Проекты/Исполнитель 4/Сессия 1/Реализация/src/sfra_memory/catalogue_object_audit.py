@@ -89,7 +89,14 @@ def _read_exact(
             raise CatalogueObjectAuditError(
                 "network-backed catalogue object reads require read_file_streaming_with_budget()"
             )
-        return reader(commit_sha, path, tree_get_budget=tree_get_budget)
+        try:
+            return reader(commit_sha, path, tree_get_budget=tree_get_budget)
+        except CatalogueObjectAuditError:
+            raise
+        except Exception as exc:
+            raise CatalogueObjectAuditError(
+                "bounded exact-commit catalogue object read failed"
+            ) from exc
     reader = getattr(port, "read_file_streaming", None)
     if not callable(reader):
         reader = port.read_file
