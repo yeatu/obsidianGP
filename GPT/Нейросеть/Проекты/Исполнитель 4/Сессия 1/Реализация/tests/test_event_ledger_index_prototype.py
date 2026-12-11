@@ -4536,6 +4536,44 @@ def test_assignment_reference_inventory_rejects_partial_blob_entry_capability_be
     assert iterator_calls == []
 
 
+def test_assignment_reference_inventory_rejects_network_path_only_adapter_before_walk() -> None:
+    port = make_candidate_assignment_history()
+    original_read_file = port.read_file
+    iterator_calls: list[str] = []
+
+    def read_file_streaming_with_budget(
+        commit_sha: str,
+        path: str,
+        *,
+        tree_get_budget: GitTreeRequestBudget,
+    ) -> bytes | None:
+        tree_get_budget.consume()
+        return original_read_file(commit_sha, path)
+
+    def iter_paths(commit_sha: str, prefix: str):
+        iterator_calls.append(prefix)
+        raise AssertionError("network path-only inventory must fail before iteration")
+        yield  # pragma: no cover
+
+    # Network-backed adapters must expose immutable blob entries for this
+    # content-bearing inventory. A path-only adapter would re-resolve every
+    # file through the unbudgeted exact-path compatibility reader.
+    port.network_backed = True
+    port.read_file_streaming_with_budget = read_file_streaming_with_budget
+    port.iter_paths = iter_paths
+
+    with pytest.raises(
+        EventLedgerStreamAuditError,
+        match="network-backed facet-assignment reference scan requires",
+    ):
+        audit_event_ledger_stream(
+            port,
+            port.head,
+            scan_orphan_facet_assignment_references=True,
+        )
+    assert iterator_calls == []
+
+
 def test_assignment_reference_cursor_rejects_changed_profile_and_snapshot() -> None:
     port = make_candidate_assignment_history()
     catalogue = json.loads(
