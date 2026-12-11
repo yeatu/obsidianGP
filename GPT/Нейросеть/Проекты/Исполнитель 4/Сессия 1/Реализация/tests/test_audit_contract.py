@@ -65,6 +65,7 @@ def test_event_ledger_profile_factory_binds_scan_phases_and_replay_budgets() -> 
         page_size=32,
         max_pages=2,
         max_work_pages=4,
+        max_phase_items_per_invocation=7,
         scan_orphan_event_records=True,
         scan_orphan_taxonomy_snapshots=True,
         scan_catalogue_objects=True,
@@ -80,6 +81,8 @@ def test_event_ledger_profile_factory_binds_scan_phases_and_replay_budgets() -> 
     )
     assert profile.max_event_pages_per_invocation == 2
     assert profile.max_event_work_pages_per_invocation == 4
+    assert profile.max_phase_items_per_invocation == 7
+    assert profile.to_payload()["max_phase_items_per_invocation"] == 7
     assert profile.auditor_contract == "sfra.memory.event-ledger-stream-audit.v1"
     assert profile.path_traversal_contract == "sfra.memory.event-ledger-bplus-cursor.gitdata-iter-paths-dfs-nonlexical.v1"
 
@@ -109,11 +112,37 @@ def test_event_ledger_profile_digest_binds_cursor_budgets_and_scan_options() -> 
         max_work_pages=4,
         scan_catalogue_objects=True,
     )
+    changed_phase_batch = AuditProfile.for_event_ledger_stream(
+        page_size=32,
+        max_pages=2,
+        max_work_pages=4,
+        max_phase_items_per_invocation=8,
+    )
 
     assert base.sha256 != changed_forward_budget.sha256
     assert base.sha256 != changed_work_budget.sha256
     assert base.sha256 != changed_scan.sha256
+    assert base.sha256 != changed_phase_batch.sha256
+    assert AuditProfile.for_event_ledger_stream().sha256 == base_profile_digest_without_optional_phase_cap()
 
+
+
+def test_phase_item_cap_must_fit_within_global_inventory_cap() -> None:
+    with pytest.raises(
+        AuditContractError,
+        match="max_phase_items_per_invocation",
+    ):
+        AuditProfile.for_event_ledger_stream(
+            max_items_per_invocation=10,
+            max_phase_items_per_invocation=11,
+        )
+    with pytest.raises(
+        AuditContractError,
+        match="max_phase_items_per_invocation",
+    ):
+        AuditProfile.for_event_ledger_stream(
+            max_phase_items_per_invocation=True,
+        )
 
 def test_event_ledger_profile_round_trips_through_report_serialization() -> None:
     profile = AuditProfile.for_event_ledger_stream(
