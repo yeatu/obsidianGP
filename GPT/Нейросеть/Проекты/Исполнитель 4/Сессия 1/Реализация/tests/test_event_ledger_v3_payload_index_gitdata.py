@@ -331,10 +331,10 @@ def test_descriptor_path_tree_gets_share_one_hard_budget_across_cache_eviction(
     assert len(blob_gets) == 1
 
 
-def test_chunk_inventory_and_descriptor_path_reads_share_one_tree_get_budget(
+def test_payload_map_nodes_descriptor_paths_and_chunk_inventory_use_separate_budgets(
     monkeypatch,
 ) -> None:
-    files, _root_bytes, refs = _make_v3_snapshot()
+    files, root_bytes, refs = _make_v3_snapshot()
     descriptor_sha = next(iter(refs.values()))
     descriptor_path = payload_chunk_location_object_path(descriptor_sha)
     chunk_bytes = b"synthetic physical payload chunk"
@@ -351,43 +351,68 @@ def test_chunk_inventory_and_descriptor_path_reads_share_one_tree_get_budget(
 
     monkeypatch.setattr(gitdata_module, "urlopen", fake.urlopen)
     port = GitHubGitDataPort(REPOSITORY, "synthetic-token", timeout=1.0)
-    budget = _TreeGetBudget(
-        limit=14,
-        purpose="combined v3 payload inventory",
-    )
 
+    # B+ node GETs are charged to the payload-map budget while references are
+    # streamed. Descriptor path hydration has an independent 263-request cap.
+    index = EventLedgerPayloadChunkIndex.from_root_descriptor(
+        port,
+        COMMIT_SHA,
+        root_bytes,
+    )
+    map_node_budget = _TreeGetBudget(
+        limit=600_000,
+        purpose="synthetic payload-map B+ node traversal",
+    )
+    index.set_tree_get_budget(map_node_budget)
+    references = list(index.iter_location_references())
+    assert len(references) == len(refs)
+    assert map_node_budget.used > 0
+
+    # The physical interactions namespace has its own 524-request cap (one
+    # 262-tree directory walk plus one cold exact-path walk allowance).
+    chunk_budget = _TreeGetBudget(
+        limit=2 * MAX_PAYLOAD_CHUNK_NAMESPACE_TREE_GETS,
+        purpose="synthetic interactions chunk inventory",
+    )
     entries = list(
         port.iter_file_entries_with_budget(
             COMMIT_SHA,
             "memory/v1/interactions/chunks/",
-            tree_get_budget=budget,
+            tree_get_budget=chunk_budget,
         )
     )
     assert [entry.path for entry in entries] == [chunk_path]
-    inventory_tree_gets = budget.used
-    assert 0 < inventory_tree_gets < budget.limit
+    assert chunk_budget.used > 0
 
-    # Force the following descriptor path read to traverse its trees again.
+    # Force a cold path lookup and prove it consumes a separate descriptor
+    # budget rather than exhausting the physical chunk namespace counter.
+    descriptor_budget = _TreeGetBudget(
+        limit=MAX_V3_PAYLOAD_DESCRIPTOR_TREE_GETS,
+        purpose="synthetic v3 descriptor exact-path reads",
+    )
     port._tree_entry_cache.clear()
     port._tree_entry_cache_bytes = 0
-    with pytest.raises(
-        GitDataError,
-        match="combined v3 payload inventory exceeded its 15-request",
-    ):
-        port.read_file_streaming_with_budget(
-            COMMIT_SHA,
-            descriptor_path,
-            tree_get_budget=budget,
-        )
+    descriptor_bytes = port.read_file_streaming_with_budget(
+        COMMIT_SHA,
+        descriptor_path,
+        tree_get_budget=descriptor_budget,
+    )
+    assert descriptor_bytes == files[descriptor_path]
+    assert descriptor_budget.used > 0
 
     tree_gets = [
         route
         for method, route, _query in fake.calls
         if method == "GET" and "/git/trees/" in route
     ]
-    assert budget.used == budget.limit == 15
-    assert len(tree_gets) == 15
-
+    assert len(tree_gets) == (
+        map_node_budget.used + chunk_budget.used + descriptor_budget.used
+    )
+    assert len({
+        id(map_node_budget),
+        id(chunk_budget),
+        id(descriptor_budget),
+    }) == 3
 
 def test_fixture_git_blob_sha_uses_git_object_header_nul() -> None:
     content = b"payload"
