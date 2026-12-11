@@ -3963,6 +3963,58 @@ def test_streaming_audit_resumes_terminal_event_record_inventory_phase() -> None
     assert port.path_scan_calls[-1] == (exact_commit, EVENT_RECORD_PATH_PREFIX)
 
 
+def test_terminal_event_cursor_reserves_full_next_batch_after_manifest_replay() -> None:
+    port, _root = make_empty_atomic_ledger_port()
+    for number in (1, 2):
+        record, chunk_path, chunk_bytes = interaction_chunk_record(number)
+        append_synthetic_payload_event(
+            port,
+            number=number,
+            record_kind="interaction_record",
+            payload_record=record,
+            chunk_path=chunk_path,
+            chunk_bytes=chunk_bytes,
+        )
+
+    existing_event_paths = sorted(
+        path
+        for path in port.snapshots[port.head]
+        if path.startswith(EVENT_RECORD_PATH_PREFIX)
+    )
+    orphan_digests = (
+        "sha256:" + "f" * 64,
+        "sha256:" + "f" * 63 + "e",
+    )
+    orphan_paths = tuple(event_record_path(digest) for digest in orphan_digests)
+    assert max(existing_event_paths) < min(orphan_paths)
+    port.commit_files(
+        {
+            orphan_paths[0]: b"synthetic orphan event record one",
+            orphan_paths[1]: b"synthetic orphan event record two",
+        },
+        expected_head=port.head,
+        message="Synthetic phase-resume aggregate-budget regression",
+    )
+
+    # Event replay consumes two manifest parts. The first terminal batch
+    # consumes two indexed event-record paths, leaving only one slot in the
+    # aggregate budget. A two-item forward cap cannot be replayed safely:
+    # the next invocation would repeat both manifests and the two-item prefix.
+    with pytest.raises(
+        EventLedgerStreamAuditError,
+        match="cannot replay its saved prefix and process the full next forward batch",
+    ):
+        audit_event_ledger_stream(
+            port,
+            port.head,
+            page_size=2,
+            scan_orphan_event_records=True,
+            max_work_pages=1,
+            max_items_per_invocation=5,
+            max_phase_items_per_invocation=2,
+        )
+
+
 def test_phase_inventory_cursor_rejects_changed_batch_profile_or_snapshot() -> None:
     port, _root = make_empty_atomic_ledger_port()
     for number in range(1, 4):
