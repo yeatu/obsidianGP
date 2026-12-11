@@ -220,11 +220,15 @@ Merged PR #746 provides `audit_event_ledger_stream(resume_cursor=...)` and `next
 
 Draft PR #833 is the consolidated current candidate for independent v3 descriptor-object inventory and public Auditor integration:
 
-- Current exact HEAD: `17fadb53ae88d34309091f85b120222b2a6beedd`, based on main `c9432e324d6e65a893849aec6960492ac77b1bc5`.
-- Synthetic Producer Integration: success, run `48842881267`.
-- Foundation: in progress at the time of this status update, run `48842881309`.
-- The 262-request interaction/artifact child budgets and 263-request descriptor-directory child budget are now composed with the shared 4,096-request invocation budget.
-- Two reviewed gaps remain before this can be accepted: the shared budget is created only after the initial EventLedger HEAD/root exact-path reads, and `GitDataError` can escape without normalization when the budget is exhausted during B+ node or descriptor reads. PR #833 remains Draft.
+- Current exact HEAD: `444f0db6eb74214d8dc9b42b0d265c57e4bd2f7a`, based on main `c9432e324d6e65a893849aec6960492ac77b1bc5`.
+- Synthetic Producer Integration: in progress, run `48844275459`.
+- Foundation: in progress, run `48844275464`.
+- The 262-request interaction/artifact child budgets and 263-request descriptor-directory child budget are composed with one shared 4,096-request invocation budget.
+- The latest candidate creates that budget before reading EventLedger HEAD/root and reuses it through B+ node reads, event-manifest descriptor/chunk reads and the three terminal inventory walks.
+- Persisted B+ read exhaustion is normalized to `CatalogueIndexError`; descriptor read exhaustion to `EventLedgerPayloadIndexError`; the public opener converts these to `EventLedgerStreamAuditError`.
+- A public cross-phase regression now enables `scan_orphan_payload_chunks=True`, tracks the same budget object through bootstrap, event replay and all three inventory walks, and compares final `tree_get_attempts` telemetry with the shared counter.
+
+These are implementation and test changes on a Draft candidate, not an accepted or merged runtime. Keep #833 Draft until Foundation and Synthetic Producer Integration both pass on this exact HEAD and the remaining review is resolved.
 
 The older split #824/#829 branches are predecessor implementation candidates, not the current integration line. #827 is closed as superseded.
 
