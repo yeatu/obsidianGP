@@ -1464,6 +1464,338 @@ def _open_event_ledger_audit_indexes(
         ) from exc
 
 
+class _V3PayloadLocationInventory:
+    """Disk-backed, exact-commit view of map-referenced v3 location descriptors."""
+
+    def __init__(
+        self,
+        temporary_directory: tempfile.TemporaryDirectory,
+        connection: sqlite3.Connection,
+    ) -> None:
+        self._temporary_directory = temporary_directory
+        self._connection = connection
+        self._closed = False
+
+    def resolve(self, namespace: str, digest: str):
+        """Return one descriptor already verified against the v3 fourth-root map."""
+        from .event_ledger_payload_index import ResolvedPayloadChunkLocation
+
+        key = payload_chunk_key(namespace, digest)
+        try:
+            row = self._connection.execute(
+                "SELECT descriptor_sha, path, path_scheme, descriptor_seen "
+                "FROM expected WHERE mapping_key = ?",
+                (key,),
+            ).fetchone()
+        except sqlite3.Error as exc:
+            raise EventLedgerStreamAuditError(
+                "staged v3 payload-location lookup failed"
+            ) from exc
+        if row is None or row[3] != 1:
+            return None
+        return ResolvedPayloadChunkLocation(
+            schema_version=3,
+            namespace=namespace,
+            sha256=digest,
+            path_scheme=row[2],
+            path=row[1],
+            location_descriptor_sha256=row[0],
+        )
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        try:
+            self._connection.close()
+        finally:
+            self._temporary_directory.cleanup()
+
+    def __del__(self) -> None:
+        try:
+            self.close()
+        except Exception:
+            # Destructors must not mask the audit's original failure.
+            pass
+
+
+def _build_v3_payload_location_inventory(
+    port: Any,
+    commit_sha: str,
+    payload_index: Any,
+    *,
+    iter_file_entries: Any,
+    read_blob_entry: Any,
+    use_blob_entries: bool,
+    iter_paths: Any,
+    read_exact_file: Any,
+    consume_inventory_item: Callable[[str], None],
+    max_items_per_invocation: int,
+) -> _V3PayloadLocationInventory:
+    """Stage v3 B+ references and their exact descriptor blobs with bounded RAM.
+
+    The B+ map is streamed with its node cache cleared at each node. A temporary
+    SQLite table stores only compact descriptor references and resolved paths,
+    with a fixed page-cache budget. The descriptor directory is walked once,
+    so thousands of point lookups cannot bypass the namespace Git Tree GET cap.
+    Unreferenced descriptor blobs are deliberately not classified here; this
+    stage validates only descriptors named by the exact v3 fourth-root.
+    """
+    from .payload_chunk_location_objects import (
+        MAX_PAYLOAD_CHUNK_LOCATION_OBJECT_BYTES,
+        PAYLOAD_CHUNK_LOCATION_OBJECT_PATH_PREFIX,
+        parse_payload_chunk_location_object,
+        payload_chunk_location_object_path,
+    )
+
+    if getattr(payload_index, "schema_version", None) != 3:
+        raise EventLedgerStreamAuditError(
+            "v3 descriptor inventory requires an explicit EventLedger v3 payload map"
+        )
+    reference_count = getattr(payload_index, "location_reference_count", None)
+    if (
+        type(reference_count) is not int
+        or reference_count < 0
+        or reference_count > max_items_per_invocation
+    ):
+        raise EventLedgerStreamAuditError(
+            "v3 payload location-reference count exceeds the bounded audit item budget"
+        )
+    iterator = getattr(payload_index, "iter_location_references", None)
+    if not callable(iterator):
+        raise EventLedgerStreamAuditError(
+            "v3 payload index has no bounded location-reference iterator"
+        )
+    if not use_blob_entries and not callable(iter_paths):
+        raise EventLedgerStreamAuditError(
+            "v3 descriptor inventory requires exact-commit file-entry or path iteration"
+        )
+
+    temporary_directory = tempfile.TemporaryDirectory(
+        prefix="sfra-audit-v3-locations-"
+    )
+    connection: sqlite3.Connection | None = None
+    try:
+        database_path = os.path.join(
+            temporary_directory.name,
+            "location-references.sqlite3",
+        )
+        connection = sqlite3.connect(database_path)
+        connection.execute("PRAGMA journal_mode = OFF")
+        connection.execute("PRAGMA synchronous = OFF")
+        connection.execute("PRAGMA temp_store = FILE")
+        connection.execute("PRAGMA cache_size = -1024")
+        connection.execute(
+            "CREATE TABLE expected ("
+            "mapping_key TEXT PRIMARY KEY, "
+            "descriptor_sha TEXT NOT NULL UNIQUE, "
+            "descriptor_seen INTEGER NOT NULL DEFAULT 0, "
+            "path TEXT, "
+            "path_scheme TEXT"
+            ")"
+        )
+
+        observed_references = 0
+        try:
+            for mapping_key, descriptor_sha in iterator():
+                observed_references += 1
+                if (
+                    observed_references > reference_count
+                    or not isinstance(mapping_key, str)
+                    or not SHA256_REF_RE.fullmatch(mapping_key)
+                    or not isinstance(descriptor_sha, str)
+                    or not SHA256_REF_RE.fullmatch(descriptor_sha)
+                ):
+                    raise EventLedgerStreamAuditError(
+                        "v3 payload map emitted a malformed or excess location reference"
+                    )
+                connection.execute(
+                    "INSERT INTO expected(mapping_key, descriptor_sha) VALUES (?, ?)",
+                    (mapping_key, descriptor_sha),
+                )
+        except EventLedgerStreamAuditError:
+            raise
+        except sqlite3.IntegrityError as exc:
+            raise EventLedgerStreamAuditError(
+                "v3 payload map contains duplicate location keys or descriptor references"
+            ) from exc
+        except Exception as exc:
+            raise EventLedgerStreamAuditError(
+                "v3 payload location-reference stream could not be staged"
+            ) from exc
+        if observed_references != reference_count:
+            raise EventLedgerStreamAuditError(
+                "v3 payload location-reference stream count disagrees with its root"
+            )
+        connection.commit()
+
+        descriptor_directory_prefix = (
+            PAYLOAD_CHUNK_LOCATION_OBJECT_PATH_PREFIX.rsplit("sha256/", 1)[0]
+        )
+        descriptor_inventory = (
+            iter_file_entries(commit_sha, descriptor_directory_prefix)
+            if use_blob_entries
+            else iter_paths(commit_sha, descriptor_directory_prefix)
+        )
+        descriptor_shard_counts = [0] * 256
+        for item in descriptor_inventory:
+            if use_blob_entries:
+                entry = item
+                descriptor_path = getattr(entry, "path", None)
+                if (
+                    getattr(entry, "commit_sha", None) != commit_sha
+                    or not isinstance(descriptor_path, str)
+                ):
+                    raise EventLedgerStreamAuditError(
+                        "v3 location-descriptor blob entry is not pinned to the audited commit"
+                    )
+                declared_size = getattr(entry, "size", None)
+                if declared_size is not None and (
+                    type(declared_size) is not int
+                    or not 1 <= declared_size <= MAX_PAYLOAD_CHUNK_LOCATION_OBJECT_BYTES
+                ):
+                    raise EventLedgerStreamAuditError(
+                        "v3 location-descriptor blob entry is oversized or has an invalid size"
+                    )
+            else:
+                entry = None
+                descriptor_path = item
+                declared_size = None
+
+            if (
+                not isinstance(descriptor_path, str)
+                or not descriptor_path.startswith(descriptor_directory_prefix)
+            ):
+                raise EventLedgerStreamAuditError(
+                    "v3 descriptor iterator returned a path outside its exact directory prefix"
+                )
+            relative_path = descriptor_path[len(descriptor_directory_prefix):]
+            match = re.fullmatch(
+                r"sha256/([0-9a-f]{2})/([0-9a-f]{62})[.]json",
+                relative_path,
+            )
+            if match is None:
+                raise EventLedgerStreamAuditError(
+                    "v3 location-descriptor directory contains a non-canonical digest path"
+                )
+            shard_hex, suffix = match.groups()
+            descriptor_sha = "sha256:" + shard_hex + suffix
+            if payload_chunk_location_object_path(descriptor_sha) != descriptor_path:
+                raise EventLedgerStreamAuditError(
+                    "v3 location-descriptor path is not canonical for its digest"
+                )
+            shard_index = int(shard_hex, 16)
+            descriptor_shard_counts[shard_index] += 1
+            if descriptor_shard_counts[shard_index] > MAX_FILES_PER_PREFIX_SHARD:
+                raise EventLedgerStreamAuditError(
+                    "v3 location-descriptor prefix shard exceeds its configured "
+                    f"{MAX_FILES_PER_PREFIX_SHARD}-file limit"
+                )
+
+            consume_inventory_item("v3 payload location descriptors")
+            expected = connection.execute(
+                "SELECT mapping_key FROM expected WHERE descriptor_sha = ?",
+                (descriptor_sha,),
+            ).fetchone()
+            if expected is None:
+                # Unreferenced descriptor-object blobs are outside this audit
+                # phase. Skip hydration rather than spending blob GETs on them.
+                continue
+
+            raw = (
+                read_blob_entry(entry)
+                if use_blob_entries
+                else read_exact_file(commit_sha, descriptor_path)
+            )
+            if (
+                not isinstance(raw, bytes)
+                or not 1 <= len(raw) <= MAX_PAYLOAD_CHUNK_LOCATION_OBJECT_BYTES
+                or (
+                    use_blob_entries
+                    and declared_size is not None
+                    and len(raw) != declared_size
+                )
+            ):
+                raise EventLedgerStreamAuditError(
+                    "referenced v3 location descriptor is missing, oversized or corrupt"
+                )
+
+            parsed_location = None
+            try:
+                descriptor_value = json.loads(raw.decode("utf-8", errors="strict"))
+                descriptor_chunk_path = (
+                    descriptor_value.get("path")
+                    if isinstance(descriptor_value, dict)
+                    else None
+                )
+                for namespace in ("interactions", "artifacts"):
+                    try:
+                        digest, path_scheme, _shard = parse_payload_chunk_inventory_path(
+                            descriptor_chunk_path,
+                            namespace=namespace,
+                        )
+                        descriptor = parse_payload_chunk_location_object(
+                            raw,
+                            expected_object_sha256=descriptor_sha,
+                            namespace=namespace,
+                            chunk_sha256=digest,
+                        )
+                    except (PayloadChunkPathError, ValueError, TypeError):
+                        continue
+                    if descriptor.location.path_scheme != path_scheme:
+                        continue
+                    parsed_location = descriptor.location
+                    break
+            except (UnicodeDecodeError, json.JSONDecodeError, RecursionError, ValueError, TypeError):
+                parsed_location = None
+
+            if parsed_location is None:
+                raise EventLedgerStreamAuditError(
+                    "referenced v3 payload location descriptor is malformed or does not match its digest"
+                )
+
+            actual_mapping_key = payload_chunk_key(
+                parsed_location.namespace,
+                parsed_location.sha256,
+            )
+            if actual_mapping_key != expected[0]:
+                raise EventLedgerStreamAuditError(
+                    "v3 payload location descriptor does not match its external namespace+digest map key"
+                )
+            connection.execute(
+                "UPDATE expected SET descriptor_seen = 1, path = ?, path_scheme = ? "
+                "WHERE mapping_key = ? AND descriptor_sha = ?",
+                (
+                    parsed_location.path,
+                    parsed_location.path_scheme,
+                    actual_mapping_key,
+                    descriptor_sha,
+                ),
+            )
+
+        missing = connection.execute(
+            "SELECT COUNT(*) FROM expected WHERE descriptor_seen != 1"
+        ).fetchone()[0]
+        if missing:
+            raise EventLedgerStreamAuditError(
+                f"v3 payload map references {missing} missing or mismatched location descriptor file(s)"
+            )
+        connection.commit()
+        return _V3PayloadLocationInventory(temporary_directory, connection)
+    except EventLedgerStreamAuditError:
+        if connection is not None:
+            connection.close()
+        temporary_directory.cleanup()
+        raise
+    except Exception as exc:
+        if connection is not None:
+            connection.close()
+        temporary_directory.cleanup()
+        raise EventLedgerStreamAuditError(
+            "streaming v3 payload location descriptor inventory failed"
+        ) from exc
+
+
 def _validate_payload_inventory_mode(
     payload_index: Any,
     *,
