@@ -228,7 +228,9 @@ def verify_payload_chunk_manifest(
     if not callable(read_part):
         raise PayloadChunkManifestError("payload chunk reader callback is required")
     if (
-        type(manifest.byte_size) is not int
+        type(manifest.version) is not int
+        or manifest.version not in {1, 2}
+        or type(manifest.byte_size) is not int
         or not 1 <= manifest.byte_size <= MAX_PAYLOAD_MANIFEST_BYTES
         or not isinstance(manifest.sha256, str)
         or _SHA256_REF_RE.fullmatch(manifest.sha256) is None
@@ -240,7 +242,6 @@ def verify_payload_chunk_manifest(
 
     running_hash = hashlib.sha256()
     observed_total = 0
-    seen_digests: set[str] = set()
     for part in manifest.parts:
         if not isinstance(part, PayloadChunkManifestPart):
             raise PayloadChunkManifestError("parsed payload manifest contains an invalid part record")
@@ -249,7 +250,7 @@ def verify_payload_chunk_manifest(
             or _SHA256_REF_RE.fullmatch(part.sha256) is None
             or type(part.byte_size) is not int
             or not 1 <= part.byte_size <= MAX_BLOB_BYTES
-            or part.sha256 in seen_digests
+            or not isinstance(part.path_scheme, str)
         ):
             raise PayloadChunkManifestError("parsed payload manifest part metadata is malformed")
         if part.path_scheme not in _SUPPORTED_PATH_SCHEMES:
@@ -275,7 +276,6 @@ def verify_payload_chunk_manifest(
         if observed_total > manifest.byte_size or observed_total > MAX_PAYLOAD_MANIFEST_BYTES:
             raise PayloadChunkManifestError("verified payload chunks exceed the aggregate manifest size")
         running_hash.update(chunk)
-        seen_digests.add(part.sha256)
 
     aggregate_digest = "sha256:" + running_hash.hexdigest()
     if observed_total != manifest.byte_size or aggregate_digest != manifest.sha256:
