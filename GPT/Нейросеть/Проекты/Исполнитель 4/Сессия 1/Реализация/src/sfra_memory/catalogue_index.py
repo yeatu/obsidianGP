@@ -215,10 +215,6 @@ class PersistentBPlusTree:
                 if self._read_path_streaming and self._read_tree_get_budget is not None
                 else None
             )
-            if self._read_tree_get_budget is not None and not callable(budgeted_reader):
-                raise CatalogueIndexError(
-                    "persisted index port cannot account for B+ node Tree GETs in the caller budget"
-                )
             if callable(budgeted_reader):
                 raw = budgeted_reader(
                     self._read_commit_sha,
