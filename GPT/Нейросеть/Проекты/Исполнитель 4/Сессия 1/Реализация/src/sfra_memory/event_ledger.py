@@ -4120,6 +4120,26 @@ def audit_event_ledger_stream(
             "blob_entry_reads": inventory_result.blob_entry_reads,
         }
     elif scan_orphan_payload_chunks:
+        # V2 has no descriptor namespace, but replay has already charged every
+        # manifest-part occurrence. Each exact-pinned digest-map reference
+        # additionally requires one physical chunk file during this full-prefix
+        # replay inventory. Prove M+R fits before opening either namespace;
+        # otherwise a sequence of valid-looking cursors could never complete.
+        v2_reference_count = pair.payload_chunk_count
+        if type(v2_reference_count) is not int or v2_reference_count < 0:
+            raise EventLedgerStreamAuditError(
+                "v2 payload chunk reference count is invalid"
+            )
+        minimum_v2_inventory_items = inventory_items_scanned + v2_reference_count
+        if minimum_v2_inventory_items > max_items_per_invocation:
+            raise EventLedgerStreamAuditError(
+                "v2 payload inventory cannot complete under the shared item budget: "
+                f"{inventory_items_scanned} manifest-part occurrence(s) were replayed and "
+                f"{v2_reference_count} physical chunk file(s) require at least "
+                f"{minimum_v2_inventory_items} items, but the selected profile allows "
+                f"{max_items_per_invocation}"
+            )
+
         iter_file_entries = getattr(port, "iter_file_entries", None)
         read_blob_entry = getattr(port, "read_blob_entry", None)
         has_file_entries = callable(iter_file_entries)
