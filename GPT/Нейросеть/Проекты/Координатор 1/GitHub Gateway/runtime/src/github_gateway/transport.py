@@ -367,6 +367,10 @@ class GitHubApiTransport:
             timeout=connect_timeout,
             context=self._ssl_context,
         )
+        # HTTPConnection.send() may implicitly reconnect after close() when
+        # auto_open is true. A lease-cancelled worker must never resurrect its
+        # socket between the final control.check() and request().
+        connection.auto_open = False
         control.attach(connection)
         try:
             control.check()
