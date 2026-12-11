@@ -365,13 +365,19 @@ def test_artifact_query_scans_bounded_family_before_selecting_newest_window(monk
         lambda candidates, *args, **kwargs: list(candidates),
     )
 
+    # The no-filter path retains only the newest limit in an O(limit) heap.
+    no_filter_result = reader.query_artifacts(limit=2)
+    no_filter_full_result = reader.query_artifacts(limit=4)
+
+    # Facet filtering must apply the same newest-first ordering after filtering.
     result = reader.query_artifacts(required_facets=[INTERACTION_FACET], limit=2)
     full_result = reader.query_artifacts(required_facets=[INTERACTION_FACET], limit=4)
 
-    assert [item["object_sha256"] for item in result] == [artifacts[0], artifacts[2]]
-    assert [item["object_sha256"] for item in full_result] == [
-        artifacts[0], artifacts[2], artifacts[1], artifacts[3]
-    ]
+    expected = [artifacts[0], artifacts[2], artifacts[1], artifacts[3]]
+    assert [item["object_sha256"] for item in no_filter_result] == expected[:2]
+    assert [item["object_sha256"] for item in no_filter_full_result] == expected
+    assert [item["object_sha256"] for item in result] == expected[:2]
+    assert [item["object_sha256"] for item in full_result] == expected
 
 def test_query_memory_sorts_legacy_candidates_without_string_timestamps_last(monkeypatch):
     reader = MemoryReader(InteractionFacetPort())
