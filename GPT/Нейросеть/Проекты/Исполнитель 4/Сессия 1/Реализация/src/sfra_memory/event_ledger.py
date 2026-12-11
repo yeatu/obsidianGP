@@ -1170,6 +1170,8 @@ class EventLedgerStreamAuditResult:
     payload_chunks_verified: int = 0
     payload_chunk_file_count: int | None = None
     orphan_payload_chunk_file_count: int | None = None
+    payload_location_descriptor_file_count: int | None = None
+    payload_location_references_verified: int | None = None
     taxonomy_snapshots_verified: int = 0
     taxonomy_snapshot_file_count: int | None = None
     orphan_taxonomy_snapshot_count: int | None = None
@@ -1466,12 +1468,12 @@ def _validate_payload_inventory_mode(
     *,
     scan_orphan_payload_chunks: bool,
 ) -> None:
-    """Reject incomplete v3 physical reconciliation until its bounded scanner exists."""
+    """Require the descriptor-aware v3 iterator before selecting its physical inventory scan."""
     if scan_orphan_payload_chunks and getattr(payload_index, "schema_version", None) == 3:
-        raise EventLedgerStreamAuditError(
-            "v3 payload location directory reconciliation is not available in this audit pass; "
-            "refusing to run the v2 flat-only orphan scan"
-        )
+        if not callable(getattr(payload_index, "iter_location_references", None)):
+            raise EventLedgerStreamAuditError(
+                "v3 payload location inventory requires the bounded exact-map iterator"
+            )
 
 
 
@@ -3017,7 +3019,9 @@ def audit_event_ledger_stream(
 
     payload_chunk_file_count: int | None = None
     orphan_payload_chunk_file_count: int | None = None
-    if scan_orphan_payload_chunks:
+    payload_location_descriptor_file_count: int | None = None
+    payload_location_references_verified: int | None = None
+    if scan_orphan_payload_chunks and payload_index.schema_version != 3:
         iter_file_entries = getattr(port, "iter_file_entries", None)
         read_blob_entry = getattr(port, "read_blob_entry", None)
         has_file_entries = callable(iter_file_entries)
@@ -3135,6 +3139,35 @@ def audit_event_ledger_stream(
                 "payload chunk directory counts do not match the payload chunk reference index"
             )
 
+    if scan_orphan_payload_chunks and payload_index.schema_version == 3:
+        try:
+            from .event_ledger_v3_payload_inventory import (
+                EventLedgerV3PayloadInventoryError,
+                audit_event_ledger_v3_payload_locations,
+            )
+
+            v3_inventory = audit_event_ledger_v3_payload_locations(
+                port,
+                commit_sha,
+                payload_index,
+                consume_inventory_item=consume_inventory_item,
+                max_map_references=max_items_per_invocation,
+            )
+        except EventLedgerStreamAuditError:
+            raise
+        except EventLedgerV3PayloadInventoryError as exc:
+            raise EventLedgerStreamAuditError(
+                f"candidate v3 payload location inventory audit failed: {exc}"
+            ) from exc
+        payload_chunk_file_count = v3_inventory.payload_chunk_file_count
+        orphan_payload_chunk_file_count = 0
+        payload_location_descriptor_file_count = (
+            v3_inventory.location_descriptor_file_count
+        )
+        payload_location_references_verified = (
+            v3_inventory.location_reference_count
+        )
+
     try:
         entity_registry_summary = entity_registry_audit.validate()
     except EntityRegistryStreamAuditError as exc:
@@ -3197,10 +3230,18 @@ def audit_event_ledger_stream(
             "orphan_count": orphan_event_record_count or 0,
         }
     if scan_orphan_payload_chunks:
-        phase_counts["orphan_payload_chunks"] = {
+        orphan_payload_counts = {
             "file_count": payload_chunk_file_count or 0,
             "orphan_count": orphan_payload_chunk_file_count or 0,
         }
+        if payload_index.schema_version == 3:
+            orphan_payload_counts["location_descriptor_file_count"] = (
+                payload_location_descriptor_file_count or 0
+            )
+            orphan_payload_counts["location_references_verified"] = (
+                payload_location_references_verified or 0
+            )
+        phase_counts["orphan_payload_chunks"] = orphan_payload_counts
     if scan_orphan_taxonomy_snapshots:
         phase_counts["orphan_taxonomy_snapshots"] = {
             "file_count": taxonomy_snapshot_file_count or 0,
@@ -3253,6 +3294,8 @@ def audit_event_ledger_stream(
         payload_chunks_verified=payload_chunks_verified,
         payload_chunk_file_count=payload_chunk_file_count,
         orphan_payload_chunk_file_count=orphan_payload_chunk_file_count,
+        payload_location_descriptor_file_count=payload_location_descriptor_file_count,
+        payload_location_references_verified=payload_location_references_verified,
         taxonomy_snapshots_verified=taxonomy_snapshots_verified,
         taxonomy_snapshot_file_count=taxonomy_snapshot_file_count,
         orphan_taxonomy_snapshot_count=orphan_taxonomy_snapshot_count,
