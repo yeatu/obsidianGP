@@ -5840,7 +5840,7 @@ def test_chunked_interaction_transcript_stream_rejects_noncanonical_json(raw: by
 
 def test_chunked_interaction_transcript_stream_rejects_invalid_utf8() -> None:
     verifier = event_ledger_module._CanonicalJsonObjectArrayStream()
-    verifier.feed(b'[{"content":"\xff"}]')
     with pytest.raises(EventLedgerStreamAuditError):
+        verifier.feed(b'[{"content":"\xff"}]')
         verifier.finish()
 
