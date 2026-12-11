@@ -206,19 +206,18 @@ def test_network_backed_reference_read_rejects_unbudgeted_fallback() -> None:
         assignment_id=assignment_id,
     )
     root_bytes, _root_sha = persist(index, port)
-    reopened = FacetAssignmentLineageIndex.from_root_descriptor(
-        port,
-        COMMIT,
-        root_bytes,
-        network_backed=True,
-    )
-
     with pytest.raises(
         FacetAssignmentLineageError,
-        match="network-backed facet-assignment reference reads require",
+        match="network-backed facet-assignment lineage requires an invocation",
     ):
-        reopened.get_assignment_reference(assignment_id)
+        FacetAssignmentLineageIndex.from_root_descriptor(
+            port,
+            COMMIT,
+            root_bytes,
+            network_backed=True,
+        )
 
+    # Fail before any lazy B+ node read or reference fallback can reach I/O.
     assert port.legacy_read_attempts == []
 
 
