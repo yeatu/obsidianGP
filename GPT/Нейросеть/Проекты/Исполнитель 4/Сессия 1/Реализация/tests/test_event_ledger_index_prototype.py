@@ -1371,17 +1371,17 @@ def test_event_writer_rejects_wrong_combined_chunk_manifest_digest() -> None:
 
 def test_streaming_event_audit_rejects_record_payload_identity_mismatch():
     port, _root = make_empty_atomic_ledger_port()
-    bad_record = {
-        "format": "sfra.interaction-record.v1",
-        "schema_version": 1,
-        "interaction_id": "different-target",
-        "entries": [],
-    }
+    # Keep the record valid under the exact-commit Interaction schema; only
+    # its logical ID differs from the interaction target in the EventLedger.
+    bad_record, chunk_path, chunk_bytes = interaction_chunk_record(1)
+    bad_record["interaction_id"] = "different-target"
     append_synthetic_payload_event(
         port,
         number=1,
         record_kind="interaction_record",
         payload_record=bad_record,
+        chunk_path=chunk_path,
+        chunk_bytes=chunk_bytes,
     )
     with pytest.raises(EventLedgerStreamAuditError, match="logical identity"):
         audit_event_ledger_stream(port, port.head, page_size=1)
