@@ -1192,6 +1192,7 @@ def append_synthetic_payload_event(
     payload_record: dict[str, object],
     chunk_path: str | None = None,
     chunk_bytes: bytes | None = None,
+    event_target_id_override: str | None = None,
 ) -> str:
     if (chunk_path is None) != (chunk_bytes is None):
         raise AssertionError("chunk path and bytes must be supplied together")
@@ -1221,6 +1222,9 @@ def append_synthetic_payload_event(
         else "interaction_id"
     )
     event_value["target"]["target_id"] = payload_record.get(logical_id_field)
+    if event_target_id_override is not None:
+        # Explicit fault injection for the negative logical-identity test only.
+        event_value["target"]["target_id"] = event_target_id_override
     event_bytes = canonical_json_bytes(event_value)
     plan = prepare_event_ledger_commit(
         pair,
@@ -1382,6 +1386,7 @@ def test_streaming_event_audit_rejects_record_payload_identity_mismatch():
         number=1,
         record_kind="interaction_record",
         payload_record=bad_record,
+        event_target_id_override="not-the-payload-id",
     )
     with pytest.raises(EventLedgerStreamAuditError, match="logical identity"):
         audit_event_ledger_stream(port, port.head, page_size=1)
@@ -4233,6 +4238,12 @@ def test_taxonomy_inventory_cursor_reserves_full_next_batch_after_manifest_repla
 
     pair = load_pair_from_atomic_port(port)
     last_event_sha = pair.ordered.get(pair.event_count - 1)
+    last_event_bytes = port.read_file(
+        port.head,
+        event_record_path(last_event_sha),
+    )
+    assert last_event_bytes is not None
+    last_event = json.loads(last_event_bytes)
     catalogue = json.loads(
         port.read_file(port.head, "memory/v1/catalogue/current.json")
     )
@@ -4240,10 +4251,10 @@ def test_taxonomy_inventory_cursor_reserves_full_next_batch_after_manifest_repla
         "generation": pair.event_count,
         "event_head": {
             "sequence": pair.event_count,
-            "event_id": "payload-event-0002",
+            "event_id": last_event["event_id"],
             "event_sha256": last_event_sha,
         },
-        "updated_at": "2026-12-10T14:00:00Z",
+        "updated_at": last_event["created_at"],
     })
     port.commit_files(
         {"memory/v1/catalogue/current.json": canonical_json_bytes(catalogue)},
