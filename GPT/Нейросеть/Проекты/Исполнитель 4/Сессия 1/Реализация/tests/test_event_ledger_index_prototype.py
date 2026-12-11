@@ -2726,6 +2726,7 @@ def test_streaming_event_audit_resumes_by_replaying_exact_prefix() -> None:
         port.head,
         page_size=2,
         scan_orphan_event_records=True,
+        max_work_pages=3,
     )
     first = audit_event_ledger_stream(
         port,
@@ -2733,6 +2734,7 @@ def test_streaming_event_audit_resumes_by_replaying_exact_prefix() -> None:
         page_size=2,
         scan_orphan_event_records=True,
         max_pages=1,
+        max_work_pages=3,
     )
     assert first.complete is False
     assert first.verified_event_count == 2
@@ -2761,6 +2763,7 @@ def test_streaming_event_audit_resumes_by_replaying_exact_prefix() -> None:
         scan_orphan_event_records=True,
         resume_cursor=first.next_cursor,
         max_pages=1,
+        max_work_pages=3,
     )
     assert second.complete is False
     assert second.verified_event_count == 4
@@ -2775,6 +2778,7 @@ def test_streaming_event_audit_resumes_by_replaying_exact_prefix() -> None:
         scan_orphan_event_records=True,
         resume_cursor=second.next_cursor,
         max_pages=1,
+        max_work_pages=3,
     )
     assert final.complete is True
     assert final.verified_event_count == 5
@@ -2961,25 +2965,16 @@ def test_streaming_event_audit_forged_later_cursor_position_cannot_skip_prefix()
     assert resumed.replayed_page_count == 4
 
 
-def test_streaming_event_audit_rejects_resume_when_replay_exceeds_work_budget() -> None:
+def test_streaming_event_audit_rejects_impossible_replay_budget_before_reading_pages() -> None:
     port, _root = make_empty_atomic_ledger_port()
     for number in range(1, 4):
         append_synthetic_event(port, number)
-    partial = audit_event_ledger_stream(
-        port,
-        port.head,
-        page_size=1,
-        max_pages=1,
-        max_work_pages=1,
-    )
-    assert partial.complete is False
-    assert partial.next_cursor is not None
-    with pytest.raises(EventLedgerStreamAuditError, match="work budget"):
+
+    with pytest.raises(EventLedgerStreamAuditError, match="total EventLedger page count"):
         audit_event_ledger_stream(
             port,
             port.head,
             page_size=1,
-            resume_cursor=partial.next_cursor,
             max_pages=1,
             max_work_pages=1,
         )
