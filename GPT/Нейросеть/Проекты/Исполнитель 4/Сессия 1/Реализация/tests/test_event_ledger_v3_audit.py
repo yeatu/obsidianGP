@@ -860,3 +860,32 @@ def test_public_auditor_rejects_corrupt_v3_descriptor_before_chunk_bytes() -> No
         for commit_sha, path in reads
     )
 
+
+def test_public_v3_physical_inventory_fails_closed_without_budgeted_blob_iterator() -> None:
+    from sfra_memory.event_ledger import audit_event_ledger_stream
+
+    port, _record, _chunks, result = _append_public_v3_chunked_interaction()
+
+    class MissingBudgetBlobIteratorPort:
+        def __getattr__(self, name):
+            if name == "iter_file_entries_with_budget":
+                raise AttributeError(name)
+            return getattr(port, name)
+
+        def iter_file_entries(self, commit_sha: str, prefix: str):
+            return iter(())
+
+        def read_blob_entry(self, entry):
+            raise AssertionError("unbudgeted blob hydration must never be reached")
+
+    with pytest.raises(
+        EventLedgerStreamAuditError,
+        match="v3 physical inventory requires a budget-aware blob-entry iterator",
+    ):
+        audit_event_ledger_stream(
+            MissingBudgetBlobIteratorPort(),
+            result.commit_sha,
+            page_size=1,
+            scan_orphan_payload_chunks=True,
+        )
+
