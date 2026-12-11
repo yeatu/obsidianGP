@@ -152,6 +152,22 @@ class GitHubApiTransportTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(all(0 < value <= 0.5 for value in connection.sock.timeouts))
         self.assertEqual(connection.sock.timeouts, sorted(connection.sock.timeouts, reverse=True))
 
+    async def test_transport_total_deadline_expires_during_response_body_read(self):
+        class SlowResponse(FakeResponse):
+            def read(self, size=-1):
+                time.sleep(0.03)
+                return super().read(size)
+
+        self.make_transport(SlowResponse(body=b'{"ok": true}'))
+        with self.assertRaises(GatewayTimeout):
+            await self.transport.get(
+                "/repos/yeatu/obsidianGP/pulls/781",
+                {},
+                {},
+                timeout_seconds=0.01,
+            )
+        self.assertTrue(self.factory.connections[0].closed)
+
     async def test_transport_rejects_trailing_slashes_and_duplicate_request_headers(self):
         self.make_transport()
         with self.assertRaises(ValueError):
