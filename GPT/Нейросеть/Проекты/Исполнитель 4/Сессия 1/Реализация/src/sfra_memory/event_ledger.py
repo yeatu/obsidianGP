@@ -1701,41 +1701,6 @@ def audit_event_ledger_stream(
 
     clear_audit_index_caches()
 
-    inventory_items_scanned = 0
-
-    def consume_inventory_item(phase: str) -> None:
-        nonlocal inventory_items_scanned
-        if inventory_items_scanned >= max_items_per_invocation:
-            raise EventLedgerStreamAuditError(
-                "event-ledger inventory item budget "
-                f"{max_items_per_invocation} exceeded during {phase}"
-            )
-        inventory_items_scanned += 1
-
-    descriptor_inventory = None
-    descriptor_inventory_summary = None
-    if scan_orphan_payload_chunks and payload_index.schema_version == 3:
-        try:
-            from .payload_location_object_audit import (
-                PayloadLocationObjectAuditError,
-                audit_payload_location_descriptor_objects,
-            )
-
-            descriptor_inventory = audit_payload_location_descriptor_objects(
-                port,
-                commit_sha,
-                payload_index,
-                consume_inventory_item=consume_inventory_item,
-            )
-            descriptor_inventory_summary = descriptor_inventory.summary
-            payload_index.set_location_resolver(descriptor_inventory.resolve)
-        except PayloadLocationObjectAuditError as exc:
-            if descriptor_inventory is not None:
-                descriptor_inventory.close()
-            raise EventLedgerStreamAuditError(
-                f"v3 payload location descriptor inventory failed: {exc}"
-            ) from exc
-
     resume_position = 0
     if resume_cursor is not None:
         cursor = _decode_event_ledger_audit_cursor(resume_cursor)
@@ -1790,6 +1755,41 @@ def audit_event_ledger_stream(
             raise EventLedgerStreamAuditError(
                 "audit work budget cannot replay the saved prefix and verify one new page"
             )
+
+    inventory_items_scanned = 0
+
+    def consume_inventory_item(phase: str) -> None:
+        nonlocal inventory_items_scanned
+        if inventory_items_scanned >= max_items_per_invocation:
+            raise EventLedgerStreamAuditError(
+                "event-ledger inventory item budget "
+                f"{max_items_per_invocation} exceeded during {phase}"
+            )
+        inventory_items_scanned += 1
+
+    descriptor_inventory = None
+    descriptor_inventory_summary = None
+    if scan_orphan_payload_chunks and payload_index.schema_version == 3:
+        try:
+            from .payload_location_object_audit import (
+                PayloadLocationObjectAuditError,
+                audit_payload_location_descriptor_objects,
+            )
+
+            descriptor_inventory = audit_payload_location_descriptor_objects(
+                port,
+                commit_sha,
+                payload_index,
+                consume_inventory_item=consume_inventory_item,
+            )
+            descriptor_inventory_summary = descriptor_inventory.summary
+            payload_index.set_location_resolver(descriptor_inventory.resolve)
+        except PayloadLocationObjectAuditError as exc:
+            if descriptor_inventory is not None:
+                descriptor_inventory.close()
+            raise EventLedgerStreamAuditError(
+                f"v3 payload location descriptor inventory failed: {exc}"
+            ) from exc
 
     lineage: FacetAssignmentLineageIndex | None = None
     lineage_head: dict[str, Any] | None = None
