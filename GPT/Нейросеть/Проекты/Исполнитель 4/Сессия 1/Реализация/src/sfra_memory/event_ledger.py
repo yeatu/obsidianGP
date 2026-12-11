@@ -1508,8 +1508,11 @@ def audit_event_ledger_stream(
     manifests are checked one chunk at a time, with a 20 MiB per-record bound.
     Physical chunk inventory reconciles flat/sharded chunk files against the
     exact-commit EventLedger map and validates every descriptor reached by a
-    map reference. It does not enumerate the descriptor-object directory for
-    unreferenced immutable descriptor blobs; that is a separate audit phase.
+    map reference. In v3, descriptor reads, manifest-part exact-path reads and
+    both physical namespace walks share one 262 non-recursive Tree GET budget
+    for the audit invocation; cache hits are free and outbound retries count.
+    It does not enumerate the descriptor-object directory for unreferenced
+    immutable descriptor blobs; that is a separate audit phase.
     Tree-node caches are cleared after every page so memory use does not grow
     with ledger length. max_pages limits forward event pages after replay;
     max_work_pages limits all event pages read in this invocation, including
