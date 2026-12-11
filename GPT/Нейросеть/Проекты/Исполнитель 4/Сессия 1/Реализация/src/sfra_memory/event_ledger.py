@@ -1679,29 +1679,28 @@ def audit_event_ledger_stream(
     if content_digest(root_bytes) != head["root_sha256"]:
         raise EventLedgerStreamAuditError("candidate EventLedger root digest does not match HEAD")
 
-    if scan_orphan_payload_chunks:
-        from .event_ledger_payload_contract import parse_payload_chunk_root_value_contract
-        from .event_ledger_v3_payload_inventory import (
-            MAX_EVENT_LEDGER_V3_PAYLOAD_INVENTORY_TREE_GETS,
-        )
+    from .event_ledger_payload_contract import parse_payload_chunk_root_value_contract
+    from .event_ledger_v3_payload_inventory import (
+        MAX_EVENT_LEDGER_V3_PAYLOAD_INVENTORY_TREE_GETS,
+    )
 
-        try:
-            payload_contract = parse_payload_chunk_root_value_contract(root_bytes)
-        except ValueError as exc:
+    try:
+        payload_contract = parse_payload_chunk_root_value_contract(root_bytes)
+    except ValueError as exc:
+        raise EventLedgerStreamAuditError(
+            f"payload root contract cannot be opened at the exact commit: {exc}"
+        ) from exc
+    if payload_contract.schema_version == 3:
+        payload_tree_get_budget = GitTreeRequestBudget(
+            MAX_EVENT_LEDGER_V3_PAYLOAD_INVENTORY_TREE_GETS
+        )
+        if scan_orphan_payload_chunks and not (
+            callable(getattr(port, "iter_file_entries", None))
+            and callable(getattr(port, "read_blob_entry", None))
+        ):
             raise EventLedgerStreamAuditError(
-                f"payload root contract cannot be opened for inventory: {exc}"
-            ) from exc
-        if payload_contract.schema_version == 3:
-            if not (
-                callable(getattr(port, "iter_file_entries", None))
-                and callable(getattr(port, "read_blob_entry", None))
-            ):
-                raise EventLedgerStreamAuditError(
-                    "public v3 payload inventory requires bounded iter_file_entries()/read_blob_entry() "
-                    "capabilities; an unmetered iter_paths() fallback is not accepted"
-                )
-            payload_tree_get_budget = GitTreeRequestBudget(
-                MAX_EVENT_LEDGER_V3_PAYLOAD_INVENTORY_TREE_GETS
+                "public v3 payload inventory requires bounded iter_file_entries()/read_blob_entry() "
+                "capabilities; an unmetered iter_paths() fallback is not accepted"
             )
 
     if payload_tree_get_budget is None:
