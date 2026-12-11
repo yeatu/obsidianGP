@@ -3244,6 +3244,13 @@ def audit_event_ledger_stream(
                 f"facet-assignment reference directory contains {orphan_facet_assignment_reference_count} orphan file(s)"
             )
 
+    try:
+        entity_registry_summary = entity_registry_audit.validate()
+    except EntityRegistryStreamAuditError as exc:
+        raise EventLedgerStreamAuditError(
+            f"candidate Entity Registry revision/endpoint audit failed: {exc}"
+        ) from exc
+
     event_record_file_count: int | None = None
     orphan_event_record_count: int | None = None
     if scan_orphan_event_records:
@@ -3546,13 +3553,6 @@ def audit_event_ledger_stream(
             raise EventLedgerStreamAuditError(
                 "payload chunk directory counts do not match the payload chunk reference index"
             )
-
-    try:
-        entity_registry_summary = entity_registry_audit.validate()
-    except EntityRegistryStreamAuditError as exc:
-        raise EventLedgerStreamAuditError(
-            f"candidate Entity Registry revision/endpoint audit failed: {exc}"
-        ) from exc
 
     catalogue_object_summary = None
     if scan_catalogue_objects:
