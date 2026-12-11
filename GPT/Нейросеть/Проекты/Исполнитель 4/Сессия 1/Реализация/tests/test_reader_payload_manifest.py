@@ -214,7 +214,7 @@ def test_restore_session_keeps_legacy_v1_flat_transcript_compatible() -> None:
     assert restored["records"][0]["entries"] == entries
     chunk_paths = {path for path in port.snapshots[PINNED_COMMIT] if "/interactions/chunks/" in path}
     assert chunk_paths
-    assert any(path.endswith("/" + "0" * 64 + ".bin") is False for path in chunk_paths)
+    assert all("/chunks/sha256/" not in path for path in chunk_paths)
 
 
 @pytest.mark.parametrize("version", [1, 2])
