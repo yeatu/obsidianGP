@@ -366,9 +366,7 @@ class EventLedgerIndexPair:
         root_bytes: bytes,
     ) -> "EventLedgerIndexPair":
         """Open all four roots at one immutable commit without scanning the trees."""
-        if type(scan_catalogue_objects) is not bool:
-        raise EventLedgerStreamAuditError("catalogue object scan flag must be a boolean")
-    if not isinstance(commit_sha, str) or not GIT_SHA_RE.fullmatch(commit_sha):
+        if not isinstance(commit_sha, str) or not GIT_SHA_RE.fullmatch(commit_sha):
             raise EventLedgerIndexError("event-ledger memory commit SHA is invalid")
         if not isinstance(root_bytes, bytes) or not root_bytes or len(root_bytes) > MAX_BLOB_BYTES:
             raise EventLedgerIndexError("event-ledger root is empty or exceeds the Git blob size limit")
@@ -1351,6 +1349,8 @@ def audit_event_ledger_stream(
     Object-inventory result fields remain `None` when this optional scan is skipped.
     This is not the production v1 MemoryAuditor.
     """
+    if type(scan_catalogue_objects) is not bool:
+        raise EventLedgerStreamAuditError("catalogue object scan flag must be a boolean")
     if not isinstance(commit_sha, str) or not GIT_SHA_RE.fullmatch(commit_sha):
         raise EventLedgerStreamAuditError("event-ledger audit commit SHA is invalid")
     if (
