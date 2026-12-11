@@ -1444,8 +1444,8 @@ def test_public_v3_manifest_part_reference_ceiling_fails_before_terminal_walk(mo
             second_append.commit_sha,
             page_size=1,
             scan_orphan_payload_chunks=True,
-            max_pages=1,
-            max_work_pages=1,
+            max_pages=2,
+            max_work_pages=2,
             max_items_per_invocation=8,
             max_phase_items_per_invocation=1,
         )
