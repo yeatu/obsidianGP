@@ -331,16 +331,25 @@ def test_event_ledger_cursor_rejects_wrong_commit_or_root() -> None:
 
 def test_million_event_ledger_fixture_has_bounded_three_root_storage() -> None:
     count = 1_000_000
+    # Compute each synthetic digest once and reuse the same immutable string in
+    # the ordered, event-ID and event-digest roots. This keeps the million-entry
+    # acceptance case from spending its budget on three copies of identical
+    # formatting work and duplicate Python strings.
+    digest_values = tuple(event_sha(sequence + 1) for sequence in range(count))
+    payload_references = tuple(
+        f"sha256:{2 * count + sequence:064x}"
+        for sequence in range(count)
+    )
     ordered = PersistentBPlusTree.bulk_load(
         "ordered",
-        ((sequence, event_sha(sequence + 1)) for sequence in range(count)),
+        ((sequence, digest_values[sequence]) for sequence in range(count)),
         leaf_capacity=1024,
         fanout=128,
     )
     event_ids = PersistentBPlusTree.bulk_load(
         "mapping",
         (
-            (f"sha256:{count + sequence:064x}", event_sha(sequence + 1))
+            (f"sha256:{count + sequence:064x}", digest_values[sequence])
             for sequence in range(count)
         ),
         leaf_capacity=1024,
@@ -349,7 +358,7 @@ def test_million_event_ledger_fixture_has_bounded_three_root_storage() -> None:
     event_digests = PersistentBPlusTree.bulk_load(
         "mapping",
         (
-            (event_sha(sequence + 1), f"sha256:{2 * count + sequence:064x}")
+            (digest_values[sequence], payload_references[sequence])
             for sequence in range(count)
         ),
         leaf_capacity=1024,
@@ -369,10 +378,23 @@ def test_million_event_ledger_fixture_has_bounded_three_root_storage() -> None:
     assert len(event_ids.nodes) < 1100
     assert len(event_digests.nodes) < 1100
     for sequence in (0, 1, 255, 65_537, count - 1):
-        digest = event_sha(sequence + 1)
+        digest = digest_values[sequence]
         assert ordered.get(sequence) == digest
         assert event_ids.get(f"sha256:{count + sequence:064x}") == digest
-        assert event_digests.get(digest) == f"sha256:{2 * count + sequence:064x}"
+        assert event_digests.get(digest) == payload_references[sequence]
+
+    # Page-boundary and tail reads exercise the same bounded reader used by
+    # EventLedger continuation without bulk-loading a second million-entry tree.
+    assert ordered.page(0, 1) == [(0, digest_values[0])]
+    assert ordered.page(1_023, 3) == [
+        (1_023, digest_values[1_023]),
+        (1_024, digest_values[1_024]),
+        (1_025, digest_values[1_025]),
+    ]
+    assert ordered.page(count - 10, 10) == [
+        (sequence, digest_values[sequence])
+        for sequence in range(count - 10, count)
+    ]
 
 
 def test_unpersisted_event_ledger_draft_cannot_issue_or_serve_persisted_cursors() -> None:
@@ -6127,44 +6149,3 @@ def test_chunked_interaction_transcript_parser_decodes_each_entry_only_once() ->
     assert decoder.calls == 1
     assert decoder.input_characters == len(object_bytes)
     assert verifier._buffer == bytearray()
-
-def test_event_ledger_ordered_index_bulk_loads_one_million_synthetic_references() -> None:
-    """Exercise million-entry sequence coverage without a million Git blobs."""
-    event_count = 1_000_000
-    index = PersistentBPlusTree.bulk_load(
-        "ordered",
-        ((sequence, event_sha(sequence)) for sequence in range(event_count)),
-        leaf_capacity=1_024,
-        fanout=128,
-    )
-
-    root = index.validate()
-    assert root == index.root
-    assert root.count == event_count
-    assert (root.minimum, root.maximum) == (0, event_count - 1)
-    # 977 leaves -> 8 bounded internal groups -> one root.
-    assert index.height == 2
-    assert index.nodes
-    assert all(len(raw) <= MAX_BLOB_BYTES for raw in index.nodes.values())
-
-    # Exercise both a leaf boundary and the final page through the same
-    # bounded page reader used by EventLedger continuation.
-    assert index.page(0, 1) == [(0, event_sha(0))]
-    assert index.page(1_023, 3) == [
-        (1_023, event_sha(1_023)),
-        (1_024, event_sha(1_024)),
-        (1_025, event_sha(1_025)),
-    ]
-    assert index.page(event_count - 10, 10) == [
-        (sequence, event_sha(sequence))
-        for sequence in range(event_count - 10, event_count)
-    ]
-
-    scanned = 0
-    for sequence, digest_value in index.iter_items():
-        assert sequence == scanned
-        assert digest_value.startswith("sha256:")
-        if sequence in {0, 500_000, event_count - 1}:
-            assert digest_value == event_sha(sequence)
-        scanned += 1
-    assert scanned == event_count
