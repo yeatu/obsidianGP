@@ -2629,6 +2629,35 @@ def test_streaming_event_audit_cursor_binds_exact_snapshot_and_audit_profile() -
             max_pages=1,
         )
 
+    # Catalogue inventory is also part of the cursor-bound audit profile.
+    with pytest.raises(EventLedgerStreamAuditError, match="profile"):
+        audit_event_ledger_stream(
+            port,
+            exact_head,
+            page_size=1,
+            scan_catalogue_objects=True,
+            resume_cursor=partial.next_cursor,
+            max_pages=1,
+        )
+
+    partial_with_catalogue = audit_event_ledger_stream(
+        port,
+        exact_head,
+        page_size=1,
+        scan_catalogue_objects=True,
+        max_pages=1,
+    )
+    assert partial_with_catalogue.next_cursor is not None
+    with pytest.raises(EventLedgerStreamAuditError, match="profile"):
+        audit_event_ledger_stream(
+            port,
+            exact_head,
+            page_size=1,
+            scan_catalogue_objects=False,
+            resume_cursor=partial_with_catalogue.next_cursor,
+            max_pages=1,
+        )
+
     next_commit = port.commit_files(
         {"memory/v1/test-resume-unrelated.json": b"synthetic"},
         expected_head=exact_head,
@@ -2642,6 +2671,18 @@ def test_streaming_event_audit_cursor_binds_exact_snapshot_and_audit_profile() -
             page_size=1,
             resume_cursor=partial.next_cursor,
             max_pages=1,
+        )
+
+
+@pytest.mark.parametrize("scan_flag", [None, 0, 1, "true", []])
+def test_streaming_event_audit_rejects_non_boolean_catalogue_object_scan_flag(scan_flag) -> None:
+    port, _root = make_empty_atomic_ledger_port()
+
+    with pytest.raises(EventLedgerStreamAuditError, match="scan options must be booleans"):
+        audit_event_ledger_stream(
+            port,
+            port.head,
+            scan_catalogue_objects=scan_flag,
         )
 
 
