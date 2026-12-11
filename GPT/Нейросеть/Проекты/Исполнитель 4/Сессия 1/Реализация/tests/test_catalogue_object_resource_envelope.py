@@ -230,8 +230,10 @@ def test_catalogue_object_inventory_python_allocation_envelope_is_bounded() -> N
 
     # Both immutable snapshots, their sorted path tuples, and their payload
     # bytes are prepared before tracing. This compares only allocations made
-    # inside the Auditor: B+ page caches, one decoded object and SQLite state.
-    # A generous fixed allowance avoids treating allocator noise as O(N) growth.
+    # inside the Auditor: B+ node/entry objects, one decoded JSON object and
+    # Python SQLite wrappers. tracemalloc does not measure SQLite's native
+    # pager/cache allocations or process RSS. A generous fixed allowance avoids
+    # treating allocator noise as O(N) growth.
     assert large.peak_traced_bytes <= small.peak_traced_bytes + 256 * 1024, (
         "catalogue-object audit allocations grew with corpus size: "
         f"512 objects peak={small.peak_traced_bytes} bytes, "
