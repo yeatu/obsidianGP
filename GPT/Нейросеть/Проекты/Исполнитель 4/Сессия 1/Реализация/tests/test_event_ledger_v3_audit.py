@@ -1778,8 +1778,5 @@ def test_public_v3_payload_inventory_preflights_reused_manifest_parts_against_un
         "memory/v1/interactions/chunks/",
         "memory/v1/artifacts/chunks/",
     }
-    assert {
-        "memory/v1/ledger/v3/payload-chunk-locations/sha256/",
-        "memory/v1/interactions/chunks/",
-    }.issubset(set(directory_walks))
+    assert expected_prefixes.issubset(set(directory_walks))
     assert set(directory_walks).issubset(expected_prefixes)
