@@ -1642,6 +1642,7 @@ def audit_event_ledger_stream(
             for phase, enabled in (
                 ("orphan_event_records", scan_orphan_event_records),
                 ("orphan_taxonomy_snapshots", scan_orphan_taxonomy_snapshots),
+                ("orphan_assignment_references", scan_orphan_facet_assignment_references),
             )
             if enabled
         ]
@@ -1653,7 +1654,7 @@ def audit_event_ledger_stream(
         ):
             raise EventLedgerStreamAuditError(
                 "phase-aware continuation currently supports exactly one terminal phase: "
-                "orphan_event_records or orphan_taxonomy_snapshots"
+                "orphan_event_records, orphan_taxonomy_snapshots or orphan_assignment_references"
             )
         phase_target = selected_phase_targets[0]
     if max_phase_items_per_invocation is not None and max_work_pages is None:
