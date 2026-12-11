@@ -327,6 +327,35 @@ def test_serializer_rejects_non_json_report_values() -> None:
         serialize_audit_report({"non_json": object()})
 
 
+def test_serializer_rejects_profile_payload_that_does_not_match_its_digest() -> None:
+    profile = AuditProfile()
+    report = build_audit_report(
+        profile,
+        make_snapshot(),
+        completed_phases=profile.required_phases,
+    )
+    report["audit_profile"]["required_phases"].append("orphan_payload_chunks")
+
+    with pytest.raises(AuditContractError, match="digest does not match"):
+        serialize_audit_report(report)
+
+
+def test_serializer_rejects_coverage_that_disagrees_with_a_valid_profile_digest() -> None:
+    profile = AuditProfile()
+    report = build_audit_report(
+        profile,
+        make_snapshot(),
+        completed_phases=profile.required_phases,
+    )
+    changed_phases = profile.required_phases + ("orphan_payload_chunks",)
+    changed_profile = AuditProfile(required_phases=changed_phases)
+    report["audit_profile"] = changed_profile.to_payload()
+    report["audit_profile_sha256"] = changed_profile.sha256
+
+    with pytest.raises(AuditContractError, match="coverage disagrees with audit_profile"):
+        serialize_audit_report(report)
+
+
 def test_serializer_rejects_forged_completion_status() -> None:
     profile = AuditProfile(
         required_phases=("events", "index_reconciliation", "orphan_payload_chunks")
