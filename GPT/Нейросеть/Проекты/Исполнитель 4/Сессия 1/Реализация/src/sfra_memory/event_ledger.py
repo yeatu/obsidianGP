@@ -1557,8 +1557,9 @@ def audit_event_ledger_stream(
     position and exact snapshot/profile bindings. Every resume replays the
     prefix from sequence zero; cursor contents never authorize skipping earlier events.
     Phase-aware continuation supports exactly one terminal phase per profile:
-    orphan_event_records or orphan_taxonomy_snapshots. Other inventory phases
-    retain their existing all-or-fail behavior.
+    orphan_event_records, orphan_taxonomy_snapshots or
+    orphan_assignment_references. Other inventory phases retain their
+    existing all-or-fail behavior.
 
     For v2 orphan scans, the port may expose paired exact-commit
     iter_file_entries(commit_sha, prefix) and read_blob_entry(entry), or the
@@ -1652,7 +1653,6 @@ def audit_event_ledger_stream(
         if (
             len(selected_phase_targets) != 1
             or scan_orphan_payload_chunks
-            or scan_orphan_facet_assignment_references
             or scan_catalogue_objects
         ):
             raise EventLedgerStreamAuditError(
