@@ -397,7 +397,7 @@ def test_event_ledger_ordered_index_bulk_loads_one_million_synthetic_references(
     index = PersistentBPlusTree.from_persisted_root(
         "ordered",
         root_ref,
-        leaf_capacity=1_024,
+        leaf_capacity=4_096,
         fanout=128,
         port=port,
         commit_sha="a" * 40,
