@@ -2,8 +2,11 @@ from __future__ import annotations
 
 import base64
 import json
+from types import SimpleNamespace
 
 import pytest
+
+import sfra_memory.event_ledger as event_ledger_module
 
 from sfra_memory.canonical import canonical_json_bytes, content_digest, logical_record_id
 from sfra_memory.audit_contract import serialize_audit_report
@@ -20,6 +23,7 @@ from sfra_memory.catalogue_index import (
 )
 from sfra_memory.catalogue_object_audit import CATALOGUE_FAMILIES, OBJECT_DIRECTORY_PREFIX
 from sfra_memory.github_gitdata import BranchConflict, MEMORY_BRANCH, MEMORY_ROOT
+from sfra_memory.payload_chunks import SHA256_PREFIX_2_V1, payload_chunk_path
 from sfra_memory.facet_assignment_lineage import (
     FACET_ASSIGNMENT_LINEAGE_HEAD_PATH,
     FacetAssignmentLineageIndex,
@@ -3410,3 +3414,169 @@ def test_inventory_item_budget_rejects_invalid_bounds(value):
             port.head,
             max_items_per_invocation=value,
         )
+
+def test_streaming_audit_detects_orphan_sharded_payload_chunk_files() -> None:
+    port, _root = make_empty_atomic_ledger_port()
+    orphan_bytes = b"unreferenced sharded synthetic chunk"
+    digest = content_digest(orphan_bytes)
+    orphan_path = payload_chunk_path(
+        "artifacts",
+        digest,
+        SHA256_PREFIX_2_V1,
+    )
+    port.snapshots[port.head][orphan_path] = orphan_bytes
+
+    with pytest.raises(EventLedgerStreamAuditError, match="1 unindexed orphan"):
+        audit_event_ledger_stream(
+            port,
+            port.head,
+            page_size=1,
+            scan_orphan_payload_chunks=True,
+        )
+
+
+def test_streaming_audit_rejects_second_physical_copy_of_an_indexed_chunk() -> None:
+    port, _root = make_empty_atomic_ledger_port()
+    interaction, flat_path, chunk_bytes = interaction_chunk_record(1)
+    append_synthetic_payload_event(
+        port,
+        number=1,
+        record_kind="interaction_record",
+        payload_record=interaction,
+        chunk_path=flat_path,
+        chunk_bytes=chunk_bytes,
+    )
+    exact_head = port.head
+    digest = content_digest(chunk_bytes)
+    sharded_copy = payload_chunk_path(
+        "interactions",
+        digest,
+        SHA256_PREFIX_2_V1,
+    )
+    port.snapshots[exact_head][sharded_copy] = chunk_bytes
+
+    with pytest.raises(
+        EventLedgerStreamAuditError,
+        match="directory counts do not match the payload chunk reference index",
+    ):
+        audit_event_ledger_stream(
+            port,
+            exact_head,
+            page_size=1,
+            scan_orphan_payload_chunks=True,
+        )
+
+
+def test_streaming_audit_uses_exact_commit_blob_entries_for_chunk_inventory() -> None:
+    class BlobEntryAtomicEventLedgerPort(AtomicEventLedgerPort):
+        def __init__(self, initial_head, initial_files):
+            super().__init__(initial_head, initial_files)
+            self.blob_entry_scans = []
+            self.blob_entry_reads = []
+
+        def iter_file_entries(self, commit_sha, prefix):
+            self.blob_entry_scans.append((commit_sha, prefix))
+            snapshot = self.snapshots.get(commit_sha)
+            if snapshot is None:
+                raise ValueError("unknown immutable commit")
+            for path in sorted(snapshot):
+                if path.startswith(prefix):
+                    yield SimpleNamespace(
+                        commit_sha=commit_sha,
+                        path=path,
+                        size=len(snapshot[path]),
+                        blob_sha="a" * 40,
+                    )
+
+        def read_blob_entry(self, entry):
+            if entry.commit_sha not in self.snapshots:
+                raise ValueError("blob entry commit is not available")
+            content = self.snapshots[entry.commit_sha].get(entry.path)
+            if content is None or len(content) != entry.size:
+                raise ValueError("blob entry is missing or has changed")
+            self.blob_entry_reads.append((entry.commit_sha, entry.path))
+            return content
+
+    base_port, _root = make_empty_atomic_ledger_port()
+    port = BlobEntryAtomicEventLedgerPort(
+        base_port.head,
+        base_port.snapshots[base_port.head],
+    )
+    interaction, flat_path, chunk_bytes = interaction_chunk_record(1)
+    append_synthetic_payload_event(
+        port,
+        number=1,
+        record_kind="interaction_record",
+        payload_record=interaction,
+        chunk_path=flat_path,
+        chunk_bytes=chunk_bytes,
+    )
+    exact_head = port.head
+    orphan_bytes = b"streamed exact-commit blob entry"
+    orphan_digest = content_digest(orphan_bytes)
+    orphan_path = payload_chunk_path(
+        "artifacts",
+        orphan_digest,
+        SHA256_PREFIX_2_V1,
+    )
+    port.snapshots[exact_head][orphan_path] = orphan_bytes
+
+    with pytest.raises(EventLedgerStreamAuditError, match="1 unindexed orphan"):
+        audit_event_ledger_stream(
+            port,
+            exact_head,
+            page_size=1,
+            scan_orphan_payload_chunks=True,
+        )
+
+    assert port.blob_entry_scans == [
+        (exact_head, "memory/v1/interactions/chunks/"),
+        (exact_head, "memory/v1/artifacts/chunks/"),
+    ]
+    assert port.blob_entry_reads == [
+        (exact_head, flat_path),
+        (exact_head, orphan_path),
+    ]
+    # The event pass reads its referenced flat chunk once. The inventory pass
+    # reads both entries by immutable Git blob descriptor, not by re-resolving
+    # either path through the Git tree.
+    assert port.read_calls.count((exact_head, flat_path)) == 1
+    assert (exact_head, orphan_path) not in port.read_calls
+    assert port.path_scan_calls == []
+
+
+def test_streaming_audit_enforces_per_shard_limit_before_excess_blob_read(monkeypatch) -> None:
+    port, _root = make_empty_atomic_ledger_port()
+    first_bytes = b"auditor-shard-fixture-21"
+    second_bytes = b"auditor-shard-fixture-27"
+    first_digest = content_digest(first_bytes)
+    second_digest = content_digest(second_bytes)
+    assert first_digest[:9] == second_digest[:9]
+
+    first_path = payload_chunk_path(
+        "artifacts",
+        first_digest,
+        SHA256_PREFIX_2_V1,
+    )
+    second_path = payload_chunk_path(
+        "artifacts",
+        second_digest,
+        SHA256_PREFIX_2_V1,
+    )
+    port.snapshots[port.head][first_path] = first_bytes
+    port.snapshots[port.head][second_path] = second_bytes
+    monkeypatch.setattr(event_ledger_module, "MAX_FILES_PER_PREFIX_SHARD", 1)
+
+    with pytest.raises(EventLedgerStreamAuditError, match="prefix shard exceeds"):
+        audit_event_ledger_stream(
+            port,
+            port.head,
+            page_size=1,
+            scan_orphan_payload_chunks=True,
+        )
+
+    # One valid file in this shard was read. The second was rejected after its
+    # path had been classified/count-incremented, before the blob was fetched.
+    assert (port.head, first_path) in port.read_calls
+    assert (port.head, second_path) not in port.read_calls
+
