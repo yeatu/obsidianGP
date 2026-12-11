@@ -36,6 +36,15 @@ from .event_ledger import (
     EventLedgerIndexPair,
     event_ledger_root_path,
 )
+from .event_ledger_payload_contract import (
+    EVENT_LEDGER_V2_FORMAT,
+    PayloadChunkRootContractError,
+    parse_payload_chunk_root_value_contract,
+)
+from .event_ledger_payload_index import (
+    EventLedgerPayloadChunkIndex,
+    EventLedgerPayloadIndexError,
+)
 from .facet_assignment_lineage import (
     FACET_ASSIGNMENT_LINEAGE_HEAD_PATH,
     FACET_ASSIGNMENT_LINEAGE_NODE_PATH_PREFIX,
@@ -406,8 +415,45 @@ def _event_ledger_trees(
     commit_sha: str,
     root_bytes: bytes,
 ) -> tuple[list[PersistentBPlusTree], int]:
-    pair = EventLedgerIndexPair.from_root_descriptor(port, commit_sha, root_bytes)
-    return [pair.ordered, pair.event_ids, pair.event_digests, pair.payload_chunks], pair.event_count
+    """Open every retained EventLedger root under its declared v2/v3 contract."""
+    try:
+        contract = parse_payload_chunk_root_value_contract(root_bytes)
+    except PayloadChunkRootContractError as exc:
+        raise HistoricalIndexAuditError(
+            f"EventLedger root payload-value contract is invalid: {exc}"
+        ) from None
+
+    if contract.schema_version == 2:
+        pair = EventLedgerIndexPair.from_root_descriptor(port, commit_sha, root_bytes)
+        return [pair.ordered, pair.event_ids, pair.event_digests, pair.payload_chunks], pair.event_count
+
+    # The first v3 contract preserves the three event-index trees and the B+
+    # node envelope. Only the fourth-root value interpretation changes: its
+    # values are immutable location-descriptor SHA-256 references. Validate
+    # that v3 envelope and fourth root with the version-aware payload opener,
+    # then open the unchanged event roots through the strict v2 compatibility
+    # view. Both openers use the same exact-commit SQLite node inventory.
+    payload_index = EventLedgerPayloadChunkIndex.from_root_descriptor(
+        port,
+        commit_sha,
+        root_bytes,
+    )
+    root = _strict_json_object(root_bytes, "EventLedger v3 root descriptor")
+    legacy_view = dict(root)
+    legacy_view["format"] = EVENT_LEDGER_V2_FORMAT
+    legacy_view["schema_version"] = 2
+    legacy_view.pop("payload_chunk_value", None)
+    pair = EventLedgerIndexPair.from_root_descriptor(
+        port,
+        commit_sha,
+        canonical_json_bytes(legacy_view),
+    )
+    return [
+        pair.ordered,
+        pair.event_ids,
+        pair.event_digests,
+        payload_index._payload_chunks,
+    ], pair.event_count
 
 
 def _lineage_trees(
@@ -792,6 +838,8 @@ def audit_historical_index_nodes(
                             except (
                                 CatalogueIndexError,
                                 EventLedgerIndexError,
+                                EventLedgerPayloadIndexError,
+                                PayloadChunkRootContractError,
                                 FacetAssignmentLineageError,
                             ) as exc:
                                 raise HistoricalIndexAuditError(
