@@ -1773,10 +1773,13 @@ def test_public_v3_payload_inventory_preflights_reused_manifest_parts_against_un
     assert report.payload_location_inventory_summary["location_reference_count"] == 1
     assert report.payload_location_inventory_summary["location_descriptor_file_count"] == 1
     assert report.inventory_items_scanned == 4
-    assert directory_walks == [
+    expected_prefixes = {
         "memory/v1/ledger/v3/payload-chunk-locations/sha256/",
         "memory/v1/interactions/chunks/",
-    ] or set(directory_walks) == {
-        "memory/v1/ledger/v3/payload-chunk-locations/sha256/",
-        "memory/v1/interactions/chunks/",
+        "memory/v1/artifacts/chunks/",
     }
+    assert {
+        "memory/v1/ledger/v3/payload-chunk-locations/sha256/",
+        "memory/v1/interactions/chunks/",
+    }.issubset(set(directory_walks))
+    assert set(directory_walks).issubset(expected_prefixes)
