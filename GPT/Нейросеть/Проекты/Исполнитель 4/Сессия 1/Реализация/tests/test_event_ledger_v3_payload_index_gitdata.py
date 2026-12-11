@@ -25,7 +25,9 @@ from sfra_memory.event_ledger_payload_index import (
 from sfra_memory.github_gitdata import (
     GitDataError,
     GitHubGitDataPort,
+    MAX_PAYLOAD_LOCATION_DESCRIPTOR_TREE_GETS,
     MAX_V3_PAYLOAD_PATH_TREE_GETS,
+    PAYLOAD_LOCATION_DESCRIPTOR_DIRECTORY,
     _TreeGetBudget,
 )
 from sfra_memory.payload_chunks import (
@@ -539,6 +541,96 @@ def test_multinode_v3_payload_map_reads_obey_their_separate_tree_get_budget(
     ]
     assert budget.used == budget.limit == 10
     assert len(tree_gets) == 10
+
+
+def test_full_descriptor_directory_walk_uses_263_tree_attempts_including_retry(
+    monkeypatch,
+) -> None:
+    files: dict[str, bytes] = {}
+    omitted_shard = 1
+    for shard in range(256):
+        if shard == omitted_shard:
+            continue
+        digest_hex = f"{shard:02x}" + "1" * 62
+        relative = f"{digest_hex[:2]}/{digest_hex[2:]}.json"
+        files[f"{PAYLOAD_LOCATION_DESCRIPTOR_DIRECTORY}/{relative}"] = (
+            f"synthetic descriptor in shard {shard}".encode("ascii")
+        )
+
+    fake = ExactCommitGitHub(files)
+    retry_shard_path = f"{PAYLOAD_LOCATION_DESCRIPTOR_DIRECTORY}/00"
+    retry_tree_sha = fake.tree_sha_by_path[retry_shard_path]
+    retry_route = f"/repos/{REPOSITORY}/git/trees/{retry_tree_sha}"
+    attempted_retry = False
+    original_urlopen = fake.urlopen
+
+    def retry_one_descriptor_shard(request, timeout):
+        nonlocal attempted_retry
+        parsed = urlparse(request.full_url)
+        if (
+            request.get_method() == "GET"
+            and parsed.path == retry_route
+            and not attempted_retry
+        ):
+            attempted_retry = True
+            fake.calls.append(("GET", parsed.path, parsed.query))
+            raise HTTPError(
+                request.full_url,
+                503,
+                "synthetic descriptor shard retry",
+                hdrs=None,
+                fp=None,
+            )
+        return original_urlopen(request, timeout)
+
+    import sfra_memory.github_gitdata as gitdata_module
+
+    monkeypatch.setattr(gitdata_module, "urlopen", retry_one_descriptor_shard)
+    port = GitHubGitDataPort(REPOSITORY, "synthetic-token", timeout=1.0)
+    budget = _TreeGetBudget(
+        limit=MAX_PAYLOAD_LOCATION_DESCRIPTOR_TREE_GETS,
+        purpose="v3 descriptor directory",
+    )
+
+    entries = list(
+        port.iter_file_entries_with_budget(
+            COMMIT_SHA,
+            PAYLOAD_LOCATION_DESCRIPTOR_DIRECTORY + "/",
+            tree_get_budget=budget,
+        )
+    )
+    assert len(entries) == 255
+    assert attempted_retry is True
+
+    tree_routes = [
+        route
+        for method, route, _query in fake.calls
+        if method == "GET" and "/git/trees/" in route
+    ]
+    assert len(tree_routes) == MAX_PAYLOAD_LOCATION_DESCRIPTOR_TREE_GETS == 263
+    assert tree_routes.count(retry_route) == 2
+    assert budget.used == len(tree_routes) == 263
+
+    # The 264th uncached outbound Tree GET is refused before urlopen().
+    port._tree_entry_cache.clear()
+    port._tree_entry_cache_bytes = 0
+    with pytest.raises(
+        GitDataError,
+        match="v3 descriptor directory exceeded its 263-request",
+    ):
+        port.read_file_streaming_with_budget(
+            COMMIT_SHA,
+            f"{PAYLOAD_LOCATION_DESCRIPTOR_DIRECTORY}/01/"
+            + "1" * 62
+            + ".json",
+            tree_get_budget=budget,
+        )
+    tree_routes_after_rejection = [
+        route
+        for method, route, _query in fake.calls
+        if method == "GET" and "/git/trees/" in route
+    ]
+    assert len(tree_routes_after_rejection) == len(tree_routes)
 
 
 def test_fixture_git_blob_sha_uses_git_object_header_nul() -> None:
