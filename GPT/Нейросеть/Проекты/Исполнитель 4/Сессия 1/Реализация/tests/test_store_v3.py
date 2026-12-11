@@ -827,3 +827,61 @@ def test_v3_artifact_store_reader_and_public_auditor_share_exact_commit() -> Non
     assert audited.catalogue_object_files_verified == 1
     assert audited.catalogue_object_family_counts is not None
     assert dict(audited.catalogue_object_family_counts)["computation_artifacts"] == 1
+
+
+
+def test_v3_interaction_store_reader_auditor_share_exact_commit() -> None:
+    from sfra_memory.event_ledger import audit_event_ledger_stream
+    from sfra_memory.reader import MemoryReader
+
+    port = _candidate_port()
+    record, chunks = _chunked_interaction()
+    manifest_parts = record["transcript_payload"]["parts"]
+    expected_entries = json.loads(
+        b"".join(chunks[part["path"]] for part in manifest_parts).decode("utf-8")
+    )
+
+    appended = MemoryStore(port).append_record_v3(
+        **_append_args(
+            "store-v3-interaction-reader-auditor-round-trip",
+            record,
+            chunks,
+        )
+    )
+
+    snapshot = port.snapshots[appended.commit_sha]
+    persisted = json.loads(snapshot[appended.object_path])
+    persisted_manifest = persisted["transcript_payload"]
+    assert persisted["entries"] == []
+    assert len(persisted_manifest["parts"]) == len(manifest_parts)
+    assert all(part["path"] in snapshot for part in persisted_manifest["parts"])
+    assert all(
+        snapshot[part["path"]] == chunks[part["path"]]
+        for part in persisted_manifest["parts"]
+    )
+
+    restored = MemoryReader(port).load_interaction_transcript(
+        appended.object_sha256,
+        commit_sha=appended.commit_sha,
+    )
+    assert restored == expected_entries
+
+    audited = audit_event_ledger_stream(
+        port,
+        appended.commit_sha,
+        page_size=1,
+        scan_orphan_event_records=True,
+        scan_orphan_payload_chunks=True,
+    )
+    assert audited.complete is True
+    assert audited.commit_sha == appended.commit_sha
+    assert audited.event_count == audited.verified_event_count == 1
+    assert audited.event_record_file_count == 1
+    assert audited.orphan_event_record_count == 0
+    assert audited.payload_chunks_verified == len(manifest_parts)
+    assert audited.payload_chunk_file_count == len(manifest_parts)
+    assert audited.orphan_payload_chunk_file_count == 0
+    assert audited.payload_location_inventory_summary is not None
+    assert audited.payload_location_inventory_summary["location_reference_count"] == len(manifest_parts)
+    assert audited.payload_location_inventory_summary["location_descriptor_file_count"] == len(manifest_parts)
+    assert audited.payload_location_inventory_summary["payload_chunk_file_count"] == len(manifest_parts)
