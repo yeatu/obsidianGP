@@ -4723,7 +4723,11 @@ def test_taxonomy_inventory_completes_at_exact_phase_batch_boundary() -> None:
 
 
 def test_taxonomy_terminal_cursor_reserves_full_next_batch_after_manifest_replay() -> None:
-    port = make_valid_candidate_taxonomy_history()
+    port, _root = make_empty_atomic_ledger_port()
+    initial, initial_digest = seed_candidate_taxonomy_catalogue(port)
+
+    # Chunk-manifest work precedes the taxonomy lifecycle so proposal/activation
+    # refresh catalogue.event_head to the final EventLedger sequence.
     for number in (101, 102):
         record, chunk_path, chunk_bytes = interaction_chunk_record(number)
         append_synthetic_payload_event(
@@ -4735,10 +4739,49 @@ def test_taxonomy_terminal_cursor_reserves_full_next_batch_after_manifest_replay
             chunk_bytes=chunk_bytes,
         )
 
-    # Two EventLedger manifest parts are replayed before terminal inventory.
-    # Two taxonomy paths are processed in the first forward batch; a third
-    # path remains. With aggregate budget 5, a two-item next batch cannot be
-    # replayed together with those same manifest and directory-prefix items.
+    created_at = "2026-12-10T10:00:00Z"
+    proposed = dict(initial)
+    proposed.update({
+        "version": 2,
+        "status": "review",
+        "created_at": created_at,
+        "parent_taxonomy": {
+            "taxonomy_id": "sfra.core",
+            "version": 1,
+            "sha256": initial_digest,
+        },
+        "description": "Synthetic review proposal after chunked manifest events.",
+    })
+    append_candidate_taxonomy_event(
+        port,
+        proposed,
+        event_id="taxonomy-proposal-after-chunks",
+        event_type="facet_taxonomy_proposed",
+        created_at=created_at,
+    )
+    activation_time = "2026-12-10T10:15:00Z"
+    activated = dict(proposed)
+    activated.update({
+        "status": "active",
+        "review": {
+            "reviewer": "yeatu",
+            "reviewed_at": activation_time,
+            "outcome": "approved",
+        },
+    })
+    append_candidate_taxonomy_event(
+        port,
+        activated,
+        event_id="taxonomy-activation-after-chunks",
+        event_type="facet_taxonomy_activated",
+        created_at=activation_time,
+        reviewer="yeatu",
+        reviewed_at=activation_time,
+    )
+
+    # Two manifest parts plus two taxonomy prefix items use four of five
+    # aggregate slots. A third taxonomy item remains, but the next two-item
+    # batch cannot be replayed and advanced under this profile.
     with pytest.raises(
         EventLedgerStreamAuditError,
         match="taxonomy snapshot phase cannot reserve the full next batch",
@@ -4746,7 +4789,7 @@ def test_taxonomy_terminal_cursor_reserves_full_next_batch_after_manifest_replay
         audit_event_ledger_stream(
             port,
             port.head,
-            page_size=5,
+            page_size=4,
             scan_orphan_taxonomy_snapshots=True,
             max_pages=1,
             max_work_pages=1,
