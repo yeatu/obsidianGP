@@ -3524,6 +3524,10 @@ def test_streaming_audit_uses_exact_commit_blob_entries_for_chunk_inventory() ->
         SHA256_PREFIX_2_V1,
     )
     port.snapshots[exact_head][orphan_path] = orphan_bytes
+    port.read_calls.clear()
+    port.path_scan_calls.clear()
+    port.blob_entry_scans.clear()
+    port.blob_entry_reads.clear()
 
     with pytest.raises(EventLedgerStreamAuditError, match="1 unindexed orphan"):
         audit_event_ledger_stream(
