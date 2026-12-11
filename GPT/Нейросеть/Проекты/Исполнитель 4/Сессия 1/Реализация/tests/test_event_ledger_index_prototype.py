@@ -1192,6 +1192,7 @@ def append_synthetic_payload_event(
     payload_record: dict[str, object],
     chunk_path: str | None = None,
     chunk_bytes: bytes | None = None,
+    event_target_id: str | None = None,
 ) -> str:
     if (chunk_path is None) != (chunk_bytes is None):
         raise AssertionError("chunk path and bytes must be supplied together")
@@ -1213,7 +1214,11 @@ def append_synthetic_payload_event(
             ),
         )
     )
-    if record_kind == "computation_artifact":
+    if event_target_id is not None:
+        # Allow a schema-valid record to be paired with a deliberately wrong
+        # EventLedger target for logical-identity rejection coverage.
+        event_value["target"]["target_id"] = event_target_id
+    elif record_kind == "computation_artifact":
         # The payload's logical artifact ID is independent of its event sequence.
         # Bind the event target to the actual immutable record, not the sequence.
         event_value["target"]["target_id"] = payload_record.get("artifact_id")
@@ -1369,19 +1374,17 @@ def test_event_writer_rejects_wrong_combined_chunk_manifest_digest() -> None:
 
 
 
-def test_streaming_event_audit_rejects_record_payload_identity_mismatch():
+def test_streaming_event_audit_rejects_record_payload_identity_mismatch() -> None:
     port, _root = make_empty_atomic_ledger_port()
-    # Keep the record valid under the exact-commit Interaction schema; only
-    # its logical ID differs from the interaction target in the EventLedger.
-    bad_record, chunk_path, chunk_bytes = interaction_chunk_record(1)
-    bad_record["interaction_id"] = "different-target"
+    interaction, chunk_path, chunk_bytes = interaction_chunk_record(1)
     append_synthetic_payload_event(
         port,
         number=1,
         record_kind="interaction_record",
-        payload_record=bad_record,
+        payload_record=interaction,
         chunk_path=chunk_path,
         chunk_bytes=chunk_bytes,
+        event_target_id="different-target",
     )
     with pytest.raises(EventLedgerStreamAuditError, match="logical identity"):
         audit_event_ledger_stream(port, port.head, page_size=1)
