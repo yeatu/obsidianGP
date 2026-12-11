@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from typing import Iterator
 
 import pytest
@@ -147,7 +148,7 @@ def add_event_ledger_v3_root(files: dict[str, bytes]) -> tuple[str, object]:
         location.sha256,
     )
 
-    root = __import__("json").loads(pair.root_descriptor())
+    root = json.loads(pair.root_descriptor())
     root["format"] = EVENT_LEDGER_V3_FORMAT
     root["schema_version"] = 3
     root["payload_chunk_value"] = PAYLOAD_CHUNK_LOCATION_REF_VALUE_V1
@@ -277,7 +278,7 @@ def test_historical_audit_reaches_all_four_v3_event_ledger_roots() -> None:
     # The fixture retains its original v2 EventLedger root plus the new v3
     # root. The v3 fourth-root node is part of the physical inventory and must
     # be reachable, rather than being reported as an orphan.
-    assert root_sha in port.files[event_ledger_root_path(root_sha)].decode("utf-8")
+    assert content_digest(port.files[event_ledger_root_path(root_sha)]) == root_sha
     assert report.event_ledger_root_descriptor_count == 2
     assert report.node_file_count == report.reachable_node_count
     assert report.orphan_node_count == 0
