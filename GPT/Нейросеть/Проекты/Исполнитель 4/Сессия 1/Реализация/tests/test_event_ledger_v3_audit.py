@@ -735,3 +735,23 @@ def test_public_auditor_rejects_corrupt_v3_descriptor_before_chunk_bytes() -> No
         for commit_sha, path in reads
     )
 
+
+
+def test_public_auditor_binds_forward_inventory_budget_into_profile() -> None:
+    from sfra_memory.event_ledger import audit_event_ledger_stream
+
+    port, _record, _chunks, result = _append_public_v3_chunked_interaction()
+    report = audit_event_ledger_stream(
+        port,
+        result.commit_sha,
+        page_size=1,
+        max_new_inventory_items_per_invocation=7,
+    )
+
+    assert report.complete is True
+    assert report.audit_profile_sha256 == report.audit_report["audit_profile_sha256"]
+    assert report.audit_report["audit_profile"]["schema_version"] == 2
+    assert (
+        report.audit_report["audit_profile"]["max_new_inventory_items_per_invocation"]
+        == 7
+    )
