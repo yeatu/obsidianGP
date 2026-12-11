@@ -1683,10 +1683,21 @@ def audit_event_ledger_stream(
     # Its 263 ceiling accounts for the extra directory level and B+ page-node
     # walks. Interactions and artifacts are independent physical namespaces;
     # each keeps its own 262-GET limit across manifest reads and inventory.
-    descriptor_tree_budget = (
+    descriptor_directory_tree_budget = (
         _TreeGetBudget(
             MAX_V3_PAYLOAD_DESCRIPTOR_TREE_GETS,
-            purpose="v3 payload-map nodes and location descriptor directory",
+            purpose="v3 location descriptor directory inventory",
+        )
+        if payload_index.schema_version == 3
+        else None
+    )
+    # Each map reference consumes one audit item. A B+ tree with N values has
+    # at most 2N-1 nodes; the multiplier below also reserves three bounded
+    # outbound attempts per node under the GitDataPort retry policy.
+    payload_map_node_tree_budget = (
+        _TreeGetBudget(
+            6 * max_items_per_invocation,
+            purpose="v3 payload-map B+ node traversal",
         )
         if payload_index.schema_version == 3
         else None
@@ -1702,9 +1713,9 @@ def audit_event_ledger_stream(
         if payload_index.schema_version == 3
         else {}
     )
-    if descriptor_tree_budget is not None:
+    if descriptor_directory_tree_budget is not None:
         try:
-            payload_index.set_tree_get_budget(descriptor_tree_budget)
+            payload_index.set_tree_get_budget(payload_map_node_tree_budget)
         except Exception as exc:
             raise EventLedgerStreamAuditError(
                 f"v3 payload B+ node Tree GET budget could not be installed: {exc}"
@@ -1714,11 +1725,11 @@ def audit_event_ledger_stream(
 
     def read_payload_file(pinned_commit: str, path: str) -> bytes | None:
         # Descriptor/map reads use the dedicated descriptor-tree ceiling.
-        if descriptor_tree_budget is not None and callable(bounded_exact_read):
+        if descriptor_directory_tree_budget is not None and callable(bounded_exact_read):
             return bounded_exact_read(
                 pinned_commit,
                 path,
-                tree_get_budget=descriptor_tree_budget,
+                tree_get_budget=descriptor_directory_tree_budget,
             )
         return read_exact_file(pinned_commit, path)
 
@@ -1842,7 +1853,8 @@ def audit_event_ledger_stream(
                 port,
                 commit_sha,
                 payload_index,
-                tree_get_budget=descriptor_tree_budget,
+                map_node_tree_get_budget=payload_map_node_tree_budget,
+                directory_tree_get_budget=descriptor_directory_tree_budget,
                 consume_inventory_item=consume_inventory_item,
             )
             descriptor_inventory_summary = descriptor_inventory.summary
@@ -2505,7 +2517,7 @@ def audit_event_ledger_stream(
                     commit_sha=commit_sha,
                     read_file=read_payload_file,
                     payload_index=payload_index,
-                    tree_get_budget=descriptor_tree_budget,
+                    tree_get_budget=descriptor_directory_tree_budget,
                     read_file_for_namespace=read_payload_chunk_file,
                 )
 
@@ -2736,6 +2748,8 @@ def audit_event_ledger_stream(
                 page_count=page_count,
                 last_event_sha256=last_event_sha,
                 payload_chunks_verified=payload_chunks_verified,
+                payload_location_descriptor_file_count=payload_location_descriptor_file_count,
+                orphan_payload_location_descriptor_count=orphan_payload_location_descriptor_count,
                 taxonomy_snapshots_verified=taxonomy_snapshots_verified,
                 facet_assignment_events_verified=facet_assignment_events_verified,
                 facet_assignment_reviews_verified=facet_assignment_reviews_verified,
@@ -3238,7 +3252,7 @@ def audit_event_ledger_stream(
                             location = payload_index.resolve(
                                 namespace,
                                 digest,
-                                tree_get_budget=descriptor_tree_budget,
+                                tree_get_budget=descriptor_directory_tree_budget,
                             )
                         except ValueError as exc:
                             raise EventLedgerStreamAuditError(
@@ -3346,6 +3360,18 @@ def audit_event_ledger_stream(
             "event_count": event_count,
             "page_count": page_count,
             "payload_chunks_verified": payload_chunks_verified,
+        "payload_map_node_tree_gets": (
+            0 if payload_map_node_tree_budget is None else payload_map_node_tree_budget.used
+        ),
+        "payload_descriptor_directory_tree_gets": (
+            0 if descriptor_directory_tree_budget is None else descriptor_directory_tree_budget.used
+        ),
+        "interactions_chunk_tree_gets": (
+            0 if "interactions" not in chunk_tree_budgets else chunk_tree_budgets["interactions"].used
+        ),
+        "artifacts_chunk_tree_gets": (
+            0 if "artifacts" not in chunk_tree_budgets else chunk_tree_budgets["artifacts"].used
+        ),
         },
         "index_reconciliation": {
             "ordered_entries_verified": event_count,
