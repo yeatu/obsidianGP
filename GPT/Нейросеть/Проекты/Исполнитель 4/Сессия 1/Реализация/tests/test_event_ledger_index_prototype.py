@@ -4670,10 +4670,6 @@ def test_assignment_reference_inventory_rejects_network_path_only_adapter_before
     "inventory_flag",
     ["scan_orphan_event_records", "scan_orphan_taxonomy_snapshots"],
 )
-@pytest.mark.parametrize(
-    "inventory_flag",
-    ["scan_orphan_event_records", "scan_orphan_taxonomy_snapshots"],
-)
 @pytest.mark.parametrize("capability_mode", ["path_only", "entry_iterator_only"])
 def test_network_terminal_inventory_rejects_incomplete_blob_entry_capability_before_reads(
     inventory_flag: str,
