@@ -287,20 +287,41 @@ def _append_entity_audit_record(port: _EntityAuditPort, record: dict, number: in
 def test_candidate_stream_audit_replays_entity_revisions_and_relation_endpoints():
     entity_a = entity_record("stream-alice", "Stream Alice")
     entity_b = entity_record("stream-group", "Stream Group")
+    entity_a_v2 = entity_record(
+        "stream-alice",
+        "Stream Alice Revised",
+        supersedes=entity_a["record_id"],
+    )
     relation = relation_record(
         entity_a["body"]["entity"]["entity_id"],
         entity_b["body"]["entity"]["entity_id"],
     )
     port = _entity_audit_port()
-    for number, record in enumerate((entity_a, entity_b, relation), start=1):
+    for number, record in enumerate((entity_a, entity_b, entity_a_v2, relation), start=1):
         _append_entity_audit_record(port, record, number)
 
     result = audit_event_ledger_stream(port, port.head, page_size=1)
-    assert result.event_count == 3
-    assert result.entity_revisions_verified == 2
+    assert result.event_count == 4
+    assert result.entity_revisions_verified == 3
     assert result.entities_verified == 2
     assert result.relation_revisions_verified == 1
     assert result.relations_verified == 1
+
+
+def test_candidate_stream_audit_rejects_entity_revision_fork():
+    root = entity_record("stream-fork", "Root")
+    child_a = entity_record("stream-fork", "Child A", supersedes=root["record_id"])
+    child_b = entity_record("stream-fork", "Child B", supersedes=root["record_id"])
+    port = _entity_audit_port()
+
+    for number, record in enumerate((root, child_a, child_b), start=1):
+        _append_entity_audit_record(port, record, number)
+
+    with pytest.raises(
+        EventLedgerStreamAuditError,
+        match="candidate Entity Registry revision/endpoint audit failed",
+    ):
+        audit_event_ledger_stream(port, port.head, page_size=1)
 
 
 def test_candidate_stream_audit_rejects_relation_with_missing_entity_endpoint():
