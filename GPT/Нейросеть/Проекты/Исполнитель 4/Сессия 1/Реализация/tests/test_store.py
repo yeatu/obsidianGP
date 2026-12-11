@@ -1631,6 +1631,41 @@ def test_v2_writer_appends_entity_revisions_and_relations_with_exact_endpoint_va
     assert len(port.snapshots) == 6
 
     reader = MemoryReader(port)
+
+    # Exercise the public Reader API against the exact commit produced by the
+    # Writer, not only the lower-level catalogue/object helpers.
+    registry = reader.list_entity_registry(commit_sha=relation_two.commit_sha)
+    assert registry["memory_commit_sha"] == relation_two.commit_sha
+    assert registry["entity_count"] == 2
+    assert registry["relation_count"] == 2
+    ada_current = next(item for item in registry["entities"] if item["entity_id"] == ada_id)
+    assert ada_current["record_id"] == ada_v2["record_id"]
+    assert ada_current["entity"]["preferred_label"] == "Synthetic Ada Lovelace"
+
+    alias_match = reader.resolve_entity("A. Example", commit_sha=relation_two.commit_sha)
+    assert alias_match["status"] == "resolved"
+    assert alias_match["match_count"] == 1
+    assert alias_match["candidates"][0]["entity_id"] == ada_id
+    assert alias_match["memory_commit_sha"] == relation_two.commit_sha
+
+    outgoing = reader.list_entity_relations(
+        ada_id,
+        direction="outgoing",
+        commit_sha=relation_two.commit_sha,
+    )
+    incoming = reader.list_entity_relations(
+        ada_id,
+        direction="incoming",
+        commit_sha=relation_two.commit_sha,
+    )
+    assert outgoing["match_count"] == 1
+    assert outgoing["relations"][0]["source"]["entity_id"] == ada_id
+    assert outgoing["relations"][0]["target"]["entity_id"] == bob_id
+    assert outgoing["relations"][0]["facet_assignments"] == []
+    assert incoming["match_count"] == 1
+    assert incoming["relations"][0]["source"]["entity_id"] == bob_id
+    assert incoming["relations"][0]["target"]["entity_id"] == ada_id
+
     page = reader.read_catalogue_page(
         "knowledge_records",
         limit=16,
