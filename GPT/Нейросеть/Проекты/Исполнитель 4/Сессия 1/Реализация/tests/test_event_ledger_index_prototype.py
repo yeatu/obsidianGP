@@ -4048,6 +4048,12 @@ def test_streaming_audit_resumes_terminal_taxonomy_snapshot_inventory_phase() ->
     assert first.taxonomy_snapshots_verified == 3
     assert first.taxonomy_snapshot_file_count == 1
     assert first.orphan_taxonomy_snapshot_count is None
+    # Entity Registry reconciliation is a completed predecessor before any
+    # terminal inventory cursor may be returned.
+    assert first.entity_revisions_verified is not None
+    assert first.entities_verified is not None
+    assert first.relation_revisions_verified is not None
+    assert first.relations_verified is not None
     assert first.event_record_file_count is None
     assert first.orphan_event_record_count is None
     assert first.resume_phase == "orphan_taxonomy_snapshots"
@@ -4302,13 +4308,12 @@ def test_phase_inventory_cursor_requires_exactly_one_supported_terminal_phase() 
 
 
 def test_taxonomy_inventory_cursor_reserves_full_next_batch_after_manifest_replay() -> None:
-    port = make_valid_candidate_taxonomy_history()
-    # Two manifest parts are consumed during exact-commit EventLedger replay.
-    # The taxonomy inventory then processes two snapshot paths. With five
-    # aggregate slots and a two-item forward cap, replaying both manifests and
-    # both saved taxonomy paths leaves only one slot. The next cursor batch
-    # cannot make the profile-bound forward progress and must not be emitted.
-    for number in (71, 72):
+    port, _root = make_empty_atomic_ledger_port()
+    initial, initial_digest = seed_candidate_taxonomy_catalogue(port)
+
+    # Two chunked events each consume one shared manifest-part item during
+    # EventLedger replay, before the taxonomy directory is enumerated.
+    for number in (1, 2):
         record, chunk_path, chunk_bytes = interaction_chunk_record(number)
         append_synthetic_payload_event(
             port,
@@ -4319,6 +4324,49 @@ def test_taxonomy_inventory_cursor_reserves_full_next_batch_after_manifest_repla
             chunk_bytes=chunk_bytes,
         )
 
+    created_at = "2026-12-10T10:00:00Z"
+    proposed = dict(initial)
+    proposed.update({
+        "version": 2,
+        "status": "review",
+        "created_at": created_at,
+        "parent_taxonomy": {
+            "taxonomy_id": "sfra.core",
+            "version": 1,
+            "sha256": initial_digest,
+        },
+        "description": "Synthetic review proposal after chunked manifest events.",
+    })
+    append_candidate_taxonomy_event(
+        port,
+        proposed,
+        event_id="taxonomy-proposal-after-chunks",
+        event_type="facet_taxonomy_proposed",
+        created_at=created_at,
+    )
+    activation_time = "2026-12-10T10:15:00Z"
+    activated = dict(proposed)
+    activated.update({
+        "status": "active",
+        "review": {
+            "reviewer": "yeatu",
+            "reviewed_at": activation_time,
+            "outcome": "approved",
+        },
+    })
+    append_candidate_taxonomy_event(
+        port,
+        activated,
+        event_id="taxonomy-activation-after-chunks",
+        event_type="facet_taxonomy_activated",
+        created_at=activation_time,
+        reviewer="yeatu",
+        reviewed_at=activation_time,
+    )
+
+    # Replay charges two manifest parts. The first two taxonomy files consume
+    # two more items, leaving one of five. A two-item next batch cannot fit:
+    # the next invocation must replay those same manifests and prefix again.
     with pytest.raises(
         EventLedgerStreamAuditError,
         match="cannot replay its saved prefix and process the full next forward batch",
@@ -4326,9 +4374,9 @@ def test_taxonomy_inventory_cursor_reserves_full_next_batch_after_manifest_repla
         audit_event_ledger_stream(
             port,
             port.head,
-            page_size=2,
-            max_pages=4,
-            max_work_pages=4,
+            page_size=4,
+            max_pages=1,
+            max_work_pages=1,
             scan_orphan_taxonomy_snapshots=True,
             max_items_per_invocation=5,
             max_phase_items_per_invocation=2,
