@@ -194,26 +194,27 @@ A partial invocation returns only progress metadata and a continuation cursor. I
 
 ## Implementation status (2026-12-11, current-main snapshot)
 
-Main at the time of this refresh: `bbbdf566a380b26225ee65eba328d0766dbb003e`.
+Main at the time of this refresh: `f02f6629fa67d986f9501d74b768b2e015785789`.
 
 ### Merged foundations
 
 - **#746:** event-only Mode A continuation through `audit_event_ledger_stream(resume_cursor=...)`. A resumed call replays the exact event prefix from sequence zero; the cursor is not authority to skip validation.
 - **#833:** merged v3 descriptor-aware payload inventory and public Auditor integration (`4acbd13cfbe78fdc906ce9704110ec423cff57ed`). It adds disk-backed descriptor/chunk reconciliation and one invocation-wide 4,096 Git Tree GET budget, including 263 descriptor-directory and 262-per-interaction/artifact child ceilings. Exact pre-merge head `984313788c3cd45e0da5377498fe790cf06ed0e0` passed Foundation (759 tests) and Synthetic Producer Integration.
 - **#867:** merged synthetic resource-envelope regression for v3 inventory allocation scaling. It measures the isolated inventory helper, not the complete public Auditor's total process/network allocation.
-- **#870:** merged canonical event/phase cursor contract and feasibility checks. It binds the full snapshot/profile and defines replay-only phase positions; this contract layer is distinct from wiring every terminal inventory into the public runtime.
+- **#870:** merged canonical event/phase cursor contract and feasibility checks. It binds the full snapshot/profile and defines replay-only phase positions; this contract layer is distinct from runtime continuation of every inventory phase.
+- **#874:** merged phase-aware continuation for taxonomy-snapshot and assignment-reference inventories at `f02f6629fa67d986f9501d74b768b2e015785789`. Exact pre-merge head `ed9b404901bb97e36b6acf56f40e0d5e704730ae` passed Foundation (827 tests, run `48869191982`) and Synthetic Producer Integration (2 tests, run `48869191898`). It also brings exact-commit Tree budget enforcement to event-record, taxonomy and assignment terminal walks, with network-backed path-only adapters rejected before bootstrap reads.
 - The read-only `audit-historical-index` CLI command and v2/v3 historical B+ reachability audit are present in current main. The CLI requires an explicit exact commit SHA; it does not authorize inspection of an authoritative memory commit.
 
 ### Phase-aware runtime work currently under review
 
-- **#874, taxonomy snapshots and assignment references:** Draft on current main. Its prior exact head `ff185612e49a801cfbbf24ee1f1ee510f6ef7b0f` passed Foundation (827 tests, run `48868741899`) and Synthetic Producer Integration (2 tests, run `48868741827`). Current head `ed9b404901bb97e36b6acf56f40e0d5e704730ae` includes a test-bookkeeping follow-up; Producer Integration passed (`48869191898`) and Foundation is running (`48869191982`).
-- **#879, payload chunk inventory:** closed unmerged as superseded by #882. Its exact head `7bb1a37c6fb085f6ceab184941caaeda56042b49` passed Foundation (828 tests) and Producer Integration (2 tests), but was stacked on an older taxonomy/assignment branch. Do not use it as the integration candidate.
-- **#882, payload chunk inventory:** current Draft integration candidate, stacked on the verified #874 parent `ff185612e49a801cfbbf24ee1f1ee510f6ef7b0f`. Exact head `b01a1892765ba2a6d9ac29fcd77d1830ba4ee0ce`; Producer Integration passed (`48869156744`) and Foundation is running (`48869156845`). It carries the v2/v3 inventory continuation on top of the corrected taxonomy/assignment reader, network preflights and immutable fixtures. It must be reconciled with any later #874 base changes before integration.
-- **#880, catalogue object inventory:** current Draft candidate restacked on the same verified #874 parent `ff185612e49a801cfbbf24ee1f1ee510f6ef7b0f`. Exact head `c358bcde957d2ae8369d11b1433ec7cd5a6de300`; Producer Integration passed (`48869132662`) and Foundation is running (`48869132694`). It adds profile-bound replay of the catalogue-object prefix, a shared Tree GET budget and paired blob-entry enforcement for network-backed scans. It must be reconciled with any later #874 base changes before integration.
+- **#885, payload chunk inventory:** Draft on current main. Exact head `9ee7b813bb5fe601a1110b9a5a12a96329c007c0`; Foundation passed (836 tests, run `48870321095`) and Synthetic Producer Integration passed (2 tests, run `48870320994`). It adds replay-only continuation for the v2/v3 payload inventory while rebuilding the temporary reconciliation state and revalidating the saved prefix on every invocation. Network-backed scans require paired immutable blob-entry reads and share the invocation Tree GET budget.
+- **#883, catalogue-object inventory:** Draft on current main. Exact head `a2753426dd709be9da1815a0b2a02875c93a3d66`; Synthetic Producer Integration passed (`48870604895`), Foundation is still running (`48870605035`). It adds metadata-only lookahead, deferred blob hydration, exact-prefix replay and full-next-batch reservation, and passes the invocation budget through catalogue/root reads, lazy B+ nodes and the object-directory scan.
+- **#882:** closed unmerged as a duplicate of #885. The older #879 payload branch was also closed unmerged after the implementation was consolidated and restacked.
+- **#880:** remains an older catalogue-object stack on the #874 branch. #883 is the selected current-main restack; exact-head validation for #883 is the relevant acceptance evidence.
 
 ### Actual runtime boundary
 
-Current main supports event-page continuation and the terminal `orphan_event_records` phase. It does not yet provide one accepted, phase-complete continuation path across payload chunks, taxonomy snapshots, assignment references and catalogue objects. Those phases are being added separately in the Draft branches above; they remain provisional until dependencies are current, exact-head Foundation and Producer workflows pass, and independent review completes.
+Current main supports event-page continuation and terminal inventory continuation for `orphan_event_records`, `orphan_taxonomy_snapshots` and `orphan_assignment_references`. Phase-complete continuation for `orphan_payload_chunks` and `catalogue_objects` remains under review in #885 and #883; neither Draft candidate is yet merged.
 
 Mode A remains replay-only: every resume must revalidate the complete prerequisite event history and the saved prefix of the selected phase at the same immutable commit. A cursor position is a replay target, not proof that work was completed. Large prefixes may exhaust a fixed per-invocation work budget and fail to make forward progress; this is an explicit trade-off, not permission to skip checks.
 
