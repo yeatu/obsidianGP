@@ -17,6 +17,7 @@ import tempfile
 from typing import Any, Callable
 
 from .canonical import canonical_json_bytes, content_digest
+from .audit_contract import MAX_AUDIT_ITEMS_PER_INVOCATION
 from .catalogue_index import GIT_SHA_RE, SHA256_REF_RE
 from .event_ledger import payload_chunk_key
 from .event_ledger_payload_index import (
@@ -215,6 +216,7 @@ def audit_payload_location_descriptor_objects(
     payload_index: EventLedgerPayloadChunkIndex,
     *,
     consume_inventory_item: Callable[[str], None] | None = None,
+    max_map_references: int = MAX_AUDIT_ITEMS_PER_INVOCATION,
 ) -> PayloadLocationDescriptorInventory:
     """Reconcile every referenced v3 location descriptor with its physical object file.
 
@@ -257,31 +259,48 @@ def audit_payload_location_descriptor_objects(
     else:
         tree_budget_context = nullcontext()
 
+    if (
+        type(max_map_references) is not int
+        or not 1 <= max_map_references <= MAX_AUDIT_ITEMS_PER_INVOCATION
+    ):
+        raise PayloadLocationObjectAuditError(
+            "v3 descriptor map reference ceiling is outside the configured audit bound"
+        )
+    expected_reference_count = payload_index.location_reference_count
+    if (
+        type(expected_reference_count) is not int
+        or not 0 <= expected_reference_count <= max_map_references
+    ):
+        raise PayloadLocationObjectAuditError(
+            "v3 payload location map exceeds the bounded descriptor-reference count"
+        )
+
     temporary_directory = tempfile.TemporaryDirectory(prefix="sfra-v3-location-audit-")
-    database_path = f"{temporary_directory.name}/location-references.sqlite3"
-    connection = sqlite3.connect(database_path)
-    connection.execute("PRAGMA journal_mode = OFF")
-    connection.execute("PRAGMA synchronous = OFF")
-    connection.execute("PRAGMA temp_store = FILE")
-    connection.execute("PRAGMA cache_size = -256")
-    connection.execute(
-        """
-        CREATE TABLE expected_references (
-            descriptor_sha256 TEXT PRIMARY KEY,
-            map_key TEXT NOT NULL UNIQUE
-        ) WITHOUT ROWID
-        """
-    )
-    connection.execute(
-        """
-        CREATE TABLE verified_locations (
-            map_key TEXT PRIMARY KEY,
-            descriptor_sha256 TEXT NOT NULL UNIQUE,
-            path_scheme TEXT NOT NULL,
-            path TEXT NOT NULL
-        ) WITHOUT ROWID
-        """
-    )
+    connection: sqlite3.Connection | None = None
+    try:
+        database_path = f"{temporary_directory.name}/location-references.sqlite3"
+        connection = sqlite3.connect(database_path)
+        connection.execute("PRAGMA journal_mode = OFF")
+        connection.execute("PRAGMA synchronous = OFF")
+        connection.execute("PRAGMA temp_store = FILE")
+        connection.execute("PRAGMA cache_size = -256")
+        connection.execute(
+            """
+            CREATE TABLE expected_references (
+                descriptor_sha256 TEXT PRIMARY KEY,
+                map_key TEXT NOT NULL UNIQUE
+            ) WITHOUT ROWID
+            """
+        )
+        connection.execute(
+            """
+            CREATE TABLE verified_locations (
+                map_key TEXT PRIMARY KEY,
+                descriptor_sha256 TEXT NOT NULL UNIQUE,
+                path_scheme TEXT NOT NULL,
+                path TEXT NOT NULL
+            ) WITHOUT ROWID
+        )
 
     try:
         with tree_budget_context:
@@ -307,7 +326,7 @@ def audit_payload_location_descriptor_objects(
                     ) from exc
                 reference_count += 1
             connection.commit()
-            if reference_count != payload_index.location_reference_count:
+            if reference_count != expected_reference_count:
                 raise PayloadLocationObjectAuditError(
                     "streamed descriptor reference count disagrees with the v3 fourth-root"
                 )
@@ -467,6 +486,7 @@ def audit_payload_location_descriptor_objects(
             )
 
     except Exception:
-        connection.close()
+        if connection is not None:
+            connection.close()
         temporary_directory.cleanup()
         raise
