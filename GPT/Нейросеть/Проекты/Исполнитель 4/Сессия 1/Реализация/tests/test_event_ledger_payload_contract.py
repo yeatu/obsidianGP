@@ -22,7 +22,8 @@ def descriptor(version: int, **overrides) -> bytes:
         "payload_chunk_count": 0,
         "payload_chunk_root": {
             "count": 0,
-            "kind": "mapping",
+            "max": "",
+            "min": "",
             "sha256": "sha256:" + "a" * 64,
         },
         "schema_version": version,
@@ -105,7 +106,13 @@ def test_v3_root_fails_closed_when_location_marker_is_missing_or_wrong() -> None
         (2, {"payload_chunk_key": "sha256(raw-digest-v1)"}),
         (2, {"payload_chunk_count": True}),
         (2, {"payload_chunk_count": -1}),
+        (2, {"payload_chunk_count": 1}),
         (2, {"payload_chunk_root": None}),
+        (2, {"payload_chunk_root": {}}),
+        (2, {"payload_chunk_root": {"count": 0, "min": "", "max": "", "sha256": "sha256:" + "a" * 64, "kind": "mapping"}}),
+        (2, {"payload_chunk_root": {"count": True, "min": "", "max": "", "sha256": "sha256:" + "a" * 64}}),
+        (2, {"payload_chunk_root": {"count": 0, "min": "", "max": "", "sha256": "bad"}}),
+        (2, {"payload_chunk_root": {"count": 0, "min": "sha256:" + "a" * 64, "max": "", "sha256": "sha256:" + "a" * 64}}),
     ],
 )
 def test_contract_rejects_version_key_and_root_reference_mismatches(
@@ -115,6 +122,55 @@ def test_contract_rejects_version_key_and_root_reference_mismatches(
     with pytest.raises(PayloadChunkRootContractError):
         parse_payload_chunk_root_value_contract(descriptor(base_version, **overrides))
 
+
+def test_contract_accepts_a_nonempty_mapping_reference_with_matching_range() -> None:
+    digest = "sha256:" + "b" * 64
+    raw = descriptor(
+        3,
+        payload_chunk_count=1,
+        payload_chunk_root={
+            "count": 1,
+            "max": digest,
+            "min": digest,
+            "sha256": "sha256:" + "a" * 64,
+        },
+    )
+    contract = parse_payload_chunk_root_value_contract(raw)
+    assert contract.uses_exact_locations is True
+
+
+def test_contract_rejects_reversed_nonempty_mapping_range() -> None:
+    low = "sha256:" + "a" * 64
+    high = "sha256:" + "b" * 64
+    with pytest.raises(PayloadChunkRootContractError, match="range"):
+        parse_payload_chunk_root_value_contract(
+            descriptor(
+                2,
+                payload_chunk_count=1,
+                payload_chunk_root={
+                    "count": 1,
+                    "max": low,
+                    "min": high,
+                    "sha256": "sha256:" + "c" * 64,
+                },
+            )
+        )
+
+
+def test_contract_rejects_empty_mapping_reference_with_nonempty_range() -> None:
+    digest = "sha256:" + "a" * 64
+    with pytest.raises(PayloadChunkRootContractError, match="empty"):
+        parse_payload_chunk_root_value_contract(
+            descriptor(
+                2,
+                payload_chunk_root={
+                    "count": 0,
+                    "max": digest,
+                    "min": "",
+                    "sha256": "sha256:" + "b" * 64,
+                },
+            )
+        )
 
 def test_contract_rejects_duplicate_keys_and_noncanonical_json() -> None:
     raw = descriptor(3).decode("utf-8")
