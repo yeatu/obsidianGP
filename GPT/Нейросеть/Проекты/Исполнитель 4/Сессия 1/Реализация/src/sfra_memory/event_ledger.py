@@ -3017,6 +3017,8 @@ def audit_event_ledger_stream(
                 page_count=page_count,
                 last_event_sha256=last_event_sha,
                 payload_chunks_verified=payload_chunks_verified,
+                payload_chunk_descriptor_file_count=payload_chunk_descriptor_file_count,
+                orphan_payload_chunk_descriptor_count=orphan_payload_chunk_descriptor_count,
                 payload_path_tree_get_attempts=(
                     None if payload_path_tree_budget is None else payload_path_tree_budget.used
                 ),
@@ -3743,6 +3745,8 @@ def audit_event_ledger_stream(
         event_record_file_count=event_record_file_count,
         orphan_event_record_count=orphan_event_record_count,
         payload_chunks_verified=payload_chunks_verified,
+        payload_chunk_descriptor_file_count=payload_chunk_descriptor_file_count,
+        orphan_payload_chunk_descriptor_count=orphan_payload_chunk_descriptor_count,
         payload_path_tree_get_attempts=(
             None if payload_path_tree_budget is None else payload_path_tree_budget.used
         ),
