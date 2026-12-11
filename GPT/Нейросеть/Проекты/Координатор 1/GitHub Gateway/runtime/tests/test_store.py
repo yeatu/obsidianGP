@@ -250,7 +250,8 @@ class StoreLeaseTests(unittest.TestCase):
             SQLiteStore(self.database)
 
     def test_unversioned_database_with_legacy_tables_is_rejected_without_adoption(self):
-        connection = sqlite3.connect(self.database)
+        legacy_database = Path(self.temp.name) / "legacy-unversioned.sqlite3"
+        connection = sqlite3.connect(legacy_database)
         try:
             connection.execute(
                 "CREATE TABLE cache_entries (fingerprint TEXT PRIMARY KEY)"
@@ -260,9 +261,9 @@ class StoreLeaseTests(unittest.TestCase):
             connection.close()
 
         with self.assertRaisesRegex(RuntimeError, "no schema marker"):
-            SQLiteStore(self.database)
+            SQLiteStore(legacy_database)
 
-        connection = sqlite3.connect(self.database)
+        connection = sqlite3.connect(legacy_database)
         try:
             names = {
                 row[0]
