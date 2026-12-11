@@ -896,7 +896,24 @@ def test_candidate_v2_store_append_round_trips_into_reader_facet_query() -> None
     # immutable object, B+ root/node, EventLedger update and assignment lineage
     # commit. The Reader then consumes only the resulting exact commit.
     port = make_v2_fake_port()
-    taxonomy_sha = seed_candidate_assignment_environment(port)
+    seed_candidate_assignment_environment(port)
+
+    # The Auditor replays assignments from the canonical initial sfra.core v1
+    # draft. Keep the synthetic Reader fixture on that same exact taxonomy
+    # snapshot instead of leaving the test helper's active review state in place.
+    snapshot = port.snapshots[port.head]
+    taxonomy_path = "memory/v1/taxonomy/core-v1.json"
+    taxonomy = json.loads(snapshot[taxonomy_path])
+    taxonomy["status"] = "draft"
+    taxonomy["review"] = None
+    taxonomy_raw = canonical_json_bytes(taxonomy)
+    taxonomy_sha = content_digest(taxonomy_raw)
+    snapshot[taxonomy_path] = taxonomy_raw
+    catalogue = json.loads(snapshot[CATALOGUE_PATH])
+    catalogue["taxonomy"]["sha256"] = taxonomy_sha
+    catalogue["taxonomy"]["status"] = "draft"
+    snapshot[CATALOGUE_PATH] = canonical_json_bytes(catalogue)
+
     store = MemoryStore(port)
 
     source_commit = "a" * 40
@@ -914,9 +931,13 @@ def test_candidate_v2_store_append_round_trips_into_reader_facet_query() -> None
         "producer": {"component": "B1", "version": "1.0", "schema_version": 1},
         "payload": {"media_type": "application/octet-stream"},
     }
+    expected_payload = (
+        b"synthetic candidate-v2 artifact payload "
+        + (b"x" * (480 * 1024 + 17))
+    )
     appended_artifact = store.append_artifact_payload_v2(
         artifact,
-        b"synthetic candidate-v2 artifact payload",
+        expected_payload,
         event_id="reader-store-round-trip-artifact",
         actor_type="system",
         actor_id="synthetic-test",
@@ -925,6 +946,7 @@ def test_candidate_v2_store_append_round_trips_into_reader_facet_query() -> None
     persisted_artifact = json.loads(
         port.snapshots[appended_artifact.commit_sha][appended_artifact.object_path]
     )
+    assert len(persisted_artifact["payload"]["parts"]) == 2
 
     assignment = make_candidate_assignment(
         created_at="2026-12-09T12:01:00Z",
@@ -946,7 +968,8 @@ def test_candidate_v2_store_append_round_trips_into_reader_facet_query() -> None
         target_type="facet_assignment",
     )
 
-    result = MemoryReader(port).query_memory_records(
+    reader = MemoryReader(port)
+    result = reader.query_memory_records(
         [{"facet_id": "artifact.kind", "value": "artifact.kind.one"}],
         states=("proposed",),
         families=("artifacts",),
@@ -964,6 +987,11 @@ def test_candidate_v2_store_append_round_trips_into_reader_facet_query() -> None
     assert selected["object_sha256"] == appended_artifact.object_sha256
     assert selected["record"]["artifact_id"] == appended_artifact.logical_id
     assert selected["facet_assignments"] == [assignment]
+    restored_payload = reader.load_artifact_payload(
+        appended_artifact.object_sha256,
+        commit_sha=appended_assignment.commit_sha,
+    )
+    assert restored_payload == expected_payload
 
     # Re-run the public exact-commit Auditor over the same Store snapshot that
     # the Reader queried. This closes the synthetic Store -> Query -> Auditor
@@ -982,7 +1010,7 @@ def test_candidate_v2_store_append_round_trips_into_reader_facet_query() -> None
     assert audited.event_count == audited.verified_event_count == 2
     assert audited.event_record_file_count == 2
     assert audited.orphan_event_record_count == 0
-    assert audited.payload_chunk_file_count == 1
+    assert audited.payload_chunk_file_count == 2
     assert audited.orphan_payload_chunk_file_count == 0
     assert audited.facet_assignment_reference_file_count == 1
     assert audited.orphan_facet_assignment_reference_count == 0
