@@ -6559,3 +6559,82 @@ def test_catalogue_object_preflight_includes_replayed_manifest_items_before_dire
     assert final.next_cursor is None
     assert final.catalogue_object_files_verified == 2
     assert final.inventory_items_scanned == 3
+
+
+def test_v2_payload_inventory_preflights_replay_plus_full_reference_count_before_directory_scan() -> None:
+    port, interaction_path, artifact_path = _make_two_namespace_payload_inventory_port()
+    exact_commit = port.head
+    common = {
+        "page_size": 1,
+        "max_pages": 2,
+        "max_work_pages": 2,
+        "max_phase_items_per_invocation": 1,
+        "scan_orphan_payload_chunks": True,
+    }
+
+    # Each of the two chunked events contributes one manifest occurrence (M=2).
+    # The exact V2 digest index has two physical chunk references (R=2).
+    # A three-item profile must reject M+R before either namespace is walked.
+    port.path_scan_calls.clear()
+    with pytest.raises(
+        EventLedgerStreamAuditError,
+        match=r"v2 payload inventory cannot complete.*2 manifest-part occurrence.*2 physical chunk file.*4 items",
+    ):
+        audit_event_ledger_stream(
+            port,
+            exact_commit,
+            max_items_per_invocation=3,
+            **common,
+        )
+
+    chunk_prefixes = {
+        "memory/v1/interactions/chunks/",
+        "memory/v1/artifacts/chunks/",
+    }
+    assert not any(
+        prefix in chunk_prefixes
+        for _commit_sha, prefix in port.path_scan_calls
+    )
+
+    # At the exact M+R boundary, one-item continuation batches complete.
+    first = audit_event_ledger_stream(
+        port,
+        exact_commit,
+        max_items_per_invocation=4,
+        **common,
+    )
+    assert first.complete is False
+    assert first.resume_phase == "orphan_payload_chunks"
+    assert first.verified_phase_items == 1
+    assert first.next_cursor is not None
+    assert first.inventory_items_scanned == 3
+
+    final = audit_event_ledger_stream(
+        port,
+        exact_commit,
+        max_items_per_invocation=4,
+        phase_resume_cursor=first.next_cursor,
+        **common,
+    )
+    assert final.complete is True
+    assert final.next_cursor is None
+    assert final.resume_phase is None
+    assert final.payload_chunk_file_count == 2
+    assert final.orphan_payload_chunk_file_count == 0
+    assert final.inventory_items_scanned == 4
+
+    # The exact namespace walk is re-enumerated from its beginning on resume.
+    walked_prefixes = [
+        prefix
+        for _commit_sha, prefix in port.path_scan_calls
+        if prefix in chunk_prefixes
+    ]
+    assert walked_prefixes.count("memory/v1/interactions/chunks/") == 2
+    assert walked_prefixes.count("memory/v1/artifacts/chunks/") == 2
+    assert interaction_path in [
+        path for _commit_sha, path in port.read_calls
+    ]
+    assert artifact_path in [
+        path for _commit_sha, path in port.read_calls
+    ]
+
