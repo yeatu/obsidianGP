@@ -151,6 +151,13 @@ class GitHubApiTransport:
         *,
         timeout_seconds: float | None = None,
     ) -> HttpResponse:
+        if timeout_seconds is not None and not isinstance(timeout_seconds, bool):
+            try:
+                numeric_timeout = float(timeout_seconds)
+            except (OverflowError, TypeError, ValueError):
+                numeric_timeout = None
+            if numeric_timeout is not None and math.isfinite(numeric_timeout) and numeric_timeout <= 0:
+                raise GatewayTimeout("GitHub transport received an expired request deadline")
         requested_timeout = (
             self.timeout_seconds
             if timeout_seconds is None
