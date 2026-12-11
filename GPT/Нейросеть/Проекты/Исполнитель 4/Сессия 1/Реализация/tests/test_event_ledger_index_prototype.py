@@ -5687,7 +5687,7 @@ def test_streaming_event_audit_resumes_catalogue_objects_from_exact_prefix() -> 
     common = {
         "page_size": 1,
         "max_work_pages": 1,
-        "max_items_per_invocation": 20,
+        "max_items_per_invocation": 3,
         "max_phase_items_per_invocation": 1,
         "scan_catalogue_objects": True,
     }
@@ -6294,3 +6294,42 @@ def test_chunked_interaction_transcript_parser_decodes_each_entry_only_once() ->
     assert decoder.calls == 1
     assert decoder.input_characters == len(object_bytes)
     assert verifier._buffer == bytearray()
+
+
+def test_catalogue_object_phase_preflights_uncompletable_inventory_before_cursor() -> None:
+    port, _root = make_empty_atomic_ledger_port()
+    seed_candidate_v2_catalogue(
+        port,
+        {
+            "knowledge_records": [
+                synthetic_catalogue_object("knowledge_records", number)
+                for number in range(1, 4)
+            ],
+        },
+    )
+    exact_commit = port.head
+    port.path_scan_calls.clear()
+
+    with pytest.raises(
+        EventLedgerStreamAuditError,
+        match="catalogue object inventory audit failed: catalogue object inventory cannot complete",
+    ):
+        audit_event_ledger_stream(
+            port,
+            exact_commit,
+            page_size=1,
+            max_items_per_invocation=2,
+            max_phase_items_per_invocation=1,
+            scan_catalogue_objects=True,
+        )
+
+    object_prefix = "memory/v1/catalogue/objects/sha256/"
+    assert not any(
+        prefix.startswith(object_prefix)
+        for _commit_sha, prefix in port.path_scan_calls
+    )
+    assert not any(
+        path.startswith(object_prefix)
+        for _commit_sha, path in port.read_calls
+    )
+
