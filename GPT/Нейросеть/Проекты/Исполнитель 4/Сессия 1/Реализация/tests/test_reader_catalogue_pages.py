@@ -8,6 +8,7 @@ from jsonschema import Draft202012Validator
 from sfra_memory.canonical import canonical_json_bytes, content_digest
 from sfra_memory.catalogue_index import (
     INDEX_NODE_PATH_PREFIX,
+    PersistentCatalogueIndexReader,
     build_catalogue_indexes,
 )
 from sfra_memory.reader import MemoryReadError, MemoryReader
@@ -357,3 +358,62 @@ def test_v2_reader_requires_all_schema_sections_and_strict_taxonomy_fields():
     port.files[CATALOGUE_PATH] = canonical_json_bytes(malformed)
     with pytest.raises(MemoryReadError, match="strict schema validation"):
         MemoryReader(port).read_catalogue_page("knowledge_records")
+
+def test_v2_page_rejects_ordered_child_count_range_mismatch_before_skipping() -> None:
+    port, expected, catalogue = build_v2_port(count=41)
+    pointer = catalogue["catalogue_indexes"]["knowledge_records"]
+    root_bytes = port.files[pointer["path"]]
+    root = json.loads(root_bytes)
+    ordered_root = root["ordered_root"]
+    root_node_path = (
+        INDEX_NODE_PATH_PREFIX
+        + ordered_root["sha256"].split(":", 1)[1]
+        + ".json"
+    )
+    root_node = json.loads(port.files[root_node_path])
+    assert root_node["leaf"] is False
+    first_child = root_node["children"][0]
+    assert first_child["count"] > 1
+
+    # Keep the child's range but lie about its count. A page starting later
+    # could otherwise skip this subtree using the false count without ever
+    # reading the child node itself.
+    first_child["count"] = 1
+    corrupt_node_bytes = canonical_json_bytes(root_node)
+    corrupt_node_sha = content_digest(corrupt_node_bytes)
+    corrupt_node_path = (
+        INDEX_NODE_PATH_PREFIX
+        + corrupt_node_sha.split(":", 1)[1]
+        + ".json"
+    )
+    port.files[corrupt_node_path] = corrupt_node_bytes
+    ordered_root["sha256"] = corrupt_node_sha
+
+    corrupt_root_bytes = canonical_json_bytes(root)
+    corrupt_root_sha = content_digest(corrupt_root_bytes)
+    corrupt_root_path = (
+        f"memory/v1/catalogue/index-roots/knowledge_records/sha256/"
+        f"{corrupt_root_sha.split(':', 1)[1]}.json"
+    )
+    port.files[corrupt_root_path] = corrupt_root_bytes
+
+    catalogue["catalogue_indexes"]["knowledge_records"] = {
+        "count": len(expected["knowledge_records"]),
+        "path": corrupt_root_path,
+        "sha256": corrupt_root_sha,
+    }
+    port.files[CATALOGUE_PATH] = canonical_json_bytes(catalogue)
+
+    cursor = PersistentCatalogueIndexReader(
+        port,
+        HEAD_A,
+        corrupt_root_bytes,
+    ).cursor(20)
+    with pytest.raises(MemoryReadError, match="index integrity or cursor validation"):
+        MemoryReader(port).read_catalogue_page(
+            "knowledge_records",
+            cursor=cursor,
+            limit=5,
+            commit_sha=HEAD_A,
+        )
+
