@@ -486,3 +486,74 @@ def test_v3_store_normalizes_writer_adapter_errors(monkeypatch, failure_point):
 
     assert port.head == first.commit_sha
     assert len(port.snapshots) == 2
+
+def _writer_at_commit(port, commit_sha):
+    snapshot = port.snapshots[commit_sha]
+    ledger_head = json.loads(snapshot[EVENT_LEDGER_HEAD_PATH])
+    return EventLedgerV3IndexWriter.from_root_descriptor(
+        port,
+        commit_sha,
+        snapshot[ledger_head["root_path"]],
+    )
+
+
+def test_v3_writer_penultimate_digest_matches_one_and_two_event_chain_boundaries():
+    port = _candidate_port()
+    store = MemoryStore(port)
+    record, chunks = _chunked_interaction()
+
+    first = store.append_record_v3(
+        **_append_args("store-v3-predecessor-first", record, chunks)
+    )
+    first_writer = _writer_at_commit(port, first.commit_sha)
+    assert first_writer.event_count == 1
+    assert first_writer.previous_event_sha256 is None
+    assert first_writer.tail_event_sha256 == first.event_sha256
+
+    second = store.append_record_v3(
+        **_append_args("store-v3-predecessor-second", record, chunks)
+    )
+    second_writer = _writer_at_commit(port, second.commit_sha)
+    assert second_writer.event_count == 2
+    assert second_writer.previous_event_sha256 == first.event_sha256
+    assert second_writer.tail_event_sha256 == second.event_sha256
+
+
+def test_v3_store_rejects_head_and_tail_predecessor_disagreeing_with_ordered_index(
+    monkeypatch,
+):
+    port = _candidate_port()
+    store = MemoryStore(port)
+    record, chunks = _chunked_interaction()
+    first = store.append_record_v3(
+        **_append_args("store-v3-predecessor-seed-1", record, chunks)
+    )
+    second = store.append_record_v3(
+        **_append_args("store-v3-predecessor-seed-2", record, chunks)
+    )
+    assert second.sequence == 2
+    before_head = port.head
+    before_snapshots = len(port.snapshots)
+
+    # Model a candidate root whose penultimate ordered lookup disagrees with
+    # a mutually-consistent HEAD/tail predecessor. The Store must compare the
+    # indexed predecessor before it prepares or publishes another event.
+    incorrect_predecessor = content_digest(b"not the penultimate event")
+    monkeypatch.setattr(
+        EventLedgerV3IndexWriter,
+        "previous_event_sha256",
+        property(lambda _self: incorrect_predecessor),
+    )
+
+    with pytest.raises(
+        MemoryStoreError,
+        match="predecessor digest does not match the penultimate ordered index entry",
+    ):
+        store.append_record_v3(
+            **_append_args("store-v3-predecessor-must-fail", record, chunks)
+        )
+
+    assert port.head == before_head == second.commit_sha
+    assert len(port.snapshots) == before_snapshots == 3
+    assert first.sequence == 1
+
