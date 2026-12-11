@@ -4538,6 +4538,24 @@ def test_assignment_reference_inventory_rejects_partial_blob_entry_capability_be
 
 def test_assignment_reference_inventory_rejects_network_path_only_adapter_before_walk() -> None:
     port = make_candidate_assignment_history()
+    catalogue = json.loads(
+        port.read_file(port.head, "memory/v1/catalogue/current.json")
+    )
+    taxonomy_digest = catalogue["taxonomy"]["sha256"]
+    proposal_time = "2026-12-10T11:00:00Z"
+    proposal = make_candidate_assignment_record(
+        taxonomy_digest,
+        state="proposed",
+        created_at=proposal_time,
+    )
+    append_candidate_assignment(
+        port,
+        proposal,
+        event_id="phase-inventory-network-path-only",
+        actor_type="assistant",
+        actor_id="synthetic-model",
+        created_at=proposal_time,
+    )
     original_read_file = port.read_file
     iterator_calls: list[str] = []
 
