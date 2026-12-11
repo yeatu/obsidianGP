@@ -386,9 +386,9 @@ def test_pinned_reader_reads_only_selected_page_nodes_from_exact_commit() -> Non
 
     result = reader.page(37, 7)
     assert result == [(sequence, values[sequence]) for sequence in range(37, 44)]
-    # This range crosses one leaf boundary, so it reads two leaves plus
-    # their shared root-to-leaf path.
-    assert len(port.calls) <= reader_height(ordered) + 2
+    # This range straddles two adjacent internal branches: one shared root
+    # plus at most two bounded root-to-leaf branch paths.
+    assert len(port.calls) <= 1 + 2 * reader_height(ordered)
     assert {commit for commit, _path in port.calls} == {"a" * 40}
     assert all(path.startswith(INDEX_NODE_PATH_PREFIX) for _commit, path in port.calls)
     assert len(port.calls) < len(ordered.nodes) + len(membership.nodes)
