@@ -84,6 +84,49 @@ def test_event_ledger_profile_factory_binds_scan_phases_and_replay_budgets() -> 
     assert profile.path_traversal_contract == "sfra.memory.event-ledger-bplus-cursor.gitdata-iter-paths-dfs-nonlexical.v1"
 
 
+def test_phase_inventory_profile_binds_forward_cap_and_preserves_legacy_digest() -> None:
+    base = AuditProfile.for_event_ledger_stream(
+        page_size=4,
+        max_items_per_invocation=10,
+        scan_orphan_event_records=True,
+    )
+    phase = AuditProfile.for_event_ledger_stream(
+        page_size=4,
+        max_items_per_invocation=10,
+        max_phase_items_per_invocation=9,
+        scan_orphan_event_records=True,
+    )
+
+    assert "max_phase_items_per_invocation" not in base.to_payload()
+    assert phase.to_payload()["max_phase_items_per_invocation"] == 9
+    assert phase.sha256 != base.sha256
+    report = build_audit_report(
+        phase,
+        make_snapshot(),
+        completed_phases=(),
+    )
+    assert report["audit_profile"]["max_phase_items_per_invocation"] == 9
+
+
+def test_phase_inventory_profile_requires_strict_global_replay_headroom() -> None:
+    profile = AuditProfile.for_event_ledger_stream(
+        page_size=4,
+        max_items_per_invocation=10,
+        max_phase_items_per_invocation=9,
+        scan_orphan_event_records=True,
+    )
+    assert profile.max_phase_items_per_invocation == 9
+
+    for invalid in (10, 11, True, 0, -1):
+        with pytest.raises(AuditContractError, match="max_phase_items_per_invocation"):
+            AuditProfile.for_event_ledger_stream(
+                page_size=4,
+                max_items_per_invocation=10,
+                max_phase_items_per_invocation=invalid,
+                scan_orphan_event_records=True,
+            )
+
+
 def test_event_ledger_profile_factory_rejects_non_boolean_scan_options() -> None:
     with pytest.raises(AuditContractError, match="catalogue_objects scan option must be a boolean"):
         AuditProfile.for_event_ledger_stream(scan_catalogue_objects=1)
