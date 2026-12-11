@@ -426,7 +426,7 @@ def test_candidate_v2_family_queries_page_all_search_families_on_one_exact_commi
     assert any(path.startswith(INDEX_NODE_PATH_PREFIX) for _commit, path in port.calls)
 
 
-def test_candidate_v2_unfiltered_artifact_query_uses_newest_timestamp_window() -> None:
+def test_candidate_v2_unfiltered_artifact_query_uses_newest_timestamp_window(monkeypatch) -> None:
     port = _v2_port(count=130)
     reader = MemoryReader(port)
     catalogue = json.loads(port.files[CATALOGUE_PATH])
@@ -517,8 +517,29 @@ def test_candidate_v2_unfiltered_artifact_query_uses_newest_timestamp_window() -
         )
 
     reader.read_catalogue_page = tracked_read_page
+
+    # Observe the real heap operations used by the unfiltered query. Even with
+    # 130 exact-commit artifact references, retained candidate state must never
+    # grow beyond the requested seven-item window.
+    heap_sizes: list[int] = []
+    original_heappush = reader_module.heapq.heappush
+    original_heapreplace = reader_module.heapq.heapreplace
+
+    def tracked_heappush(heap, item):
+        original_heappush(heap, item)
+        heap_sizes.append(len(heap))
+
+    def tracked_heapreplace(heap, item):
+        original_heapreplace(heap, item)
+        heap_sizes.append(len(heap))
+
+    monkeypatch.setattr(reader_module.heapq, "heappush", tracked_heappush)
+    monkeypatch.setattr(reader_module.heapq, "heapreplace", tracked_heapreplace)
     result = reader.query_artifacts(limit=7, commit_sha=COMMIT)
 
+    assert heap_sizes
+    assert max(heap_sizes) == 7
+    assert len(heap_sizes) > 7
     assert [item["object_sha256"] for item in result] == [
         item["object_sha256"] for item in expected
     ]
