@@ -225,7 +225,7 @@ def _phase_counts(profile: AuditProfile, result: Any) -> dict[str, dict[str, int
             "page_count": _required_count(result, "page_count"),
         },
         "index_reconciliation": {
-            "event_index_entries_verified": event_count,
+            "events_reconciled_with_indexes": event_count,
             "payload_chunks_verified": _required_count(result, "payload_chunks_verified"),
         },
         "catalogue_taxonomy_reconciliation": {
@@ -312,6 +312,12 @@ def _phase_counts(profile: AuditProfile, result: Any) -> dict[str, dict[str, int
         if set(normalized_family_counts) != set(CATALOGUE_FAMILIES):
             raise EventLedgerAuditReportError(
                 "catalogue_object_family_counts does not cover all catalogue families"
+            )
+        if sum(normalized_family_counts.values()) != counts["catalogue_objects"][
+            "object_files_verified"
+        ]:
+            raise EventLedgerAuditReportError(
+                "catalogue object family counts do not sum to object_files_verified"
             )
         counts["catalogue_objects"].update(
             {
