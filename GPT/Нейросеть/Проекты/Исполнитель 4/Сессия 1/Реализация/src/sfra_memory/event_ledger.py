@@ -1764,7 +1764,11 @@ def audit_event_ledger_stream(
                 raise EventLedgerStreamAuditError(
                     f"bounded exact-commit bootstrap read failed: {exc}"
                 ) from exc
-        return read_exact_file(pinned_commit, path)
+        if not callable(read_exact_file_legacy):
+            raise EventLedgerStreamAuditError(
+                "local EventLedger adapter does not expose an exact-commit file reader"
+            )
+        return read_exact_file_legacy(pinned_commit, path)
 
     head_bytes = read_bootstrap_file(commit_sha, EVENT_LEDGER_HEAD_PATH)
     if head_bytes is None:

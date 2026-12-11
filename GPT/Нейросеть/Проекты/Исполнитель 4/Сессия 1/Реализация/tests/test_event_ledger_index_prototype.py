@@ -3861,6 +3861,25 @@ def test_streaming_audit_uses_exact_commit_blob_entries_for_chunk_inventory() ->
 
 
 
+def test_local_legacy_adapter_without_budgeted_reader_uses_exact_commit_reader() -> None:
+    port, _root = make_empty_atomic_ledger_port()
+
+    class LegacyLocalPort:
+        def __getattr__(self, name):
+            if name == "read_file_streaming_with_budget":
+                raise AttributeError(name)
+            return getattr(port, name)
+
+    result = audit_event_ledger_stream(
+        LegacyLocalPort(),
+        port.head,
+        page_size=1,
+    )
+
+    assert result.complete is True
+    assert result.commit_sha == port.head
+
+
 def test_v2_payload_replay_and_physical_walk_share_one_namespace_tree_budget(monkeypatch) -> None:
     import sfra_memory.github_gitdata as github_gitdata_module
 
