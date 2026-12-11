@@ -156,8 +156,19 @@ class EventLedgerPayloadChunkIndex:
         try:
             value_contract = parse_payload_chunk_root_value_contract(root_bytes)
             if value_contract.schema_version == 2:
-                pair = EventLedgerIndexPair.from_root_descriptor(port, commit_sha, root_bytes)
-                return cls(port, commit_sha, 2, pair.payload_chunks)
+                pair = EventLedgerIndexPair.from_root_descriptor(
+                    port,
+                    commit_sha,
+                    root_bytes,
+                    tree_get_budget=tree_get_budget,
+                )
+                return cls(
+                    port,
+                    commit_sha,
+                    2,
+                    pair.payload_chunks,
+                    tree_get_budget=tree_get_budget,
+                )
 
             root = json.loads(root_bytes.decode("utf-8", errors="strict"))
             leaf_capacity, fanout = _validate_v3_root_shape(root)
