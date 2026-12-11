@@ -367,3 +367,37 @@ def test_artifact_query_scans_bounded_family_before_selecting_newest_window(monk
         artifacts[0], artifacts[2], artifacts[1], artifacts[3]
     ]
 
+def test_query_memory_sorts_legacy_candidates_without_string_timestamps_last(monkeypatch):
+    reader = MemoryReader(InteractionFacetPort())
+    legacy = _knowledge_item("2026-12-09T12:00:00Z", "a")
+    legacy["record"]["created_at"] = None
+    dated = _knowledge_item("2026-12-09T12:00:02Z", "b")
+
+    def fake_knowledge(required_facets=(), **kwargs):
+        return {
+            "memory_commit_sha": kwargs["commit_sha"],
+            "taxonomy_id": "interaction-query",
+            "taxonomy_version": 1,
+            "results": [legacy, dated],
+            "total_matches": 2,
+        }
+
+    def fake_artifacts(**kwargs):
+        return [_artifact_item("2026-12-09T12:00:03Z", "c")]
+
+    monkeypatch.setattr(reader, "query_knowledge_records", fake_knowledge)
+    monkeypatch.setattr(reader, "query_artifacts", fake_artifacts)
+
+    result = reader.query_memory_records(
+        [INTERACTION_FACET],
+        families=("knowledge", "artifacts"),
+        limit=3,
+        commit_sha=HEAD,
+    )
+
+    assert [item["object_sha256"] for item in result["results"]] == [
+        "sha256:" + "c" * 64,
+        "sha256:" + "b" * 64,
+        "sha256:" + "a" * 64,
+    ]
+
