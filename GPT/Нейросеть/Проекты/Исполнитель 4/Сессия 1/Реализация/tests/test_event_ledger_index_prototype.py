@@ -1798,10 +1798,6 @@ def test_streaming_audit_detects_orphan_payload_chunk_files() -> None:
     orphan_digest = content_digest(orphan_bytes).split(":", 1)[1]
     orphan_path = f"memory/v1/artifacts/chunks/{orphan_digest}.bin"
     port.snapshots[exact_head][orphan_path] = orphan_bytes
-    port.read_calls.clear()
-    port.path_scan_calls.clear()
-    port.blob_entry_scans.clear()
-    port.blob_entry_reads.clear()
 
     with pytest.raises(EventLedgerStreamAuditError, match="1 unindexed orphan"):
         audit_event_ledger_stream(
