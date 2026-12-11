@@ -159,7 +159,7 @@ def test_candidate_event_audit_cli_forwards_resume_cursor_and_work_budgets(monke
         "--resume-cursor", cursor,
         "--max-pages", "3",
         "--max-work-pages", "5",
-        "--max-items", "123",
+        "--max-items-per-invocation", "123",
         "--scan-catalogue-objects",
     ]) == 0
 
