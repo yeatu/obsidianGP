@@ -175,17 +175,18 @@ Current main: `c9432e324d6e65a893849aec6960492ac77b1bc5`.
 
 Draft PR #833 is the consolidated implementation line for the v3 descriptor-object directory and public physical-inventory integration:
 
-- Exact HEAD: `17fadb53ae88d34309091f85b120222b2a6beedd`, based on current main `c9432e324d6e65a893849aec6960492ac77b1bc5`.
-- Synthetic Producer Integration: success, run `48842881267`.
-- Foundation: in progress, run `48842881309`; no acceptance claim until it completes on this exact SHA.
+- Exact HEAD: `444f0db6eb74214d8dc9b42b0d265c57e4bd2f7a`, based on current main `c9432e324d6e65a893849aec6960492ac77b1bc5`.
+- Synthetic Producer Integration: in progress, run `48844275459`.
+- Foundation: in progress, run `48844275464`; no acceptance claim until both checks complete on this exact SHA.
 - Descriptor enumeration uses a 263-request per-directory child budget; interaction and artifact chunk walks each use 262. Every outbound attempt consumes both its local child counter and the shared 4,096-invocation counter.
+- The shared budget is now created before the initial EventLedger HEAD/root reads and reused through B+ map nodes, event-manifest exact-path reads, descriptor enumeration and physical chunk inventory.
+- Budget exhaustion from persisted B+ reads is normalized to `CatalogueIndexError`; descriptor reads to `EventLedgerPayloadIndexError`; the public Auditor converts these to `EventLedgerStreamAuditError`.
 - The implementation stages v3 namespace-key/descriptor-SHA references in temporary SQLite, validates descriptor objects against their content-addressed path and map key, reconciles physical flat/sharded chunks, and rejects missing, corrupt, unreferenced or wrong-location entries without downloading blobs already classified as orphans.
+- A public integration regression tracks one budget instance across HEAD/root bootstrap, event replay and descriptor/interactions/artifacts inventory, then compares final `tree_get_attempts` telemetry with the shared counter.
 
-Two review blockers remain on this exact head:
-1. The 4,096 shared budget starts after the initial EventLedger HEAD and root descriptor reads. Those exact-path reads can cause non-recursive Tree GET attempts and must be charged to the same invocation budget.
-2. Budget exhaustion during persisted B+ node or descriptor reads can leak raw `GitDataError`; the public Auditor must normalize it to its typed audit error and test that the rejected next request never reaches network I/O.
+The two previously identified code gaps are addressed in this exact candidate head. The PR remains Draft pending the new exact-head Foundation and Synthetic Producer checks and final review.
 
-The older split #824/#829 candidates remain open as predecessor branches but are no longer the consolidated integration line. #827 is closed/superseded. Do not merge or mark #833 ready until both review blockers are closed and exact-head Foundation plus Synthetic Producer Integration pass.
+The older split #824/#829 candidates remain open as predecessor branches but are no longer the consolidated integration line. #827 is closed/superseded. Do not merge or mark #833 ready until both exact-head checks pass.
 
 ### Remaining acceptance boundaries
 
