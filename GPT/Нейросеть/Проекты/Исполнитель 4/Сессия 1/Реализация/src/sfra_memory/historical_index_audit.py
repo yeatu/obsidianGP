@@ -20,6 +20,8 @@ from .catalogue_index import (
     CatalogueIndexError,
     GIT_SHA_RE,
     INDEX_NODE_PATH_PREFIX,
+    LEGACY_INDEX_NODE_PATH_PREFIX,
+    MAX_CATALOGUE_NODE_FILES_PER_SHARD,
     MAX_PAGE_ENTRIES,
     NodeRef,
     PersistentBPlusTree,
@@ -49,7 +51,7 @@ from .github_gitdata import MAX_BLOB_BYTES, MAX_PENDING_TREE_NODES, MEMORY_ROOT
 
 CATALOGUE_NODE_PREFIXES = tuple(dict.fromkeys((
     INDEX_NODE_PATH_PREFIX,
-    "memory/v1/catalogue/index-nodes/sha256/",
+    LEGACY_INDEX_NODE_PATH_PREFIX,
 )))
 EVENT_NODE_PREFIXES = (EVENT_LEDGER_NODE_PATH_PREFIX,)
 LINEAGE_NODE_PREFIXES = (FACET_ASSIGNMENT_LINEAGE_NODE_PATH_PREFIX,)
@@ -174,6 +176,13 @@ def _iter_exact_files(
                     raise HistoricalIndexAuditError(
                         f"{label} iterator returned an invalid or differently pinned entry"
                     )
+                _digest_from_path(
+                    path,
+                    prefix,
+                    allow_flat=True,
+                    allow_sharded=True,
+                    label=f"{label} inventory",
+                )
                 raw = blob_reader(entry)
                 if (
                     not isinstance(raw, bytes)
@@ -207,6 +216,13 @@ def _iter_exact_files(
                 raise HistoricalIndexAuditError(
                     f"{label} iterator returned a path outside its fixed namespace"
                 )
+            _digest_from_path(
+                path,
+                prefix,
+                allow_flat=True,
+                allow_sharded=True,
+                label=f"{label} inventory",
+            )
             raw = reader(commit_sha, path)
             if (
                 not isinstance(raw, bytes)
@@ -634,6 +650,10 @@ def audit_historical_index_nodes(
                     """
                 )
 
+                # The 256-way catalogue layout keeps each direct shard tree
+                # comfortably below the Git API's hard per-tree entry ceiling.
+                catalogue_shard_counts = [0] * 256
+
                 # Inventory and verify every physical node blob once.
                 for namespace, prefix, allow_flat, allow_sharded in node_scans:
                     try:
@@ -654,6 +674,22 @@ def audit_historical_index_nodes(
                                 raise HistoricalIndexAuditError(
                                     f"{namespace} node content does not match its path digest"
                                 )
+                            if namespace == "catalogue" and prefix == INDEX_NODE_PATH_PREFIX:
+                                relative = node_path[len(prefix):]
+                                shard_match = re.fullmatch(
+                                    r"([0-9a-f]{2})/[0-9a-f]{62}\\.json",
+                                    relative,
+                                )
+                                if shard_match is not None:
+                                    shard = int(shard_match.group(1), 16)
+                                    catalogue_shard_counts[shard] += 1
+                                    if (
+                                        catalogue_shard_counts[shard]
+                                        > MAX_CATALOGUE_NODE_FILES_PER_SHARD
+                                    ):
+                                        raise HistoricalIndexAuditError(
+                                            "catalogue node prefix shard exceeds its configured 20,000-file limit"
+                                        )
                             try:
                                 connection.execute(
                                     """
