@@ -1932,7 +1932,7 @@ class MemoryReader:
         ]
         merged.sort(
             key=lambda item: (
-                item["record"].get("created_at", ""),
+                _candidate_created_at(item["record"]),
                 item.get("object_sha256", ""),
                 item["family"],
             ),
