@@ -66,7 +66,7 @@ class ShardedChunkGitHub:
             for child in directories:
                 if child and child.rpartition("/")[0] == directory:
                     entries.append({
-                        "path": child.rsplit("/", 1)[1],
+                        "path": child.rsplit("/", 1)[-1],
                         "mode": "040000",
                         "type": "tree",
                         "sha": self.tree_shas[child],
