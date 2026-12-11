@@ -372,7 +372,12 @@ def test_rejects_head_root_or_count_that_does_not_match_audit_result() -> None:
     with pytest.raises(EventLedgerAuditReportError, match="HEAD identity/root"):
         build_event_ledger_audit_report(port, profile, result)
 
-    matching_result = _result(profile, event_root_sha256, event_count=2)
+    matching_result = _result(
+        profile,
+        event_root_sha256,
+        event_count=2,
+        verified_event_count=2,
+    )
     with pytest.raises(EventLedgerAuditReportError, match="HEAD count"):
         build_event_ledger_audit_report(port, profile, matching_result)
 
