@@ -708,7 +708,7 @@ def test_public_v3_audit_charges_head_and_root_bootstrap_reads_to_one_shared_bud
     assert walk_budgets[interaction_prefix].limit == 262
     assert walk_budgets[artifact_prefix].parent is artifact_budget
     assert walk_budgets[artifact_prefix].limit == 262
-    assert interaction_budget.used >= len(interaction_path_reads)
+    assert interaction_budget.used >= len(interaction_chunk_reads)
     assert artifact_budget.used == walk_budgets[artifact_prefix].used
 
 
