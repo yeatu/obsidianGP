@@ -12,7 +12,7 @@ import re
 import sqlite3
 import tempfile
 from importlib.resources import files
-from typing import Any, Mapping, Protocol
+from typing import Any, Callable, Mapping, Protocol
 
 from jsonschema import Draft202012Validator, FormatChecker, SchemaError, ValidationError
 
@@ -124,7 +124,12 @@ def _validate_object_directory_path(object_path: object) -> str:
     return object_path
 
 
-def _iter_object_file_contents(port: CatalogueObjectAuditPort, commit_sha: str):
+def _iter_object_file_contents(
+    port: CatalogueObjectAuditPort,
+    commit_sha: str,
+    *,
+    before_object: Callable[[], None] | None = None,
+):
     """Yield exact-commit object paths and bytes without re-resolving streamed blob paths.
 
     New GitDataPort adapters expose immutable file entries and direct blob reads.
@@ -141,6 +146,8 @@ def _iter_object_file_contents(port: CatalogueObjectAuditPort, commit_sha: str):
 
     if has_iterator:
         for entry in entry_iterator(commit_sha, OBJECT_DIRECTORY_PREFIX):
+            if before_object is not None:
+                before_object()
             entry_commit = getattr(entry, "commit_sha", None)
             object_path = getattr(entry, "path", None)
             blob_sha = getattr(entry, "blob_sha", None)
@@ -172,6 +179,8 @@ def _iter_object_file_contents(port: CatalogueObjectAuditPort, commit_sha: str):
             "catalogue object audit requires exact-commit iter_paths() or file-entry streaming"
         )
     for object_path in iter_paths(commit_sha, OBJECT_DIRECTORY_PREFIX):
+        if before_object is not None:
+            before_object()
         _validate_object_directory_path(object_path)
         yield object_path, _read_exact(port, commit_sha, object_path)
 
@@ -181,6 +190,7 @@ def audit_catalogue_object_files(
     commit_sha: str,
     *,
     page_size: int = MAX_PAGE_ENTRIES,
+    before_object: Callable[[], None] | None = None,
 ) -> CatalogueObjectAuditResult:
     """Reconcile all v2 catalogue membership roots with exact object files.
 
@@ -328,7 +338,11 @@ def audit_catalogue_object_files(
                 # Every physical file must match exactly one catalogue family
                 # and one streamed ordered reference.
                 try:
-                    object_files = _iter_object_file_contents(port, commit_sha)
+                    object_files = _iter_object_file_contents(
+                        port,
+                        commit_sha,
+                        before_object=before_object,
+                    )
                     for object_path, raw in object_files:
                         if not isinstance(object_path, str) or not object_path.startswith(OBJECT_DIRECTORY_PREFIX):
                             raise CatalogueObjectAuditError(
