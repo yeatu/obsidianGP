@@ -1,10 +1,21 @@
 from __future__ import annotations
 
+import json
+
 import pytest
 
-from sfra_memory.canonical import logical_record_id
+from sfra_memory.canonical import canonical_json_bytes, content_digest, logical_record_id
 import sfra_memory.entity_registry_stream as stream_audit
 from sfra_memory.entity_registry import entity_id_for, relation_id_for
+from sfra_memory.event_ledger import (
+    EVENT_LEDGER_HEAD_PATH,
+    EventLedgerIndexPair,
+    EventLedgerStreamAuditError,
+    audit_event_ledger_stream,
+    build_event_ledger_indexes,
+    event_ledger_root_path,
+    prepare_event_ledger_commit,
+)
 from sfra_memory.entity_registry_stream import (
     EntityRegistryStreamAudit,
     EntityRegistryStreamAuditError,
@@ -185,3 +196,143 @@ def test_entity_and_relation_revision_limits_match_v1(monkeypatch):
     another = entity_record("bounded-entity-2", "Other")
     with pytest.raises(EntityRegistryStreamAuditError, match="entity revision count exceeds"):
         limited.add_knowledge_record(another)
+
+
+class _EntityAuditPort:
+    def __init__(self, files: dict[str, bytes]) -> None:
+        self.head = "a" * 40
+        self.snapshots = {self.head: dict(files)}
+        self.counter = 0
+
+    def read_file(self, commit_sha: str, path: str) -> bytes | None:
+        return self.snapshots.get(commit_sha, {}).get(path)
+
+    def commit_files(self, updates: dict[str, bytes]) -> str:
+        next_files = dict(self.snapshots[self.head])
+        next_files.update(updates)
+        self.counter += 1
+        self.head = f"{self.counter:040x}"
+        self.snapshots[self.head] = next_files
+        return self.head
+
+
+def _entity_audit_port() -> _EntityAuditPort:
+    pair, root_bytes = build_event_ledger_indexes([])
+    root_sha = content_digest(root_bytes)
+    root_path = event_ledger_root_path(root_sha)
+    files = pair.pending_updates()
+    files[root_path] = root_bytes
+    files[EVENT_LEDGER_HEAD_PATH] = canonical_json_bytes({
+        "format": "sfra.memory.event-ledger-head.v2",
+        "schema_version": 2,
+        "sequence": 0,
+        "event_count": 0,
+        "event_id_key": None,
+        "event_sha256": None,
+        "previous_event_sha256": None,
+        "root_path": root_path,
+        "root_sha256": root_sha,
+    })
+    files["memory/v1/schemas/knowledge-record.schema.json"] = canonical_json_bytes({
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "required": ["format", "schema_version", "record_id"],
+        "properties": {
+            "format": {"const": "sfra.knowledge-record.v1"},
+            "schema_version": {"const": 1},
+            "record_id": {"type": "string", "minLength": 1},
+        },
+        "additionalProperties": True,
+    })
+    return _EntityAuditPort(files)
+
+
+def _append_entity_audit_record(port: _EntityAuditPort, record: dict, number: int) -> None:
+    head_bytes = port.read_file(port.head, EVENT_LEDGER_HEAD_PATH)
+    assert head_bytes is not None
+    head = json.loads(head_bytes)
+    root_bytes = port.read_file(port.head, head["root_path"])
+    assert root_bytes is not None
+    pair = EventLedgerIndexPair.from_root_descriptor(port, port.head, root_bytes)
+    payload = canonical_json_bytes(record)
+    event_id = f"entity-audit-{number}"
+    event = canonical_json_bytes({
+        "format": "sfra.memory.event.v1",
+        "schema_version": 1,
+        "event_id": event_id,
+        "sequence": pair.event_count + 1,
+        "event_type": "knowledge_record_added",
+        "created_at": "2026-12-11T00:00:00Z",
+        "actor": {"actor_type": "system", "actor_id": "synthetic-audit-test"},
+        "target": {
+            "target_type": "knowledge_record",
+            "target_id": record["record_id"],
+        },
+        "payload_sha256": content_digest(payload),
+        "previous_event_sha256": (
+            pair.ordered.get(pair.event_count - 1) if pair.event_count else None
+        ),
+        "metadata": {"record_kind": "knowledge_record"},
+    })
+    plan = prepare_event_ledger_commit(
+        pair,
+        expected_head_sha=port.head,
+        event_bytes=event,
+        payload_object_bytes=payload,
+    )
+    assert plan is not None
+    port.commit_files(plan.updates)
+
+
+def test_candidate_stream_audit_replays_entity_revisions_and_relation_endpoints():
+    entity_a = entity_record("stream-alice", "Stream Alice")
+    entity_b = entity_record("stream-group", "Stream Group")
+    entity_a_v2 = entity_record(
+        "stream-alice",
+        "Stream Alice Revised",
+        supersedes=entity_a["record_id"],
+    )
+    relation = relation_record(
+        entity_a["body"]["entity"]["entity_id"],
+        entity_b["body"]["entity"]["entity_id"],
+    )
+    port = _entity_audit_port()
+    for number, record in enumerate((entity_a, entity_b, entity_a_v2, relation), start=1):
+        _append_entity_audit_record(port, record, number)
+
+    result = audit_event_ledger_stream(port, port.head, page_size=1)
+    assert result.event_count == 4
+    assert result.entity_revisions_verified == 3
+    assert result.entities_verified == 2
+    assert result.relation_revisions_verified == 1
+    assert result.relations_verified == 1
+
+
+def test_candidate_stream_audit_rejects_entity_revision_fork():
+    root = entity_record("stream-fork", "Root")
+    child_a = entity_record("stream-fork", "Child A", supersedes=root["record_id"])
+    child_b = entity_record("stream-fork", "Child B", supersedes=root["record_id"])
+    port = _entity_audit_port()
+
+    for number, record in enumerate((root, child_a, child_b), start=1):
+        _append_entity_audit_record(port, record, number)
+
+    with pytest.raises(
+        EventLedgerStreamAuditError,
+        match="candidate Entity Registry revision/endpoint audit failed",
+    ):
+        audit_event_ledger_stream(port, port.head, page_size=1)
+
+
+def test_candidate_stream_audit_rejects_relation_with_missing_entity_endpoint():
+    entity_a = entity_record("stream-only-entity", "Only Entity")
+    relation = relation_record(
+        entity_a["body"]["entity"]["entity_id"],
+        "ent:" + "f" * 64,
+    )
+    port = _entity_audit_port()
+    _append_entity_audit_record(port, entity_a, 1)
+    _append_entity_audit_record(port, relation, 2)
+
+    with pytest.raises(EventLedgerStreamAuditError, match="Entity Registry revision/endpoint audit failed"):
+        audit_event_ledger_stream(port, port.head, page_size=1)
