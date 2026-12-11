@@ -573,10 +573,19 @@ def test_public_auditor_verifies_v3_chunked_event_and_physical_inventory() -> No
     assert report.payload_chunks_verified == len(chunks)
     assert report.payload_chunk_file_count == len(chunks)
     assert report.orphan_payload_chunk_file_count == 0
+    descriptor_paths = {
+        path
+        for path in port.snapshots[result.commit_sha]
+        if path.startswith("memory/v1/ledger/v3/payload-chunk-locations/sha256/")
+    }
+    assert report.payload_location_descriptor_file_count == len(descriptor_paths)
+    assert report.payload_inventory_tree_get_attempts is not None
     budgets = [item[2] for item in port.budgeted_reads]
     assert budgets
     assert all(budget is budgets[0] for budget in budgets)
+    assert report.payload_inventory_tree_get_attempts == budgets[0].used
     assert budgets[0].used <= budgets[0].limit
+    assert set(port.v3_blob_reads) == descriptor_paths | set(chunks)
 
 
 def test_public_auditor_rejects_duplicate_v3_chunk_at_unindexed_flat_location() -> None:
