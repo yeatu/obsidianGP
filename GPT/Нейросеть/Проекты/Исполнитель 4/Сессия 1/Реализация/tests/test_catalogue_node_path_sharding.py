@@ -130,6 +130,7 @@ def test_legacy_flat_root_selects_flat_for_following_reads_and_path_copies() -> 
         for path in legacy_pair.created_node_paths
     )
     assert all(
-        content_digest(raw) == "sha256:" + path.rsplit("/", 1)[-1].removesuffix(".json")
+        content_digest(raw)
+        == "sha256:" + path[len(INDEX_NODE_PATH_PREFIX):].removesuffix(".json")
         for path, raw in legacy_pair.created_node_paths.items()
-    ) is False
+    )
