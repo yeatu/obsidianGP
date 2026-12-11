@@ -575,8 +575,212 @@ class MemoryReader:
             raise MemoryReadError("knowledge records contain an invalid entity registry or relation link") from None
         return result[-limit:] if limit is not None else result
 
+    def _candidate_v2_entity_registry_snapshot(
+        self,
+        head: str,
+        catalogue: Mapping[str, Any],
+    ) -> dict[str, Any]:
+        """Load an Entity Registry from bounded candidate-v2 catalogue pages.
+
+        All catalogue pages and immutable objects are resolved from one exact
+        memory commit. The API keeps the v1 1,000-knowledge-record ceiling and
+        never asks the Git-data port to enumerate the complete tree.
+        """
+        indexes = catalogue.get("catalogue_indexes")
+        family_names = {
+            "knowledge_records",
+            "interaction_records",
+            "facet_assignments",
+            "computation_artifacts",
+        }
+        if not isinstance(indexes, Mapping) or set(indexes) != family_names:
+            raise MemoryReadError("v2 entity registry catalogue index map is malformed")
+
+        knowledge_pointer = indexes.get("knowledge_records")
+        knowledge_count = (
+            knowledge_pointer.get("count")
+            if isinstance(knowledge_pointer, Mapping)
+            else None
+        )
+        if type(knowledge_count) is not int or not 0 <= knowledge_count <= _MAX_KNOWLEDGE_RECORDS:
+            raise MemoryReadError("v2 knowledge catalogue exceeds the Entity Registry read bound")
+
+        knowledge_records: list[dict[str, Any]] = []
+        item_by_record_id: dict[str, dict[str, Any]] = {}
+        seen_object_digests: set[str] = set()
+        cursor: str | None = None
+        observed = 0
+        while True:
+            page = self.read_catalogue_page(
+                "knowledge_records",
+                cursor=cursor,
+                limit=128,
+                commit_sha=head,
+            )
+            if (
+                page.get("memory_commit_sha") != head
+                or page.get("catalogue_format") != "sfra.memory.catalogue.v2"
+                or not isinstance(page.get("items"), list)
+            ):
+                raise MemoryReadError("v2 Entity Registry page is not bound to the requested memory commit")
+            digests = page["items"]
+            if not digests and (cursor is not None or knowledge_count != 0):
+                raise MemoryReadError("v2 Entity Registry catalogue page is unexpectedly empty")
+            for digest in digests:
+                if not isinstance(digest, str) or not _SHA256_RE.fullmatch(digest):
+                    raise MemoryReadError("v2 knowledge catalogue contains an invalid object reference")
+                if digest in seen_object_digests:
+                    raise MemoryReadError("v2 knowledge catalogue contains duplicate object references")
+                seen_object_digests.add(digest)
+                object_path = (
+                    f"{MEMORY_ROOT}objects/sha256/{digest.split(':', 1)[1]}.json"
+                )
+                raw = self._read_exact_file(head, object_path)
+                if (
+                    not isinstance(raw, bytes)
+                    or not raw
+                    or len(raw) > MAX_BLOB_BYTES
+                    or content_digest(raw) != digest
+                ):
+                    raise MemoryReadError("v2 knowledge object is missing, oversized or corrupt")
+                record = self._json_object(raw, "v2 knowledge object")
+                if (
+                    canonical_json_bytes(record) != raw
+                    or record.get("format") != "sfra.knowledge-record.v1"
+                    or record.get("record_id") != logical_record_id(record, "record_id")
+                ):
+                    raise MemoryReadError("v2 knowledge object canonical form or logical identity is invalid")
+                record_kind = record.get("record_kind")
+                if record_kind in {"entity", "relation"}:
+                    record_id = record["record_id"]
+                    if record_id in item_by_record_id:
+                        raise MemoryReadError("v2 Entity Registry repeats an immutable record identity")
+                    item_by_record_id[record_id] = {
+                        "object_sha256": digest,
+                        "record": record,
+                        "facet_assignments": [],
+                    }
+                    knowledge_records.append(record)
+            observed += len(digests)
+            next_cursor = page.get("next_cursor")
+            if next_cursor is None:
+                break
+            if len(digests) != 128 or observed >= knowledge_count:
+                raise MemoryReadError("v2 Entity Registry pagination cursor is inconsistent")
+            cursor = next_cursor
+
+        if observed != knowledge_count:
+            raise MemoryReadError("v2 Entity Registry page sequence does not cover its declared count")
+
+        try:
+            registry = build_entity_registry(knowledge_records)
+        except EntityRegistryValidationError:
+            raise MemoryReadError("v2 entity registry failed identity, revision or relation validation") from None
+
+        assignment_pointer = indexes.get("facet_assignments")
+        assignment_count = (
+            assignment_pointer.get("count")
+            if isinstance(assignment_pointer, Mapping)
+            else None
+        )
+        if type(assignment_count) is not int or not 0 <= assignment_count <= _MAX_FACET_ASSIGNMENTS:
+            raise MemoryReadError("v2 facet assignment catalogue exceeds the Entity Registry read bound")
+
+        if assignment_count:
+            taxonomy = self._load_current_taxonomy(head, catalogue)
+            prior_assignments: list[Mapping[str, Any]] = []
+            seen_assignment_digests: set[str] = set()
+            assignment_cursor: str | None = None
+            assignment_observed = 0
+            latest_records = [
+                *registry["entities"].values(),
+                *registry["relations"].values(),
+            ]
+            while True:
+                page = self.read_catalogue_page(
+                    "facet_assignments",
+                    cursor=assignment_cursor,
+                    limit=128,
+                    commit_sha=head,
+                )
+                if (
+                    page.get("memory_commit_sha") != head
+                    or page.get("catalogue_format") != "sfra.memory.catalogue.v2"
+                    or not isinstance(page.get("items"), list)
+                ):
+                    raise MemoryReadError("v2 facet assignment page is not bound to the requested commit")
+                digests = page["items"]
+                if not digests and (assignment_cursor is not None or assignment_count != 0):
+                    raise MemoryReadError("v2 facet assignment page is unexpectedly empty")
+                for digest in digests:
+                    if (
+                        not isinstance(digest, str)
+                        or not _SHA256_RE.fullmatch(digest)
+                        or digest in seen_assignment_digests
+                    ):
+                        raise MemoryReadError("v2 facet assignment references are invalid or duplicated")
+                    seen_assignment_digests.add(digest)
+                    assignment = self._load_facet_assignment(
+                        head,
+                        digest,
+                        taxonomy,
+                        existing_assignments=prior_assignments,
+                    )
+                    prior_assignments.append(assignment)
+
+                    target = assignment.get("target")
+                    if not isinstance(target, Mapping):
+                        raise MemoryReadError("v2 facet assignment target is malformed")
+                    target_type = target.get("target_type")
+                    target_id = target.get("target_id")
+                    selected_record: Mapping[str, Any] | None = None
+                    if target_type == "entity":
+                        selected_record = registry["entities"].get(target_id)
+                        if selected_record is None:
+                            raise MemoryReadError("v2 entity facet assignment points to a missing entity")
+                    elif target_type == "relation":
+                        selected_record = registry["relations"].get(target_id)
+                        if selected_record is None:
+                            raise MemoryReadError("v2 relation facet assignment points to a missing relation")
+                    else:
+                        matches = [
+                            record
+                            for record in latest_records
+                            if self._assignment_targets_record(assignment, record)
+                        ]
+                        if len(matches) > 1:
+                            raise MemoryReadError("v2 facet assignment target matches multiple registry records")
+                        if matches:
+                            selected_record = matches[0]
+
+                    if selected_record is not None:
+                        item = item_by_record_id.get(selected_record.get("record_id"))
+                        if item is None:
+                            raise MemoryReadError("v2 facet assignment resolved to a missing immutable record")
+                        item["facet_assignments"].append(assignment)
+
+                assignment_observed += len(digests)
+                next_cursor = page.get("next_cursor")
+                if next_cursor is None:
+                    break
+                if len(digests) != 128 or assignment_observed >= assignment_count:
+                    raise MemoryReadError("v2 facet assignment pagination cursor is inconsistent")
+                assignment_cursor = next_cursor
+
+            if assignment_observed != assignment_count:
+                raise MemoryReadError("v2 facet assignment pages do not cover their declared count")
+
+        return {
+            "memory_commit_sha": head,
+            "registry": registry,
+            "item_by_record_id": item_by_record_id,
+        }
+
     def _entity_registry_snapshot(self, commit_sha: str | None = None) -> dict[str, Any]:
-        head, _catalogue = self._snapshot(commit_sha)
+        head, catalogue = self._snapshot(commit_sha, allow_v2=True)
+        if catalogue.get("format") == "sfra.memory.catalogue.v2":
+            return self._candidate_v2_entity_registry_snapshot(head, catalogue)
+
         knowledge_items = self.list_knowledge_records(commit_sha=head)
         records = [item["record"] for item in knowledge_items]
         try:
