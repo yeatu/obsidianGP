@@ -12,6 +12,7 @@ from sfra_memory.event_ledger import (
     EVENT_LEDGER_HEAD_PATH,
     EVENT_LEDGER_NODE_PATH_PREFIX,
     build_event_ledger_indexes,
+    event_id_key,
     event_ledger_root_path,
 )
 from sfra_memory.facet_assignment_lineage import (
@@ -106,7 +107,7 @@ def add_event_ledger_root(
         "sequence": len(events),
         "event_count": len(events),
         "event_id_key": (
-            __import__("sfra_memory.event_ledger", fromlist=["event_id_key"]).event_id_key(events[-1][0])
+            event_id_key(events[-1][0])
             if events else None
         ),
         "event_sha256": events[-1][1] if events else None,
