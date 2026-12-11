@@ -115,6 +115,7 @@ class PersistentBPlusTree:
         # legacy flat root switches this tree back to flat for all path copies.
         self._read_node_path_sharded = True
         self._read_path_streaming = False
+        self._read_tree_get_budget = None
         self.root = self._store_leaf([])
 
     def _store(self, payload: dict[str, Any], minimum: int | str, maximum: int | str, count: int) -> NodeRef:
@@ -189,6 +190,12 @@ class PersistentBPlusTree:
             sum(child.count for child in children),
         )
 
+    def set_read_tree_get_budget(self, budget: Any | None) -> None:
+        """Bind a caller-owned Tree GET budget to lazy persisted-node reads."""
+        if budget is not None and not callable(getattr(budget, "consume", None)):
+            raise CatalogueIndexError("persisted index Tree GET budget is invalid")
+        self._read_tree_get_budget = budget
+
     def _load(self, ref: NodeRef) -> dict[str, Any]:
         raw = self.nodes.get(ref.sha256)
         requested_path: str | None = None
@@ -203,7 +210,22 @@ class PersistentBPlusTree:
                 if self._read_path_streaming
                 else None
             )
-            if callable(streaming_reader):
+            budgeted_reader = (
+                getattr(self._read_port, "read_file_streaming_with_budget", None)
+                if self._read_path_streaming and self._read_tree_get_budget is not None
+                else None
+            )
+            if self._read_tree_get_budget is not None and not callable(budgeted_reader):
+                raise CatalogueIndexError(
+                    "persisted index port cannot account for B+ node Tree GETs in the caller budget"
+                )
+            if callable(budgeted_reader):
+                raw = budgeted_reader(
+                    self._read_commit_sha,
+                    requested_path,
+                    tree_get_budget=self._read_tree_get_budget,
+                )
+            elif callable(streaming_reader):
                 raw = streaming_reader(self._read_commit_sha, requested_path)
             else:
                 raw = self._read_port.read_file(self._read_commit_sha, requested_path)
@@ -213,11 +235,18 @@ class PersistentBPlusTree:
                 and self._read_node_path_prefix == INDEX_NODE_PATH_PREFIX
             ):
                 requested_path = catalogue_index_node_path(ref.sha256, sharded=False)
-                raw = (
-                    streaming_reader(self._read_commit_sha, requested_path)
-                    if callable(streaming_reader)
-                    else self._read_port.read_file(self._read_commit_sha, requested_path)
-                )
+                if callable(budgeted_reader):
+                    raw = budgeted_reader(
+                        self._read_commit_sha,
+                        requested_path,
+                        tree_get_budget=self._read_tree_get_budget,
+                    )
+                else:
+                    raw = (
+                        streaming_reader(self._read_commit_sha, requested_path)
+                        if callable(streaming_reader)
+                        else self._read_port.read_file(self._read_commit_sha, requested_path)
+                    )
                 # A flat root identifies a wholly pre-sharding graph. Avoid a
                 # failed sharded-path lookup for every descendant of that root.
                 if raw is not None and ref.sha256 == self.root.sha256:
@@ -382,6 +411,7 @@ class PersistentBPlusTree:
         tree._read_node_path_prefix = node_path_prefix
         tree._read_node_path_sharded = node_path_sharded
         tree._read_path_streaming = read_path_streaming
+        tree._read_tree_get_budget = None
         tree.root = root
         # Verify only the root envelope now; inserts lazily load each path they touch.
         tree._load(root)
