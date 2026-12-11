@@ -206,3 +206,63 @@ def test_reader_rejects_corrupt_sharded_chunk_before_returning_payload() -> None
         reader.load_artifact_payload(ARTIFACT_REF, commit_sha=COMMIT)
 
     assert all(commit_sha == COMMIT for commit_sha, _path in port.calls)
+
+
+def test_interaction_reader_preserves_legacy_v1_flat_manifest_compatibility() -> None:
+    entries = [
+        {"entry_id": "legacy-1", "role": "user", "content": "legacy transcript"},
+        {"entry_id": "legacy-2", "role": "assistant", "content": "still readable"},
+    ]
+    payload = canonical_json_bytes(entries)
+    manifest, files = v1_manifest("interactions", payload, INTERACTION_MEDIA)
+    port = ExactCommitPort(files)
+    reader = MemoryReader(port)
+
+    restored = reader._load_interaction_entries(
+        COMMIT,
+        {"entries": [], "transcript_payload": manifest},
+    )
+
+    assert restored == entries
+    assert port.calls == [(COMMIT, manifest["parts"][0]["path"])]
+
+
+def test_reader_rejects_unknown_v2_path_scheme_before_any_chunk_read() -> None:
+    entries = [
+        {"entry_id": "scheme-1", "role": "user", "content": "reject unknown schemes"},
+        {"entry_id": "scheme-2", "role": "assistant", "content": "before reads"},
+    ]
+    payload = canonical_json_bytes(entries)
+    manifest, files = v2_manifest("interactions", payload, INTERACTION_MEDIA)
+    manifest["parts"][0]["path_scheme"] = "sha256-prefix-3-v1"
+    port = ExactCommitPort(files)
+    reader = MemoryReader(port)
+
+    with pytest.raises(MemoryReadError, match="payload manifest or chunk integrity"):
+        reader._load_interaction_entries(
+            COMMIT,
+            {"entries": [], "transcript_payload": manifest},
+        )
+
+    assert port.calls == []
+
+
+def test_reader_rejects_aggregate_digest_mismatch_after_part_verification() -> None:
+    entries = [
+        {"entry_id": "digest-1", "role": "user", "content": "part digests are valid"},
+        {"entry_id": "digest-2", "role": "assistant", "content": "aggregate is not"},
+    ]
+    payload = canonical_json_bytes(entries)
+    manifest, files = v2_manifest("interactions", payload, INTERACTION_MEDIA)
+    manifest["sha256"] = "sha256:" + "9" * 64
+    port = ExactCommitPort(files)
+    reader = MemoryReader(port)
+
+    with pytest.raises(MemoryReadError, match="payload manifest or chunk integrity"):
+        reader._load_interaction_entries(
+            COMMIT,
+            {"entries": [], "transcript_payload": manifest},
+        )
+
+    expected_paths = [part["path"] for part in manifest["parts"]]
+    assert port.calls == [(COMMIT, path) for path in expected_paths]
