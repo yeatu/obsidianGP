@@ -231,15 +231,35 @@ def test_v3_payload_index_reads_nodes_and_location_blobs_through_real_exact_comm
     assert all(query != "recursive=1" for _route, query in tree_gets)
     assert len(commit_gets) == 1
     assert commit_gets[0].endswith("/git/commits/" + COMMIT_SHA)
-    assert len(blob_gets) == len(files)
     assert not any("/git/ref/heads/" in route for _method, route, _query in fake.calls)
+
+    # Only nodes reachable from the current v3 fourth-root are read. The
+    # in-memory pair retains earlier immutable path-copied roots as fixtures,
+    # but they are intentionally not referenced by this root descriptor.
+    root = json.loads(root_bytes.decode("utf-8"))
+    pending_nodes = [root["payload_chunk_root"]["sha256"]]
+    reachable_node_blob_shas: set[str] = set()
+    visited_nodes: set[str] = set()
+    while pending_nodes:
+        node_ref = pending_nodes.pop()
+        if node_ref in visited_nodes:
+            continue
+        visited_nodes.add(node_ref)
+        node_path = event_ledger_node_path(node_ref)
+        node_raw = files[node_path]
+        reachable_node_blob_shas.add(fake._git_blob_sha(node_raw))
+        node = json.loads(node_raw.decode("utf-8"))
+        if node.get("leaf") is False:
+            pending_nodes.extend(child["sha256"] for child in node["children"])
 
     expected_descriptor_blob_shas = {
         fake._git_blob_sha(files[payload_chunk_location_object_path(ref)])
         for ref in refs.values()
     }
-    observed_blob_shas = {route.rsplit("/", 1)[1] for route in blob_gets}
-    assert expected_descriptor_blob_shas.issubset(observed_blob_shas)
+    expected_blob_shas = reachable_node_blob_shas | expected_descriptor_blob_shas
+    observed_blob_shas = [route.rsplit("/", 1)[1] for route in blob_gets]
+    assert set(observed_blob_shas) == expected_blob_shas
+    assert len(observed_blob_shas) == len(expected_blob_shas)
 
 def test_fixture_git_blob_sha_uses_git_object_header_nul() -> None:
     content = b"payload"
