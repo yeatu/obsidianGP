@@ -116,6 +116,7 @@ class AuditProfile:
     max_response_bytes: int = MAX_AUDIT_RESPONSE_BYTES
     max_event_pages_per_invocation: int | None = None
     max_event_work_pages_per_invocation: int | None = None
+    max_phase_items_per_invocation: int | None = None
     auditor_contract: str = DEFAULT_AUDITOR_CONTRACT
     path_traversal_contract: str = "gitdata.iter_paths.depth-first.nonlexical.v1"
 
@@ -183,6 +184,16 @@ class AuditProfile:
                 "max_event_work_pages_per_invocation"
             )
 
+        if self.max_phase_items_per_invocation is not None and (
+            type(self.max_phase_items_per_invocation) is not int
+            or not 1 <= self.max_phase_items_per_invocation
+            < self.max_items_per_invocation
+        ):
+            raise AuditContractError(
+                "max_phase_items_per_invocation must be null or an integer in "
+                "[1, max_items_per_invocation)"
+            )
+
         _require_identifier(self.auditor_contract, "auditor_contract")
         _require_identifier(self.path_traversal_contract, "path_traversal_contract")
 
@@ -199,6 +210,7 @@ class AuditProfile:
         scan_orphan_facet_assignment_references: bool = False,
         scan_catalogue_objects: bool = False,
         max_items_per_invocation: int = MAX_AUDIT_ITEMS_PER_INVOCATION,
+        max_phase_items_per_invocation: int | None = None,
         max_tree_entries: int = MAX_AUDIT_TREE_ENTRIES,
         max_response_bytes: int = MAX_AUDIT_RESPONSE_BYTES,
     ) -> "AuditProfile":
@@ -231,6 +243,7 @@ class AuditProfile:
             required_phases=required_phases,
             page_size=page_size,
             max_items_per_invocation=max_items_per_invocation,
+            max_phase_items_per_invocation=max_phase_items_per_invocation,
             max_tree_entries=max_tree_entries,
             max_response_bytes=max_response_bytes,
             max_event_pages_per_invocation=max_pages,
@@ -241,7 +254,7 @@ class AuditProfile:
 
     def to_payload(self) -> dict[str, Any]:
         """Return the exact canonical JSON payload used to identify this profile."""
-        return {
+        payload = {
             "auditor_contract": self.auditor_contract,
             "format": AUDIT_PROFILE_FORMAT,
             "max_event_pages_per_invocation": self.max_event_pages_per_invocation,
@@ -255,6 +268,12 @@ class AuditProfile:
             "schema_version": 1,
             "supported_phases": list(SUPPORTED_AUDIT_PHASES),
         }
+        # Preserve legacy event-only profile hashes when phase continuation is unused.
+        if self.max_phase_items_per_invocation is not None:
+            payload["max_phase_items_per_invocation"] = (
+                self.max_phase_items_per_invocation
+            )
+        return payload
 
     @property
     def sha256(self) -> str:
