@@ -8,6 +8,7 @@ Store, Reader or Auditor and performs no migration or persistence operation.
 from __future__ import annotations
 
 import json
+import re
 from dataclasses import dataclass
 from typing import Any
 
@@ -21,6 +22,7 @@ PAYLOAD_CHUNK_KEY_V1 = (
 PAYLOAD_CHUNK_DIGEST_VALUE_V1 = "sha256-digest-v1"
 PAYLOAD_CHUNK_LOCATION_VALUE_V1 = "sfra.memory.payload-chunk-location.v1"
 MAX_ROOT_DESCRIPTOR_BYTES = 512 * 1024
+_SHA256_REF_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
 
 
 class PayloadChunkRootContractError(ValueError):
@@ -111,12 +113,34 @@ def parse_payload_chunk_root_value_contract(
         raise PayloadChunkRootContractError("EventLedger root schema version is invalid")
     if root.get("payload_chunk_key") != PAYLOAD_CHUNK_KEY_V1:
         raise PayloadChunkRootContractError("EventLedger payload-chunk key contract is unsupported")
+    chunk_count = root.get("payload_chunk_count")
+    chunk_ref = root.get("payload_chunk_root")
+    # Match the existing EventLedger NodeRef.as_json() envelope:
+    # {count, max, min, sha256}; it has no separate "kind" member.
     if (
-        type(root.get("payload_chunk_count")) is not int
-        or root["payload_chunk_count"] < 0
-        or not isinstance(root.get("payload_chunk_root"), dict)
+        type(chunk_count) is not int
+        or chunk_count < 0
+        or not isinstance(chunk_ref, dict)
+        or set(chunk_ref) != {"count", "max", "min", "sha256"}
+        or type(chunk_ref.get("count")) is not int
+        or chunk_ref["count"] != chunk_count
+        or not isinstance(chunk_ref.get("sha256"), str)
+        or not _SHA256_REF_RE.fullmatch(chunk_ref["sha256"])
     ):
         raise PayloadChunkRootContractError("EventLedger payload-chunk root reference is malformed")
+    minimum = chunk_ref.get("min")
+    maximum = chunk_ref.get("max")
+    if chunk_count:
+        if (
+            not isinstance(minimum, str)
+            or not isinstance(maximum, str)
+            or not _SHA256_REF_RE.fullmatch(minimum)
+            or not _SHA256_REF_RE.fullmatch(maximum)
+            or minimum > maximum
+        ):
+            raise PayloadChunkRootContractError("EventLedger payload-chunk root range is malformed")
+    elif (minimum, maximum) != ("", ""):
+        raise PayloadChunkRootContractError("empty EventLedger payload-chunk root range is malformed")
 
     if schema_version == 2 and ledger_format == EVENT_LEDGER_V2_FORMAT:
         if "payload_chunk_value" in root:
