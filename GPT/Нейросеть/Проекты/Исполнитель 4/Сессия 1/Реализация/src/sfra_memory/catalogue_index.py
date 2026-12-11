@@ -111,7 +111,9 @@ class PersistentBPlusTree:
         self._read_port: CatalogueIndexReadPort | None = None
         self._read_commit_sha: str | None = None
         self._read_node_path_prefix = INDEX_NODE_PATH_PREFIX
-        self._read_node_path_sharded = False
+        # Fresh indexes use one-level SHA-256 prefix sharding. Opening a
+        # legacy flat root switches this tree back to flat for all path copies.
+        self._read_node_path_sharded = True
         self._read_path_streaming = False
         self.root = self._store_leaf([])
 
@@ -787,6 +789,21 @@ class CatalogueIndexPair:
             **self.ordered.created_nodes,
             **self.membership.created_nodes,
         }
+
+    @property
+    def created_node_paths(self) -> dict[str, bytes]:
+        """Return new blobs at the path layout selected by each exact root."""
+        paths: dict[str, bytes] = {}
+        for tree in (self.ordered, self.membership):
+            for digest, raw in tree.created_nodes.items():
+                path = catalogue_index_node_path(
+                    digest,
+                    sharded=tree._read_node_path_sharded,
+                )
+                if path in paths and paths[path] != raw:
+                    raise CatalogueIndexError("created catalogue node path collision")
+                paths[path] = raw
+        return paths
 
     def append(self, digest: str) -> bool:
         _validate_ref(digest)
