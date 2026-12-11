@@ -17,7 +17,6 @@ reconciliation possible through bounded point lookups at one pinned commit.
 from __future__ import annotations
 
 import base64
-import codecs
 import hashlib
 import json
 import re
@@ -1283,35 +1282,33 @@ def _validate_candidate_source_snapshots(catalogue: Mapping[str, Any]) -> None:
 
 
 class _CanonicalJsonObjectArrayStream:
-    """Validate a canonical JSON array of objects without joining its chunks.
+    """Validate a canonical JSON object array with one pass over its bytes.
 
-    UTF-8 decoding and JSON framing are incremental. The framing scanner
-    tracks nesting, quoted strings and escapes directly across byte chunks,
-    retaining only the current incomplete object in a bytearray. Each
-    completed object is decoded and canonically re-serialized exactly once;
-    aggregate byte count and SHA-256 remain the manifest verifier's job.
+    JSON structural characters are ASCII, so framing can be tracked safely at
+    the byte level even when UTF-8 code points cross chunk boundaries. The
+    decoder parses each complete object once; only that current object is
+    retained. The payload-manifest verifier separately checks aggregate size
+    and SHA-256 across the exact ordered chunk stream.
     """
 
     __slots__ = (
-        "_decoder",
         "_json_decoder",
-        "_item_buffer",
-        "_item_depth",
-        "_item_in_string",
-        "_item_escape",
+        "_buffer",
         "_state",
         "_finished",
+        "_depth",
+        "_in_string",
+        "_escaped",
     )
 
     def __init__(self) -> None:
-        self._decoder = codecs.getincrementaldecoder("utf-8")("strict")
         self._json_decoder = json.JSONDecoder()
-        self._item_buffer = bytearray()
-        self._item_depth = 0
-        self._item_in_string = False
-        self._item_escape = False
+        self._buffer = bytearray()
         self._state = "start"
         self._finished = False
+        self._depth = 0
+        self._in_string = False
+        self._escaped = False
 
     @staticmethod
     def _invalid() -> EventLedgerStreamAuditError:
@@ -1323,55 +1320,57 @@ class _CanonicalJsonObjectArrayStream:
         if self._finished or not isinstance(chunk, bytes):
             raise self._invalid()
         try:
-            # Validate UTF-8 independently of the byte-oriented JSON framing
-            # scanner. JSON structural characters are ASCII, so bytes >= 0x80
-            # cannot be mistaken for braces, brackets, quotes or escapes.
-            self._decoder.decode(chunk, final=False)
             self._consume(chunk)
         except EventLedgerStreamAuditError:
             raise
-        except (UnicodeError, ValueError, RecursionError):
+        except (UnicodeDecodeError, ValueError, RecursionError, TypeError):
             raise self._invalid() from None
 
     def finish(self) -> None:
         if self._finished:
             raise self._invalid()
         self._finished = True
-        try:
-            self._decoder.decode(b"", final=True)
-        except UnicodeError:
-            raise self._invalid() from None
-        if self._state != "done" or self._item_buffer:
+        if (
+            self._state != "done"
+            or self._buffer
+            or self._depth != 0
+            or self._in_string
+            or self._escaped
+        ):
             raise self._invalid()
 
     def _start_item(self) -> None:
-        self._item_buffer.clear()
-        self._item_buffer.append(ord("{"))
-        self._item_depth = 1
-        self._item_in_string = False
-        self._item_escape = False
-        self._state = "object"
+        self._buffer.clear()
+        self._buffer.append(ord("{"))
+        self._depth = 1
+        self._in_string = False
+        self._escaped = False
+        self._state = "item"
 
-    def _complete_item(self) -> None:
-        raw_object = bytes(self._item_buffer)
-        text_object = raw_object.decode("utf-8", errors="strict")
-        value, end = self._json_decoder.raw_decode(text_object)
-        if not isinstance(value, dict) or end != len(text_object):
+    def _finish_item(self) -> None:
+        raw = bytes(self._buffer)
+        try:
+            text = raw.decode("utf-8", errors="strict")
+            value, end = self._json_decoder.raw_decode(text)
+        except (UnicodeDecodeError, json.JSONDecodeError, RecursionError):
+            raise self._invalid() from None
+        if not isinstance(value, dict) or end != len(text):
             raise self._invalid()
-        if canonical_json_bytes(value) != raw_object:
+        if canonical_json_bytes(value) != raw:
             raise self._invalid()
-        self._item_buffer.clear()
-        self._item_depth = 0
-        self._item_in_string = False
-        self._item_escape = False
+        self._buffer.clear()
         self._state = "separator"
 
     def _consume(self, chunk: bytes) -> None:
-        for byte in chunk:
+        index = 0
+        while index < len(chunk):
+            byte = chunk[index]
+
             if self._state == "start":
                 if byte != ord("["):
                     raise self._invalid()
                 self._state = "first_item_or_end"
+                index += 1
                 continue
 
             if self._state == "first_item_or_end":
@@ -1381,34 +1380,39 @@ class _CanonicalJsonObjectArrayStream:
                     self._start_item()
                 else:
                     raise self._invalid()
+                index += 1
                 continue
 
             if self._state == "item_start":
                 if byte != ord("{"):
                     raise self._invalid()
                 self._start_item()
+                index += 1
                 continue
 
-            if self._state == "object":
-                self._item_buffer.append(byte)
-                if self._item_in_string:
-                    if self._item_escape:
-                        self._item_escape = False
+            if self._state == "item":
+                self._buffer.append(byte)
+                index += 1
+
+                if self._in_string:
+                    if self._escaped:
+                        self._escaped = False
                     elif byte == ord("\\"):
-                        self._item_escape = True
+                        self._escaped = True
                     elif byte == ord('"'):
-                        self._item_in_string = False
-                else:
-                    if byte == ord('"'):
-                        self._item_in_string = True
-                    elif byte in (ord("{"), ord("[")):
-                        self._item_depth += 1
-                    elif byte in (ord("}"), ord("]")):
-                        self._item_depth -= 1
-                        if self._item_depth < 0:
-                            raise self._invalid()
-                        if self._item_depth == 0:
-                            self._complete_item()
+                        self._in_string = False
+                    continue
+
+                if byte == ord('"'):
+                    self._in_string = True
+                elif byte in (ord("{"), ord("[")):
+                    self._depth += 1
+                elif byte in (ord("}"), ord("]")):
+                    self._depth -= 1
+                    if self._depth < 0:
+                        raise self._invalid()
+                    if self._depth == 0:
+                        self._finish_item()
                 continue
 
             if self._state == "separator":
@@ -1418,13 +1422,13 @@ class _CanonicalJsonObjectArrayStream:
                     self._state = "done"
                 else:
                     raise self._invalid()
+                index += 1
                 continue
 
             if self._state == "done":
                 raise self._invalid()
 
             raise self._invalid()
-
 
 def _verify_event_payload_chunks(
     record: Mapping[str, Any],
