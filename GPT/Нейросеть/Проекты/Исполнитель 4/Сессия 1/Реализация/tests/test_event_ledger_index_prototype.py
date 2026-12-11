@@ -3834,9 +3834,16 @@ def test_streaming_audit_uses_exact_commit_blob_entries_for_chunk_inventory() ->
             super().__init__(initial_head, initial_files)
             self.blob_entry_scans = []
             self.blob_entry_reads = []
+            self.blob_entry_tree_budgets = []
+            self.exact_read_tree_budgets = []
 
-        def iter_file_entries(self, commit_sha, prefix):
+        def read_file_streaming_with_budget(self, commit_sha, path, *, tree_get_budget):
+            self.exact_read_tree_budgets.append(tree_get_budget)
+            return self.read_file(commit_sha, path)
+
+        def iter_file_entries(self, commit_sha, prefix, *, tree_get_budget=None):
             self.blob_entry_scans.append((commit_sha, prefix))
+            self.blob_entry_tree_budgets.append(tree_get_budget)
             snapshot = self.snapshots.get(commit_sha)
             if snapshot is None:
                 raise ValueError("unknown immutable commit")
@@ -3880,7 +3887,12 @@ def test_streaming_audit_uses_exact_commit_blob_entries_for_chunk_inventory() ->
         orphan_digest,
         SHA256_PREFIX_2_V1,
     )
-    port.snapshots[exact_head][orphan_path] = orphan_bytes
+    exact_head = port.commit_files(
+        {orphan_path: orphan_bytes},
+        expected_head=exact_head,
+        message="Synthetic immutable payload inventory snapshot with orphan chunk",
+    )
+    port.network_backed = True
     port.read_calls.clear()
     port.path_scan_calls.clear()
     port.blob_entry_scans.clear()
@@ -3902,11 +3914,42 @@ def test_streaming_audit_uses_exact_commit_blob_entries_for_chunk_inventory() ->
         (exact_head, flat_path),
         (exact_head, orphan_path),
     ]
+    assert len(port.exact_read_tree_budgets) > 0
+    shared_tree_budget = port.exact_read_tree_budgets[0]
+    assert all(budget is shared_tree_budget for budget in port.exact_read_tree_budgets)
+    assert port.blob_entry_tree_budgets == [
+        shared_tree_budget,
+        shared_tree_budget,
+    ]
     # The event pass reads its referenced flat chunk once. The inventory pass
     # reads both entries by immutable Git blob descriptor, not by re-resolving
     # either path through the Git tree.
     assert port.read_calls.count((exact_head, flat_path)) == 1
     assert (exact_head, orphan_path) not in port.read_calls
+    assert port.path_scan_calls == []
+
+
+def test_network_payload_inventory_rejects_path_only_adapter_before_reads() -> None:
+    port, _root = make_empty_atomic_ledger_port()
+    port.network_backed = True
+
+    def unexpected_budgeted_read(_commit_sha, _path, *, tree_get_budget):
+        raise AssertionError("network payload capability preflight must run before reads")
+
+    port.read_file_streaming_with_budget = unexpected_budgeted_read
+
+    with pytest.raises(
+        EventLedgerStreamAuditError,
+        match="network-backed payload inventory requires iter_file_entries\\(\\) and read_blob_entry\\(\\) together",
+    ):
+        audit_event_ledger_stream(
+            port,
+            port.head,
+            page_size=1,
+            scan_orphan_payload_chunks=True,
+        )
+
+    assert port.read_calls == []
     assert port.path_scan_calls == []
 
 
