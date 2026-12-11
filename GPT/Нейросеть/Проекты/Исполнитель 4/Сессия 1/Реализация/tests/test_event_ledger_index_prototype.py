@@ -4757,7 +4757,15 @@ def test_streaming_audit_resumes_terminal_payload_chunk_inventory_phase():
         "max_phase_items_per_invocation": 1,
     }
 
-    full = audit_event_ledger_stream(port, exact_commit, **common)
+    full = audit_event_ledger_stream(
+        port,
+        exact_commit,
+        page_size=1,
+        scan_orphan_payload_chunks=True,
+        max_pages=2,
+        max_work_pages=2,
+        max_items_per_invocation=10,
+    )
     assert full.complete is True
     assert full.payload_chunk_file_count == 2
     assert full.orphan_payload_chunk_file_count == 0
