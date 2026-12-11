@@ -94,6 +94,13 @@ class MemoryReader:
             raise MemoryReadError(f"{label} must be a JSON object")
         return value
 
+    def _read_exact_file(self, commit_sha: str, path: str) -> bytes | None:
+        """Read one blob at an exact commit without requiring a commit-wide path index."""
+        streaming_reader = getattr(self.port, "read_file_streaming", None)
+        if callable(streaming_reader):
+            return streaming_reader(commit_sha, path)
+        return self.port.read_file(commit_sha, path)
+
     def _snapshot(
         self,
         commit_sha: str | None = None,
@@ -103,7 +110,7 @@ class MemoryReader:
         head = commit_sha or self.port.branch_head(MEMORY_BRANCH)
         if not isinstance(head, str) or not _GIT_SHA_RE.fullmatch(head):
             raise MemoryReadError("memory commit identity is invalid")
-        raw = self.port.read_file(head, f"{MEMORY_ROOT}catalogue/current.json")
+        raw = self._read_exact_file(head, f"{MEMORY_ROOT}catalogue/current.json")
         if raw is None:
             raise MemoryReadError("memory catalogue is missing at the requested commit")
         catalogue = self._json_object(raw, "memory catalogue")
@@ -203,7 +210,7 @@ class MemoryReader:
                 )
             ):
                 raise MemoryReadError("v2 catalogue family root identity/path/count is invalid")
-            root_bytes = self.port.read_file(head, root_path)
+            root_bytes = self._read_exact_file(head, root_path)
             if root_bytes is None or content_digest(root_bytes) != root_digest:
                 raise MemoryReadError("v2 catalogue family root is missing or has a digest mismatch")
             try:

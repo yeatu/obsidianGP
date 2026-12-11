@@ -273,8 +273,11 @@ class PersistentBPlusTree:
                         or type(child.maximum) is not int
                         or child.minimum < 0
                         or child.maximum < child.minimum
+                        or child.count != child.maximum - child.minimum + 1
                     ):
-                        raise CatalogueIndexError("ordered child range descriptor is invalid")
+                        raise CatalogueIndexError(
+                            "ordered child count/range descriptor is invalid or non-contiguous"
+                        )
                 else:
                     if (
                         not isinstance(child.minimum, str)
@@ -1037,11 +1040,35 @@ class PersistentCatalogueIndexReader:
     def _read_node(self, ref: NodeRef, kind: str, *, is_root: bool = False) -> dict[str, Any]:
         if kind not in {"ordered", "membership"}:
             raise CatalogueIndexError("requested catalogue index kind is invalid")
+        if kind == "ordered" and (
+            type(ref.minimum) is not int
+            or type(ref.maximum) is not int
+            or ref.count < 0
+            or (
+                ref.count == 0
+                and (ref.minimum, ref.maximum) != (0, 0)
+            )
+            or (
+                ref.count > 0
+                and (
+                    ref.maximum < ref.minimum
+                    or ref.maximum - ref.minimum + 1 != ref.count
+                )
+            )
+        ):
+            raise CatalogueIndexError(
+                "ordered index child count does not match its contiguous sequence range"
+            )
         hex_digest = ref.sha256.split(":", 1)[1]
         path = f"{INDEX_NODE_PATH_PREFIX}{hex_digest}.json"
         if not path.startswith(INDEX_NODE_PATH_PREFIX) or ".." in path.split("/"):
             raise CatalogueIndexError("index node path escaped the fixed index prefix")
-        raw = self.port.read_file(self.commit_sha, path)
+        streaming_reader = getattr(self.port, "read_file_streaming", None)
+        raw = (
+            streaming_reader(self.commit_sha, path)
+            if callable(streaming_reader)
+            else self.port.read_file(self.commit_sha, path)
+        )
         if not isinstance(raw, bytes) or not raw or len(raw) > MAX_BLOB_BYTES:
             raise CatalogueIndexError("referenced index node is missing or exceeds the Git blob limit")
         if _digest(raw) != ref.sha256:
