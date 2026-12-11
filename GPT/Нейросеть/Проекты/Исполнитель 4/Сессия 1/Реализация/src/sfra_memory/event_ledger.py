@@ -1646,14 +1646,15 @@ def audit_event_ledger_stream(
                 ("orphan_payload_chunks", scan_orphan_payload_chunks),
                 ("orphan_taxonomy_snapshots", scan_orphan_taxonomy_snapshots),
                 ("orphan_assignment_references", scan_orphan_facet_assignment_references),
+                ("catalogue_objects", scan_catalogue_objects),
             )
             if enabled
         ]
-        if len(selected_phase_targets) != 1 or scan_catalogue_objects:
+        if len(selected_phase_targets) != 1:
             raise EventLedgerStreamAuditError(
                 "phase-aware continuation currently supports exactly one terminal phase: "
-                "orphan_event_records, orphan_payload_chunks, orphan_taxonomy_snapshots "
-                "or orphan_assignment_references"
+                "orphan_event_records, orphan_payload_chunks, orphan_taxonomy_snapshots, "
+                "orphan_assignment_references or catalogue_objects"
             )
         phase_target = selected_phase_targets[0]
     if max_phase_items_per_invocation is not None and max_work_pages is None:
@@ -1710,6 +1711,23 @@ def audit_event_ledger_stream(
             "network-backed terminal path inventories require iter_file_entries() "
             "with the invocation-owned tree request budget"
         )
+    if network_backed and scan_catalogue_objects:
+        entry_iterator = getattr(port, "iter_file_entries", None)
+        blob_reader = getattr(port, "read_blob_entry", None)
+        has_entry_iterator = callable(entry_iterator)
+        has_blob_reader = callable(blob_reader)
+        if has_entry_iterator != has_blob_reader:
+            raise EventLedgerStreamAuditError(
+                "catalogue object scan requires iter_file_entries() and read_blob_entry() together"
+            )
+        if not has_entry_iterator:
+            # This must fail before HEAD/root bootstrap reads. Catalogue objects
+            # are content-bearing, so path-only iteration would re-resolve each
+            # file outside the invocation's shared Tree GET budget.
+            raise EventLedgerStreamAuditError(
+                "network-backed catalogue object scan requires "
+                "iter_file_entries() and read_blob_entry() together"
+            )
     if network_backed and scan_orphan_facet_assignment_references:
         entry_iterator = getattr(port, "iter_file_entries", None)
         blob_reader = getattr(port, "read_blob_entry", None)
@@ -4063,12 +4081,93 @@ def audit_event_ledger_stream(
                 except EventLedgerStreamAuditError as exc:
                     raise CatalogueObjectAuditError(str(exc)) from exc
 
+            def reserve_catalogue_object_batch(item_count: int) -> None:
+                if inventory_items_scanned + item_count > max_items_per_invocation:
+                    raise CatalogueObjectAuditError(
+                        "catalogue object phase cannot reserve the full next batch "
+                        "within the shared inventory budget"
+                    )
+
+            phase_prefix_position = (
+                terminal_phase_cursor.phase_position
+                if (
+                    terminal_phase_cursor is not None
+                    and terminal_phase_cursor.phase == "catalogue_objects"
+                )
+                else 0
+            )
             catalogue_object_summary = audit_catalogue_object_files(
                 port,
                 commit_sha,
                 page_size=page_size,
                 consume_inventory_item=consume_catalogue_object_item,
+                phase_position=phase_prefix_position,
+                max_phase_items_per_invocation=(
+                    max_phase_items_per_invocation
+                    if phase_target == "catalogue_objects"
+                    else None
+                ),
+                reserve_next_batch=(
+                    reserve_catalogue_object_batch
+                    if phase_target == "catalogue_objects"
+                    else None
+                ),
+                network_backed=network_backed,
+                tree_get_budget=payload_tree_get_budget or bootstrap_tree_get_budget,
             )
+            if not catalogue_object_summary.complete:
+                if (
+                    phase_target != "catalogue_objects"
+                    or catalogue_object_summary.next_position is None
+                ):
+                    raise CatalogueObjectAuditError(
+                        "catalogue object audit returned an incomplete result without "
+                        "a matching phase continuation position"
+                    )
+                phase_token = AuditResumeCursor.create(
+                    audit_profile,
+                    audit_snapshot,
+                    event_count=event_count,
+                    phase="catalogue_objects",
+                    phase_position=catalogue_object_summary.next_position,
+                ).encode()
+                return EventLedgerStreamAuditResult(
+                    commit_sha=commit_sha,
+                    root_sha256=head["root_sha256"],
+                    event_count=event_count,
+                    page_count=page_count,
+                    last_event_sha256=last_event_sha,
+                    event_record_file_count=event_record_file_count,
+                    orphan_event_record_count=orphan_event_record_count,
+                    payload_chunks_verified=payload_chunks_verified,
+                    payload_chunk_file_count=payload_chunk_file_count,
+                    orphan_payload_chunk_file_count=orphan_payload_chunk_file_count,
+                    taxonomy_snapshots_verified=taxonomy_snapshots_verified,
+                    taxonomy_snapshot_file_count=taxonomy_snapshot_file_count,
+                    orphan_taxonomy_snapshot_count=orphan_taxonomy_snapshot_count,
+                    facet_assignment_events_verified=facet_assignment_events_verified,
+                    facet_assignment_reviews_verified=facet_assignment_reviews_verified,
+                    facet_assignment_id_entries_verified=facet_assignment_id_entries_verified,
+                    facet_assignment_cardinality_groups_verified=facet_assignment_cardinality_groups_verified,
+                    facet_assignment_reference_file_count=facet_assignment_reference_file_count,
+                    orphan_facet_assignment_reference_count=orphan_facet_assignment_reference_count,
+                    entity_revisions_verified=entity_registry_summary["entity_revision_count"],
+                    entities_verified=entity_registry_summary["entity_count"],
+                    relation_revisions_verified=entity_registry_summary["relation_revision_count"],
+                    relations_verified=entity_registry_summary["relation_count"],
+                    complete=False,
+                    verified_event_count=event_count,
+                    next_cursor=phase_token,
+                    replayed_page_count=replayed_page_count,
+                    catalogue_object_files_verified=None,
+                    catalogue_object_bytes_verified=None,
+                    catalogue_object_family_counts=None,
+                    audit_profile_sha256=audit_profile_sha256,
+                    audit_report=build_report(audit_profile.required_phases[:-1]),
+                    inventory_items_scanned=inventory_items_scanned,
+                    resume_phase="catalogue_objects",
+                    verified_phase_items=catalogue_object_summary.next_position,
+                )
         except CatalogueObjectAuditError as exc:
             raise EventLedgerStreamAuditError(
                 f"catalogue object inventory audit failed: {exc}"
@@ -4123,7 +4222,7 @@ def audit_event_ledger_stream(
             "orphan_count": orphan_facet_assignment_reference_count or 0,
         }
     if scan_catalogue_objects:
-        if catalogue_object_summary is None:
+        if catalogue_object_summary is None or not catalogue_object_summary.complete:
             raise EventLedgerStreamAuditError(
                 "catalogue object audit was selected but no completed summary exists"
             )
