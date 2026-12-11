@@ -206,6 +206,29 @@ def test_candidate_event_audit_cli_forwards_phase_resume_cursor_and_batch_budget
     assert calls[0]["scan_orphan_facet_assignment_references"] is True
 
 
+def test_candidate_event_audit_cli_forwards_catalogue_object_phase_cursor(monkeypatch, capsys):
+    calls = install(monkeypatch)
+    phase_cursor = "sfra.memory.audit-resume-cursor.v1:catalogue-objects"
+
+    assert cli.main([
+        "audit-event-ledger",
+        "--repository", "yeatu/obsidianGP",
+        "--commit-sha", PINNED_SHA,
+        "--scan-catalogue-objects",
+        "--phase-resume-cursor", phase_cursor,
+        "--max-pages", "2",
+        "--max-work-pages", "2",
+        "--max-items-per-invocation", "20",
+        "--max-phase-items-per-invocation", "3",
+    ]) == 0
+
+    output = capsys.readouterr()
+    assert output.err == ""
+    assert calls[0]["scan_catalogue_objects"] is True
+    assert calls[0]["phase_resume_cursor"] == phase_cursor
+    assert calls[0]["max_phase_items_per_invocation"] == 3
+
+
 def test_candidate_event_audit_cli_keeps_event_and_phase_cursors_mutually_exclusive(
     monkeypatch,
     capsys,
