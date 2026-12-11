@@ -1,11 +1,13 @@
 from __future__ import annotations
 
+import os
+import sys
 import tempfile
 import unittest
 from pathlib import Path
 from typing import Any, Mapping
 
-from mcp import Client
+from mcp import Client, StdioServerParameters
 
 from github_gateway.gateway import GatewayService, HttpResponse, SQLiteStore
 from github_gateway.mcp_server import build_mcp_server
@@ -146,6 +148,27 @@ class MCPServerTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn(self.temp_dir.name, encoded)
         self.assertNotIn("test-installation", encoded)
         self.assertNotIn("TEST-REQUEST-ID", encoded)
+    async def test_cli_runs_as_a_real_stdio_subprocess(self) -> None:
+        database = Path(self.temp_dir.name) / "stdio-gateway.sqlite3"
+        parameters = StdioServerParameters(
+            command=sys.executable,
+            args=["-m", "github_gateway.cli"],
+            env={
+                "GITHUB_TOKEN": "synthetic-test-token",
+                "GITHUB_GATEWAY_DB": str(database),
+            },
+        )
+        async with Client(parameters) as client:
+            tools = await client.list_tools()
+            health = await client.call_tool("gateway_health", {})
+
+        self.assertEqual(len(tools.tools), 8)
+        self.assertFalse(health.is_error)
+        self.assertEqual(health.structured_content["status"], "ok")
+        self.assertEqual(health.structured_content["mode"], "read-only")
+        self.assertTrue(database.exists())
+        self.assertNotIn("synthetic-test-token", str(health.structured_content))
+
     async def test_workflow_jobs_use_run_identity_without_client_head_sha(self) -> None:
         async with Client(self.server, raise_exceptions=True) as client:
             result = await client.call_tool(
