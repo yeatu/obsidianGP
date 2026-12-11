@@ -1702,7 +1702,6 @@ class MemoryReader:
         ordered: list[dict[str, Any]] = []
         candidates: list[dict[str, Any]] = []
         newest_heap: list[tuple[tuple[bool, datetime], str, dict[str, Any]]] = []
-        seen_artifact_ids: set[str] = set()
         for digest in reversed(digests):
             record = self._load_object(head, digest)
             if record.get("format") != "sfra.computation-artifact.v1":
@@ -1712,13 +1711,8 @@ class MemoryReader:
                 raise MemoryReadError("computation artifact logical identity is invalid")
             if logical_record_id(record, "artifact_id") != artifact_id:
                 raise MemoryReadError("computation artifact logical identity does not match its content")
-            if has_facet_filter:
-                if artifact_id in artifacts_by_id:
-                    raise MemoryReadError("multiple computation artifacts share one logical identity")
-            else:
-                if artifact_id in seen_artifact_ids:
-                    raise MemoryReadError("multiple computation artifacts share one logical identity")
-                seen_artifact_ids.add(artifact_id)
+            if has_facet_filter and artifact_id in artifacts_by_id:
+                raise MemoryReadError("multiple computation artifacts share one logical identity")
 
             kind = record.get("artifact_kind")
             source = record.get("source_binding")
