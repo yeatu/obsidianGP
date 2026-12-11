@@ -6,6 +6,7 @@ import json
 import pytest
 
 from sfra_memory import cli
+from sfra_memory.audit_contract import MAX_AUDIT_ITEMS_PER_INVOCATION
 from sfra_memory.event_ledger import EventLedgerStreamAuditError
 
 
@@ -115,6 +116,7 @@ def test_candidate_event_audit_cli_defaults_to_no_optional_tree_scans(monkeypatc
     assert output.err == ""
     assert calls[0]["commit_sha"] == PINNED_SHA
     assert calls[0]["page_size"] == 256
+    assert calls[0]["max_items_per_invocation"] == MAX_AUDIT_ITEMS_PER_INVOCATION
     assert calls[0]["scan_orphan_event_records"] is False
     assert calls[0]["scan_orphan_payload_chunks"] is False
     assert calls[0]["scan_orphan_taxonomy_snapshots"] is False
@@ -159,6 +161,7 @@ def test_candidate_event_audit_cli_forwards_resume_cursor_and_work_budgets(monke
         "--resume-cursor", cursor,
         "--max-pages", "3",
         "--max-work-pages", "5",
+        "--max-items-per-invocation", "17",
         "--scan-catalogue-objects",
     ]) == 0
 
@@ -167,6 +170,7 @@ def test_candidate_event_audit_cli_forwards_resume_cursor_and_work_budgets(monke
     assert calls[0]["resume_cursor"] == cursor
     assert calls[0]["max_pages"] == 3
     assert calls[0]["max_work_pages"] == 5
+    assert calls[0]["max_items_per_invocation"] == 17
     assert calls[0]["scan_catalogue_objects"] is True
 
 
