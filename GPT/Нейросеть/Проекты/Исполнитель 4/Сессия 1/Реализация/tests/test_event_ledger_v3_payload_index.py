@@ -13,6 +13,7 @@ from sfra_memory.event_ledger import (
 from sfra_memory.event_ledger_payload_contract import (
     EVENT_LEDGER_V3_FORMAT,
     PAYLOAD_CHUNK_LOCATION_VALUE_V1,
+    payload_chunk_root_contract_fields,
 )
 from sfra_memory.event_ledger_payload_index import (
     EventLedgerPayloadChunkIndex,
@@ -24,6 +25,7 @@ from sfra_memory.payload_chunks import (
     FLAT_SHA256_V1,
     SHA256_PREFIX_2_V1,
     build_payload_chunk_location_value,
+    PAYLOAD_CHUNK_LOCATION_FORMAT,
     parse_payload_chunk_location_value,
     PayloadChunkPathError,
     payload_chunk_path,
@@ -368,3 +370,21 @@ def test_v3_location_descriptor_parser_normalizes_excessive_json_nesting() -> No
             namespace="interactions",
             digest=digest,
         )
+
+def test_v3_root_marker_identifies_sha256_reference_not_descriptor_document_format() -> None:
+    fields = payload_chunk_root_contract_fields(3)
+    location_json = build_payload_chunk_location_value(
+        "interactions",
+        "sha256:" + "a" * 64,
+        FLAT_SHA256_V1,
+    )
+    location = json.loads(location_json)
+
+    assert fields["payload_chunk_value"] == (
+        "sha256-reference-to-sfra.memory.payload-chunk-location.v1"
+    )
+    assert fields["payload_chunk_value"] == PAYLOAD_CHUNK_LOCATION_VALUE_V1
+    assert location["format"] == PAYLOAD_CHUNK_LOCATION_FORMAT
+    assert location["format"] == "sfra.memory.payload-chunk-location.v1"
+    assert fields["payload_chunk_value"] != location["format"]
+
