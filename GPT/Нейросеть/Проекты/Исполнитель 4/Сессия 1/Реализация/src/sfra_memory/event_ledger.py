@@ -1857,10 +1857,10 @@ def audit_event_ledger_stream(
         scan_descriptor_directory = (
             descriptor_reference_count > 0 or scan_orphan_payload_chunks
         )
-        payload_chunk_descriptor_file_count = 0
         descriptor_orphan_count = 0
 
         if scan_descriptor_directory:
+            payload_chunk_descriptor_file_count = 0
             iter_file_entries = getattr(port, "iter_file_entries", None)
             read_blob_entry = getattr(port, "read_blob_entry", None)
             has_file_entries = callable(iter_file_entries)
