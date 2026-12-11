@@ -8,12 +8,23 @@ import pytest
 from sfra_memory.canonical import canonical_json_bytes, content_digest
 from sfra_memory.event_ledger import (
     EventLedgerStreamAuditError,
+    EVENT_LEDGER_HEAD_PATH,
+    EventLedgerIndexPair,
+    audit_event_ledger_stream,
     _open_event_ledger_audit_indexes,
     _validate_payload_inventory_mode,
     _verify_event_payload_chunks,
     empty_event_ledger_pair_for_commit,
     event_ledger_root_path,
 )
+from sfra_memory.event_ledger_payload_contract import (
+    EVENT_LEDGER_V3_FORMAT,
+    PAYLOAD_CHUNK_LOCATION_REF_VALUE_V1,
+)
+from sfra_memory.store import MemoryStore
+
+from test_store import make_v2_fake_port, sample_interaction
+
 from sfra_memory.event_ledger_v3_writer_index import (
     EventLedgerV3IndexWriter,
     PayloadChunkLocationRef,
@@ -328,4 +339,94 @@ def test_auditor_verifies_v3_artifact_namespace_and_payload_bytes() -> None:
     assert verified == len(parts)
     assert b"".join(port.files[part.path] for part in parts) == payload
     assert all((COMMIT, part.path) in port.calls for part in parts)
+
+def _append_v3_audit_candidate_with_inline_interactions():
+    """Create a two-event synthetic candidate, then declare its empty payload map as v3."""
+    port = make_v2_fake_port()
+    store = MemoryStore(port)
+
+    first = sample_interaction("First synthetic v3 Auditor event.")
+    first["session_id"] = "session-v3-audit-1"
+    first["entries"][0]["entry_id"] = "v3-audit-entry-1"
+    first_result = store.append_record_v2(
+        first,
+        record_kind="interaction_record",
+        event_id="v3-audit-event-1",
+        actor_type="user",
+        actor_id="synthetic-owner",
+        created_at="2026-12-11T12:00:00Z",
+        target_type="interaction",
+    )
+
+    second = sample_interaction("Second synthetic v3 Auditor event.")
+    second["session_id"] = "session-v3-audit-2"
+    second["entries"][0]["entry_id"] = "v3-audit-entry-2"
+    second_result = store.append_record_v2(
+        second,
+        record_kind="interaction_record",
+        event_id="v3-audit-event-2",
+        actor_type="user",
+        actor_id="synthetic-owner",
+        created_at="2026-12-11T12:01:00Z",
+        target_type="interaction",
+    )
+    assert first_result.sequence == 1
+    assert second_result.sequence == 2
+
+    base_sha = second_result.commit_sha
+    snapshot = port.snapshots[base_sha]
+    event_head = json.loads(snapshot[EVENT_LEDGER_HEAD_PATH])
+    v2_root_bytes = snapshot[event_head["root_path"]]
+    pair = EventLedgerIndexPair.from_root_descriptor(port, base_sha, v2_root_bytes)
+    v3_root = json.loads(pair.root_descriptor())
+    v3_root["format"] = EVENT_LEDGER_V3_FORMAT
+    v3_root["schema_version"] = 3
+    v3_root["payload_chunk_value"] = PAYLOAD_CHUNK_LOCATION_REF_VALUE_V1
+    v3_root_bytes = canonical_json_bytes(v3_root)
+    v3_root_sha = content_digest(v3_root_bytes)
+    v3_root_path = event_ledger_root_path(v3_root_sha)
+
+    event_head["root_path"] = v3_root_path
+    event_head["root_sha256"] = v3_root_sha
+    v3_commit = port.commit_files(
+        {
+            v3_root_path: v3_root_bytes,
+            EVENT_LEDGER_HEAD_PATH: canonical_json_bytes(event_head),
+        },
+        expected_head=base_sha,
+        message="Synthetic v3 payload map root for Auditor cursor regression",
+        branch="sfra-memory",
+    )
+    return port, v3_commit, v3_root_sha
+
+
+def test_public_v3_auditor_partial_page_cursor_resumes_to_completion() -> None:
+    port, commit_sha, v3_root_sha = _append_v3_audit_candidate_with_inline_interactions()
+
+    partial = audit_event_ledger_stream(
+        port,
+        commit_sha,
+        page_size=1,
+        max_pages=1,
+    )
+
+    assert partial.complete is False
+    assert partial.event_count == 2
+    assert partial.verified_event_count == 1
+    assert partial.root_sha256 == v3_root_sha
+    assert isinstance(partial.next_cursor, str) and partial.next_cursor
+
+    resumed = audit_event_ledger_stream(
+        port,
+        commit_sha,
+        page_size=1,
+        max_pages=1,
+        resume_cursor=partial.next_cursor,
+    )
+
+    assert resumed.complete is True
+    assert resumed.event_count == 2
+    assert resumed.verified_event_count == 2
+    assert resumed.root_sha256 == v3_root_sha
+    assert resumed.next_cursor is None
 
