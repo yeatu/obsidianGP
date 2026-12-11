@@ -29,6 +29,10 @@ MAX_PENDING_TREE_NODES = 8_192
 # A canonical payload namespace has four ancestor trees, the chunks tree,
 # the sha256 directory and at most 256 two-hex shard trees.
 MAX_PAYLOAD_CHUNK_NAMESPACE_TREE_GETS = 262
+# The descriptor-object namespace has one additional ancestor (ledger/v3).
+# Its directory walk therefore needs five ancestors, the namespace root,
+# the sha256 directory and at most 256 two-hex shard trees.
+MAX_PAYLOAD_LOCATION_DIRECTORY_TREE_GETS = 263
 MAX_CACHEABLE_DIRECT_TREE_RESPONSE_BYTES = 512 * 1024
 MAX_CACHED_TREE_ENTRY_BYTES = 4 * 1024 * 1024
 _MAX_GET_ATTEMPTS = 3
@@ -48,12 +52,13 @@ class _TreeGetBudget:
     """Count actual non-recursive Git tree GET attempts for one namespace walk."""
 
     limit: int
+    label: str = "payload chunk namespace"
     used: int = 0
 
     def consume(self) -> None:
         if self.used >= self.limit:
             raise GitDataError(
-                "payload chunk namespace inventory exceeded its "
+                f"{self.label} inventory exceeded its "
                 f"{self.limit}-request non-recursive Git tree GET budget"
             )
         self.used += 1
@@ -396,11 +401,21 @@ class GitHubGitDataPort:
             and prefix_parts[2] in {"interactions", "artifacts"}
             and prefix_parts[3] == "chunks"
         )
-        tree_get_budget = (
-            _TreeGetBudget(MAX_PAYLOAD_CHUNK_NAMESPACE_TREE_GETS)
-            if is_payload_chunk_namespace
-            else None
+        is_payload_location_namespace = (
+            normalized_prefix == f"{MEMORY_ROOT}ledger/v3/payload-chunk-locations"
         )
+        if is_payload_chunk_namespace:
+            tree_get_budget = _TreeGetBudget(
+                MAX_PAYLOAD_CHUNK_NAMESPACE_TREE_GETS,
+                label="payload chunk namespace",
+            )
+        elif is_payload_location_namespace:
+            tree_get_budget = _TreeGetBudget(
+                MAX_PAYLOAD_LOCATION_DIRECTORY_TREE_GETS,
+                label="payload location descriptor namespace",
+            )
+        else:
+            tree_get_budget = None
 
         def read_tree(tree_sha: str) -> list[dict[str, Any]]:
             return self._tree_entries(
