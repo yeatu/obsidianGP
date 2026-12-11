@@ -2042,7 +2042,7 @@ def audit_event_ledger_stream(
         {
             namespace: payload_tree_get_budget.child(
                 MAX_PAYLOAD_CHUNK_NAMESPACE_TREE_GETS,
-                purpose=f"{namespace} payload exact-path reads and inventory",
+                purpose=f"{namespace} manifest chunk reads and physical inventory",
             )
             for namespace in ("interactions", "artifacts")
         }
