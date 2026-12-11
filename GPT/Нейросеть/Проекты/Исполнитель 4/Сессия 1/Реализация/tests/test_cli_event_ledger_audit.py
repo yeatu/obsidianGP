@@ -60,6 +60,7 @@ def test_candidate_event_audit_cli_uses_exact_commit_and_forwards_scan_flags(mon
         "--scan-orphan-payload-chunks",
         "--scan-orphan-taxonomy-snapshots",
         "--scan-orphan-facet-assignment-references",
+        "--scan-catalogue-objects",
     ]) == 0
 
     output = capsys.readouterr()
@@ -73,6 +74,7 @@ def test_candidate_event_audit_cli_uses_exact_commit_and_forwards_scan_flags(mon
     assert calls[0]["scan_orphan_payload_chunks"] is True
     assert calls[0]["scan_orphan_taxonomy_snapshots"] is True
     assert calls[0]["scan_orphan_facet_assignment_references"] is True
+    assert calls[0]["scan_catalogue_objects"] is True
 
 
 def test_candidate_event_audit_cli_defaults_to_no_optional_tree_scans(monkeypatch, capsys):
@@ -92,6 +94,7 @@ def test_candidate_event_audit_cli_defaults_to_no_optional_tree_scans(monkeypatc
     assert calls[0]["scan_orphan_payload_chunks"] is False
     assert calls[0]["scan_orphan_taxonomy_snapshots"] is False
     assert calls[0]["scan_orphan_facet_assignment_references"] is False
+    assert calls[0]["scan_catalogue_objects"] is False
 
 
 def test_candidate_event_audit_cli_rejects_unapproved_repository_before_api(monkeypatch, capsys):
