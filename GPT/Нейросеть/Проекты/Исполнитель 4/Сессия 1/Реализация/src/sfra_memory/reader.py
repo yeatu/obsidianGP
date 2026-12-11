@@ -26,6 +26,11 @@ from .facet_engine import (
     validate_taxonomy,
 )
 from .github_gitdata import MEMORY_BRANCH, MEMORY_ROOT, MAX_BLOB_BYTES
+from .payload_chunk_manifest import (
+    PayloadChunkManifestError,
+    parse_payload_chunk_manifest,
+    verify_payload_chunk_manifest,
+)
 from .store import GitDataPort
 from .entity_registry import (
     EntityRegistryValidationError,
@@ -1142,12 +1147,68 @@ class MemoryReader:
         }
 
 
+    def _load_chunked_payload(
+        self,
+        head: str,
+        manifest: Mapping[str, Any],
+        *,
+        namespace: str,
+        expected_media_type: str | None = None,
+    ) -> bytes:
+        """Validate a versioned manifest and read its exact-commit chunks.
+
+        The manifest parser derives/validates the physical path for every part.
+        The verifier reads one chunk at a time, checks its digest and size, and
+        maintains the aggregate hash without trusting caller-supplied metadata.
+        The chunks are retained only because the Reader's public methods return
+        a reconstructed payload (or parsed transcript entries).
+        """
+        try:
+            parsed = parse_payload_chunk_manifest(
+                manifest,
+                namespace=namespace,
+                expected_media_type=expected_media_type,
+            )
+        except PayloadChunkManifestError as exc:
+            raise MemoryReadError(
+                f"{namespace} payload manifest failed validation: {exc}"
+            ) from exc
+
+        chunks: list[bytes] = []
+
+        def read_part(part) -> bytes | None:
+            chunk = self._read_exact_file(head, part.path)
+            if chunk is not None:
+                chunks.append(chunk)
+            return chunk
+
+        try:
+            verification = verify_payload_chunk_manifest(
+                parsed,
+                read_part=read_part,
+            )
+        except PayloadChunkManifestError as exc:
+            raise MemoryReadError(
+                f"{namespace} payload chunk integrity verification failed: {exc}"
+            ) from exc
+
+        if (
+            verification.byte_size != parsed.byte_size
+            or verification.sha256 != parsed.sha256
+            or verification.verified_parts != len(parsed.parts)
+            or len(chunks) != len(parsed.parts)
+        ):
+            raise MemoryReadError(
+                f"{namespace} payload verification result is inconsistent"
+            )
+        return b"".join(chunks)
+
     def _load_interaction_entries(
         self,
         head: str,
         record: Mapping[str, Any],
     ) -> list[dict[str, Any]]:
-        """Load inline or chunked transcript entries with exact digest verification."""
+        """Load inline or versioned chunked transcript entries from one commit."""
         entries = record.get("entries", [])
         manifest = record.get("transcript_payload")
         if manifest is None:
@@ -1156,42 +1217,13 @@ class MemoryReader:
             return entries
         if not isinstance(manifest, Mapping):
             raise MemoryReadError("interaction transcript manifest is invalid")
-        if manifest.get("media_type") != "application/vnd.sfra.interaction-entries+json":
-            raise MemoryReadError("interaction transcript media type is unsupported")
-        parts = manifest.get("parts")
-        total_size = manifest.get("byte_size")
-        total_sha = manifest.get("sha256")
-        if (
-            not isinstance(parts, list)
-            or not parts
-            or type(total_size) is not int
-            or not 1 <= total_size <= 20 * 1024 * 1024
-            or not isinstance(total_sha, str)
-            or not _SHA256_RE.fullmatch(total_sha)
-        ):
-            raise MemoryReadError("interaction transcript manifest bounds or digest are invalid")
-        prefix = f"{MEMORY_ROOT}interactions/chunks/"
-        chunks: list[bytes] = []
-        for part in parts:
-            if not isinstance(part, Mapping):
-                raise MemoryReadError("interaction transcript chunk descriptor is invalid")
-            digest = part.get("sha256")
-            path = part.get("path")
-            byte_size = part.get("byte_size")
-            if not isinstance(digest, str) or not _SHA256_RE.fullmatch(digest):
-                raise MemoryReadError("interaction transcript chunk digest is invalid")
-            expected_path = f"{prefix}{digest.split(':', 1)[1]}.bin"
-            if not isinstance(path, str) or path != expected_path:
-                raise MemoryReadError("interaction transcript path does not match its digest")
-            if type(byte_size) is not int or not 1 <= byte_size <= MAX_BLOB_BYTES:
-                raise MemoryReadError("interaction transcript chunk size is invalid")
-            chunk = self._read_exact_file(head, path)
-            if chunk is None or len(chunk) != byte_size or content_digest(chunk) != digest:
-                raise MemoryReadError("interaction transcript chunk integrity verification failed")
-            chunks.append(chunk)
-        combined = b"".join(chunks)
-        if len(combined) != total_size or content_digest(combined) != total_sha:
-            raise MemoryReadError("complete interaction transcript integrity verification failed")
+
+        combined = self._load_chunked_payload(
+            head,
+            manifest,
+            namespace="interactions",
+            expected_media_type="application/vnd.sfra.interaction-entries+json",
+        )
         try:
             decoded = json.loads(combined.decode("utf-8", errors="strict"))
         except (UnicodeDecodeError, json.JSONDecodeError):
@@ -1739,39 +1771,14 @@ class MemoryReader:
         *,
         commit_sha: str | None = None,
     ) -> bytes:
-        """Read and verify every chunk of one exact computation artifact."""
+        """Read and verify a versioned artifact manifest at one exact commit."""
         head, _ = self._snapshot(commit_sha)
         artifact = self._load_object(head, artifact_sha256)
         payload = artifact.get("payload")
         if not isinstance(payload, Mapping):
             raise MemoryReadError("artifact payload manifest is invalid")
-        parts = payload.get("parts")
-        total_size = payload.get("byte_size")
-        if not isinstance(parts, list) or not parts:
-            raise MemoryReadError("artifact has no payload parts")
-        if type(total_size) is not int or not 1 <= total_size <= 20 * 1024 * 1024:
-            raise MemoryReadError("artifact total byte size is outside the configured limit")
-
-        chunks: list[bytes] = []
-        for part in parts:
-            if not isinstance(part, Mapping):
-                raise MemoryReadError("artifact part descriptor is invalid")
-            path = part.get("path")
-            digest = part.get("sha256")
-            byte_size = part.get("byte_size")
-            prefix = f"{MEMORY_ROOT}artifacts/chunks/"
-            if not isinstance(digest, str) or not _SHA256_RE.fullmatch(digest):
-                raise MemoryReadError("artifact part digest identity is invalid")
-            expected_path = f"{prefix}{digest.split(':', 1)[1]}.bin"
-            if not isinstance(path, str) or path != expected_path:
-                raise MemoryReadError("artifact part path does not match its digest identity")
-            if type(byte_size) is not int or not 1 <= byte_size <= MAX_BLOB_BYTES:
-                raise MemoryReadError("artifact part byte size is invalid")
-            chunk = self._read_exact_file(head, path)
-            if chunk is None or len(chunk) != byte_size or content_digest(chunk) != digest:
-                raise MemoryReadError("artifact chunk integrity verification failed")
-            chunks.append(chunk)
-        combined = b"".join(chunks)
-        if len(combined) != payload.get("byte_size") or content_digest(combined) != payload.get("sha256"):
-            raise MemoryReadError("complete artifact payload integrity verification failed")
-        return combined
+        return self._load_chunked_payload(
+            head,
+            payload,
+            namespace="artifacts",
+        )
