@@ -1,0 +1,505 @@
+"""Bounded exact-commit reconciliation of EventLedger v3 payload locations.
+
+The v3 fourth-root maps namespace-qualified chunk keys to immutable location
+descriptor digests. This module reconciles that map against both descriptor
+objects and physical chunk files without retaining a corpus-sized Python set.
+Only bounded B+ traversal state, one Git blob, fixed shard counters and a
+disk-backed SQLite index are used.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass
+import re
+import sqlite3
+import tempfile
+from typing import Any, Callable
+
+from .canonical import content_digest
+from .github_gitdata import MAX_BLOB_BYTES
+from .payload_chunk_location_objects import (
+    MAX_PAYLOAD_CHUNK_LOCATION_OBJECT_BYTES,
+    PAYLOAD_CHUNK_LOCATION_OBJECT_PATH_PREFIX,
+    PayloadChunkLocationObjectError,
+    parse_payload_chunk_location_object,
+    payload_chunk_location_object_path,
+)
+from .payload_chunks import (
+    MAX_FILES_PER_PREFIX_SHARD,
+    PayloadChunkPathError,
+    parse_payload_chunk_inventory_path,
+)
+
+_SHA256_REF_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
+_LOCATION_OBJECT_RELATIVE_PATH_RE = re.compile(r"^([0-9a-f]{2})/([0-9a-f]{62})[.]json$")
+_NAMESPACE_PATH_PREFIXES = {
+    "interactions": "memory/v1/interactions/chunks/",
+    "artifacts": "memory/v1/artifacts/chunks/",
+}
+
+
+class EventLedgerV3PayloadInventoryError(ValueError):
+    """The exact-commit v3 descriptor/chunk directories do not match the fourth-root map."""
+
+
+@dataclass(frozen=True, slots=True)
+class EventLedgerV3PayloadInventoryResult:
+    """Content-free summary of one successful v3 payload-location reconciliation."""
+
+    location_reference_count: int
+    location_descriptor_file_count: int
+    payload_chunk_file_count: int
+
+
+def _read_exact(port: Any, commit_sha: str, path: str) -> bytes | None:
+    reader = getattr(port, "read_file_streaming", None)
+    if not callable(reader):
+        reader = getattr(port, "read_file", None)
+    if not callable(reader):
+        raise EventLedgerV3PayloadInventoryError("Git-data port has no exact-commit file reader")
+    return reader(commit_sha, path)
+
+
+def _iter_inventory_entries(
+    port: Any,
+    commit_sha: str,
+    prefix: str,
+    *,
+    use_blob_entries: bool,
+):
+    if use_blob_entries:
+        for entry in port.iter_file_entries(commit_sha, prefix):
+            entry_commit = getattr(entry, "commit_sha", None)
+            path = getattr(entry, "path", None)
+            size = getattr(entry, "size", None)
+            if entry_commit != commit_sha or not isinstance(path, str):
+                raise EventLedgerV3PayloadInventoryError(
+                    "payload inventory blob entry is not pinned to the audited commit"
+                )
+            if size is not None and (type(size) is not int or size < 1 or size > MAX_BLOB_BYTES):
+                raise EventLedgerV3PayloadInventoryError(
+                    "payload inventory blob-entry size is invalid or oversized"
+                )
+            yield entry, path, size
+    else:
+        for path in port.iter_paths(commit_sha, prefix):
+            if not isinstance(path, str):
+                raise EventLedgerV3PayloadInventoryError(
+                    "payload inventory path iterator returned a non-string path"
+                )
+            yield None, path, None
+
+
+def _read_inventory_blob(
+    port: Any,
+    commit_sha: str,
+    entry: Any,
+    path: str,
+    declared_size: int | None,
+    *,
+    use_blob_entries: bool,
+    maximum_bytes: int,
+    label: str,
+) -> bytes:
+    if declared_size is not None and declared_size > maximum_bytes:
+        raise EventLedgerV3PayloadInventoryError(f"{label} blob entry exceeds its byte limit")
+    raw = (
+        port.read_blob_entry(entry)
+        if use_blob_entries
+        else _read_exact(port, commit_sha, path)
+    )
+    if (
+        not isinstance(raw, bytes)
+        or not raw
+        or len(raw) > maximum_bytes
+        or (declared_size is not None and len(raw) != declared_size)
+    ):
+        raise EventLedgerV3PayloadInventoryError(
+            f"{label} is missing, empty, oversized or inconsistent with its blob-entry size"
+        )
+    return raw
+
+
+def _descriptor_identity_from_bytes(
+    raw: bytes,
+    *,
+    descriptor_sha256: str,
+):
+    """Infer namespace/digest from the canonical location path, then verify the descriptor."""
+    from .event_ledger import _strict_json_object
+    from .payload_chunks import PAYLOAD_CHUNK_LOCATION_FORMAT
+
+    if content_digest(raw) != descriptor_sha256:
+        raise EventLedgerV3PayloadInventoryError(
+            "payload location descriptor bytes do not match their content-addressed path"
+        )
+    try:
+        value = _strict_json_object(raw, "v3 payload location descriptor")
+    except ValueError as exc:
+        raise EventLedgerV3PayloadInventoryError(
+            f"payload location descriptor is not canonical: {exc}"
+        ) from None
+
+    if (
+        set(value) != {"format", "path", "path_scheme", "sha256"}
+        or value.get("format") != PAYLOAD_CHUNK_LOCATION_FORMAT
+        or not isinstance(value.get("path"), str)
+        or not isinstance(value.get("path_scheme"), str)
+        or not isinstance(value.get("sha256"), str)
+    ):
+        raise EventLedgerV3PayloadInventoryError(
+            "payload location descriptor envelope is malformed"
+        )
+
+    matches = []
+    for namespace, prefix in _NAMESPACE_PATH_PREFIXES.items():
+        location_path = value["path"]
+        if not location_path.startswith(prefix):
+            continue
+        try:
+            digest, path_scheme, _shard_index = parse_payload_chunk_inventory_path(
+                location_path,
+                namespace=namespace,
+            )
+        except PayloadChunkPathError:
+            continue
+        if digest == value["sha256"] and path_scheme == value["path_scheme"]:
+            matches.append((namespace, digest, path_scheme, location_path))
+
+    if len(matches) != 1:
+        raise EventLedgerV3PayloadInventoryError(
+            "payload location descriptor path, namespace, digest or path scheme is invalid"
+        )
+    namespace, digest, path_scheme, location_path = matches[0]
+    try:
+        parsed = parse_payload_chunk_location_object(
+            raw,
+            expected_object_sha256=descriptor_sha256,
+            namespace=namespace,
+            chunk_sha256=digest,
+        )
+    except PayloadChunkLocationObjectError as exc:
+        raise EventLedgerV3PayloadInventoryError(
+            f"payload location descriptor failed exact-key validation: {exc}"
+        ) from None
+    if (
+        parsed.location.namespace != namespace
+        or parsed.location.sha256 != digest
+        or parsed.location.path_scheme != path_scheme
+        or parsed.location.path != location_path
+    ):
+        raise EventLedgerV3PayloadInventoryError(
+            "payload location descriptor fields do not match their canonical physical location"
+        )
+    return namespace, digest, path_scheme, location_path
+
+
+def _parse_location_object_path(path: str) -> tuple[str, int]:
+    if not isinstance(path, str) or not path.startswith(PAYLOAD_CHUNK_LOCATION_OBJECT_PATH_PREFIX):
+        raise EventLedgerV3PayloadInventoryError(
+            "payload location descriptor path is outside its canonical directory"
+        )
+    relative = path[len(PAYLOAD_CHUNK_LOCATION_OBJECT_PATH_PREFIX):]
+    match = _LOCATION_OBJECT_RELATIVE_PATH_RE.fullmatch(relative)
+    if match is None:
+        raise EventLedgerV3PayloadInventoryError(
+            "payload location descriptor directory contains a non-canonical path"
+        )
+    first, suffix = match.groups()
+    descriptor_sha = "sha256:" + first + suffix
+    if payload_chunk_location_object_path(descriptor_sha) != path:
+        raise EventLedgerV3PayloadInventoryError(
+            "payload location descriptor path is not canonical for its digest"
+        )
+    return descriptor_sha, int(first, 16)
+
+
+def audit_event_ledger_v3_payload_locations(
+    port: Any,
+    commit_sha: str,
+    payload_index: Any,
+    *,
+    consume_inventory_item: Callable[[str], None] | None = None,
+    max_map_references: int = 100_000,
+) -> EventLedgerV3PayloadInventoryResult:
+    """Reconcile v3 map references, descriptor objects and physical chunks at one commit.
+
+    The v3 payload B+ map is streamed through its cache-clearing iterator into a
+    temporary SQLite table. Descriptor files are then verified against both the
+    content-addressed descriptor path and the external namespace+digest map key.
+    Finally, physical chunk files must match the exact path/scheme recorded by
+    the descriptor. No whole-map Python set or path collection is retained.
+    """
+    from .event_ledger import EventLedgerStreamAuditError, payload_chunk_key
+
+    if not isinstance(commit_sha, str) or not re.fullmatch(r"[0-9a-f]{40}", commit_sha):
+        raise EventLedgerV3PayloadInventoryError("v3 payload inventory commit SHA is invalid")
+    if getattr(payload_index, "schema_version", None) != 3:
+        raise EventLedgerV3PayloadInventoryError(
+            "descriptor-aware payload inventory requires an EventLedger v3 payload map"
+        )
+    if getattr(payload_index, "commit_sha", None) != commit_sha:
+        raise EventLedgerV3PayloadInventoryError(
+            "v3 payload index is not pinned to the audited commit"
+        )
+    if (
+        type(max_map_references) is not int
+        or max_map_references < 0
+    ):
+        raise EventLedgerV3PayloadInventoryError("v3 payload map reference bound is invalid")
+
+    reference_count = payload_index.location_reference_count
+    if type(reference_count) is not int or not 0 <= reference_count <= max_map_references:
+        raise EventLedgerV3PayloadInventoryError(
+            "v3 payload location map exceeds its bounded reference count"
+        )
+
+    iter_file_entries = getattr(port, "iter_file_entries", None)
+    read_blob_entry = getattr(port, "read_blob_entry", None)
+    has_file_entries = callable(iter_file_entries)
+    has_blob_reader = callable(read_blob_entry)
+    if has_file_entries != has_blob_reader:
+        raise EventLedgerV3PayloadInventoryError(
+            "v3 payload inventory requires iter_file_entries() and read_blob_entry() together"
+        )
+    use_blob_entries = has_file_entries and has_blob_reader
+    iter_paths = getattr(port, "iter_paths", None)
+    if not use_blob_entries and not callable(iter_paths):
+        raise EventLedgerV3PayloadInventoryError(
+            "v3 payload inventory requires exact-commit blob entries or iter_paths()"
+        )
+
+    consume = consume_inventory_item or (lambda _phase: None)
+    descriptor_file_count = 0
+    chunk_file_count = 0
+    orphan_descriptor_count = 0
+    orphan_chunk_count = 0
+
+    try:
+        with tempfile.TemporaryDirectory(prefix="sfra-event-ledger-v3-payload-audit-") as temporary_directory:
+            database_path = f"{temporary_directory}/payload-locations.sqlite3"
+            connection = sqlite3.connect(database_path)
+            try:
+                connection.execute("PRAGMA journal_mode=OFF")
+                connection.execute("PRAGMA synchronous=OFF")
+                connection.execute("PRAGMA temp_store=FILE")
+                connection.execute("PRAGMA cache_size=-2048")
+                connection.execute(
+                    "CREATE TABLE payload_locations ("
+                    "map_key TEXT PRIMARY KEY, "
+                    "descriptor_sha256 TEXT NOT NULL UNIQUE, "
+                    "namespace TEXT, "
+                    "chunk_sha256 TEXT, "
+                    "path TEXT, "
+                    "path_scheme TEXT, "
+                    "descriptor_seen INTEGER NOT NULL DEFAULT 0, "
+                    "chunk_seen INTEGER NOT NULL DEFAULT 0"
+                    ") WITHOUT ROWID"
+                )
+
+                observed_references = 0
+                try:
+                    for map_key, descriptor_sha in payload_index.iter_location_references():
+                        if (
+                            not isinstance(map_key, str)
+                            or not _SHA256_REF_RE.fullmatch(map_key)
+                            or not isinstance(descriptor_sha, str)
+                            or not _SHA256_REF_RE.fullmatch(descriptor_sha)
+                        ):
+                            raise EventLedgerV3PayloadInventoryError(
+                                "v3 payload map emitted a malformed namespace key or descriptor SHA"
+                            )
+                        try:
+                            connection.execute(
+                                "INSERT INTO payload_locations(map_key, descriptor_sha256) VALUES (?, ?)",
+                                (map_key, descriptor_sha),
+                            )
+                        except sqlite3.IntegrityError:
+                            raise EventLedgerV3PayloadInventoryError(
+                                "v3 payload map contains duplicate descriptor references or namespace keys"
+                            ) from None
+                        observed_references += 1
+                        if observed_references % 512 == 0:
+                            connection.commit()
+                except EventLedgerPayloadInventoryError:
+                    raise
+                if observed_references != reference_count:
+                    raise EventLedgerV3PayloadInventoryError(
+                        "v3 payload map streamed count disagrees with its fourth-root count"
+                    )
+                connection.commit()
+
+                descriptor_prefix = PAYLOAD_CHUNK_LOCATION_OBJECT_PATH_PREFIX
+                descriptor_shard_counts = [0] * 256
+                for entry, path, declared_size in _iter_inventory_entries(
+                    port,
+                    commit_sha,
+                    descriptor_prefix,
+                    use_blob_entries=use_blob_entries,
+                ):
+                    descriptor_sha, shard_index = _parse_location_object_path(path)
+                    descriptor_shard_counts[shard_index] += 1
+                    if descriptor_shard_counts[shard_index] > MAX_FILES_PER_PREFIX_SHARD:
+                        raise EventLedgerV3PayloadInventoryError(
+                            "v3 payload location descriptor shard exceeds its configured "
+                            f"{MAX_FILES_PER_PREFIX_SHARD}-file limit"
+                        )
+                    consume("payload location descriptors")
+                    raw = _read_inventory_blob(
+                        port,
+                        commit_sha,
+                        entry,
+                        path,
+                        declared_size,
+                        use_blob_entries=use_blob_entries,
+                        maximum_bytes=MAX_PAYLOAD_CHUNK_LOCATION_OBJECT_BYTES,
+                        label="v3 payload location descriptor",
+                    )
+                    namespace, chunk_sha, path_scheme, chunk_path = _descriptor_identity_from_bytes(
+                        raw,
+                        descriptor_sha256=descriptor_sha,
+                    )
+                    map_key = payload_chunk_key(namespace, chunk_sha)
+                    row = connection.execute(
+                        "SELECT map_key, descriptor_seen FROM payload_locations "
+                        "WHERE descriptor_sha256 = ?",
+                        (descriptor_sha,),
+                    ).fetchone()
+                    descriptor_file_count += 1
+                    if row is None:
+                        orphan_descriptor_count += 1
+                        continue
+                    if row[0] != map_key:
+                        raise EventLedgerV3PayloadInventoryError(
+                            "v3 payload descriptor namespace+digest does not match its fourth-root key"
+                        )
+                    if row[1] != 0:
+                        raise EventLedgerV3PayloadInventoryError(
+                            "v3 payload location descriptor is referenced or inventoried more than once"
+                        )
+                    connection.execute(
+                        "UPDATE payload_locations SET namespace = ?, chunk_sha256 = ?, path = ?, "
+                        "path_scheme = ?, descriptor_seen = 1 WHERE descriptor_sha256 = ?",
+                        (namespace, chunk_sha, chunk_path, path_scheme, descriptor_sha),
+                    )
+                    if descriptor_file_count % 512 == 0:
+                        connection.commit()
+
+                connection.commit()
+                missing_descriptor_count = connection.execute(
+                    "SELECT COUNT(*) FROM payload_locations WHERE descriptor_seen = 0"
+                ).fetchone()[0]
+                if missing_descriptor_count:
+                    raise EventLedgerV3PayloadInventoryError(
+                        f"v3 payload map references {missing_descriptor_count} missing descriptor object(s)"
+                    )
+
+                for namespace in ("interactions", "artifacts"):
+                    chunk_prefix = f"memory/v1/{namespace}/chunks/"
+                    shard_counts = [0] * 256
+                    for entry, path, declared_size in _iter_inventory_entries(
+                        port,
+                        commit_sha,
+                        chunk_prefix,
+                        use_blob_entries=use_blob_entries,
+                    ):
+                        try:
+                            chunk_sha, path_scheme, shard_index = parse_payload_chunk_inventory_path(
+                                path,
+                                namespace=namespace,
+                            )
+                        except PayloadChunkPathError as exc:
+                            raise EventLedgerV3PayloadInventoryError(
+                                f"v3 payload chunk directory contains a non-canonical path: {exc}"
+                            ) from None
+                        if shard_index is not None:
+                            shard_counts[shard_index] += 1
+                            if shard_counts[shard_index] > MAX_FILES_PER_PREFIX_SHARD:
+                                raise EventLedgerV3PayloadInventoryError(
+                                    "v3 payload chunk shard exceeds its configured "
+                                    f"{MAX_FILES_PER_PREFIX_SHARD}-file limit"
+                                )
+                        consume("payload chunks")
+                        raw = _read_inventory_blob(
+                            port,
+                            commit_sha,
+                            entry,
+                            path,
+                            declared_size,
+                            use_blob_entries=use_blob_entries,
+                            maximum_bytes=MAX_BLOB_BYTES,
+                            label="v3 payload chunk",
+                        )
+                        if len(raw) > MAX_BLOB_BYTES or content_digest(raw) != chunk_sha:
+                            raise EventLedgerV3PayloadInventoryError(
+                                "v3 physical payload chunk is corrupt or does not match its path digest"
+                            )
+                        map_key = payload_chunk_key(namespace, chunk_sha)
+                        row = connection.execute(
+                            "SELECT namespace, chunk_sha256, path, path_scheme, descriptor_seen, chunk_seen "
+                            "FROM payload_locations WHERE map_key = ?",
+                            (map_key,),
+                        ).fetchone()
+                        chunk_file_count += 1
+                        if row is None:
+                            orphan_chunk_count += 1
+                            continue
+                        if row[4] != 1:
+                            raise EventLedgerV3PayloadInventoryError(
+                                "v3 payload chunk has no verified location descriptor"
+                            )
+                        if (
+                            row[0] != namespace
+                            or row[1] != chunk_sha
+                            or row[2] != path
+                            or row[3] != path_scheme
+                        ):
+                            raise EventLedgerV3PayloadInventoryError(
+                                "v3 physical payload chunk path or scheme disagrees with its location descriptor"
+                            )
+                        if row[5] != 0:
+                            raise EventLedgerV3PayloadInventoryError(
+                                "v3 payload location resolves to more than one physical chunk file"
+                            )
+                        connection.execute(
+                            "UPDATE payload_locations SET chunk_seen = 1 WHERE map_key = ?",
+                            (map_key,),
+                        )
+                        if chunk_file_count % 512 == 0:
+                            connection.commit()
+
+                connection.commit()
+                missing_chunk_count = connection.execute(
+                    "SELECT COUNT(*) FROM payload_locations WHERE chunk_seen = 0"
+                ).fetchone()[0]
+                if orphan_descriptor_count:
+                    raise EventLedgerV3PayloadInventoryError(
+                        f"v3 payload location directory contains {orphan_descriptor_count} unreferenced descriptor object(s)"
+                    )
+                if orphan_chunk_count:
+                    raise EventLedgerV3PayloadInventoryError(
+                        f"v3 payload chunk directories contain {orphan_chunk_count} unindexed orphan file(s)"
+                    )
+                if missing_chunk_count:
+                    raise EventLedgerV3PayloadInventoryError(
+                        f"v3 payload map contains {missing_chunk_count} location(s) without a physical chunk file"
+                    )
+                if descriptor_file_count != reference_count or chunk_file_count != reference_count:
+                    raise EventLedgerV3PayloadInventoryError(
+                        "v3 payload descriptor/chunk physical counts do not match the exact fourth-root count"
+                    )
+            finally:
+                connection.close()
+    except EventLedgerStreamAuditError:
+        raise
+    except EventLedgerV3PayloadInventoryError:
+        raise
+    except (sqlite3.Error, OSError, ValueError, TypeError, AttributeError) as exc:
+        raise EventLedgerV3PayloadInventoryError(
+            f"v3 exact-commit payload inventory failed: {type(exc).__name__}: {exc}"
+        ) from None
+
+    return EventLedgerV3PayloadInventoryResult(
+        location_reference_count=reference_count,
+        location_descriptor_file_count=descriptor_file_count,
+        payload_chunk_file_count=chunk_file_count,
+    )
