@@ -1213,10 +1213,14 @@ def append_synthetic_payload_event(
             ),
         )
     )
-    if record_kind == "computation_artifact":
-        # The payload's logical artifact ID is independent of its event sequence.
-        # Bind the event target to the actual immutable record, not the sequence.
-        event_value["target"]["target_id"] = payload_record.get("artifact_id")
+    # Bind the event target to the immutable payload's logical identity,
+    # not the helper's display number or the current EventLedger sequence.
+    logical_id_field = (
+        "artifact_id"
+        if record_kind == "computation_artifact"
+        else "interaction_id"
+    )
+    event_value["target"]["target_id"] = payload_record.get(logical_id_field)
     event_bytes = canonical_json_bytes(event_value)
     plan = prepare_event_ledger_commit(
         pair,
