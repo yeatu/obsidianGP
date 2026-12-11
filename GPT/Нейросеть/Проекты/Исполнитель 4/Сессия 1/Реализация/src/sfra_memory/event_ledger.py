@@ -1922,11 +1922,20 @@ def audit_event_ledger_stream(
         if payload_tree_get_budget is not None and payload_root_contract.schema_version == 3
         else None
     )
+    # EventLedger B+ nodes are part of the invocation's shared Tree GET
+    # envelope even for v2. V3 continues to share the same parent through its
+    # payload namespace child budgets; v2 keeps its existing per-namespace
+    # payload inventory contract while its index-node reads consume the parent.
+    event_index_tree_get_budget = (
+        payload_tree_get_budget
+        if payload_tree_get_budget is not None
+        else (bootstrap_tree_get_budget if network_backed else None)
+    )
     pair, payload_index = _open_event_ledger_audit_indexes(
         port,
         commit_sha,
         root_bytes,
-        tree_get_budget=payload_tree_get_budget,
+        tree_get_budget=event_index_tree_get_budget,
     )
     if pair.event_count != event_count:
         raise EventLedgerStreamAuditError("event-ledger HEAD count disagrees with its event index roots")
