@@ -62,6 +62,7 @@ class ExactCommitPort:
         tree_get_budget,
     ) -> bytes | None:
         tree_get_budget.consume()
+        self.calls.append((commit_sha, path))
         return self.read_file_streaming(commit_sha, path)
 
 
@@ -477,12 +478,15 @@ def test_auditor_verifies_v3_artifact_namespace_and_payload_bytes() -> None:
     assert payload_index.schema_version == 3
     assert verified == len(parts)
     assert b"".join(port.files[part.path] for part in parts) == payload
-    assert {path for path, _budget in exact_reads} == (
-        {part.path for part in parts}
-        | set(descriptor_bytes)
-    )
+    assert {path for path, _budget in exact_reads} == {
+        part.path for part in parts
+    }
+    assert {
+        path for commit_sha, path in port.calls
+        if commit_sha == COMMIT and path in descriptor_bytes
+    } == set(descriptor_bytes)
     assert all(budget is artifact_path_budget for _path, budget in exact_reads)
-    assert artifact_path_budget.used == len(exact_reads) == len(parts) * 2
+    assert artifact_path_budget.used == len(parts) * 2
     assert artifact_path_budget.parent is invocation_budget
     assert invocation_budget.used == parent_used_before_payload + artifact_path_budget.used
 
@@ -902,48 +906,6 @@ def test_public_v3_auditor_rejects_network_adapter_without_budgeted_reader_befor
     assert port.read_attempts == []
 
 
-@pytest.mark.parametrize(
-    "blocked_path_fragment",
-    [
-        "/ledger/v2/index-nodes/",
-        "/payload-chunk-locations/sha256/",
-    ],
-)
-def test_public_v3_auditor_rejects_network_adapter_without_budgeted_reader_before_bootstrap():
-    from sfra_memory.event_ledger import audit_event_ledger_stream
-
-    delegate, _record, _chunks, result = _append_public_v3_chunked_interaction()
-
-    class NetworkBackedPortWithoutBudget:
-        network_backed = True
-
-        def __init__(self, wrapped):
-            self.wrapped = wrapped
-            self.read_attempts = []
-
-        def __getattr__(self, name):
-            if name == "read_file_streaming_with_budget":
-                raise AttributeError(name)
-            return getattr(self.wrapped, name)
-
-        def read_file_streaming(self, commit_sha, path):
-            self.read_attempts.append(path)
-            return self.wrapped.read_file_streaming(commit_sha, path)
-
-    port = NetworkBackedPortWithoutBudget(delegate)
-    with pytest.raises(
-        EventLedgerStreamAuditError,
-        match="network-backed EventLedger auditing requires read_file_streaming_with_budget",
-    ):
-        audit_event_ledger_stream(
-            port,
-            result.commit_sha,
-            page_size=1,
-        )
-
-    assert port.read_attempts == []
-
-
 def test_public_v3_audit_normalizes_budget_exhaustion_during_persisted_reads(
     blocked_path_fragment: str,
 ) -> None:
@@ -1109,8 +1071,17 @@ def test_public_auditor_rejects_v3_manifest_location_mismatch_before_chunk_read(
         )
         original_resolve = payload_index.resolve
 
-        def resolve(namespace: str, digest: str):
-            location = original_resolve(namespace, digest)
+        def resolve(
+            namespace: str,
+            digest: str,
+            *,
+            tree_get_budget=None,
+        ):
+            location = original_resolve(
+                namespace,
+                digest,
+                tree_get_budget=tree_get_budget,
+            )
             if location is None or digest != part["sha256"]:
                 return location
             return SimpleNamespace(
