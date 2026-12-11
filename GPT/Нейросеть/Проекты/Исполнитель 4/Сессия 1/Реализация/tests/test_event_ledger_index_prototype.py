@@ -9,8 +9,11 @@ import pytest
 import sfra_memory.event_ledger as event_ledger_module
 
 from sfra_memory.canonical import canonical_json_bytes, content_digest, logical_record_id
-from sfra_memory.audit_contract import serialize_audit_report
-from sfra_memory.audit_contract import AuditProfile
+from sfra_memory.audit_contract import AuditProfile, AuditSnapshot, serialize_audit_report
+from sfra_memory.audit_resume_cursor import (
+    AUDIT_RESUME_CURSOR_PREFIX,
+    AuditResumeCursor,
+)
 from sfra_memory.catalogue_index import (
     CatalogueIndexError,
     CatalogueIndexReadPort,
@@ -2907,6 +2910,79 @@ def test_streaming_audit_completes_terminal_inventory_at_exact_batch_boundary() 
     assert result.orphan_event_record_count == 0
     assert result.inventory_items_scanned == 2
 
+
+
+
+def test_streaming_event_audit_accepts_legacy_cursor_and_upgrades_to_canonical_cursor() -> None:
+    port, _root = make_empty_atomic_ledger_port()
+    for number in range(1, 6):
+        append_synthetic_event(port, number)
+
+    profile = AuditProfile.for_event_ledger_stream(
+        page_size=2,
+        max_pages=1,
+        max_work_pages=3,
+        scan_orphan_event_records=True,
+    )
+    partial = audit_event_ledger_stream(
+        port,
+        port.head,
+        page_size=2,
+        scan_orphan_event_records=True,
+        max_pages=1,
+        max_work_pages=3,
+    )
+    assert partial.next_cursor is not None
+    assert partial.audit_report is not None
+    snapshot = AuditSnapshot(**partial.audit_report["snapshot"])
+    canonical_cursor = AuditResumeCursor.decode(
+        partial.next_cursor,
+        expected_profile=profile,
+        expected_snapshot=snapshot,
+        expected_event_count=5,
+    )
+
+    legacy_payload = {
+        "format": "sfra.memory.audit-cursor.v1",
+        "schema_version": 1,
+        "repository": snapshot.repository,
+        "memory_commit_sha": snapshot.memory_commit_sha,
+        "event_head_sha256": snapshot.event_head_sha256,
+        "event_root_sha256": snapshot.event_root_sha256,
+        "event_count": canonical_cursor.event_count,
+        "auditor_contract": canonical_cursor.auditor_contract,
+        "audit_profile_sha256": canonical_cursor.audit_profile_sha256,
+        "page_size": canonical_cursor.page_size,
+        "phase": canonical_cursor.phase,
+        "phase_position": canonical_cursor.phase_position,
+        "checkpoint_mode": canonical_cursor.checkpoint_mode,
+    }
+    legacy_token = "sfra.memory.audit-cursor.v1:" + base64.urlsafe_b64encode(
+        canonical_json_bytes(legacy_payload)
+    ).decode("ascii").rstrip("=")
+
+    resumed = audit_event_ledger_stream(
+        port,
+        port.head,
+        page_size=2,
+        scan_orphan_event_records=True,
+        resume_cursor=legacy_token,
+        max_pages=1,
+        max_work_pages=3,
+    )
+
+    assert resumed.complete is False
+    assert resumed.next_cursor is not None
+    assert resumed.next_cursor.startswith(AUDIT_RESUME_CURSOR_PREFIX)
+    upgraded = AuditResumeCursor.decode(
+        resumed.next_cursor,
+        expected_profile=profile,
+        expected_snapshot=snapshot,
+        expected_event_count=5,
+    )
+    assert upgraded.phase == "events"
+    assert upgraded.phase_position == 4
+    assert resumed.replayed_page_count == 1
 
 def test_streaming_audit_resumes_terminal_event_record_inventory_phase() -> None:
     port, _root = make_empty_atomic_ledger_port()

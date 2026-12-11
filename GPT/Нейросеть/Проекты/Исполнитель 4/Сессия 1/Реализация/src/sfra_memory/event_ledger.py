@@ -37,6 +37,7 @@ from .audit_contract import (
     validate_audit_report,
 )
 from .audit_resume_cursor import (
+    AUDIT_RESUME_CURSOR_PREFIX,
     AuditResumeCursor,
     AuditResumeCursorError,
     build_audit_replay_plan,
@@ -1882,58 +1883,80 @@ def audit_event_ledger_stream(
 
     resume_position = 0
     if resume_cursor is not None:
-        cursor = _decode_event_ledger_audit_cursor(resume_cursor)
-        cursor_fields = {
-            "format",
-            "schema_version",
-            "repository",
-            "memory_commit_sha",
-            "event_head_sha256",
-            "event_root_sha256",
-            "event_count",
-            "auditor_contract",
-            "audit_profile_sha256",
-            "page_size",
-            "phase",
-            "phase_position",
-            "checkpoint_mode",
-        }
-        if set(cursor) != cursor_fields:
-            raise EventLedgerStreamAuditError("audit cursor has unknown or missing fields")
-        if (
-            cursor.get("format") != _AUDIT_CURSOR_FORMAT
-            or type(cursor.get("schema_version")) is not int
-            or cursor["schema_version"] != 1
-            or cursor.get("repository") != _AUDIT_CURSOR_REPOSITORY
-            or cursor.get("memory_commit_sha") != commit_sha
-            or cursor.get("event_head_sha256") != content_digest(head_bytes)
-            or cursor.get("event_root_sha256") != head["root_sha256"]
-            or type(cursor.get("event_count")) is not int
-            or cursor["event_count"] != event_count
-            or cursor.get("auditor_contract") != audit_profile.auditor_contract
-            or cursor.get("audit_profile_sha256") != audit_profile_sha256
-            or type(cursor.get("page_size")) is not int
-            or cursor["page_size"] != page_size
-            or cursor.get("phase") != "events"
-            or cursor.get("checkpoint_mode") != "replay"
-        ):
-            raise EventLedgerStreamAuditError(
-                "audit cursor is stale or belongs to another snapshot, profile or auditor contract"
-            )
-        resume_position = cursor.get("phase_position")
-        if (
-            type(resume_position) is not int
-            or not 1 <= resume_position < event_count
-            or resume_position % page_size != 0
-        ):
-            raise EventLedgerStreamAuditError(
-                "audit cursor phase position is invalid or not a page boundary"
-            )
-        replay_pages_required = resume_position // page_size
-        if max_work_pages is not None and max_work_pages <= replay_pages_required:
-            raise EventLedgerStreamAuditError(
-                "audit work budget cannot replay the saved prefix and verify one new page"
-            )
+        if isinstance(resume_cursor, str) and resume_cursor.startswith(AUDIT_RESUME_CURSOR_PREFIX):
+            try:
+                event_cursor = AuditResumeCursor.decode(
+                    resume_cursor,
+                    expected_profile=audit_profile,
+                    expected_snapshot=audit_snapshot,
+                    expected_event_count=event_count,
+                )
+                if event_cursor.phase != "events":
+                    raise AuditResumeCursorError(
+                        "resume_cursor only accepts the events phase; use phase_resume_cursor for terminal inventory"
+                    )
+                resume_position = event_cursor.phase_position
+            except AuditResumeCursorError as exc:
+                raise EventLedgerStreamAuditError(
+                    f"event audit resume cursor is invalid: {exc}"
+                ) from exc
+        else:
+            # Backward compatibility: accept the previous event-only cursor
+            # envelope. Any subsequent partial result is upgraded to the
+            # canonical snapshot/profile-bound AuditResumeCursor.
+            cursor = _decode_event_ledger_audit_cursor(resume_cursor)
+            cursor_fields = {
+                "format",
+                "schema_version",
+                "repository",
+                "memory_commit_sha",
+                "event_head_sha256",
+                "event_root_sha256",
+                "event_count",
+                "auditor_contract",
+                "audit_profile_sha256",
+                "page_size",
+                "phase",
+                "phase_position",
+                "checkpoint_mode",
+            }
+            if set(cursor) != cursor_fields:
+                raise EventLedgerStreamAuditError("audit cursor has unknown or missing fields")
+            if (
+                cursor.get("format") != _AUDIT_CURSOR_FORMAT
+                or type(cursor.get("schema_version")) is not int
+                or cursor["schema_version"] != 1
+                or cursor.get("repository") != _AUDIT_CURSOR_REPOSITORY
+                or cursor.get("memory_commit_sha") != commit_sha
+                or cursor.get("event_head_sha256") != content_digest(head_bytes)
+                or cursor.get("event_root_sha256") != head["root_sha256"]
+                or type(cursor.get("event_count")) is not int
+                or cursor["event_count"] != event_count
+                or cursor.get("auditor_contract") != audit_profile.auditor_contract
+                or cursor.get("audit_profile_sha256") != audit_profile_sha256
+                or type(cursor.get("page_size")) is not int
+                or cursor["page_size"] != page_size
+                or cursor.get("phase") != "events"
+                or cursor.get("checkpoint_mode") != "replay"
+            ):
+                raise EventLedgerStreamAuditError(
+                    "audit cursor is stale or belongs to another snapshot, profile or auditor contract"
+                )
+            resume_position = cursor.get("phase_position")
+            if (
+                type(resume_position) is not int
+                or not 1 <= resume_position < event_count
+                or resume_position % page_size != 0
+            ):
+                raise EventLedgerStreamAuditError(
+                    "audit cursor phase position is invalid or not a page boundary"
+                )
+            replay_pages_required = resume_position // page_size
+            if max_work_pages is not None and max_work_pages <= replay_pages_required:
+                raise EventLedgerStreamAuditError(
+                    "audit work budget cannot replay the saved prefix and verify one new page"
+                )
+
 
     lineage: FacetAssignmentLineageIndex | None = None
     lineage_head: dict[str, Any] | None = None
@@ -2832,22 +2855,13 @@ def audit_event_ledger_stream(
                 raise EventLedgerStreamAuditError(
                     "audit work budget cannot replay the emitted cursor prefix and verify a new page"
                 )
-            cursor_payload = {
-                "format": _AUDIT_CURSOR_FORMAT,
-                "schema_version": 1,
-                "repository": _AUDIT_CURSOR_REPOSITORY,
-                "memory_commit_sha": commit_sha,
-                "event_head_sha256": content_digest(head_bytes),
-                "event_root_sha256": head["root_sha256"],
-                "event_count": event_count,
-                "auditor_contract": audit_profile.auditor_contract,
-                "audit_profile_sha256": audit_profile_sha256,
-                "page_size": page_size,
-                "phase": "events",
-                "phase_position": phase_position,
-                "checkpoint_mode": "replay",
-            }
-            encoded_cursor = _encode_event_ledger_audit_cursor(cursor_payload)
+            encoded_cursor = AuditResumeCursor.create(
+                audit_profile,
+                audit_snapshot,
+                event_count=event_count,
+                phase="events",
+                phase_position=phase_position,
+            ).encode()
             return EventLedgerStreamAuditResult(
                 commit_sha=commit_sha,
                 root_sha256=head["root_sha256"],
