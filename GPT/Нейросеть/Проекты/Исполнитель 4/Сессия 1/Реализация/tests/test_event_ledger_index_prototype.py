@@ -4670,8 +4670,14 @@ def test_assignment_reference_inventory_rejects_network_path_only_adapter_before
     "inventory_flag",
     ["scan_orphan_event_records", "scan_orphan_taxonomy_snapshots"],
 )
-def test_network_terminal_inventory_rejects_path_only_adapter_before_reads(
+@pytest.mark.parametrize(
+    "inventory_flag",
+    ["scan_orphan_event_records", "scan_orphan_taxonomy_snapshots"],
+)
+@pytest.mark.parametrize("capability_mode", ["path_only", "entry_iterator_only"])
+def test_network_terminal_inventory_rejects_incomplete_blob_entry_capability_before_reads(
     inventory_flag: str,
+    capability_mode: str,
 ) -> None:
     if inventory_flag == "scan_orphan_event_records":
         port, _root = make_empty_atomic_ledger_port()
@@ -4682,7 +4688,6 @@ def test_network_terminal_inventory_rejects_path_only_adapter_before_reads(
     # Resolve the synthetic port's exact commit before clearing observations;
     # reading port.head itself goes through the fixture's exact-path reader.
     exact_commit = port.head
-
     iterator_calls: list[str] = []
 
     def budgeted_read_must_not_start(
@@ -4691,16 +4696,30 @@ def test_network_terminal_inventory_rejects_path_only_adapter_before_reads(
         *,
         tree_get_budget: GitTreeRequestBudget,
     ) -> bytes | None:
-        raise AssertionError("path-only network inventory must fail before bootstrap reads")
+        raise AssertionError("incomplete network blob-entry capability must fail before bootstrap reads")
 
     def iter_paths(commit_sha: str, prefix: str):
         iterator_calls.append(prefix)
         raise AssertionError("path-only network inventory must fail before iteration")
         yield  # pragma: no cover
 
+    def iter_file_entries(
+        commit_sha: str,
+        prefix: str,
+        *,
+        tree_get_budget: GitTreeRequestBudget,
+    ):
+        iterator_calls.append(prefix)
+        raise AssertionError("half-advertised blob-entry capability must fail before iteration")
+        yield  # pragma: no cover
+
     port.network_backed = True
     port.read_file_streaming_with_budget = budgeted_read_must_not_start
-    port.iter_paths = iter_paths
+    port.read_blob_entry = None
+    if capability_mode == "path_only":
+        port.iter_paths = iter_paths
+    else:
+        port.iter_file_entries = iter_file_entries
     # Fixture construction may itself read the candidate HEAD and roots.
     # Reset observations so this assertion covers only the call under test.
     port.read_calls.clear()
@@ -4708,7 +4727,7 @@ def test_network_terminal_inventory_rejects_path_only_adapter_before_reads(
 
     with pytest.raises(
         EventLedgerStreamAuditError,
-        match=r"network-backed terminal path inventories require iter_file_entries",
+        match=r"network-backed terminal path inventories require iter_file_entries\(\) and read_blob_entry\(\) together",
     ):
         audit_event_ledger_stream(
             port,
