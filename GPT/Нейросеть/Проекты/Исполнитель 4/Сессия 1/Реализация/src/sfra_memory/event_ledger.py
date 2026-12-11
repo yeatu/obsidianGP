@@ -1273,6 +1273,7 @@ def _verify_event_payload_chunks(
     commit_sha: str,
     read_file,
     payload_index: Any,
+    tree_get_budget: Any | None = None,
 ) -> int:
     """Verify versioned chunk manifests against the exact v2/v3 payload map.
 
@@ -1323,7 +1324,11 @@ def _verify_event_payload_chunks(
 
     def read_indexed_part(part) -> bytes | None:
         try:
-            location = payload_index.resolve(namespace, part.sha256)
+            location = payload_index.resolve(
+                namespace,
+                part.sha256,
+                tree_get_budget=tree_get_budget,
+            )
         except ValueError as exc:
             raise EventLedgerStreamAuditError(
                 f"payload chunk location index or descriptor is invalid: {exc}"
@@ -1664,6 +1669,30 @@ def audit_event_ledger_stream(
         payload_index,
         scan_orphan_payload_chunks=scan_orphan_payload_chunks,
     )
+
+    descriptor_tree_get_budget = None
+    if payload_index.schema_version == 3:
+        budget_factory = getattr(
+            port,
+            "new_payload_location_descriptor_tree_get_budget",
+            None,
+        )
+        if callable(budget_factory):
+            descriptor_tree_get_budget = budget_factory()
+            if descriptor_tree_get_budget is None:
+                raise EventLedgerStreamAuditError(
+                    "Git-data port returned an empty v3 descriptor tree-read budget"
+                )
+        elif (
+            callable(getattr(port, "iter_file_entries", None))
+            and callable(getattr(port, "read_blob_entry", None))
+            and callable(getattr(port, "read_file_streaming", None))
+        ):
+            # A Git tree/blob adapter must not resolve v3 descriptors through
+            # repeated unbudgeted exact-path walks.
+            raise EventLedgerStreamAuditError(
+                "v3 payload audit requires a shared descriptor tree-read budget capability"
+            )
 
     # Keep both the event-index trees and the version-aware fourth-root cache
     # bounded. For v2 they share the same tree; for v3 the payload map is a
@@ -2382,6 +2411,7 @@ def audit_event_ledger_stream(
                     commit_sha=commit_sha,
                     read_file=read_exact_file,
                     payload_index=payload_index,
+                    tree_get_budget=descriptor_tree_get_budget,
                 )
 
                 if record_kind == "computation_artifact":
@@ -3118,7 +3148,11 @@ def audit_event_ledger_stream(
                         # descriptor binds this namespace, digest, path and scheme.
                         # resolve() validates descriptor bytes/hash/key at commit_sha.
                         try:
-                            location = payload_index.resolve(namespace, digest)
+                            location = payload_index.resolve(
+                                namespace,
+                                digest,
+                                tree_get_budget=descriptor_tree_get_budget,
+                            )
                         except ValueError as exc:
                             raise EventLedgerStreamAuditError(
                                 f"payload chunk location descriptor is invalid: {exc}"
