@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import math
 import re
 import random
 import sqlite3
@@ -704,10 +705,13 @@ class GatewayService:
             raise ValueError("max_upstream_attempts must be between 1 and 3")
         if backoff_base_seconds <= 0 or backoff_cap_seconds < backoff_base_seconds:
             raise ValueError("Invalid transient retry backoff bounds")
-        if owner_total_timeout <= 0 or owner_total_timeout > lease_ttl:
-            raise ValueError(
-                "owner_total_timeout must be positive and no longer than lease_ttl"
-            )
+        if (
+            isinstance(owner_total_timeout, bool)
+            or not isinstance(owner_total_timeout, (int, float))
+            or not math.isfinite(owner_total_timeout)
+            or owner_total_timeout <= 0
+        ):
+            raise ValueError("owner_total_timeout must be a finite positive number")
         if secondary_backoff_base_seconds < 60:
             raise ValueError("Secondary backoff base must be at least 60 seconds")
         if secondary_backoff_cap_seconds < secondary_backoff_base_seconds:
