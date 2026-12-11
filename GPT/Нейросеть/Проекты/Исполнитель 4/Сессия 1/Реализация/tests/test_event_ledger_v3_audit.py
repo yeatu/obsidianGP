@@ -54,6 +54,16 @@ class ExactCommitPort:
     def read_file(self, commit_sha: str, path: str) -> bytes | None:
         return self.read_file_streaming(commit_sha, path)
 
+    def read_file_streaming_with_budget(
+        self,
+        commit_sha: str,
+        path: str,
+        *,
+        tree_get_budget,
+    ) -> bytes | None:
+        tree_get_budget.consume()
+        return self.read_file_streaming(commit_sha, path)
+
 
 def _chunked_payload_fixture(
     *,
@@ -427,20 +437,53 @@ def test_auditor_verifies_v3_artifact_namespace_and_payload_bytes() -> None:
     root_path = event_ledger_root_path(content_digest(root_bytes))
     port.files[root_path] = root_bytes
 
-    pair, payload_index = _open_event_ledger_audit_indexes(port, COMMIT, root_bytes)
+    from sfra_memory.github_gitdata import GitTreeRequestBudget
+
+    invocation_budget = GitTreeRequestBudget(
+        4096,
+        purpose="synthetic v3 invocation",
+    )
+    artifact_path_budget = invocation_budget.child(
+        262,
+        purpose="artifacts event manifest/descriptor exact-path reads",
+    )
+    pair, payload_index = _open_event_ledger_audit_indexes(
+        port,
+        COMMIT,
+        root_bytes,
+        tree_get_budget=invocation_budget,
+    )
+    exact_reads: list[tuple[str, object]] = []
+
+    def read_artifact_file(commit_sha: str, path: str) -> bytes | None:
+        exact_reads.append((path, artifact_path_budget))
+        return port.read_file_streaming_with_budget(
+            commit_sha,
+            path,
+            tree_get_budget=artifact_path_budget,
+        )
+
     verified = _verify_event_payload_chunks(
         {"payload": manifest},
         record_kind="computation_artifact",
         commit_sha=COMMIT,
-        read_file=port.read_file_streaming,
+        read_file=read_artifact_file,
         payload_index=payload_index,
+        namespace_tree_get_budgets={"artifacts": artifact_path_budget},
     )
 
     assert pair.event_count == 1
     assert payload_index.schema_version == 3
     assert verified == len(parts)
     assert b"".join(port.files[part.path] for part in parts) == payload
-    assert all((COMMIT, part.path) in port.calls for part in parts)
+    assert {path for path, _budget in exact_reads} == (
+        {part.path for part in parts}
+        | set(descriptor_bytes)
+    )
+    assert all(budget is artifact_path_budget for _path, budget in exact_reads)
+    assert artifact_path_budget.used == len(exact_reads) == len(parts) * 2
+    assert artifact_path_budget.parent is invocation_budget
+    assert invocation_budget.used == artifact_path_budget.used
 
 def test_public_auditor_replays_v3_chunked_interaction_through_exact_location_map():
     from sfra_memory.event_ledger import audit_event_ledger_stream
@@ -502,6 +545,7 @@ def test_public_v3_audit_charges_head_and_root_bootstrap_reads_to_one_shared_bud
     port, _record, chunks, result = _append_public_v3_chunked_interaction()
     observed: list[tuple[int, str]] = []
     budget_objects = []
+    budget_paths: list[tuple[object, str]] = []
     original_read = port.read_file_streaming_with_budget
 
     class TrackingBudgetPort:
@@ -536,6 +580,7 @@ def test_public_v3_audit_charges_head_and_root_bootstrap_reads_to_one_shared_bud
         ):
             observed.append((id(tree_get_budget), "inventory:" + prefix))
             budget_objects.append(tree_get_budget)
+            budget_paths.append((tree_get_budget, "inventory:" + prefix))
             # The in-memory adapter models one directory Tree GET per prefix.
             tree_get_budget.consume()
             yield from port.iter_file_entries(
@@ -577,6 +622,28 @@ def test_public_v3_audit_charges_head_and_root_bootstrap_reads_to_one_shared_bud
     ]
     assert len(inventory_walks) == 3
     assert counters["tree_get_attempts"] > len(inventory_walks)
+    parent_budget = next(
+        budget
+        for budget, path in budget_paths
+        if path == EVENT_LEDGER_HEAD_PATH
+    )
+    interaction_path_reads = [
+        (budget, path)
+        for budget, path in budget_paths
+        if "/payload-chunk-locations/sha256/" in path
+        or path.startswith("memory/v1/interactions/chunks/")
+    ]
+    assert interaction_path_reads
+    interaction_budget = interaction_path_reads[0][0]
+    assert interaction_budget is not parent_budget
+    assert interaction_budget.parent is parent_budget
+    assert interaction_budget.limit == 262
+    assert all(budget is interaction_budget for budget, _path in interaction_path_reads)
+    assert all(
+        budget is parent_budget
+        for budget, path in budget_paths
+        if path.startswith("inventory:")
+    )
 
 
 @pytest.mark.parametrize(
