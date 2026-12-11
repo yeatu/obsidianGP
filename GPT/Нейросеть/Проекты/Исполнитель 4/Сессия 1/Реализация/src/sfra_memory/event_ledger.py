@@ -1882,24 +1882,12 @@ def audit_event_ledger_stream(
         inventory_items_scanned += 1
 
     resume_position = 0
+    canonical_event_cursor_token: str | None = None
     if resume_cursor is not None:
         if isinstance(resume_cursor, str) and resume_cursor.startswith(AUDIT_RESUME_CURSOR_PREFIX):
-            try:
-                event_cursor = AuditResumeCursor.decode(
-                    resume_cursor,
-                    expected_profile=audit_profile,
-                    expected_snapshot=audit_snapshot,
-                    expected_event_count=event_count,
-                )
-                if event_cursor.phase != "events":
-                    raise AuditResumeCursorError(
-                        "resume_cursor only accepts the events phase; use phase_resume_cursor for terminal inventory"
-                    )
-                resume_position = event_cursor.phase_position
-            except AuditResumeCursorError as exc:
-                raise EventLedgerStreamAuditError(
-                    f"event audit resume cursor is invalid: {exc}"
-                ) from exc
+            # Snapshot metadata is pinned below, after lineage/catalogue roots
+            # have been read. Delay decoding until that exact binding exists.
+            canonical_event_cursor_token = resume_cursor
         else:
             # Backward compatibility: accept the previous event-only cursor
             # envelope. Any subsequent partial result is upgraded to the
@@ -2108,6 +2096,37 @@ def audit_event_ledger_stream(
         raise EventLedgerStreamAuditError(
             f"event-ledger audit snapshot/profile binding failed: {exc}"
         ) from exc
+
+    if canonical_event_cursor_token is not None:
+        try:
+            event_cursor = AuditResumeCursor.decode(
+                canonical_event_cursor_token,
+                expected_profile=audit_profile,
+                expected_snapshot=audit_snapshot,
+                expected_event_count=event_count,
+            )
+            if event_cursor.phase != "events":
+                raise AuditResumeCursorError(
+                    "resume_cursor only accepts the events phase; use phase_resume_cursor for terminal inventory"
+                )
+            resume_position = event_cursor.phase_position
+        except AuditResumeCursorError as exc:
+            raise EventLedgerStreamAuditError(
+                f"event audit resume cursor is invalid: {exc}"
+            ) from exc
+        if (
+            type(resume_position) is not int
+            or not 1 <= resume_position < event_count
+            or resume_position % page_size != 0
+        ):
+            raise EventLedgerStreamAuditError(
+                "audit cursor phase position is invalid or not a page boundary"
+            )
+        replay_pages_required = resume_position // page_size
+        if max_work_pages is not None and max_work_pages <= replay_pages_required:
+            raise EventLedgerStreamAuditError(
+                "audit work budget cannot replay the saved prefix and verify one new page"
+            )
 
     def build_report(
         completed_phases: Sequence[str],

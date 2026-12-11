@@ -3336,13 +3336,19 @@ def test_streaming_event_audit_forged_later_cursor_position_cannot_skip_prefix()
     )
     assert partial.next_cursor is not None
 
-    cursor_prefix = "sfra.memory.audit-cursor.v1:"
-    encoded = partial.next_cursor.removeprefix(cursor_prefix)
-    raw = base64.urlsafe_b64decode(encoded + ("=" * ((4 - len(encoded) % 4) % 4)))
-    cursor = json.loads(raw.decode("utf-8"))
-    cursor["phase_position"] = 4
-    forged_but_canonical = cursor_prefix + base64.urlsafe_b64encode(
-        canonical_json_bytes(cursor)
+    profile = AuditProfile.for_event_ledger_stream(page_size=1, max_pages=1)
+    assert partial.audit_report is not None
+    snapshot = AuditSnapshot(**partial.audit_report["snapshot"])
+    cursor = AuditResumeCursor.decode(
+        partial.next_cursor,
+        expected_profile=profile,
+        expected_snapshot=snapshot,
+        expected_event_count=5,
+    )
+    forged_payload = cursor.to_payload()
+    forged_payload["phase_position"] = 4
+    forged_but_canonical = AUDIT_RESUME_CURSOR_PREFIX + base64.urlsafe_b64encode(
+        canonical_json_bytes(forged_payload)
     ).decode("ascii").rstrip("=")
 
     resumed = audit_event_ledger_stream(
@@ -3417,11 +3423,16 @@ def test_streaming_event_audit_cursor_uses_the_canonical_audit_profile(scan_opti
 
     assert partial.complete is False
     assert partial.next_cursor is not None
-    encoded = partial.next_cursor.removeprefix("sfra.memory.audit-cursor.v1:")
-    raw = base64.urlsafe_b64decode(encoded + ("=" * ((4 - len(encoded) % 4) % 4)))
-    cursor = json.loads(raw.decode("utf-8"))
-    assert cursor["audit_profile_sha256"] == profile.sha256
-    assert cursor["auditor_contract"] == profile.auditor_contract
+    assert partial.audit_report is not None
+    snapshot = AuditSnapshot(**partial.audit_report["snapshot"])
+    cursor = AuditResumeCursor.decode(
+        partial.next_cursor,
+        expected_profile=profile,
+        expected_snapshot=snapshot,
+        expected_event_count=3,
+    )
+    assert cursor.audit_profile_sha256 == profile.sha256
+    assert cursor.auditor_contract == profile.auditor_contract
     assert "catalogue_objects" in profile.required_phases if scan_options.get("scan_catalogue_objects") else "catalogue_objects" not in profile.required_phases
 
 
