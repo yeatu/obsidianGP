@@ -1557,11 +1557,12 @@ def audit_event_ledger_stream(
     position and exact snapshot/profile bindings. Every resume replays the
     prefix from sequence zero; cursor contents never authorize skipping earlier events.
     Terminal continuation supports exactly one of orphan_event_records,
-    orphan_payload_chunks, orphan_taxonomy_snapshots or orphan_assignment_references
-    per invocation. Payload cursors span the v3 descriptor directory followed by
-    interactions and artifacts chunk directories; every invocation rebuilds the
-    v3 SQLite reconciliation and replays the complete saved physical prefix.
-    Catalogue-object inventory remains all-or-fail.
+    orphan_payload_chunks, orphan_taxonomy_snapshots, orphan_assignment_references
+    or catalogue_objects per invocation. Payload cursors span the v3 descriptor
+    directory followed by interactions and artifacts chunk directories; every
+    invocation rebuilds the v3 SQLite reconciliation and replays the complete
+    saved physical prefix. Catalogue-object cursors rebuild the four family
+    membership indexes in temporary SQLite and replay the exact object prefix.
 
     For v2 orphan scans, the port may expose paired exact-commit
     iter_file_entries(commit_sha, prefix) and read_blob_entry(entry), or the
