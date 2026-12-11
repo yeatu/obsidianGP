@@ -1683,10 +1683,11 @@ def audit_event_ledger_stream(
         commit_sha,
         root_bytes,
     )
-    # Five v3 payload path walks each have their own 262-attempt ceiling:
-    # descriptor objects, interaction manifest parts, artifact manifest parts,
-    # and the two physical chunk namespace inventories. Child budgets charge
-    # one aggregate ceiling as well, so no walk can borrow another's allowance.
+    # Five existing v3 payload path walks each have a 262-attempt ceiling:
+    # descriptor-object exact reads, two manifest namespaces and two physical
+    # chunk namespace inventories. The descriptor-object directory enumeration
+    # is one additional 263-attempt walk because it has one extra ancestor.
+    # Child budgets charge one aggregate ceiling as well.
     payload_path_tree_budget = (
         _TreeGetBudget(
             MAX_V3_PAYLOAD_PATH_TREE_GETS,
@@ -1695,17 +1696,24 @@ def audit_event_ledger_stream(
         if payload_index.schema_version == 3
         else None
     )
-    def make_payload_child_budget(purpose: str) -> _TreeGetBudget | None:
+    def make_payload_child_budget(
+        purpose: str,
+        limit: int = MAX_PAYLOAD_CHUNK_NAMESPACE_TREE_GETS,
+    ) -> _TreeGetBudget | None:
         if payload_path_tree_budget is None:
             return None
         return _TreeGetBudget(
-            MAX_PAYLOAD_CHUNK_NAMESPACE_TREE_GETS,
+            limit,
             purpose=purpose,
             parent=payload_path_tree_budget,
         )
 
     descriptor_object_tree_budget = make_payload_child_budget(
         "v3 payload location descriptor reads"
+    )
+    descriptor_inventory_tree_budget = make_payload_child_budget(
+        "v3 payload location descriptor directory inventory",
+        MAX_PAYLOAD_LOCATION_DESCRIPTOR_TREE_GETS,
     )
     interaction_manifest_tree_budget = make_payload_child_budget(
         "v3 interaction manifest-part path reads"
