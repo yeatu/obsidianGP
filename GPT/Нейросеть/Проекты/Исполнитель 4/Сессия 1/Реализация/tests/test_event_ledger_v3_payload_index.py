@@ -136,6 +136,17 @@ def test_v2_missing_key_returns_none_without_inventing_a_location() -> None:
     assert index.resolve(indexed_namespace, other_digest) is None
 
 
+
+
+def test_root_parser_normalizes_excessive_json_nesting() -> None:
+    namespace = "interactions"
+    digest = "sha256:" + "5" * 64
+    port, root_bytes = make_v2_snapshot(namespace, digest)
+    nested = b'{"deep":' + b'[' * 1200 + b'0' + b']' * 1200 + b',' + root_bytes[1:]
+
+    with pytest.raises(EventLedgerPayloadIndexError, match="payload-chunk root cannot be opened"):
+        EventLedgerPayloadChunkIndex.from_root_descriptor(port, COMMIT_SHA, nested)
+
 def test_v2_root_with_injected_location_value_marker_fails_closed() -> None:
     namespace = "interactions"
     digest = "sha256:" + "a" * 64
