@@ -2290,6 +2290,17 @@ def audit_event_ledger_stream(
                 raise EventLedgerStreamAuditError(
                     "audit work budget ended before it could advance beyond the replayed prefix"
                 )
+            proposed_phase_position = expected_sequence - 1
+            proposed_replay_pages_required = proposed_phase_position // page_size
+            if (
+                audit_profile.max_event_work_pages_per_invocation is not None
+                and audit_profile.max_event_work_pages_per_invocation
+                <= proposed_replay_pages_required
+            ):
+                raise EventLedgerStreamAuditError(
+                    "audit work budget cannot issue a cursor that cannot replay the prefix "
+                    "and verify one new page"
+                )
             cursor_payload = {
                 "format": _AUDIT_CURSOR_FORMAT,
                 "schema_version": 1,
