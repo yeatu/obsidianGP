@@ -191,9 +191,9 @@ GITHUB_TOKEN=... python -m sfra_memory.cli audit-historical-index \
   --commit-sha <full-40-character-commit-sha>
 ```
 
-The command requires an explicit commit SHA and is read-only. It validates each retained root and recursively verifies its referenced nodes, then reconciles the union of reachable node identities with the physical node files to detect missing, corrupt and orphan nodes. Temporary SQLite tables keep repository-wide reachability bookkeeping off the Python heap; exact Git blob entries are used when the adapter supports them. Resource ceilings are enforced by the audit implementation.
+The command requires an explicit commit SHA and is read-only. It validates retained EventLedger v2 and v3 roots (including the v3 location-reference fourth root), catalogue roots and facet-lineage roots, then recursively verifies their referenced B+ nodes and reconciles the union of reachable node identities with physical node files to detect missing, corrupt and orphan nodes. Temporary SQLite tables keep repository-wide reachability bookkeeping off the Python heap; exact Git blob entries are used when the adapter supports them. Resource ceilings are enforced by the audit implementation.
 
-“Retained” has a precise snapshot-local meaning: every canonical root descriptor physically present in the audited commit under the recognized root namespaces is treated as a retained root. This check does not claim to authenticate or enumerate the full Git commit ancestry. It does not read the live `sfra-memory` branch head unless that exact SHA is explicitly supplied.
+“Retained” has a precise snapshot-local meaning: every canonical root descriptor physically present in the audited commit under the recognized root namespaces is treated as a retained root. The tool accepts an explicit SHA but does not prove its ancestry. The caller must supply a commit from the approved candidate/main history; do not supply a commit from the authoritative live `sfra-memory` branch unless the owner explicitly authorizes that read.
 
 ## Run tests
 
