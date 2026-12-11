@@ -1,4 +1,5 @@
 import asyncio
+import math
 import sqlite3
 import tempfile
 import time
@@ -347,6 +348,67 @@ class GatewayTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertAlmostEqual(first - now, 60.0, delta=0.1)
         self.assertAlmostEqual(second - now, 120.0, delta=0.1)
+
+    async def test_nonfinite_retry_after_headers_use_finite_fallback(self):
+        self.service.random_source = lambda: 0.5
+        for resource in ("core", "*"):
+            for invalid in ("NaN", "Infinity", "-Infinity"):
+                with self.subTest(resource=resource, retry_after=invalid):
+                    now = time.time()
+                    retry_at = await self.service._retry_at(
+                        {"Retry-After": invalid},
+                        now,
+                        self.service.credential_scope,
+                        resource,
+                    )
+                    self.assertTrue(math.isfinite(retry_at))
+                    self.assertGreater(retry_at, now)
+                    self.store.open_circuit(
+                        self.service.credential_scope,
+                        resource,
+                        retry_at,
+                        now=now,
+                    )
+                    persisted = self.store.get_circuit_retry_at(
+                        self.service.credential_scope,
+                        resource,
+                        now,
+                    )
+                    self.assertIsNotNone(persisted)
+                    self.assertTrue(math.isfinite(persisted))
+                    self.assertEqual(GatewayThrottled(persisted).retry_at, persisted)
+
+    async def test_nonfinite_rate_limit_reset_headers_use_finite_fallback(self):
+        self.service.random_source = lambda: 0.5
+        for resource in ("core", "*"):
+            for invalid in ("NaN", "Infinity", "-Infinity"):
+                with self.subTest(resource=resource, reset=invalid):
+                    now = time.time()
+                    retry_at = await self.service._retry_at(
+                        {
+                            "X-RateLimit-Remaining": "0",
+                            "X-RateLimit-Reset": invalid,
+                        },
+                        now,
+                        self.service.credential_scope,
+                        resource,
+                    )
+                    self.assertTrue(math.isfinite(retry_at))
+                    self.assertGreater(retry_at, now)
+                    self.store.open_circuit(
+                        self.service.credential_scope,
+                        resource,
+                        retry_at,
+                        now=now,
+                    )
+                    persisted = self.store.get_circuit_retry_at(
+                        self.service.credential_scope,
+                        resource,
+                        now,
+                    )
+                    self.assertIsNotNone(persisted)
+                    self.assertTrue(math.isfinite(persisted))
+                    self.assertEqual(GatewayThrottled(persisted).retry_at, persisted)
 
     async def test_pull_request_head_sha_is_derived_from_upstream_and_cached(self):
         expected_sha = "f" * 40
