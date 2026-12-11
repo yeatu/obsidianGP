@@ -186,8 +186,14 @@ def _descriptor_sha_from_path(path: object) -> tuple[str, int]:
     return descriptor_sha, int(shard_hex, 16)
 
 
-def _iter_descriptor_entries(port: Any, commit_sha: str):
+def _iter_descriptor_entries(
+    port: Any,
+    commit_sha: str,
+    *,
+    tree_get_budget: Any | None,
+):
     iterator = getattr(port, "iter_file_entries", None)
+    budgeted_iterator = getattr(port, "iter_file_entries_with_budget", None)
     reader = getattr(port, "read_blob_entry", None)
     has_iterator = callable(iterator)
     has_reader = callable(reader)
@@ -196,11 +202,30 @@ def _iter_descriptor_entries(port: Any, commit_sha: str):
             "descriptor audit adapter exposes an incomplete blob-entry streaming interface"
         )
     if has_iterator:
-        # GitHubGitDataPort's context budget is shared with the B+ node reader
-        # while the map references and descriptor directory are both streamed.
+        if tree_get_budget is not None and callable(budgeted_iterator):
+            yield from budgeted_iterator(
+                commit_sha,
+                PAYLOAD_CHUNK_LOCATION_OBJECT_PATH_PREFIX,
+                tree_get_budget=tree_get_budget,
+            )
+            return
+        if tree_get_budget is not None and (
+            getattr(port, "supports_tree_get_budget", False)
+            or hasattr(port, "_repo_api")
+        ):
+            raise PayloadLocationObjectAuditError(
+                "network descriptor inventory adapter cannot enforce its shared Tree GET budget"
+            )
         yield from iterator(commit_sha, PAYLOAD_CHUNK_LOCATION_OBJECT_PATH_PREFIX)
         return
 
+    if tree_get_budget is not None and (
+        getattr(port, "supports_tree_get_budget", False)
+        or hasattr(port, "_repo_api")
+    ):
+        raise PayloadLocationObjectAuditError(
+            "network descriptor inventory requires budget-aware file-entry iteration"
+        )
     paths = getattr(port, "iter_paths", None)
     if not callable(paths):
         raise PayloadLocationObjectAuditError(
@@ -218,6 +243,7 @@ def audit_payload_location_descriptor_objects(
     *,
     consume_inventory_item: Callable[[str], None] | None = None,
     max_map_references: int = MAX_AUDIT_ITEMS_PER_INVOCATION,
+    tree_get_budget: Any | None = None,
 ) -> PayloadLocationDescriptorInventory:
     """Reconcile every referenced v3 location descriptor with its physical object file.
 
@@ -239,27 +265,13 @@ def audit_payload_location_descriptor_objects(
             "descriptor inventory requires a v3 payload index pinned to the audited commit"
         )
 
-    budget_factory = getattr(port, "new_tree_get_budget", None)
-    budget_context_factory = getattr(port, "use_tree_get_budget", None)
-    has_budget_factory = callable(budget_factory)
-    has_budget_context = callable(budget_context_factory)
-    if has_budget_factory != has_budget_context:
+    if (
+        (getattr(port, "supports_tree_get_budget", False) or hasattr(port, "_repo_api"))
+        and tree_get_budget is None
+    ):
         raise PayloadLocationObjectAuditError(
-            "descriptor audit adapter exposes an incomplete shared Tree GET budget capability"
+            "network descriptor audit requires an explicit shared Tree GET budget"
         )
-    if has_budget_factory:
-        try:
-            tree_budget = budget_factory(
-                scope="v3 payload map references and descriptor directory inventory",
-                limit=MAX_PAYLOAD_LOCATION_DESCRIPTOR_TREE_GETS,
-            )
-            tree_budget_context = budget_context_factory(tree_budget)
-        except Exception as exc:
-            raise PayloadLocationObjectAuditError(
-                f"descriptor audit Tree GET budget cannot be created: {exc}"
-            ) from exc
-    else:
-        tree_budget_context = nullcontext()
 
     if (
         type(max_map_references) is not int
@@ -310,9 +322,11 @@ def audit_payload_location_descriptor_objects(
         )
 
     try:
-        with tree_budget_context:
-            reference_count = 0
-            for map_key, descriptor_sha in payload_index.iter_location_references():
+        # The B+ reference stream is separately bounded by max_map_references
+        # and its node-cache clearing contract. Descriptor-directory Tree GETs
+        # use the caller-owned 262-request budget below.
+        reference_count = 0
+        for map_key, descriptor_sha in payload_index.iter_location_references():
                 if (
                     not isinstance(map_key, str)
                     or not SHA256_REF_RE.fullmatch(map_key)
@@ -348,7 +362,11 @@ def audit_payload_location_descriptor_objects(
             if not callable(exact_reader):
                 exact_reader = getattr(port, "read_file", None)
 
-            for item in _iter_descriptor_entries(port, commit_sha):
+            for item in _iter_descriptor_entries(
+                port,
+                commit_sha,
+                tree_get_budget=tree_get_budget,
+            ):
                 file_count += 1
                 if consume_inventory_item is not None:
                     consume_inventory_item("payload location descriptors")
@@ -399,7 +417,22 @@ def audit_payload_location_descriptor_objects(
                         raise PayloadLocationObjectAuditError(
                             "descriptor audit adapter has no exact-commit blob reader"
                         )
-                    raw = exact_reader(commit_sha, path)
+                    budgeted_reader = getattr(port, "read_file_streaming_with_budget", None)
+                    if tree_get_budget is not None and callable(budgeted_reader):
+                        raw = budgeted_reader(
+                            commit_sha,
+                            path,
+                            tree_get_budget=tree_get_budget,
+                        )
+                    elif tree_get_budget is not None and (
+                        getattr(port, "supports_tree_get_budget", False)
+                        or hasattr(port, "_repo_api")
+                    ):
+                        raise PayloadLocationObjectAuditError(
+                            "network descriptor blob reader cannot enforce its Tree GET budget"
+                        )
+                    else:
+                        raw = exact_reader(commit_sha, path)
                 if (
                     not isinstance(raw, bytes)
                     or not raw
