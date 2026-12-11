@@ -470,6 +470,41 @@ def make_empty_atomic_ledger_port():
     root_sha = content_digest(root_bytes)
     root_path = event_ledger_root_path(root_sha)
     files = pair.pending_updates()
+    schema_base = {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "additionalProperties": True,
+    }
+    files["memory/v1/schemas/knowledge-record.schema.json"] = canonical_json_bytes({
+        **schema_base,
+        "required": ["format", "schema_version", "record_id"],
+        "properties": {
+            "format": {"const": "sfra.knowledge-record.v1"},
+            "schema_version": {"const": 1},
+            "record_id": {"type": "string", "minLength": 1},
+        },
+    })
+    files["memory/v1/schemas/interaction-record.schema.json"] = canonical_json_bytes({
+        **schema_base,
+        "required": ["format", "schema_version", "interaction_id", "record_key", "entries", "value"],
+        "properties": {
+            "format": {"const": "sfra.interaction-record.v1"},
+            "schema_version": {"const": 1},
+            "interaction_id": {"type": "string", "minLength": 1},
+            "record_key": {"type": "string", "minLength": 1},
+            "entries": {"type": "array"},
+            "value": {"type": "string"},
+        },
+    })
+    files["memory/v1/schemas/computation-artifact.schema.json"] = canonical_json_bytes({
+        **schema_base,
+        "required": ["format", "schema_version", "artifact_id"],
+        "properties": {
+            "format": {"const": "sfra.computation-artifact.v1"},
+            "schema_version": {"const": 1},
+            "artifact_id": {"type": "string", "minLength": 1},
+        },
+    })
     files[EVENT_LEDGER_HEAD_PATH] = canonical_json_bytes(
         {
             "format": "sfra.memory.event-ledger-head.v2",
@@ -787,6 +822,46 @@ def test_streaming_event_ledger_auditor_reads_exact_commit_in_bounded_pages() ->
         if path.startswith(EVENT_LEDGER_NODE_PATH_PREFIX)
     ]
     assert len(ordered_paths) >= result.page_count
+
+
+def test_streaming_event_audit_enforces_exact_commit_interaction_schema() -> None:
+    port, _root = make_empty_atomic_ledger_port()
+    payload = json.loads(event_payload(1))
+    del payload["record_key"]
+    payload_bytes = canonical_json_bytes(payload)
+    event_bytes = event_record(
+        synthetic_id(1),
+        1,
+        content_digest(payload_bytes),
+        None,
+    )
+    pair = load_pair_from_atomic_port(port)
+    plan = prepare_event_ledger_commit(
+        pair,
+        expected_head_sha=port.head,
+        event_bytes=event_bytes,
+        payload_object_bytes=payload_bytes,
+    )
+    assert plan is not None
+    exact_head = port.commit_files(
+        plan.updates,
+        expected_head=plan.expected_head_sha,
+        message=plan.message,
+        branch=MEMORY_BRANCH,
+    )
+
+    with pytest.raises(EventLedgerStreamAuditError, match="interaction_record failed its exact-commit versioned schema"):
+        audit_event_ledger_stream(port, exact_head, page_size=1)
+
+
+def test_streaming_event_audit_requires_exact_commit_record_schema() -> None:
+    port, _root = make_empty_atomic_ledger_port()
+    _commit, _event_bytes = append_synthetic_event(port, 1)
+    exact_head = port.head
+    del port.snapshots[exact_head]["memory/v1/schemas/interaction-record.schema.json"]
+
+    with pytest.raises(EventLedgerStreamAuditError, match="interaction_record schema is missing"):
+        audit_event_ledger_stream(port, exact_head, page_size=1)
 
 
 def test_streaming_event_ledger_auditor_rejects_missing_corrupt_event_and_payload() -> None:
