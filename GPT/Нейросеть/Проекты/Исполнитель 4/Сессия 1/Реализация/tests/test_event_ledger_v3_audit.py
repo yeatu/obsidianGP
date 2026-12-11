@@ -482,6 +482,12 @@ def test_auditor_verifies_v3_artifact_namespace_and_payload_bytes() -> None:
         | set(descriptor_bytes)
     )
     assert all(budget is artifact_path_budget for _path, budget in exact_reads)
+    expected_exact_paths = {part.path for part in parts} | set(descriptor_bytes)
+    # The budget-aware fake delegates to read_file_streaming(), so both
+    # descriptor and chunk paths must remain observable at the exact commit.
+    assert {
+        path for commit_sha, path in port.calls if commit_sha == COMMIT
+    } >= expected_exact_paths
     assert artifact_path_budget.used == len(exact_reads) == len(parts) * 2
     assert artifact_path_budget.parent is invocation_budget
     assert invocation_budget.used == parent_used_before_payload + artifact_path_budget.used
