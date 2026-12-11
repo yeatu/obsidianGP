@@ -1,5 +1,6 @@
 import json
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -8,6 +9,7 @@ from github_gateway.gateway import (
     GatewayTimeout,
     GatewayService,
     GatewayUpstreamError,
+    LeaseLost,
     HttpResponse,
     MAX_CACHE_BODY_BYTES,
     SQLiteStore,
@@ -395,6 +397,111 @@ class GitHubApiTransportTests(unittest.IsolatedAsyncioTestCase):
         self.make_transport()
         self.assertEqual(self.transport.credential_scope, "github-app-installation-42")
         self.assertNotEqual(self.transport.credential_scope, self.provider.token)
+
+    async def test_cancelled_first_owner_cannot_send_get_after_second_owner_takes_lease(self):
+        class BlockingFirstTokenProvider:
+            def __init__(self):
+                self.lock = threading.Lock()
+                self.calls = 0
+                self.started = threading.Event()
+                self.release = threading.Event()
+                self.first_returned = threading.Event()
+
+            def get_token(self):
+                with self.lock:
+                    self.calls += 1
+                    call_number = self.calls
+                if call_number == 1:
+                    self.started.set()
+                    self.release.wait(2.0)
+                    self.first_returned.set()
+                    return "first-synthetic-token"
+                return "second-synthetic-token"
+
+        provider = BlockingFirstTokenProvider()
+        factory = FakeConnectionFactory([
+            FakeResponse(
+                body=b'{"number": 781}',
+                headers={"X-GitHub-Request-Id": "second-owner"},
+            ),
+            FakeResponse(
+                body=b'{"number": 781}',
+                headers={"X-GitHub-Request-Id": "stale-first-owner"},
+            ),
+        ])
+        transport = GitHubApiTransport(
+            token_provider=provider,
+            credential_scope="shared-test-installation",
+            allowed_repositories={"yeatu/obsidianGP"},
+            connection_factory=factory,
+        )
+
+        with tempfile.TemporaryDirectory() as directory:
+            store = SQLiteStore(Path(directory) / "gateway.sqlite3")
+            service = GatewayService(
+                store,
+                transport,
+                allowed_repositories={"yeatu/obsidianGP"},
+                lease_ttl=0.25,
+                heartbeat_interval=0.05,
+                upstream_timeout=0.15,
+                owner_total_timeout=0.20,
+                wait_timeout=0.5,
+                poll_interval=0.005,
+            )
+
+            original_renew = store.renew_lease
+            renewal_calls = 0
+
+            def lose_first_renewal(fingerprint, owner_token, now, expires_at):
+                nonlocal renewal_calls
+                renewal_calls += 1
+                if renewal_calls == 1:
+                    return False
+                return original_renew(fingerprint, owner_token, now, expires_at)
+
+            store.renew_lease = lose_first_renewal
+
+            first_owner = asyncio.create_task(
+                service.get_json(
+                    path="/repos/yeatu/obsidianGP/pulls/781",
+                    params={},
+                    principal_scope="lease-cancellation-test",
+                    resource_type="pull_request",
+                    resource_id="yeatu/obsidianGP#781",
+                )
+            )
+            self.assertTrue(
+                await asyncio.wait_for(asyncio.to_thread(provider.started.wait, 1.0), timeout=1.1)
+            )
+            with self.assertRaises(LeaseLost):
+                await asyncio.wait_for(first_owner, timeout=1.0)
+
+            second_result = await asyncio.wait_for(
+                service.get_json(
+                    path="/repos/yeatu/obsidianGP/pulls/781",
+                    params={},
+                    principal_scope="lease-cancellation-test",
+                    resource_type="pull_request",
+                    resource_id="yeatu/obsidianGP#781",
+                ),
+                timeout=1.0,
+            )
+            self.assertEqual(second_result.upstream_request_id, "second-owner")
+
+            provider.release.set()
+            self.assertTrue(
+                await asyncio.wait_for(asyncio.to_thread(provider.first_returned.wait, 1.0), timeout=1.1)
+            )
+            await asyncio.sleep(0.02)
+
+        self.assertEqual(provider.calls, 2)
+        self.assertEqual(len(factory.connections), 1)
+        self.assertEqual(factory.connections[0].request_args[0], "GET")
+        self.assertEqual(
+            factory.connections[0].request_args[2]["Authorization"],
+            "Bearer second-synthetic-token",
+        )
 
     async def test_token_acquisition_consumes_the_absolute_transport_deadline(self):
         class SlowProvider:

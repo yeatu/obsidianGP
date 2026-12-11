@@ -157,11 +157,10 @@ class GitHubApiTransport:
             )
         except asyncio.CancelledError:
             # Cancelling asyncio.to_thread does not stop its worker. Signal it and
-            # close any socket so the worker cannot proceed to a later GET phase.
+            # abort any active socket; the worker's own finally block retains the
+            # handle until it has finished and can close a late-completing connect.
             control.abort()
             raise
-        finally:
-            control.close()
 
     def _validate_target(
         self, path: str, params: Mapping[str, Any]
