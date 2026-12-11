@@ -107,8 +107,21 @@ def add_event_ledger_root(
         fanout=3,
     )
     for tree in (pair.ordered, pair.event_ids, pair.event_digests, pair.payload_chunks):
-        for digest, raw in tree.created_nodes.items():
+        # PersistentBPlusTree retains earlier path-copied nodes in its local
+        # cache. The physical snapshot stores only the graph reachable from
+        # the selected root, not those discarded intermediate roots.
+        pending = [tree.root.sha256]
+        visited: set[str] = set()
+        while pending:
+            digest = pending.pop()
+            if digest in visited:
+                continue
+            visited.add(digest)
+            raw = tree.nodes[digest]
             files[event_ledger_root_node_path(digest)] = raw
+            node = json.loads(raw.decode("utf-8"))
+            if node["leaf"] is False:
+                pending.extend(child["sha256"] for child in node["children"])
     root_sha = content_digest(root_bytes)
     root_path = event_ledger_root_path(root_sha)
     files[root_path] = root_bytes
@@ -282,7 +295,13 @@ def test_historical_audit_reaches_all_four_v3_event_ledger_roots() -> None:
     assert report.event_ledger_root_descriptor_count == 2
     assert report.node_file_count == report.reachable_node_count
     assert report.orphan_node_count == 0
-    assert dict(report.namespace_node_counts)["event_ledger"] >= 5
+    event_node_paths = {
+        path
+        for path in port.files
+        if path.startswith(EVENT_LEDGER_NODE_PATH_PREFIX)
+    }
+    assert payload_root_path in event_node_paths
+    assert dict(report.namespace_node_counts)["event_ledger"] == len(event_node_paths)
     assert {commit_sha for commit_sha, _path in port.reads} == {PINNED_COMMIT}
 
 
