@@ -399,6 +399,21 @@ def audit_event_ledger_v3_payload_locations(
                             f"{MAX_FILES_PER_PREFIX_SHARD}-file limit"
                         )
                     consume("payload location descriptors")
+                    descriptor_file_count += 1
+                    row = connection.execute(
+                        "SELECT map_key, descriptor_seen FROM payload_locations "
+                        "WHERE descriptor_sha256 = ?",
+                        (descriptor_sha,),
+                    ).fetchone()
+                    if row is None:
+                        # The content-addressed path is not referenced by the
+                        # v3 map. Count the orphan without fetching its blob.
+                        orphan_descriptor_count += 1
+                        continue
+                    if row[1] != 0:
+                        raise EventLedgerV3PayloadInventoryError(
+                            "v3 payload location descriptor is referenced or inventoried more than once"
+                        )
                     raw = _read_inventory_blob(
                         port,
                         commit_sha,
@@ -414,15 +429,6 @@ def audit_event_ledger_v3_payload_locations(
                         descriptor_sha256=descriptor_sha,
                     )
                     map_key = payload_chunk_key(namespace, chunk_sha)
-                    row = connection.execute(
-                        "SELECT map_key, descriptor_seen FROM payload_locations "
-                        "WHERE descriptor_sha256 = ?",
-                        (descriptor_sha,),
-                    ).fetchone()
-                    descriptor_file_count += 1
-                    if row is None:
-                        orphan_descriptor_count += 1
-                        continue
                     if row[0] != map_key:
                         raise EventLedgerV3PayloadInventoryError(
                             "v3 payload descriptor namespace+digest does not match its fourth-root key"
