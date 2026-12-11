@@ -1,0 +1,139 @@
+# Candidate v2 streaming-audit resume cursor contract
+
+**Status:** design-only proposal for the synthetic candidate-v2 Auditor. This document does not change the v1 memory contract, implement a resumable runtime, or authorize production activation.
+
+## Problem statement
+
+The candidate EventLedger B+ reader already exposes bounded page cursors. Its current cursor binds:
+
+- the exact memory commit SHA;
+- the exact EventLedger root descriptor digest; and
+- the next zero-based sequence ordinal.
+
+That is a useful **index pagination cursor**, but it is not yet a resumable **audit checkpoint**.
+
+`audit_event_ledger_stream()` currently begins at ordinal zero, verifies the event sequence and previous-event hash chain, validates each payload, replays taxonomy and assignment semantics, and then performs the requested orphan/membership scans. Its successful result describes the whole requested snapshot. A reader cursor alone cannot safely skip the earlier audit work.
+
+The current base64url cursor encoding is canonical and rejects malformed or cross-snapshot values. It is not authenticated: anyone who can construct a token can change its ordinal and re-encode it. Binding a cursor to an immutable commit/root prevents accidental reuse against another snapshot; it does not prove that the skipped prefix was audited.
+
+## Required invariants
+
+A resumable audit must preserve all of the following:
+
+1. **One immutable snapshot.** Every read is pinned to one full Git commit SHA, one EventLedger HEAD blob digest, and one EventLedger root digest. Never resolve a moving branch ref during a resumed run.
+2. **Contiguous coverage.** A completed audit has verified every event ordinal in `[0, event_count)`, in order, without gaps or overlap.
+3. **Hash-chain continuity.** The first event has the required null predecessor; every subsequent event links to the exact digest of the preceding verified event; the terminal digest and sequence agree with the pinned HEAD.
+4. **Semantic state continuity.** Taxonomy chronology, assignment lineage, entity/relation revision state, and any other order-dependent validation must continue from verified prior state, not from caller-supplied claims.
+5. **Phase completeness.** A result is complete only after all phases required by the selected audit profile have finished, including index reconciliation and any requested orphan scans.
+6. **Bounded resources.** Each invocation processes a bounded number of pages, retains bounded per-page state, and clears B+ node caches at page boundaries. A checkpoint must not contain an unbounded list of event IDs, digests, paths, or prior pages.
+7. **Fail closed.** A stale, malformed, unsupported, cross-profile, or unverifiable checkpoint is rejected. It must not silently restart against a newer branch head or return a partial report as a successful full audit.
+
+## Two trust modes
+
+The checkpoint needs a trust model before it can be allowed to skip already-processed pages.
+
+### Mode A: stateless replay (safe baseline)
+
+A cursor carries only a continuation position and snapshot/profile identifiers. On resume, the Auditor replays the prefix from ordinal zero up to that position, rebuilding the bounded rolling state and rechecking every earlier page before continuing.
+
+This mode is restart-safe and memory-bounded. It does **not** save the CPU or API work for the verified prefix, so it must not be marketed as an efficient checkpoint. Its value is deterministic recovery, bounded invocations, and a protocol that cannot accept unverified caller state.
+
+### Mode B: authenticated checkpoint (future optimization)
+
+A future implementation may skip replay only when the complete checkpoint is authenticated by a trust anchor that is independent of the cursor contents. Acceptable designs include:
+
+- an HMAC using a dedicated secret supplied to the audit runtime but never stored in the repository; or
+- a server-side checkpoint handle whose state is held by a trusted checkpoint service.
+
+The existing GitHub token, a public hash, base64 encoding, the EventLedger root digest, or a digest stored beside the cursor is **not** an authentication mechanism. Do not derive a signing key from GitHub credentials. Do not add a new secret or service as part of this design-only change; that requires a separate owner decision.
+
+Until Mode B has an approved trust anchor, Mode A is the only safe stateless behavior. A cursor alone must never authorize skipping the prefix.
+
+## Cursor envelope
+
+The proposed versioned envelope is:
+
+```json
+{
+  "format": "sfra.memory.audit-cursor.v1",
+  "schema_version": 1,
+  "repository": "yeatu/obsidianGP",
+  "memory_commit_sha": "<40-hex Git commit>",
+  "event_head_sha256": "sha256:<64-hex>",
+  "event_root_sha256": "sha256:<64-hex>",
+  "event_count": 123,
+  "auditor_contract": "sfra.memory.audit-profile.v1",
+  "audit_profile_sha256": "sha256:<64-hex>",
+  "page_size": 100,
+  "phase": "events",
+  "next_ordinal": 100,
+  "checkpoint_mode": "replay"
+}
+```
+
+This is an illustrative shape, not a committed JSON Schema or runtime API.
+
+The audit-profile digest must bind every option that changes the work or result, including page size, schema-validation profile, and whether event-record, payload-chunk, taxonomy-snapshot, assignment-reference, historical-node, and catalogue-object orphan scans are required. The auditor implementation/contract version must also be bound so a cursor cannot silently continue under different validation rules.
+
+The exact commit, HEAD digest, root digest and event count are re-read and compared at every invocation. A branch-head advance does not invalidate an audit pinned to an immutable commit. A different commit, HEAD, root, event count, profile, or incompatible auditor contract does.
+
+## Checkpoint state
+
+A Mode B authenticated checkpoint, if separately authorized, must carry only bounded continuation state. At minimum:
+
+- next event ordinal and verified event/page counters;
+- last verified event sequence and digest;
+- the compact state needed to continue taxonomy replay;
+- compact assignment-lineage/revision-chain state needed by later events;
+- the current audit phase and each phase's bounded scan position/counters;
+- the exact counts expected from the relevant roots and HEAD.
+
+It must not serialize complete records, transcript text, all seen identifiers, all object paths, or full B+ node caches. Any state field that cannot be bounded independently of corpus size must be replaced by a bounded index lookup or redesigned.
+
+The checkpoint is accepted only after its authentication succeeds and its snapshot/profile bindings match. The Auditor still verifies a small anchor at the prior boundary (including the preceding event digest and sequence) before continuing. Authentication proves who issued the checkpoint; the anchor detects implementation mistakes and inconsistent state.
+
+## Audit phases and completion
+
+A future resumable implementation should expose explicit phases rather than treating an event-page cursor as the whole audit:
+
+1. `events`: sequence pages, event bytes/digests, hash chain, payload objects/chunks, record schemas and order-dependent taxonomy/assignment/entity validation.
+2. `index_reconciliation`: bounded reconciliation of sequence, event-ID, event-digest, payload-chunk and companion lineage roots with the event stream.
+3. `orphan_event_records`: required when selected by the audit profile.
+4. `orphan_payload_chunks`: required when selected by the audit profile.
+5. `orphan_taxonomy_snapshots`: required when selected by the audit profile.
+6. `orphan_assignment_references` and `historical_node_reachability`: required when selected by the audit profile.
+7. `complete`: a terminal state, never a resumable partial state.
+
+An audit profile must decide which phases are mandatory for its named assurance level. Omitting an optional scan must be visible in the result; it must not be confused with a completed full-integrity profile.
+
+A partial invocation returns only progress metadata and a continuation cursor. It must not return `success=true`, a final integrity report, or a result that callers can mistake for a complete audit. The terminal result is emitted only when all required phases finish and all streamed counts reconcile with the pinned roots/HEAD.
+
+## Failure and recovery behavior
+
+- **Process stops before returning a cursor:** the caller resumes from the last cursor it actually received. The last page may be repeated; processing must be idempotent.
+- **Cursor is replayed:** replay mode repeats prior verification; authenticated mode verifies the checkpoint and boundary anchor. A cursor cannot advance shared server state by itself.
+- **Commit/root/profile mismatch:** reject with a typed stale-cursor error. Never retarget to current `sfra-memory`.
+- **Malformed or unknown cursor version:** reject; do not guess defaults or accept unknown fields.
+- **Page or tree capacity exceeded:** fail closed with the current exact snapshot and phase recorded for diagnosis; do not fall back to an unbounded path index.
+- **Failure during a phase:** do not advance its cursor until the full bounded unit has been verified. Restart that unit from its last issued boundary.
+- **Finalization interrupted:** rerun final count/root/HEAD reconciliation before returning a completed result.
+
+## Synthetic acceptance matrix
+
+- Empty ledger; one event; exact page boundary; page plus one; multiple pages; maximum accepted page size.
+- Resume at every page boundary in replay mode and prove the same terminal report as a fresh audit.
+- Tamper each envelope field, duplicate a JSON key, add an unknown field, use noncanonical JSON/base64, and use an unsupported version.
+- Reuse a cursor against another commit, HEAD, root, event count, audit profile, page size, or auditor contract.
+- Advance the moving branch head while keeping the pinned commit available; resume against the pinned commit only.
+- Forge a later ordinal and caller-supplied previous digest; prove replay mode verifies the prefix instead of trusting the supplied state.
+- For authenticated mode, reject missing, invalid, wrong-key, wrong-profile and expired signatures before using checkpoint state.
+- Interrupt before/after each phase boundary, after a page is processed but before the cursor is returned, and during final reconciliation.
+- Verify sequence continuity, previous-event hash, taxonomy chronology, assignment supersession, entity/relation revision checks, index counts, orphan scans and terminal HEAD metadata across resume boundaries.
+- Assert page buffers, semantic state, node caches, path traversal frontiers, request bodies and cursor size remain bounded independently of event count.
+- Assert that no partial invocation can produce a successful final audit report.
+
+## Recommendation and open decision
+
+Adopt the cursor envelope and phase model only after the project chooses the checkpoint trust mode. The immediate safe implementation target is Mode A replay, because it requires no new credential, service, write permission, or production state. Mode B may later reduce repeated work, but it introduces a new trust boundary and should be reviewed as a separate security-sensitive design decision.
+
+This proposal is candidate-only. It does not change the production v1 Auditor, read or write the live `sfra-memory` branch, migrate memory, access Vault/source/`ГП/`, alter taxonomy decisions, or change W1, workflows, permissions, triggers, or repository settings.
