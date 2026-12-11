@@ -349,10 +349,10 @@ class GatewayTests(unittest.IsolatedAsyncioTestCase):
         self.assertAlmostEqual(first - now, 60.0, delta=0.1)
         self.assertAlmostEqual(second - now, 120.0, delta=0.1)
 
-    async def test_nonfinite_retry_after_headers_use_finite_fallback(self):
+    async def test_unusable_retry_after_headers_use_finite_fallback(self):
         self.service.random_source = lambda: 0.5
         for resource in ("core", "*"):
-            for invalid in ("NaN", "Infinity", "-Infinity"):
+            for invalid in ("NaN", "Infinity", "-Infinity", "999999999999999999999999999999999999999999999999"):
                 with self.subTest(resource=resource, retry_after=invalid):
                     now = time.time()
                     retry_at = await self.service._retry_at(
@@ -378,10 +378,10 @@ class GatewayTests(unittest.IsolatedAsyncioTestCase):
                     self.assertTrue(math.isfinite(persisted))
                     self.assertEqual(GatewayThrottled(persisted).retry_at, persisted)
 
-    async def test_nonfinite_rate_limit_reset_headers_use_finite_fallback(self):
+    async def test_unusable_rate_limit_reset_headers_use_finite_fallback(self):
         self.service.random_source = lambda: 0.5
         for resource in ("core", "*"):
-            for invalid in ("NaN", "Infinity", "-Infinity"):
+            for invalid in ("NaN", "Infinity", "-Infinity", "999999999999999999999999999999999999999999999999"):
                 with self.subTest(resource=resource, reset=invalid):
                     now = time.time()
                     retry_at = await self.service._retry_at(
