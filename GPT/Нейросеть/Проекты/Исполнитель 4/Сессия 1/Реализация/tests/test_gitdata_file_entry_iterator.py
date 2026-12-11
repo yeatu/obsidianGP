@@ -12,6 +12,7 @@ from sfra_memory.github_gitdata import (
     GitBlobEntry,
     GitDataError,
     GitHubGitDataPort,
+    GitTreeRequestBudget,
 )
 
 
@@ -174,6 +175,134 @@ def test_file_entry_iterator_yields_exact_commit_blob_identity_and_avoids_path_r
     ]
     assert tree_reads_after_blob_fetch == tree_reads_after_inventory
     assert len(blob_reads) == 2
+
+
+def _descriptor_directory_fake():
+    fake = FakeGitHubApi()
+    tree_shas = {
+        "memory": MEMORY_TREE_SHA,
+        "v1": V1_TREE_SHA,
+        "ledger": "9" * 40,
+        "v3": "a" * 40,
+        "payload-chunk-locations": "b" * 40,
+        "sha256": "c" * 40,
+    }
+    fake.trees = {
+        ROOT_TREE_SHA: [
+            {"path": "memory", "mode": "040000", "type": "tree", "sha": tree_shas["memory"]}
+        ],
+        MEMORY_TREE_SHA: [
+            {"path": "v1", "mode": "040000", "type": "tree", "sha": tree_shas["v1"]}
+        ],
+        V1_TREE_SHA: [
+            {"path": "ledger", "mode": "040000", "type": "tree", "sha": tree_shas["ledger"]}
+        ],
+        tree_shas["ledger"]: [
+            {"path": "v3", "mode": "040000", "type": "tree", "sha": tree_shas["v3"]}
+        ],
+        tree_shas["v3"]: [
+            {
+                "path": "payload-chunk-locations",
+                "mode": "040000",
+                "type": "tree",
+                "sha": tree_shas["payload-chunk-locations"],
+            }
+        ],
+        tree_shas["payload-chunk-locations"]: [
+            {"path": "sha256", "mode": "040000", "type": "tree", "sha": tree_shas["sha256"]}
+        ],
+        tree_shas["sha256"]: [],
+    }
+    for index in range(256):
+        shard_name = f"{index:02x}"
+        shard_sha = f"{0x1000 + index:040x}"
+        fake.trees[tree_shas["sha256"]].append(
+            {"path": shard_name, "mode": "040000", "type": "tree", "sha": shard_sha}
+        )
+        fake.trees[shard_sha] = []
+    return fake
+
+
+def test_cold_v3_descriptor_directory_requires_exactly_263_tree_gets(monkeypatch):
+    fake = _descriptor_directory_fake()
+    port = make_port(monkeypatch, fake)
+    prefix = "memory/v1/ledger/v3/payload-chunk-locations/sha256/"
+    budget = GitTreeRequestBudget(263)
+
+    entries = list(
+        port.iter_file_entries(
+            COMMIT_SHA,
+            prefix,
+            tree_get_budget=budget,
+        )
+    )
+
+    tree_reads = [
+        call for call in fake.calls
+        if call[0] == "GET" and "/git/trees/" in call[1]
+    ]
+    assert entries == []
+    assert budget.used == 263
+    assert len(tree_reads) == 263
+    assert all(call[2] != "recursive=1" for call in tree_reads)
+
+
+def test_cold_v3_descriptor_directory_stops_at_a_262_tree_get_budget(monkeypatch):
+    fake = _descriptor_directory_fake()
+    port = make_port(monkeypatch, fake)
+    prefix = "memory/v1/ledger/v3/payload-chunk-locations/sha256/"
+    budget = GitTreeRequestBudget(262)
+
+    with pytest.raises(GitDataError, match="262-request non-recursive Git tree GET budget"):
+        list(
+            port.iter_file_entries(
+                COMMIT_SHA,
+                prefix,
+                tree_get_budget=budget,
+            )
+        )
+
+    tree_reads = [
+        call for call in fake.calls
+        if call[0] == "GET" and "/git/trees/" in call[1]
+    ]
+    assert budget.used == 262
+    assert len(tree_reads) == 262
+
+
+def test_descriptor_and_chunk_prefix_walks_share_the_same_budget(monkeypatch):
+    fake = _descriptor_directory_fake()
+    port = make_port(monkeypatch, fake)
+    budget = GitTreeRequestBudget(263)
+    descriptor_prefix = "memory/v1/ledger/v3/payload-chunk-locations/sha256/"
+
+    list(
+        port.iter_file_entries(
+            COMMIT_SHA,
+            descriptor_prefix,
+            tree_get_budget=budget,
+        )
+    )
+    assert budget.used == 263
+
+    # Expire the local immutable-tree cache to force a real next walk. The
+    # descriptor prefix has consumed the aggregate allowance; chunk traversal
+    # must not silently acquire a fresh per-prefix budget.
+    port._tree_entry_cache.clear()
+    with pytest.raises(GitDataError, match="263-request non-recursive Git tree GET budget"):
+        list(
+            port.iter_file_entries(
+                COMMIT_SHA,
+                PREFIX,
+                tree_get_budget=budget,
+            )
+        )
+    tree_reads = [
+        call for call in fake.calls
+        if call[0] == "GET" and "/git/trees/" in call[1]
+    ]
+    assert budget.used == 263
+    assert len(tree_reads) == 263
 
 
 def test_iter_paths_remains_a_compatible_projection_of_file_entries(monkeypatch):
