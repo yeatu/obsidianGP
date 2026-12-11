@@ -4109,3 +4109,29 @@ def test_streaming_audit_enforces_per_shard_limit_before_excess_blob_read(monkey
     assert (port.head, first_path) in port.read_calls
     assert (port.head, second_path) not in port.read_calls
 
+def test_taxonomy_inventory_completes_at_exact_phase_batch_boundary() -> None:
+    port = make_valid_candidate_taxonomy_history()
+    exact_commit = port.head
+
+    result = audit_event_ledger_stream(
+        port,
+        exact_commit,
+        page_size=1,
+        max_pages=2,
+        max_work_pages=2,
+        max_items_per_invocation=10,
+        max_phase_items_per_invocation=3,
+        scan_orphan_taxonomy_snapshots=True,
+    )
+
+    assert result.complete is True
+    assert result.next_cursor is None
+    assert result.resume_phase is None
+    assert result.verified_phase_items is None
+    assert result.taxonomy_snapshots_verified == 3
+    assert result.taxonomy_snapshot_file_count == 3
+    assert result.orphan_taxonomy_snapshot_count == 0
+    assert result.inventory_items_scanned == 3
+    assert result.audit_report is not None
+    assert result.audit_report["completion_status"] == "complete"
+
