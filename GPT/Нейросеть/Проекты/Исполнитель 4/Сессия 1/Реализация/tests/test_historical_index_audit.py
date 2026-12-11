@@ -237,6 +237,14 @@ def add_event_ledger_v3_root(files: dict[str, bytes]) -> tuple[str, dict[str, ob
         "root_sha256": root_sha,
     })
     add_lineage_root(files, root_sha, event_count=1)
+    catalogue_path = f"{MEMORY_ROOT}catalogue/current.json"
+    catalogue = json.loads(files[catalogue_path])
+    catalogue["event_head"] = {
+        "sequence": 1,
+        "event_id": event_id,
+        "event_sha256": event_sha,
+    }
+    files[catalogue_path] = canonical_json_bytes(catalogue)
     return root_sha, root
 
 
@@ -333,6 +341,9 @@ def test_historical_audit_reaches_all_four_v3_event_ledger_roots() -> None:
     assert payload_root_path in port.files
     assert root["event_count"] == 1
     assert root["payload_chunk_count"] == 1
+    catalogue = json.loads(port.files[f"{MEMORY_ROOT}catalogue/current.json"])
+    assert catalogue["event_head"]["sequence"] == 1
+    assert catalogue["event_head"]["event_id"] == "historical-v3-interaction"
 
     report = audit_historical_index_nodes(port, PINNED_COMMIT)
 
