@@ -321,3 +321,27 @@ def test_v2_entity_registry_rejects_assignment_with_wrong_logical_identity():
 
     with pytest.raises(MemoryReadError, match="canonical form or logical identity"):
         MemoryReader(port).list_entity_registry(commit_sha=COMMIT)
+
+
+def test_v2_entity_registry_paginates_knowledge_catalogue_beyond_one_page():
+    records = [
+        _entity_record(
+            f"fixture/person/page-{number:03d}",
+            f"Synthetic Person {number:03d}",
+        )
+        for number in range(130)
+    ]
+    port = _registry_port(records)
+    result = MemoryReader(port).list_entity_registry(commit_sha=COMMIT)
+
+    assert result["memory_commit_sha"] == COMMIT
+    assert result["entity_count"] == 130
+    assert result["relation_count"] == 0
+    assert len(result["entities"]) == 130
+    index_node_reads = [
+        path for commit_sha, path in port.calls
+        if commit_sha == COMMIT and path.startswith(INDEX_NODE_PATH_PREFIX)
+    ]
+    assert len(index_node_reads) >= 2
+    assert all(commit_sha == COMMIT for commit_sha, _path in port.calls)
+    assert not hasattr(port, "list_paths")
