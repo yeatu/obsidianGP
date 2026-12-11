@@ -186,11 +186,11 @@ class AuditProfile:
         if self.max_phase_items_per_invocation is not None and (
             type(self.max_phase_items_per_invocation) is not int
             or not 1 <= self.max_phase_items_per_invocation
-            <= self.max_items_per_invocation
+            < self.max_items_per_invocation
         ):
             raise AuditContractError(
                 "max_phase_items_per_invocation must be null or an integer in "
-                "[1, max_items_per_invocation]"
+                "[1, max_items_per_invocation)"
             )
 
         _require_identifier(self.auditor_contract, "auditor_contract")

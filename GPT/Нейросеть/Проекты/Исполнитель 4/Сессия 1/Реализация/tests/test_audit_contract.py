@@ -127,7 +127,25 @@ def test_event_ledger_profile_digest_binds_cursor_budgets_and_scan_options() -> 
 
 
 
-def test_phase_item_cap_must_fit_within_global_inventory_cap() -> None:
+def test_phase_item_cap_must_leave_global_replay_headroom() -> None:
+    profile = AuditProfile.for_event_ledger_stream(
+        page_size=1,
+        max_items_per_invocation=10,
+        max_phase_items_per_invocation=9,
+        scan_orphan_event_records=True,
+    )
+    assert profile.max_phase_items_per_invocation == 9
+
+    with pytest.raises(
+        AuditContractError,
+        match="max_phase_items_per_invocation",
+    ):
+        AuditProfile.for_event_ledger_stream(
+            page_size=1,
+            max_items_per_invocation=10,
+            max_phase_items_per_invocation=10,
+            scan_orphan_event_records=True,
+        )
     with pytest.raises(
         AuditContractError,
         match="max_phase_items_per_invocation",
@@ -136,6 +154,7 @@ def test_phase_item_cap_must_fit_within_global_inventory_cap() -> None:
             page_size=1,
             max_items_per_invocation=10,
             max_phase_items_per_invocation=11,
+            scan_orphan_event_records=True,
         )
     with pytest.raises(
         AuditContractError,
