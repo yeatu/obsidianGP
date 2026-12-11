@@ -3838,7 +3838,7 @@ def test_network_payload_inventory_rejects_path_only_adapter_before_reads() -> N
     ):
         audit_event_ledger_stream(
             port,
-            port.head,
+            exact_commit,
             page_size=1,
             scan_orphan_payload_chunks=True,
         )
