@@ -5,6 +5,7 @@ import http.client
 import json
 import re
 import ssl
+import threading
 import time
 from typing import Any, Callable, Mapping, Protocol
 from urllib.parse import urlencode, urlsplit
@@ -15,6 +16,51 @@ from .gateway import GatewayTimeout, GatewayUpstreamError, HttpResponse, MAX_CAC
 class TokenProvider(Protocol):
     def get_token(self) -> str:
         """Return the server-side GitHub token. Implementations must not log it."""
+
+
+class _TransportCancelled(Exception):
+    """Internal signal preventing a cancelled worker from issuing an upstream GET."""
+
+
+class _RequestControl:
+    """Thread-safe cancellation flag and active-connection abort handle."""
+
+    def __init__(self) -> None:
+        self.cancelled = threading.Event()
+        self._lock = threading.Lock()
+        self._connection: Any | None = None
+
+    def check(self) -> None:
+        if self.cancelled.is_set():
+            raise _TransportCancelled("GitHub transport request was cancelled")
+
+    def attach(self, connection: Any) -> None:
+        with self._lock:
+            self._connection = connection
+            cancelled = self.cancelled.is_set()
+        if cancelled:
+            self.close()
+            raise _TransportCancelled("GitHub transport request was cancelled")
+
+    @staticmethod
+    def _close(connection: Any | None) -> None:
+        if connection is not None:
+            try:
+                connection.close()
+            except Exception:
+                pass
+
+    def abort(self) -> None:
+        self.cancelled.set()
+        with self._lock:
+            connection = self._connection
+        self._close(connection)
+
+    def close(self) -> None:
+        with self._lock:
+            connection = self._connection
+            self._connection = None
+        self._close(connection)
 
 
 class GitHubApiTransport:
@@ -99,13 +145,23 @@ class GitHubApiTransport:
         )
         if effective_timeout <= 0:
             raise GatewayTimeout("GitHub transport received an expired request deadline")
-        return await asyncio.to_thread(
-            self._get_sync,
-            path,
-            dict(params),
-            dict(headers),
-            effective_timeout,
-        )
+        control = _RequestControl()
+        try:
+            return await asyncio.to_thread(
+                self._get_sync,
+                path,
+                dict(params),
+                dict(headers),
+                effective_timeout,
+                control,
+            )
+        except asyncio.CancelledError:
+            # Cancelling asyncio.to_thread does not stop its worker. Signal it and
+            # close any socket so the worker cannot proceed to a later GET phase.
+            control.abort()
+            raise
+        finally:
+            control.close()
 
     def _validate_target(
         self, path: str, params: Mapping[str, Any]
@@ -293,34 +349,45 @@ class GitHubApiTransport:
         params: Mapping[str, Any],
         headers: Mapping[str, str],
         timeout_seconds: float,
+        control: _RequestControl,
     ) -> HttpResponse:
         deadline = time.monotonic() + timeout_seconds
+        control.check()
         _repository, target = self._validate_target(path, params)
         request_headers = self._validate_request_headers(headers)
         token = self._get_token()
+        control.check()
         request_headers["Authorization"] = f"Bearer {token}"
 
         # Token acquisition and local validation consume the same absolute budget.
         # Do not start a socket connect with a fresh copy of the original timeout.
         connect_timeout = self._remaining_timeout(deadline)
+        control.check()
         connection = self._connection_factory(
             self.API_HOST,
             timeout=connect_timeout,
             context=self._ssl_context,
         )
+        control.attach(connection)
         try:
+            control.check()
             # Connect explicitly, then reduce the socket timeout against one absolute
             # deadline before request write, response headers and every body read.
             connection.connect()
+            control.check()
             self._apply_remaining_timeout(connection, deadline)
             # http.client never follows 3xx responses. The origin is not derived from
             # request data and a redirect Location is deliberately never exposed.
+            control.check()
             connection.request("GET", target, headers=request_headers)
+            control.check()
             self._apply_remaining_timeout(connection, deadline)
             response = connection.getresponse()
+            control.check()
             self._apply_remaining_timeout(connection, deadline)
             safe_headers = self._safe_response_headers(response)
 
+            control.check()
             if response.status == 304:
                 return HttpResponse(304, None, safe_headers)
 
@@ -356,6 +423,7 @@ class GitHubApiTransport:
 
             raw_body = bytearray()
             while True:
+                control.check()
                 self._apply_remaining_timeout(connection, deadline)
                 remaining_capacity = self.max_response_bytes + 1 - len(raw_body)
                 chunk = response.read(min(64 * 1024, remaining_capacity))
@@ -398,7 +466,4 @@ class GitHubApiTransport:
 
             return HttpResponse(response.status, body, safe_headers)
         finally:
-            try:
-                connection.close()
-            except Exception:
-                pass
+            control.close()
