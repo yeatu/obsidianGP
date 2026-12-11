@@ -5,8 +5,18 @@ import json
 import pytest
 
 from sfra_memory.canonical import canonical_json_bytes, content_digest, logical_record_id
-from sfra_memory.catalogue_index import CatalogueIndexError, CatalogueIndexReadPort, MAX_BLOB_BYTES, MAX_PAGE_ENTRIES, PersistentBPlusTree, encode_cursor
-from sfra_memory.github_gitdata import BranchConflict, MEMORY_BRANCH
+from sfra_memory.catalogue_index import (
+    CatalogueIndexError,
+    CatalogueIndexReadPort,
+    INDEX_NODE_PATH_PREFIX,
+    MAX_BLOB_BYTES,
+    MAX_PAGE_ENTRIES,
+    PersistentBPlusTree,
+    build_catalogue_indexes,
+    encode_cursor,
+)
+from sfra_memory.catalogue_object_audit import CATALOGUE_FAMILIES, OBJECT_DIRECTORY_PREFIX
+from sfra_memory.github_gitdata import BranchConflict, MEMORY_BRANCH, MEMORY_ROOT
 from sfra_memory.facet_assignment_lineage import (
     FACET_ASSIGNMENT_LINEAGE_HEAD_PATH,
     FacetAssignmentLineageIndex,
@@ -2494,3 +2504,190 @@ def test_candidate_v2_audit_requires_source_snapshots_array(
         match="candidate v2 catalogue source_snapshots must be an array",
     ):
         audit_event_ledger_stream(port, port.head, page_size=1)
+
+CATALOGUE_V2_PATH = f"{MEMORY_ROOT}catalogue/current.json"
+
+
+def synthetic_catalogue_object(family: str, number: int) -> bytes:
+    formats = {
+        "knowledge_records": "sfra.knowledge-record.v1",
+        "interaction_records": "sfra.interaction-record.v1",
+        "facet_assignments": "sfra.facet-assignment.v1",
+        "computation_artifacts": "sfra.computation-artifact.v1",
+    }
+    return canonical_json_bytes({
+        "format": formats[family],
+        "schema_version": 1,
+        "synthetic_id": f"{family}-{number}",
+    })
+
+
+def seed_candidate_v2_catalogue(
+    port: AtomicEventLedgerPort,
+    objects_by_family: dict[str, list[bytes]] | None = None,
+) -> str:
+    objects_by_family = objects_by_family or {}
+    updates: dict[str, bytes] = {}
+    pointers: dict[str, dict[str, object]] = {}
+
+    for family in CATALOGUE_FAMILIES:
+        digests: list[str] = []
+        for raw in objects_by_family.get(family, []):
+            digest = content_digest(raw)
+            digests.append(digest)
+            updates[
+                f"{OBJECT_DIRECTORY_PREFIX}{digest.split(':', 1)[1]}.json"
+            ] = raw
+
+        ordered, membership, root_bytes = build_catalogue_indexes(
+            digests,
+            leaf_capacity=4,
+            fanout=4,
+        )
+        root_sha = content_digest(root_bytes)
+        root_path = (
+            f"{MEMORY_ROOT}catalogue/index-roots/{family}/sha256/"
+            f"{root_sha.split(':', 1)[1]}.json"
+        )
+        updates[root_path] = root_bytes
+        for tree in (ordered, membership):
+            for node_digest, node_bytes in tree.created_nodes.items():
+                node_path = (
+                    INDEX_NODE_PATH_PREFIX
+                    + node_digest.split(":", 1)[1]
+                    + ".json"
+                )
+                previous = updates.get(node_path)
+                assert previous is None or previous == node_bytes
+                updates[node_path] = node_bytes
+        pointers[family] = {
+            "count": len(digests),
+            "path": root_path,
+            "sha256": root_sha,
+        }
+
+    updates[CATALOGUE_V2_PATH] = canonical_json_bytes({
+        "format": "sfra.memory.catalogue.v2",
+        "schema_version": 2,
+        "generation": 0,
+        "branch": MEMORY_BRANCH,
+        "root": "memory/v1",
+        "taxonomy": {
+            "taxonomy_id": "sfra.core",
+            "version": 1,
+            "path": f"{MEMORY_ROOT}taxonomy/core-v1.json",
+            "sha256": None,
+            "status": "draft",
+        },
+        "source_snapshots": [],
+        "catalogue_indexes": pointers,
+        "event_head": None,
+        "updated_at": None,
+    })
+    return port.commit_files(
+        updates,
+        expected_head=port.head,
+        message="Synthetic candidate v2 catalogue for streaming object audit",
+        branch=MEMORY_BRANCH,
+    )
+
+
+def test_streaming_event_audit_optionally_reconciles_catalogue_object_inventory() -> None:
+    port, _root = make_empty_atomic_ledger_port()
+    knowledge = synthetic_catalogue_object("knowledge_records", 1)
+    artifact = synthetic_catalogue_object("computation_artifacts", 2)
+    commit_sha = seed_candidate_v2_catalogue(
+        port,
+        {
+            "knowledge_records": [knowledge],
+            "computation_artifacts": [artifact],
+        },
+    )
+
+    without_scan = audit_event_ledger_stream(port, commit_sha, page_size=1)
+    assert without_scan.catalogue_object_files_verified is None
+    assert without_scan.catalogue_object_bytes_verified is None
+    assert without_scan.catalogue_object_family_counts is None
+
+    port.read_calls.clear()
+    port.path_scan_calls.clear()
+    report = audit_event_ledger_stream(
+        port,
+        commit_sha,
+        page_size=1,
+        scan_catalogue_objects=True,
+    )
+
+    assert report.commit_sha == commit_sha
+    assert report.event_count == 0
+    assert report.catalogue_object_files_verified == 2
+    assert report.catalogue_object_bytes_verified == len(knowledge) + len(artifact)
+    assert report.catalogue_object_family_counts == (
+        ("knowledge_records", 1),
+        ("interaction_records", 0),
+        ("facet_assignments", 0),
+        ("computation_artifacts", 1),
+    )
+    assert port.path_scan_calls == [(commit_sha, OBJECT_DIRECTORY_PREFIX)]
+    assert port.read_calls
+    assert {read_commit for read_commit, _path in port.read_calls} == {commit_sha}
+
+
+def test_streaming_event_audit_fails_closed_on_orphan_catalogue_object() -> None:
+    port, _root = make_empty_atomic_ledger_port()
+    commit_sha = seed_candidate_v2_catalogue(port)
+    orphan = synthetic_catalogue_object("knowledge_records", 99)
+    digest = content_digest(orphan)
+    orphan_path = f"{OBJECT_DIRECTORY_PREFIX}{digest.split(':', 1)[1]}.json"
+    commit_sha = port.commit_files(
+        {orphan_path: orphan},
+        expected_head=commit_sha,
+        message="Synthetic unindexed catalogue object",
+        branch=MEMORY_BRANCH,
+    )
+
+    with pytest.raises(
+        EventLedgerStreamAuditError,
+        match="catalogue object inventory audit failed:.*orphaned",
+    ):
+        audit_event_ledger_stream(
+            port,
+            commit_sha,
+            page_size=1,
+            scan_catalogue_objects=True,
+        )
+
+
+def test_streaming_event_audit_fails_closed_when_catalogue_is_missing() -> None:
+    port, _root = make_empty_atomic_ledger_port()
+    commit_sha = seed_candidate_v2_catalogue(port)
+    del port.snapshots[commit_sha][CATALOGUE_V2_PATH]
+
+    with pytest.raises(
+        EventLedgerStreamAuditError,
+        match="catalogue object inventory audit failed: candidate v2 catalogue is missing",
+    ):
+        audit_event_ledger_stream(
+            port,
+            commit_sha,
+            page_size=1,
+            scan_catalogue_objects=True,
+        )
+
+
+@pytest.mark.parametrize("scan_flag", [None, 0, 1, "true", []])
+def test_streaming_event_audit_rejects_non_boolean_catalogue_scan_flag(scan_flag) -> None:
+    port, _root = make_empty_atomic_ledger_port()
+    commit_sha = seed_candidate_v2_catalogue(port)
+
+    with pytest.raises(
+        EventLedgerStreamAuditError,
+        match="catalogue object scan flag must be a boolean",
+    ):
+        audit_event_ledger_stream(
+            port,
+            commit_sha,
+            page_size=1,
+            scan_catalogue_objects=scan_flag,
+        )
+
