@@ -5,8 +5,19 @@ import json
 import pytest
 
 from sfra_memory.canonical import canonical_json_bytes, content_digest, logical_record_id
-from sfra_memory.catalogue_index import CatalogueIndexError, CatalogueIndexReadPort, MAX_BLOB_BYTES, MAX_PAGE_ENTRIES, PersistentBPlusTree, encode_cursor
-from sfra_memory.github_gitdata import BranchConflict, MEMORY_BRANCH
+from sfra_memory.catalogue_index import (
+    CatalogueIndexError,
+    CatalogueIndexPair,
+    CatalogueIndexReadPort,
+    INDEX_NODE_PATH_PREFIX,
+    MAX_BLOB_BYTES,
+    MAX_PAGE_ENTRIES,
+    PersistentBPlusTree,
+    build_catalogue_indexes,
+    encode_cursor,
+)
+from sfra_memory.catalogue_object_audit import CATALOGUE_FAMILIES, OBJECT_DIRECTORY_PREFIX
+from sfra_memory.github_gitdata import BranchConflict, MEMORY_BRANCH, MEMORY_ROOT
 from sfra_memory.facet_assignment_lineage import (
     FACET_ASSIGNMENT_LINEAGE_HEAD_PATH,
     FacetAssignmentLineageIndex,
@@ -527,6 +538,64 @@ def make_empty_atomic_ledger_port():
     return AtomicEventLedgerPort(initial_head, files), root_bytes
 
 
+def seed_empty_candidate_v2_catalogue(port: AtomicEventLedgerPort) -> str:
+    updates: dict[str, bytes] = {}
+    pointers: dict[str, dict[str, object]] = {}
+    for family in CATALOGUE_FAMILIES:
+        ordered, membership, root_bytes = build_catalogue_indexes(
+            [],
+            leaf_capacity=4,
+            fanout=4,
+        )
+        pair = CatalogueIndexPair(ordered, membership)
+        root_sha = content_digest(root_bytes)
+        root_path = (
+            f"{MEMORY_ROOT}catalogue/index-roots/{family}/sha256/"
+            f"{root_sha.split(':', 1)[1]}.json"
+        )
+        updates[root_path] = root_bytes
+        for tree in (ordered, membership):
+            for node_digest, node_bytes in tree.created_nodes.items():
+                node_path = (
+                    INDEX_NODE_PATH_PREFIX
+                    + node_digest.split(":", 1)[1]
+                    + ".json"
+                )
+                previous = updates.get(node_path)
+                assert previous is None or previous == node_bytes
+                updates[node_path] = node_bytes
+        pointers[family] = {
+            "count": 0,
+            "path": root_path,
+            "sha256": root_sha,
+        }
+
+    updates[f"{MEMORY_ROOT}catalogue/current.json"] = canonical_json_bytes({
+        "format": "sfra.memory.catalogue.v2",
+        "schema_version": 2,
+        "generation": 0,
+        "branch": MEMORY_BRANCH,
+        "root": "memory/v1",
+        "taxonomy": {
+            "taxonomy_id": "sfra.core",
+            "version": 1,
+            "path": f"{MEMORY_ROOT}taxonomy/core-v1.json",
+            "sha256": None,
+            "status": "draft",
+        },
+        "source_snapshots": [],
+        "catalogue_indexes": pointers,
+        "event_head": None,
+        "updated_at": None,
+    })
+    return port.commit_files(
+        updates,
+        expected_head=port.head,
+        message="Synthetic empty candidate v2 catalogue for integrated object audit",
+        branch=MEMORY_BRANCH,
+    )
+
+
 def load_pair_from_atomic_port(port: AtomicEventLedgerPort) -> EventLedgerIndexPair:
     head_bytes = port.read_file(port.head, EVENT_LEDGER_HEAD_PATH)
     assert head_bytes is not None
@@ -534,6 +603,51 @@ def load_pair_from_atomic_port(port: AtomicEventLedgerPort) -> EventLedgerIndexP
     root_bytes = port.read_file(port.head, head["root_path"])
     assert root_bytes is not None
     return EventLedgerIndexPair.from_root_descriptor(port, port.head, root_bytes)
+
+
+def test_streaming_audit_integrates_exact_commit_catalogue_object_inventory() -> None:
+    port, _root = make_empty_atomic_ledger_port()
+    commit_sha = seed_empty_candidate_v2_catalogue(port)
+
+    report = audit_event_ledger_stream(
+        port,
+        commit_sha,
+        page_size=1,
+        scan_catalogue_objects=True,
+    )
+
+    assert report.commit_sha == commit_sha
+    assert report.catalogue_object_file_count == 0
+    assert report.catalogue_object_total_bytes == 0
+    assert report.catalogue_object_family_counts == tuple(
+        (family, 0) for family in CATALOGUE_FAMILIES
+    )
+    assert (commit_sha, OBJECT_DIRECTORY_PREFIX) in port.path_scan_calls
+
+
+def test_streaming_audit_fails_closed_on_catalogue_object_orphan() -> None:
+    port, _root = make_empty_atomic_ledger_port()
+    commit_sha = seed_empty_candidate_v2_catalogue(port)
+    orphan = canonical_json_bytes({"format": "sfra.synthetic-orphan.v1"})
+    digest = content_digest(orphan)
+    object_path = f"{OBJECT_DIRECTORY_PREFIX}{digest.split(':', 1)[1]}.json"
+    commit_sha = port.commit_files(
+        {object_path: orphan},
+        expected_head=commit_sha,
+        message="Synthetic unindexed candidate object",
+        branch=MEMORY_BRANCH,
+    )
+
+    with pytest.raises(
+        EventLedgerStreamAuditError,
+        match="candidate catalogue object audit failed: candidate object file is orphaned",
+    ):
+        audit_event_ledger_stream(
+            port,
+            commit_sha,
+            page_size=1,
+            scan_catalogue_objects=True,
+        )
 
 
 def test_prepare_event_ledger_commit_bundles_all_blobs_under_fixed_namespaces() -> None:
