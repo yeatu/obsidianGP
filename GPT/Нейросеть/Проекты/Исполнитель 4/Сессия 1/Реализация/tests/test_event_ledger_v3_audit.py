@@ -697,7 +697,7 @@ def test_payload_chunk_tree_inventory_fails_before_the_263rd_get() -> None:
 
     port, requests = _synthetic_payload_tree_port(extra_tree_children=1)
 
-    with pytest.raises(GitDataError, match="262-GET tree budget"):
+    with pytest.raises(GitDataError, match="262-request non-recursive Git tree GET budget"):
         list(
             port.iter_file_entries(
                 COMMIT,
