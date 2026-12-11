@@ -155,10 +155,20 @@ class FakeGitDataPort:
     def read_file_streaming(self, commit_sha, path):
         return self.read_file(commit_sha, path)
 
+    def read_file_streaming_with_budget(self, commit_sha, path, *, tree_get_budget):
+        # This in-memory fixture performs no HTTP Tree GET. Charge one
+        # deterministic unit per exact-path read for budget contract tests.
+        tree_get_budget.consume()
+        return self.read_file_streaming(commit_sha, path)
+
     def iter_paths(self, commit_sha, prefix):
         for path in sorted(self.snapshots[commit_sha]):
             if path.startswith(prefix):
                 yield path
+
+    def iter_paths_with_budget(self, commit_sha, prefix, *, tree_get_budget):
+        # Directory iteration is over an in-memory snapshot, not an HTTP tree.
+        yield from self.iter_paths(commit_sha, prefix)
 
     def commit_files(self, updates, *, expected_head, message, branch=BRANCH):
         assert branch == BRANCH
