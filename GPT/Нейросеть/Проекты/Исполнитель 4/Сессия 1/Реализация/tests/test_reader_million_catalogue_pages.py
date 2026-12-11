@@ -1,7 +1,11 @@
 from __future__ import annotations
 
 from sfra_memory.canonical import canonical_json_bytes, content_digest
-from sfra_memory.catalogue_index import INDEX_NODE_PATH_PREFIX, build_catalogue_indexes
+from sfra_memory.catalogue_index import (
+    INDEX_NODE_PATH_PREFIX,
+    catalogue_index_node_path,
+    build_catalogue_indexes,
+)
 from sfra_memory.reader import MemoryReader
 
 
@@ -45,7 +49,7 @@ def _add_index(port: ExactCommitPagePort, family: str, values: list[str]) -> dic
     for tree in (ordered, membership):
         for node_sha, node_bytes in tree.nodes.items():
             port.files[
-                INDEX_NODE_PATH_PREFIX + node_sha.split(":", 1)[1] + ".json"
+                catalogue_index_node_path(node_sha, sharded=True)
             ] = node_bytes
     return {"count": len(values), "path": root_path, "sha256": root_sha}
 
