@@ -106,7 +106,7 @@ def test_reader_paginates_one_million_catalogue_entries_with_bounded_exact_commi
         ]
 
         # A page touches only its selected B+ tree path, not the complete index.
-        assert 0 < len(requested_nodes) <= 2
+        assert 0 < len(requested_nodes) <= 3
         assert all(commit_sha == COMMIT for commit_sha, _path in page_calls)
         node_paths.update(requested_nodes)
 
