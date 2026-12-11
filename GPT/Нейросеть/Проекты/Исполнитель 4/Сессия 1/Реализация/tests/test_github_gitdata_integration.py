@@ -6,15 +6,21 @@ from urllib.parse import urlparse
 
 import pytest
 
-from sfra_memory.canonical import canonical_json_bytes, content_digest
+from sfra_memory.canonical import canonical_json_bytes, content_digest, logical_record_id
 from sfra_memory.catalogue_index import INDEX_NODE_PATH_PREFIX, build_catalogue_indexes
 from sfra_memory.event_ledger import (
     EVENT_LEDGER_HEAD_PATH,
     EventLedgerIndexPair,
     audit_event_ledger_stream,
     build_event_ledger_indexes,
+    event_ledger_root_path,
+    event_payload_object_path,
     event_record_path,
     prepare_event_ledger_commit,
+)
+from sfra_memory.facet_assignment_lineage import (
+    FACET_ASSIGNMENT_LINEAGE_HEAD_PATH,
+    FacetAssignmentLineageIndex,
 )
 from sfra_memory.github_gitdata import (
     BranchConflict,
@@ -1083,3 +1089,241 @@ def test_memory_store_append_and_four_root_event_ledger_are_one_gitdata_commit(m
     patches = [call for call in fake.calls if call[0] == "PATCH"]
     assert len(patches) == 2
     assert all(json.loads(call[3])["force"] is False for call in patches)
+
+
+def test_facet_assignment_sidecar_round_trips_through_real_gitdata_adapter_without_global_tree_index(monkeypatch):
+    fake = FakeGitHubApi()
+    port = make_port(monkeypatch, fake)
+
+    # Bootstrap an empty, strict EventLedger v2 snapshot and an active initial
+    # taxonomy directly through the actual GitDataPort.
+    empty_pair, empty_root = build_event_ledger_indexes([])
+    empty_root_sha = content_digest(empty_root)
+    taxonomy = {
+        "format": "sfra.facet-taxonomy.v1",
+        "schema_version": 1,
+        "taxonomy_id": "sfra.core",
+        "version": 1,
+        "status": "active",
+        "created_at": "2026-12-10T09:00:00Z",
+        "parent_taxonomy": None,
+        "description": "Synthetic active taxonomy for GitDataPort lineage round-trip.",
+        "review": {
+            "reviewer": "owner",
+            "reviewed_at": "2026-12-10T09:15:00Z",
+            "outcome": "approved",
+        },
+        "facets": [{
+            "facet_id": "subject",
+            "parent_id": None,
+            "label": "Subject",
+            "definition": "The subject of an interaction.",
+            "kind": "classification",
+            "value_type": "controlled",
+            "values": [{"value_id": "subject.person", "label": "Person"}],
+            "applies_to": ["interaction"],
+            "cardinality": "many",
+        }],
+    }
+    taxonomy_bytes = canonical_json_bytes(taxonomy)
+    taxonomy_sha = content_digest(taxonomy_bytes)
+    taxonomy_path = f"{MEMORY_ROOT}taxonomy/core-v1.json"
+    taxonomy_schema = {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "required": ["format", "schema_version", "taxonomy_id", "version", "status", "facets"],
+        "properties": {
+            "format": {"const": "sfra.facet-taxonomy.v1"},
+            "schema_version": {"const": 1},
+            "taxonomy_id": {"type": "string"},
+            "version": {"type": "integer", "minimum": 1},
+            "status": {"enum": ["draft", "review", "active", "retired"]},
+            "created_at": {"type": "string", "format": "date-time"},
+            "parent_taxonomy": {"type": ["object", "null"]},
+            "description": {"type": "string"},
+            "review": {"type": "object"},
+            "facets": {"type": "array"},
+        },
+    }
+    assignment_schema = {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "required": [
+            "format", "schema_version", "assignment_id", "target", "taxonomy",
+            "facet_id", "value", "state", "origin", "created_at", "review",
+        ],
+        "properties": {
+            "format": {"const": "sfra.facet-assignment.v1"},
+            "schema_version": {"const": 1},
+            "assignment_id": {"type": "string", "pattern": "^sha256:[0-9a-f]{64}$"},
+            "target": {"type": "object"},
+            "taxonomy": {"type": "object"},
+            "facet_id": {"type": "string"},
+            "value": {"type": "string"},
+            "state": {"enum": ["proposed", "confirmed", "rejected", "disputed", "superseded"]},
+            "origin": {"enum": ["model", "rule", "user", "reviewer"]},
+            "created_at": {"type": "string", "format": "date-time"},
+            "review": {"type": ["object", "null"]},
+        },
+    }
+    seed_updates = empty_pair.pending_updates()
+    seed_updates[EVENT_LEDGER_HEAD_PATH] = canonical_json_bytes({
+        "format": "sfra.memory.event-ledger-head.v2",
+        "schema_version": 2,
+        "sequence": 0,
+        "event_count": 0,
+        "event_id_key": None,
+        "event_sha256": None,
+        "previous_event_sha256": None,
+        "root_path": event_ledger_root_path(empty_root_sha),
+        "root_sha256": empty_root_sha,
+    })
+    seed_updates[taxonomy_path] = taxonomy_bytes
+    seed_updates[f"{MEMORY_ROOT}schemas/facet-taxonomy.schema.json"] = canonical_json_bytes(taxonomy_schema)
+    seed_updates[f"{MEMORY_ROOT}schemas/facet-assignment.schema.json"] = canonical_json_bytes(assignment_schema)
+    seed_updates[f"{MEMORY_ROOT}catalogue/current.json"] = canonical_json_bytes({
+        "format": "sfra.memory.catalogue.v2",
+        "schema_version": 2,
+        "generation": 0,
+        "branch": MEMORY_BRANCH,
+        "root": "memory/v1",
+        "taxonomy": {
+            "taxonomy_id": "sfra.core",
+            "version": 1,
+            "path": taxonomy_path,
+            "sha256": taxonomy_sha,
+            "status": "active",
+        },
+        "source_snapshots": [],
+        "catalogue_indexes": {},
+        "event_head": None,
+        "updated_at": None,
+    })
+    seeded_head = port.commit_files(
+        seed_updates,
+        expected_head=port.branch_head(),
+        message="Synthetic active taxonomy and empty candidate EventLedger v2",
+        branch=MEMORY_BRANCH,
+    )
+
+    monkeypatch.setattr(
+        port,
+        "_tree_index",
+        lambda _sha: pytest.fail("facet-assignment append/audit must not build a global path index"),
+    )
+    loaded = EventLedgerIndexPair.from_root_descriptor(
+        port,
+        seeded_head,
+        port.read_file_streaming(seeded_head, event_ledger_root_path(empty_root_sha)),
+    )
+    lineage = FacetAssignmentLineageIndex.create_empty(commit_sha=seeded_head)
+
+    created_at = "2026-12-10T10:00:00Z"
+    assignment = {
+        "format": "sfra.facet-assignment.v1",
+        "schema_version": 1,
+        "target": {
+            "target_type": "interaction",
+            "target_id": "interaction-gitdata-lineage",
+            "content_hash": "sha256:" + "a" * 64,
+            "source_commit_sha": "b" * 40,
+        },
+        "taxonomy": {
+            "taxonomy_id": "sfra.core",
+            "version": 1,
+            "taxonomy_sha256": taxonomy_sha,
+        },
+        "facet_id": "subject",
+        "value": "subject.person",
+        "state": "proposed",
+        "origin": "model",
+        "confidence": 0.95,
+        "created_at": created_at,
+        "valid_from": None,
+        "valid_until": None,
+        "supersedes": None,
+        "evidence": [{"kind": "synthetic-gitdata-round-trip"}],
+        "review": None,
+    }
+    assignment["assignment_id"] = logical_record_id(assignment, "assignment_id")
+    payload_bytes = canonical_json_bytes(assignment)
+    event_bytes = canonical_json_bytes({
+        "format": "sfra.memory.event.v1",
+        "schema_version": 1,
+        "event_id": "gitdata-facet-assignment-event",
+        "sequence": 1,
+        "event_type": "facet_assignment_proposed",
+        "created_at": created_at,
+        "actor": {"actor_type": "assistant", "actor_id": "synthetic-runner"},
+        "target": {
+            "target_type": "facet_assignment",
+            "target_id": assignment["assignment_id"],
+        },
+        "payload_sha256": content_digest(payload_bytes),
+        "previous_event_sha256": None,
+        "metadata": {"record_kind": "facet_assignment"},
+    })
+    plan = prepare_event_ledger_commit(
+        loaded,
+        expected_head_sha=seeded_head,
+        event_bytes=event_bytes,
+        payload_object_bytes=payload_bytes,
+        facet_assignment_lineage=lineage,
+        facet_assignment_cardinality_one=False,
+    )
+    assert plan is not None
+    event_head = json.loads(plan.updates[EVENT_LEDGER_HEAD_PATH])
+    lineage_head = json.loads(plan.updates[FACET_ASSIGNMENT_LINEAGE_HEAD_PATH])
+    assert lineage_head["event_count"] == 1
+    assert lineage_head["event_ledger_root_sha256"] == event_head["root_sha256"]
+    assert event_record_path(plan.event_sha256) in plan.updates
+    assert event_payload_object_path(content_digest(payload_bytes)) in plan.updates
+
+    catalogue = json.loads(
+        port.read_file_streaming(seeded_head, f"{MEMORY_ROOT}catalogue/current.json")
+    )
+    catalogue.update({
+        "generation": 1,
+        "event_head": {
+            "sequence": 1,
+            "event_id": "gitdata-facet-assignment-event",
+            "event_sha256": plan.event_sha256,
+        },
+        "updated_at": created_at,
+    })
+    updates = dict(plan.updates)
+    updates[f"{MEMORY_ROOT}catalogue/current.json"] = canonical_json_bytes(catalogue)
+    committed = port.commit_files(
+        updates,
+        expected_head=plan.expected_head_sha,
+        message=plan.message,
+        branch=MEMORY_BRANCH,
+    )
+    assert committed == fake.branch_head
+    assert port.read_file_streaming(committed, FACET_ASSIGNMENT_LINEAGE_HEAD_PATH) == updates[
+        FACET_ASSIGNMENT_LINEAGE_HEAD_PATH
+    ]
+    assert port.read_file_streaming(committed, event_record_path(plan.event_sha256)) == event_bytes
+
+    # Reopen the exact commit and stream the audit, including reference-file
+    # enumeration, while the global _tree_index remains disabled.
+    report = audit_event_ledger_stream(
+        port,
+        committed,
+        page_size=1,
+        scan_orphan_event_records=True,
+        scan_orphan_facet_assignment_references=True,
+    )
+    assert report.event_count == 1
+    assert report.facet_assignment_events_verified == 1
+    assert report.facet_assignment_id_entries_verified == 1
+    assert report.facet_assignment_reviews_verified == 0
+    assert report.facet_assignment_reference_file_count == 1
+    assert report.orphan_facet_assignment_reference_count == 0
+    assert port._tree_cache == {}
+    assert port._tree_entry_cache_bytes <= 4 * 1024 * 1024
+
+    patches = [call for call in fake.calls if call[0] == "PATCH"]
+    assert len(patches) == 2
+    assert all(json.loads(call[3])["force"] is False for call in patches)
+
