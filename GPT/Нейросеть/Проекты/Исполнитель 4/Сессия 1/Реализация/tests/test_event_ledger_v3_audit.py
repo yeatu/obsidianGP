@@ -657,9 +657,16 @@ def test_public_auditor_fails_closed_on_corrupt_chunk_in_v3_manifest_event() -> 
     chunk_path = next(iter(chunks))
     original = port.snapshots[appended.commit_sha][chunk_path]
     assert original
-    port.snapshots[appended.commit_sha][chunk_path] = bytes(
-        [original[0] ^ 0x01]
-    ) + original[1:]
+    corrupt_chunk = bytes([original[0] ^ 0x01]) + original[1:]
+    corrupt_commit = port.commit_files(
+        {chunk_path: corrupt_chunk},
+        expected_head=appended.commit_sha,
+        message="Synthetic same-length payload chunk corruption in a child commit",
+    )
+
+    # Keep the original exact commit immutable; corruption lives only in its child.
+    assert port.snapshots[appended.commit_sha][chunk_path] == original
+    assert port.snapshots[corrupt_commit][chunk_path] == corrupt_chunk
 
     with pytest.raises(
         EventLedgerStreamAuditError,
@@ -667,7 +674,7 @@ def test_public_auditor_fails_closed_on_corrupt_chunk_in_v3_manifest_event() -> 
     ):
         audit_event_ledger_stream(
             port,
-            appended.commit_sha,
+            corrupt_commit,
             page_size=1,
         )
 
