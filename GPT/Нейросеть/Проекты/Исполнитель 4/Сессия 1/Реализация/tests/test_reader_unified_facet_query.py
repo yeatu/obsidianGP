@@ -358,9 +358,15 @@ def test_artifact_query_scans_bounded_family_before_selecting_newest_window(monk
         {"computation_artifacts": [artifacts[0], artifacts[1], artifacts[2], artifacts[3]], "facet_assignments": []},
     )
     reader._load_object = lambda head, digest: artifacts_by_digest[digest]
+    monkeypatch.setattr(reader, "_load_current_taxonomy", lambda head, catalogue: _taxonomy())
+    monkeypatch.setattr(
+        reader_module,
+        "filter_candidates_by_facets",
+        lambda candidates, *args, **kwargs: list(candidates),
+    )
 
-    result = reader.query_artifacts(limit=2)
-    full_result = reader.query_artifacts(limit=4)
+    result = reader.query_artifacts(required_facets=[INTERACTION_FACET], limit=2)
+    full_result = reader.query_artifacts(required_facets=[INTERACTION_FACET], limit=4)
 
     assert [item["object_sha256"] for item in result] == [artifacts[0], artifacts[2]]
     assert [item["object_sha256"] for item in full_result] == [
