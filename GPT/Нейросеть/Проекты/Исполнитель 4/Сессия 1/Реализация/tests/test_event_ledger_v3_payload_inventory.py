@@ -561,3 +561,30 @@ def test_v3_inventory_rejects_shared_tree_budget_above_invocation_ceiling():
     assert port.entry_scans == []
     assert port.blob_reads == []
 
+def test_v3_inventory_rejects_map_reference_bound_above_shared_audit_ceiling():
+    from sfra_memory.audit_contract import (
+        MAX_AUDIT_ITEMS_PER_INVOCATION,
+        MAX_EVENT_LEDGER_V3_PAYLOAD_MAP_REFERENCES,
+    )
+
+    port, index, _entries, _chunks, _root = _inventory_fixture(count=1)
+    assert (
+        MAX_AUDIT_ITEMS_PER_INVOCATION
+        == 3 * MAX_EVENT_LEDGER_V3_PAYLOAD_MAP_REFERENCES
+    )
+
+    with pytest.raises(
+        EventLedgerV3PayloadInventoryError,
+        match="v3 payload map reference bound",
+    ):
+        audit_event_ledger_v3_payload_locations(
+            port,
+            COMMIT_SHA,
+            index,
+            max_map_references=MAX_EVENT_LEDGER_V3_PAYLOAD_MAP_REFERENCES + 1,
+        )
+
+    # Reject the first unsupported reference limit before any map or directory
+    # hydration; the caller cannot widen the audit profile's hard ceiling.
+    assert port.entry_scans == []
+    assert port.blob_reads == []
