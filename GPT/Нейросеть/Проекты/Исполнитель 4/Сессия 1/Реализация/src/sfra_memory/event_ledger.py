@@ -33,6 +33,10 @@ from .facet_engine import (
     validate_facet_assignment,
     validate_taxonomy,
 )
+from .entity_registry_stream import (
+    EntityRegistryStreamAudit,
+    EntityRegistryStreamAuditError,
+)
 from .facet_assignment_lineage import (
     FACET_ASSIGNMENT_LINEAGE_HEAD_PATH,
     FACET_ASSIGNMENT_LINEAGE_REF_PATH_PREFIX,
@@ -1145,6 +1149,10 @@ class EventLedgerStreamAuditResult:
     facet_assignment_cardinality_groups_verified: int = 0
     facet_assignment_reference_file_count: int | None = None
     orphan_facet_assignment_reference_count: int | None = None
+    entity_revisions_verified: int = 0
+    entities_verified: int = 0
+    relation_revisions_verified: int = 0
+    relations_verified: int = 0
 
 
 class EventLedgerStreamAuditError(EventLedgerIndexError):
@@ -1464,6 +1472,7 @@ def audit_event_ledger_stream(
     orphan_taxonomy_snapshot_count: int | None = None
     last_event_id: str | None = None
     last_event_created_at: str | None = None
+    entity_registry_audit = EntityRegistryStreamAudit()
 
     def read_assignment_object(
         digest: str,
@@ -1826,6 +1835,14 @@ def audit_event_ledger_stream(
                     raise EventLedgerStreamAuditError(
                         "event payload record type or logical identity does not match its event target"
                     )
+
+                if record_kind == "knowledge_record" and payload_record.get("record_kind") in {"entity", "relation"}:
+                    try:
+                        entity_registry_audit.add_knowledge_record(payload_record)
+                    except EntityRegistryStreamAuditError as exc:
+                        raise EventLedgerStreamAuditError(
+                            f"Entity Registry record failed identity/bounds validation: {exc}"
+                        ) from exc
 
                 def verify_chunk_reference(namespace: str, digest: str) -> None:
                     try:
@@ -2470,12 +2487,23 @@ def audit_event_ledger_stream(
                 f"payload chunk directories contain {orphan_payload_chunk_file_count} unindexed orphan file(s)"
             )
 
+    try:
+        entity_registry_summary = entity_registry_audit.validate()
+    except EntityRegistryStreamAuditError as exc:
+        raise EventLedgerStreamAuditError(
+            f"candidate Entity Registry revision/endpoint audit failed: {exc}"
+        ) from exc
+
     return EventLedgerStreamAuditResult(
         commit_sha=commit_sha,
         root_sha256=head["root_sha256"],
         event_count=event_count,
         page_count=page_count,
         last_event_sha256=last_event_sha,
+        entity_revisions_verified=entity_registry_summary["entity_revision_count"],
+        entities_verified=entity_registry_summary["entity_count"],
+        relation_revisions_verified=entity_registry_summary["relation_revision_count"],
+        relations_verified=entity_registry_summary["relation_count"],
         event_record_file_count=event_record_file_count,
         orphan_event_record_count=orphan_event_record_count,
         payload_chunks_verified=payload_chunks_verified,
