@@ -432,3 +432,16 @@ def test_newest_candidate_sort_rejects_invalid_or_timezone_naive_timestamps(crea
 
     with pytest.raises(MemoryReadError, match="created_at"):
         reader_module._sort_candidates_newest([malformed])
+
+@pytest.mark.parametrize(
+    "created_at",
+    [
+        "0001-01-01T00:00:00+14:00",
+        "9999-12-31T23:59:59-14:00",
+    ],
+)
+def test_newest_candidate_sort_normalizes_utc_range_overflow(created_at: str) -> None:
+    unrepresentable = _knowledge_item(created_at, "a")
+
+    with pytest.raises(MemoryReadError, match="representable timezone-aware"):
+        reader_module._sort_candidates_newest([unrepresentable])
