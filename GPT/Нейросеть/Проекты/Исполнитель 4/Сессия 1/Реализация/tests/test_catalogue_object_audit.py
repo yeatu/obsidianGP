@@ -405,3 +405,94 @@ def test_audit_catalogue_objects_rejects_file_entry_from_another_commit() -> Non
 
     assert port.blob_reads == []
     assert port.object_path_reads == []
+
+
+def test_audit_catalogue_objects_resumes_by_replaying_exact_prefix() -> None:
+    fixture = populated_fixture()
+    port = BlobEntryFixturePort(fixture.files)
+    reservations: list[int] = []
+    results = []
+    phase_position = 0
+
+    while True:
+        result = audit_catalogue_object_files(
+            port,
+            PINNED_COMMIT,
+            page_size=2,
+            phase_position=phase_position,
+            max_phase_items_per_invocation=2,
+            reserve_next_batch=reservations.append,
+        )
+        results.append(result)
+        if result.complete:
+            assert result.next_position is None
+            break
+        assert result.next_position == result.object_file_count
+        phase_position = result.next_position
+
+    assert [result.object_file_count for result in results] == [2, 4, 6, 8]
+    assert [result.complete for result in results] == [False, False, False, True]
+    assert [result.next_position for result in results] == [2, 4, 6, None]
+    assert reservations == [2, 2, 2]
+    # Each invocation rehydrates its entire saved prefix plus its new batch.
+    assert len(port.blob_reads) == 2 + 4 + 6 + 8
+    # The one-path lookahead is metadata-only and never hydrates the next blob.
+    assert len(port.entry_paths) == 3 + 5 + 7 + 8
+    assert results[-1].family_counts == tuple(
+        (family, 2) for family in CATALOGUE_FAMILIES
+    )
+
+
+def test_audit_catalogue_objects_reserves_next_batch_before_blob_hydration() -> None:
+    fixture = populated_fixture()
+    port = BlobEntryFixturePort(fixture.files)
+
+    def reject_reservation(item_count: int) -> None:
+        assert item_count == 2
+        raise CatalogueObjectAuditError(
+            "catalogue object audit cannot reserve the next full batch"
+        )
+
+    with pytest.raises(
+        CatalogueObjectAuditError,
+        match="cannot reserve the next full batch",
+    ):
+        audit_catalogue_object_files(
+            port,
+            PINNED_COMMIT,
+            page_size=2,
+            max_phase_items_per_invocation=2,
+            reserve_next_batch=reject_reservation,
+        )
+
+    # The iterator has exposed one next entry, but the batch reservation fails
+    # before its blob reader is invoked.
+    assert len(port.entry_paths) == 3
+    assert len(port.blob_reads) == 2
+
+
+def test_audit_catalogue_objects_rejects_cursor_beyond_exact_inventory() -> None:
+    with pytest.raises(
+        CatalogueObjectAuditError,
+        match="cursor position exceeds the exact-commit catalogue object inventory",
+    ):
+        audit_catalogue_object_files(
+            populated_fixture(),
+            PINNED_COMMIT,
+            phase_position=9,
+            max_phase_items_per_invocation=2,
+            reserve_next_batch=lambda _count: None,
+        )
+
+
+def test_audit_catalogue_objects_rejects_phase_position_without_batch_limit() -> None:
+    with pytest.raises(
+        CatalogueObjectAuditError,
+        match="replay position requires a phase item limit",
+    ):
+        audit_catalogue_object_files(
+            populated_fixture(),
+            PINNED_COMMIT,
+            phase_position=1,
+        )
+
