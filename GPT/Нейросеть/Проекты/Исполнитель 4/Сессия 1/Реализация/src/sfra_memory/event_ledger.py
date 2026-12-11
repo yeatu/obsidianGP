@@ -1554,7 +1554,7 @@ def audit_event_ledger_stream(
     prefers exact Git blob-entry reads. Mode A cursors carry only a phase
     position and exact snapshot/profile bindings. Every resume replays the
     prefix from sequence zero; cursor contents never authorize skipping earlier events.
-    Phase-aware runtime continuation supports exactly one terminal phase per profile: orphan_event_records or orphan_taxonomy_snapshots. Payload chunks, assignment references and catalogue-object inventories retain their existing all-or-fail behavior.
+    Phase-aware runtime continuation supports exactly one terminal phase per profile: orphan_event_records, orphan_taxonomy_snapshots or orphan_assignment_references. Payload chunks and catalogue-object inventories retain their existing all-or-fail behavior.
 
     For v2 orphan scans, the port may expose paired exact-commit
     iter_file_entries(commit_sha, prefix) and read_blob_entry(entry), or the
@@ -1638,18 +1638,18 @@ def audit_event_ledger_stream(
             for phase, enabled in (
                 ("orphan_event_records", scan_orphan_event_records),
                 ("orphan_taxonomy_snapshots", scan_orphan_taxonomy_snapshots),
+                ("orphan_assignment_references", scan_orphan_facet_assignment_references),
             )
             if enabled
         ]
         if (
             len(selected_phase_targets) != 1
             or scan_orphan_payload_chunks
-            or scan_orphan_facet_assignment_references
             or scan_catalogue_objects
         ):
             raise EventLedgerStreamAuditError(
                 "phase-aware continuation currently supports exactly one terminal phase: "
-                "orphan_event_records or orphan_taxonomy_snapshots"
+                "orphan_event_records, orphan_taxonomy_snapshots or orphan_assignment_references"
             )
         phase_target = selected_phase_targets[0]
     if max_phase_items_per_invocation is not None and max_work_pages is None:
@@ -3252,11 +3252,21 @@ def audit_event_ledger_stream(
         orphan_facet_assignment_reference_count = 0
         matched_reference_files = 0
         reference_filename_re = re.compile(r"^([0-9a-f]{2})/([0-9a-f]{62})\.json$")
+        phase_prefix_position = (
+            0
+            if phase_cursor is None or phase_cursor.phase != "orphan_assignment_references"
+            else phase_cursor.phase_position
+        )
+        phase_new_items = 0
+        phase_iterator = iter(
+            iter_paths(commit_sha, FACET_ASSIGNMENT_LINEAGE_REF_PATH_PREFIX)
+        )
         try:
-            for reference_path in iter_paths(
-                commit_sha,
-                FACET_ASSIGNMENT_LINEAGE_REF_PATH_PREFIX,
-            ):
+            while True:
+                try:
+                    reference_path = next(phase_iterator)
+                except StopIteration:
+                    break
                 if (
                     not isinstance(reference_path, str)
                     or not reference_path.startswith(FACET_ASSIGNMENT_LINEAGE_REF_PATH_PREFIX)
@@ -3298,12 +3308,84 @@ def audit_event_ledger_stream(
                 ):
                     lineage.assignment_sequences.nodes.clear()
                     lineage.assignment_sequences.refs.clear()
+
+                # Replay every previously verified reference from the exact
+                # pinned snapshot; the ordinal cursor never skips the prefix.
+                if (
+                    phase_target == "orphan_assignment_references"
+                    and facet_assignment_reference_file_count > phase_prefix_position
+                ):
+                    phase_new_items += 1
+                    if phase_new_items >= max_phase_items_per_invocation:
+                        if orphan_facet_assignment_reference_count:
+                            raise EventLedgerStreamAuditError(
+                                "facet-assignment reference directory contains "
+                                f"{orphan_facet_assignment_reference_count} orphan file(s)"
+                            )
+                        try:
+                            next(phase_iterator)
+                        except StopIteration:
+                            break
+                        if inventory_items_scanned >= max_items_per_invocation:
+                            raise EventLedgerStreamAuditError(
+                                "orphan facet-assignment reference phase exceeds the global "
+                                "inventory budget and cannot make bounded Mode A replay progress"
+                            )
+                        phase_token = AuditResumeCursor.create(
+                            audit_profile,
+                            audit_snapshot,
+                            event_count=event_count,
+                            phase="orphan_assignment_references",
+                            phase_position=facet_assignment_reference_file_count,
+                        ).encode()
+                        return EventLedgerStreamAuditResult(
+                            commit_sha=commit_sha,
+                            root_sha256=head["root_sha256"],
+                            event_count=event_count,
+                            page_count=page_count,
+                            last_event_sha256=last_event_sha,
+                            event_record_file_count=None,
+                            orphan_event_record_count=None,
+                            payload_chunks_verified=payload_chunks_verified,
+                            taxonomy_snapshots_verified=taxonomy_snapshots_verified,
+                            taxonomy_snapshot_file_count=None,
+                            orphan_taxonomy_snapshot_count=None,
+                            facet_assignment_events_verified=facet_assignment_events_verified,
+                            facet_assignment_reviews_verified=facet_assignment_reviews_verified,
+                            facet_assignment_id_entries_verified=facet_assignment_id_entries_verified,
+                            facet_assignment_cardinality_groups_verified=facet_assignment_cardinality_groups_verified,
+                            facet_assignment_reference_file_count=facet_assignment_reference_file_count,
+                            orphan_facet_assignment_reference_count=None,
+                            entity_revisions_verified=entity_registry_summary["entity_revision_count"],
+                            entities_verified=entity_registry_summary["entity_count"],
+                            relation_revisions_verified=entity_registry_summary["relation_revision_count"],
+                            relations_verified=entity_registry_summary["relation_count"],
+                            complete=False,
+                            verified_event_count=event_count,
+                            next_cursor=phase_token,
+                            replayed_page_count=replayed_page_count,
+                            audit_profile_sha256=audit_profile_sha256,
+                            audit_report=build_report(
+                                audit_profile.required_phases[:3]
+                            ),
+                            inventory_items_scanned=inventory_items_scanned,
+                            resume_phase="orphan_assignment_references",
+                            verified_phase_items=facet_assignment_reference_file_count,
+                        )
         except EventLedgerStreamAuditError:
             raise
         except Exception as exc:
             raise EventLedgerStreamAuditError(
                 "streaming facet-assignment reference enumeration failed"
             ) from exc
+        if (
+            phase_cursor is not None
+            and phase_cursor.phase == "orphan_assignment_references"
+            and facet_assignment_reference_file_count < phase_cursor.phase_position
+        ):
+            raise EventLedgerStreamAuditError(
+                "phase-aware audit cursor position exceeds the exact-commit facet-assignment reference inventory"
+            )
         expected_reference_count = lineage.assignment_event_count if lineage is not None else 0
         if matched_reference_files != expected_reference_count:
             raise EventLedgerStreamAuditError(
