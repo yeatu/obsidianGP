@@ -469,7 +469,7 @@ def test_multinode_v3_payload_map_reads_obey_their_separate_tree_get_budget(
         [],
         payload_chunks=[],
         leaf_capacity=2,
-        fanout=2,
+        fanout=128,
     )
     files: dict[str, bytes] = {}
     for index in range(32):
