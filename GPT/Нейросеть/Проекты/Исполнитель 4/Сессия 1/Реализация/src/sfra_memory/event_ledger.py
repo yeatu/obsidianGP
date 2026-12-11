@@ -1174,6 +1174,8 @@ class EventLedgerStreamAuditResult:
     payload_chunks_verified: int = 0
     payload_chunk_file_count: int | None = None
     orphan_payload_chunk_file_count: int | None = None
+    payload_location_descriptor_file_count: int | None = None
+    payload_inventory_tree_get_attempts: int | None = None
     taxonomy_snapshots_verified: int = 0
     taxonomy_snapshot_file_count: int | None = None
     orphan_taxonomy_snapshot_count: int | None = None
@@ -3343,6 +3345,14 @@ def audit_event_ledger_stream(
             "file_count": payload_chunk_file_count or 0,
             "orphan_count": orphan_payload_chunk_file_count or 0,
         }
+        if payload_location_descriptor_file_count is not None:
+            phase_counts["orphan_payload_chunks"]["location_descriptor_file_count"] = (
+                payload_location_descriptor_file_count
+            )
+        if payload_inventory_tree_get_attempts is not None:
+            phase_counts["orphan_payload_chunks"]["tree_get_attempts"] = (
+                payload_inventory_tree_get_attempts
+            )
     if scan_orphan_taxonomy_snapshots:
         phase_counts["orphan_taxonomy_snapshots"] = {
             "file_count": taxonomy_snapshot_file_count or 0,
@@ -3395,6 +3405,8 @@ def audit_event_ledger_stream(
         payload_chunks_verified=payload_chunks_verified,
         payload_chunk_file_count=payload_chunk_file_count,
         orphan_payload_chunk_file_count=orphan_payload_chunk_file_count,
+        payload_location_descriptor_file_count=payload_location_descriptor_file_count,
+        payload_inventory_tree_get_attempts=payload_inventory_tree_get_attempts,
         taxonomy_snapshots_verified=taxonomy_snapshots_verified,
         taxonomy_snapshot_file_count=taxonomy_snapshot_file_count,
         orphan_taxonomy_snapshot_count=orphan_taxonomy_snapshot_count,
