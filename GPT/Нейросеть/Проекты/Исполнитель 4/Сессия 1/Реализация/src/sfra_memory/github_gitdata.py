@@ -29,6 +29,10 @@ MAX_PENDING_TREE_NODES = 8_192
 # A canonical payload namespace has four ancestor trees, the chunks tree,
 # the sha256 directory and at most 256 two-hex shard trees.
 MAX_PAYLOAD_CHUNK_NAMESPACE_TREE_GETS = 262
+# Descriptor-object paths share six fixed ancestors, the sha256 directory,
+# and at most 256 two-hex shard trees. Seven common tree reads plus one
+# uncached read per descriptor shard fit within this bound.
+MAX_PAYLOAD_LOCATION_DESCRIPTOR_TREE_GETS = 263
 MAX_CACHEABLE_DIRECT_TREE_RESPONSE_BYTES = 512 * 1024
 MAX_CACHED_TREE_ENTRY_BYTES = 4 * 1024 * 1024
 _MAX_GET_ATTEMPTS = 3
@@ -45,15 +49,16 @@ class BranchConflict(GitDataError):
 
 @dataclass(slots=True)
 class _TreeGetBudget:
-    """Count actual non-recursive Git tree GET attempts for one namespace walk."""
+    """Count actual non-recursive Git tree GET attempts across related reads."""
 
     limit: int
     used: int = 0
+    scope: str = "payload chunk namespace inventory"
 
     def consume(self) -> None:
         if self.used >= self.limit:
             raise GitDataError(
-                "payload chunk namespace inventory exceeded its "
+                f"{self.scope} exceeded its "
                 f"{self.limit}-request non-recursive Git tree GET budget"
             )
         self.used += 1
@@ -572,18 +577,39 @@ class GitHubGitDataPort:
             raise GitDataError("memory object exceeds the configured blob size limit")
         return content
 
-    def read_file_streaming(self, commit_sha: str, path: str) -> bytes | None:
+    def new_payload_location_descriptor_tree_get_budget(self) -> _TreeGetBudget:
+        """Create one shared request budget for all v3 descriptor reads in an audit."""
+        return _TreeGetBudget(
+            limit=MAX_PAYLOAD_LOCATION_DESCRIPTOR_TREE_GETS,
+            scope="payload location descriptor reads",
+        )
+
+    def read_file_streaming(
+        self,
+        commit_sha: str,
+        path: str,
+        *,
+        tree_get_budget: _TreeGetBudget | None = None,
+    ) -> bytes | None:
         """Read one regular memory blob by walking only its exact path at a pinned commit.
 
         Unlike read_file(), this method never constructs the commit-wide path
         dictionary. Each direct tree response is bounded and small immutable
         directory responses are cached under a separate global entry budget.
+        When supplied, tree_get_budget is shared across reads and counts every
+        outbound tree GET attempt, including retries. Cache hits consume none.
         """
+        if tree_get_budget is not None and not isinstance(tree_get_budget, _TreeGetBudget):
+            raise TypeError("tree_get_budget must be a Git tree request budget")
         self._validate_memory_path(path)
         tree_sha = self._commit_tree_sha(commit_sha)
         parts = path.split("/")
         for index, name in enumerate(parts):
-            entries = self._tree_entries(tree_sha)
+            entries = (
+                self._tree_entries(tree_sha)
+                if tree_get_budget is None
+                else self._tree_entries(tree_sha, tree_get_budget=tree_get_budget)
+            )
             entry = next((item for item in entries if item["path"] == name), None)
             if entry is None:
                 return None
