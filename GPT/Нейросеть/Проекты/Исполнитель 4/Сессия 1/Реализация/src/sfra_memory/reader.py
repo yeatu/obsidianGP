@@ -627,7 +627,7 @@ class MemoryReader:
             digests = page["items"]
             if not digests and (cursor is not None or knowledge_count != 0):
                 raise MemoryReadError("v2 Entity Registry catalogue page is unexpectedly empty")
-            for digest in digests:
+            for offset, digest in enumerate(digests):
                 if not isinstance(digest, str) or not _SHA256_RE.fullmatch(digest):
                     raise MemoryReadError("v2 knowledge catalogue contains an invalid object reference")
                 if digest in seen_object_digests:
@@ -663,9 +663,7 @@ class MemoryReader:
                     record_id = record["record_id"]
                     if record_id in item_by_record_id:
                         raise MemoryReadError("v2 Entity Registry repeats an immutable record identity")
-                    record_positions[record_id] = observed + len(knowledge_records) - sum(
-                        1 for prior in knowledge_records if prior is not None
-                    )
+                    record_positions[record_id] = observed + offset
                     item_by_record_id[record_id] = {
                         "object_sha256": digest,
                         "record": record,
@@ -682,6 +680,20 @@ class MemoryReader:
 
         if observed != knowledge_count:
             raise MemoryReadError("v2 Entity Registry page sequence does not cover its declared count")
+
+        for record in knowledge_records:
+            predecessor_id = record.get("supersedes")
+            if not isinstance(predecessor_id, str):
+                continue
+            predecessor_position = record_positions.get(predecessor_id)
+            record_position = record_positions[record["record_id"]]
+            if (
+                predecessor_position is not None
+                and predecessor_position >= record_position
+            ):
+                raise MemoryReadError(
+                    "v2 Entity Registry revision predecessor must appear earlier in the catalogue"
+                )
 
         try:
             registry = build_entity_registry(knowledge_records)
