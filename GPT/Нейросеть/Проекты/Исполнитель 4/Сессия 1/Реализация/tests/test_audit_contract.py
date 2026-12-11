@@ -133,6 +133,7 @@ def test_phase_item_cap_must_fit_within_global_inventory_cap() -> None:
         match="max_phase_items_per_invocation",
     ):
         AuditProfile.for_event_ledger_stream(
+            page_size=1,
             max_items_per_invocation=10,
             max_phase_items_per_invocation=11,
         )
