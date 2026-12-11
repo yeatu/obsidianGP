@@ -2096,6 +2096,24 @@ def audit_event_ledger_stream(
             f"event-ledger audit snapshot/profile binding failed: {exc}"
         ) from exc
 
+    # A run that opted into terminal-phase continuation must be able
+    # to replay the full pinned EventLedger before any phase cursor is used.
+    # Apply this preflight to initial runs and event-cursor continuations alike;
+    # only an existing terminal phase cursor has already passed this contract.
+    if max_phase_items_per_invocation is not None and phase_resume_cursor is None:
+        try:
+            AuditResumeCursor.create(
+                audit_profile,
+                audit_snapshot,
+                event_count=event_count,
+                phase="orphan_event_records",
+                phase_position=0,
+            )
+        except AuditResumeCursorError as exc:
+            raise EventLedgerStreamAuditError(
+                f"phase-aware audit profile is not replay-feasible: {exc}"
+            ) from exc
+
     phase_cursor: AuditResumeCursor | None = None
     active_canonical_token = (
         phase_resume_cursor
@@ -2160,22 +2178,6 @@ def audit_event_ledger_stream(
                     "canonical EventLedger event cursor produced an unexpected replay plan"
                 )
             resume_position = decoded_cursor.phase_position
-    elif max_phase_items_per_invocation is not None and phase_resume_cursor is None:
-        # Validate that the entire prerequisite event replay can complete
-        # before the first event page is read.
-        try:
-            AuditResumeCursor.create(
-                audit_profile,
-                audit_snapshot,
-                event_count=event_count,
-                phase="orphan_event_records",
-                phase_position=0,
-            )
-        except AuditResumeCursorError as exc:
-            raise EventLedgerStreamAuditError(
-                f"phase-aware audit profile is not replay-feasible: {exc}"
-            ) from exc
-
     def build_report(
         completed_phases: Sequence[str],
         phase_counts: Mapping[str, Mapping[str, int]] | None = None,
