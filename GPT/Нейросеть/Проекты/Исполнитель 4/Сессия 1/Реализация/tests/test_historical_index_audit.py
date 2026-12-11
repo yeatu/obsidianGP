@@ -14,6 +14,11 @@ from sfra_memory.event_ledger import (
     build_event_ledger_indexes,
     event_id_key,
     event_ledger_root_path,
+    payload_chunk_key,
+)
+from sfra_memory.event_ledger_payload_contract import (
+    EVENT_LEDGER_V3_FORMAT,
+    PAYLOAD_CHUNK_LOCATION_REF_VALUE_V1,
 )
 from sfra_memory.facet_assignment_lineage import (
     FACET_ASSIGNMENT_LINEAGE_HEAD_PATH,
@@ -119,6 +124,53 @@ def add_event_ledger_root(
     return root_sha
 
 
+def add_event_ledger_v3_root(
+    files: dict[str, bytes],
+    *,
+    events: list[tuple[str, str]],
+    location_refs: list[tuple[str, str, str]],
+) -> str:
+    """Persist one v3 root with descriptor SHA values in its fourth B+ tree."""
+    pair, v2_root_bytes = build_event_ledger_indexes(
+        events,
+        payload_chunks=[],
+        leaf_capacity=2,
+        fanout=3,
+    )
+    for namespace, chunk_sha, descriptor_sha in location_refs:
+        pair.payload_chunks.insert(
+            payload_chunk_key(namespace, chunk_sha),
+            descriptor_sha,
+        )
+
+    for tree in (pair.ordered, pair.event_ids, pair.event_digests, pair.payload_chunks):
+        for digest, raw in tree.created_nodes.items():
+            files[event_ledger_root_node_path(digest)] = raw
+
+    root = __import__("json").loads(v2_root_bytes)
+    root["format"] = EVENT_LEDGER_V3_FORMAT
+    root["schema_version"] = 3
+    root["payload_chunk_value"] = PAYLOAD_CHUNK_LOCATION_REF_VALUE_V1
+    root["payload_chunk_count"] = pair.payload_chunk_count
+    root["payload_chunk_root"] = pair.payload_chunks.root.as_json()
+    root_bytes = canonical_json_bytes(root)
+    root_sha = content_digest(root_bytes)
+    root_path = event_ledger_root_path(root_sha)
+    files[root_path] = root_bytes
+    files[EVENT_LEDGER_HEAD_PATH] = canonical_json_bytes({
+        "format": "sfra.memory.event-ledger-head.v2",
+        "schema_version": 2,
+        "sequence": len(events),
+        "event_count": len(events),
+        "event_id_key": event_id_key(events[-1][0]) if events else None,
+        "event_sha256": events[-1][1] if events else None,
+        "previous_event_sha256": events[-2][1] if len(events) > 1 else None,
+        "root_path": root_path,
+        "root_sha256": root_sha,
+    })
+    return root_sha
+
+
 def event_ledger_root_node_path(digest: str) -> str:
     hex_digest = digest.split(":", 1)[1]
     return EVENT_LEDGER_NODE_PATH_PREFIX + hex_digest[:2] + "/" + hex_digest[2:] + ".json"
@@ -181,6 +233,37 @@ def populated_fixture(events: list[tuple[str, str]] | None = None) -> FixturePor
         "updated_at": None,
     })
     return FixturePort(files)
+
+
+def test_historical_audit_walks_v3_location_reference_fourth_root_nodes() -> None:
+    files: dict[str, bytes] = {}
+    events = [
+        (f"historical-v3-event-{number}", "sha256:" + f"{number:064x}")
+        for number in range(1, 4)
+    ]
+    location_refs = [
+        (
+            "interactions",
+            "sha256:" + "e" * 64,
+            "sha256:" + "f" * 64,
+        )
+    ]
+    add_event_ledger_v3_root(
+        files,
+        events=events,
+        location_refs=location_refs,
+    )
+
+    result = audit_historical_index_nodes(FixturePort(files), PINNED_COMMIT)
+
+    # Three event roots each require two leaves plus one internal root at
+    # leaf_capacity=2; the non-empty v3 location-reference root adds one leaf.
+    assert result.event_ledger_root_descriptor_count == 1
+    assert result.root_descriptor_count == 1
+    assert result.node_file_count == 10
+    assert result.reachable_node_count == 10
+    assert result.orphan_node_count == 0
+    assert dict(result.namespace_node_counts)["event_ledger"] == 10
 
 
 def test_historical_audit_reaches_every_retained_path_copy_root_without_false_orphans():
