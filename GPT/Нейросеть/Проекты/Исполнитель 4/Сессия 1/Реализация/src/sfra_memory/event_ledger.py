@@ -893,6 +893,21 @@ def prepare_event_ledger_commit(
         raise EventLedgerIndexError("expected event-ledger commit SHA is invalid")
     if pair.commit_sha != expected_head_sha:
         raise EventLedgerIndexError("event-ledger pair is not pinned to the exact expected commit")
+    if facet_assignment_lineage is None:
+        exact_port = getattr(pair.ordered, "_read_port", None)
+        if exact_port is not None:
+            sidecar_reader = getattr(exact_port, "read_file_streaming", None)
+            if not callable(sidecar_reader):
+                sidecar_reader = getattr(exact_port, "read_file", None)
+            if callable(sidecar_reader):
+                existing_sidecar_head = sidecar_reader(
+                    expected_head_sha,
+                    FACET_ASSIGNMENT_LINEAGE_HEAD_PATH,
+                )
+                if existing_sidecar_head is not None:
+                    raise EventLedgerIndexError(
+                        "an existing facet-assignment sidecar must be supplied and refreshed on every EventLedger append"
+                    )
     if facet_assignment_lineage is not None:
         if (
             facet_assignment_lineage.commit_sha is not None
