@@ -5969,3 +5969,86 @@ def test_network_event_ledger_exact_reads_and_all_index_roots_share_invocation_t
     assert "memory/v1/ledger/facet-assignment-lineage/v1/HEAD.json" in exact_read_paths
     assert any("facet-assignment-lineage" in path and "/index-nodes/" in path for path in exact_read_paths)
     assert blob_entry_reads
+
+
+def test_chunked_interaction_transcript_stream_accepts_arbitrary_utf8_boundaries() -> None:
+    entries = [
+        {"content": "Привет, мир", "entry_id": "entry-1"},
+        {"entry_id": "entry-2", "content": "emoji: 🙂"},
+    ]
+    raw = canonical_json_bytes(entries)
+    verifier = event_ledger_module._CanonicalJsonObjectArrayStream()
+
+    # Splitting every byte forces multibyte UTF-8 sequences and JSON tokens
+    # across feed boundaries without allowing the verifier to join the payload.
+    for byte in raw:
+        verifier.feed(bytes([byte]))
+    verifier.finish()
+
+
+def test_chunked_interaction_transcript_stream_accepts_empty_array() -> None:
+    verifier = event_ledger_module._CanonicalJsonObjectArrayStream()
+    verifier.feed(b"[")
+    verifier.feed(b"]")
+    verifier.finish()
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        b'[{"b":1,"a":2}]',       # keys are not in canonical order
+        b'[{"a": 1}]',            # insignificant whitespace is not canonical
+        b'[1]',                   # entries must be JSON objects
+        b'[{"a":1},]',             # trailing comma
+        b'[{"a":1,"a":1}]',       # duplicate keys
+        b'[{"a":NaN}]',            # non-finite numbers are not canonical JSON
+        b'[{"a":1}] trailing',    # trailing bytes after the array
+        b'[{"a":1}',               # unterminated array
+        b'[{"a":"unterminated}]', # unterminated JSON string/object
+    ],
+)
+def test_chunked_interaction_transcript_stream_rejects_noncanonical_json(raw: bytes) -> None:
+    verifier = event_ledger_module._CanonicalJsonObjectArrayStream()
+    with pytest.raises(EventLedgerStreamAuditError):
+        for offset in range(0, len(raw), 3):
+            verifier.feed(raw[offset:offset + 3])
+        verifier.finish()
+
+
+def test_chunked_interaction_transcript_stream_rejects_invalid_utf8() -> None:
+    verifier = event_ledger_module._CanonicalJsonObjectArrayStream()
+    with pytest.raises(EventLedgerStreamAuditError):
+        verifier.feed(b'[{"content":"\xff"}]')
+        verifier.finish()
+
+def test_chunked_interaction_transcript_parser_decodes_each_entry_only_once() -> None:
+    class CountingDecoder:
+        def __init__(self) -> None:
+            self._decoder = json.JSONDecoder()
+            self.calls = 0
+            self.input_characters = 0
+
+        def raw_decode(self, value: str, idx: int = 0):
+            self.calls += 1
+            self.input_characters += len(value) - idx
+            return self._decoder.raw_decode(value, idx)
+
+    entry = {
+        "content": "x" * (1024 * 1024),
+        "entry_id": "one-large-entry",
+    }
+    raw = canonical_json_bytes([entry])
+    object_bytes = canonical_json_bytes(entry)
+    verifier = event_ledger_module._CanonicalJsonObjectArrayStream()
+    decoder = CountingDecoder()
+    verifier._json_decoder = decoder
+
+    for offset in range(0, len(raw), 4_096):
+        verifier.feed(raw[offset:offset + 4_096])
+    verifier.finish()
+
+    # A large object split into many chunks is parsed once, not reparsed from
+    # byte zero after every incomplete chunk.
+    assert decoder.calls == 1
+    assert decoder.input_characters == len(object_bytes)
+
