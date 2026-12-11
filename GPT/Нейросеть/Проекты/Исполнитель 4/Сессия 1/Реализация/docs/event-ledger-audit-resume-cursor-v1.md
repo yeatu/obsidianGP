@@ -81,6 +81,8 @@ The audit-profile digest must bind every option that changes the work or result,
 
 The exact commit, HEAD digest, root digest and event count are re-read and compared at every invocation. A branch-head advance does not invalidate an audit pinned to an immutable commit. A different commit, HEAD, root, event count, profile, or incompatible auditor contract does.
 
+The cursor/report binding must also capture every root that is an input to the selected profile. At minimum this includes the exact catalogue descriptor digest and its four family root digests when catalogue auditing is enabled, plus the companion facet-assignment-lineage HEAD digest and its four root digests when lineage auditing is enabled. Although the Git commit already pins those blobs, naming their digests makes the audited scope independently inspectable and prevents a report from ambiguously describing which optional structures were checked.
+
 ## Checkpoint state
 
 A Mode B authenticated checkpoint, if separately authorized, must carry only bounded continuation state. At minimum:
@@ -111,6 +113,53 @@ A future resumable implementation should expose explicit phases rather than trea
 A Mode A cursor records the current phase and a phase-local verified-item count. On resume, all earlier required phases are replayed fully, then the current phase's prefix is replayed up to that count. This rule also applies when the cursor sits at the first item of a phase: prerequisite phases are still replayed and revalidated. Traversal order is part of the auditor contract and is bound by the auditor/profile version. A phase that cannot offer deterministic exact-commit traversal cannot support Mode A skip-by-count and must restart from its beginning on every invocation.
 
 An audit profile must decide which phases are mandatory for its named assurance level. Omitting an optional scan must be visible in the result; it must not be confused with a completed full-integrity profile.
+
+### Final report identity and coverage
+
+A terminal report must serialize its audit identity and phase coverage explicitly. The minimum report envelope is:
+
+```json
+{
+  "format": "sfra.memory.audit-report.v1",
+  "auditor_contract": "sfra.memory.audit-profile.v1",
+  "audit_profile_sha256": "sha256:<64-hex>",
+  "completion_status": "complete",
+  "snapshot": {
+    "repository": "yeatu/obsidianGP",
+    "memory_commit_sha": "<40-hex>",
+    "event_head_sha256": "sha256:<64-hex>",
+    "event_root_sha256": "sha256:<64-hex>",
+    "catalogue_descriptor_sha256": "sha256:<64-hex-or-null>",
+    "catalogue_family_root_sha256": {
+      "knowledge": "sha256:<64-hex-or-null>",
+      "interactions": "sha256:<64-hex-or-null>",
+      "assignments": "sha256:<64-hex-or-null>",
+      "computation_artifacts": "sha256:<64-hex-or-null>"
+    },
+    "facet_assignment_lineage_head_sha256": "sha256:<64-hex-or-null>",
+    "facet_assignment_lineage_root_sha256": {
+      "sequence": "sha256:<64-hex-or-null>",
+      "assignment_id": "sha256:<64-hex-or-null>",
+      "reviewed_successor": "sha256:<64-hex-or-null>",
+      "cardinality_group": "sha256:<64-hex-or-null>"
+    }
+  },
+  "phase_coverage": {
+    "required": ["events", "index_reconciliation"],
+    "completed": ["events", "index_reconciliation"],
+    "not_requested": ["orphan_payload_chunks"],
+    "incomplete": []
+  }
+}
+```
+
+This is illustrative and deliberately content-free; the actual schema must reject unknown fields and validate digest/null forms. The profile digest binds the requested phase set, their order, input-root requirements, page/work limits and auditor contract version. The report includes the same profile digest and exact snapshot roots so a reviewer can reproduce the scope.
+
+`completion_status` is `partial` until every required phase finishes, then `complete`. A complete report means **complete for the named profile**, not that every possible optional scan ran. The `required`, `completed`, `not_requested`, and `incomplete` phase sets must be disjoint and their union must equal the supported phase universe for that auditor contract. Any phase selected by the profile is required and cannot be reported as not requested.
+
+Preserve the existing counter distinction: a counter of `0` means the phase ran and found zero matching files/items; `null` means the phase did not run or its result is not applicable. For example, `orphan_payload_chunk_file_count: 0` is a completed empty scan, while `orphan_payload_chunk_file_count: null` is not evidence that the namespace is clean. Keep `null` for unrequested optional phases rather than coercing to zero. A partial report must not be exposed as the final integrity result or cached under the same type as a completed attestation.
+
+The snapshot block must include catalogue descriptor/family root digests and companion lineage HEAD/root digests whenever those structures are inputs to the selected profile. A commit SHA alone is not a sufficiently descriptive audit report even though it cryptographically pins the tree.
 
 A partial invocation returns only progress metadata and a continuation cursor. It must not return `success=true`, a final integrity report, or a result that callers can mistake for a complete audit. The terminal result is emitted only when all required phases finish and all streamed counts reconcile with the pinned roots/HEAD.
 
