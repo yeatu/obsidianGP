@@ -35,8 +35,10 @@ from .payload_chunk_manifest import (
     PayloadChunkManifest,
     PayloadChunkManifestError,
     PayloadChunkManifestPart,
+    PayloadChunkVerificationResult,
     build_payload_chunk_manifest_v2,
     parse_payload_chunk_manifest,
+    verify_payload_chunk_manifest,
 )
 
 __all__ = [
@@ -74,8 +76,10 @@ __all__ = [
     "PayloadChunkManifest",
     "PayloadChunkManifestError",
     "PayloadChunkManifestPart",
+    "PayloadChunkVerificationResult",
     "build_payload_chunk_manifest_v2",
     "parse_payload_chunk_manifest",
+    "verify_payload_chunk_manifest",
     "MemoryWriteRequestError",
     "process_write_request",
     "canonical_json_bytes",
