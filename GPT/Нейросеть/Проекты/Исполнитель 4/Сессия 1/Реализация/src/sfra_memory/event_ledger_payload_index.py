@@ -201,6 +201,18 @@ class EventLedgerPayloadChunkIndex:
                 raise
             raise EventLedgerPayloadIndexError(f"payload-chunk root cannot be opened: {exc}") from exc
 
+    def set_tree_get_budget(self, tree_get_budget: Any | None) -> None:
+        """Bind one invocation-wide Git Tree request budget to lazy map reads."""
+        if tree_get_budget is not None:
+            from .github_gitdata import GitTreeRequestBudget
+
+            if not isinstance(tree_get_budget, GitTreeRequestBudget):
+                raise EventLedgerPayloadIndexError(
+                    "payload map Tree GET budget has an invalid type"
+                )
+        self._tree_get_budget = tree_get_budget
+        self._payload_chunks._read_tree_get_budget = tree_get_budget
+
     def clear_cache(self) -> None:
         """Drop lazy B+ node/reference caches after one bounded audit page."""
         self._payload_chunks.nodes.clear()
