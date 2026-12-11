@@ -15,6 +15,7 @@ from sfra_memory.audit_contract import (
     serialize_audit_report,
 )
 from sfra_memory.audit_resume_cursor import (
+    AUDIT_RESUME_CURSOR_FORMAT,
     AUDIT_RESUME_CURSOR_PREFIX,
     AuditResumeCursor,
 )
@@ -3232,6 +3233,12 @@ def test_streaming_event_audit_cursor_uses_the_canonical_audit_profile(scan_opti
     encoded = partial.next_cursor.removeprefix(AUDIT_RESUME_CURSOR_PREFIX)
     raw = base64.urlsafe_b64decode(encoded + ("=" * ((4 - len(encoded) % 4) % 4)))
     cursor = json.loads(raw.decode("utf-8"))
+    assert cursor["format"] == AUDIT_RESUME_CURSOR_FORMAT
+    assert cursor["schema_version"] == 1
+    assert cursor["checkpoint_mode"] == "replay"
+    assert cursor["phase"] == "events"
+    assert cursor["phase_position"] == 1
+    assert cursor["snapshot"] == partial.audit_report["snapshot"]
     assert cursor["audit_profile_sha256"] == profile.sha256
     assert cursor["auditor_contract"] == profile.auditor_contract
     assert "catalogue_objects" in profile.required_phases if scan_options.get("scan_catalogue_objects") else "catalogue_objects" not in profile.required_phases
