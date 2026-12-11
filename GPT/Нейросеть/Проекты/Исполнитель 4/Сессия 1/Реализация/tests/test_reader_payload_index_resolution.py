@@ -31,7 +31,58 @@ from sfra_memory.reader import MemoryReadError, MemoryReader
 
 
 COMMIT = "a" * 40
+CATALOGUE_PATH = "memory/v1/catalogue/current.json"
 INTERACTION_MEDIA = "application/vnd.sfra.interaction-entries+json"
+
+
+def _v1_catalogue_bytes() -> bytes:
+    return canonical_json_bytes({
+        "format": "sfra.memory.catalogue.v1",
+        "schema_version": 1,
+        "branch": "sfra-memory",
+        "root": "memory/v1",
+    })
+
+
+def _candidate_v2_catalogue_bytes(generation: int = 1) -> bytes:
+    digest = "0" * 64
+    pointers = {
+        family: {
+            "path": (
+                f"memory/v1/catalogue/index-roots/{family}/sha256/{digest}.json"
+            ),
+            "sha256": "sha256:" + digest,
+            "count": 0,
+        }
+        for family in (
+            "knowledge_records",
+            "interaction_records",
+            "facet_assignments",
+            "computation_artifacts",
+        )
+    }
+    return canonical_json_bytes({
+        "format": "sfra.memory.catalogue.v2",
+        "schema_version": 2,
+        "generation": generation,
+        "branch": "sfra-memory",
+        "root": "memory/v1",
+        "taxonomy": {
+            "taxonomy_id": "sfra.core",
+            "version": 1,
+            "path": "memory/v1/taxonomy/core-v1.json",
+            "sha256": None,
+            "status": "draft",
+        },
+        "source_snapshots": [],
+        "catalogue_indexes": pointers,
+        "event_head": {
+            "sequence": generation,
+            "event_id": "candidate-seed",
+            "event_sha256": "sha256:" + "1" * 64,
+        } if generation else None,
+        "updated_at": None,
+    })
 
 
 class ExactCommitPort:
@@ -219,6 +270,7 @@ def test_reader_keeps_legacy_v1_manifest_reads_when_no_eventledger_head_exists()
         "parts": [{"path": path, "sha256": digest, "byte_size": len(payload)}],
     }
     port.files[path] = payload
+    port.files[CATALOGUE_PATH] = _v1_catalogue_bytes()
 
     restored = MemoryReader(port)._read_payload_manifest_bytes(
         COMMIT,
@@ -227,7 +279,10 @@ def test_reader_keeps_legacy_v1_manifest_reads_when_no_eventledger_head_exists()
     )
 
     assert restored == payload
-    assert (COMMIT, path) in port.calls
+    assert port.calls == [
+        (COMMIT, CATALOGUE_PATH),
+        (COMMIT, path),
+    ]
 
 
 def test_candidate_v2_snapshot_with_records_fails_closed_when_eventledger_head_is_missing() -> None:
@@ -297,3 +352,45 @@ def test_reader_resolves_v2_digest_only_map_to_the_legacy_flat_path() -> None:
 
     assert restored == payload
     assert (COMMIT, flat_path) in port.calls
+
+def test_evicted_v2_snapshot_metadata_is_reclassified_before_legacy_fallback() -> None:
+    port = ExactCommitPort()
+    port.files[CATALOGUE_PATH] = _candidate_v2_catalogue_bytes(generation=1)
+    payload = b"candidate payload must not bypass the EventLedger map"
+    digest = content_digest(payload)
+    chunk_path = payload_chunk_path("interactions", digest, FLAT_SHA256_V1)
+    port.files[chunk_path] = payload
+    manifest = {
+        "media_type": INTERACTION_MEDIA,
+        "sha256": digest,
+        "byte_size": len(payload),
+        "parts": [{
+            "path": chunk_path,
+            "sha256": digest,
+            "byte_size": len(payload),
+        }],
+    }
+    reader = _candidate_reader(port)
+
+    # Force the original candidate snapshot out of the eight-entry metadata LRU.
+    for index in range(1, 10):
+        reader._remember_snapshot(
+            f"{index:040x}",
+            {"format": "sfra.memory.catalogue.v1", "generation": 1},
+        )
+    assert COMMIT not in reader._snapshot_meta
+
+    with pytest.raises(MemoryReadError, match="EventLedger HEAD is missing"):
+        reader._read_payload_manifest_bytes(
+            COMMIT,
+            manifest,
+            namespace="interactions",
+            expected_media_type=INTERACTION_MEDIA,
+        )
+
+    assert port.calls == [
+        (COMMIT, CATALOGUE_PATH),
+        (COMMIT, EVENT_LEDGER_HEAD_PATH),
+    ]
+    assert (COMMIT, chunk_path) not in port.calls
+

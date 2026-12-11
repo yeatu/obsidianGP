@@ -129,14 +129,23 @@ class MemoryReader:
         """Open the EventLedger payload map at exactly one immutable commit.
 
         Legacy v1 snapshots may predate the EventLedger HEAD and retain their
-        verified manifest-path read behaviour. A v2 catalogue with published
-        records may not silently fall back when its EventLedger HEAD is absent.
+        verified manifest-path read behaviour. Snapshot metadata is cached only
+        as an optimization: on an LRU miss the exact catalogue is reopened and
+        classified before any legacy fallback is allowed. A v2 catalogue with
+        published records may not silently fall back when its EventLedger HEAD is absent.
         """
         snapshot = self._snapshot_meta.get(commit_sha)
-        # The payload map is a candidate-v2/v3 contract. Unclassified direct
-        # helper calls and validated legacy-v1 snapshots retain their historic
-        # exact-path hydration without probing for a candidate EventLedger.
-        if snapshot is None or snapshot[0] != "sfra.memory.catalogue.v2":
+        if snapshot is None:
+            # The metadata LRU is only a performance cache. A miss (including
+            # eviction while a read is in flight) must reclassify this exact
+            # immutable commit; an unknown SHA is never assumed to be legacy v1.
+            _, catalogue = self._snapshot(commit_sha, allow_v2=True)
+            generation = catalogue.get("generation", 0)
+            snapshot = (
+                str(catalogue.get("format")),
+                generation if type(generation) is int and generation >= 0 else 0,
+            )
+        if snapshot[0] != "sfra.memory.catalogue.v2":
             return None
 
         head_bytes = self._read_exact_file(commit_sha, EVENT_LEDGER_HEAD_PATH)
