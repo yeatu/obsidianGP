@@ -1072,8 +1072,17 @@ def test_public_auditor_rejects_v3_manifest_location_mismatch_before_chunk_read(
         )
         original_resolve = payload_index.resolve
 
-        def resolve(namespace: str, digest: str):
-            location = original_resolve(namespace, digest)
+        def resolve(
+            namespace: str,
+            digest: str,
+            *,
+            tree_get_budget=None,
+        ):
+            location = original_resolve(
+                namespace,
+                digest,
+                tree_get_budget=tree_get_budget,
+            )
             if location is None or digest != part["sha256"]:
                 return location
             return SimpleNamespace(
