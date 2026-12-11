@@ -119,16 +119,26 @@ def _taxonomy():
             "values": [{"value_id": "person", "label": "Person"}],
             "applies_to": ["entity"],
             "cardinality": "many",
+        }, {
+            "facet_id": "relation.kind",
+            "parent_id": None,
+            "label": "Relation kind",
+            "definition": "Classification of a relation.",
+            "kind": "classification",
+            "value_type": "controlled",
+            "values": [{"value_id": "membership", "label": "Membership"}],
+            "applies_to": ["relation"],
+            "cardinality": "many",
         }],
     }
 
 
-def _assignment(entity_id: str):
+def _assignment(entity_id: str, *, target_type: str = "entity", facet_id: str = "entity.kind", value: str = "person"):
     value = {
         "format": "sfra.facet-assignment.v1",
         "schema_version": 1,
         "target": {
-            "target_type": "entity",
+            "target_type": target_type,
             "target_id": entity_id,
             "content_hash": None,
             "source_commit_sha": None,
@@ -138,8 +148,8 @@ def _assignment(entity_id: str):
             "version": 2,
             "taxonomy_sha256": None,
         },
-        "facet_id": "entity.kind",
-        "value": "person",
+        "facet_id": facet_id,
+        "value": value,
         "state": "proposed",
         "origin": "model",
         "confidence": 0.91,
@@ -290,6 +300,34 @@ def test_v2_entity_registry_hydrates_entity_facet_assignments_from_paged_catalog
     assert result["entity_count"] == 1
     assert result["entities"][0]["entity_id"] == entity_id
     assert result["entities"][0]["facet_assignments"] == [assignment]
+
+
+def test_v2_entity_registry_hydrates_relation_facet_assignments_in_relation_results():
+    alice = _entity_record("fixture/person/relation-alice", "Synthetic Alice")
+    bob = _entity_record("fixture/person/relation-bob", "Synthetic Bob")
+    relation = _relation_record(
+        "member_of",
+        alice["body"]["entity"]["entity_id"],
+        bob["body"]["entity"]["entity_id"],
+    )
+    relation_id = relation["body"]["relation"]["relation_id"]
+    assignment = _assignment(
+        relation_id,
+        target_type="relation",
+        facet_id="relation.kind",
+        value="membership",
+    )
+    port = _registry_port([alice, bob, relation], [assignment])
+
+    result = MemoryReader(port).list_entity_relations(
+        alice["body"]["entity"]["entity_id"],
+        direction="outgoing",
+        commit_sha=COMMIT,
+    )
+
+    assert result["match_count"] == 1
+    assert result["relations"][0]["relation_id"] == relation_id
+    assert result["relations"][0]["facet_assignments"] == [assignment]
 
 
 def test_v2_entity_registry_fails_closed_on_missing_relation_endpoint():
