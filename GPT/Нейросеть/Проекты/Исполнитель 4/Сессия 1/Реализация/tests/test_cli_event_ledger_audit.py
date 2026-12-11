@@ -19,6 +19,10 @@ class FakeAuditResult:
     event_count: int
     page_count: int
     last_event_sha256: str | None
+    complete: bool = True
+    verified_event_count: int | None = None
+    next_cursor: str | None = None
+    replayed_page_count: int = 0
     event_record_file_count: int | None = None
     orphan_event_record_count: int | None = None
     catalogue_object_files_verified: int | None = None
@@ -142,6 +146,28 @@ def test_candidate_event_audit_cli_requires_an_exact_commit_sha():
             "audit-event-ledger",
             "--repository", "yeatu/obsidianGP",
         ])
+
+
+def test_candidate_event_audit_cli_forwards_resume_cursor_and_work_budgets(monkeypatch, capsys):
+    calls = install(monkeypatch)
+    cursor = "sfra.memory.audit-cursor.v1:synthetic"
+
+    assert cli.main([
+        "audit-event-ledger",
+        "--repository", "yeatu/obsidianGP",
+        "--commit-sha", PINNED_SHA,
+        "--resume-cursor", cursor,
+        "--max-pages", "3",
+        "--max-work-pages", "5",
+        "--scan-catalogue-objects",
+    ]) == 0
+
+    output = capsys.readouterr()
+    assert output.err == ""
+    assert calls[0]["resume_cursor"] == cursor
+    assert calls[0]["max_pages"] == 3
+    assert calls[0]["max_work_pages"] == 5
+    assert calls[0]["scan_catalogue_objects"] is True
 
 
 def test_candidate_event_audit_cli_reports_integrity_failures_without_traceback(
