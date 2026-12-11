@@ -694,7 +694,7 @@ def audit_historical_index_nodes(
                             if namespace == "catalogue" and prefix == INDEX_NODE_PATH_PREFIX:
                                 relative = node_path[len(prefix):]
                                 shard_match = re.fullmatch(
-                                    r"([0-9a-f]{2})/[0-9a-f]{62}\\.json",
+                                    r"([0-9a-f]{2})/[0-9a-f]{62}\.json",
                                     relative,
                                 )
                                 if shard_match is not None:
