@@ -279,3 +279,105 @@ def test_v3_writer_normalizes_catalogue_index_insert_errors(monkeypatch: pytest.
             chunk_locations=[(item[0], item[1], item[2])],
         )
 
+
+
+def test_v3_writer_normalizes_catalogue_preflight_lookup_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    writer = EventLedgerV3IndexWriter.empty_for_commit(ExactCommitPort(), COMMIT_SHA)
+    item = location_ref("interactions", "sha256:" + "a" * 64, FLAT_SHA256_V1)
+
+    def fail_get(_key: str) -> str | None:
+        raise CatalogueIndexError("synthetic payload-map preflight read failure")
+
+    monkeypatch.setattr(writer._pair.payload_chunks, "get", fail_get)
+    with pytest.raises(EventLedgerV3WriterError, match="payload location index lookup failed"):
+        writer.append_event(
+            "event-preflight-failure",
+            content_digest(b"event-preflight-failure"),
+            chunk_locations=[(item[0], item[1], item[2])],
+        )
+
+
+def test_v3_writer_normalizes_catalogue_event_id_append_lookup_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    writer = EventLedgerV3IndexWriter.empty_for_commit(ExactCommitPort(), COMMIT_SHA)
+
+    def fail_get(_key: str) -> str | None:
+        raise CatalogueIndexError("synthetic event-ID B+ read failure")
+
+    monkeypatch.setattr(writer._pair.event_ids, "get", fail_get)
+    with pytest.raises(EventLedgerV3WriterError, match="event index append failed"):
+        writer.append_event(
+            "event-id-read-failure",
+            content_digest(b"event-id-read-failure"),
+        )
+
+
+def test_v3_writer_normalizes_catalogue_idempotent_replay_lookup_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    writer = EventLedgerV3IndexWriter.empty_for_commit(ExactCommitPort(), COMMIT_SHA)
+    item = location_ref("interactions", "sha256:" + "b" * 64, FLAT_SHA256_V1)
+    event_id = "event-replay-read-failure"
+    event_sha = content_digest(event_id.encode())
+    assert writer.append_event(
+        event_id,
+        event_sha,
+        chunk_locations=[(item[0], item[1], item[2])],
+    )
+
+    original_get = writer._pair.payload_chunks.get
+    calls = 0
+
+    def fail_replay_get(key: str) -> str | None:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return original_get(key)
+        raise CatalogueIndexError("synthetic replay B+ read failure")
+
+    monkeypatch.setattr(writer._pair.payload_chunks, "get", fail_replay_get)
+    with pytest.raises(EventLedgerV3WriterError, match="idempotent payload location lookup failed"):
+        writer.append_event(
+            event_id,
+            event_sha,
+            chunk_locations=[(item[0], item[1], item[2])],
+        )
+
+
+def test_v3_writer_normalizes_catalogue_root_serialization_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    writer = EventLedgerV3IndexWriter.empty_for_commit(ExactCommitPort(), COMMIT_SHA)
+
+    def fail_root() -> bytes:
+        raise CatalogueIndexError("synthetic root serialization read failure")
+
+    monkeypatch.setattr(writer._pair, "root_descriptor", fail_root)
+    with pytest.raises(EventLedgerV3WriterError, match="root serialization failed"):
+        writer.root_descriptor()
+
+
+def test_v3_writer_normalizes_catalogue_pending_updates_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    writer = EventLedgerV3IndexWriter.empty_for_commit(ExactCommitPort(), COMMIT_SHA)
+
+    def fail_updates() -> dict[str, bytes]:
+        raise CatalogueIndexError("synthetic pending node serialization failure")
+
+    monkeypatch.setattr(writer._pair, "pending_updates", fail_updates)
+    with pytest.raises(EventLedgerV3WriterError, match="pending index updates could not be serialized"):
+        writer.pending_updates()
+
+
+def test_v3_writer_normalizes_catalogue_empty_bootstrap_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def fail_bootstrap(_port, _commit_sha):
+        raise CatalogueIndexError("synthetic empty bootstrap B+ creation failure")
+
+    monkeypatch.setattr(
+        "sfra_memory.event_ledger_v3_writer_index.empty_event_ledger_pair_for_commit",
+        fail_bootstrap,
+    )
+    with pytest.raises(EventLedgerV3WriterError, match="empty v3 index bootstrap failed"):
+        EventLedgerV3IndexWriter.empty_for_commit(ExactCommitPort(), COMMIT_SHA)
