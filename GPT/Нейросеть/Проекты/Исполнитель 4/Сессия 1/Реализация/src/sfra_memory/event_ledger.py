@@ -1683,12 +1683,19 @@ def audit_event_ledger_stream(
     if content_digest(root_bytes) != head["root_sha256"]:
         raise EventLedgerStreamAuditError("candidate EventLedger root digest does not match HEAD")
 
-    pair, payload_index = _open_event_ledger_audit_indexes(
-        port,
-        commit_sha,
-        root_bytes,
-        tree_get_budget=payload_tree_get_budget,
-    )
+    if payload_tree_get_budget is None:
+        pair, payload_index = _open_event_ledger_audit_indexes(
+            port,
+            commit_sha,
+            root_bytes,
+        )
+    else:
+        pair, payload_index = _open_event_ledger_audit_indexes(
+            port,
+            commit_sha,
+            root_bytes,
+            tree_get_budget=payload_tree_get_budget,
+        )
     if pair.event_count != event_count:
         raise EventLedgerStreamAuditError("event-ledger HEAD count disagrees with its event index roots")
     _validate_payload_inventory_mode(
