@@ -554,7 +554,6 @@ def test_audit_catalogue_objects_share_invocation_tree_budget_with_blob_walk() -
         port,
         PINNED_COMMIT,
         page_size=2,
-        network_backed=True,
         tree_get_budget=budget,
     )
 
@@ -578,7 +577,6 @@ def test_audit_catalogue_objects_rejects_network_path_only_adapter_before_reads(
         audit_catalogue_object_files(
             port,
             PINNED_COMMIT,
-            network_backed=True,
             tree_get_budget=budget,
         )
 
