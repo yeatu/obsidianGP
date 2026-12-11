@@ -3879,6 +3879,14 @@ def audit_event_ledger_stream(
                 "iter_file_entries() and read_blob_entry() together"
             )
         use_blob_entries = has_file_entries and has_blob_reader
+        if network_backed and not use_blob_entries:
+            # This is also checked before bootstrap reads above. Retain the
+            # local assertion so future call-site changes cannot add a
+            # path-only network fallback to the payload scanner.
+            raise EventLedgerStreamAuditError(
+                "network-backed payload chunk inventory requires "
+                "iter_file_entries() and read_blob_entry() together"
+            )
         iter_paths = getattr(port, "iter_paths", None)
         if not use_blob_entries and not callable(iter_paths):
             raise EventLedgerStreamAuditError(
@@ -3888,6 +3896,7 @@ def audit_event_ledger_stream(
         payload_chunk_file_count = 0
         orphan_payload_chunk_file_count = 0
         indexed_payload_chunk_file_count = 0
+        payload_phase_item_position = 0
         try:
             for namespace in ("interactions", "artifacts"):
                 prefix = f"memory/v1/{namespace}/chunks/"
@@ -3895,7 +3904,11 @@ def audit_event_ledger_stream(
                 # retaining a corpus-sized set of paths or digests.
                 shard_counts = [0] * 256
                 inventory = (
-                    iter_file_entries(commit_sha, prefix)
+                    iter_file_entries(
+                        commit_sha,
+                        prefix,
+                        tree_get_budget=bootstrap_tree_get_budget,
+                    )
                     if use_blob_entries
                     else iter_paths(commit_sha, prefix)
                 )
@@ -3930,7 +3943,23 @@ def audit_event_ledger_stream(
                     except PayloadChunkPathError as exc:
                         raise EventLedgerStreamAuditError(
                             f"payload chunk directory contains a non-canonical physical path: {exc}"
-                        ) from exc
+                        ) from None
+
+                    if (
+                        phase_target == "orphan_payload_chunks"
+                        and max_phase_items_per_invocation is not None
+                        and payload_phase_item_position
+                        >= payload_phase_prefix_position + max_phase_items_per_invocation
+                    ):
+                        if orphan_payload_chunk_file_count:
+                            raise EventLedgerStreamAuditError(
+                                "payload chunk inventory contains "
+                                f"{orphan_payload_chunk_file_count} unindexed orphan file(s)"
+                            )
+                        ensure_payload_phase_next_batch_capacity()
+                        return build_partial_payload_inventory_result(
+                            payload_phase_item_position
+                        )
 
                     if shard_index is not None:
                         shard_counts[shard_index] += 1
@@ -3942,6 +3971,7 @@ def audit_event_ledger_stream(
 
                     consume_inventory_item("payload chunks")
                     payload_chunk_file_count += 1
+                    payload_phase_item_position += 1
                     chunk = (
                         read_blob_entry(entry)
                         if use_blob_entries
@@ -4000,6 +4030,13 @@ def audit_event_ledger_stream(
         except Exception as exc:
             raise EventLedgerStreamAuditError("streaming payload-chunk path enumeration failed") from exc
 
+        if (
+            phase_target == "orphan_payload_chunks"
+            and payload_phase_prefix_position > payload_phase_item_position
+        ):
+            raise EventLedgerStreamAuditError(
+                "phase-aware audit cursor position exceeds the exact-commit payload chunk inventory"
+            )
         if orphan_payload_chunk_file_count:
             raise EventLedgerStreamAuditError(
                 f"payload chunk directories contain {orphan_payload_chunk_file_count} unindexed orphan file(s)"
