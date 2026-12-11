@@ -345,3 +345,31 @@ def test_v2_entity_registry_paginates_knowledge_catalogue_beyond_one_page():
     assert len(index_node_reads) >= 2
     assert all(commit_sha == COMMIT for commit_sha, _path in port.calls)
     assert not hasattr(port, "list_paths")
+
+
+def test_v2_entity_registry_paginates_facet_assignment_catalogue_beyond_one_page():
+    entity = _entity_record("fixture/person/facet-pages", "Synthetic Person")
+    entity_id = entity["body"]["entity"]["entity_id"]
+    assignments = []
+    for number in range(130):
+        assignment = _assignment(entity_id)
+        assignment["evidence"][0]["reference"] = f"synthetic-rule-{number:03d}"
+        assignment["assignment_id"] = logical_record_id(assignment, "assignment_id")
+        assignments.append(assignment)
+
+    port = _registry_port([entity], assignments)
+    result = MemoryReader(port).list_entity_registry(commit_sha=COMMIT)
+
+    assert result["entity_count"] == 1
+    hydrated = result["entities"][0]["facet_assignments"]
+    assert len(hydrated) == 130
+    assert [item["assignment_id"] for item in hydrated] == [
+        item["assignment_id"] for item in assignments
+    ]
+    assignment_node_reads = [
+        path for commit_sha, path in port.calls
+        if commit_sha == COMMIT and path.startswith(INDEX_NODE_PATH_PREFIX)
+    ]
+    assert len(assignment_node_reads) >= 3
+    assert all(commit_sha == COMMIT for commit_sha, _path in port.calls)
+    assert not hasattr(port, "list_paths")
