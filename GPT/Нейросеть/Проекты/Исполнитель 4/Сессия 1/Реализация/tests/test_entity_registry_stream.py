@@ -247,7 +247,13 @@ def _entity_audit_port() -> _EntityAuditPort:
     return _EntityAuditPort(files)
 
 
-def _append_entity_audit_record(port: _EntityAuditPort, record: dict, number: int) -> None:
+def _append_entity_audit_record(
+    port: _EntityAuditPort,
+    record: dict,
+    number: int,
+    *,
+    target_type: str | None = None,
+) -> None:
     head_bytes = port.read_file(port.head, EVENT_LEDGER_HEAD_PATH)
     assert head_bytes is not None
     head = json.loads(head_bytes)
@@ -265,7 +271,7 @@ def _append_entity_audit_record(port: _EntityAuditPort, record: dict, number: in
         "created_at": "2026-12-11T00:00:00Z",
         "actor": {"actor_type": "system", "actor_id": "synthetic-audit-test"},
         "target": {
-            "target_type": "knowledge_record",
+            "target_type": target_type or record["record_kind"],
             "target_id": record["record_id"],
         },
         "payload_sha256": content_digest(payload),
@@ -306,6 +312,18 @@ def test_candidate_stream_audit_replays_entity_revisions_and_relation_endpoints(
     assert result.entities_verified == 2
     assert result.relation_revisions_verified == 1
     assert result.relations_verified == 1
+
+
+def test_candidate_stream_audit_rejects_entity_event_with_relation_target_type():
+    entity = entity_record("stream-target-kind", "Target Kind Entity")
+    port = _entity_audit_port()
+    _append_entity_audit_record(port, entity, 1, target_type="relation")
+
+    with pytest.raises(
+        EventLedgerStreamAuditError,
+        match="event payload record type or logical identity does not match its event target",
+    ):
+        audit_event_ledger_stream(port, port.head, page_size=1)
 
 
 def test_candidate_stream_audit_rejects_entity_revision_fork():
