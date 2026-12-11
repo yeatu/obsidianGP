@@ -1514,8 +1514,11 @@ def audit_event_ledger_stream(
     the legacy exact-commit iter_paths(commit_sha, prefix) + read_file fallback.
     Physical orphan scans reconcile v2 digest-only entries against flat
     paths and v3 descriptor entries against their exact flat or sharded paths.
-    Every v3 descriptor is resolved from the same pinned commit. Taxonomy
-    proposal/activation snapshots are replayed in event
+    Every v3 descriptor is resolved from the same pinned commit. This inventory
+    covers payload chunk files only; immutable descriptor objects under
+    ledger/v3/payload-chunk-locations are opened when referenced by the map but
+    are not independently enumerated for orphan descriptor-blob detection.
+    Taxonomy proposal/activation snapshots are replayed in event
     order against the initial taxonomy and final catalogue pointer. Facet
     assignment proposals, review transitions, cardinality-one constraints and
     all four companion-index roots are reconciled without a process-wide
