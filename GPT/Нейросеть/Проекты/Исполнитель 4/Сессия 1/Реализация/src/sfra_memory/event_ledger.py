@@ -1345,7 +1345,10 @@ def audit_event_ledger_stream(
     and each event's canonical payload object. Interaction/artifact payload
     manifests are checked one chunk at a time, with a 20 MiB per-record bound.
     Tree-node caches are cleared after every page so memory use does not grow
-    with ledger length.
+    with ledger length. Pass max_pages to stop at a page boundary and
+    resume_cursor to continue the same exact-commit audit. Partial results are
+    explicitly marked incomplete; only the final page triggers end-of-stream
+    and orphan reconciliation.
 
     Set the orphan-scan flags when the port provides iter_paths(commit_sha,
     prefix). Each scan streams its namespace and performs bounded point
@@ -1614,7 +1617,11 @@ def audit_event_ledger_stream(
             or not isinstance(last_event_created_at, str)
         ):
             raise EventLedgerStreamAuditError("audit continuation cursor event-chain state is malformed")
-        if event_id_key(last_event_id) != last_event_id_key:
+        try:
+            cursor_event_id_key = event_id_key(last_event_id)
+        except EventLedgerIndexError:
+            raise EventLedgerStreamAuditError("audit continuation cursor event ID is invalid") from None
+        if cursor_event_id_key != last_event_id_key:
             raise EventLedgerStreamAuditError("audit continuation cursor event ID key is inconsistent")
         if last_facet_assignment_sequence is not None and (
             type(last_facet_assignment_sequence) is not int
@@ -1914,7 +1921,11 @@ def audit_event_ledger_stream(
         for saved_path in resume_taxonomy_paths:
             if saved_path == TAXONOMY_INITIAL_PATH:
                 if saved_path == resume_timeline_path:
-                    if content_digest(read_exact_file(commit_sha, saved_path) or b"") != resume_timeline_digest:
+                    initial_taxonomy_bytes = read_exact_file(commit_sha, saved_path)
+                    if (
+                        initial_taxonomy_bytes is None
+                        or content_digest(initial_taxonomy_bytes) != resume_timeline_digest
+                    ):
                         raise EventLedgerStreamAuditError("audit continuation cursor initial taxonomy digest is inconsistent")
                     restored_current_taxonomy = timeline_taxonomy
                 continue
@@ -1922,6 +1933,8 @@ def audit_event_ledger_stream(
             if match is None:
                 raise EventLedgerStreamAuditError("audit continuation cursor contains a non-canonical taxonomy path")
             saved_digest = "sha256:" + match.group(4)
+            if saved_path == resume_timeline_path and saved_digest != resume_timeline_digest:
+                raise EventLedgerStreamAuditError("audit continuation cursor current taxonomy digest is inconsistent")
             restored_snapshot, _restored_bytes = read_taxonomy_snapshot(
                 saved_path,
                 saved_digest,
