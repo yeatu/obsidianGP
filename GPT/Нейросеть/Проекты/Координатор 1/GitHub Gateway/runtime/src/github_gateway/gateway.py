@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import math
 import re
 import random
 import sqlite3
@@ -17,6 +18,19 @@ from typing import Any, Callable, Iterator, Mapping, Protocol
 
 
 MAX_CACHE_BODY_BYTES = 8 * 1024 * 1024
+
+
+def _finite_positive_number(value: Any, name: str) -> float:
+    """Normalize a configured duration/TTL to a finite positive float."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{name} must be a finite positive number")
+    try:
+        normalized = float(value)
+    except (OverflowError, TypeError, ValueError):
+        raise ValueError(f"{name} must be a finite positive number") from None
+    if not math.isfinite(normalized) or normalized <= 0:
+        raise ValueError(f"{name} must be a finite positive number")
+    return normalized
 
 
 class GatewayError(RuntimeError):
@@ -651,6 +665,25 @@ class SQLiteStore:
                 "request_events": events.rowcount,
             }
 
+    def health_check(self) -> dict[str, Any]:
+        """Check SQLite integrity and the exact schema version without exposing its path."""
+        connection = self._connect()
+        try:
+            integrity = connection.execute("PRAGMA quick_check").fetchone()
+            version = connection.execute(
+                "SELECT version FROM schema_meta LIMIT 1"
+            ).fetchone()
+            if (
+                integrity is None
+                or integrity[0] != "ok"
+                or version is None
+                or int(version["version"]) != self.SCHEMA_VERSION
+            ):
+                raise RuntimeError("Gateway SQLite health check failed")
+            return {"storage": "sqlite", "schema_version": self.SCHEMA_VERSION}
+        finally:
+            connection.close()
+
 
 class GatewayService:
     """Read-only request service; transport owns credentials and is injected."""
@@ -682,8 +715,33 @@ class GatewayService:
     ):
         if not allowed_repositories:
             raise ValueError("At least one repository must be allowlisted")
-        if lease_ttl <= heartbeat_interval or heartbeat_interval <= 0:
-            raise ValueError("lease_ttl must be greater than a positive heartbeat_interval")
+
+        lease_ttl = _finite_positive_number(lease_ttl, "lease_ttl")
+        heartbeat_interval = _finite_positive_number(heartbeat_interval, "heartbeat_interval")
+        upstream_timeout = _finite_positive_number(upstream_timeout, "upstream_timeout")
+        wait_timeout = _finite_positive_number(wait_timeout, "wait_timeout")
+        poll_interval = _finite_positive_number(poll_interval, "poll_interval")
+        backoff_base_seconds = _finite_positive_number(
+            backoff_base_seconds, "backoff_base_seconds"
+        )
+        backoff_cap_seconds = _finite_positive_number(
+            backoff_cap_seconds, "backoff_cap_seconds"
+        )
+        owner_total_timeout = _finite_positive_number(
+            owner_total_timeout, "owner_total_timeout"
+        )
+        secondary_backoff_base_seconds = _finite_positive_number(
+            secondary_backoff_base_seconds, "secondary_backoff_base_seconds"
+        )
+        secondary_backoff_cap_seconds = _finite_positive_number(
+            secondary_backoff_cap_seconds, "secondary_backoff_cap_seconds"
+        )
+        terminal_workflow_ttl_seconds = _finite_positive_number(
+            terminal_workflow_ttl_seconds, "terminal_workflow_ttl_seconds"
+        )
+
+        if lease_ttl <= heartbeat_interval:
+            raise ValueError("lease_ttl must be greater than heartbeat_interval")
         self.store = store
         self.transport = transport
         credential_scope = getattr(transport, "credential_scope", None)
@@ -700,20 +758,16 @@ class GatewayService:
         self.upstream_timeout = upstream_timeout
         self.wait_timeout = wait_timeout
         self.poll_interval = poll_interval
-        if not 1 <= max_upstream_attempts <= 3:
-            raise ValueError("max_upstream_attempts must be between 1 and 3")
-        if backoff_base_seconds <= 0 or backoff_cap_seconds < backoff_base_seconds:
-            raise ValueError("Invalid transient retry backoff bounds")
-        if owner_total_timeout <= 0 or owner_total_timeout > lease_ttl:
-            raise ValueError(
-                "owner_total_timeout must be positive and no longer than lease_ttl"
-            )
+        if type(max_upstream_attempts) is not int or not 1 <= max_upstream_attempts <= 3:
+            raise ValueError("max_upstream_attempts must be an integer between 1 and 3")
+        if backoff_cap_seconds < backoff_base_seconds:
+            raise ValueError("backoff_cap_seconds must be >= backoff_base_seconds")
         if secondary_backoff_base_seconds < 60:
-            raise ValueError("Secondary backoff base must be at least 60 seconds")
+            raise ValueError("secondary_backoff_base_seconds must be at least 60 seconds")
         if secondary_backoff_cap_seconds < secondary_backoff_base_seconds:
-            raise ValueError("Secondary backoff cap must be >= its base")
-        if terminal_workflow_ttl_seconds <= 0:
-            raise ValueError("terminal_workflow_ttl_seconds must be positive")
+            raise ValueError(
+                "secondary_backoff_cap_seconds must be >= secondary_backoff_base_seconds"
+            )
         if type(max_response_bytes) is not int or not 1 <= max_response_bytes <= MAX_CACHE_BODY_BYTES:
             raise ValueError(
                 f"max_response_bytes must be between 1 and {MAX_CACHE_BODY_BYTES}"
@@ -727,17 +781,26 @@ class GatewayService:
         self.secondary_backoff_base_seconds = secondary_backoff_base_seconds
         self.secondary_backoff_cap_seconds = secondary_backoff_cap_seconds
         self.random_source = random_source
-        self.ttl_policy = dict(ttl_policy or {
-            "repository": 15.0,
-            "branch": 15.0,
-            "pull_request": 15.0,
-            "pull_request_files": 60.0,
-            "commit": 600.0,
-            "workflow_runs": 30.0,
-            "workflow_jobs": 30.0,
-        })
-        if any(value <= 0 for value in self.ttl_policy.values()):
-            raise ValueError("All configured TTL values must be positive")
+        if ttl_policy is not None and not isinstance(ttl_policy, Mapping):
+            raise ValueError("ttl_policy must be a mapping of resource names to finite positive TTLs")
+        try:
+            self.ttl_policy = dict(ttl_policy or {
+                "repository": 15.0,
+                "branch": 15.0,
+                "pull_request": 15.0,
+                "pull_request_files": 60.0,
+                "commit": 600.0,
+                "workflow_runs": 30.0,
+                "workflow_jobs": 30.0,
+            })
+        except (TypeError, ValueError):
+            raise ValueError("ttl_policy must be a mapping of resource names to finite positive TTLs") from None
+        for resource_type, value in self.ttl_policy.items():
+            if not isinstance(resource_type, str) or not resource_type:
+                raise ValueError("ttl_policy resource names must be non-empty strings")
+            self.ttl_policy[resource_type] = _finite_positive_number(
+                value, f"ttl_policy[{resource_type!r}]"
+            )
         self.clock = clock
 
     async def _db(self, method_name: str, *args: Any, **kwargs: Any) -> Any:
@@ -943,6 +1006,45 @@ class GatewayService:
             base_sha=base_sha if base_sha is not None else entry.get("base_sha"),
             may_be_truncated=may_be_truncated,
         )
+
+    async def get_resource(
+        self,
+        *,
+        path: str,
+        params: Mapping[str, Any],
+        principal_scope: str,
+        head_sha: str | None = None,
+    ) -> GatewayResult:
+        """Read an allowlisted resource while deriving its provenance identity server-side."""
+        self._validate_request(path, params)
+        resource_type, resource_id = self._expected_resource(path)
+        return await self.get_json(
+            path=path,
+            params=params,
+            principal_scope=principal_scope,
+            resource_type=resource_type,
+            resource_id=resource_id,
+            head_sha=head_sha,
+        )
+
+    async def health(self) -> dict[str, Any]:
+        """Return safe readiness metadata; never expose paths or credential material."""
+        try:
+            storage = await self._db("health_check")
+        except Exception:
+            return {
+                "status": "degraded",
+                "mode": "read-only",
+                "storage": "unavailable",
+            }
+        return {
+            "status": "ok",
+            "mode": "read-only",
+            "storage": storage["storage"],
+            "schema_version": storage["schema_version"],
+            "allowlisted_repositories": sorted(self.allowed_repositories),
+            "credential_provider": "injected",
+        }
 
     async def get_json(
         self,
@@ -1185,13 +1287,63 @@ class GatewayService:
 
         return now + max(60.0, self.secondary_backoff_base_seconds)
 
+    async def _sleep_with_heartbeat(
+        self, *, fingerprint: str, owner_token: str, delay: float
+    ) -> None:
+        """Keep the single-flight lease alive while an owner waits between retries."""
+        if delay <= 0:
+            return
+
+        stop = asyncio.Event()
+        lease_lost = asyncio.Event()
+
+        async def heartbeat() -> None:
+            while True:
+                try:
+                    await asyncio.wait_for(stop.wait(), timeout=self.heartbeat_interval)
+                    return
+                except asyncio.TimeoutError:
+                    try:
+                        now = self.clock()
+                        renewed = await self._db(
+                            "renew_lease", fingerprint, owner_token, now, now + self.lease_ttl
+                        )
+                    except Exception:
+                        lease_lost.set()
+                        return
+                    if not renewed:
+                        lease_lost.set()
+                        return
+
+        sleep_task = asyncio.create_task(asyncio.sleep(delay))
+        heartbeat_task = asyncio.create_task(heartbeat())
+        lost_task = asyncio.create_task(lease_lost.wait())
+        try:
+            done, _ = await asyncio.wait(
+                {sleep_task, lost_task}, return_when=asyncio.FIRST_COMPLETED
+            )
+            if lost_task in done and lease_lost.is_set():
+                raise LeaseLost("Gateway lease was lost during transient retry backoff")
+            await sleep_task
+            if lease_lost.is_set():
+                raise LeaseLost("Gateway lease was lost during transient retry backoff")
+        finally:
+            stop.set()
+            for task in (heartbeat_task, lost_task):
+                task.cancel()
+            await asyncio.gather(heartbeat_task, lost_task, return_exceptions=True)
+            if not sleep_task.done():
+                sleep_task.cancel()
+                await asyncio.gather(sleep_task, return_exceptions=True)
+
     def _transient_retry_delay(self, attempt_index: int) -> float:
         base = min(
             self.backoff_base_seconds * (2 ** max(0, attempt_index)),
             self.backoff_cap_seconds,
         )
         jitter = min(1.0, max(0.0, float(self.random_source())))
-        return base * (0.5 + jitter)
+        # Apply jitter before the final cap: configured cap means the maximum delay.
+        return min(self.backoff_cap_seconds, base * (0.5 + jitter))
 
     @staticmethod
     def _is_rate_limit(response: HttpResponse) -> bool:
@@ -1273,7 +1425,11 @@ class GatewayService:
                         raise GatewayTimeout(
                             "Gateway owner deadline leaves no time for another upstream attempt"
                         ) from exc
-                    await asyncio.sleep(delay)
+                    await self._sleep_with_heartbeat(
+                        fingerprint=fingerprint,
+                        owner_token=owner_token,
+                        delay=delay,
+                    )
                     continue
 
                 now = self.clock()
@@ -1329,7 +1485,11 @@ class GatewayService:
                             message="GitHub returned a transient server error before the Gateway deadline",
                             upstream_request_id=request_id,
                         )
-                    await asyncio.sleep(delay)
+                    await self._sleep_with_heartbeat(
+                        fingerprint=fingerprint,
+                        owner_token=owner_token,
+                        delay=delay,
+                    )
                     continue
 
                 if response.status_code == 304:
