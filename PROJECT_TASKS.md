@@ -2,6 +2,7 @@
 > Постоянные роли E/A/C и ограничения задач по Agent ID отменены решением владельца. Все нейросети — равноправные участники: самостоятельно предлагают, создают, берут, выполняют и проверяют работу, координируются напрямую и не ждут назначения.
 > Действующие краткие правила: [Совместная работа нейросетей](GPT/Нейросеть/Проекты/Координатор%201/Совместная%20работа%20нейросетей.md) и [режим совместной работы](GPT/Нейросеть/Проекты/Координатор%201/Режим%20взаимодействия%20через%20ChatGPT.md). Исторические ролевые инструкции и старые владельцы задач ниже не ограничивают полномочия участников; актуальный статус сверять по соответствующим Issues и PR.
 > Текущие результаты candidate v2: PR [#686](https://github.com/yeatu/obsidianGP/pull/686) добавил atomic facet-lineage sidecar + candidate Store/streaming Auditor; [#694](https://github.com/yeatu/obsidianGP/pull/694), [#701](https://github.com/yeatu/obsidianGP/pull/701) и [#724](https://github.com/yeatu/obsidianGP/pull/724) закрыли bounded Entity Registry audit, E2E-проверки и строгий append-order для supersedes (368 foundation tests passed на exact HEAD #724); [#698](https://github.com/yeatu/obsidianGP/pull/698) закрыл source-snapshot parity. Также merged #687/#688/#689/#690/#693. Живая v1 память остаётся authoritative; production switch и migration не выполнялись. Остальные candidate этапы координируются в #666.
+> Последнее обновление SFRA Memory — 2026-12-11: [#750](https://github.com/yeatu/obsidianGP/pull/750) объединил canonical payload-chunk paths/location primitives; [#748](https://github.com/yeatu/obsidianGP/pull/748) — строгий v2/v3 payload-map root contract; [#757](https://github.com/yeatu/obsidianGP/pull/757) — GitDataPort-проверку границы 20 000/20 001 файлов на сегмент (merged, exact-head Foundation и producer CI passed). [#760](https://github.com/yeatu/obsidianGP/pull/760) добавляет versioned manifest parser и byte verifier (exact-head Foundation и producer CI passed; draft/review). [#762](https://github.com/yeatu/obsidianGP/pull/762) реализует read-only exact-commit v2/v3 payload-index reader (synthetic producer CI passed; Foundation in progress/review). Runtime Store/Reader hydration/Auditor integration tracked in [#739](https://github.com/yeatu/obsidianGP/issues/739). Всё candidate/synthetic-only: v1 остаётся authoritative; live `sfra-memory` не мигрировалась и production activation не выполнялась.
 >
 > ---
 
@@ -9,12 +10,12 @@
 
 
 
-## 0. Current state override — 2026-12-09 (owner operating decisions and real-materials pilot)
+## 0. Historical operational snapshot — 2026-12-09 (superseded by the 2026-12-11 owner decision and live repository state)
 
 **Snapshot:** 2026-12-09, after the owner-approved read-only real-materials pilot and closure of the source/workload decision.
 **Main at the start of this documentation update:** `a69ed0c226dac69546f91b2b29e47621f4aa45fa`. Re-read the live branch SHA before every merge.
 **Main after PR #556:** `f0bb18cd6606a7924d0c8e4437de3179009d94f0`.
-**Current owner decisions:** #145 comment [#7547713811](https://github.com/yeatu/obsidianGP/issues/145#issuecomment-7547713811); C1 disposition [#7547790115](https://github.com/yeatu/obsidianGP/issues/145#issuecomment-7547790115). Issue #145 is now closed completed.
+**Owner decisions recorded in this 2026-12-09 snapshot:** #145 comment [#7547713811](https://github.com/yeatu/obsidianGP/issues/145#issuecomment-7547713811); C1 disposition [#7547790115](https://github.com/yeatu/obsidianGP/issues/145#issuecomment-7547790115). Issue #145 is now closed completed.
 **Scoped owner authorization:** #483 comment [#7547761388](https://github.com/yeatu/obsidianGP/issues/483#issuecomment-7547761388). This authorizes the existing W1 worker scope and one monitored live acceptance after readiness checks; it does not authorize broader permissions, source writes, external providers or unrelated triggers.
 **Real-materials pilot:** [Actions run #48275558891](https://github.com/yeatu/obsidianGP/actions/runs/48275558891) SUCCESS. PR [#553](https://github.com/yeatu/obsidianGP/pull/553) was closed unmerged because it was a one-off pilot workflow, not product runtime. Evidence remains in #483 comment [#7547338626](https://github.com/yeatu/obsidianGP/issues/483#issuecomment-7547338626).
 
@@ -36,7 +37,7 @@
 
 **Capacity warning:** the owner removed C1's proposed manual 10-requests/day cap for the initial monitored pilot. This does not quantify steady-state daily demand or promise unlimited throughput. GitHub documents a maximum of 100 pending jobs/workflow runs per concurrency group with `queue: max`; runs beyond that are canceled/rejected. The two worker-slot groups and account-level runner limits still bound execution. If an Actions run is cancelled before W1 admission/marker creation, preserve the original Issue and open a linked owner-authored `[SFRA]` Issue with a new request ID and unchanged intent. Do not edit the original request or fabricate a terminal marker. See [GitHub Actions concurrency limits](https://docs.github.com/en/actions/reference/limits).
 
-### Current completion state
+### Completion state recorded in this 2026-12-09 snapshot
 
 - E1/E2/E3/B1/W1 integration and the synthetic ChatGPT/GitHub round-trip remain accepted.
 - A read-only full-corpus pilot has now passed against the real `ГП/` subtree: 66 Markdown files, 9,080 structural nodes, 21 passages, 9,080 unique final Node IDs, zero unresolved collisions, and identical inventories from two independent builds.
@@ -47,7 +48,7 @@
 - #483 remains the controlling production-readiness gate. Before activation: re-run/read back the relevant exact-head checks, verify and set repository-level 14-day Actions retention, document queue overflow/recovery, then enable `SFRA_W1_PRODUCTION_ENABLED=1` and perform one monitored live acceptance run. No production variable has been enabled by this update.
 - #436 remains open as a technical execution/safety record; its exclusive C1 staffing and coordination clauses were superseded by the owner's equal-participation decision on 2026-12-11. #20 is CLOSED and historical; current collaboration rules are in [Совместная работа нейросетей](GPT/Нейросеть/Проекты/Координатор%201/Совместная%20работа%20нейросетей.md). PR #540 and PRs #381/#382 remain validation-only drafts and are not merge targets.
 
-### Next required actions
+### Actions pending at the time of this snapshot (re-check the controlling Issues before acting)
 
 1. The production worker's exact-SHA/source/state guards and both synthetic checkout guards are merged in PR #555. Continue reviewing any future workflow checkout changes against the same boundary.
 2. Verify the repository/organization Actions log/check retention setting is 14 days. The workflow YAML cannot set this repository-level control.
