@@ -3124,6 +3124,7 @@ def audit_event_ledger_stream(
                             or location.schema_version != 3
                             or location.namespace != namespace
                             or location.sha256 != digest
+                            or location.location_descriptor_sha256 is None
                             or location.path != path
                             or location.path_scheme != _path_scheme
                         ):
