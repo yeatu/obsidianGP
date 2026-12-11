@@ -33,6 +33,10 @@ from .facet_engine import (
     validate_facet_assignment,
     validate_taxonomy,
 )
+from .entity_registry_stream import (
+    EntityRegistryStreamAudit,
+    EntityRegistryStreamAuditError,
+)
 from .facet_assignment_lineage import (
     FACET_ASSIGNMENT_LINEAGE_HEAD_PATH,
     FACET_ASSIGNMENT_LINEAGE_REF_PATH_PREFIX,
@@ -1154,6 +1158,10 @@ class EventLedgerStreamAuditResult:
     facet_assignment_cardinality_groups_verified: int = 0
     facet_assignment_reference_file_count: int | None = None
     orphan_facet_assignment_reference_count: int | None = None
+    entity_revisions_verified: int = 0
+    entities_verified: int = 0
+    relation_revisions_verified: int = 0
+    relations_verified: int = 0
     catalogue_object_file_count: int | None = None
     catalogue_object_total_bytes: int | None = None
     catalogue_object_family_counts: tuple[tuple[str, int], ...] | None = None
@@ -1480,6 +1488,7 @@ def audit_event_ledger_stream(
     last_event_id: str | None = None
     last_event_created_at: str | None = None
     record_schema_validators: dict[str, Draft202012Validator] = {}
+    entity_registry_audit = EntityRegistryStreamAudit()
 
     def load_record_schema(record_kind: str) -> Draft202012Validator:
         cached = record_schema_validators.get(record_kind)
@@ -1890,6 +1899,14 @@ def audit_event_ledger_stream(
                         raise EventLedgerStreamAuditError(
                             f"event payload {record_kind} failed its exact-commit versioned schema"
                         ) from None
+
+                if record_kind == "knowledge_record" and payload_record.get("record_kind") in {"entity", "relation"}:
+                    try:
+                        entity_registry_audit.add_knowledge_record(payload_record)
+                    except EntityRegistryStreamAuditError as exc:
+                        raise EventLedgerStreamAuditError(
+                            f"Entity Registry record failed identity/bounds validation: {exc}"
+                        ) from exc
 
                 def verify_chunk_reference(namespace: str, digest: str) -> None:
                     try:
@@ -2547,6 +2564,13 @@ def audit_event_ledger_stream(
                 f"payload chunk directories contain {orphan_payload_chunk_file_count} unindexed orphan file(s)"
             )
 
+    try:
+        entity_registry_summary = entity_registry_audit.validate()
+    except EntityRegistryStreamAuditError as exc:
+        raise EventLedgerStreamAuditError(
+            f"candidate Entity Registry revision/endpoint audit failed: {exc}"
+        ) from exc
+
     catalogue_object_file_count: int | None = None
     catalogue_object_total_bytes: int | None = None
     catalogue_object_family_counts: tuple[tuple[str, int], ...] | None = None
@@ -2571,6 +2595,13 @@ def audit_event_ledger_stream(
         event_count=event_count,
         page_count=page_count,
         last_event_sha256=last_event_sha,
+        entity_revisions_verified=entity_registry_summary["entity_revision_count"],
+        entities_verified=entity_registry_summary["entity_count"],
+        relation_revisions_verified=entity_registry_summary["relation_revision_count"],
+        relations_verified=entity_registry_summary["relation_count"],
+        catalogue_object_file_count=catalogue_object_file_count,
+        catalogue_object_total_bytes=catalogue_object_total_bytes,
+        catalogue_object_family_counts=catalogue_object_family_counts,
         event_record_file_count=event_record_file_count,
         orphan_event_record_count=orphan_event_record_count,
         payload_chunks_verified=payload_chunks_verified,
@@ -2585,9 +2616,6 @@ def audit_event_ledger_stream(
         facet_assignment_cardinality_groups_verified=facet_assignment_cardinality_groups_verified,
         facet_assignment_reference_file_count=facet_assignment_reference_file_count,
         orphan_facet_assignment_reference_count=orphan_facet_assignment_reference_count,
-        catalogue_object_file_count=catalogue_object_file_count,
-        catalogue_object_total_bytes=catalogue_object_total_bytes,
-        catalogue_object_family_counts=catalogue_object_family_counts,
     )
 
 
