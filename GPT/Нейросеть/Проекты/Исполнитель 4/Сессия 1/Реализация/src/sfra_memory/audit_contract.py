@@ -162,6 +162,7 @@ class AuditProfile:
             "path_traversal_contract": self.path_traversal_contract,
             "required_phases": list(self.required_phases),
             "schema_version": 1,
+            "supported_phases": list(SUPPORTED_AUDIT_PHASES),
         }
 
     @property
@@ -389,6 +390,7 @@ def validate_audit_report(report: Mapping[str, Any]) -> None:
         "path_traversal_contract",
         "required_phases",
         "schema_version",
+        "supported_phases",
     }
     if not isinstance(profile_payload, Mapping) or set(profile_payload) != profile_keys:
         raise AuditContractError("report audit_profile does not match the strict v1 profile")
@@ -399,6 +401,8 @@ def validate_audit_report(report: Mapping[str, Any]) -> None:
         or profile_payload["schema_version"] != 1
     ):
         raise AuditContractError("report audit_profile schema_version is unsupported")
+    if profile_payload.get("supported_phases") != list(SUPPORTED_AUDIT_PHASES):
+        raise AuditContractError("report audit_profile supported_phases are unsupported")
     profile_phases = profile_payload.get("required_phases")
     if not isinstance(profile_phases, list):
         raise AuditContractError("report audit_profile required_phases must be an array")
