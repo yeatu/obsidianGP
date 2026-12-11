@@ -688,6 +688,120 @@ def test_v3_store_rejects_non_identical_retry_bytes_for_an_indexed_chunk():
     "failure_point",
     ["location_descriptor_sha256", "event_digest_for_id", "tail_event_sha256", "root_descriptor", "pending_updates"],
 )
+
+
+def test_v3_artifact_store_reader_and_public_auditor_share_exact_commit() -> None:
+    from sfra_memory.event_ledger import audit_event_ledger_stream
+    from sfra_memory.reader import MemoryReader
+
+    port = _candidate_port()
+
+    # Three immutable chunks exercise both the descriptor map and the physical
+    # artifact namespace. The source SHA is a non-resolving synthetic identity;
+    # the scope string is metadata required by the candidate Auditor, not a
+    # request to read any source files.
+    payload_bytes = bytes(index % 251 for index in range(1_000_000))
+    chunk_size = 480 * 1024
+    chunks = tuple(
+        payload_bytes[offset : offset + chunk_size]
+        for offset in range(0, len(payload_bytes), chunk_size)
+    )
+    parts = []
+    additional = {}
+    for chunk in chunks:
+        digest = content_digest(chunk)
+        path = payload_chunk_path("artifacts", digest, SHA256_PREFIX_2_V1)
+        parts.append(
+            PayloadChunkManifestPart(
+                path=path,
+                sha256=digest,
+                byte_size=len(chunk),
+                path_scheme=SHA256_PREFIX_2_V1,
+            )
+        )
+        additional[path] = chunk
+    manifest = build_payload_chunk_manifest_v2(
+        namespace="artifacts",
+        media_type="application/octet-stream",
+        sha256=content_digest(payload_bytes),
+        byte_size=len(payload_bytes),
+        parts=parts,
+    )
+    created_at = "2026-12-12T12:00:00Z"
+    record = {
+        "format": "sfra.computation-artifact.v1",
+        "schema_version": 1,
+        "artifact_kind": "other",
+        "created_at": created_at,
+        "source_binding": {
+            "repository": "yeatu/obsidianGP",
+            "branch": "main",
+            "commit_sha": "a" * 40,
+            "scope": "ГП/",
+        },
+        "producer": {
+            "component": "store-v3-round-trip-test",
+            "version": "1.0",
+            "schema_version": 1,
+        },
+        "payload": manifest,
+    }
+
+    appended = MemoryStore(port).append_record_v3(
+        record,
+        record_kind="computation_artifact",
+        event_id="store-v3-artifact-reader-auditor-round-trip",
+        actor_type="system",
+        actor_id="synthetic-test",
+        created_at=created_at,
+        target_type="artifact",
+        additional_objects=additional,
+    )
+
+    snapshot = port.snapshots[appended.commit_sha]
+    persisted = json.loads(snapshot[appended.object_path])
+    persisted_parts = persisted["payload"]["parts"]
+    assert len(persisted_parts) == 3
+    assert [part["path"] for part in persisted_parts] == [
+        part.path for part in parts
+    ]
+    assert all(part["path"] in snapshot for part in persisted_parts)
+    assert all(
+        snapshot[part["path"]] == chunk
+        for part, chunk in zip(persisted_parts, chunks, strict=True)
+    )
+
+    # Reader must resolve all v3 locations through the payload map at the same
+    # immutable commit and expose bytes only after part and aggregate checks.
+    restored = MemoryReader(port).load_artifact_payload(
+        appended.object_sha256,
+        commit_sha=appended.commit_sha,
+    )
+    assert restored == payload_bytes
+    assert content_digest(restored) == persisted["payload"]["sha256"]
+
+    # Public Auditor independently reconciles EventRecord, descriptor and
+    # physical chunk inventories, plus catalogue membership, at that commit.
+    audited = audit_event_ledger_stream(
+        port,
+        appended.commit_sha,
+        page_size=1,
+        scan_orphan_event_records=True,
+        scan_orphan_payload_chunks=True,
+        scan_catalogue_objects=True,
+    )
+    assert audited.complete is True
+    assert audited.commit_sha == appended.commit_sha
+    assert audited.event_count == audited.verified_event_count == 1
+    assert audited.event_record_file_count == 1
+    assert audited.orphan_event_record_count == 0
+    assert audited.payload_chunks_verified == 3
+    assert audited.payload_chunk_file_count == 3
+    assert audited.orphan_payload_chunk_file_count == 0
+    assert audited.catalogue_object_files_verified == 1
+    assert audited.catalogue_object_family_counts is not None
+    assert dict(audited.catalogue_object_family_counts)["computation_artifacts"] == 1
+
 def test_v3_store_normalizes_writer_adapter_errors(monkeypatch, failure_point):
     port = _candidate_port()
     store = MemoryStore(port)
