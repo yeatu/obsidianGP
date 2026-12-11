@@ -12,7 +12,7 @@ from sfra_memory.event_ledger import (
 )
 from sfra_memory.event_ledger_payload_contract import (
     EVENT_LEDGER_V3_FORMAT,
-    PAYLOAD_CHUNK_LOCATION_VALUE_V1,
+    PAYLOAD_CHUNK_LOCATION_REF_VALUE_V1,
     payload_chunk_root_contract_fields,
 )
 from sfra_memory.event_ledger_payload_index import (
@@ -92,7 +92,7 @@ def make_v3_snapshot(entries: list[tuple[str, str, str]]):
     root = json.loads(pair.root_descriptor().decode("utf-8"))
     root["format"] = EVENT_LEDGER_V3_FORMAT
     root["schema_version"] = 3
-    root["payload_chunk_value"] = PAYLOAD_CHUNK_LOCATION_VALUE_V1
+    root["payload_chunk_value"] = PAYLOAD_CHUNK_LOCATION_REF_VALUE_V1
     root["payload_chunk_count"] = pair.payload_chunk_count
     root["payload_chunk_root"] = pair.payload_chunks.root.as_json()
     root_bytes = canonical_json_bytes(root)
@@ -154,7 +154,7 @@ def test_v2_root_with_injected_location_value_marker_fails_closed() -> None:
     digest = "sha256:" + "a" * 64
     port, root_bytes = make_v2_snapshot(namespace, digest)
     root = json.loads(root_bytes)
-    root["payload_chunk_value"] = PAYLOAD_CHUNK_LOCATION_VALUE_V1
+    root["payload_chunk_value"] = PAYLOAD_CHUNK_LOCATION_REF_VALUE_V1
 
     with pytest.raises(EventLedgerPayloadIndexError, match="digest-only"):
         EventLedgerPayloadChunkIndex.from_root_descriptor(
@@ -282,7 +282,7 @@ def test_v3_descriptor_must_match_the_external_namespace_key() -> None:
     root = json.loads(pair.root_descriptor())
     root["format"] = EVENT_LEDGER_V3_FORMAT
     root["schema_version"] = 3
-    root["payload_chunk_value"] = PAYLOAD_CHUNK_LOCATION_VALUE_V1
+    root["payload_chunk_value"] = PAYLOAD_CHUNK_LOCATION_REF_VALUE_V1
     root["payload_chunk_count"] = 1
     root["payload_chunk_root"] = pair.payload_chunks.root.as_json()
 
@@ -383,7 +383,7 @@ def test_v3_root_marker_identifies_sha256_reference_not_descriptor_document_form
     assert fields["payload_chunk_value"] == (
         "sha256-reference-to-sfra.memory.payload-chunk-location.v1"
     )
-    assert fields["payload_chunk_value"] == PAYLOAD_CHUNK_LOCATION_VALUE_V1
+    assert fields["payload_chunk_value"] == PAYLOAD_CHUNK_LOCATION_REF_VALUE_V1
     assert location["format"] == PAYLOAD_CHUNK_LOCATION_FORMAT
     assert location["format"] == "sfra.memory.payload-chunk-location.v1"
     assert fields["payload_chunk_value"] != location["format"]
