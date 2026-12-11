@@ -96,22 +96,24 @@ def test_v3_root_fails_closed_when_location_marker_is_missing_or_wrong() -> None
 
 
 @pytest.mark.parametrize(
-    "overrides",
+    ("base_version", "overrides"),
     [
-        {"format": EVENT_LEDGER_V3_FORMAT},
-        {"schema_version": 3},
-        {"format": EVENT_LEDGER_V2_FORMAT, "schema_version": 3},
-        {"format": EVENT_LEDGER_V3_FORMAT, "schema_version": 2},
-        {"payload_chunk_key": "sha256(raw-digest-v1)"},
-        {"payload_chunk_count": True},
-        {"payload_chunk_count": -1},
-        {"payload_chunk_root": None},
+        (2, {"format": EVENT_LEDGER_V3_FORMAT}),
+        (2, {"schema_version": 3}),
+        (3, {"format": EVENT_LEDGER_V2_FORMAT, "schema_version": 3}),
+        (2, {"format": EVENT_LEDGER_V3_FORMAT, "schema_version": 2}),
+        (2, {"payload_chunk_key": "sha256(raw-digest-v1)"}),
+        (2, {"payload_chunk_count": True}),
+        (2, {"payload_chunk_count": -1}),
+        (2, {"payload_chunk_root": None}),
     ],
 )
-def test_contract_rejects_version_key_and_root_reference_mismatches(overrides) -> None:
-    version = 3 if overrides.get("schema_version") == 3 or overrides.get("format") == EVENT_LEDGER_V3_FORMAT else 2
+def test_contract_rejects_version_key_and_root_reference_mismatches(
+    base_version: int,
+    overrides: dict,
+) -> None:
     with pytest.raises(PayloadChunkRootContractError):
-        parse_payload_chunk_root_value_contract(descriptor(version, **overrides))
+        parse_payload_chunk_root_value_contract(descriptor(base_version, **overrides))
 
 
 def test_contract_rejects_duplicate_keys_and_noncanonical_json() -> None:
