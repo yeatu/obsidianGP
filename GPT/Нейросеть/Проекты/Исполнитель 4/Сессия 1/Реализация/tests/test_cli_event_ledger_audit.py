@@ -225,7 +225,11 @@ def test_candidate_event_audit_cli_keeps_event_and_phase_cursors_mutually_exclus
     monkeypatch,
     capsys,
 ):
-    install(monkeypatch)
+    # Exercise the real public audit function: the generic CLI fixture
+    # replaces it with a capture-only stub and therefore cannot test the
+    # runtime's mutually-exclusive cursor guard.
+    monkeypatch.setenv("GITHUB_TOKEN", "test-read-token")
+    monkeypatch.setattr(cli, "GitHubGitDataPort", FakePort)
     event_cursor = "sfra.memory.audit-cursor.v1:legacy"
     phase_cursor = "sfra.memory.audit-resume-cursor.v1:synthetic"
 
