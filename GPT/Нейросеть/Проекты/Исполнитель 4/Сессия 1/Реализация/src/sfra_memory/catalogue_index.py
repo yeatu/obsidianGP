@@ -196,23 +196,38 @@ class PersistentBPlusTree:
         raw = self.nodes.get(ref.sha256)
         requested_path: str | None = None
         if raw is None and self._read_port is not None and self._read_commit_sha is not None:
-            if self._read_node_path_sharded:
+            digest_hex = ref.sha256.split(":", 1)[1]
+            if self._read_node_path_sharded and self._read_node_path_prefix == INDEX_NODE_PATH_PREFIX:
                 requested_path = catalogue_index_node_path(ref.sha256, sharded=True)
+            elif self._read_node_path_sharded:
+                # Preserve the established two-hex sharding used by EventLedger
+                # and other generic tree consumers of this shared primitive.
+                requested_path = (
+                    self._read_node_path_prefix
+                    + digest_hex[:2]
+                    + "/"
+                    + digest_hex[2:]
+                    + ".json"
+                )
             else:
-                requested_path = self._read_node_path_prefix + ref.sha256.split(":", 1)[1] + ".json"
+                requested_path = self._read_node_path_prefix + digest_hex + ".json"
             streaming_reader = (
                 getattr(self._read_port, "read_file_streaming", None)
                 if self._read_path_streaming
                 else None
             )
 
-            def read_exact(path: str) -> bytes | None:
+            def read_exact(node_path: str) -> bytes | None:
                 if callable(streaming_reader):
-                    return streaming_reader(self._read_commit_sha, path)
-                return self._read_port.read_file(self._read_commit_sha, path)
+                    return streaming_reader(self._read_commit_sha, node_path)
+                return self._read_port.read_file(self._read_commit_sha, node_path)
 
             raw = read_exact(requested_path)
-            if raw is None and self._read_node_path_sharded:
+            if (
+                raw is None
+                and self._read_node_path_sharded
+                and self._read_node_path_prefix == INDEX_NODE_PATH_PREFIX
+            ):
                 requested_path = catalogue_index_node_path(ref.sha256, sharded=False)
                 raw = read_exact(requested_path)
             if raw is not None:
