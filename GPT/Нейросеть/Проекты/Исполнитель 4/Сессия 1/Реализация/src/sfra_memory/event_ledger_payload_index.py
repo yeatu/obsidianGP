@@ -129,6 +129,11 @@ class EventLedgerPayloadChunkIndex:
         self.commit_sha = commit_sha
         self.schema_version = schema_version
         self._payload_chunks = payload_chunks
+        self._tree_get_budget = None
+
+    def set_tree_get_budget(self, budget: Any) -> None:
+        """Bind one bounded Tree GET budget to exact-path descriptor resolution."""
+        self._tree_get_budget = budget
 
     @classmethod
     def from_root_descriptor(
@@ -268,7 +273,19 @@ class EventLedgerPayloadChunkIndex:
             exact_read = getattr(self._port, "read_file", None)
         if not callable(exact_read):
             raise EventLedgerPayloadIndexError("Git-data port has no exact-path file reader")
-        raw = exact_read(self.commit_sha, descriptor_path)
+        if self._tree_get_budget is None:
+            raw = exact_read(self.commit_sha, descriptor_path)
+        else:
+            try:
+                raw = exact_read(
+                    self.commit_sha,
+                    descriptor_path,
+                    tree_get_budget=self._tree_get_budget,
+                )
+            except TypeError as exc:
+                raise EventLedgerPayloadIndexError(
+                    "Git-data port cannot enforce the bounded descriptor Tree GET budget"
+                ) from exc
         try:
             location_object = parse_payload_chunk_location_object(
                 raw,
