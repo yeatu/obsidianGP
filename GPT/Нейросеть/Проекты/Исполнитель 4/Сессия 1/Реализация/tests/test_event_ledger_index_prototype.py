@@ -4083,8 +4083,19 @@ def test_v2_payload_replay_and_physical_walk_share_one_namespace_tree_budget(
     assert namespace_budget.parent is not None
 
     target_prefix = f"memory/v1/{namespace}/chunks/"
-    assert port.walk_parent_budgets[-1] == (target_prefix, namespace_budget)
+    assert port.walk_parent_budgets[-1][0] == target_prefix
+    # Dataclass equality intentionally ignores the parent field, so identity
+    # is required here: replay and the physical walk must receive the same
+    # persistent namespace child, not a freshly reset budget with equal values.
+    assert port.walk_parent_budgets[-1][1] is namespace_budget
     assert port.blocked_prefix == target_prefix
+    if namespace == "artifacts":
+        # The empty interactions prefix is allowed under its distinct child,
+        # which still shares the same invocation-wide parent.
+        assert port.walk_parent_budgets[0][0] == "memory/v1/interactions/chunks/"
+        interaction_budget = port.walk_parent_budgets[0][1]
+        assert interaction_budget is not namespace_budget
+        assert interaction_budget.parent is namespace_budget.parent
     # The artifact case first walks the empty interaction namespace under its
     # own child; the exhausted artifact child then rejects before its GET.
     expected_successful_walks = 0 if namespace == "interactions" else 1
