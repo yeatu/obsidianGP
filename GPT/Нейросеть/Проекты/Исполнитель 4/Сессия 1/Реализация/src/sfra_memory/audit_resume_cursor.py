@@ -278,18 +278,12 @@ class AuditResumeCursor:
         required_replay_pages = (
             replay_event_items + self.page_size - 1
         ) // self.page_size
-        work_page_cap = profile.max_event_work_pages_per_invocation
-        if work_page_cap is not None and required_replay_pages > work_page_cap:
-            raise AuditResumeCursorError(
-                "audit cursor replay requires "
-                f"{required_replay_pages} event work page(s), exceeding "
-                "max_event_work_pages_per_invocation"
-            )
-        # A later phase must replay the entire event prefix before it is
-        # reachable. Its prerequisite pages are all forward work in this
-        # invocation, so the forward-page cap also applies. Event-phase
-        # cursors differ: their saved prefix is replayed and max_pages limits
-        # only pages advanced beyond that prefix.
+        # A later-phase cursor cannot be reached until the entire event
+        # prerequisite has been replayed in this invocation, so its full page
+        # count must fit the forward-page cap. For an events-phase cursor,
+        # phase_position is cumulative across invocations; max_pages limits
+        # only the new pages advanced by the current call, not that cumulative
+        # replay prefix. The prefix is bounded separately by the work-page cap.
         forward_page_cap = profile.max_event_pages_per_invocation
         if (
             self.phase != "events"
@@ -300,6 +294,30 @@ class AuditResumeCursor:
                 "later-phase audit cursor requires "
                 f"{required_replay_pages} prerequisite event page(s), exceeding "
                 "max_event_pages_per_invocation"
+            )
+
+        # An events-phase cursor before the end of the ledger must leave
+        # room for at least one new page after replaying its saved prefix.
+        # Later-phase cursors replay the complete event prerequisite and then
+        # move to a non-event phase, so they need no additional event page.
+        required_work_pages = required_replay_pages
+        if self.phase == "events" and self.phase_position < self.event_count:
+            required_work_pages += 1
+        work_page_cap = profile.max_event_work_pages_per_invocation
+        total_event_pages = (
+            self.event_count + self.page_size - 1
+        ) // self.page_size
+        if work_page_cap is not None and total_event_pages > work_page_cap:
+            raise AuditResumeCursorError(
+                "audit cursor profile cannot complete the pinned EventLedger: "
+                f"{total_event_pages} total event page(s), exceeding "
+                "max_event_work_pages_per_invocation"
+            )
+        if work_page_cap is not None and required_work_pages > work_page_cap:
+            raise AuditResumeCursorError(
+                "audit cursor replay/progress requires "
+                f"{required_work_pages} event work page(s), exceeding "
+                "max_event_work_pages_per_invocation"
             )
 
     def to_payload(self) -> dict[str, Any]:
