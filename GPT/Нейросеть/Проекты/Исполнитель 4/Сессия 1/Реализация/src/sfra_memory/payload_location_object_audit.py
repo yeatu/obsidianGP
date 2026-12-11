@@ -20,6 +20,7 @@ from .canonical import canonical_json_bytes, content_digest
 from .audit_contract import MAX_AUDIT_ITEMS_PER_INVOCATION
 from .catalogue_index import GIT_SHA_RE, SHA256_REF_RE
 from .event_ledger import payload_chunk_key
+from .github_gitdata import MAX_PAYLOAD_LOCATION_DESCRIPTOR_TREE_GETS
 from .event_ledger_payload_index import (
     EventLedgerPayloadChunkIndex,
     EventLedgerPayloadIndexError,
@@ -249,7 +250,8 @@ def audit_payload_location_descriptor_objects(
     if has_budget_factory:
         try:
             tree_budget = budget_factory(
-                scope="v3 payload map references and descriptor directory inventory"
+                scope="v3 payload map references and descriptor directory inventory",
+                limit=MAX_PAYLOAD_LOCATION_DESCRIPTOR_TREE_GETS,
             )
             tree_budget_context = budget_context_factory(tree_budget)
         except Exception as exc:
