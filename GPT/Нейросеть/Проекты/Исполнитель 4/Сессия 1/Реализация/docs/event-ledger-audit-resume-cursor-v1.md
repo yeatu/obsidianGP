@@ -209,10 +209,15 @@ Merged foundations relevant to a future phase-complete cursor:
 - #807: hard 262 actual Git Tree GET attempts per payload-chunk namespace traversal, counting retries before I/O and excluding cache hits.
 - #812: bounded v3 location-reference streaming from the B+ map.
 - #819: exact-commit physical chunk inventory/reconciliation for v2/v3, including referenced descriptor validation and rejection of missing, corrupt, duplicate and unindexed chunk files.
+- #822: tests-only validation of the #807 request-boundary budget. Exact-head Foundation and Synthetic Producer Integration passed; tests prove retries consume the actual outbound-attempt budget, warm immutable tree-cache hits consume none, and the next outbound attempt is rejected before I/O.
+
+Current follow-up candidates:
+- #824 (Draft): passes a shared budget through descriptor/manifest reads and both physical chunk namespace walks. Its latest exact-head Foundation run has 732 passed / 2 failed; Synthetic Producer Integration passed. Review still questions whether the shared 262 cap covers both namespace worst cases, whether B+ payload-map node reads are charged, and whether budget-aware adapter fallbacks fail closed.
+- #827 (Draft): separately bounds exact-path descriptor tree reads with a 263-attempt budget, but is stacked on the #819 commit and is not mergeable against current main. Its budget/capability contract must be reconciled with #824 rather than treated as an accepted independent global ceiling.
 
 Remaining work before a complete audit cursor can be claimed:
 - Independently enumerate the immutable v3 descriptor-object directory and reconcile every physical descriptor against the v3 map, so unreferenced descriptor blobs are detected.
-- Bring descriptor-directory tree reads and descriptor blob retrieval under an explicit aggregate per-invocation request/work budget shared with the interaction/artifact chunk inventories.
+- Bring descriptor-directory tree reads, B+ map-node tree reads, and descriptor blob retrieval under an explicit aggregate per-invocation request/work budget shared with the interaction/artifact chunk inventories. The #824/#827 candidates are not yet accepted as a correct aggregate bound.
 - Persist and resume phase coverage/counters only after each phase has fully completed and its result is bound to the exact commit and canonical audit profile.
 - Distinguish completed-zero counters from unrequested/not-completed null values. A partial event replay or a completed event phase must never be represented as a complete snapshot audit.
 - Keep Mode A replay-only as the safe baseline for any phase whose checkpoint authority is not approved.
