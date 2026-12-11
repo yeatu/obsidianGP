@@ -1795,8 +1795,25 @@ def test_event_ledger_and_lineage_sidecar_publish_atomically_and_refresh_anchor(
         assignment_id=assignment1["assignment_id"],
     ).sequence == 1
 
-    # Exact event replay is a no-op only when its sidecar membership is present.
+    # Once bootstrapped, even an ordinary append must carry and refresh the
+    # companion HEAD; the low-level planner fails closed when callers omit it.
     persisted_pair = load_pair_from_atomic_port(port)
+    payload3 = event_payload(3)
+    event3 = event_record(
+        synthetic_id(3),
+        3,
+        content_digest(payload3),
+        content_digest(event2),
+    )
+    with pytest.raises(EventLedgerIndexError, match="must be supplied and refreshed"):
+        prepare_event_ledger_commit(
+            persisted_pair,
+            expected_head_sha=commit2,
+            event_bytes=event3,
+            payload_object_bytes=payload3,
+        )
+
+    # Exact event replay is a no-op only when its sidecar membership is present.
     assert prepare_event_ledger_commit(
         persisted_pair,
         expected_head_sha=commit2,
