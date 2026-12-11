@@ -589,6 +589,37 @@ def test_public_auditor_verifies_v3_chunked_event_and_physical_inventory() -> No
     assert set(port.v3_blob_reads) == descriptor_paths | set(chunks)
 
 
+def test_public_v3_inventory_fails_closed_without_budgeted_blob_entry_capability() -> None:
+    from sfra_memory.event_ledger import audit_event_ledger_stream
+
+    port, _record, _chunks, result = _append_public_v3_chunked_interaction()
+    original_read = port.read_file_streaming
+
+    def budget_aware_reader(
+        commit_sha: str,
+        path: str,
+        *,
+        tree_get_budget=None,
+    ) -> bytes | None:
+        if tree_get_budget is not None:
+            tree_get_budget.consume()
+        return original_read(commit_sha, path)
+
+    # This legacy port has exact-path reads but no paired immutable blob-entry
+    # inventory/read capability. A public physical v3 scan must reject it.
+    port.read_file_streaming = budget_aware_reader
+    with pytest.raises(
+        EventLedgerStreamAuditError,
+        match="iter_file_entries\(\)/read_blob_entry",
+    ):
+        audit_event_ledger_stream(
+            port,
+            result.commit_sha,
+            page_size=1,
+            scan_orphan_payload_chunks=True,
+        )
+
+
 def test_public_auditor_rejects_duplicate_v3_chunk_at_unindexed_flat_location() -> None:
     from sfra_memory.event_ledger import audit_event_ledger_stream
     from sfra_memory.store import MemoryStore
