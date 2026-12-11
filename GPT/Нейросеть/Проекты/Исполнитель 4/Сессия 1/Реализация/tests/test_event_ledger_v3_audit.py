@@ -544,7 +544,7 @@ def test_public_v3_audit_reuses_one_descriptor_tree_budget_across_event_and_inve
     from sfra_memory.event_ledger import audit_event_ledger_stream
 
     port, record, chunks, result = _append_public_v3_chunked_interaction()
-    budget_uses: list[tuple[int, str]] = []
+    budget_uses: list[tuple[int, str, str]] = []
     original_read = port.read_file_streaming
 
     def read_with_shared_budget(
@@ -554,9 +554,12 @@ def test_public_v3_audit_reuses_one_descriptor_tree_budget_across_event_and_inve
         tree_get_budget,
     ) -> bytes | None:
         # Exact synthetic ports do not perform HTTP Tree GETs. Charge one
-        # deterministic unit per exact-path walk and record budget identity.
+        # deterministic unit per exact-path walk and record the separate
+        # payload-path and B+ map-node budgets.
         tree_get_budget.consume()
-        budget_uses.append((id(tree_get_budget), path))
+        budget_uses.append(
+            (id(tree_get_budget), tree_get_budget.purpose, path)
+        )
         return original_read(commit_sha, path)
 
     port.read_file_streaming_with_budget = read_with_shared_budget
@@ -568,12 +571,59 @@ def test_public_v3_audit_reuses_one_descriptor_tree_budget_across_event_and_inve
         scan_orphan_payload_chunks=True,
     )
 
+    path_uses = [
+        item for item in budget_uses
+        if item[1] == "v3 payload descriptor/manifest/physical path walks"
+    ]
+    map_uses = [
+        item for item in budget_uses
+        if item[1] == "v3 payload-map B+ node reads"
+    ]
     assert report.complete is True
     assert report.payload_chunk_file_count == len(chunks)
-    assert len(budget_uses) == 3 * len(chunks)
-    assert len({budget_id for budget_id, _path in budget_uses}) == 1
-    assert any("/payload-chunk-locations/sha256/" in path for _id, path in budget_uses)
-    assert any("/chunks/" in path for _id, path in budget_uses)
+    assert path_uses and map_uses
+    assert len({budget_id for budget_id, _purpose, _path in path_uses}) == 1
+    assert len({budget_id for budget_id, _purpose, _path in map_uses}) == 1
+    assert report.payload_path_tree_get_attempts == len(path_uses)
+    assert report.payload_map_node_tree_get_attempts == len(map_uses)
+    assert any("/payload-chunk-locations/sha256/" in path for _id, _purpose, path in path_uses)
+    assert any("/chunks/" in path for _id, _purpose, path in path_uses)
+    assert any("/index-nodes/sha256/" in path for _id, _purpose, path in map_uses)
+
+
+def test_v3_audit_fails_closed_without_budgeted_exact_path_reader() -> None:
+    from sfra_memory.event_ledger import audit_event_ledger_stream
+
+    port, _record, _chunks, result = _append_public_v3_chunked_interaction()
+    port.read_file_streaming_with_budget = None
+
+    with pytest.raises(
+        EventLedgerStreamAuditError,
+        match="v3 payload audit requires a budget-aware exact-path reader",
+    ):
+        audit_event_ledger_stream(
+            port,
+            result.commit_sha,
+            page_size=1,
+        )
+
+
+def test_v3_orphan_scan_fails_closed_without_budgeted_directory_iterator() -> None:
+    from sfra_memory.event_ledger import audit_event_ledger_stream
+
+    port, _record, _chunks, result = _append_public_v3_chunked_interaction()
+    port.iter_paths_with_budget = None
+
+    with pytest.raises(
+        EventLedgerStreamAuditError,
+        match="v3 physical inventory requires a budget-aware exact-path iterator",
+    ):
+        audit_event_ledger_stream(
+            port,
+            result.commit_sha,
+            page_size=1,
+            scan_orphan_payload_chunks=True,
+        )
 
 
 def test_public_auditor_rejects_duplicate_v3_chunk_at_unindexed_flat_location() -> None:
