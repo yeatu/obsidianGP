@@ -747,9 +747,9 @@ def test_public_v3_audit_combines_interaction_replay_and_inventory_under_one_262
     from test_store import sample_interaction
     from test_store_v3 import _append_args, _candidate_port
 
-    # 131 manifest parts require 131 descriptor reads plus 131 exact chunk
-    # reads during replay. The same 262-attempt child must then deny the first
-    # physical interaction-directory GET, which would be attempt 263.
+    # 262 manifest parts require 262 descriptor reads plus 262 chunk reads.
+    # Descriptor reads use the separate 263 child; the 262 namespace child
+    # is exhausted by chunk reads before physical interaction inventory starts.
     record = sample_interaction(
         content="".join(f"{value:08x}" for value in range(3000))
     )
@@ -795,11 +795,11 @@ def test_public_v3_audit_combines_interaction_replay_and_inventory_under_one_262
 
     def capture_child(self, limit: int, *, purpose: str):
         child = original_child(self, limit, purpose=purpose)
-        if purpose == "interactions event manifest/descriptor exact-path reads":
+        if purpose == "interactions event manifest chunk exact-path reads":
             created_budgets["interactions"] = child
-        elif purpose == "artifacts event manifest/descriptor exact-path reads":
+        elif purpose == "artifacts event manifest chunk exact-path reads":
             created_budgets["artifacts"] = child
-        elif purpose == "v3 descriptor-directory replay/inventory":
+        elif purpose == "v3 descriptor exact-path reads and directory inventory":
             created_budgets["descriptors"] = child
         return child
 
