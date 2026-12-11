@@ -175,14 +175,15 @@ Current main: `c9432e324d6e65a893849aec6960492ac77b1bc5`.
 
 Draft PR #833 is the consolidated implementation line for the v3 descriptor-object directory and public physical-inventory integration:
 
-- Exact HEAD: `a2efef54dff21d8d65640d771d2324e72d4e89b6`, based on current main `c9432e324d6e65a893849aec6960492ac77b1bc5`.
-- Synthetic Producer Integration: success, run `48844535344`.
-- Foundation: in progress, run `48844535271`; no acceptance claim until it completes on this exact SHA.
+- Exact HEAD: `b08c3281ac945180d4bcc73506e1da3bf8deb498`, based on current main `c9432e324d6e65a893849aec6960492ac77b1bc5`.
+- Synthetic Producer Integration: in progress, run `48845013450`.
+- Foundation: in progress, run `48845013443`; no acceptance claim until it completes on this exact SHA.
 - Descriptor enumeration uses a 263-request per-directory child budget; interaction and artifact chunk walks each use 262. Every outbound attempt consumes both its local child counter and the shared 4,096-invocation counter.
 - The shared budget is created before the initial EventLedger HEAD/root reads and reused through B+ map nodes, event-manifest exact-path reads, descriptor enumeration and physical chunk inventory.
 - Budget exhaustion from persisted B+ reads is normalized to `CatalogueIndexError`; descriptor reads to `EventLedgerPayloadIndexError`; the public Auditor converts these to `EventLedgerStreamAuditError`.
 - The implementation stages v3 namespace-key/descriptor-SHA references in temporary SQLite, validates descriptor objects against their content-addressed path and map key, reconciles physical flat/sharded chunks, and rejects missing, corrupt, unreferenced or wrong-location entries without downloading blobs already classified as orphans.
 - The public cross-phase regression tracks one budget instance across HEAD/root bootstrap, event replay and descriptor/interactions/artifacts inventory; it asserts that the final reported `tree_get_attempts` equals the shared counter's final `used` value.
+- The shared `max_items_per_invocation` ceiling also charges each event-manifest part before descriptor/chunk reads, in addition to terminal inventory entries.
 
 The bootstrap-accounting, typed-error and cross-phase budget-identity review gaps are addressed in this exact candidate head. The PR remains Draft pending exact-head Foundation and final review.
 
