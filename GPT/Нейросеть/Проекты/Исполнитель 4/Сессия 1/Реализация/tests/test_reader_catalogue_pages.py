@@ -372,13 +372,14 @@ def test_v2_page_rejects_ordered_child_count_range_mismatch_before_skipping() ->
     )
     root_node = json.loads(port.files[root_node_path])
     assert root_node["leaf"] is False
-    first_child = root_node["children"][0]
+    first_child, second_child = root_node["children"][:2]
     assert first_child["count"] > 1
 
-    # Keep the child's range but lie about its count. A page starting later
-    # could otherwise skip this subtree using the false count without ever
-    # reading the child node itself.
-    first_child["count"] = 1
+    # Keep the root's total count intact while shifting one entry of declared
+    # cardinality between siblings. A page starting later could otherwise skip
+    # the first subtree using its false count without reading that child node.
+    first_child["count"] -= 1
+    second_child["count"] += 1
     corrupt_node_bytes = canonical_json_bytes(root_node)
     corrupt_node_sha = content_digest(corrupt_node_bytes)
     corrupt_node_path = (
