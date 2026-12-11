@@ -3654,8 +3654,46 @@ def test_streaming_audit_enforces_per_shard_limit_before_excess_blob_read(monkey
         second_digest,
         SHA256_PREFIX_2_V1,
     )
+    # The inventory is deterministic; place the indexed entry first so the
+    # test proves it is hydrated before the next entry exceeds the shard cap.
+    if first_path > second_path:
+        first_bytes, second_bytes = second_bytes, first_bytes
+        first_digest, second_digest = second_digest, first_digest
+        first_path, second_path = second_path, first_path
     port.snapshots[port.head][first_path] = first_bytes
     port.snapshots[port.head][second_path] = second_bytes
+
+    original_open = event_ledger_module._open_event_ledger_audit_indexes
+
+    def open_with_first_chunk_indexed(port_arg, commit_sha: str, root_bytes: bytes):
+        pair, _payload_index = original_open(port_arg, commit_sha, root_bytes)
+
+        class SyntheticV3PayloadIndex:
+            schema_version = 3
+            _payload_chunks = pair.payload_chunks
+
+            def clear_cache(self) -> None:
+                return None
+
+            def resolve(self, namespace: str, digest: str, *, tree_get_budget=None):
+                if namespace == "artifacts" and digest == first_digest:
+                    return SimpleNamespace(
+                        schema_version=3,
+                        namespace=namespace,
+                        sha256=digest,
+                        path=first_path,
+                        path_scheme=SHA256_PREFIX_2_V1,
+                        location_descriptor_sha256="sha256:" + "a" * 64,
+                    )
+                return None
+
+        return pair, SyntheticV3PayloadIndex()
+
+    monkeypatch.setattr(
+        event_ledger_module,
+        "_open_event_ledger_audit_indexes",
+        open_with_first_chunk_indexed,
+    )
     monkeypatch.setattr(event_ledger_module, "MAX_FILES_PER_PREFIX_SHARD", 1)
 
     with pytest.raises(EventLedgerStreamAuditError, match="prefix shard exceeds"):
@@ -3666,9 +3704,8 @@ def test_streaming_audit_enforces_per_shard_limit_before_excess_blob_read(monkey
             scan_orphan_payload_chunks=True,
         )
 
-    # These two synthetic physical files have no payload-map membership,
-    # so neither is hydrated. The second path exceeds the shard counter and
-    # aborts the scan before any blob fetch can occur.
-    assert (port.head, first_path) not in port.read_calls
+    # The first file is indexed and its bytes are checked. The next file in
+    # that same shard exceeds the counter and is rejected before its bytes read.
+    assert (port.head, first_path) in port.read_calls
     assert (port.head, second_path) not in port.read_calls
 
