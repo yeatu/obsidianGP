@@ -4153,6 +4153,18 @@ def test_phase_inventory_cursor_is_restricted_to_its_current_runtime_slice() -> 
 
     with pytest.raises(
         EventLedgerStreamAuditError,
+        match="exactly one terminal phase",
+    ):
+        audit_event_ledger_stream(
+            port,
+            port.head,
+            scan_orphan_payload_chunks=True,
+            scan_catalogue_objects=True,
+            max_phase_items_per_invocation=1,
+        )
+
+    with pytest.raises(
+        EventLedgerStreamAuditError,
         match="finite max_work_pages",
     ):
         audit_event_ledger_stream(
