@@ -1283,3 +1283,132 @@ def test_auditor_manifest_parts_consume_shared_inventory_item_budget_before_read
     assert (COMMIT, second_descriptor.path) not in port.calls
     assert (COMMIT, parts[1].path) not in port.calls
 
+
+def test_public_auditor_resumes_v3_payload_inventory_across_descriptor_and_chunk_phases():
+    from sfra_memory.event_ledger import audit_event_ledger_stream
+
+    port, record, chunks, appended = _append_public_v3_chunked_interaction()
+    exact_commit = appended.commit_sha
+    common = {
+        "page_size": 1,
+        "scan_orphan_payload_chunks": True,
+        "max_pages": 1,
+        "max_work_pages": 1,
+        "max_items_per_invocation": 100,
+        "max_phase_items_per_invocation": 1,
+    }
+
+    port.blob_reads.clear()
+    first = audit_event_ledger_stream(port, exact_commit, **common)
+    assert first.complete is False
+    assert first.resume_phase == "orphan_payload_chunks"
+    assert first.verified_phase_items == 1
+    assert first.payload_chunk_file_count is None
+    assert first.orphan_payload_chunk_file_count is None
+    assert first.next_cursor is not None
+
+    cursor = first.next_cursor
+    result = first
+    for _ in range(2 * len(chunks) + 4):
+        if result.complete:
+            break
+        result = audit_event_ledger_stream(
+            port,
+            exact_commit,
+            phase_resume_cursor=cursor,
+            **common,
+        )
+        cursor = result.next_cursor
+    assert result.complete is True
+    assert result.next_cursor is None
+    assert result.resume_phase is None
+    assert result.verified_phase_items is None
+    assert result.payload_chunk_file_count == len(chunks)
+    assert result.orphan_payload_chunk_file_count == 0
+
+    counters = result.audit_report["phase_counters"]["orphan_payload_chunks"]
+    assert counters["location_reference_count"] == len(chunks)
+    assert counters["location_descriptor_file_count"] == len(chunks)
+    assert counters["payload_chunk_file_count"] == len(chunks)
+    descriptor_paths = [
+        path for path in port.blob_reads
+        if "/payload-chunk-locations/sha256/" in path
+    ]
+    assert descriptor_paths
+    # SQLite reconciliation is rebuilt on every invocation, so a verified
+    # descriptor prefix is hydrated again instead of trusting a saved DB.
+    assert len(descriptor_paths) >= 2
+    assert set(chunks) <= set(port.blob_reads)
+
+
+def test_public_v3_payload_inventory_exact_batch_boundary_completes_without_extra_cursor():
+    from sfra_memory.event_ledger import audit_event_ledger_stream
+
+    port, _record, chunks, appended = _append_public_v3_chunked_interaction()
+    exact_inventory_size = 2 * len(chunks)
+    result = audit_event_ledger_stream(
+        port,
+        appended.commit_sha,
+        page_size=1,
+        scan_orphan_payload_chunks=True,
+        max_pages=1,
+        max_work_pages=1,
+        max_items_per_invocation=100,
+        max_phase_items_per_invocation=exact_inventory_size,
+    )
+
+    assert result.complete is True
+    assert result.next_cursor is None
+    assert result.resume_phase is None
+    assert result.verified_phase_items is None
+    assert result.payload_chunk_file_count == len(chunks)
+    assert result.orphan_payload_chunk_file_count == 0
+    counters = result.audit_report["phase_counters"]["orphan_payload_chunks"]
+    assert counters["location_descriptor_file_count"] + counters["payload_chunk_file_count"] == exact_inventory_size
+
+
+def test_public_v3_payload_resume_fails_closed_on_orphan_in_unscanned_suffix():
+    from sfra_memory.event_ledger import audit_event_ledger_stream
+
+    port, _record, chunks, appended = _append_public_v3_chunked_interaction()
+    orphan_bytes = b"orphan v3 physical artifact chunk after the saved inventory prefix"
+    orphan_path = payload_chunk_path(
+        "artifacts",
+        content_digest(orphan_bytes),
+        FLAT_SHA256_V1,
+    )
+    # Publish the orphan in a distinct immutable tree; cursor binding must
+    # never observe changed bytes behind the Store commit SHA.
+    exact_commit = port.commit_files(
+        {orphan_path: orphan_bytes},
+        expected_head=appended.commit_sha,
+        message="Synthetic immutable v3 snapshot with an orphan payload chunk",
+    )
+    common = {
+        "page_size": 1,
+        "scan_orphan_payload_chunks": True,
+        "max_pages": 1,
+        "max_work_pages": 1,
+        "max_items_per_invocation": 100,
+        "max_phase_items_per_invocation": 1,
+    }
+
+    cursor = None
+    for _ in range(2 * len(chunks) + 4):
+        kwargs = {} if cursor is None else {"phase_resume_cursor": cursor}
+        try:
+            result = audit_event_ledger_stream(
+                port,
+                exact_commit,
+                **kwargs,
+                **common,
+            )
+        except EventLedgerStreamAuditError as exc:
+            assert "unindexed orphan" in str(exc)
+            break
+        assert result.complete is False
+        assert result.resume_phase == "orphan_payload_chunks"
+        assert result.next_cursor is not None
+        cursor = result.next_cursor
+    else:
+        raise AssertionError("orphan suffix was not reached by bounded continuation")
