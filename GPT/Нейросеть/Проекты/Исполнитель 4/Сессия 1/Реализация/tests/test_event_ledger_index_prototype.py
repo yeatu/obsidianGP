@@ -4181,6 +4181,28 @@ def test_phase_inventory_cursor_is_restricted_to_its_current_runtime_slice() -> 
         )
 
 
+    for phase_flags in (
+        {
+            "scan_orphan_payload_chunks": True,
+            "scan_catalogue_objects": True,
+        },
+        {
+            "scan_orphan_facet_assignment_references": True,
+            "scan_catalogue_objects": True,
+        },
+    ):
+        with pytest.raises(
+            EventLedgerStreamAuditError,
+            match="exactly one terminal phase",
+        ):
+            audit_event_ledger_stream(
+                port,
+                port.head,
+                max_work_pages=1,
+                max_phase_items_per_invocation=1,
+                **phase_flags,
+            )
+
 def test_streaming_audit_resumes_terminal_assignment_reference_inventory_phase() -> None:
     port = make_candidate_assignment_history()
     catalogue = json.loads(
