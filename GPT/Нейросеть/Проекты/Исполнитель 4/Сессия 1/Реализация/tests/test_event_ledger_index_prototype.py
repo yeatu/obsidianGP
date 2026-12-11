@@ -2986,15 +2986,21 @@ def test_streaming_event_audit_rejects_impossible_replay_budget_before_reading_p
     port, _root = make_empty_atomic_ledger_port()
     for number in range(1, 4):
         append_synthetic_event(port, number)
+    exact_head = port.head
+    port.read_calls.clear()
 
     with pytest.raises(EventLedgerStreamAuditError, match="total EventLedger page count"):
         audit_event_ledger_stream(
             port,
-            port.head,
+            exact_head,
             page_size=1,
             max_pages=1,
-            max_work_pages=1,
+            max_work_pages=2,
         )
+
+    # The complete replay is known to need three pages. Reject the impossible
+    # two-page profile after reading HEAD, before fetching B+ roots or nodes.
+    assert port.read_calls == [(exact_head, EVENT_LEDGER_HEAD_PATH)]
 
 
 @pytest.mark.parametrize(
