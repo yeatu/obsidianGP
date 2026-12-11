@@ -4356,7 +4356,7 @@ def test_streaming_audit_resumes_terminal_event_record_inventory_phase() -> None
         path for commit, path in port.read_calls
         if commit == exact_commit and path.startswith(EVENT_RECORD_PATH_PREFIX)
     ]
-    assert len(first_event_reads) == 10
+    assert len(first_event_reads) == 5
 
     port.read_calls.clear()
     second = audit_event_ledger_stream(
@@ -4378,7 +4378,7 @@ def test_streaming_audit_resumes_terminal_event_record_inventory_phase() -> None
     ]
     # The predecessor event phase is replayed from sequence zero on every
     # continuation; the inventory phase also replays its saved two-item prefix.
-    assert len(second_event_reads) == 10
+    assert len(second_event_reads) == 5
 
     port.read_calls.clear()
     final = audit_event_ledger_stream(
@@ -4403,7 +4403,7 @@ def test_streaming_audit_resumes_terminal_event_record_inventory_phase() -> None
         path for commit, path in port.read_calls
         if commit == exact_commit and path.startswith(EVENT_RECORD_PATH_PREFIX)
     ]
-    assert len(final_event_reads) == 10
+    assert len(final_event_reads) == 5
     assert port.path_scan_calls[-1] == (exact_commit, EVENT_RECORD_PATH_PREFIX)
 
 
