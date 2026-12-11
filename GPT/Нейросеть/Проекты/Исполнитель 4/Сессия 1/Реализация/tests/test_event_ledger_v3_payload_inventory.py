@@ -111,11 +111,11 @@ def _inventory_fixture(count: int = 4, *, same_namespace: bool = False):
         COMMIT_SHA,
         root_bytes,
     )
-    return port, index, entries, chunks
+    return port, index, entries, chunks, root_bytes
 
 
 def test_v3_inventory_reconciles_map_descriptors_and_flat_sharded_chunk_files():
-    port, index, entries, chunks = _inventory_fixture()
+    port, index, entries, chunks, _root_bytes = _inventory_fixture()
     consumed = []
 
     result = audit_event_ledger_v3_payload_locations(
@@ -146,7 +146,7 @@ def test_v3_inventory_reconciles_map_descriptors_and_flat_sharded_chunk_files():
 
 
 def test_v3_inventory_supports_exact_commit_iter_paths_fallback():
-    port, index, entries, chunks = _inventory_fixture()
+    port, _index, entries, chunks, root_bytes = _inventory_fixture()
     fallback = PathOnlyInventoryPort(port.files)
 
     result = audit_event_ledger_v3_payload_locations(
@@ -155,10 +155,7 @@ def test_v3_inventory_supports_exact_commit_iter_paths_fallback():
         EventLedgerPayloadChunkIndex.from_root_descriptor(
             fallback,
             COMMIT_SHA,
-            # Reuse the identical immutable root by reopening it with the fallback port.
-            port.files[next(path for path in port.files if path.startswith(
-                "memory/v1/ledger/v2/index-roots/sha256/"
-            ))],
+            root_bytes,
         ),
     )
 
@@ -169,7 +166,7 @@ def test_v3_inventory_supports_exact_commit_iter_paths_fallback():
 
 
 def test_v3_inventory_rejects_an_unreferenced_descriptor_object():
-    port, index, _entries, _chunks = _inventory_fixture()
+    port, index, _entries, _chunks, _root_bytes = _inventory_fixture()
     orphan_chunk = b"unindexed synthetic v3 chunk"
     orphan_digest = content_digest(orphan_chunk)
     orphan = build_payload_chunk_location_object(
@@ -222,7 +219,7 @@ def test_v3_inventory_rejects_a_missing_indexed_descriptor():
 
 
 def test_v3_inventory_rejects_a_physical_chunk_at_a_different_location():
-    port, index, entries, chunks = _inventory_fixture(count=1, same_namespace=True)
+    port, index, entries, chunks, _root_bytes = _inventory_fixture(count=1, same_namespace=True)
     namespace, digest, expected_scheme = entries[0]
     assert expected_scheme == FLAT_SHA256_V1
     chunk = chunks[payload_chunk_path(namespace, digest, expected_scheme)]
@@ -281,7 +278,7 @@ def test_v3_inventory_enforces_shard_limit_before_reading_excess_descriptor(monk
 
 
 def test_v3_inventory_budget_stops_before_hydrating_the_excess_chunk():
-    port, index, _entries, chunks = _inventory_fixture(count=2, same_namespace=True)
+    port, index, _entries, chunks, _root_bytes = _inventory_fixture(count=2, same_namespace=True)
     consumed = 0
 
     def consume(phase: str) -> None:
@@ -314,7 +311,7 @@ def test_v3_inventory_budget_stops_before_hydrating_the_excess_chunk():
 
 
 def test_v3_inventory_rejects_an_incomplete_blob_entry_capability():
-    port, index, _entries, _chunks = _inventory_fixture()
+    port, _index, _entries, _chunks, root_bytes = _inventory_fixture()
 
     class PartialBlobEntryPort(ExactInventoryPort):
         read_blob_entry = None
@@ -330,13 +327,6 @@ def test_v3_inventory_rejects_an_incomplete_blob_entry_capability():
             EventLedgerPayloadChunkIndex.from_root_descriptor(
                 partial,
                 COMMIT_SHA,
-                index._payload_chunks.root and _root_bytes_from_port(index, port),
+                root_bytes,
             ),
         )
-
-
-def _root_bytes_from_port(index, port):
-    from sfra_memory.event_ledger import event_ledger_root_path
-
-    root_sha = index._payload_chunks.root.sha256
-    return port.files[event_ledger_root_path(root_sha)]
