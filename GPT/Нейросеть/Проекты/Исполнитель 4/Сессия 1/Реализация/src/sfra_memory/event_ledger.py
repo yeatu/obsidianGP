@@ -70,6 +70,11 @@ _EVENT_RECORD_ID_FIELDS = {
     "computation_artifact": ("sfra.computation-artifact.v1", "artifact_id"),
     "facet_assignment": ("sfra.facet-assignment.v1", "assignment_id"),
 }
+_EVENT_RECORD_SCHEMA_PATHS = {
+    "knowledge_record": "memory/v1/schemas/knowledge-record.schema.json",
+    "interaction_record": "memory/v1/schemas/interaction-record.schema.json",
+    "computation_artifact": "memory/v1/schemas/computation-artifact.schema.json",
+}
 _EVENT_TARGET_TYPES_BY_RECORD_KIND = {
     "interaction_record": "interaction",
     "computation_artifact": "artifact",
@@ -1253,6 +1258,34 @@ def audit_event_ledger_stream(
     orphan_taxonomy_snapshot_count: int | None = None
     last_event_id: str | None = None
     last_event_created_at: str | None = None
+    record_schema_validators: dict[str, Draft202012Validator] = {}
+
+    def load_record_schema(record_kind: str) -> Draft202012Validator:
+        cached = record_schema_validators.get(record_kind)
+        if cached is not None:
+            return cached
+        schema_path = _EVENT_RECORD_SCHEMA_PATHS.get(record_kind)
+        if schema_path is None:
+            raise EventLedgerStreamAuditError(
+                f"candidate v2 record kind {record_kind!r} has no supported versioned schema"
+            )
+        schema_bytes = read_exact_file(commit_sha, schema_path)
+        if schema_bytes is None or len(schema_bytes) > MAX_BLOB_BYTES:
+            raise EventLedgerStreamAuditError(
+                f"required {record_kind} schema is missing or oversized"
+            )
+        try:
+            schema = json.loads(schema_bytes.decode("utf-8", errors="strict"))
+            if not isinstance(schema, dict):
+                raise ValueError("schema must be a JSON object")
+            Draft202012Validator.check_schema(schema)
+            validator = Draft202012Validator(schema, format_checker=FormatChecker())
+        except (UnicodeDecodeError, json.JSONDecodeError, SchemaError, TypeError, ValueError):
+            raise EventLedgerStreamAuditError(
+                f"required {record_kind} schema is invalid"
+            ) from None
+        record_schema_validators[record_kind] = validator
+        return validator
 
     def ensure_taxonomy_timeline() -> None:
         nonlocal taxonomy_schema_validator
@@ -1558,6 +1591,12 @@ def audit_event_ledger_stream(
                     raise EventLedgerStreamAuditError(
                         "event payload record type or logical identity does not match its event target"
                     )
+                try:
+                    load_record_schema(record_kind).validate(payload_record)
+                except (ValidationError, TypeError, ValueError):
+                    raise EventLedgerStreamAuditError(
+                        f"event payload {record_kind} failed its exact-commit versioned schema"
+                    ) from None
 
                 def verify_chunk_reference(namespace: str, digest: str) -> None:
                     try:
