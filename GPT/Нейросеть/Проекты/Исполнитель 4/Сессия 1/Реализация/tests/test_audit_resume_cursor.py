@@ -279,6 +279,7 @@ def test_cursor_rejects_later_phase_when_full_event_replay_exceeds_work_page_cap
     profile = AuditProfile.for_event_ledger_stream(
         page_size=10,
         max_work_pages=1,
+        max_new_inventory_items_per_invocation=10,
         scan_orphan_event_records=True,
     )
     with pytest.raises(
@@ -316,6 +317,7 @@ def test_cursor_accepts_replay_plan_that_fits_work_page_cap() -> None:
     profile = AuditProfile.for_event_ledger_stream(
         page_size=10,
         max_work_pages=3,
+        max_new_inventory_items_per_invocation=10,
         scan_orphan_event_records=True,
     )
     snapshot = make_snapshot()
