@@ -3136,3 +3136,92 @@ def test_streaming_event_audit_runs_catalogue_scan_only_after_resumed_stream_com
     assert final.catalogue_object_files_verified == 1
     assert final.catalogue_object_bytes_verified > 0
     assert dict(final.catalogue_object_family_counts)["knowledge_records"] == 1
+
+
+def test_streaming_event_audit_inventory_item_budget_is_shared_across_scan_phases(
+    monkeypatch,
+) -> None:
+    port, _root = make_empty_atomic_ledger_port()
+    exact_head, event_bytes = append_synthetic_event(port, 1)
+    event_path = event_record_path(content_digest(event_bytes))
+    chunk_bytes = b"synthetic payload chunk is not hydrated after shared budget exhaustion"
+    chunk_sha = content_digest(chunk_bytes)
+    chunk_path = f"memory/v1/interactions/chunks/{chunk_sha.split(':', 1)[1]}.bin"
+    port.snapshots[exact_head][chunk_path] = chunk_bytes
+
+    original_iter_paths = port.iter_paths
+
+    def one_file_per_phase(commit_sha: str, prefix: str):
+        if prefix == EVENT_RECORD_PATH_PREFIX:
+            yield event_path
+            return
+        if prefix == "memory/v1/interactions/chunks/":
+            yield chunk_path
+            return
+        if prefix == "memory/v1/artifacts/chunks/":
+            return
+        yield from original_iter_paths(commit_sha, prefix)
+
+    monkeypatch.setattr(port, "iter_paths", one_file_per_phase)
+    port.read_calls.clear()
+
+    # The first phase consumes the only item. The next phase must fail before
+    # reading the chunk blob, rather than resetting its own phase-local limit.
+    with pytest.raises(EventLedgerStreamAuditError, match="shared max_items_per_invocation"):
+        audit_event_ledger_stream(
+            port,
+            exact_head,
+            scan_orphan_event_records=True,
+            scan_orphan_payload_chunks=True,
+            max_items_per_invocation=1,
+        )
+
+    assert (exact_head, event_path) in port.read_calls
+    assert (exact_head, chunk_path) not in port.read_calls
+
+
+def test_streaming_event_audit_inventory_item_budget_succeeds_at_exact_boundary() -> None:
+    port, _root = make_empty_atomic_ledger_port()
+    exact_head, event_bytes = append_synthetic_event(port, 1)
+
+    result = audit_event_ledger_stream(
+        port,
+        exact_head,
+        scan_orphan_event_records=True,
+        max_items_per_invocation=1,
+    )
+
+    assert result.complete is True
+    assert result.event_record_file_count == 1
+    assert result.orphan_event_record_count == 0
+
+
+def test_streaming_event_audit_cursor_binds_shared_inventory_item_budget() -> None:
+    port, _root = make_empty_atomic_ledger_port()
+    for number in range(1, 4):
+        append_synthetic_event(port, number)
+
+    profile = AuditProfile.for_event_ledger_stream(
+        page_size=1,
+        max_pages=1,
+        max_items_per_invocation=17,
+    )
+    partial = audit_event_ledger_stream(
+        port,
+        port.head,
+        page_size=1,
+        max_pages=1,
+        max_items_per_invocation=17,
+    )
+    assert partial.next_cursor is not None
+    assert partial.audit_profile_sha256 == profile.sha256
+
+    with pytest.raises(EventLedgerStreamAuditError, match="cursor"):
+        audit_event_ledger_stream(
+            port,
+            port.head,
+            page_size=1,
+            max_pages=1,
+            max_items_per_invocation=18,
+            resume_cursor=partial.next_cursor,
+        )
