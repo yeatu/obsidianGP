@@ -22,7 +22,7 @@ from dataclasses import dataclass
 from typing import Any, Iterable, Iterator, Sequence
 
 from .canonical import canonical_json_bytes, content_digest
-from .github_gitdata import MAX_BLOB_BYTES
+from .github_gitdata import GitDataError, MAX_BLOB_BYTES
 
 SHA256_REF_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
 GIT_SHA_RE = re.compile(r"^[0-9a-f]{40}$")
@@ -226,18 +226,23 @@ class PersistentBPlusTree:
                     if callable(streaming_reader)
                     else (lambda path: self._read_port.read_file(self._read_commit_sha, path))
                 )
-            raw = read_exact(requested_path)
-            if (
-                raw is None
-                and self._read_node_path_sharded
-                and self._read_node_path_prefix == INDEX_NODE_PATH_PREFIX
-            ):
-                requested_path = catalogue_index_node_path(ref.sha256, sharded=False)
+            try:
                 raw = read_exact(requested_path)
-                # A flat root identifies a wholly pre-sharding graph. Avoid a
-                # failed sharded-path lookup for every descendant of that root.
-                if raw is not None and ref.sha256 == self.root.sha256:
-                    self._read_node_path_sharded = False
+                if (
+                    raw is None
+                    and self._read_node_path_sharded
+                    and self._read_node_path_prefix == INDEX_NODE_PATH_PREFIX
+                ):
+                    requested_path = catalogue_index_node_path(ref.sha256, sharded=False)
+                    raw = read_exact(requested_path)
+                    # A flat root identifies a wholly pre-sharding graph. Avoid a
+                    # failed sharded-path lookup for every descendant of that root.
+                    if raw is not None and ref.sha256 == self.root.sha256:
+                        self._read_node_path_sharded = False
+            except GitDataError as exc:
+                raise CatalogueIndexError(
+                    f"budgeted immutable index-node read failed: {exc}"
+                ) from exc
             if raw is not None:
                 self.nodes[ref.sha256] = raw
         if raw is None:
