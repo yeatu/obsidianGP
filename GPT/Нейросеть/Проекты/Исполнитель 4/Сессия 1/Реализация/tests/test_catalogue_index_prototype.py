@@ -638,13 +638,30 @@ def test_bplus_item_iterator_can_clear_each_node_without_changing_default_cache_
         fanout=4,
     )
 
+    files = {}
+    for digest, raw in tree.nodes.items():
+        hex_digest = digest.split(":", 1)[1]
+        path = INDEX_NODE_PATH_PREFIX + hex_digest[:2] + "/" + hex_digest[2:] + ".json"
+        files[path] = raw
+    port = InMemoryPinnedReadPort(files)
+    tree._read_port = port
+    tree._read_commit_sha = "a" * 40
+    tree._read_node_path_prefix = INDEX_NODE_PATH_PREFIX
+    tree._read_node_path_sharded = True
     tree.nodes.clear()
     tree.refs.clear()
-    streamed = list(tree.iter_items(clear_cache_after_node=True))
+
+    streamed = []
+    for item in tree.iter_items(clear_cache_after_node=True):
+        assert tree.nodes == {}
+        assert tree.refs == {}
+        streamed.append(item)
 
     assert streamed == entries
     assert tree.nodes == {}
     assert tree.refs == {}
+    assert port.calls
+    assert {commit for commit, _path in port.calls} == {"a" * 40}
 
     cached = list(tree.iter_items())
     assert cached == entries
