@@ -1379,7 +1379,9 @@ def test_streaming_event_audit_rejects_record_payload_identity_mismatch():
         "format": "sfra.interaction-record.v1",
         "schema_version": 1,
         "interaction_id": "different-target",
+        "record_key": "identity-mismatch-fixture",
         "entries": [],
+        "value": "schema-valid synthetic interaction payload",
     }
     append_synthetic_payload_event(
         port,
