@@ -1694,6 +1694,17 @@ def audit_event_ledger_stream(
         raise EventLedgerStreamAuditError(
             "network-backed EventLedger auditing requires read_file_streaming_with_budget()"
         )
+    if network_backed and scan_orphan_payload_chunks:
+        has_entry_iterator = callable(getattr(port, "iter_file_entries", None))
+        has_blob_reader = callable(getattr(port, "read_blob_entry", None))
+        if has_entry_iterator != has_blob_reader or not has_entry_iterator:
+            # V2 and v3 physical chunk walks must use immutable blob entries.
+            # A path-only network fallback would re-resolve every chunk without
+            # charging the invocation-owned Tree GET budget.
+            raise EventLedgerStreamAuditError(
+                "network-backed payload inventory requires iter_file_entries() "
+                "and read_blob_entry() together"
+            )
 
     def read_bootstrap_file(pinned_commit: str, path: str) -> bytes | None:
         if callable(budgeted_exact_read):
@@ -3749,9 +3760,19 @@ def audit_event_ledger_stream(
                 # retaining a corpus-sized set of paths or digests.
                 shard_counts = [0] * 256
                 inventory = (
-                    iter_file_entries(commit_sha, prefix)
-                    if use_blob_entries
-                    else iter_paths(commit_sha, prefix)
+                    iter_file_entries(
+                        commit_sha,
+                        prefix,
+                        tree_get_budget=(
+                            payload_tree_get_budget or bootstrap_tree_get_budget
+                        ),
+                    )
+                    if use_blob_entries and network_backed
+                    else (
+                        iter_file_entries(commit_sha, prefix)
+                        if use_blob_entries
+                        else iter_paths(commit_sha, prefix)
+                    )
                 )
                 for item in inventory:
                     if use_blob_entries:
