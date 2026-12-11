@@ -690,6 +690,10 @@ def audit_historical_index_nodes(
                                 raise HistoricalIndexAuditError(
                                     "historical B+ node inventory exceeded its total byte budget"
                                 )
+                            if node_file_count >= max_node_files:
+                                raise HistoricalIndexAuditError(
+                                    "historical B+ node inventory exceeded its file-count bound"
+                                )
                             try:
                                 connection.execute(
                                     """
@@ -705,10 +709,6 @@ def audit_historical_index_nodes(
                             node_file_count += 1
                             node_total_bytes += len(raw)
                             namespace_counts[namespace] += 1
-                            if node_file_count > max_node_files:
-                                raise HistoricalIndexAuditError(
-                                    "historical B+ node inventory exceeded its file-count bound"
-                                )
                             if node_file_count % MAX_PAGE_ENTRIES == 0:
                                 connection.commit()
                     except HistoricalIndexAuditError:
@@ -728,6 +728,10 @@ def audit_historical_index_nodes(
                             prefix,
                             label=f"{category} root inventory",
                         ):
+                            if sum(root_counts.values()) >= max_root_descriptors:
+                                raise HistoricalIndexAuditError(
+                                    "historical B+ root inventory exceeded its descriptor-count bound"
+                                )
                             digest = _digest_from_path(
                                 root_path,
                                 prefix,
@@ -799,10 +803,6 @@ def audit_historical_index_nodes(
                                         "historical B+ traversal exceeded its total reachable-node bound"
                                     )
                             root_counts[root_type] += 1
-                            if sum(root_counts.values()) > max_root_descriptors:
-                                raise HistoricalIndexAuditError(
-                                    "historical B+ root inventory exceeded its descriptor-count bound"
-                                )
                             if sum(root_counts.values()) % 128 == 0:
                                 connection.commit()
                     except HistoricalIndexAuditError:
