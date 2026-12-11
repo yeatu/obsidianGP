@@ -4162,6 +4162,12 @@ def test_streaming_audit_resumes_terminal_taxonomy_snapshot_inventory_phase() ->
     first = audit_event_ledger_stream(port, exact_commit, **common)
     assert first.complete is False
     assert first.verified_event_count == first.event_count == 2
+    # A partial terminal-phase result must not bypass the mandatory
+    # Entity Registry revision/endpoint integrity pass.
+    assert first.entity_revisions_verified == full.entity_revisions_verified
+    assert first.entities_verified == full.entities_verified
+    assert first.relation_revisions_verified == full.relation_revisions_verified
+    assert first.relations_verified == full.relations_verified
     assert first.taxonomy_snapshots_verified == 3
     assert first.taxonomy_snapshot_file_count == 1
     assert first.orphan_taxonomy_snapshot_count is None
