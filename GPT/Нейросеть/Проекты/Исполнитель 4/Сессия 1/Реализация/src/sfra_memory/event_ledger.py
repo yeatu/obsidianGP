@@ -3136,7 +3136,8 @@ def audit_event_ledger_stream(
                             page_count=page_count,
                             last_event_sha256=last_event_sha,
                             event_record_file_count=event_record_file_count,
-                            orphan_event_record_count=0,
+                            # The unscanned suffix may contain orphan files.
+                            orphan_event_record_count=None,
                             payload_chunks_verified=payload_chunks_verified,
                             taxonomy_snapshots_verified=taxonomy_snapshots_verified,
                             facet_assignment_events_verified=facet_assignment_events_verified,
