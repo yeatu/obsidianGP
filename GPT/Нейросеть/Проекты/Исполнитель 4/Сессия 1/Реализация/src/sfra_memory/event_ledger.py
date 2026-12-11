@@ -2123,14 +2123,22 @@ def audit_event_ledger_stream(
             ) from exc
 
     inventory_items_scanned = 0
+    v3_manifest_parts_scanned = 0
 
     def consume_inventory_item(phase: str) -> None:
-        nonlocal inventory_items_scanned
+        nonlocal inventory_items_scanned, v3_manifest_parts_scanned
         if inventory_items_scanned >= max_items_per_invocation:
             raise EventLedgerStreamAuditError(
                 "event-ledger inventory item budget "
                 f"{max_items_per_invocation} exceeded during {phase}"
             )
+        if phase == "event payload manifest parts" and payload_index.schema_version == 3:
+            if v3_manifest_parts_scanned >= MAX_EVENT_LEDGER_V3_MANIFEST_PART_REFERENCES:
+                raise EventLedgerStreamAuditError(
+                    "v3 payload manifest part count exceeds its configured bound "
+                    f"of {MAX_EVENT_LEDGER_V3_MANIFEST_PART_REFERENCES}"
+                )
+            v3_manifest_parts_scanned += 1
         inventory_items_scanned += 1
 
     def iter_terminal_inventory_paths(prefix: str, phase: str):
