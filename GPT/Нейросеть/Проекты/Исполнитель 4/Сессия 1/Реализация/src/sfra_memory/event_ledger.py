@@ -54,6 +54,10 @@ from .facet_assignment_lineage import (
     validate_facet_assignment_lineage_head,
 )
 from .github_gitdata import MEMORY_ROOT
+from .catalogue_object_audit import (
+    CatalogueObjectAuditError,
+    audit_catalogue_object_files,
+)
 from .catalogue_index import (
     CatalogueIndexError,
     CatalogueIndexReadPort,
@@ -1154,6 +1158,9 @@ class EventLedgerStreamAuditResult:
     facet_assignment_cardinality_groups_verified: int = 0
     facet_assignment_reference_file_count: int | None = None
     orphan_facet_assignment_reference_count: int | None = None
+    catalogue_object_files_verified: int | None = None
+    catalogue_object_bytes_verified: int | None = None
+    catalogue_object_family_counts: tuple[tuple[str, int], ...] | None = None
     entity_revisions_verified: int = 0
     entities_verified: int = 0
     relation_revisions_verified: int = 0
@@ -1288,6 +1295,7 @@ def audit_event_ledger_stream(
     scan_orphan_payload_chunks: bool = False,
     scan_orphan_taxonomy_snapshots: bool = False,
     scan_orphan_facet_assignment_references: bool = False,
+    scan_catalogue_objects: bool = False,
 ) -> EventLedgerStreamAuditResult:
     """Audit every indexed event at one exact commit without materializing the ledger.
 
@@ -1305,7 +1313,11 @@ def audit_event_ledger_stream(
     order against the initial taxonomy and final catalogue pointer. Facet
     assignment proposals, review transitions, cardinality-one constraints and
     all four companion-index roots are reconciled without a process-wide
-    assignment set. This is not the production v1 MemoryAuditor.
+    assignment set. If `scan_catalogue_objects` is enabled, the same exact
+    commit's four candidate catalogue membership roots are reconciled against
+    the content-addressed object directory using disk-backed bounded bookkeeping.
+    Object-inventory result fields remain `None` when this optional scan is skipped.
+    This is not the production v1 MemoryAuditor.
     """
     if not isinstance(commit_sha, str) or not GIT_SHA_RE.fullmatch(commit_sha):
         raise EventLedgerStreamAuditError("event-ledger audit commit SHA is invalid")
@@ -1315,6 +1327,8 @@ def audit_event_ledger_stream(
         or page_size > MAX_PAGE_ENTRIES
     ):
         raise EventLedgerStreamAuditError("event-ledger audit page size is outside the bounded range")
+    if type(scan_catalogue_objects) is not bool:
+        raise EventLedgerStreamAuditError("catalogue object scan flag must be a boolean")
 
     read_exact_file = getattr(port, "read_file_streaming", None)
     if not callable(read_exact_file):
@@ -2561,6 +2575,19 @@ def audit_event_ledger_stream(
             f"candidate Entity Registry revision/endpoint audit failed: {exc}"
         ) from exc
 
+    catalogue_object_result = None
+    if scan_catalogue_objects:
+        try:
+            catalogue_object_result = audit_catalogue_object_files(
+                port,
+                commit_sha,
+                page_size=page_size,
+            )
+        except CatalogueObjectAuditError as exc:
+            raise EventLedgerStreamAuditError(
+                f"catalogue object inventory audit failed: {exc}"
+            ) from exc
+
     return EventLedgerStreamAuditResult(
         commit_sha=commit_sha,
         root_sha256=head["root_sha256"],
@@ -2585,6 +2612,15 @@ def audit_event_ledger_stream(
         facet_assignment_cardinality_groups_verified=facet_assignment_cardinality_groups_verified,
         facet_assignment_reference_file_count=facet_assignment_reference_file_count,
         orphan_facet_assignment_reference_count=orphan_facet_assignment_reference_count,
+        catalogue_object_files_verified=(
+            None if catalogue_object_result is None else catalogue_object_result.object_file_count
+        ),
+        catalogue_object_bytes_verified=(
+            None if catalogue_object_result is None else catalogue_object_result.object_total_bytes
+        ),
+        catalogue_object_family_counts=(
+            None if catalogue_object_result is None else catalogue_object_result.family_counts
+        ),
     )
 
 

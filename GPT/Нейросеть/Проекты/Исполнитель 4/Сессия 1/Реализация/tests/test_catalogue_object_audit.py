@@ -17,6 +17,13 @@ from sfra_memory.catalogue_object_audit import (
     audit_catalogue_object_files,
 )
 from sfra_memory.github_gitdata import MEMORY_BRANCH, MEMORY_ROOT
+from sfra_memory.event_ledger import (
+    EVENT_LEDGER_HEAD_PATH,
+    EventLedgerStreamAuditError,
+    audit_event_ledger_stream,
+    build_event_ledger_indexes,
+    event_ledger_root_path,
+)
 
 
 PINNED_COMMIT = "a" * 40
@@ -111,6 +118,27 @@ def build_fixture(
     return FixturePort(files)
 
 
+def with_empty_event_ledger(port: FixturePort) -> FixturePort:
+    """Add an empty candidate event ledger to an exact-commit catalogue fixture."""
+    pair, root_bytes = build_event_ledger_indexes([])
+    root_sha = content_digest(root_bytes)
+    root_path = event_ledger_root_path(root_sha)
+    port.files.update(pair.pending_updates())
+    port.files[root_path] = root_bytes
+    port.files[EVENT_LEDGER_HEAD_PATH] = canonical_json_bytes({
+        "format": "sfra.memory.event-ledger-head.v2",
+        "schema_version": 2,
+        "sequence": 0,
+        "event_count": 0,
+        "event_id_key": None,
+        "event_sha256": None,
+        "previous_event_sha256": None,
+        "root_path": root_path,
+        "root_sha256": root_sha,
+    })
+    return port
+
+
 def populated_fixture() -> FixturePort:
     return build_fixture({
         family: [object_bytes(family, 1), object_bytes(family, 2)]
@@ -197,3 +225,78 @@ def test_audit_catalogue_objects_rejects_noncanonical_object_json() -> None:
 def test_audit_catalogue_objects_rejects_invalid_page_size(page_size: int) -> None:
     with pytest.raises(CatalogueObjectAuditError, match="page size"):
         audit_catalogue_object_files(populated_fixture(), PINNED_COMMIT, page_size=page_size)
+
+
+
+def test_streaming_event_audit_can_include_catalogue_object_inventory() -> None:
+    port = with_empty_event_ledger(populated_fixture())
+
+    without_optional_scan = audit_event_ledger_stream(port, PINNED_COMMIT, page_size=2)
+    assert without_optional_scan.catalogue_object_files_verified is None
+    assert without_optional_scan.catalogue_object_bytes_verified is None
+    assert without_optional_scan.catalogue_object_family_counts is None
+
+    report = audit_event_ledger_stream(
+        port,
+        PINNED_COMMIT,
+        page_size=2,
+        scan_catalogue_objects=True,
+    )
+
+    assert report.event_count == 0
+    assert report.catalogue_object_files_verified == 8
+    assert report.catalogue_object_bytes_verified == sum(
+        len(object_bytes(family, number))
+        for family in CATALOGUE_FAMILIES
+        for number in (1, 2)
+    )
+    assert report.catalogue_object_family_counts == tuple(
+        (family, 2) for family in CATALOGUE_FAMILIES
+    )
+    assert {commit for commit, _path in port.reads} == {PINNED_COMMIT}
+
+
+def test_streaming_event_audit_fails_closed_on_orphan_catalogue_object() -> None:
+    port = with_empty_event_ledger(populated_fixture())
+    orphan = object_bytes("orphan", 99)
+    orphan_digest = content_digest(orphan)
+    port.files[object_path(orphan_digest)] = orphan
+
+    with pytest.raises(
+        EventLedgerStreamAuditError,
+        match="catalogue object inventory audit failed:.*orphaned",
+    ):
+        audit_event_ledger_stream(
+            port,
+            PINNED_COMMIT,
+            page_size=2,
+            scan_catalogue_objects=True,
+        )
+
+
+def test_streaming_event_audit_requires_catalogue_when_object_inventory_is_enabled() -> None:
+    port = with_empty_event_ledger(populated_fixture())
+    del port.files[CATALOGUE_PATH]
+
+    with pytest.raises(
+        EventLedgerStreamAuditError,
+        match="catalogue object inventory audit failed: candidate v2 catalogue is missing",
+    ):
+        audit_event_ledger_stream(
+            port,
+            PINNED_COMMIT,
+            page_size=2,
+            scan_catalogue_objects=True,
+        )
+
+
+@pytest.mark.parametrize("scan_flag", [None, 0, 1, "true", []])
+def test_streaming_event_audit_rejects_non_boolean_catalogue_scan_flag(scan_flag) -> None:
+    port = with_empty_event_ledger(populated_fixture())
+
+    with pytest.raises(EventLedgerStreamAuditError, match="catalogue object scan flag must be a boolean"):
+        audit_event_ledger_stream(
+            port,
+            PINNED_COMMIT,
+            scan_catalogue_objects=scan_flag,
+        )
