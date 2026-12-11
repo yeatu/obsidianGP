@@ -2147,11 +2147,6 @@ def audit_event_ledger_stream(
     # completion is a valid contiguous prefix of every audit profile.
     build_report(())
 
-    # Preflight selected root-dependent phases against this exact snapshot
-    # before replaying events or starting terminal directory scans. Empty
-    # completion is a valid contiguous prefix of every audit profile.
-    build_report(())
-
     terminal_phase_cursor: AuditResumeCursor | None = None
     if phase_resume_cursor is not None:
         try:
