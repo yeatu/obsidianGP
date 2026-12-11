@@ -1589,7 +1589,35 @@ def audit_event_ledger_stream(
     if not callable(read_exact_file):
         read_exact_file = port.read_file
 
-    head_bytes = read_exact_file(commit_sha, EVENT_LEDGER_HEAD_PATH)
+    from .github_gitdata import (
+        GitTreeRequestBudget,
+        MAX_V3_PAYLOAD_AUDIT_TREE_GETS,
+    )
+
+    # Start the v3 invocation budget before the first exact-commit HEAD read.
+    # HEAD and root path resolution themselves can require multiple uncached
+    # non-recursive Tree GETs, so they belong to the same 4,096-attempt ceiling.
+    bootstrap_tree_get_budget = GitTreeRequestBudget(
+        MAX_V3_PAYLOAD_AUDIT_TREE_GETS,
+        purpose="EventLedger v3 payload audit",
+    )
+    budgeted_exact_read = getattr(port, "read_file_streaming_with_budget", None)
+
+    def read_bootstrap_file(pinned_commit: str, path: str) -> bytes | None:
+        if callable(budgeted_exact_read):
+            try:
+                return budgeted_exact_read(
+                    pinned_commit,
+                    path,
+                    tree_get_budget=bootstrap_tree_get_budget,
+                )
+            except Exception as exc:
+                raise EventLedgerStreamAuditError(
+                    f"bounded exact-commit bootstrap read failed: {exc}"
+                ) from exc
+        return read_exact_file(pinned_commit, path)
+
+    head_bytes = read_bootstrap_file(commit_sha, EVENT_LEDGER_HEAD_PATH)
     if head_bytes is None:
         raise EventLedgerStreamAuditError("candidate v2 event-ledger HEAD is missing")
     if len(head_bytes) > MAX_BLOB_BYTES:
@@ -1656,7 +1684,7 @@ def audit_event_ledger_stream(
             "replay continuation cannot complete under this profile"
         )
 
-    root_bytes = read_exact_file(commit_sha, head["root_path"])
+    root_bytes = read_bootstrap_file(commit_sha, head["root_path"])
     if root_bytes is None:
         raise EventLedgerStreamAuditError("candidate EventLedger root descriptor is missing")
     if len(root_bytes) > MAX_BLOB_BYTES:
@@ -1665,10 +1693,6 @@ def audit_event_ledger_stream(
         raise EventLedgerStreamAuditError("candidate EventLedger root digest does not match HEAD")
 
     from .event_ledger_payload_contract import parse_payload_chunk_root_value_contract
-    from .github_gitdata import (
-        GitTreeRequestBudget,
-        MAX_V3_PAYLOAD_AUDIT_TREE_GETS,
-    )
 
     try:
         payload_root_contract = parse_payload_chunk_root_value_contract(root_bytes)
@@ -1676,11 +1700,10 @@ def audit_event_ledger_stream(
         raise EventLedgerStreamAuditError(
             f"event-ledger payload root contract is invalid: {exc}"
         ) from exc
+    # v3 reuses the very same budget already charged for HEAD and root reads.
+    # v2 retains its existing per-namespace inventory contract.
     payload_tree_get_budget = (
-        GitTreeRequestBudget(
-            MAX_V3_PAYLOAD_AUDIT_TREE_GETS,
-            purpose="EventLedger v3 payload audit",
-        )
+        bootstrap_tree_get_budget
         if payload_root_contract.schema_version == 3
         else None
     )
