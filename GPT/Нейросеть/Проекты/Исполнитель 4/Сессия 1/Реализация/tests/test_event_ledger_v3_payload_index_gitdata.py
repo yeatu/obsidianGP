@@ -264,6 +264,6 @@ def test_v3_payload_index_reads_nodes_and_location_blobs_through_real_exact_comm
 def test_fixture_git_blob_sha_uses_git_object_header_nul() -> None:
     content = b"payload"
     expected = hashlib.sha1(
-        b"blob " + str(len(content)).encode("ascii") + b"\\0" + content
+        b"blob " + str(len(content)).encode("ascii") + b"\0" + content
     ).hexdigest()
     assert ExactCommitGitHub._git_blob_sha(content) == expected
