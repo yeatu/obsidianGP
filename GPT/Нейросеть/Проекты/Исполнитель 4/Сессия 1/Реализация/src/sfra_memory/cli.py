@@ -18,6 +18,7 @@ from .github_gitdata import GitDataError, GitHubGitDataPort
 from .store import MemoryStore, MemoryStoreError
 from .auditor import MemoryAuditError, MemoryAuditor
 from .event_ledger import EventLedgerStreamAuditError, audit_event_ledger_stream
+from .catalogue_object_audit import CatalogueObjectAuditError, audit_catalogue_object_files
 from .reader import MemoryReadError, MemoryReader
 from .capture import (
     CaptureError,
@@ -64,6 +65,18 @@ def _parser() -> argparse.ArgumentParser:
     event_audit.add_argument("--scan-orphan-payload-chunks", action="store_true")
     event_audit.add_argument("--scan-orphan-taxonomy-snapshots", action="store_true")
     event_audit.add_argument("--scan-orphan-facet-assignment-references", action="store_true")
+
+    object_audit = commands.add_parser(
+        "audit-catalogue-objects",
+        help="reconcile candidate v2 catalogue object files against all four roots (read-only)",
+    )
+    object_audit.add_argument("--repository", required=True)
+    object_audit.add_argument(
+        "--commit-sha",
+        required=True,
+        help="full exact commit SHA; branch-head lookup is never used",
+    )
+    object_audit.add_argument("--page-size", type=int, default=256)
 
     preview = commands.add_parser(
         "preview-artifact",
@@ -1405,6 +1418,26 @@ def main(argv: list[str] | None = None) -> int:
             ) else "operating-system error"
             print(
                 f"SFRA_MEMORY_EVENT_LEDGER_AUDIT_FAILED [{type(exc).__name__}]: {detail}",
+                file=sys.stderr,
+            )
+            return 1
+        print(json.dumps(asdict(report), sort_keys=True))
+        return 0
+
+    if args.command == "audit-catalogue-objects":
+        try:
+            port = GitHubGitDataPort(args.repository, token)
+            report = audit_catalogue_object_files(
+                port,
+                args.commit_sha,
+                page_size=args.page_size,
+            )
+        except (CatalogueObjectAuditError, GitDataError, OSError, ValueError) as exc:
+            detail = str(exc) if isinstance(
+                exc, (CatalogueObjectAuditError, GitDataError, ValueError)
+            ) else "operating-system error"
+            print(
+                f"SFRA_MEMORY_CATALOGUE_OBJECT_AUDIT_FAILED [{type(exc).__name__}]: {detail}",
                 file=sys.stderr,
             )
             return 1
