@@ -1861,7 +1861,7 @@ def audit_event_ledger_stream(
                     )
                 try:
                     load_record_schema(record_kind).validate(payload_record)
-                except (ValidationError, TypeError, ValueError):
+                except (ValidationError, TypeError):
                     raise EventLedgerStreamAuditError(
                         f"event payload {record_kind} failed its exact-commit versioned schema"
                     ) from None
