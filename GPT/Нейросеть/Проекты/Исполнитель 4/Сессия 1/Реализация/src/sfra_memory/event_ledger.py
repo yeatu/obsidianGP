@@ -1407,6 +1407,7 @@ def audit_event_ledger_stream(
         "scan_orphan_payload_chunks": scan_orphan_payload_chunks,
         "scan_orphan_taxonomy_snapshots": scan_orphan_taxonomy_snapshots,
         "scan_orphan_facet_assignment_references": scan_orphan_facet_assignment_references,
+        "scan_catalogue_objects": scan_catalogue_objects,
     }
     if any(type(value) is not bool for value in audit_options.values()):
         raise EventLedgerStreamAuditError("event-ledger audit scan options must be booleans")
@@ -1429,6 +1430,7 @@ def audit_event_ledger_stream(
                 if scan_orphan_facet_assignment_references
                 else []
             ),
+            *(["catalogue_objects"] if scan_catalogue_objects else []),
         ],
         "orphan_scans": audit_options,
     }
