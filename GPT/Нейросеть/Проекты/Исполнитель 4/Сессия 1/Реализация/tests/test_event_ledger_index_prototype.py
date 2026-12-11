@@ -816,6 +816,11 @@ def test_streaming_event_ledger_auditor_reads_exact_commit_in_bounded_pages() ->
     assert result.last_event_sha256 == content_digest(last_event_bytes)
     assert result.event_record_file_count == 7
     assert result.orphan_event_record_count == 0
+    # Catalogue-object scanning is opt-in; legacy callers do not acquire
+    # additional catalogue/object-directory reads or report partial counts.
+    assert result.catalogue_object_file_count is None
+    assert result.catalogue_object_total_bytes is None
+    assert result.catalogue_family_counts is None
     assert port.path_scan_calls == [
         (exact_head, "memory/v1/ledger/v2/event-records/sha256/")
     ]
@@ -2380,3 +2385,13 @@ def test_streaming_audit_rejects_computation_artifact_outside_approved_source_bi
         match="computation artifact source binding is outside the approved main",
     ):
         audit_event_ledger_stream(port, port.head, page_size=1)
+
+def test_streaming_event_audit_rejects_non_boolean_catalogue_object_scan_flag() -> None:
+    port, _root = make_empty_atomic_ledger_port()
+    with pytest.raises(EventLedgerStreamAuditError, match="catalogue-object scan flag must be boolean"):
+        audit_event_ledger_stream(
+            port,
+            port.head,
+            scan_catalogue_objects=1,  # type: ignore[arg-type]
+        )
+
