@@ -305,6 +305,15 @@ class AuditResumeCursor:
         if self.phase == "events" and self.phase_position < self.event_count:
             required_work_pages += 1
         work_page_cap = profile.max_event_work_pages_per_invocation
+        total_event_pages = (
+            self.event_count + self.page_size - 1
+        ) // self.page_size
+        if work_page_cap is not None and total_event_pages > work_page_cap:
+            raise AuditResumeCursorError(
+                "audit cursor profile cannot complete the pinned EventLedger: "
+                f"{total_event_pages} total event page(s) exceed "
+                "max_event_work_pages_per_invocation"
+            )
         if work_page_cap is not None and required_work_pages > work_page_cap:
             raise AuditResumeCursorError(
                 "audit cursor replay/progress requires "
