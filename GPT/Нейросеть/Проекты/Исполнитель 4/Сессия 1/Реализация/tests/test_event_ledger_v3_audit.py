@@ -593,6 +593,14 @@ def test_public_auditor_rejects_duplicate_v3_chunk_at_unindexed_flat_location() 
         expected_head=result.commit_sha,
         message="Synthetic duplicate v3 chunk at unindexed flat path",
     )
+    reads: list[tuple[str, str]] = []
+    exact_reader = port.read_file_streaming
+
+    def tracked_read(commit_sha: str, path: str) -> bytes | None:
+        reads.append((commit_sha, path))
+        return exact_reader(commit_sha, path)
+
+    port.read_file_streaming = tracked_read
 
     with pytest.raises(EventLedgerStreamAuditError, match="unindexed orphan file"):
         audit_event_ledger_stream(
@@ -601,6 +609,10 @@ def test_public_auditor_rejects_duplicate_v3_chunk_at_unindexed_flat_location() 
             page_size=1,
             scan_orphan_payload_chunks=True,
         )
+
+    assert (duplicate_commit, flat_path) not in reads
+    assert (duplicate_commit, sharded_path) in reads
+
 
 def _append_public_v3_chunked_interaction():
     """Persist one synthetic sharded interaction through the public Store API."""
