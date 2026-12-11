@@ -1557,11 +1557,13 @@ def audit_event_ledger_stream(
     position and exact snapshot/profile bindings. Every resume replays the
     prefix from sequence zero; cursor contents never authorize skipping earlier events.
     Phase-aware continuation supports exactly one terminal phase per profile:
-    orphan_event_records, orphan_payload_chunks, orphan_taxonomy_snapshots or
-    orphan_assignment_references. Payload cursors replay the full v3 descriptor
-    inventory and both physical chunk namespaces from the pinned commit; no saved
-    cursor position authorizes a seek or an unchecked skip. Catalogue-object
-    inventory remains all-or-fail in this runtime slice.
+    orphan_event_records, orphan_payload_chunks, orphan_taxonomy_snapshots,
+    orphan_assignment_references or catalogue_objects. Payload cursors replay the
+    exact v2 chunk namespaces or the full v3 descriptor inventory and both physical
+    chunk namespaces from the pinned commit. Catalogue-object cursors replay the
+    saved exact-prefix object inventory with metadata-only lookahead before blob
+    hydration. No saved cursor position authorizes a seek or an unchecked skip;
+    partial reports withhold full-inventory counters until reconciliation completes.
 
     For v2 orphan scans, the port may expose paired exact-commit
     iter_file_entries(commit_sha, prefix) and read_blob_entry(entry), or the
