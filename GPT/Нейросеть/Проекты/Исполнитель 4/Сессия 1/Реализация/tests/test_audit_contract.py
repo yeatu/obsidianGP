@@ -61,7 +61,8 @@ def test_profile_digest_is_deterministic_and_binds_all_work_limits() -> None:
     assert profile.sha256.startswith("sha256:")
     assert profile.sha256 != changed_page_size.sha256
     assert profile.sha256 != changed_inventory_forward_budget.sha256
-    assert profile.max_new_inventory_items_per_invocation == 1_000
+    assert profile.max_new_inventory_items_per_invocation is None
+    assert profile.to_payload()["max_new_inventory_items_per_invocation"] is None
     assert profile.to_payload()["schema_version"] == 2
     assert profile.sha256 != changed_phase_set.sha256
 
@@ -189,19 +190,19 @@ def test_event_ledger_profile_round_trips_through_report_serialization() -> None
         ({"max_items_per_invocation": 0}, "max_items_per_invocation must be an integer"),
         (
             {"max_new_inventory_items_per_invocation": True},
-            "max_new_inventory_items_per_invocation must be an integer",
+            "max_new_inventory_items_per_invocation must be null or an integer",
         ),
         (
             {"max_new_inventory_items_per_invocation": 0},
-            "max_new_inventory_items_per_invocation must be an integer",
+            "max_new_inventory_items_per_invocation must be null or an integer",
         ),
         (
             {"max_items_per_invocation": 5, "max_new_inventory_items_per_invocation": 6},
-            "max_new_inventory_items_per_invocation must be an integer",
+            "max_new_inventory_items_per_invocation must be null or an integer",
         ),
         (
             {"max_new_inventory_items_per_invocation": 1001},
-            "max_new_inventory_items_per_invocation must be an integer",
+            "max_new_inventory_items_per_invocation must be null or an integer",
         ),
         ({"max_tree_entries": 250001}, "max_tree_entries must be an integer"),
         ({"max_response_bytes": 16 * 1024 * 1024 + 1}, "max_response_bytes must be an integer"),
