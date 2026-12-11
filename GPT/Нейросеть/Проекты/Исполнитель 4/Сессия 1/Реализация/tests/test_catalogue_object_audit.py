@@ -364,6 +364,35 @@ def test_audit_catalogue_objects_rejects_out_of_scope_blob_entry_before_read() -
     assert port.object_path_reads == []
 
 
+
+def test_inventory_budget_callback_runs_before_exact_blob_hydration() -> None:
+    source = populated_fixture()
+    port = BlobEntryFixturePort(source.files)
+    consumed: list[str] = []
+
+    def consume_inventory_item(phase: str) -> None:
+        consumed.append(phase)
+        if len(consumed) > 1:
+            raise CatalogueObjectAuditError(
+                "inventory item budget 1 exceeded during catalogue objects"
+            )
+
+    with pytest.raises(
+        CatalogueObjectAuditError,
+        match="inventory item budget 1 exceeded during catalogue objects",
+    ):
+        audit_catalogue_object_files(
+            port,
+            PINNED_COMMIT,
+            page_size=2,
+            consume_inventory_item=consume_inventory_item,
+        )
+
+    assert consumed == ["catalogue objects", "catalogue objects"]
+    # The second entry is counted and rejected before read_blob_entry() runs.
+    assert len(port.blob_reads) == 1
+
+
 def test_audit_catalogue_objects_rejects_file_entry_from_another_commit() -> None:
     fixture = populated_fixture()
     port = BlobEntryFixturePort(fixture.files, tamper_commit=True)
