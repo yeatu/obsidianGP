@@ -1560,3 +1560,28 @@ def test_public_v3_payload_resume_reserves_full_next_batch_against_global_invent
     # The second invocation replays both descriptors, then refuses the next
     # full batch before hydrating a payload chunk blob.
     assert not (set(chunks) & set(port.blob_reads))
+
+
+def test_public_chunked_interaction_audit_does_not_load_the_complete_transcript(monkeypatch) -> None:
+    port, manifest, _payload, parts, root_bytes = _chunked_payload_fixture(
+        manifest_schemes=(FLAT_SHA256_V1, SHA256_PREFIX_2_V1),
+        index_schemes=(FLAT_SHA256_V1, SHA256_PREFIX_2_V1),
+    )
+    _pair, payload_index = _open_event_ledger_audit_indexes(port, COMMIT, root_bytes)
+    original_loads = event_ledger_module.json.loads
+
+    def reject_complete_transcript(value, *args, **kwargs):
+        if isinstance(value, str) and value.startswith("["):
+            pytest.fail("Auditor must validate transcript chunks incrementally")
+        return original_loads(value, *args, **kwargs)
+
+    monkeypatch.setattr(event_ledger_module.json, "loads", reject_complete_transcript)
+    verified_parts = _verify_event_payload_chunks(
+        {"entries": [], "transcript_payload": manifest},
+        record_kind="interaction_record",
+        commit_sha=COMMIT,
+        read_file=port.read_file_streaming,
+        payload_index=payload_index,
+    )
+
+    assert verified_parts == len(parts)
