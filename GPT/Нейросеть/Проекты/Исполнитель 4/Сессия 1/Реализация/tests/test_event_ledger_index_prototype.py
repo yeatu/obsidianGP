@@ -3968,7 +3968,19 @@ def test_local_legacy_adapter_without_budgeted_reader_uses_exact_commit_reader()
     assert result.commit_sha == port.head
 
 
-def test_v2_payload_replay_and_physical_walk_share_one_namespace_tree_budget(monkeypatch) -> None:
+@pytest.mark.parametrize(
+    ("namespace", "record_kind", "record_factory"),
+    (
+        ("interactions", "interaction_record", interaction_chunk_record),
+        ("artifacts", "computation_artifact", artifact_chunk_record),
+    ),
+)
+def test_v2_payload_replay_and_physical_walk_share_one_namespace_tree_budget(
+    monkeypatch,
+    namespace,
+    record_kind,
+    record_factory,
+) -> None:
     import sfra_memory.github_gitdata as github_gitdata_module
 
     monkeypatch.setattr(
@@ -3993,21 +4005,22 @@ def test_v2_payload_replay_and_physical_walk_share_one_namespace_tree_budget(mon
 
         def iter_file_entries(self, commit_sha, prefix, *, tree_get_budget):
             self.walk_parent_budgets.append((prefix, tree_get_budget))
-            if prefix.startswith("memory/v1/interactions/chunks/"):
-                # GitHubGitDataPort adds its own 262-attempt physical-walk
-                # child beneath the persistent namespace budget supplied by
-                # the Auditor. The child must still consume the replay budget.
+            if prefix.startswith((
+                "memory/v1/interactions/chunks/",
+                "memory/v1/artifacts/chunks/",
+            )):
+                # GitHubGitDataPort adds its own physical-walk child below the
+                # persistent namespace child shared with exact manifest reads.
                 walk_budget = tree_get_budget.child(
                     github_gitdata_module.MAX_PAYLOAD_CHUNK_NAMESPACE_TREE_GETS,
-                    purpose="synthetic interaction physical walk",
+                    purpose=f"synthetic {namespace} physical walk",
                 )
                 try:
                     walk_budget.consume()
                 except github_gitdata_module.GitDataError:
                     self.blocked_prefix = prefix
                     raise
-                # Count only after consume(), matching _request()'s
-                # charge-before-I/O behavior.
+                # Count only after consume(), matching charge-before-I/O.
                 self.physical_tree_gets += 1
             snapshot = self.snapshots[commit_sha]
             for path in sorted(snapshot):
@@ -4031,12 +4044,12 @@ def test_v2_payload_replay_and_physical_walk_share_one_namespace_tree_budget(mon
         base_port.head,
         base_port.snapshots[base_port.head],
     )
-    interaction, flat_path, chunk_bytes = interaction_chunk_record(1)
+    payload_record, flat_path, chunk_bytes = record_factory(1)
     append_synthetic_payload_event(
         port,
         number=1,
-        record_kind="interaction_record",
-        payload_record=interaction,
+        record_kind=record_kind,
+        payload_record=payload_record,
         chunk_path=flat_path,
         chunk_bytes=chunk_bytes,
     )
@@ -4061,13 +4074,14 @@ def test_v2_payload_replay_and_physical_walk_share_one_namespace_tree_budget(mon
     assert namespace_budget.limit == 1
     assert namespace_budget.used == 1
     assert namespace_budget.parent is not None
-    assert port.walk_parent_budgets == [
-        ("memory/v1/interactions/chunks/", namespace_budget)
-    ]
-    assert port.blocked_prefix == "memory/v1/interactions/chunks/"
-    # The attempted physical-walk GET exhausted the same child and was
-    # rejected before any outbound request could be counted.
-    assert port.physical_tree_gets == 0
+
+    target_prefix = f"memory/v1/{namespace}/chunks/"
+    assert port.walk_parent_budgets[-1] == (target_prefix, namespace_budget)
+    assert port.blocked_prefix == target_prefix
+    # The artifact case first walks the empty interaction namespace under its
+    # own child; the exhausted artifact child then rejects before its GET.
+    expected_successful_walks = 0 if namespace == "interactions" else 1
+    assert port.physical_tree_gets == expected_successful_walks
     assert port.blob_reads == []
 
 
