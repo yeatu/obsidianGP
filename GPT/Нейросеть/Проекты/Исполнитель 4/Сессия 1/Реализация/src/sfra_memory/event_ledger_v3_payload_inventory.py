@@ -229,7 +229,11 @@ def audit_event_ledger_v3_payload_locations(
     Finally, physical chunk files must match the exact path/scheme recorded by
     the descriptor. No whole-map Python set or path collection is retained.
     """
-    from .event_ledger import EventLedgerStreamAuditError, payload_chunk_key
+    from .event_ledger import (
+        EventLedgerStreamAuditError,
+        MAX_EVENT_PAYLOAD_CHUNK_BYTES,
+        payload_chunk_key,
+    )
 
     if not isinstance(commit_sha, str) or not re.fullmatch(r"[0-9a-f]{40}", commit_sha):
         raise EventLedgerV3PayloadInventoryError("v3 payload inventory commit SHA is invalid")
@@ -426,10 +430,13 @@ def audit_event_ledger_v3_payload_locations(
                             path,
                             declared_size,
                             use_blob_entries=use_blob_entries,
-                            maximum_bytes=MAX_BLOB_BYTES,
+                            maximum_bytes=MAX_EVENT_PAYLOAD_CHUNK_BYTES,
                             label="v3 payload chunk",
                         )
-                        if len(raw) > MAX_BLOB_BYTES or content_digest(raw) != chunk_sha:
+                        if (
+                            len(raw) > MAX_EVENT_PAYLOAD_CHUNK_BYTES
+                            or content_digest(raw) != chunk_sha
+                        ):
                             raise EventLedgerV3PayloadInventoryError(
                                 "v3 physical payload chunk is corrupt or does not match its path digest"
                             )
@@ -493,7 +500,7 @@ def audit_event_ledger_v3_payload_locations(
         raise
     except EventLedgerV3PayloadInventoryError:
         raise
-    except (sqlite3.Error, OSError, ValueError, TypeError, AttributeError) as exc:
+    except Exception as exc:
         raise EventLedgerV3PayloadInventoryError(
             f"v3 exact-commit payload inventory failed: {type(exc).__name__}: {exc}"
         ) from None
