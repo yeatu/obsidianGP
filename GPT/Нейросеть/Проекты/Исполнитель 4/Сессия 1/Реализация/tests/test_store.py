@@ -1247,16 +1247,31 @@ def test_v2_writer_keeps_membership_unique_when_same_record_has_another_event():
     )["items"] == [first.object_sha256]
 
 
-def test_v2_writer_retries_a_fast_forward_conflict_from_a_fresh_exact_head():
-    class ConflictOncePort(FakeGitDataPort):
+def test_v2_writer_reloads_after_competing_fast_forward_append():
+    class CompetingAppendPort(FakeGitDataPort):
         def __init__(self):
             super().__init__()
-            self.fail_once = True
+            self.inject_competing_append = True
+            self.competing_result = None
+            self.commit_attempts = 0
 
         def commit_files(self, updates, *, expected_head, message, branch=BRANCH):
-            if self.fail_once:
-                self.fail_once = False
-                raise BranchConflict("synthetic expected-head race")
+            self.commit_attempts += 1
+            if self.inject_competing_append:
+                self.inject_competing_append = False
+                # A different writer wins the optimistic fast-forward race.
+                # Its commit is real and durable before this caller sees the
+                # stale-head conflict, so the retry must reload a newer snapshot.
+                self.competing_result = MemoryStore(self).append_record_v2(
+                    sample_interaction("synthetic concurrent writer won first"),
+                    record_kind="interaction_record",
+                    event_id="session-27-concurrent-winner",
+                    actor_type="system",
+                    actor_id="concurrent-writer",
+                    created_at="2026-12-09T12:00:00Z",
+                    target_type="interaction",
+                )
+                raise BranchConflict("synthetic competing append won the fast-forward race")
             return super().commit_files(
                 updates,
                 expected_head=expected_head,
@@ -1264,18 +1279,40 @@ def test_v2_writer_retries_a_fast_forward_conflict_from_a_fresh_exact_head():
                 branch=branch,
             )
 
-    port = make_v2_fake_port(ConflictOncePort())
+    port = make_v2_fake_port(CompetingAppendPort())
     result = MemoryStore(port).append_record_v2(
-        sample_interaction(),
+        sample_interaction("original writer retries from the new head"),
         record_kind="interaction_record",
         event_id="session-27-turn-1",
         actor_type="user",
         actor_id="owner",
-        created_at="2026-12-09T12:00:00Z",
+        created_at="2026-12-09T12:00:01Z",
         target_type="interaction",
     )
-    assert result.sequence == 1
-    assert len(port.snapshots) == 2
+
+    assert port.competing_result is not None
+    assert port.competing_result.sequence == 1
+    assert result.sequence == 2
+    assert result.commit_sha == port.head
+    assert result.commit_sha != port.competing_result.commit_sha
+    assert port.commit_attempts == 3  # competitor commit, stale attempt, successful retry
+    assert port.commits == 2
+    assert len(port.snapshots) == 3
+    assert port.force_used is False
+
+    from sfra_memory.event_ledger import audit_event_ledger_stream
+
+    report = audit_event_ledger_stream(
+        port,
+        result.commit_sha,
+        page_size=1,
+        scan_orphan_event_records=True,
+        scan_orphan_payload_chunks=True,
+    )
+    assert report.complete is True
+    assert report.event_count == report.verified_event_count == 2
+    assert report.event_record_file_count == 2
+    assert report.orphan_event_record_count == 0
 
 
 @pytest.mark.parametrize(
