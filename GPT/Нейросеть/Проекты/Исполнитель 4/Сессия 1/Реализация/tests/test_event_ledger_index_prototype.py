@@ -9,8 +9,16 @@ import pytest
 import sfra_memory.event_ledger as event_ledger_module
 
 from sfra_memory.canonical import canonical_json_bytes, content_digest, logical_record_id
-from sfra_memory.audit_contract import serialize_audit_report
-from sfra_memory.audit_contract import AuditProfile
+from sfra_memory.audit_contract import (
+    AuditProfile,
+    AuditSnapshot,
+    serialize_audit_report,
+)
+from sfra_memory.audit_resume_cursor import (
+    AUDIT_RESUME_CURSOR_FORMAT,
+    AUDIT_RESUME_CURSOR_PREFIX,
+    AuditResumeCursor,
+)
 from sfra_memory.catalogue_index import (
     CatalogueIndexError,
     CatalogueIndexReadPort,
@@ -3008,6 +3016,127 @@ def test_streaming_event_audit_rejects_non_boolean_catalogue_object_scan_flag(sc
         )
 
 
+def test_streaming_event_audit_accepts_legacy_cursor_and_upgrades_to_canonical_cursor() -> None:
+    port, _root = make_empty_atomic_ledger_port()
+    for number in range(1, 6):
+        append_synthetic_event(port, number)
+
+    profile = AuditProfile.for_event_ledger_stream(
+        page_size=2,
+        max_pages=1,
+        max_work_pages=3,
+        scan_orphan_event_records=True,
+    )
+    partial = audit_event_ledger_stream(
+        port,
+        port.head,
+        page_size=2,
+        scan_orphan_event_records=True,
+        max_pages=1,
+        max_work_pages=3,
+    )
+    assert partial.next_cursor is not None
+    assert partial.audit_report is not None
+    snapshot = AuditSnapshot(**partial.audit_report["snapshot"])
+    canonical_cursor = AuditResumeCursor.decode(
+        partial.next_cursor,
+        expected_profile=profile,
+        expected_snapshot=snapshot,
+        expected_event_count=5,
+    )
+
+    # Encode the same replay target in the previous event-only cursor format.
+    legacy_payload = {
+        "format": "sfra.memory.audit-cursor.v1",
+        "schema_version": 1,
+        "repository": snapshot.repository,
+        "memory_commit_sha": snapshot.memory_commit_sha,
+        "event_head_sha256": snapshot.event_head_sha256,
+        "event_root_sha256": snapshot.event_root_sha256,
+        "event_count": canonical_cursor.event_count,
+        "auditor_contract": canonical_cursor.auditor_contract,
+        "audit_profile_sha256": canonical_cursor.audit_profile_sha256,
+        "page_size": canonical_cursor.page_size,
+        "phase": canonical_cursor.phase,
+        "phase_position": canonical_cursor.phase_position,
+        "checkpoint_mode": canonical_cursor.checkpoint_mode,
+    }
+    legacy_token = "sfra.memory.audit-cursor.v1:" + base64.urlsafe_b64encode(
+        canonical_json_bytes(legacy_payload)
+    ).decode("ascii").rstrip("=")
+
+    resumed = audit_event_ledger_stream(
+        port,
+        port.head,
+        page_size=2,
+        scan_orphan_event_records=True,
+        resume_cursor=legacy_token,
+        max_pages=1,
+        max_work_pages=3,
+    )
+
+    assert resumed.complete is False
+    assert resumed.next_cursor is not None
+    assert resumed.next_cursor.startswith(AUDIT_RESUME_CURSOR_PREFIX)
+    upgraded = AuditResumeCursor.decode(
+        resumed.next_cursor,
+        expected_profile=profile,
+        expected_snapshot=snapshot,
+        expected_event_count=5,
+    )
+    assert upgraded.phase == "events"
+    assert upgraded.phase_position == 4
+    assert resumed.replayed_page_count == 1
+
+
+def test_event_ledger_runtime_rejects_unintegrated_later_phase_cursor_before_event_reads() -> None:
+    port, _root = make_empty_atomic_ledger_port()
+    append_synthetic_event(port, 1)
+    append_synthetic_event(port, 2)
+
+    profile = AuditProfile.for_event_ledger_stream(
+        page_size=1,
+        scan_orphan_event_records=True,
+    )
+    partial = audit_event_ledger_stream(
+        port,
+        port.head,
+        page_size=1,
+        scan_orphan_event_records=True,
+        max_pages=1,
+    )
+    assert partial.audit_report is not None
+    snapshot = AuditSnapshot(**partial.audit_report["snapshot"])
+    later_phase_cursor = AuditResumeCursor.create(
+        profile,
+        snapshot,
+        event_count=2,
+        phase="orphan_event_records",
+        phase_position=0,
+    )
+    port.read_calls.clear()
+
+    with pytest.raises(
+        EventLedgerStreamAuditError,
+        match="canonical events-phase cursors only",
+    ):
+        audit_event_ledger_stream(
+            port,
+            port.head,
+            page_size=1,
+            scan_orphan_event_records=True,
+            resume_cursor=later_phase_cursor.encode(),
+        )
+
+    # The phase cursor is rejected after exact snapshot preflight but before
+    # any EventLedger event-record replay; later inventory continuation is not
+    # silently treated as implemented by the event-only runtime.
+    assert not any(
+        path.startswith(EVENT_RECORD_PATH_PREFIX)
+        for _commit_sha, path in port.read_calls
+    )
+
+
 def test_streaming_event_audit_forged_later_cursor_position_cannot_skip_prefix() -> None:
     port, _root = make_empty_atomic_ledger_port()
     for number in range(1, 6):
@@ -3020,7 +3149,7 @@ def test_streaming_event_audit_forged_later_cursor_position_cannot_skip_prefix()
     )
     assert partial.next_cursor is not None
 
-    cursor_prefix = "sfra.memory.audit-cursor.v1:"
+    cursor_prefix = AUDIT_RESUME_CURSOR_PREFIX
     encoded = partial.next_cursor.removeprefix(cursor_prefix)
     raw = base64.urlsafe_b64decode(encoded + ("=" * ((4 - len(encoded) % 4) % 4)))
     cursor = json.loads(raw.decode("utf-8"))
@@ -3101,9 +3230,15 @@ def test_streaming_event_audit_cursor_uses_the_canonical_audit_profile(scan_opti
 
     assert partial.complete is False
     assert partial.next_cursor is not None
-    encoded = partial.next_cursor.removeprefix("sfra.memory.audit-cursor.v1:")
+    encoded = partial.next_cursor.removeprefix(AUDIT_RESUME_CURSOR_PREFIX)
     raw = base64.urlsafe_b64decode(encoded + ("=" * ((4 - len(encoded) % 4) % 4)))
     cursor = json.loads(raw.decode("utf-8"))
+    assert cursor["format"] == AUDIT_RESUME_CURSOR_FORMAT
+    assert cursor["schema_version"] == 1
+    assert cursor["checkpoint_mode"] == "replay"
+    assert cursor["phase"] == "events"
+    assert cursor["phase_position"] == 1
+    assert cursor["snapshot"] == partial.audit_report["snapshot"]
     assert cursor["audit_profile_sha256"] == profile.sha256
     assert cursor["auditor_contract"] == profile.auditor_contract
     assert "catalogue_objects" in profile.required_phases if scan_options.get("scan_catalogue_objects") else "catalogue_objects" not in profile.required_phases
