@@ -1919,6 +1919,11 @@ def audit_event_ledger_stream(
                         record_kind in _EVENT_TARGET_TYPES_BY_RECORD_KIND
                         and target.get("target_type") != _EVENT_TARGET_TYPES_BY_RECORD_KIND[record_kind]
                     )
+                    or (
+                        record_kind == "knowledge_record"
+                        and payload_record.get("record_kind") in {"entity", "relation"}
+                        and target.get("target_type") != payload_record.get("record_kind")
+                    )
                 ):
                     raise EventLedgerStreamAuditError(
                         "event payload record type or logical identity does not match its event target"
