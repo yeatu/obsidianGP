@@ -1192,6 +1192,7 @@ def append_synthetic_payload_event(
     payload_record: dict[str, object],
     chunk_path: str | None = None,
     chunk_bytes: bytes | None = None,
+    event_target_id_override: str | None = None,
 ) -> str:
     if (chunk_path is None) != (chunk_bytes is None):
         raise AssertionError("chunk path and bytes must be supplied together")
@@ -1213,10 +1214,17 @@ def append_synthetic_payload_event(
             ),
         )
     )
-    if record_kind == "computation_artifact":
-        # The payload's logical artifact ID is independent of its event sequence.
-        # Bind the event target to the actual immutable record, not the sequence.
-        event_value["target"]["target_id"] = payload_record.get("artifact_id")
+    # Bind the event target to the immutable payload's logical identity,
+    # not the helper's display number or the current EventLedger sequence.
+    logical_id_field = (
+        "artifact_id"
+        if record_kind == "computation_artifact"
+        else "interaction_id"
+    )
+    event_value["target"]["target_id"] = payload_record.get(logical_id_field)
+    if event_target_id_override is not None:
+        # Explicit fault injection for the negative logical-identity test only.
+        event_value["target"]["target_id"] = event_target_id_override
     event_bytes = canonical_json_bytes(event_value)
     plan = prepare_event_ledger_commit(
         pair,
@@ -1371,13 +1379,16 @@ def test_streaming_event_audit_rejects_record_payload_identity_mismatch():
         "format": "sfra.interaction-record.v1",
         "schema_version": 1,
         "interaction_id": "different-target",
+        "record_key": "identity-mismatch-fixture",
         "entries": [],
+        "value": "schema-valid synthetic interaction payload",
     }
     append_synthetic_payload_event(
         port,
         number=1,
         record_kind="interaction_record",
         payload_record=bad_record,
+        event_target_id_override="not-the-payload-id",
     )
     with pytest.raises(EventLedgerStreamAuditError, match="logical identity"):
         audit_event_ledger_stream(port, port.head, page_size=1)
