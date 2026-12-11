@@ -5883,8 +5883,12 @@ def test_catalogue_object_preflight_accounts_for_replayed_manifest_parts() -> No
         {
             "knowledge_records": [
                 synthetic_catalogue_object("knowledge_records", number)
-                for number in range(1, 4)
+                for number in range(1, 3)
             ],
+            # The replayed EventRecord's immutable payload object is itself a
+            # physical catalogue object, so count it in the exact interaction
+            # family root rather than leaving an unrelated orphan in the scan.
+            "interaction_records": [interaction],
         },
         generation=1,
     )
