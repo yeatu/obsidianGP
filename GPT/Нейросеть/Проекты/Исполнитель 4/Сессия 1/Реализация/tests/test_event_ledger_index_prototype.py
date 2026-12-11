@@ -9,7 +9,7 @@ import pytest
 import sfra_memory.event_ledger as event_ledger_module
 
 from sfra_memory.canonical import canonical_json_bytes, content_digest, logical_record_id
-from sfra_memory.audit_contract import AuditProfile, serialize_audit_report
+from sfra_memory.audit_contract import AuditProfile, AuditSnapshot, serialize_audit_report
 from sfra_memory.audit_resume_cursor import AUDIT_RESUME_CURSOR_PREFIX, AuditResumeCursor
 from sfra_memory.catalogue_index import (
     CatalogueIndexError,
@@ -3075,9 +3075,7 @@ def test_streaming_audit_resumes_terminal_taxonomy_snapshot_inventory_phase() ->
             max_phase_items_per_invocation=1,
             scan_orphan_taxonomy_snapshots=True,
         ),
-        expected_snapshot=AuditResumeCursor.decode.__func__.__globals__["AuditSnapshot"](
-            **first.audit_report["snapshot"]
-        ),
+        expected_snapshot=AuditSnapshot(**first.audit_report["snapshot"]),
         expected_event_count=2,
     )
     assert first_payload.phase == "orphan_taxonomy_snapshots"
