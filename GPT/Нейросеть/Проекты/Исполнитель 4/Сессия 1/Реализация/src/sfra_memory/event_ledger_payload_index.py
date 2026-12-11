@@ -285,14 +285,19 @@ class EventLedgerPayloadChunkIndex:
             exact_read = getattr(self._port, "read_file", None)
         if not callable(exact_read):
             raise EventLedgerPayloadIndexError("Git-data port has no exact-path file reader")
-        if self._tree_get_budget is None:
-            raw = exact_read(self.commit_sha, descriptor_path)
-        else:
-            raw = exact_read(
-                self.commit_sha,
-                descriptor_path,
-                tree_get_budget=self._tree_get_budget,
-            )
+        try:
+            if self._tree_get_budget is None:
+                raw = exact_read(self.commit_sha, descriptor_path)
+            else:
+                raw = exact_read(
+                    self.commit_sha,
+                    descriptor_path,
+                    tree_get_budget=self._tree_get_budget,
+                )
+        except Exception as exc:
+            raise EventLedgerPayloadIndexError(
+                f"payload location descriptor exact-commit read failed: {exc}"
+            ) from exc
         try:
             location_object = parse_payload_chunk_location_object(
                 raw,
