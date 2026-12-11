@@ -1845,11 +1845,14 @@ def audit_event_ledger_stream(
             )
     if network_backed and (
         scan_orphan_event_records or scan_orphan_taxonomy_snapshots
-    ) and not callable(getattr(port, "iter_file_entries", None)):
-        raise EventLedgerStreamAuditError(
-            "network-backed terminal path inventories require iter_file_entries() "
-            "with the invocation-owned tree request budget"
-        )
+    ):
+        has_entry_iterator = callable(getattr(port, "iter_file_entries", None))
+        has_blob_reader = callable(getattr(port, "read_blob_entry", None))
+        if has_entry_iterator != has_blob_reader or not has_entry_iterator:
+            raise EventLedgerStreamAuditError(
+                "network-backed terminal path inventories require "
+                "iter_file_entries() and read_blob_entry() together"
+            )
     if network_backed and scan_catalogue_objects:
         entry_iterator = getattr(port, "iter_file_entries", None)
         blob_reader = getattr(port, "read_blob_entry", None)
