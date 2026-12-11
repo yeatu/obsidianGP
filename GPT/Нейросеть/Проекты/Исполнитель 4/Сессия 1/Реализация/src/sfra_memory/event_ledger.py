@@ -1486,7 +1486,18 @@ def audit_event_ledger_stream(
                 f"required {record_kind} schema is missing or oversized"
             )
         try:
-            schema = json.loads(schema_bytes.decode("utf-8", errors="strict"))
+            def reject_duplicate_schema_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+                result: dict[str, Any] = {}
+                for key, value in pairs:
+                    if key in result:
+                        raise ValueError("duplicate JSON key")
+                    result[key] = value
+                return result
+
+            schema = json.loads(
+                schema_bytes.decode("utf-8", errors="strict"),
+                object_pairs_hook=reject_duplicate_schema_keys,
+            )
             if not isinstance(schema, dict):
                 raise ValueError("schema must be a JSON object")
             Draft202012Validator.check_schema(schema)
