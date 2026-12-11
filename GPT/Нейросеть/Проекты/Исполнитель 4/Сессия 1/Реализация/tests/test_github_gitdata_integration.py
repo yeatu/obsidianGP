@@ -6,15 +6,21 @@ from urllib.parse import urlparse
 
 import pytest
 
-from sfra_memory.canonical import canonical_json_bytes, content_digest
+from sfra_memory.canonical import canonical_json_bytes, content_digest, logical_record_id
 from sfra_memory.catalogue_index import INDEX_NODE_PATH_PREFIX, build_catalogue_indexes
 from sfra_memory.event_ledger import (
     EVENT_LEDGER_HEAD_PATH,
     EventLedgerIndexPair,
     audit_event_ledger_stream,
     build_event_ledger_indexes,
+    event_ledger_root_path,
+    event_payload_object_path,
     event_record_path,
     prepare_event_ledger_commit,
+)
+from sfra_memory.facet_assignment_lineage import (
+    FACET_ASSIGNMENT_LINEAGE_HEAD_PATH,
+    FacetAssignmentLineageIndex,
 )
 from sfra_memory.github_gitdata import (
     BranchConflict,
@@ -1083,3 +1089,229 @@ def test_memory_store_append_and_four_root_event_ledger_are_one_gitdata_commit(m
     patches = [call for call in fake.calls if call[0] == "PATCH"]
     assert len(patches) == 2
     assert all(json.loads(call[3])["force"] is False for call in patches)
+
+
+def test_facet_assignment_sidecar_round_trips_through_real_gitdata_adapter_without_global_tree_index(monkeypatch):
+    fake = FakeGitHubApi()
+    port = make_port(monkeypatch, fake)
+
+    # Bootstrap an empty candidate catalogue/EventLedger v2 plus the canonical
+    # sfra.core v1 draft. All following reads must be exact-path streaming reads.
+    taxonomy = {
+        "format": "sfra.facet-taxonomy.v1",
+        "schema_version": 1,
+        "taxonomy_id": "sfra.core",
+        "version": 1,
+        "status": "draft",
+        "created_at": "2026-12-10T09:00:00Z",
+        "parent_taxonomy": None,
+        "description": "Canonical synthetic sfra.core v1 draft for GitDataPort lineage round-trip.",
+        "facets": [{
+            "facet_id": "subject",
+            "parent_id": None,
+            "label": "Subject",
+            "definition": "The subject of an interaction.",
+            "kind": "classification",
+            "value_type": "controlled",
+            "values": [{"value_id": "subject.person", "label": "Person"}],
+            "applies_to": ["interaction"],
+            "cardinality": "many",
+        }],
+    }
+    taxonomy_bytes = canonical_json_bytes(taxonomy)
+    taxonomy_sha = content_digest(taxonomy_bytes)
+    taxonomy_path = f"{MEMORY_ROOT}taxonomy/core-v1.json"
+    taxonomy_schema = {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "required": ["format", "schema_version", "taxonomy_id", "version", "status", "facets"],
+        "properties": {
+            "format": {"const": "sfra.facet-taxonomy.v1"},
+            "schema_version": {"const": 1},
+            "taxonomy_id": {"type": "string"},
+            "version": {"type": "integer", "minimum": 1},
+            "status": {"enum": ["draft", "review", "active", "retired"]},
+            "created_at": {"type": "string", "format": "date-time"},
+            "parent_taxonomy": {"type": ["object", "null"]},
+            "description": {"type": "string"},
+            "facets": {"type": "array"},
+        },
+    }
+    assignment_schema = {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "required": [
+            "format", "schema_version", "assignment_id", "target", "taxonomy",
+            "facet_id", "value", "state", "origin", "confidence", "created_at",
+            "valid_from", "valid_until", "supersedes", "evidence", "review",
+        ],
+        "properties": {
+            "format": {"const": "sfra.facet-assignment.v1"},
+            "schema_version": {"const": 1},
+            "assignment_id": {"type": "string", "pattern": "^sha256:[0-9a-f]{64}$"},
+            "target": {"type": "object"},
+            "taxonomy": {"type": "object"},
+            "facet_id": {"type": "string"},
+            "value": {"type": "string"},
+            "state": {"enum": ["proposed", "confirmed", "rejected", "disputed", "superseded"]},
+            "origin": {"enum": ["model", "rule", "user", "reviewer"]},
+            "confidence": {"type": "number", "minimum": 0, "maximum": 1},
+            "created_at": {"type": "string", "format": "date-time"},
+            "valid_from": {"type": ["string", "null"]},
+            "valid_until": {"type": ["string", "null"]},
+            "supersedes": {"type": ["string", "null"]},
+            "evidence": {"type": "array"},
+            "review": {"type": ["object", "null"]},
+        },
+    }
+
+    catalogue_indexes = {}
+    # The first MemoryStore append bootstraps candidate v2 EventLedger roots
+    # in the same commit as the first assignment and its companion sidecar.
+    seed_updates = {}
+    seed_updates[f"{MEMORY_ROOT}ledger/HEAD.json"] = canonical_json_bytes({
+        "format": "sfra.memory.event-head.v1",
+        "schema_version": 1,
+        "sequence": 0,
+        "event_id": None,
+        "event_sha256": None,
+        "previous_event_sha256": None,
+    })
+    seed_updates[taxonomy_path] = taxonomy_bytes
+    seed_updates[f"{MEMORY_ROOT}schemas/facet-taxonomy.schema.json"] = canonical_json_bytes(taxonomy_schema)
+    seed_updates[f"{MEMORY_ROOT}schemas/facet-assignment.schema.json"] = canonical_json_bytes(assignment_schema)
+
+    for family in (
+        "knowledge_records",
+        "interaction_records",
+        "facet_assignments",
+        "computation_artifacts",
+    ):
+        ordered, membership, root_bytes = build_catalogue_indexes([])
+        for tree in (ordered, membership):
+            for digest, raw in tree.nodes.items():
+                seed_updates[INDEX_NODE_PATH_PREFIX + digest.split(":", 1)[1] + ".json"] = raw
+        root_sha = content_digest(root_bytes)
+        root_path = (
+            f"{MEMORY_ROOT}catalogue/index-roots/{family}/sha256/"
+            f"{root_sha.split(':', 1)[1]}.json"
+        )
+        seed_updates[root_path] = root_bytes
+        catalogue_indexes[family] = {
+            "path": root_path,
+            "sha256": root_sha,
+            "count": 0,
+        }
+
+    seed_updates[f"{MEMORY_ROOT}catalogue/current.json"] = canonical_json_bytes({
+        "format": "sfra.memory.catalogue.v2",
+        "schema_version": 2,
+        "generation": 0,
+        "branch": MEMORY_BRANCH,
+        "root": "memory/v1",
+        "taxonomy": {
+            "taxonomy_id": "sfra.core",
+            "version": 1,
+            "path": taxonomy_path,
+            "sha256": taxonomy_sha,
+            "status": "draft",
+        },
+        "source_snapshots": [],
+        "catalogue_indexes": catalogue_indexes,
+        "event_head": None,
+        "updated_at": None,
+    })
+    seeded_head = port.commit_files(
+        seed_updates,
+        expected_head=port.branch_head(),
+        message="Synthetic candidate catalogue with canonical taxonomy and empty v2 ledger",
+        branch=MEMORY_BRANCH,
+    )
+
+    monkeypatch.setattr(
+        port,
+        "_tree_index",
+        lambda _sha: pytest.fail("facet-assignment append/audit must not build a global path index"),
+    )
+    created_at = "2026-12-10T10:00:00Z"
+    assignment = {
+        "format": "sfra.facet-assignment.v1",
+        "schema_version": 1,
+        "target": {
+            "target_type": "interaction",
+            "target_id": "interaction-gitdata-lineage",
+            "content_hash": "sha256:" + "a" * 64,
+            "source_commit_sha": "b" * 40,
+        },
+        "taxonomy": {
+            "taxonomy_id": "sfra.core",
+            "version": 1,
+            "taxonomy_sha256": taxonomy_sha,
+        },
+        "facet_id": "subject",
+        "value": "subject.person",
+        "state": "proposed",
+        "origin": "model",
+        "confidence": 0.95,
+        "created_at": created_at,
+        "valid_from": None,
+        "valid_until": None,
+        "supersedes": None,
+        "evidence": [{"kind": "synthetic-gitdata-round-trip"}],
+        "review": None,
+    }
+
+    result = MemoryStore(port).append_record_v2(
+        assignment,
+        record_kind="facet_assignment",
+        event_id="gitdata-facet-assignment-event",
+        actor_type="assistant",
+        actor_id="synthetic-runner",
+        created_at=created_at,
+        target_type="facet_assignment",
+    )
+    assert result.sequence == 1
+    assert result.idempotent_replay is False
+    assert result.commit_sha == fake.branch_head
+    assert result.commit_sha != seeded_head
+
+    stored_object = port.read_file_streaming(result.commit_sha, result.object_path)
+    stored_assignment = json.loads(stored_object)
+    assert stored_assignment["assignment_id"] == result.logical_id
+    event_raw = port.read_file_streaming(
+        result.commit_sha,
+        event_record_path(result.event_sha256),
+    )
+    event = json.loads(event_raw)
+    assert event["metadata"]["record_kind"] == "facet_assignment"
+    assert event["target"]["target_id"] == result.logical_id
+
+    event_head = json.loads(port.read_file_streaming(result.commit_sha, EVENT_LEDGER_HEAD_PATH))
+    lineage_head = json.loads(
+        port.read_file_streaming(result.commit_sha, FACET_ASSIGNMENT_LINEAGE_HEAD_PATH)
+    )
+    assert lineage_head["event_count"] == 1
+    assert lineage_head["event_ledger_root_sha256"] == event_head["root_sha256"]
+
+    report = audit_event_ledger_stream(
+        port,
+        result.commit_sha,
+        page_size=1,
+        scan_orphan_event_records=True,
+        scan_orphan_facet_assignment_references=True,
+    )
+    assert report.event_count == 1
+    assert report.facet_assignment_events_verified == 1
+    assert report.facet_assignment_id_entries_verified == 1
+    assert report.facet_assignment_reviews_verified == 0
+    assert report.facet_assignment_reference_file_count == 1
+    assert report.orphan_facet_assignment_reference_count == 0
+    assert port._tree_cache == {}
+    assert port._tree_entry_cache_bytes <= 4 * 1024 * 1024
+
+    # Exactly one seed commit and one atomic writer commit; both are non-force.
+    patches = [call for call in fake.calls if call[0] == "PATCH"]
+    assert len(patches) == 2
+    assert all(json.loads(call[3])["force"] is False for call in patches)
+
+
