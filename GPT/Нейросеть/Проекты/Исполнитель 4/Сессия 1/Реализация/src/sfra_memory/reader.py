@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import heapq
 import json
 import re
 from functools import lru_cache
@@ -1692,7 +1691,6 @@ class MemoryReader:
         artifacts_by_id: dict[str, dict[str, Any]] = {}
         ordered: list[dict[str, Any]] = []
         candidates: list[dict[str, Any]] = []
-        newest_heap: list[tuple[str, str, dict[str, Any]]] = []
         for digest in reversed(digests):
             record = self._load_object(head, digest)
             if record.get("format") != "sfra.computation-artifact.v1":
@@ -1744,18 +1742,15 @@ class MemoryReader:
             artifact = {"object_sha256": digest, "record": record}
             if not has_facet_filter:
                 if matches_base_filters(record, node_refs, interaction_refs):
-                    heap_item = (_candidate_created_at(record), digest, artifact)
-                    if len(newest_heap) < limit:
-                        heapq.heappush(newest_heap, heap_item)
-                    elif heap_item[:2] > newest_heap[0][:2]:
-                        heapq.heapreplace(newest_heap, heap_item)
+                    candidates.append(artifact)
+                    if len(candidates) >= limit:
+                        break
                 continue
             artifacts_by_id[artifact_id] = artifact
             ordered.append(artifact)
 
         if not has_facet_filter:
-            newest_heap.sort(key=lambda item: (item[0], item[1]), reverse=True)
-            return [item[2] for item in newest_heap]
+            return candidates
 
         assignments_by_artifact: dict[str, list[dict[str, Any]]] = {}
         taxonomy = None
