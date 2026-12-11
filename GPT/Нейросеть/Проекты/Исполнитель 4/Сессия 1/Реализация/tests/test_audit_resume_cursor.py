@@ -381,33 +381,41 @@ def test_cursor_accepts_later_phase_at_exact_forward_page_cap_boundary() -> None
     assert plan[0] == AuditReplayStep("events", None)
 
 
-def test_event_phase_cursor_prefix_respects_forward_page_cap() -> None:
+def test_event_phase_cursor_position_accumulates_across_forward_page_invocations() -> None:
     profile = AuditProfile.for_event_ledger_stream(
         page_size=10,
-        max_pages=2,
+        max_pages=1,
         max_work_pages=3,
     )
     snapshot = make_snapshot()
-    accepted = AuditResumeCursor.create(
+
+    # Invocation 1 can advance one new page and emit position 10.
+    first_cursor = AuditResumeCursor.create(
+        profile,
+        snapshot,
+        event_count=30,
+        phase="events",
+        phase_position=10,
+    )
+    assert first_cursor.phase_position == 10
+
+    # Invocation 2 replays that prefix, then advances one additional page.
+    # The cumulative cursor position is 20 even though max_pages remains 1;
+    # replay cost is governed by max_event_work_pages_per_invocation.
+    second_cursor = AuditResumeCursor.create(
         profile,
         snapshot,
         event_count=30,
         phase="events",
         phase_position=20,
     )
-    assert accepted.phase_position == 20
-
-    with pytest.raises(
-        AuditResumeCursorError,
-        match="exceeding max_event_pages_per_invocation",
-    ):
-        AuditResumeCursor.create(
-            profile,
-            snapshot,
-            event_count=30,
-            phase="events",
-            phase_position=30,
-        )
+    assert second_cursor.phase_position == 20
+    assert build_audit_replay_plan(
+        profile,
+        second_cursor,
+        snapshot=snapshot,
+        event_count=30,
+    ) == (AuditReplayStep("events", 20),)
 
 
 @pytest.mark.parametrize(
