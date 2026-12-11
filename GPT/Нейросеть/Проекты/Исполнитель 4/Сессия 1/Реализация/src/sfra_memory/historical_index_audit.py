@@ -365,7 +365,7 @@ def _catalogue_trees(
     port: _SQLiteNodePort,
     commit_sha: str,
     root_bytes: bytes,
-) -> list[PersistentBPlusTree]:
+) -> tuple[list[PersistentBPlusTree], int]:
     reader = PersistentCatalogueIndexReader(port, commit_sha, root_bytes)
     common = {
         "leaf_capacity": reader.leaf_capacity,
@@ -388,23 +388,23 @@ def _catalogue_trees(
             node_path_sharded=False,
             **common,
         ),
-    ]
+    ], reader.record_count
 
 
 def _event_ledger_trees(
     port: _SQLiteNodePort,
     commit_sha: str,
     root_bytes: bytes,
-) -> list[PersistentBPlusTree]:
+) -> tuple[list[PersistentBPlusTree], int]:
     pair = EventLedgerIndexPair.from_root_descriptor(port, commit_sha, root_bytes)
-    return [pair.ordered, pair.event_ids, pair.event_digests, pair.payload_chunks]
+    return [pair.ordered, pair.event_ids, pair.event_digests, pair.payload_chunks], pair.event_count
 
 
 def _lineage_trees(
     port: _SQLiteNodePort,
     commit_sha: str,
     root_bytes: bytes,
-) -> list[PersistentBPlusTree]:
+) -> tuple[list[PersistentBPlusTree], int]:
     index = FacetAssignmentLineageIndex.from_root_descriptor(
         port,
         commit_sha,
@@ -415,7 +415,7 @@ def _lineage_trees(
         index.assignment_ids,
         index.reviewed_successors,
         index.cardinality_groups,
-    ]
+    ], index.assignment_event_count
 
 
 def _read_exact(
@@ -460,16 +460,21 @@ def _verify_current_root_anchors(
                     raise HistoricalIndexAuditError(
                         f"current catalogue pointer for {family} has a non-canonical root path"
                     )
+                pointer_count = pointer.get("count")
+                if type(pointer_count) is not int or pointer_count < 0:
+                    raise HistoricalIndexAuditError(
+                        f"current catalogue pointer for {family} has an invalid count"
+                    )
                 found = connection.execute(
                     """
-                    SELECT 1 FROM root_files
+                    SELECT item_count FROM root_files
                     WHERE category = ? AND digest = ? AND path = ?
                     """,
                     (f"catalogue:{family}", digest, path),
                 ).fetchone()
-                if found is None:
+                if found is None or found[0] != pointer_count:
                     raise HistoricalIndexAuditError(
-                        f"current catalogue {family} root is absent from the retained root inventory"
+                        f"current catalogue {family} root is absent or its count disagrees with the descriptor"
                     )
 
     event_head_raw = _read_exact(port, commit_sha, EVENT_LEDGER_HEAD_PATH)
@@ -493,14 +498,14 @@ def _verify_current_root_anchors(
             raise HistoricalIndexAuditError("current EventLedger HEAD root identity is malformed")
         found = connection.execute(
             """
-            SELECT 1 FROM root_files
+            SELECT item_count FROM root_files
             WHERE category = 'event_ledger' AND digest = ? AND path = ?
             """,
             (root_sha, root_path),
         ).fetchone()
-        if found is None:
+        if found is None or found[0] != event_head["event_count"]:
             raise HistoricalIndexAuditError(
-                "current EventLedger root is absent from the retained root inventory"
+                "current EventLedger root is absent or its count disagrees with HEAD"
             )
 
     lineage_head_raw = _read_exact(port, commit_sha, FACET_ASSIGNMENT_LINEAGE_HEAD_PATH)
@@ -521,7 +526,7 @@ def _verify_current_root_anchors(
             ) from None
         found = connection.execute(
             """
-            SELECT 1 FROM root_files
+            SELECT item_count FROM root_files
             WHERE category = 'facet_lineage'
               AND digest = ?
               AND path = ?
@@ -531,9 +536,9 @@ def _verify_current_root_anchors(
                 lineage_head["lineage_root_path"],
             ),
         ).fetchone()
-        if found is None:
+        if found is None or found[0] != lineage_head["assignment_event_count"]:
             raise HistoricalIndexAuditError(
-                "current facet-assignment lineage root is absent from the retained root inventory"
+                "current facet-assignment lineage root is absent or its count disagrees with HEAD"
             )
 
 
@@ -543,6 +548,7 @@ def audit_historical_index_nodes(
     *,
     max_root_descriptors: int = 100_000,
     max_node_files: int = 1_000_000,
+    max_node_total_bytes: int = 512 * 1024 * 1024,
     max_pending_nodes: int = MAX_PENDING_TREE_NODES,
     max_reachable_nodes: int = 4_000_000,
 ) -> HistoricalIndexAuditResult:
@@ -559,6 +565,7 @@ def audit_historical_index_nodes(
     for value, label, maximum in (
         (max_root_descriptors, "root descriptor limit", 1_000_000),
         (max_node_files, "node file limit", 5_000_000),
+        (max_node_total_bytes, "total node byte limit", 16 * 1024 * 1024 * 1024),
         (max_pending_nodes, "pending node limit", MAX_PENDING_TREE_NODES),
         (max_reachable_nodes, "reachable node limit", 10_000_000),
     ):
@@ -616,6 +623,7 @@ def audit_historical_index_nodes(
                         category TEXT NOT NULL,
                         digest TEXT NOT NULL,
                         path TEXT NOT NULL,
+                        item_count INTEGER NOT NULL,
                         PRIMARY KEY(category, digest),
                         UNIQUE(category, path)
                     ) WITHOUT ROWID
@@ -653,6 +661,10 @@ def audit_historical_index_nodes(
                             if content_digest(raw) != digest:
                                 raise HistoricalIndexAuditError(
                                     f"{namespace} node content does not match its path digest"
+                                )
+                            if node_total_bytes + len(raw) > max_node_total_bytes:
+                                raise HistoricalIndexAuditError(
+                                    "historical B+ node inventory exceeded its total byte budget"
                                 )
                             try:
                                 connection.execute(
@@ -703,18 +715,6 @@ def audit_historical_index_nodes(
                                 raise HistoricalIndexAuditError(
                                     f"{category} root descriptor content does not match its path digest"
                                 )
-                            try:
-                                connection.execute(
-                                    """
-                                    INSERT INTO root_files(category, digest, path)
-                                    VALUES (?, ?, ?)
-                                    """,
-                                    (category, digest, root_path),
-                                )
-                            except sqlite3.IntegrityError:
-                                raise HistoricalIndexAuditError(
-                                    f"{category} root descriptor digest appears at multiple paths"
-                                ) from None
 
                             namespace = root_type
                             prefixes = (
@@ -732,13 +732,13 @@ def audit_historical_index_nodes(
                             )
                             try:
                                 if root_type == "catalogue":
-                                    trees = _catalogue_trees(node_port, commit_sha, raw)
+                                    trees, root_item_count = _catalogue_trees(node_port, commit_sha, raw)
                                     tree_namespace = "catalogue"
                                 elif root_type == "event_ledger":
-                                    trees = _event_ledger_trees(node_port, commit_sha, raw)
+                                    trees, root_item_count = _event_ledger_trees(node_port, commit_sha, raw)
                                     tree_namespace = "event_ledger"
                                 else:
-                                    trees = _lineage_trees(node_port, commit_sha, raw)
+                                    trees, root_item_count = _lineage_trees(node_port, commit_sha, raw)
                                     tree_namespace = "facet_lineage"
                             except (
                                 CatalogueIndexError,
@@ -747,6 +747,23 @@ def audit_historical_index_nodes(
                             ) as exc:
                                 raise HistoricalIndexAuditError(
                                     f"{category} root descriptor or root nodes are invalid: {exc}"
+                                ) from None
+
+                            if type(root_item_count) is not int or root_item_count < 0:
+                                raise HistoricalIndexAuditError(
+                                    f"{category} root descriptor has an invalid primary item count"
+                                )
+                            try:
+                                connection.execute(
+                                    """
+                                    INSERT INTO root_files(category, digest, path, item_count)
+                                    VALUES (?, ?, ?, ?)
+                                    """,
+                                    (category, digest, root_path, root_item_count),
+                                )
+                            except sqlite3.IntegrityError:
+                                raise HistoricalIndexAuditError(
+                                    f"{category} root descriptor digest appears at multiple paths"
                                 ) from None
 
                             for tree in trees:

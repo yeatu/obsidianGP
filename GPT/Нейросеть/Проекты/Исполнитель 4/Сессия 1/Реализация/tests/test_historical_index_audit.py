@@ -230,11 +230,59 @@ def test_historical_audit_checks_current_catalogue_root_anchors():
         audit_historical_index_nodes(port, PINNED_COMMIT)
 
 
+def test_historical_audit_checks_current_catalogue_root_count():
+    port = populated_fixture()
+    path = f"{MEMORY_ROOT}catalogue/current.json"
+    catalogue = __import__("json").loads(port.files[path])
+    catalogue["catalogue_indexes"]["knowledge_records"]["count"] += 1
+    port.files[path] = canonical_json_bytes(catalogue)
+
+    with pytest.raises(HistoricalIndexAuditError, match="count disagrees with the descriptor"):
+        audit_historical_index_nodes(port, PINNED_COMMIT)
+
+
+def test_historical_audit_checks_current_event_head_root_count():
+    port = populated_fixture()
+    head = __import__("json").loads(port.files[EVENT_LEDGER_HEAD_PATH])
+    head["event_count"] = 1
+    head["sequence"] = 1
+    port.files[EVENT_LEDGER_HEAD_PATH] = canonical_json_bytes(head)
+
+    with pytest.raises(HistoricalIndexAuditError, match="count disagrees with HEAD"):
+        audit_historical_index_nodes(port, PINNED_COMMIT)
+
+
+def test_historical_audit_checks_current_lineage_head_root_count():
+    port = populated_fixture()
+    event_head = __import__("json").loads(port.files[EVENT_LEDGER_HEAD_PATH])
+    event_head["event_count"] = 1
+    event_head["sequence"] = 1
+    port.files[EVENT_LEDGER_HEAD_PATH] = canonical_json_bytes(event_head)
+
+    lineage_head = __import__("json").loads(port.files[FACET_ASSIGNMENT_LINEAGE_HEAD_PATH])
+    lineage_head["event_count"] = 1
+    lineage_head["assignment_event_count"] = 1
+    port.files[FACET_ASSIGNMENT_LINEAGE_HEAD_PATH] = canonical_json_bytes(lineage_head)
+
+    with pytest.raises(HistoricalIndexAuditError, match="count disagrees with HEAD"):
+        audit_historical_index_nodes(port, PINNED_COMMIT)
+
+
+def test_historical_audit_enforces_aggregate_node_blob_byte_budget():
+    with pytest.raises(HistoricalIndexAuditError, match="total byte budget"):
+        audit_historical_index_nodes(
+            populated_fixture(),
+            PINNED_COMMIT,
+            max_node_total_bytes=1,
+        )
+
+
 @pytest.mark.parametrize(
     "limits",
     [
         {"max_root_descriptors": 0},
         {"max_node_files": 0},
+        {"max_node_total_bytes": 0},
         {"max_pending_nodes": True},
         {"max_reachable_nodes": 0},
     ],
