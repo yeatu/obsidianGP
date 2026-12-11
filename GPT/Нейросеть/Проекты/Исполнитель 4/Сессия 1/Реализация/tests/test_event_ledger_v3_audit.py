@@ -1119,6 +1119,8 @@ def test_public_v3_auditor_resumes_payload_location_inventory_phase() -> None:
 
 
 def test_public_v3_payload_inventory_cursor_detects_orphan_in_unscanned_suffix() -> None:
+    from sfra_memory.audit_contract import AuditProfile, AuditSnapshot
+    from sfra_memory.audit_resume_cursor import AuditResumeCursor
     from test_store import BRANCH
 
     from sfra_memory.event_ledger import audit_event_ledger_stream
