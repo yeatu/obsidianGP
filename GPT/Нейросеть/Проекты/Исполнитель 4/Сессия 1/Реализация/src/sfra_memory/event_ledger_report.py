@@ -390,7 +390,11 @@ def build_event_ledger_audit_report(
             "EventLedger HEAD count does not match the completed audit result"
         )
 
-    catalogue_digest, catalogue_roots = _catalogue_snapshot(port, commit_sha)
+    if "catalogue_objects" in profile.required_phases:
+        catalogue_digest, catalogue_roots = _catalogue_snapshot(port, commit_sha)
+    else:
+        catalogue_digest = None
+        catalogue_roots = {family: None for family in CATALOGUE_FAMILIES}
     if "catalogue_objects" in profile.required_phases and catalogue_digest is None:
         raise EventLedgerAuditReportError(
             "catalogue_objects phase requires a catalogue descriptor at the audited commit"
