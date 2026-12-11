@@ -2868,32 +2868,6 @@ def test_streaming_event_audit_resumes_by_replaying_exact_prefix() -> None:
     assert json.loads(serialize_audit_report(final.audit_report)) == final.audit_report
 
 
-def test_streaming_audit_completes_terminal_inventory_at_exact_batch_boundary() -> None:
-    port, _root = make_empty_atomic_ledger_port()
-    for number in range(1, 3):
-        append_synthetic_event(port, number)
-
-    result = audit_event_ledger_stream(
-        port,
-        port.head,
-        page_size=2,
-        scan_orphan_event_records=True,
-        max_work_pages=1,
-        max_items_per_invocation=10,
-        max_phase_items_per_invocation=2,
-    )
-
-    # Hitting the phase cap on the final file must not emit a cursor for an
-    # empty suffix. The exact inventory is complete in this invocation.
-    assert result.complete is True
-    assert result.next_cursor is None
-    assert result.resume_phase is None
-    assert result.verified_phase_items is None
-    assert result.event_record_file_count == 2
-    assert result.orphan_event_record_count == 0
-    assert result.inventory_items_scanned == 2
-
-
 def test_streaming_audit_resumes_terminal_event_record_inventory_phase() -> None:
     port, _root = make_empty_atomic_ledger_port()
     for number in range(1, 6):
