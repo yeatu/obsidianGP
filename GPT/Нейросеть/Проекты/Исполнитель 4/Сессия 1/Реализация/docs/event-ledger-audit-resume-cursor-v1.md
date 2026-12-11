@@ -194,35 +194,46 @@ A partial invocation returns only progress metadata and a continuation cursor. I
 
 ## Implementation status (2026-12-11)
 
-This remains a design contract for cross-phase audit resume; no runtime checkpoint spanning EventLedger, descriptor and physical inventory phases is merged.
+This is a design contract for **phase-complete** audit continuation. It does not claim that runtime checkpointing across every inventory/reconciliation phase has been implemented.
 
-Implemented event-only cursor:
-- Mode A continuation is implemented in audit_event_ledger_stream(resume_cursor=...). It binds the exact commit, EventLedger HEAD/root, audit profile and auditor contract.
-- Each resume replays the verified event prefix from sequence zero. A cursor is a continuation position, not proof that the prefix can be skipped.
-- max_work_pages bounds replayed plus forward pages; max_pages bounds forward progress after replay.
-- It does not preserve phase completion for later inventory phases or create a full-snapshot attestation.
+### Implemented: event-only Mode A
 
-Merged foundations relevant to a future phase-complete cursor:
-- #776: shared per-invocation inventory-item budget.
-- #786: candidate-only atomic v3 Store append; no implicit v2 migration or production writes.
-- #790/#795: exact-commit manifest-to-map Reader verification and fail-closed snapshot reclassification after metadata-LRU eviction.
-- #807: hard 262 actual Git Tree GET attempts per payload-chunk namespace traversal, counting retries before I/O and excluding cache hits.
-- #812: bounded v3 location-reference streaming from the B+ map.
-- #819: exact-commit physical chunk inventory/reconciliation for v2/v3, including referenced descriptor validation and rejection of missing, corrupt, duplicate and unindexed chunk files.
-- #822: tests-only validation of the #807 request-boundary budget. Exact-head Foundation and Synthetic Producer Integration passed; tests prove retries consume the actual outbound-attempt budget, warm immutable tree-cache hits consume none, and the next outbound attempt is rejected before I/O.
+Merged PR #746 provides `audit_event_ledger_stream(resume_cursor=...)` and `next_cursor` for EventLedger sequence pages:
 
-Current follow-up candidates:
-- #824 (Draft, current head `14fd49705fa8694914841571a386ef358a32af02`): adds a parent path budget plus a separately reported B+ payload-map node budget (1,000,000 attempts), budget-aware exact-path reads and fail-closed network adapter capability checks. Producer Integration passed on preceding exact head `ebb5086f0b0c776d29b28b58d9bb646e860835d3`; Foundation failed on that head. The failure log and current source still identify the descriptor child as 262 attempts even though its maximum cold walk is 263 (six prefix-resolution Tree GETs + one sha256-directory GET + 256 shard Tree GETs). The parent aggregate remains 1,310; the mathematically complete five-walk bound is 263 + 4×262 = 1,311. No exact-head workflow result has yet been returned for `14fd4970...`.
-- #829 (Draft, current head `a99568a4ab20626d01566a4b8fd999ce9a6c063e`): independently enumerates immutable v3 descriptor objects and reconciles them with the B+ map. The 787 directory-walk sum (263 descriptor + 262 interactions + 262 artifacts) is correct for those three walks, but B+ node reads still need the separate #824 budget. Foundation on the exact head failed (731 passed / 3 failed); Producer Integration passed. The three failures/review findings are specific: budget-factory requirement breaks existing v2 blob-entry test adapters; descriptor-directory scanning must be skipped for v2 digest-only maps; v3 path-only network adapters must not fall back to unbudgeted `iter_paths()`/exact reads. The author has been asked to preserve v2 compatibility while keeping v3 network paths fail-closed. No newer exact-head CI run is available yet.
-- #827 (Draft): its separate descriptor-path budget is stacked on #819 and is not mergeable against current main. Its 263-attempt approach is superseded as an independent implementation by the #824/#829 work; do not add a second uncoordinated counter.
+- The cursor binds the exact memory commit, EventLedger HEAD/root, canonical audit profile and auditor contract.
+- A resumed call replays the previously verified event prefix from sequence zero before advancing. The cursor is a replay target, not authority to skip validation.
+- `max_work_pages` bounds replayed plus forward event pages; `max_pages` bounds forward progress after replay.
+- The cursor and canonical partial report attest only to event-page progress. They do not preserve completion of later directory inventories or produce a phase-complete snapshot attestation.
 
-Remaining work before a complete audit cursor can be claimed:
-- #829 now implements independent exact-commit enumeration/reconciliation of the v3 descriptor-object directory, including unreferenced blobs. This remains an unaccepted Draft candidate: the tested head had three Foundation fixture/expectation failures, and the current head has no exact-head CI result.
-- Reconcile descriptor-directory enumeration (#829), the #824 parent path budget, its separate B+ map-node budget, and budget-aware blob reads into one explicit reported contract. The descriptor directory requires 263 cold Tree GET attempts; #824 still assigns it a 262 child budget and a 1,310 parent, one below the five-walk 1,311 maximum. #829 reports 787 for the three directory walks but does not include B+ node reads, and its v3 legacy path-only fallback still needs an explicit fail-closed/no-network distinction.
-- Persist and resume phase coverage/counters only after each phase has fully completed and its result is bound to the exact commit and canonical audit profile.
-- Distinguish completed-zero counters from unrequested/not-completed null values. A partial event replay or a completed event phase must never be represented as a complete snapshot audit.
-- Keep Mode A replay-only as the safe baseline for any phase whose checkpoint authority is not approved.
+### Merged foundations
 
-Mode B remains a future optimization requiring a separately approved trust anchor, key lifecycle, revocation model and failure-recovery policy. A caller-supplied MAC/key or self-asserted cursor is not a trusted checkpoint authority. No HMAC secret, checkpoint service or remote trust infrastructure is authorized by this document.
+- #776: shared per-invocation inventory-item ceiling, bound into the canonical profile/cursor.
+- #786: candidate-only atomic EventLedger v3 Store append, without implicit v2 migration or production write enablement.
+- #790/#795: exact-commit Reader verification through v2/v3 payload maps and fail-closed snapshot reclassification after metadata-LRU eviction.
+- #801: public streaming Auditor manifest-to-exact-location-map verification for v2/v3.
+- #807: hard 262 actual Tree GET attempts per interaction/artifact payload namespace, counting retries before I/O and excluding immutable cache hits.
+- #812: bounded B+ stream of v3 namespace-key/descriptor-SHA references with per-node cache clearing.
+- #819: exact-commit physical payload-chunk inventory/reconciliation for v2/v3, including per-shard limits and detection of missing, corrupt, duplicate, wrong-location and unindexed chunk files.
+- #822: retry/cache tests for the #807 actual-request budget; Foundation and Synthetic Producer Integration passed on exact head `ab59b7dcddf223c6da8dee40b97b128aeeced410`.
 
-No cursor may cause production-v1 activation, live sfra-memory reads/writes, migration, Vault/source/ГП access, or workflow/permission changes. This is a candidate-only design contract.
+### Current descriptor-inventory integration
+
+Draft PR #833 is the consolidated current candidate for independent v3 descriptor-object inventory and public Auditor integration:
+
+- Current exact HEAD: `17fadb53ae88d34309091f85b120222b2a6beedd`, based on main `c9432e324d6e65a893849aec6960492ac77b1bc5`.
+- Synthetic Producer Integration: success, run `48842881267`.
+- Foundation: in progress at the time of this status update, run `48842881309`.
+- The 262-request interaction/artifact child budgets and 263-request descriptor-directory child budget are now composed with the shared 4,096-request invocation budget.
+- Two reviewed gaps remain before this can be accepted: the shared budget is created only after the initial EventLedger HEAD/root exact-path reads, and `GitDataError` can escape without normalization when the budget is exhausted during B+ node or descriptor reads. PR #833 remains Draft.
+
+The older split #824/#829 branches are predecessor implementation candidates, not the current integration line. #827 is closed as superseded.
+
+### What is still design-only
+
+The runtime does **not** yet support one resumable report spanning event replay, index reconciliation, descriptor inventory, physical chunk inventory, taxonomy snapshots, assignment references, historical node reachability and catalogue-object scans.
+
+The future Mode A implementation must replay every prerequisite phase from its deterministic exact-commit root, then replay the saved phase-local verified-item count before advancing. It must never accept a caller-selected path, last digest or claimed completed phase as proof. This is safe but can fail to make progress when replay exceeds the configured invocation work budget.
+
+Mode B remains a separate future optimization requiring an explicitly approved trust anchor, key lifecycle, revocation model and recovery policy. No HMAC secret, checkpoint service or remote trust infrastructure is authorized here.
+
+No phase-complete cursor may cause production-v1 activation, live `sfra-memory` access/writes, migration, Vault/source/`ГП/` access, workflow/permission changes or taxonomy decisions. All work remains candidate/synthetic only.
