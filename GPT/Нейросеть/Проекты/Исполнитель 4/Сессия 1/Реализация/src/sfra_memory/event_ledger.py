@@ -28,7 +28,12 @@ from typing import Any, Callable, Mapping, Sequence
 from jsonschema import Draft202012Validator, FormatChecker, SchemaError, ValidationError
 
 from .canonical import canonical_json_bytes, content_digest, logical_record_id
-from .audit_contract import AuditContractError, AuditProfile
+from .audit_contract import (
+    AuditContractError,
+    AuditProfile,
+    AuditSnapshot,
+    build_audit_report,
+)
 from .facet_engine import (
     FacetValidationError,
     validate_assignment_review_transition,
@@ -1172,6 +1177,8 @@ class EventLedgerStreamAuditResult:
     catalogue_object_files_verified: int | None = None
     catalogue_object_bytes_verified: int | None = None
     catalogue_object_family_counts: tuple[tuple[str, int], ...] | None = None
+    audit_profile_sha256: str | None = None
+    audit_report: dict[str, Any] | None = None
 
 
 class EventLedgerStreamAuditError(EventLedgerIndexError):
@@ -1623,6 +1630,105 @@ def audit_event_ledger_stream(
         except FacetAssignmentLineageError as exc:
             raise EventLedgerStreamAuditError(
                 f"facet-assignment lineage HEAD/root validation failed: {exc}"
+            ) from exc
+
+    # Pin the catalogue descriptor and its four family roots before event
+    # replay. A partial report must describe the exact snapshot even though
+    # catalogue/object reconciliation is deferred until the final page.
+    catalogue_bytes = read_exact_file(
+        commit_sha,
+        "memory/v1/catalogue/current.json",
+    )
+    catalogue: dict[str, Any] | None = None
+    catalogue_family_roots: dict[str, str | None] = {
+        family: None
+        for family in (
+            "knowledge_records",
+            "interaction_records",
+            "facet_assignments",
+            "computation_artifacts",
+        )
+    }
+    if catalogue_bytes is not None:
+        if len(catalogue_bytes) > MAX_BLOB_BYTES:
+            raise EventLedgerStreamAuditError("candidate v2 catalogue is missing or oversized")
+        try:
+            catalogue = _strict_json_object(catalogue_bytes, "candidate v2 catalogue")
+        except EventLedgerIndexError as exc:
+            raise EventLedgerStreamAuditError(
+                f"candidate v2 catalogue is invalid: {exc}"
+            ) from exc
+        if (
+            catalogue.get("format") != "sfra.memory.catalogue.v2"
+            or type(catalogue.get("schema_version")) is not int
+            or catalogue.get("schema_version") != 2
+            or catalogue.get("branch") != "sfra-memory"
+            or catalogue.get("root") != "memory/v1"
+            or catalogue.get("generation") != event_count
+        ):
+            raise EventLedgerStreamAuditError(
+                "candidate v2 catalogue identity or generation diverges from the event ledger"
+            )
+        _validate_candidate_source_snapshots(catalogue)
+        catalogue_indexes = catalogue.get("catalogue_indexes")
+        if not isinstance(catalogue_indexes, Mapping):
+            raise EventLedgerStreamAuditError(
+                "candidate v2 catalogue family index roots are missing"
+            )
+        for family in catalogue_family_roots:
+            pointer = catalogue_indexes.get(family)
+            catalogue_family_roots[family] = (
+                pointer.get("sha256") if isinstance(pointer, Mapping) else None
+            )
+
+    lineage_family_roots: dict[str, str | None] = {
+        "assignment_event_sequence": None,
+        "assignment_id": None,
+        "reviewed_successor": None,
+        "cardinality_group": None,
+    }
+    if lineage is not None:
+        lineage_family_roots = {
+            "assignment_event_sequence": lineage.assignment_sequences.root.sha256,
+            "assignment_id": lineage.assignment_ids.root.sha256,
+            "reviewed_successor": lineage.reviewed_successors.root.sha256,
+            "cardinality_group": lineage.cardinality_groups.root.sha256,
+        }
+
+    try:
+        audit_snapshot = AuditSnapshot(
+            repository="yeatu/obsidianGP",
+            memory_commit_sha=commit_sha,
+            event_head_sha256=content_digest(head_bytes),
+            event_root_sha256=head["root_sha256"],
+            catalogue_descriptor_sha256=(
+                None if catalogue_bytes is None else content_digest(catalogue_bytes)
+            ),
+            catalogue_family_root_sha256=catalogue_family_roots,
+            facet_assignment_lineage_head_sha256=(
+                None if lineage_head_bytes is None else content_digest(lineage_head_bytes)
+            ),
+            facet_assignment_lineage_root_sha256=lineage_family_roots,
+        )
+    except AuditContractError as exc:
+        raise EventLedgerStreamAuditError(
+            f"event-ledger audit snapshot/profile binding failed: {exc}"
+        ) from exc
+
+    def build_report(
+        completed_phases: Sequence[str],
+        phase_counts: Mapping[str, Mapping[str, int]] | None = None,
+    ) -> dict[str, Any]:
+        try:
+            return build_audit_report(
+                audit_profile,
+                audit_snapshot,
+                completed_phases=completed_phases,
+                phase_counts=phase_counts,
+            )
+        except AuditContractError as exc:
+            raise EventLedgerStreamAuditError(
+                f"event-ledger audit report contract failed: {exc}"
             ) from exc
 
     # Resume always restarts at the first event. phase_position is a replay
@@ -2332,6 +2438,8 @@ def audit_event_ledger_stream(
                 verified_event_count=expected_sequence - 1,
                 next_cursor=encoded_cursor,
                 replayed_page_count=replayed_page_count,
+                audit_profile_sha256=audit_profile_sha256,
+                audit_report=build_report(()),
             )
 
     if expected_sequence != event_count + 1:
@@ -2518,37 +2626,16 @@ def audit_event_ledger_stream(
     if scan_orphan_taxonomy_snapshots:
         ensure_taxonomy_timeline()
 
-    catalogue_bytes = read_exact_file(
-        commit_sha,
-        "memory/v1/catalogue/current.json",
-    )
-    catalogue: dict[str, Any] | None = None
     if catalogue_bytes is None:
         if timeline_taxonomy is not None:
             raise EventLedgerStreamAuditError(
                 "candidate v2 catalogue is missing or oversized for taxonomy chronology"
             )
     else:
-        if len(catalogue_bytes) > MAX_BLOB_BYTES:
-            raise EventLedgerStreamAuditError("candidate v2 catalogue is missing or oversized")
-        try:
-            catalogue = _strict_json_object(catalogue_bytes, "candidate v2 catalogue")
-        except EventLedgerIndexError as exc:
+        if catalogue is None:
             raise EventLedgerStreamAuditError(
-                f"candidate v2 catalogue is invalid: {exc}"
-            ) from exc
-        if (
-            catalogue.get("format") != "sfra.memory.catalogue.v2"
-            or type(catalogue.get("schema_version")) is not int
-            or catalogue.get("schema_version") != 2
-            or catalogue.get("branch") != "sfra-memory"
-            or catalogue.get("root") != "memory/v1"
-            or catalogue.get("generation") != event_count
-        ):
-            raise EventLedgerStreamAuditError(
-                "candidate v2 catalogue identity or generation diverges from the event ledger"
+                "candidate v2 catalogue descriptor could not be pinned for the audit report"
             )
-        _validate_candidate_source_snapshots(catalogue)
         if event_count == 0:
             if catalogue.get("event_head") is not None or catalogue.get("updated_at") is not None:
                 raise EventLedgerStreamAuditError("empty catalogue has non-empty event metadata")
@@ -2820,6 +2907,65 @@ def audit_event_ledger_stream(
                 f"catalogue object inventory audit failed: {exc}"
             ) from exc
 
+    phase_counts: dict[str, dict[str, int]] = {
+        "events": {
+            "event_count": event_count,
+            "page_count": page_count,
+            "payload_chunks_verified": payload_chunks_verified,
+        },
+        "index_reconciliation": {
+            "ordered_entries_verified": event_count,
+            "event_id_entries_verified": event_count,
+            "event_digest_entries_verified": event_count,
+            "payload_chunk_references_verified": pair.payload_chunk_count,
+            "facet_assignment_events_verified": facet_assignment_events_verified,
+            "facet_assignment_reviews_verified": facet_assignment_reviews_verified,
+            "facet_assignment_id_entries_verified": facet_assignment_id_entries_verified,
+            "facet_assignment_cardinality_groups_verified": facet_assignment_cardinality_groups_verified,
+            "entity_revisions_verified": entity_registry_summary["entity_revision_count"],
+            "entities_verified": entity_registry_summary["entity_count"],
+            "relation_revisions_verified": entity_registry_summary["relation_revision_count"],
+            "relations_verified": entity_registry_summary["relation_count"],
+        },
+        "catalogue_taxonomy_reconciliation": {
+            "taxonomy_snapshots_verified": taxonomy_snapshots_verified,
+        },
+    }
+    if scan_orphan_event_records:
+        phase_counts["orphan_event_records"] = {
+            "file_count": event_record_file_count or 0,
+            "orphan_count": orphan_event_record_count or 0,
+        }
+    if scan_orphan_payload_chunks:
+        phase_counts["orphan_payload_chunks"] = {
+            "file_count": payload_chunk_file_count or 0,
+            "orphan_count": orphan_payload_chunk_file_count or 0,
+        }
+    if scan_orphan_taxonomy_snapshots:
+        phase_counts["orphan_taxonomy_snapshots"] = {
+            "file_count": taxonomy_snapshot_file_count or 0,
+            "orphan_count": orphan_taxonomy_snapshot_count or 0,
+        }
+    if scan_orphan_facet_assignment_references:
+        phase_counts["orphan_assignment_references"] = {
+            "file_count": facet_assignment_reference_file_count or 0,
+            "orphan_count": orphan_facet_assignment_reference_count or 0,
+        }
+    if scan_catalogue_objects:
+        if catalogue_object_summary is None:
+            raise EventLedgerStreamAuditError(
+                "catalogue object audit was selected but no completed summary exists"
+            )
+        phase_counts["catalogue_objects"] = {
+            "object_file_count": catalogue_object_summary.object_file_count,
+            "object_total_bytes": catalogue_object_summary.object_total_bytes,
+            **{
+                family: count
+                for family, count in catalogue_object_summary.family_counts
+            },
+        }
+    audit_report = build_report(audit_profile.required_phases, phase_counts)
+
     return EventLedgerStreamAuditResult(
         commit_sha=commit_sha,
         root_sha256=head["root_sha256"],
@@ -2860,6 +3006,8 @@ def audit_event_ledger_stream(
         verified_event_count=event_count,
         next_cursor=None,
         replayed_page_count=replayed_page_count,
+        audit_profile_sha256=audit_profile_sha256,
+        audit_report=audit_report,
     )
 
 
