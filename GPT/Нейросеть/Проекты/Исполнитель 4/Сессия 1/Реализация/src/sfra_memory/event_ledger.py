@@ -1866,7 +1866,7 @@ def audit_event_ledger_stream(
                         f"event payload {record_kind} failed its exact-commit versioned schema"
                     ) from None
 
-                def verify_chunk_reference(namespace: str, digest: str) -> None
+                def verify_chunk_reference(namespace: str, digest: str) -> None:
                     try:
                         pair.verify_payload_chunk(namespace, digest)
                     except EventLedgerIndexError as exc:
