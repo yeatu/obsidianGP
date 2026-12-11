@@ -1638,19 +1638,17 @@ def audit_event_ledger_stream(
             phase
             for phase, enabled in (
                 ("orphan_event_records", scan_orphan_event_records),
+                ("orphan_payload_chunks", scan_orphan_payload_chunks),
                 ("orphan_taxonomy_snapshots", scan_orphan_taxonomy_snapshots),
                 ("orphan_assignment_references", scan_orphan_facet_assignment_references),
             )
             if enabled
         ]
-        if (
-            len(selected_phase_targets) != 1
-            or scan_orphan_payload_chunks
-            or scan_catalogue_objects
-        ):
+        if len(selected_phase_targets) != 1 or scan_catalogue_objects:
             raise EventLedgerStreamAuditError(
                 "phase-aware continuation currently supports exactly one terminal phase: "
-                "orphan_event_records, orphan_taxonomy_snapshots or orphan_assignment_references"
+                "orphan_event_records, orphan_payload_chunks, orphan_taxonomy_snapshots "
+                "or orphan_assignment_references"
             )
         phase_target = selected_phase_targets[0]
     if max_phase_items_per_invocation is not None and max_work_pages is None:
@@ -1861,6 +1859,14 @@ def audit_event_ledger_stream(
         payload_index,
         scan_orphan_payload_chunks=scan_orphan_payload_chunks,
     )
+    if (
+        phase_target == "orphan_payload_chunks"
+        and payload_index.schema_version != 3
+    ):
+        raise EventLedgerStreamAuditError(
+            "phase-aware payload-chunk continuation currently supports only "
+            "the descriptor-aware EventLedger v3 inventory"
+        )
 
     # Keep both the event-index trees and the version-aware fourth-root cache
     # bounded. For v2 they share the same tree; for v3 the payload map is a
@@ -3741,12 +3747,79 @@ def audit_event_ledger_stream(
                 namespace_tree_get_budgets=payload_namespace_tree_get_budgets,
                 descriptor_tree_get_budget=payload_descriptor_tree_get_budget,
                 consume_inventory_item=consume_inventory_item,
+                resume_phase_position=(
+                    0
+                    if terminal_phase_cursor is None
+                    else terminal_phase_cursor.phase_position
+                ),
+                max_phase_items_per_invocation=(
+                    max_phase_items_per_invocation
+                    if phase_target == "orphan_payload_chunks"
+                    else None
+                ),
             )
         except EventLedgerV3PayloadInventoryError as exc:
             raise EventLedgerStreamAuditError(
                 f"v3 payload location inventory audit failed: {exc}"
             ) from exc
         payload_chunk_file_count = inventory_result.payload_chunk_file_count
+        if not inventory_result.complete:
+            if (
+                phase_target != "orphan_payload_chunks"
+                or max_phase_items_per_invocation is None
+            ):
+                raise EventLedgerStreamAuditError(
+                    "v3 payload inventory returned a partial result without a selected phase cursor"
+                )
+            if (
+                inventory_items_scanned + max_phase_items_per_invocation
+                > max_items_per_invocation
+            ):
+                raise EventLedgerStreamAuditError(
+                    "orphan payload-chunk phase cannot replay its saved prefix and process "
+                    "the full next forward batch within the global inventory budget"
+                )
+            phase_token = AuditResumeCursor.create(
+                audit_profile,
+                audit_snapshot,
+                event_count=event_count,
+                phase="orphan_payload_chunks",
+                phase_position=inventory_result.phase_position,
+            ).encode()
+            return EventLedgerStreamAuditResult(
+                commit_sha=commit_sha,
+                root_sha256=head["root_sha256"],
+                event_count=event_count,
+                page_count=page_count,
+                last_event_sha256=last_event_sha,
+                event_record_file_count=None,
+                orphan_event_record_count=None,
+                payload_chunks_verified=payload_chunks_verified,
+                payload_chunk_file_count=inventory_result.payload_chunk_file_count,
+                orphan_payload_chunk_file_count=None,
+                taxonomy_snapshots_verified=taxonomy_snapshots_verified,
+                taxonomy_snapshot_file_count=None,
+                orphan_taxonomy_snapshot_count=None,
+                facet_assignment_events_verified=facet_assignment_events_verified,
+                facet_assignment_reviews_verified=facet_assignment_reviews_verified,
+                facet_assignment_id_entries_verified=facet_assignment_id_entries_verified,
+                facet_assignment_cardinality_groups_verified=facet_assignment_cardinality_groups_verified,
+                facet_assignment_reference_file_count=None,
+                orphan_facet_assignment_reference_count=None,
+                entity_revisions_verified=entity_registry_summary["entity_revision_count"],
+                entities_verified=entity_registry_summary["entity_count"],
+                relation_revisions_verified=entity_registry_summary["relation_revision_count"],
+                relations_verified=entity_registry_summary["relation_count"],
+                complete=False,
+                verified_event_count=event_count,
+                next_cursor=phase_token,
+                replayed_page_count=replayed_page_count,
+                audit_profile_sha256=audit_profile_sha256,
+                audit_report=build_report(audit_profile.required_phases[:3]),
+                inventory_items_scanned=inventory_items_scanned,
+                resume_phase="orphan_payload_chunks",
+                verified_phase_items=inventory_result.phase_position,
+            )
         orphan_payload_chunk_file_count = 0
         payload_location_inventory_summary = {
             "location_reference_count": inventory_result.location_reference_count,

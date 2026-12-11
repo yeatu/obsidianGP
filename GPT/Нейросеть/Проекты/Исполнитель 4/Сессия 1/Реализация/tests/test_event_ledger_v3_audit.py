@@ -973,6 +973,282 @@ def test_public_auditor_verifies_v3_chunked_event_and_physical_inventory() -> No
     assert report.orphan_payload_chunk_file_count == 0
 
 
+
+
+def test_public_v3_auditor_resumes_payload_location_inventory_phase() -> None:
+    from sfra_memory.audit_contract import AuditProfile, AuditSnapshot
+    from sfra_memory.audit_resume_cursor import AuditResumeCursor
+    from sfra_memory.event_ledger import audit_event_ledger_stream
+    from sfra_memory.payload_chunk_location_objects import PAYLOAD_CHUNK_LOCATION_OBJECT_PATH_PREFIX
+
+    port, _record, chunks, appended = _append_public_v3_chunked_interaction()
+    exact_commit = appended.commit_sha
+    snapshot_files = port.snapshots[exact_commit]
+    inventory_prefixes = (
+        PAYLOAD_CHUNK_LOCATION_OBJECT_PATH_PREFIX,
+        "memory/v1/interactions/chunks/",
+        "memory/v1/artifacts/chunks/",
+    )
+    inventory_items = sum(
+        1
+        for path in snapshot_files
+        if path.startswith(inventory_prefixes)
+    )
+    assert inventory_items > 1
+
+    full = audit_event_ledger_stream(
+        port,
+        exact_commit,
+        page_size=1,
+        scan_orphan_payload_chunks=True,
+    )
+    assert full.complete is True
+    assert full.payload_chunk_file_count == len(chunks)
+    assert full.orphan_payload_chunk_file_count == 0
+
+    common = {
+        "page_size": 1,
+        "max_pages": 2,
+        "max_work_pages": 2,
+        "scan_orphan_payload_chunks": True,
+        "max_items_per_invocation": 20,
+        "max_phase_items_per_invocation": 1,
+    }
+    profile = AuditProfile.for_event_ledger_stream(
+        page_size=1,
+        max_pages=2,
+        max_work_pages=2,
+        scan_orphan_payload_chunks=True,
+        max_items_per_invocation=20,
+        max_phase_items_per_invocation=1,
+    )
+
+    # Exclude the baseline full audit from read counts. Every resumed call must
+    # replay the descriptor-directory prefix from its root, never seek to it.
+    port.blob_reads.clear()
+    descriptor_scans: list[tuple[str, object]] = []
+    original_iter_entries = port.iter_file_entries
+
+    def tracked_iter_entries(commit_sha, prefix, *, tree_get_budget=None):
+        if prefix == PAYLOAD_CHUNK_LOCATION_OBJECT_PATH_PREFIX:
+            descriptor_scans.append((commit_sha, tree_get_budget))
+        yield from original_iter_entries(
+            commit_sha,
+            prefix,
+            tree_get_budget=tree_get_budget,
+        )
+
+    port.iter_file_entries = tracked_iter_entries
+
+    first = audit_event_ledger_stream(port, exact_commit, **common)
+    assert first.complete is False
+    assert first.resume_phase == "orphan_payload_chunks"
+    assert first.orphan_payload_chunk_file_count is None
+    assert first.next_cursor is not None
+    assert first.audit_report is not None
+    assert first.audit_report["phase_coverage"]["incomplete"] == [
+        "orphan_payload_chunks"
+    ]
+    first_snapshot = AuditSnapshot(**first.audit_report["snapshot"])
+    first_cursor = AuditResumeCursor.decode(
+        first.next_cursor,
+        expected_profile=profile,
+        expected_snapshot=first_snapshot,
+        expected_event_count=first.event_count,
+    )
+    assert first_cursor.phase == "orphan_payload_chunks"
+    assert first_cursor.phase_position == 1
+
+    with pytest.raises(EventLedgerStreamAuditError, match="phase-aware audit cursor"):
+        audit_event_ledger_stream(
+            port,
+            exact_commit,
+            phase_resume_cursor=first.next_cursor,
+            **{**common, "max_phase_items_per_invocation": 2},
+        )
+
+    port.commit_files(
+        {"memory/v1/synthetic-payload-cursor-binding.json": b"synthetic"},
+        expected_head=exact_commit,
+        message="Synthetic unrelated commit for v3 payload inventory cursor binding",
+    )
+    with pytest.raises(EventLedgerStreamAuditError, match="phase-aware audit cursor"):
+        audit_event_ledger_stream(
+            port,
+            port.head,
+            phase_resume_cursor=first.next_cursor,
+            **common,
+        )
+
+    exact_positions: list[int] = []
+    result = first
+    cursor_token = first.next_cursor
+    while cursor_token is not None:
+        snapshot = AuditSnapshot(**result.audit_report["snapshot"])
+        cursor = AuditResumeCursor.decode(
+            cursor_token,
+            expected_profile=profile,
+            expected_snapshot=snapshot,
+            expected_event_count=result.event_count,
+        )
+        exact_positions.append(cursor.phase_position)
+        result = audit_event_ledger_stream(
+            port,
+            exact_commit,
+            phase_resume_cursor=cursor_token,
+            **common,
+        )
+        cursor_token = result.next_cursor
+
+    assert exact_positions == list(range(1, inventory_items))
+    assert result.complete is True
+    assert result.next_cursor is None
+    assert result.resume_phase is None
+    assert result.verified_phase_items is None
+    assert result.payload_chunks_verified == full.payload_chunks_verified
+    assert result.payload_chunk_file_count == full.payload_chunk_file_count
+    assert result.orphan_payload_chunk_file_count == full.orphan_payload_chunk_file_count == 0
+    assert result.audit_report is not None
+    assert result.audit_report["completion_status"] == "complete"
+    assert len(descriptor_scans) == len(exact_positions) + 1
+    assert all(budget is not None for _commit, budget in descriptor_scans)
+    first_descriptor_path = min(
+        path for path in snapshot_files if path.startswith(PAYLOAD_CHUNK_LOCATION_OBJECT_PATH_PREFIX)
+    )
+    assert port.blob_reads.count(first_descriptor_path) == len(descriptor_scans)
+
+
+def test_public_v3_payload_inventory_cursor_detects_orphan_in_unscanned_suffix() -> None:
+    from test_store import BRANCH
+
+    from sfra_memory.event_ledger import audit_event_ledger_stream
+    from sfra_memory.payload_chunk_location_objects import PAYLOAD_CHUNK_LOCATION_OBJECT_PATH_PREFIX
+
+    port, _record, _chunks, appended = _append_public_v3_chunked_interaction()
+    orphan_bytes = b"late unindexed v3 artifact chunk"
+    orphan_digest = content_digest(orphan_bytes)
+    orphan_path = payload_chunk_path(
+        "artifacts",
+        orphan_digest,
+        SHA256_PREFIX_2_V1,
+    )
+    exact_commit = port.commit_files(
+        {orphan_path: orphan_bytes},
+        expected_head=appended.commit_sha,
+        message="Synthetic late orphan in v3 payload inventory suffix",
+        branch=BRANCH,
+    )
+    common = {
+        "page_size": 1,
+        "max_pages": 2,
+        "max_work_pages": 2,
+        "scan_orphan_payload_chunks": True,
+        "max_items_per_invocation": 20,
+        "max_phase_items_per_invocation": 1,
+    }
+    partial = audit_event_ledger_stream(port, exact_commit, **common)
+    assert partial.complete is False
+    assert partial.next_cursor is not None
+    total_items = sum(
+        1
+        for path in port.snapshots[exact_commit]
+        if path.startswith((
+            PAYLOAD_CHUNK_LOCATION_OBJECT_PATH_PREFIX,
+            "memory/v1/interactions/chunks/",
+            "memory/v1/artifacts/chunks/",
+        ))
+    )
+    assert total_items == 5
+    cursor_token = partial.next_cursor
+    while True:
+        snapshot = AuditSnapshot(**partial.audit_report["snapshot"])
+        cursor = AuditResumeCursor.decode(
+            cursor_token,
+            expected_profile=AuditProfile.for_event_ledger_stream(
+                page_size=1,
+                max_pages=2,
+                max_work_pages=2,
+                scan_orphan_payload_chunks=True,
+                max_items_per_invocation=20,
+                max_phase_items_per_invocation=1,
+            ),
+            expected_snapshot=snapshot,
+            expected_event_count=partial.event_count,
+        )
+        if cursor.phase_position == total_items - 1:
+            with pytest.raises(EventLedgerStreamAuditError, match="unindexed orphan file"):
+                audit_event_ledger_stream(
+                    port,
+                    exact_commit,
+                    phase_resume_cursor=cursor_token,
+                    **common,
+                )
+            break
+        partial = audit_event_ledger_stream(
+            port,
+            exact_commit,
+            phase_resume_cursor=cursor_token,
+            **common,
+        )
+        assert partial.complete is False
+        assert partial.next_cursor is not None
+        cursor_token = partial.next_cursor
+
+    assert orphan_path not in port.blob_reads
+
+
+def test_public_v3_payload_inventory_cursor_reserves_full_next_batch_after_manifest_replay() -> None:
+    from sfra_memory.event_ledger import audit_event_ledger_stream
+
+    port, _record, _chunks, appended = _append_public_v3_chunked_interaction()
+    with pytest.raises(
+        EventLedgerStreamAuditError,
+        match="orphan payload-chunk phase cannot replay its saved prefix and process the full next forward batch",
+    ):
+        audit_event_ledger_stream(
+            port,
+            appended.commit_sha,
+            page_size=1,
+            max_pages=2,
+            max_work_pages=2,
+            scan_orphan_payload_chunks=True,
+            max_items_per_invocation=5,
+            max_phase_items_per_invocation=2,
+        )
+
+
+def test_public_v3_payload_inventory_completes_at_exact_phase_batch_boundary() -> None:
+    from sfra_memory.event_ledger import audit_event_ledger_stream
+    from sfra_memory.payload_chunk_location_objects import PAYLOAD_CHUNK_LOCATION_OBJECT_PATH_PREFIX
+
+    port, _record, chunks, appended = _append_public_v3_chunked_interaction()
+    total_inventory_items = sum(
+        1
+        for path in port.snapshots[appended.commit_sha]
+        if path.startswith((
+            PAYLOAD_CHUNK_LOCATION_OBJECT_PATH_PREFIX,
+            "memory/v1/interactions/chunks/",
+            "memory/v1/artifacts/chunks/",
+        ))
+    )
+    result = audit_event_ledger_stream(
+        port,
+        appended.commit_sha,
+        page_size=1,
+        max_pages=2,
+        max_work_pages=2,
+        scan_orphan_payload_chunks=True,
+        max_items_per_invocation=total_inventory_items + 2,
+        max_phase_items_per_invocation=total_inventory_items,
+    )
+    assert result.complete is True
+    assert result.next_cursor is None
+    assert result.resume_phase is None
+    assert result.verified_phase_items is None
+    assert result.payload_chunk_file_count == len(chunks)
+    assert result.orphan_payload_chunk_file_count == 0
+
+
 def test_public_auditor_rejects_duplicate_v3_chunk_at_unindexed_flat_location() -> None:
     from sfra_memory.event_ledger import audit_event_ledger_stream
 
