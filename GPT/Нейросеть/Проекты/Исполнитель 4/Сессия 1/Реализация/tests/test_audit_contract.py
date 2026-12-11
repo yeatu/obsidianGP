@@ -81,7 +81,7 @@ def test_event_ledger_profile_factory_binds_scan_phases_and_replay_budgets() -> 
     assert profile.max_event_pages_per_invocation == 2
     assert profile.max_event_work_pages_per_invocation == 4
     assert profile.auditor_contract == "sfra.memory.event-ledger-stream-audit.v1"
-    assert profile.path_traversal_contract == "sfra.memory.event-ledger-bplus-cursor.v1"
+    assert profile.path_traversal_contract == "sfra.memory.event-ledger-bplus-cursor.gitdata-iter-paths-dfs-nonlexical.v1"
 
 
 def test_event_ledger_profile_factory_rejects_non_boolean_scan_options() -> None:

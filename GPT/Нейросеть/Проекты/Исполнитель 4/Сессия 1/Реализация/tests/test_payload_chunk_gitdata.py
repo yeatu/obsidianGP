@@ -9,7 +9,9 @@ import pytest
 
 from sfra_memory.github_gitdata import GitHubGitDataPort
 from sfra_memory.payload_chunks import (
+    MAX_FILES_PER_PREFIX_SHARD,
     SHA256_PREFIX_2_V1,
+    PayloadChunkPathError,
     count_payload_chunk_shards,
     payload_chunk_path,
 )
@@ -171,3 +173,68 @@ def test_chunk_shard_inventory_uses_bounded_tree_walk_and_reads_blobs_by_sha(mon
     )
     assert tree_gets_after_blob_reads == tree_gets_before_blob_reads
     assert blob_gets == 512
+
+
+
+@pytest.mark.parametrize(
+    ("file_count", "should_fail"),
+    [
+        (MAX_FILES_PER_PREFIX_SHARD, False),
+        (MAX_FILES_PER_PREFIX_SHARD + 1, True),
+    ],
+)
+def test_one_shard_git_tree_enforces_the_20000_file_boundary(
+    monkeypatch,
+    file_count: int,
+    should_fail: bool,
+) -> None:
+    namespace = "interactions"
+    shard = "ab"
+    content_bytes = b"synthetic chunk content"
+    files = {
+        payload_chunk_path(
+            namespace,
+            "sha256:" + shard + f"{number:062x}",
+            SHA256_PREFIX_2_V1,
+        ): content_bytes
+        for number in range(file_count)
+    }
+
+    fake = ShardedChunkGitHub(files)
+    monkeypatch.setattr(
+        "sfra_memory.github_gitdata.urlopen",
+        fake.urlopen,
+    )
+    port = GitHubGitDataPort(
+        REPOSITORY,
+        "synthetic-token",
+        api_url="https://api.github.com",
+        timeout=1.0,
+    )
+    monkeypatch.setattr(
+        port,
+        "_tree_index",
+        lambda _sha: pytest.fail("payload chunk inventory must not build a global path index"),
+    )
+
+    prefix = f"memory/v1/{namespace}/chunks/sha256/"
+    paths = (entry.path for entry in port.iter_file_entries(COMMIT_SHA, prefix))
+    if should_fail:
+        with pytest.raises(PayloadChunkPathError, match="exceeds"):
+            count_payload_chunk_shards(paths, namespace=namespace)
+    else:
+        counts = count_payload_chunk_shards(paths, namespace=namespace)
+        assert len(counts) == 256
+        assert counts[0xAB] == MAX_FILES_PER_PREFIX_SHARD
+        assert sum(counts) == MAX_FILES_PER_PREFIX_SHARD
+
+    tree_gets = sum(
+        method == "GET" and "/git/trees/" in route
+        for method, route, _query in fake.calls
+    )
+    blob_gets = sum(
+        method == "GET" and "/git/blobs/" in route
+        for method, route, _query in fake.calls
+    )
+    assert tree_gets <= 262
+    assert blob_gets == 0

@@ -64,7 +64,7 @@ MAX_AUDIT_RESPONSE_BYTES = 16 * 1024 * 1024
 MAX_AUDIT_EVENT_PAGES_PER_INVOCATION = 100_000
 MAX_AUDIT_EVENT_WORK_PAGES_PER_INVOCATION = 100_000
 _EVENT_LEDGER_AUDITOR_CONTRACT = "sfra.memory.event-ledger-stream-audit.v1"
-_EVENT_LEDGER_TRAVERSAL_CONTRACT = "sfra.memory.event-ledger-bplus-cursor.v1"
+_EVENT_LEDGER_TRAVERSAL_CONTRACT = "sfra.memory.event-ledger-bplus-cursor.gitdata-iter-paths-dfs-nonlexical.v1"
 
 
 class AuditContractError(ValueError):
