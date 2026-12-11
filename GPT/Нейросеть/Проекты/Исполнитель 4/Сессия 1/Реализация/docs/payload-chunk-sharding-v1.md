@@ -164,7 +164,7 @@ This proposal is candidate-only. Existing v1 flat chunk paths remain unchanged a
 
 ## Open design gate
 
-This proposal remains design-only. The exact-commit blob-entry primitive is already merged and consumed by the catalogue-object audit, and the pure path/location/counter helpers are proposed in PR #725. Payload-chunk acceptance still requires synthetic tests proving:
+This document remains a design contract, not a production migration plan. The exact-commit blob-entry primitive and path/location/counter helpers are merged; manifest v2 parsing, v3 payload-location resolution, and Reader-to-EventLedger verification are also merged. Payload-chunk acceptance still requires an end-to-end synthetic inventory/reconciliation phase and resumable cursor tests proving:
 
 - the Auditor consumes the 20,000-file counter while streaming, with boundaries 19,999 / 20,000 / 20,001 for one shard and no list/set of all paths;
 - direct-tree entry, 16 MiB response-body and pending-frontier limits fail closed independently;
