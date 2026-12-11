@@ -58,7 +58,13 @@ _METRIC_RE = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
 # These limits mirror the currently accepted GitDataPort contract. A future
 # adapter with different limits must use an explicit profile contract.
 MAX_AUDIT_PAGE_SIZE = 1_000
-MAX_AUDIT_ITEMS_PER_INVOCATION = 100_000
+
+# A full V3 payload inventory can charge one manifest part during EventLedger
+# replay, one descriptor file and one physical chunk file per unique map
+# reference. Keep the aggregate item ceiling large enough to finish the
+# declared V3 map bound in the one-manifest-part-per-reference worst case.
+MAX_EVENT_LEDGER_V3_PAYLOAD_MAP_REFERENCES = 100_000
+MAX_AUDIT_ITEMS_PER_INVOCATION = 3 * MAX_EVENT_LEDGER_V3_PAYLOAD_MAP_REFERENCES
 MAX_AUDIT_TREE_ENTRIES = 250_000
 MAX_AUDIT_RESPONSE_BYTES = 16 * 1024 * 1024
 MAX_AUDIT_EVENT_PAGES_PER_INVOCATION = 100_000
