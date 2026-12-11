@@ -537,16 +537,22 @@ def audit_catalogue_object_files(
                             )
                         object_value = _strict_json_object(raw, "candidate content-addressed object")
 
-                        matched_families = [
-                            family
-                            for family, pair in pairs.items()
-                            if pair.membership.get(digest) == digest
-                        ]
-                        if len(matched_families) != 1:
+                        # The complete ordered stream has already been checked
+                        # against each family's B+ membership root and inserted
+                        # into this digest-primary-key table. Re-querying all four
+                        # B+ trees for every physical object adds four redundant
+                        # index traversals per file. Use the validated SQLite
+                        # mapping here; its primary key also makes cross-family
+                        # duplicates impossible.
+                        indexed_row = connection.execute(
+                            "SELECT family FROM indexed_objects WHERE digest = ?",
+                            (digest,),
+                        ).fetchone()
+                        if indexed_row is None:
                             raise CatalogueObjectAuditError(
                                 "candidate object file is orphaned or belongs to multiple catalogue families"
                             )
-                        family = matched_families[0]
+                        family = indexed_row[0]
                         if (
                             object_value.get("format") != CATALOGUE_FAMILY_FORMATS[family]
                             or type(object_value.get("schema_version")) is not int
