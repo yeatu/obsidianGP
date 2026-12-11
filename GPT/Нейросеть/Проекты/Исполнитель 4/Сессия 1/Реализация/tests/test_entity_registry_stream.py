@@ -145,6 +145,45 @@ def test_entity_revision_requires_exactly_one_root():
         audit.validate()
 
 
+def test_entity_revision_cannot_reference_a_later_event_as_its_predecessor():
+    root = entity_record("forward-entity", "Root")
+    child = entity_record(
+        "forward-entity",
+        "Child",
+        supersedes=root["record_id"],
+    )
+
+    audit = EntityRegistryStreamAudit()
+    audit.add_knowledge_record(child)
+    audit.add_knowledge_record(root)
+    with pytest.raises(EntityRegistryStreamAuditError, match="must appear earlier"):
+        audit.validate()
+
+
+def test_relation_revision_cannot_reference_a_later_event_as_its_predecessor():
+    entity_a = entity_record("forward-relation-a", "A")
+    entity_b = entity_record("forward-relation-b", "B")
+    root = relation_record(
+        entity_a["body"]["entity"]["entity_id"],
+        entity_b["body"]["entity"]["entity_id"],
+        label="Root relation",
+    )
+    child = relation_record(
+        entity_a["body"]["entity"]["entity_id"],
+        entity_b["body"]["entity"]["entity_id"],
+        label="Revised relation",
+        supersedes=root["record_id"],
+    )
+
+    audit = EntityRegistryStreamAudit()
+    audit.add_knowledge_record(entity_a)
+    audit.add_knowledge_record(entity_b)
+    audit.add_knowledge_record(child)
+    audit.add_knowledge_record(root)
+    with pytest.raises(EntityRegistryStreamAuditError, match="must appear earlier"):
+        audit.validate()
+
+
 def test_relation_revision_chain_and_both_endpoints_must_resolve():
     entity_a = entity_record("entity-a", "A")
     entity_b = entity_record("entity-b", "B")
@@ -351,6 +390,21 @@ def test_candidate_stream_audit_rejects_relation_with_missing_entity_endpoint():
     port = _entity_audit_port()
     _append_entity_audit_record(port, entity_a, 1)
     _append_entity_audit_record(port, relation, 2)
+
+    with pytest.raises(EventLedgerStreamAuditError, match="Entity Registry revision/endpoint audit failed"):
+        audit_event_ledger_stream(port, port.head, page_size=1)
+
+
+def test_candidate_stream_audit_rejects_entity_forward_supersedes_reference():
+    root = entity_record("stream-forward-entity", "Root")
+    child = entity_record(
+        "stream-forward-entity",
+        "Child",
+        supersedes=root["record_id"],
+    )
+    port = _entity_audit_port()
+    _append_entity_audit_record(port, child, 1)
+    _append_entity_audit_record(port, root, 2)
 
     with pytest.raises(EventLedgerStreamAuditError, match="Entity Registry revision/endpoint audit failed"):
         audit_event_ledger_stream(port, port.head, page_size=1)
