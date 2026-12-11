@@ -52,9 +52,12 @@ class FakeGitHubApi:
         self.second_bytes = b"second synthetic chunk"
         self.first_sha = git_blob_sha(self.first_bytes)
         self.second_sha = git_blob_sha(self.second_bytes)
+        self.outside_bytes = b"repository content outside memory/v1"
+        self.outside_sha = git_blob_sha(self.outside_bytes)
         self.blobs = {
             self.first_sha: (b"X" * len(self.first_bytes)) if corrupt_blob else self.first_bytes,
             self.second_sha: self.second_bytes,
+            self.outside_sha: self.outside_bytes,
         }
         self.commit_sha = COMMIT_SHA
         self.calls: list[tuple[str, str, str]] = []
@@ -73,7 +76,16 @@ class FakeGitHubApi:
             "sha": self.second_sha,
         }
         self.trees = {
-            ROOT_TREE_SHA: [{"path": "memory", "mode": "040000", "type": "tree", "sha": MEMORY_TREE_SHA}],
+            ROOT_TREE_SHA: [
+                {
+                    "path": "README.md",
+                    "mode": "100644",
+                    "type": "blob",
+                    "sha": self.outside_sha,
+                    "size": len(self.outside_bytes),
+                },
+                {"path": "memory", "mode": "040000", "type": "tree", "sha": MEMORY_TREE_SHA},
+            ],
             MEMORY_TREE_SHA: [{"path": "v1", "mode": "040000", "type": "tree", "sha": V1_TREE_SHA}],
             V1_TREE_SHA: [{"path": "interactions", "mode": "040000", "type": "tree", "sha": INTERACTIONS_TREE_SHA}],
             INTERACTIONS_TREE_SHA: [{"path": "chunks", "mode": "040000", "type": "tree", "sha": CHUNKS_TREE_SHA}],
@@ -175,6 +187,38 @@ def test_iter_paths_remains_a_compatible_projection_of_file_entries(monkeypatch)
         PREFIX + "bb/" + "b" * 62 + ".bin",
     ]
     assert not any(call[2] == "recursive=1" for call in fake.calls)
+
+
+def test_file_entry_reader_rejects_forged_or_modified_descriptors(monkeypatch):
+    fake = FakeGitHubApi()
+    port = make_port(monkeypatch, fake)
+    entry = next(port.iter_file_entries(COMMIT_SHA, PREFIX))
+
+    forged = GitBlobEntry(
+        commit_sha=COMMIT_SHA,
+        path=PREFIX + "forged.bin",
+        blob_sha=fake.outside_sha,
+        size=len(fake.outside_bytes),
+    )
+    with pytest.raises(ValueError, match="not issued by this adapter"):
+        port.read_blob_entry(forged)
+
+    modified_path = replace(entry, path=PREFIX + "different-path.bin")
+    with pytest.raises(ValueError, match="not issued by this adapter"):
+        port.read_blob_entry(modified_path)
+
+    modified_sha = replace(entry, blob_sha=fake.outside_sha, size=len(fake.outside_bytes))
+    with pytest.raises(ValueError, match="not issued by this adapter"):
+        port.read_blob_entry(modified_sha)
+
+    other_port = make_port(monkeypatch, fake)
+    with pytest.raises(ValueError, match="not issued by this adapter"):
+        other_port.read_blob_entry(entry)
+
+    assert not any(
+        call[0] == "GET" and call[1].endswith(f"/git/blobs/{fake.outside_sha}")
+        for call in fake.calls
+    )
 
 
 def test_file_entry_rejects_blob_content_that_does_not_match_git_object_sha(monkeypatch):
