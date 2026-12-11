@@ -4569,7 +4569,7 @@ def test_assignment_reference_inventory_rejects_partial_blob_entry_capability_be
     port.iter_file_entries = iter_file_entries
     with pytest.raises(
         EventLedgerStreamAuditError,
-        match="iter_file_entries\(\) and read_blob_entry\(\) together",
+        match=r"iter_file_entries\(\) and read_blob_entry\(\) together",
     ):
         audit_event_ledger_stream(
             port,
