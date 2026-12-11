@@ -25,6 +25,7 @@ from sfra_memory.event_ledger_payload_index import (
 from sfra_memory.github_gitdata import (
     GitDataError,
     GitHubGitDataPort,
+    MAX_PAYLOAD_LOCATION_DESCRIPTOR_TREE_GETS,
     MAX_V3_PAYLOAD_PATH_TREE_GETS,
     _TreeGetBudget,
 )
@@ -542,3 +543,88 @@ def test_fixture_git_blob_sha_uses_git_object_header_nul() -> None:
         b"blob " + str(len(content)).encode("ascii") + b"\0" + content
     ).hexdigest()
     assert ExactCommitGitHub._git_blob_sha(content) == expected
+
+def test_full_256_shard_descriptor_directory_fits_aggregate_tree_budget_with_retry(
+    monkeypatch,
+) -> None:
+    descriptor_prefix = (
+        "memory/v1/ledger/v3/payload-chunk-locations/sha256/"
+    )
+    files: dict[str, bytes] = {}
+    for shard in range(256):
+        digest = "sha256:" + f"{shard:02x}" + "1" * 62
+        files[payload_chunk_location_object_path(digest)] = (
+            f'{{"synthetic_descriptor":{shard}}}'.encode("ascii")
+        )
+
+    fake = ExactCommitGitHub(files)
+    retry_tree_path = descriptor_prefix.rstrip("/") + "/00"
+    retry_tree_route = (
+        f"/repos/{REPOSITORY}/git/trees/"
+        f"{fake.tree_sha_by_path[retry_tree_path]}"
+    )
+    attempted_retry = False
+    original_urlopen = fake.urlopen
+
+    def retry_one_descriptor_shard(request, timeout):
+        nonlocal attempted_retry
+        parsed = urlparse(request.full_url)
+        if (
+            request.get_method() == "GET"
+            and parsed.path == retry_tree_route
+            and not attempted_retry
+        ):
+            attempted_retry = True
+            fake.calls.append(("GET", parsed.path, parsed.query))
+            raise HTTPError(
+                request.full_url,
+                503,
+                "synthetic descriptor shard Tree retry",
+                hdrs=None,
+                fp=None,
+            )
+        return original_urlopen(request, timeout)
+
+    import sfra_memory.github_gitdata as gitdata_module
+
+    monkeypatch.setattr(gitdata_module, "urlopen", retry_one_descriptor_shard)
+    port = GitHubGitDataPort(REPOSITORY, "synthetic-token", timeout=1.0)
+    budget = _TreeGetBudget(
+        limit=MAX_V3_PAYLOAD_PATH_TREE_GETS,
+        purpose="full v3 descriptor/manifest/physical path inventory",
+    )
+
+    entries = list(
+        port.iter_file_entries_with_budget(
+            COMMIT_SHA,
+            descriptor_prefix,
+            tree_get_budget=budget,
+        )
+    )
+
+    actual_tree_attempts = [
+        route
+        for method, route, _query in fake.calls
+        if method == "GET" and "/git/trees/" in route
+    ]
+    actual_blob_gets = [
+        route
+        for method, route, _query in fake.calls
+        if method == "GET" and "/git/blobs/" in route
+    ]
+
+    assert MAX_PAYLOAD_LOCATION_DESCRIPTOR_TREE_GETS == 263
+    assert MAX_V3_PAYLOAD_PATH_TREE_GETS == (
+        MAX_PAYLOAD_LOCATION_DESCRIPTOR_TREE_GETS
+        + 4 * 262
+    )
+    assert len(entries) == 256
+    assert {entry.path for entry in entries} == set(files)
+    # Six ancestor resolutions + the descriptor sha256 directory + 256 shard
+    # trees, plus exactly one retry at the actual outbound request boundary.
+    assert attempted_retry is True
+    assert len(actual_tree_attempts) == 264
+    assert actual_tree_attempts.count(retry_tree_route) == 2
+    assert budget.used == len(actual_tree_attempts) == 264
+    assert actual_blob_gets == []
+
