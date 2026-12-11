@@ -490,3 +490,30 @@ def test_public_auditor_replays_v3_chunked_interaction_through_exact_location_ma
     assert expected_descriptor_paths <= actual_exact_reads
     assert all(commit_sha == appended.commit_sha for commit_sha, _path in reads)
 
+def test_public_auditor_fails_closed_on_corrupt_chunk_in_v3_manifest_event() -> None:
+    from sfra_memory.event_ledger import audit_event_ledger_stream
+    from sfra_memory.store import MemoryStore
+    from test_store_v3 import _append_args, _candidate_port, _chunked_interaction
+
+    port = _candidate_port()
+    record, chunks = _chunked_interaction()
+    appended = MemoryStore(port).append_record_v3(
+        **_append_args("auditor-public-v3-corrupt-chunk", record, chunks)
+    )
+
+    chunk_path = next(iter(chunks))
+    original = port.snapshots[appended.commit_sha][chunk_path]
+    assert original
+    port.snapshots[appended.commit_sha][chunk_path] = bytes(
+        [original[0] ^ 0x01]
+    ) + original[1:]
+
+    with pytest.raises(
+        EventLedgerStreamAuditError,
+        match="content digest does not match its exact location-map key",
+    ):
+        audit_event_ledger_stream(
+            port,
+            appended.commit_sha,
+            page_size=1,
+        )
