@@ -5687,6 +5687,53 @@ def test_streaming_event_audit_resumes_catalogue_objects_from_exact_prefix() -> 
     assert final.audit_report["phase_counters"]["catalogue_objects"]["object_file_count"] == 3
 
 
+def test_streaming_event_audit_completes_catalogue_objects_at_exact_batch_boundary() -> None:
+    port, _root = make_empty_atomic_ledger_port()
+    seed_candidate_v2_catalogue(
+        port,
+        {
+            "knowledge_records": [
+                synthetic_catalogue_object("knowledge_records", number)
+                for number in range(1, 3)
+            ],
+        },
+    )
+    common = {
+        "page_size": 1,
+        "max_work_pages": 1,
+        "max_items_per_invocation": 20,
+        "max_phase_items_per_invocation": 1,
+        "scan_catalogue_objects": True,
+    }
+
+    first = audit_event_ledger_stream(port, port.head, **common)
+    assert first.complete is False
+    assert first.resume_phase == "catalogue_objects"
+    assert first.verified_phase_items == 1
+    assert first.next_cursor is not None
+    assert first.catalogue_object_files_verified is None
+
+    final = audit_event_ledger_stream(
+        port,
+        port.head,
+        **common,
+        phase_resume_cursor=first.next_cursor,
+    )
+
+    # The final item exactly fills the resumed batch. The public Auditor must
+    # detect iterator exhaustion without reserving or emitting an empty batch.
+    assert final.complete is True
+    assert final.next_cursor is None
+    assert final.resume_phase is None
+    assert final.verified_phase_items is None
+    assert final.catalogue_object_files_verified == 2
+    assert final.catalogue_object_bytes_verified is not None
+    assert dict(final.catalogue_object_family_counts)["knowledge_records"] == 2
+    assert final.audit_report is not None
+    assert final.audit_report["completion_status"] == "complete"
+    assert final.audit_report["phase_counters"]["catalogue_objects"]["object_file_count"] == 2
+
+
 def test_streaming_event_audit_rejects_catalogue_object_cursor_without_next_batch_budget() -> None:
     port, _root = make_empty_atomic_ledger_port()
     seed_candidate_v2_catalogue(
