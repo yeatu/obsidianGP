@@ -315,6 +315,7 @@ def build_audit_report(
     }
 
     return {
+        "audit_profile": profile.to_payload(),
         "auditor_contract": profile.auditor_contract,
         "audit_profile_sha256": profile.sha256,
         "completion_status": completion_status,
@@ -336,6 +337,7 @@ def validate_audit_report(report: Mapping[str, Any]) -> None:
     if not isinstance(report, Mapping):
         raise AuditContractError("report must be a mapping")
     required_report_keys = {
+        "audit_profile",
         "auditor_contract",
         "audit_profile_sha256",
         "completion_status",
@@ -352,7 +354,47 @@ def validate_audit_report(report: Mapping[str, Any]) -> None:
     if type(report.get("schema_version")) is not int or report["schema_version"] != 1:
         raise AuditContractError("report schema_version is unsupported")
     _require_identifier(report.get("auditor_contract"), "auditor_contract")
+    profile_payload = report.get("audit_profile")
+    profile_keys = {
+        "auditor_contract",
+        "format",
+        "max_items_per_invocation",
+        "max_response_bytes",
+        "max_tree_entries",
+        "page_size",
+        "path_traversal_contract",
+        "required_phases",
+        "schema_version",
+    }
+    if not isinstance(profile_payload, Mapping) or set(profile_payload) != profile_keys:
+        raise AuditContractError("report audit_profile does not match the strict v1 profile")
+    if profile_payload.get("format") != AUDIT_PROFILE_FORMAT:
+        raise AuditContractError("report audit_profile format is unsupported")
+    if (
+        type(profile_payload.get("schema_version")) is not int
+        or profile_payload["schema_version"] != 1
+    ):
+        raise AuditContractError("report audit_profile schema_version is unsupported")
+    profile_phases = profile_payload.get("required_phases")
+    if not isinstance(profile_phases, list):
+        raise AuditContractError("report audit_profile required_phases must be an array")
+    try:
+        report_profile = AuditProfile(
+            required_phases=tuple(profile_phases),
+            page_size=profile_payload["page_size"],
+            max_items_per_invocation=profile_payload["max_items_per_invocation"],
+            max_tree_entries=profile_payload["max_tree_entries"],
+            max_response_bytes=profile_payload["max_response_bytes"],
+            auditor_contract=profile_payload["auditor_contract"],
+            path_traversal_contract=profile_payload["path_traversal_contract"],
+        )
+    except (AuditContractError, KeyError) as exc:
+        raise AuditContractError("report audit_profile is invalid") from exc
     _require_digest(report.get("audit_profile_sha256"), "audit_profile_sha256")
+    if report["audit_profile_sha256"] != report_profile.sha256:
+        raise AuditContractError("report audit_profile digest does not match its payload")
+    if report.get("auditor_contract") != report_profile.auditor_contract:
+        raise AuditContractError("report auditor_contract disagrees with its audit_profile")
     if report.get("completion_status") not in {"partial", "complete"}:
         raise AuditContractError("report completion_status is invalid")
 
@@ -376,6 +418,8 @@ def validate_audit_report(report: Mapping[str, Any]) -> None:
         return phases
 
     required = phase_list(coverage["required"], "required")
+    if required != report_profile.required_phases:
+        raise AuditContractError("report required phase coverage disagrees with audit_profile")
     completed = phase_list(coverage["completed"], "completed")
     incomplete = phase_list(coverage["incomplete"], "incomplete")
     not_requested = phase_list(coverage["not_requested"], "not_requested")
