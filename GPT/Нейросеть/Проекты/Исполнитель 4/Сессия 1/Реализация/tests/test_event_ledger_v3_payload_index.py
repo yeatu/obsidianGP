@@ -15,10 +15,8 @@ from sfra_memory.event_ledger_payload_contract import (
     PAYLOAD_CHUNK_LOCATION_VALUE_V1,
 )
 from sfra_memory.event_ledger_payload_index import (
-    EVENT_LEDGER_V3_NODE_PATH_PREFIX,
     EventLedgerPayloadChunkIndex,
     EventLedgerPayloadIndexError,
-    event_ledger_v3_node_path,
     payload_chunk_location_object_path,
 )
 from sfra_memory.github_gitdata import MEMORY_ROOT
@@ -98,7 +96,7 @@ def make_v3_snapshot(entries: list[tuple[str, str, str]]):
     root_bytes = canonical_json_bytes(root)
 
     for digest, raw in pair.payload_chunks.nodes.items():
-        files[event_ledger_v3_node_path(digest)] = raw
+        files[event_ledger_node_path(digest)] = raw
 
     return ExactCommitPort(files), root_bytes, descriptor_refs
 
@@ -251,7 +249,7 @@ def test_v3_descriptor_must_match_the_external_namespace_key() -> None:
     files = {
         payload_chunk_location_object_path(location_ref): location_bytes,
         **{
-            event_ledger_v3_node_path(node_sha): raw
+            event_ledger_node_path(node_sha): raw
             for node_sha, raw in pair.payload_chunks.nodes.items()
         },
     }
@@ -300,7 +298,7 @@ def test_v3_location_descriptor_path_is_derived_from_its_content_digest() -> Non
     )
 
 
-def test_v3_index_never_uses_the_v2_node_path_namespace() -> None:
+def test_v3_index_reuses_the_existing_immutable_bplus_node_namespace() -> None:
     namespace = "artifacts"
     digest = "sha256:" + "4" * 64
     port, root_bytes, _refs = make_v3_snapshot([(namespace, digest, FLAT_SHA256_V1)])
@@ -309,7 +307,7 @@ def test_v3_index_never_uses_the_v2_node_path_namespace() -> None:
 
     read_paths = [path for _commit, path in port.calls]
     assert read_paths
-    assert all("/ledger/v2/index-nodes/" not in path for path in read_paths)
+    assert any("/ledger/v2/index-nodes/" in path for path in read_paths)
 
 
 @pytest.mark.parametrize("codepoint", [0xD800, 0xDFFF])
