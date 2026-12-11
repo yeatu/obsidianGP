@@ -418,3 +418,46 @@ def test_manifest_verifier_rejects_non_bytes_and_forged_part_path() -> None:
             read_part=lambda part: content_by_path[parsed.parts[0].path],
         )
 
+
+
+def test_manifest_verifier_rejects_a_forged_v1_manifest_with_sharded_parts() -> None:
+    raw, _content_by_path = _payload_manifest_with_bytes([
+        ("artifacts", SHA256_PREFIX_2_V1, b"sharded"),
+    ])
+    parsed = parse_payload_chunk_manifest(raw, namespace="artifacts")
+    forged = type(parsed)(
+        version=1,
+        namespace=parsed.namespace,
+        media_type=parsed.media_type,
+        sha256=parsed.sha256,
+        byte_size=parsed.byte_size,
+        parts=parsed.parts,
+    )
+
+    with pytest.raises(PayloadChunkManifestError, match="canonical"):
+        verify_payload_chunk_manifest(
+            forged,
+            read_part=lambda _part: pytest.fail("forged metadata must fail before reading bytes"),
+        )
+
+
+def test_manifest_verifier_rejects_forged_duplicate_chunk_references() -> None:
+    raw, _content_by_path = _payload_manifest_with_bytes([
+        ("artifacts", FLAT_SHA256_V1, b"chunk-a"),
+        ("artifacts", SHA256_PREFIX_2_V1, b"chunk-b"),
+    ])
+    parsed = parse_payload_chunk_manifest(raw, namespace="artifacts")
+    forged = type(parsed)(
+        version=parsed.version,
+        namespace=parsed.namespace,
+        media_type=parsed.media_type,
+        sha256=parsed.sha256,
+        byte_size=parsed.byte_size,
+        parts=(parsed.parts[0], parsed.parts[0]),
+    )
+
+    with pytest.raises(PayloadChunkManifestError, match="duplicate"):
+        verify_payload_chunk_manifest(
+            forged,
+            read_part=lambda _part: pytest.fail("duplicate metadata must fail before reading bytes"),
+        )
