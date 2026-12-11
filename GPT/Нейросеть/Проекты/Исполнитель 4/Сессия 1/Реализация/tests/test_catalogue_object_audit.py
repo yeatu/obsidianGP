@@ -75,7 +75,7 @@ class BlobEntryFixturePort(FixturePort):
         for index, path in enumerate(sorted(p for p in self.files if p.startswith(prefix))):
             raw = self.files[path]
             blob_sha = hashlib.sha1(
-                f"blob {len(raw)}\\0".encode("ascii") + raw
+                f"blob {len(raw)}".encode("ascii") + bytes([0]) + raw
             ).hexdigest()
             self.entry_paths.append(path)
             entry_commit = "b" * 40 if self.tamper_commit and index == 0 else commit_sha
@@ -89,7 +89,7 @@ class BlobEntryFixturePort(FixturePort):
         if raw is None:
             raise AssertionError("synthetic blob is missing")
         actual_sha = hashlib.sha1(
-            f"blob {len(raw)}\\0".encode("ascii") + raw
+            f"blob {len(raw)}".encode("ascii") + bytes([0]) + raw
         ).hexdigest()
         if actual_sha != entry.blob_sha or len(raw) != entry.size:
             raise AssertionError("synthetic Git blob identity mismatch")
