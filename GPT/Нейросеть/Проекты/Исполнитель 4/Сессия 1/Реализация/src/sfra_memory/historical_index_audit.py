@@ -719,9 +719,10 @@ def audit_historical_index_nodes(
             "historical Tree GET limit is outside its configured bound"
         )
 
-    network_backed = isinstance(port, GitHubGitDataPort) or getattr(
-        port, "network_backed", False
-    ) is True
+    network_backed = isinstance(port, GitHubGitDataPort) or any(
+        getattr(port, marker, False) is True
+        for marker in ("network_backed", "is_network_backed")
+    )
     has_entry_iterator = callable(getattr(port, "iter_file_entries", None))
     has_blob_reader = callable(getattr(port, "read_blob_entry", None))
     has_budgeted_reader = callable(
