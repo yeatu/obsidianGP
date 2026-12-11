@@ -1097,8 +1097,6 @@ def test_facet_assignment_sidecar_round_trips_through_real_gitdata_adapter_witho
 
     # Bootstrap an empty candidate catalogue/EventLedger v2 plus the canonical
     # sfra.core v1 draft. All following reads must be exact-path streaming reads.
-    empty_pair, empty_root = build_event_ledger_indexes([])
-    empty_root_sha = content_digest(empty_root)
     taxonomy = {
         "format": "sfra.facet-taxonomy.v1",
         "schema_version": 1,
@@ -1168,18 +1166,9 @@ def test_facet_assignment_sidecar_round_trips_through_real_gitdata_adapter_witho
     }
 
     catalogue_indexes = {}
-    seed_updates = empty_pair.pending_updates()
-    seed_updates[EVENT_LEDGER_HEAD_PATH] = canonical_json_bytes({
-        "format": "sfra.memory.event-ledger-head.v2",
-        "schema_version": 2,
-        "sequence": 0,
-        "event_count": 0,
-        "event_id_key": None,
-        "event_sha256": None,
-        "previous_event_sha256": None,
-        "root_path": event_ledger_root_path(empty_root_sha),
-        "root_sha256": empty_root_sha,
-    })
+    # The first MemoryStore append bootstraps candidate v2 EventLedger roots
+    # in the same commit as the first assignment and its companion sidecar.
+    seed_updates = {}
     seed_updates[f"{MEMORY_ROOT}ledger/HEAD.json"] = canonical_json_bytes({
         "format": "sfra.memory.event-head.v1",
         "schema_version": 1,
