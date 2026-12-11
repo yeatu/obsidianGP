@@ -80,6 +80,10 @@ def test_profile_digest_is_deterministic_and_binds_all_work_limits() -> None:
         ({"required_phases": ("events",)}, "mandatory audit phases"),
         ({"page_size": True}, "page_size must be an integer"),
         ({"page_size": 1001}, "page_size must be an integer"),
+        (
+            {"page_size": 100, "max_items_per_invocation": 99},
+            "page_size cannot exceed max_items_per_invocation",
+        ),
         ({"max_items_per_invocation": 0}, "max_items_per_invocation must be an integer"),
         ({"max_tree_entries": 250001}, "max_tree_entries must be an integer"),
         ({"max_response_bytes": 16 * 1024 * 1024 + 1}, "max_response_bytes must be an integer"),
@@ -340,6 +344,11 @@ def test_complete_report_distinguishes_zero_findings_from_unrequested_scan() -> 
             ("index_reconciliation", "events"),
             {},
             "follow the audit profile order",
+        ),
+        (
+            ("events", "orphan_payload_chunks"),
+            {},
+            "contiguous profile prefix",
         ),
         (
             ("events", "events"),
