@@ -220,13 +220,14 @@ Merged PR #746 provides `audit_event_ledger_stream(resume_cursor=...)` and `next
 
 Draft PR #833 is the consolidated current candidate for independent v3 descriptor-object inventory and public Auditor integration:
 
-- Current exact HEAD: `a2efef54dff21d8d65640d771d2324e72d4e89b6`, based on main `c9432e324d6e65a893849aec6960492ac77b1bc5`.
-- Synthetic Producer Integration: success, run `48844535344`.
-- Foundation: in progress, run `48844535271`.
+- Current exact HEAD: `b08c3281ac945180d4bcc73506e1da3bf8deb498`, based on main `c9432e324d6e65a893849aec6960492ac77b1bc5`.
+- Synthetic Producer Integration: in progress, run `48845013450`.
+- Foundation: in progress, run `48845013443`.
 - The 262-request interaction/artifact child budgets and 263-request descriptor-directory child budget are composed with one shared 4,096-request invocation budget.
 - The candidate creates that budget before reading EventLedger HEAD/root and reuses it through B+ node reads, event-manifest descriptor/chunk reads and the three terminal inventory walks.
 - Persisted B+ read exhaustion is normalized to `CatalogueIndexError`; descriptor read exhaustion to `EventLedgerPayloadIndexError`; the public opener converts these to `EventLedgerStreamAuditError`.
 - A public cross-phase regression enables `scan_orphan_payload_chunks=True`, tracks the same budget object through bootstrap, event replay and all three inventory walks, and asserts that final `tree_get_attempts` telemetry equals the shared counter's `used` value.
+- `max_items_per_invocation` now counts each event-manifest part before descriptor/chunk reads as well as each enumerated terminal inventory item, so repeated manifest references cannot amplify exact-path reads outside the common item ceiling.
 
 The previously identified bootstrap, error-boundary and cross-phase budget coverage gaps are addressed in this candidate. This is still a Draft PR, not an accepted or merged runtime. Keep #833 Draft until Foundation passes on this exact HEAD and the remaining review is resolved.
 
