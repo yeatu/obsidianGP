@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import base64
 import json
+from types import SimpleNamespace
 
 import pytest
 
@@ -482,6 +483,49 @@ class AtomicEventLedgerPort:
         )
         self.head = new_head
         return new_head
+
+
+class BlobEntryAtomicEventLedgerPort(AtomicEventLedgerPort):
+    """Synthetic port proving the audit consumes immutable blob entries directly."""
+
+    def __init__(self, initial_head: str, initial_files: dict[str, bytes]) -> None:
+        super().__init__(initial_head, initial_files)
+        self.file_entry_scan_calls: list[tuple[str, str]] = []
+        self.blob_entry_reads: list[tuple[str, str]] = []
+
+    def iter_file_entries(self, commit_sha: str, prefix: str):
+        self.file_entry_scan_calls.append((commit_sha, prefix))
+        snapshot = self.snapshots.get(commit_sha)
+        if snapshot is None:
+            raise ValueError("unknown immutable commit")
+        for path in sorted(snapshot):
+            if path.startswith(prefix):
+                raw = snapshot[path]
+                yield SimpleNamespace(
+                    commit_sha=commit_sha,
+                    path=path,
+                    blob_sha=content_digest(raw),
+                    size=len(raw),
+                    _signature="synthetic-exact-commit-entry",
+                )
+
+    def read_blob_entry(self, entry) -> bytes:
+        if entry._signature != "synthetic-exact-commit-entry":
+            raise ValueError("synthetic blob entry signature is invalid")
+        if entry.commit_sha not in self.snapshots:
+            raise ValueError("synthetic blob entry commit is unknown")
+        raw = self.snapshots[entry.commit_sha].get(entry.path)
+        self.blob_entry_reads.append((entry.commit_sha, entry.path))
+        if (
+            not isinstance(raw, bytes)
+            or len(raw) != entry.size
+            or content_digest(raw) != entry.blob_sha
+        ):
+            raise ValueError("synthetic immutable blob identity verification failed")
+        return raw
+
+    def iter_paths(self, commit_sha: str, prefix: str):
+        raise AssertionError("blob-entry streaming must not fall back to path-only enumeration")
 
 
 def make_empty_atomic_ledger_port():
@@ -1776,6 +1820,65 @@ def test_payload_chunk_reference_append_rolls_back_fourth_root_with_event_roots(
         tree._transaction_created is None
         for tree in (ordered, event_ids, event_digests, payload_chunks)
     )
+
+
+def test_streaming_payload_chunk_audit_reads_immutable_blob_entries_without_path_reresolution() -> None:
+    base_port, _root = make_empty_atomic_ledger_port()
+    port = BlobEntryAtomicEventLedgerPort(
+        base_port.head,
+        base_port.snapshots[base_port.head],
+    )
+    interaction, chunk_path, chunk_bytes = interaction_chunk_record(1)
+    append_synthetic_payload_event(
+        port,
+        number=1,
+        record_kind="interaction_record",
+        payload_record=interaction,
+        chunk_path=chunk_path,
+        chunk_bytes=chunk_bytes,
+    )
+    exact_head = port.head
+    exact_path_read_count = port.read_calls.count((exact_head, chunk_path))
+
+    report = audit_event_ledger_stream(
+        port,
+        exact_head,
+        page_size=1,
+        scan_orphan_payload_chunks=True,
+    )
+
+    assert report.payload_chunk_file_count == 1
+    assert report.orphan_payload_chunk_file_count == 0
+    assert port.file_entry_scan_calls == [
+        (exact_head, f"{MEMORY_ROOT}interactions/chunks/"),
+        (exact_head, f"{MEMORY_ROOT}artifacts/chunks/"),
+    ]
+    assert port.blob_entry_reads == [(exact_head, chunk_path)]
+    assert port.read_calls.count((exact_head, chunk_path)) == exact_path_read_count + 1
+
+
+def test_streaming_payload_chunk_audit_rejects_incomplete_blob_entry_interface() -> None:
+    base_port, _root = make_empty_atomic_ledger_port()
+
+    class IncompleteBlobEntryPort(AtomicEventLedgerPort):
+        def iter_file_entries(self, commit_sha: str, prefix: str):
+            yield from ()
+
+    port = IncompleteBlobEntryPort(
+        base_port.head,
+        base_port.snapshots[base_port.head],
+    )
+
+    with pytest.raises(
+        EventLedgerStreamAuditError,
+        match="complete exact-commit blob-entry streaming interface",
+    ):
+        audit_event_ledger_stream(
+            port,
+            port.head,
+            page_size=1,
+            scan_orphan_payload_chunks=True,
+        )
 
 
 def test_streaming_audit_detects_orphan_payload_chunk_files() -> None:
