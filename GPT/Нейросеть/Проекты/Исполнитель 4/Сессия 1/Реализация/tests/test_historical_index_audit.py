@@ -12,6 +12,7 @@ from sfra_memory.event_ledger import (
     EVENT_LEDGER_HEAD_PATH,
     EVENT_LEDGER_NODE_PATH_PREFIX,
     build_event_ledger_indexes,
+    event_id_key,
     event_ledger_root_path,
 )
 from sfra_memory.facet_assignment_lineage import (
@@ -84,9 +85,13 @@ def add_catalogue_history(files: dict[str, bytes], family: str) -> dict[str, obj
     return pointer
 
 
-def add_event_ledger_root(files: dict[str, bytes]) -> str:
+def add_event_ledger_root(
+    files: dict[str, bytes],
+    events: list[tuple[str, str]] | None = None,
+) -> str:
+    events = [] if events is None else events
     pair, root_bytes = build_event_ledger_indexes(
-        [],
+        events,
         leaf_capacity=2,
         fanout=3,
     )
@@ -99,11 +104,14 @@ def add_event_ledger_root(files: dict[str, bytes]) -> str:
     files[EVENT_LEDGER_HEAD_PATH] = canonical_json_bytes({
         "format": "sfra.memory.event-ledger-head.v2",
         "schema_version": 2,
-        "sequence": 0,
-        "event_count": 0,
-        "event_id_key": None,
-        "event_sha256": None,
-        "previous_event_sha256": None,
+        "sequence": len(events),
+        "event_count": len(events),
+        "event_id_key": (
+            event_id_key(events[-1][0])
+            if events else None
+        ),
+        "event_sha256": events[-1][1] if events else None,
+        "previous_event_sha256": events[-2][1] if len(events) > 1 else None,
         "root_path": root_path,
         "root_sha256": root_sha,
     })
@@ -115,7 +123,12 @@ def event_ledger_root_node_path(digest: str) -> str:
     return EVENT_LEDGER_NODE_PATH_PREFIX + hex_digest[:2] + "/" + hex_digest[2:] + ".json"
 
 
-def add_lineage_root(files: dict[str, bytes], event_root_sha: str) -> None:
+def add_lineage_root(
+    files: dict[str, bytes],
+    event_root_sha: str,
+    *,
+    event_count: int,
+) -> None:
     index = FacetAssignmentLineageIndex.create_empty(
         leaf_capacity=2,
         fanout=3,
@@ -131,7 +144,7 @@ def add_lineage_root(files: dict[str, bytes], event_root_sha: str) -> None:
         for digest, raw in tree.created_nodes.items():
             files[facet_assignment_lineage_node_path(digest)] = raw
     files[FACET_ASSIGNMENT_LINEAGE_HEAD_PATH] = build_facet_assignment_lineage_head(
-        event_count=0,
+        event_count=event_count,
         event_ledger_root_sha256=event_root_sha,
         lineage_root_bytes=root_bytes,
     )
@@ -139,14 +152,15 @@ def add_lineage_root(files: dict[str, bytes], event_root_sha: str) -> None:
     files[facet_assignment_lineage_root_path(root_sha)] = root_bytes
 
 
-def populated_fixture() -> FixturePort:
+def populated_fixture(events: list[tuple[str, str]] | None = None) -> FixturePort:
+    events = [] if events is None else events
     files: dict[str, bytes] = {}
     indexes = {
         family: add_catalogue_history(files, family)
         for family in CATALOGUE_FAMILIES
     }
-    event_root_sha = add_event_ledger_root(files)
-    add_lineage_root(files, event_root_sha)
+    event_root_sha = add_event_ledger_root(files, events)
+    add_lineage_root(files, event_root_sha, event_count=len(events))
     files[f"{MEMORY_ROOT}catalogue/current.json"] = canonical_json_bytes({
         "format": "sfra.memory.catalogue.v2",
         "schema_version": 2,
@@ -230,11 +244,21 @@ def test_historical_audit_checks_current_catalogue_root_anchors():
         audit_historical_index_nodes(port, PINNED_COMMIT)
 
 
+def test_historical_audit_enforces_aggregate_node_blob_byte_budget():
+    with pytest.raises(HistoricalIndexAuditError, match="total byte budget"):
+        audit_historical_index_nodes(
+            populated_fixture(),
+            PINNED_COMMIT,
+            max_node_total_bytes=1,
+        )
+
+
 @pytest.mark.parametrize(
     "limits",
     [
         {"max_root_descriptors": 0},
         {"max_node_files": 0},
+        {"max_node_total_bytes": 0},
         {"max_pending_nodes": True},
         {"max_reachable_nodes": 0},
     ],
@@ -242,6 +266,76 @@ def test_historical_audit_checks_current_catalogue_root_anchors():
 def test_historical_audit_rejects_invalid_resource_bounds(limits):
     with pytest.raises(HistoricalIndexAuditError, match="configured bound"):
         audit_historical_index_nodes(populated_fixture(), PINNED_COMMIT, **limits)
+
+
+
+def test_historical_audit_accepts_two_level_catalogue_shards_and_legacy_flat_nodes():
+    port = populated_fixture()
+    flat_paths = sorted(
+        path for path in port.files
+        if path.startswith(CATALOGUE_NODE_PREFIX)
+        and len(path[len(CATALOGUE_NODE_PREFIX):].split("/")) == 1
+    )
+    assert len(flat_paths) >= 2
+
+    for path in flat_paths[::2]:
+        raw = port.files.pop(path)
+        digest = path[len(CATALOGUE_NODE_PREFIX):-5]
+        sharded_path = (
+            CATALOGUE_NODE_PREFIX
+            + digest[:2]
+            + "/"
+            + digest[2:4]
+            + "/"
+            + digest[4:]
+            + ".json"
+        )
+        port.files[sharded_path] = raw
+
+    report = audit_historical_index_nodes(port, PINNED_COMMIT)
+
+    assert report.orphan_node_count == 0
+    catalogue_paths = [
+        path for path in port.files
+        if path.startswith(CATALOGUE_NODE_PREFIX)
+    ]
+    assert any(len(path[len(CATALOGUE_NODE_PREFIX):].split("/")) == 3 for path in catalogue_paths)
+    assert any(len(path[len(CATALOGUE_NODE_PREFIX):].split("/")) == 1 for path in catalogue_paths)
+
+
+def test_historical_audit_reconciles_current_catalogue_pointer_count():
+    port = populated_fixture()
+    catalogue_path = f"{MEMORY_ROOT}catalogue/current.json"
+    catalogue = __import__("json").loads(port.files[catalogue_path])
+    catalogue["catalogue_indexes"]["knowledge_records"]["count"] += 1
+    port.files[catalogue_path] = canonical_json_bytes(catalogue)
+
+    with pytest.raises(HistoricalIndexAuditError, match="catalogue knowledge_records root count"):
+        audit_historical_index_nodes(port, PINNED_COMMIT)
+
+
+def test_historical_audit_reconciles_event_ledger_head_count_with_immutable_root():
+    port = populated_fixture()
+    head = __import__("json").loads(port.files[EVENT_LEDGER_HEAD_PATH])
+    head["event_count"] = 1
+    head["sequence"] = 1
+    port.files[EVENT_LEDGER_HEAD_PATH] = canonical_json_bytes(head)
+
+    with pytest.raises(HistoricalIndexAuditError, match="EventLedger event_count disagrees"):
+        audit_historical_index_nodes(port, PINNED_COMMIT)
+
+
+def test_historical_audit_reconciles_lineage_head_count_with_immutable_root():
+    event = ("event-a", "sha256:" + "a" * 64)
+    port = populated_fixture([event])
+    lineage_head = __import__("json").loads(port.files[FACET_ASSIGNMENT_LINEAGE_HEAD_PATH])
+    assert lineage_head["event_count"] == 1
+    assert lineage_head["assignment_event_count"] == 0
+    lineage_head["assignment_event_count"] = 1
+    port.files[FACET_ASSIGNMENT_LINEAGE_HEAD_PATH] = canonical_json_bytes(lineage_head)
+
+    with pytest.raises(HistoricalIndexAuditError, match="lineage assignment_event_count disagrees"):
+        audit_historical_index_nodes(port, PINNED_COMMIT)
 
 
 def test_historical_audit_uses_real_gitdata_blob_entries_without_global_tree_index(monkeypatch) -> None:
