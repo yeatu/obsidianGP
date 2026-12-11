@@ -114,7 +114,7 @@ def _validate_object_directory_path(object_path: object) -> str:
         not isinstance(object_path, str)
         or not object_path.startswith(OBJECT_DIRECTORY_PREFIX)
         or not re.fullmatch(
-            r"[0-9a-f]{64}\\.json",
+            r"[0-9a-f]{64}\.json",
             object_path[len(OBJECT_DIRECTORY_PREFIX):],
         )
     ):
