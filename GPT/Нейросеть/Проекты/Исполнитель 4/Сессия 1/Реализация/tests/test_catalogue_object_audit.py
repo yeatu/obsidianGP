@@ -8,8 +8,10 @@ import pytest
 
 from sfra_memory.canonical import canonical_json_bytes, content_digest
 from sfra_memory.catalogue_index import (
+    CatalogueIndexError,
     CatalogueIndexPair,
     INDEX_NODE_PATH_PREFIX,
+    PersistentBPlusTree,
     build_catalogue_indexes,
 )
 from sfra_memory.catalogue_object_audit import (
@@ -230,6 +232,19 @@ def test_audit_catalogue_objects_reconciles_all_four_families_at_exact_commit() 
     )
     assert port.reads
     assert {commit for commit, _path in port.reads} == {PINNED_COMMIT}
+
+
+def test_audit_catalogue_objects_normalizes_lazy_bplus_read_failures(monkeypatch) -> None:
+    def fail_lazy_iteration(self, *, clear_cache_after_node: bool = False):
+        raise CatalogueIndexError("simulated late child-node read failure")
+
+    monkeypatch.setattr(PersistentBPlusTree, "iter_items", fail_lazy_iteration)
+
+    with pytest.raises(
+        CatalogueObjectAuditError,
+        match="candidate v2 catalogue B\\+ index traversal failed",
+    ):
+        audit_catalogue_object_files(populated_fixture(), PINNED_COMMIT)
 
 
 def test_audit_catalogue_objects_accepts_four_empty_membership_roots() -> None:
