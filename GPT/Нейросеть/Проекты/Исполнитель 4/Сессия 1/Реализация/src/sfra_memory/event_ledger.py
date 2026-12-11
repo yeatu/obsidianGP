@@ -1682,14 +1682,31 @@ def audit_event_ledger_stream(
         else None
     )
     bounded_exact_read = getattr(port, "read_file_streaming_with_budget", None)
+    no_network_tree_reads = (
+        getattr(port, "supports_no_network_tree_reads", False) is True
+    )
+    if (
+        descriptor_tree_budget is not None
+        and not no_network_tree_reads
+        and not callable(bounded_exact_read)
+    ):
+        raise EventLedgerStreamAuditError(
+            "v3 payload audit requires read_file_streaming_with_budget() "
+            "or an explicitly no-network exact-snapshot port"
+        )
 
     def read_payload_file(pinned_commit: str, path: str) -> bytes | None:
-        if descriptor_tree_budget is not None and callable(bounded_exact_read):
-            return bounded_exact_read(
-                pinned_commit,
-                path,
-                tree_get_budget=descriptor_tree_budget,
-            )
+        if descriptor_tree_budget is not None:
+            if callable(bounded_exact_read):
+                return bounded_exact_read(
+                    pinned_commit,
+                    path,
+                    tree_get_budget=descriptor_tree_budget,
+                )
+            if not no_network_tree_reads:
+                raise EventLedgerStreamAuditError(
+                    "v3 payload exact-path read would bypass its shared Tree GET budget"
+                )
         return read_exact_file(pinned_commit, path)
 
     if pair.event_count != event_count:
@@ -3068,6 +3085,23 @@ def audit_event_ledger_stream(
             )
         use_blob_entries = has_file_entries and has_blob_reader
         iter_paths = getattr(port, "iter_paths", None)
+        iter_file_entries_with_budget = getattr(
+            port,
+            "iter_file_entries_with_budget",
+            None,
+        )
+        if (
+            payload_index.schema_version == 3
+            and not no_network_tree_reads
+            and (
+                not use_blob_entries
+                or not callable(iter_file_entries_with_budget)
+            )
+        ):
+            raise EventLedgerStreamAuditError(
+                "v3 physical inventory requires paired blob-entry reads and "
+                "iter_file_entries_with_budget() on network-backed Git-data ports"
+            )
         if not use_blob_entries and not callable(iter_paths):
             raise EventLedgerStreamAuditError(
                 "orphan payload-chunk scan requires exact-commit iter_file_entries()/read_blob_entry() "
@@ -3084,11 +3118,6 @@ def audit_event_ledger_stream(
                 # Fixed counters enforce the 256-way physical layout bound without
                 # retaining a corpus-sized set of paths or digests.
                 shard_counts = [0] * 256
-                iter_file_entries_with_budget = getattr(
-                    port,
-                    "iter_file_entries_with_budget",
-                    None,
-                )
                 if (
                     use_blob_entries
                     and descriptor_tree_budget is not None
