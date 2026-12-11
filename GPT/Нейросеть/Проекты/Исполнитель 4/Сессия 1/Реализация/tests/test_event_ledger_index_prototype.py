@@ -3125,7 +3125,6 @@ def test_streaming_event_audit_runs_catalogue_scan_only_after_resumed_stream_com
     assert final.catalogue_object_bytes_verified > 0
     assert dict(final.catalogue_object_family_counts)["knowledge_records"] == 1
     assert final.audit_report is not None
-    assert final.audit_report["phase_coverage"]["completion_status"] if False else True
     assert final.audit_report["completion_status"] == "complete"
     assert "catalogue_objects" in final.audit_report["phase_coverage"]["completed"]
     assert final.audit_report["phase_counters"]["catalogue_objects"]["object_file_count"] == 1
