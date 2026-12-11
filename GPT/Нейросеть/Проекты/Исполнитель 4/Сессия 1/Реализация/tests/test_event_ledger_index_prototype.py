@@ -5520,12 +5520,14 @@ def _make_two_namespace_payload_inventory_port():
 def test_streaming_audit_resumes_terminal_payload_chunk_inventory_phase():
     port, interaction_path, artifact_path = _make_two_namespace_payload_inventory_port()
     exact_commit = port.head
+    # Two EventRecords each replay one manifest part (M=2); their exact V2
+    # payload map has two unique references (R=2), so M+R=4 is the minimum.
     common = {
         "page_size": 1,
         "scan_orphan_payload_chunks": True,
         "max_pages": 2,
         "max_work_pages": 2,
-        "max_items_per_invocation": 10,
+        "max_items_per_invocation": 4,
         "max_phase_items_per_invocation": 1,
     }
 
@@ -5536,7 +5538,7 @@ def test_streaming_audit_resumes_terminal_payload_chunk_inventory_phase():
         scan_orphan_payload_chunks=True,
         max_pages=2,
         max_work_pages=2,
-        max_items_per_invocation=10,
+        max_items_per_invocation=4,
     )
     assert full.complete is True
     assert full.payload_chunk_file_count == 2
@@ -5559,7 +5561,7 @@ def test_streaming_audit_resumes_terminal_payload_chunk_inventory_phase():
             page_size=1,
             max_pages=2,
             max_work_pages=2,
-            max_items_per_invocation=10,
+            max_items_per_invocation=4,
             max_phase_items_per_invocation=1,
             scan_orphan_payload_chunks=True,
         ),
@@ -5674,12 +5676,20 @@ def test_payload_chunk_resume_fails_closed_on_orphan_in_unscanned_suffix():
         )
 
 
-def test_payload_chunk_inventory_reserves_the_full_next_batch_against_global_budget():
-    port, _interaction_path, _artifact_path = _make_two_namespace_payload_inventory_port()
+def test_payload_chunk_inventory_preflights_replayed_manifests_plus_full_map_before_directory_scan():
+    port, interaction_path, artifact_path = _make_two_namespace_payload_inventory_port()
+    port.path_scan_calls.clear()
+    port.read_calls.clear()
 
+    # M=2 replayed manifest parts plus R=2 indexed physical chunks require
+    # four items. A three-item profile must fail before either namespace walk.
     with pytest.raises(
         EventLedgerStreamAuditError,
-        match="cannot replay its saved prefix and process the full next forward batch",
+        match=(
+            r"v2 payload inventory cannot complete under the shared item budget: "
+            r"2 manifest-part occurrence\(s\) were replayed and 2 physical chunk file\(s\) "
+            r"require at least 4 items, but the selected profile allows 3"
+        ),
     ):
         audit_event_ledger_stream(
             port,
@@ -5691,6 +5701,12 @@ def test_payload_chunk_inventory_reserves_the_full_next_batch_against_global_bud
             max_items_per_invocation=3,
             max_phase_items_per_invocation=1,
         )
+
+    assert port.path_scan_calls == []
+    assert not any(
+        path in {interaction_path, artifact_path}
+        for _commit, path in port.read_calls
+    )
 
 
 def test_streaming_event_audit_resumes_catalogue_objects_from_exact_prefix() -> None:
