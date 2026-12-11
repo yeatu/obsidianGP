@@ -379,6 +379,16 @@ def test_event_ledger_ordered_index_bulk_loads_one_million_synthetic_references(
         for sequence in range(event_count - 10, event_count)
     ]
 
+    # Stream every entry through the ordered traversal without retaining the
+    # million-item result. This proves global continuity, not just page edges.
+    scanned = 0
+    for sequence, digest in index.iter_items():
+        assert sequence == scanned
+        if scanned in (0, 500_000, event_count - 1):
+            assert digest == event_sha(scanned + 1)
+        scanned += 1
+    assert scanned == event_count
+
 
 def test_unpersisted_event_ledger_draft_cannot_issue_or_serve_persisted_cursors() -> None:
     rows = [(synthetic_id(i), event_sha(i + 1)) for i in range(10)]
