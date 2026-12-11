@@ -395,8 +395,15 @@ def test_v3_inventory_uses_one_aggregate_tree_get_budget_across_all_prefixes():
         "memory/v1/artifacts/chunks/",
     ]
     assert len(port.tree_budgets) == 3
-    assert port.tree_budgets[0] is port.tree_budgets[1] is port.tree_budgets[2]
-    assert port.tree_budgets[0].used == 2
+    descriptor_budget, interaction_budget, artifact_budget = port.tree_budgets
+    assert descriptor_budget.parent is budget
+    assert interaction_budget.parent is budget
+    assert artifact_budget.parent is budget
+    assert descriptor_budget.limit == 263
+    assert interaction_budget.limit == artifact_budget.limit == 262
+    assert descriptor_budget.used == interaction_budget.used == 1
+    assert artifact_budget.used == 0
+    assert budget.used == 2
     assert not any(
         path.startswith("memory/v1/artifacts/chunks/")
         for path in port.blob_reads
@@ -451,7 +458,15 @@ def test_v3_inventory_shared_budget_covers_all_three_physical_prefixes():
         "memory/v1/artifacts/chunks/",
     ]
     assert len(port.tree_budgets) == 3
-    assert all(item is budget for item in port.tree_budgets)
+    descriptor_budget, interaction_budget, artifact_budget = port.tree_budgets
+    assert descriptor_budget.parent is budget
+    assert interaction_budget.parent is budget
+    assert artifact_budget.parent is budget
+    assert descriptor_budget.limit == 263
+    assert interaction_budget.limit == artifact_budget.limit == 262
+    assert descriptor_budget.used == 1
+    assert interaction_budget.used == 1
+    assert artifact_budget.used == 0
     assert budget.used == 2
     assert any(path.startswith("memory/v1/ledger/v3/payload-chunk-locations/sha256/") for path in port.blob_reads)
     assert any(path.startswith("memory/v1/interactions/chunks/") for path in port.blob_reads)
