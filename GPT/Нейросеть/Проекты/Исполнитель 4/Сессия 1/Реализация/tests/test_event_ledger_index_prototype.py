@@ -5355,3 +5355,51 @@ def test_streaming_event_audit_rejects_catalogue_object_cursor_without_next_batc
     ]
     assert len(hydrated_objects) == 3
 
+
+def test_network_catalogue_object_inventory_rejects_path_only_adapter_before_reads() -> None:
+    port, _root = make_empty_atomic_ledger_port()
+    seed_candidate_v2_catalogue(
+        port,
+        {
+            "knowledge_records": [
+                synthetic_catalogue_object("knowledge_records", number)
+                for number in range(1, 3)
+            ],
+        },
+    )
+    iterator_calls: list[str] = []
+
+    def budgeted_read_must_not_start(
+        commit_sha: str,
+        path: str,
+        *,
+        tree_get_budget: GitTreeRequestBudget,
+    ) -> bytes | None:
+        raise AssertionError("network catalogue preflight must fail before exact reads")
+
+    def iter_paths(commit_sha: str, prefix: str):
+        iterator_calls.append(prefix)
+        raise AssertionError("network catalogue preflight must fail before path iteration")
+        yield  # pragma: no cover
+
+    port.network_backed = True
+    port.read_file_streaming_with_budget = budgeted_read_must_not_start
+    port.iter_paths = iter_paths
+    # Exclude fixture construction from the measured audit operation.
+    port.read_calls.clear()
+    port.path_scan_calls.clear()
+
+    with pytest.raises(
+        EventLedgerStreamAuditError,
+        match="network-backed catalogue object scan requires iter_file_entries",
+    ):
+        audit_event_ledger_stream(
+            port,
+            port.head,
+            scan_catalogue_objects=True,
+        )
+
+    assert port.read_calls == []
+    assert port.path_scan_calls == []
+    assert iterator_calls == []
+
