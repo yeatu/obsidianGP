@@ -2380,3 +2380,152 @@ def test_streaming_audit_rejects_computation_artifact_outside_approved_source_bi
         match="computation artifact source binding is outside the approved main",
     ):
         audit_event_ledger_stream(port, port.head, page_size=1)
+
+
+def test_streaming_event_audit_resumes_bounded_pages_and_only_finalizes_complete_snapshot() -> None:
+    port, _root = make_empty_atomic_ledger_port()
+    for number in range(1, 6):
+        append_synthetic_event(port, number)
+
+    full = audit_event_ledger_stream(
+        port,
+        port.head,
+        page_size=2,
+        scan_orphan_event_records=True,
+    )
+    first = audit_event_ledger_stream(
+        port,
+        port.head,
+        page_size=2,
+        scan_orphan_event_records=True,
+        max_pages=1,
+    )
+    assert first.complete is False
+    assert first.verified_event_count == 2
+    assert first.event_count == 5
+    assert first.page_count == 1
+    assert first.next_cursor is not None
+    assert first.event_record_file_count is None
+    assert first.orphan_event_record_count is None
+
+    second = audit_event_ledger_stream(
+        port,
+        port.head,
+        page_size=2,
+        scan_orphan_event_records=True,
+        resume_cursor=first.next_cursor,
+        max_pages=1,
+    )
+    assert second.complete is False
+    assert second.verified_event_count == 4
+    assert second.page_count == 2
+    assert second.next_cursor is not None
+
+    final = audit_event_ledger_stream(
+        port,
+        port.head,
+        page_size=2,
+        scan_orphan_event_records=True,
+        resume_cursor=second.next_cursor,
+        max_pages=1,
+    )
+    assert final.complete is True
+    assert final.verified_event_count == 5
+    assert final.event_count == 5
+    assert final.page_count == full.page_count == 3
+    assert final.last_event_sha256 == full.last_event_sha256
+    assert final.event_record_file_count == full.event_record_file_count == 5
+    assert final.orphan_event_record_count == full.orphan_event_record_count == 0
+    assert final.next_cursor is None
+
+
+def test_streaming_event_audit_restores_taxonomy_timeline_when_resuming() -> None:
+    port = make_valid_candidate_taxonomy_history()
+    full = audit_event_ledger_stream(
+        port,
+        port.head,
+        page_size=1,
+        scan_orphan_event_records=True,
+        scan_orphan_taxonomy_snapshots=True,
+    )
+    first = audit_event_ledger_stream(
+        port,
+        port.head,
+        page_size=1,
+        scan_orphan_event_records=True,
+        scan_orphan_taxonomy_snapshots=True,
+        max_pages=1,
+    )
+    assert first.complete is False
+    assert first.verified_event_count == 1
+    assert first.taxonomy_snapshots_verified == 2
+    assert first.next_cursor is not None
+
+    resumed = audit_event_ledger_stream(
+        port,
+        port.head,
+        page_size=1,
+        scan_orphan_event_records=True,
+        scan_orphan_taxonomy_snapshots=True,
+        resume_cursor=first.next_cursor,
+    )
+    assert resumed.complete is True
+    assert resumed.verified_event_count == full.event_count == 2
+    assert resumed.taxonomy_snapshots_verified == full.taxonomy_snapshots_verified == 3
+    assert resumed.taxonomy_snapshot_file_count == full.taxonomy_snapshot_file_count == 3
+    assert resumed.orphan_taxonomy_snapshot_count == full.orphan_taxonomy_snapshot_count == 0
+    assert resumed.event_record_file_count == full.event_record_file_count == 2
+
+
+def test_streaming_event_audit_resume_cursor_rejects_tampering_option_changes_and_other_commits() -> None:
+    port, _root = make_empty_atomic_ledger_port()
+    for number in range(1, 4):
+        append_synthetic_event(port, number)
+    exact_head = port.head
+    partial = audit_event_ledger_stream(
+        port,
+        exact_head,
+        page_size=1,
+        max_pages=1,
+    )
+    assert partial.next_cursor is not None
+
+    tampered = partial.next_cursor[:-1] + (
+        "A" if partial.next_cursor[-1] != "A" else "B"
+    )
+    with pytest.raises(EventLedgerStreamAuditError, match="cursor"):
+        audit_event_ledger_stream(
+            port,
+            exact_head,
+            page_size=1,
+            resume_cursor=tampered,
+        )
+
+    with pytest.raises(EventLedgerStreamAuditError, match="not bound"):
+        audit_event_ledger_stream(
+            port,
+            exact_head,
+            page_size=1,
+            scan_orphan_event_records=True,
+            resume_cursor=partial.next_cursor,
+        )
+
+    next_commit = port.commit_files(
+        {"memory/v1/test-resume-unrelated.json": b"synthetic"},
+        expected_head=exact_head,
+        message="Synthetic unrelated commit for resume binding test",
+        branch=MEMORY_BRANCH,
+    )
+    with pytest.raises(EventLedgerStreamAuditError, match="not bound"):
+        audit_event_ledger_stream(
+            port,
+            next_commit,
+            page_size=1,
+            resume_cursor=partial.next_cursor,
+        )
+
+
+def test_streaming_event_audit_rejects_invalid_max_pages() -> None:
+    port, _root = make_empty_atomic_ledger_port()
+    with pytest.raises(EventLedgerStreamAuditError, match="max_pages"):
+        audit_event_ledger_stream(port, port.head, max_pages=0)
