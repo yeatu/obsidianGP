@@ -368,8 +368,8 @@ def test_chunk_inventory_and_descriptor_path_reads_share_one_tree_get_budget(
         for method, route, _query in fake.calls
         if method == "GET" and "/git/trees/" in route
     ]
-    assert budget.used == budget.limit == 15
-    assert len(tree_gets) == 15
+    assert budget.used == budget.limit == 14
+    assert len(tree_gets) == 14
 
 
 def test_fixture_git_blob_sha_uses_git_object_header_nul() -> None:
