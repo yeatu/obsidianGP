@@ -2164,7 +2164,7 @@ def test_streaming_audit_rejects_orphan_facet_assignment_reference_files() -> No
 
 def test_streaming_audit_accepts_computation_artifact_with_approved_source_binding() -> None:
     port, _root = make_empty_atomic_ledger_port()
-    artifact, chunk_path, chunk_bytes = artifact_chunk_record(41)
+    artifact, chunk_path, chunk_bytes = artifact_chunk_record(1)
     artifact["source_binding"] = {
         "repository": "yeatu/obsidianGP",
         "branch": "main",
@@ -2219,7 +2219,7 @@ def test_streaming_audit_rejects_computation_artifact_outside_approved_source_bi
     source_binding: dict[str, str],
 ) -> None:
     port, _root = make_empty_atomic_ledger_port()
-    artifact, chunk_path, chunk_bytes = artifact_chunk_record(42)
+    artifact, chunk_path, chunk_bytes = artifact_chunk_record(1)
     artifact["source_binding"] = source_binding
     append_synthetic_payload_event(
         port,
