@@ -29,9 +29,9 @@ MAX_PENDING_TREE_NODES = 8_192
 # A canonical payload namespace has four ancestor trees, the chunks tree,
 # the sha256 directory and at most 256 two-hex shard trees.
 MAX_PAYLOAD_CHUNK_NAMESPACE_TREE_GETS = 262
-# Descriptor objects use one separate sharded namespace walk, or repeated
-# exact-path reads when resolving individual v3 locations.
-MAX_PAYLOAD_LOCATION_DESCRIPTOR_TREE_GETS = 262
+# One shared exact-path + physical-inventory budget for v3 payload descriptor,
+# manifest-part and chunk-directory walks within a single audit invocation.
+MAX_V3_PAYLOAD_PATH_TREE_GETS = 262
 MAX_CACHEABLE_DIRECT_TREE_RESPONSE_BYTES = 512 * 1024
 MAX_CACHED_TREE_ENTRY_BYTES = 4 * 1024 * 1024
 _MAX_GET_ATTEMPTS = 3
@@ -372,6 +372,8 @@ class GitHubGitDataPort:
         self,
         commit_sha: str,
         prefix: str = MEMORY_ROOT,
+        *,
+        tree_get_budget: _TreeGetBudget | None = None,
     ) -> Iterator[GitBlobEntry]:
         """Yield path and immutable blob identity below a safe exact-commit prefix.
 
@@ -400,14 +402,13 @@ class GitHubGitDataPort:
             and prefix_parts[2] in {"interactions", "artifacts"}
             and prefix_parts[3] == "chunks"
         )
-        tree_get_budget = (
-            _TreeGetBudget(
+        if tree_get_budget is not None and not isinstance(tree_get_budget, _TreeGetBudget):
+            raise TypeError("tree_get_budget must be a GitDataPort tree request budget")
+        if tree_get_budget is None and is_payload_chunk_namespace:
+            tree_get_budget = _TreeGetBudget(
                 MAX_PAYLOAD_CHUNK_NAMESPACE_TREE_GETS,
                 purpose="payload chunk namespace inventory",
             )
-            if is_payload_chunk_namespace
-            else None
-        )
 
         def read_tree(tree_sha: str) -> list[dict[str, Any]]:
             return self._tree_entries(
@@ -475,6 +476,26 @@ class GitHubGitDataPort:
                 )
 
             pending.extend(reversed(child_trees))
+
+    def iter_file_entries_with_budget(
+        self,
+        commit_sha: str,
+        prefix: str = MEMORY_ROOT,
+        *,
+        tree_get_budget: _TreeGetBudget,
+    ) -> Iterator[GitBlobEntry]:
+        """Walk an exact prefix using a caller-owned shared Tree GET budget.
+
+        Auditors use one object across multiple payload prefixes and exact-path
+        descriptor reads, so the ceiling applies to the combined request set.
+        """
+        if not isinstance(tree_get_budget, _TreeGetBudget):
+            raise TypeError("tree_get_budget must be a GitDataPort tree request budget")
+        return self.iter_file_entries(
+            commit_sha,
+            prefix,
+            tree_get_budget=tree_get_budget,
+        )
 
     def iter_paths(self, commit_sha: str, prefix: str = MEMORY_ROOT) -> Iterator[str]:
         """Yield regular-file paths below an exact commit without a global path index."""
