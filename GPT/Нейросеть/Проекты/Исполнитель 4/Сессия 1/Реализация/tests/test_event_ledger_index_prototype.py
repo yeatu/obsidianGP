@@ -1217,6 +1217,9 @@ def append_synthetic_payload_event(
         # The payload's logical artifact ID is independent of its event sequence.
         # Bind the event target to the actual immutable record, not the sequence.
         event_value["target"]["target_id"] = payload_record.get("artifact_id")
+    elif record_kind == "interaction_record":
+        # Interaction IDs are logical record identities, not event sequence IDs.
+        event_value["target"]["target_id"] = payload_record.get("interaction_id")
     event_bytes = canonical_json_bytes(event_value)
     plan = prepare_event_ledger_commit(
         pair,
@@ -3893,6 +3896,7 @@ def test_streaming_audit_uses_exact_commit_blob_entries_for_chunk_inventory() ->
         message="Synthetic immutable payload inventory snapshot with orphan chunk",
     )
     port.network_backed = True
+    port.network_backed = True
     port.read_calls.clear()
     port.path_scan_calls.clear()
     port.blob_entry_scans.clear()
@@ -4227,7 +4231,7 @@ def test_phase_inventory_profile_preflights_full_event_replay_before_page_reads(
 
     with pytest.raises(
         EventLedgerStreamAuditError,
-        match="phase-aware audit profile is not replay-feasible.*max_event_pages_per_invocation",
+        match="audit work budget is smaller than the total EventLedger page count",
     ):
         audit_event_ledger_stream(
             port,
