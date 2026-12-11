@@ -194,29 +194,30 @@ A partial invocation returns only progress metadata and a continuation cursor. I
 
 ## Implementation status (2026-12-11, current-main snapshot)
 
-Main at the time of this refresh: `f02f6629fa67d986f9501d74b768b2e015785789`.
+Main: `f02f6629fa67d986f9501d74b768b2e015785789`.
 
 ### Merged foundations
 
-- **#746:** event-only Mode A continuation through `audit_event_ledger_stream(resume_cursor=...)`. A resumed call replays the exact event prefix from sequence zero; the cursor is not authority to skip validation.
-- **#833:** merged v3 descriptor-aware payload inventory and public Auditor integration (`4acbd13cfbe78fdc906ce9704110ec423cff57ed`). It adds disk-backed descriptor/chunk reconciliation and one invocation-wide 4,096 Git Tree GET budget, including 263 descriptor-directory and 262-per-interaction/artifact child ceilings. Exact pre-merge head `984313788c3cd45e0da5377498fe790cf06ed0e0` passed Foundation (759 tests) and Synthetic Producer Integration.
-- **#867:** merged synthetic resource-envelope regression for v3 inventory allocation scaling. It measures the isolated inventory helper, not the complete public Auditor's total process/network allocation.
-- **#870:** merged canonical event/phase cursor contract and feasibility checks. It binds the full snapshot/profile and defines replay-only phase positions; this contract layer is distinct from runtime continuation of every inventory phase.
-- **#874:** merged phase-aware continuation for taxonomy-snapshot and assignment-reference inventories at `f02f6629fa67d986f9501d74b768b2e015785789`. Exact pre-merge head `ed9b404901bb97e36b6acf56f40e0d5e704730ae` passed Foundation (827 tests, run `48869191982`) and Synthetic Producer Integration (2 tests, run `48869191898`). It also brings exact-commit Tree budget enforcement to event-record, taxonomy and assignment terminal walks, with network-backed path-only adapters rejected before bootstrap reads.
-- The read-only `audit-historical-index` CLI command and v2/v3 historical B+ reachability audit are present in current main. The CLI requires an explicit exact commit SHA; it does not authorize inspection of an authoritative memory commit.
+- **#746:** event-only Mode A continuation through `audit_event_ledger_stream(resume_cursor=...)`. Resumes replay the exact event prefix from sequence zero; a cursor never authorizes skipping validation.
+- **#833:** merged v3 descriptor-aware payload inventory and public Auditor integration. It adds disk-backed descriptor/chunk reconciliation and an invocation-wide 4,096 Git Tree GET budget, including 263 descriptor-directory and 262-per-interaction/artifact child ceilings.
+- **#867:** merged synthetic resource-envelope regression for the isolated v3 inventory helper. It measures the helper's Python allocation behavior, not the complete public Auditor's process RSS.
+- **#870:** merged canonical event/phase cursor contract and replay-feasibility checks. It binds the exact snapshot/profile and defines replay-only phase positions.
+- **#874:** merged phase-aware continuation for taxonomy-snapshot and assignment-reference inventories. Exact pre-merge head `ed9b404901bb97e36b6acf56f40e0d5e704730ae` passed Foundation (827 tests, run `48869191982`) and Synthetic Producer Integration (2 tests, run `48869191898`). It also enforces shared Tree budgets and immutable blob-entry reads for network-backed terminal directory scans.
+- The read-only `audit-historical-index` CLI and historical B+ reachability auditor are in current main. The current follow-up #887 adds an invocation-wide budget to that audit; it does not change its retained-root semantics.
 
-### Phase-aware runtime work currently under review
+### Phase-aware runtime work under review
 
-- **#885, payload chunk inventory:** Draft on current main. Exact head `9ee7b813bb5fe601a1110b9a5a12a96329c007c0`; Foundation passed (836 tests, run `48870321095`) and Synthetic Producer Integration passed (2 tests, run `48870320994`). It adds replay-only continuation for the v2/v3 payload inventory while rebuilding the temporary reconciliation state and revalidating the saved prefix on every invocation. Network-backed scans require paired immutable blob-entry reads and share the invocation Tree GET budget.
-- **#883, catalogue-object inventory:** Draft on current main. Exact head `a2753426dd709be9da1815a0b2a02875c93a3d66`; Synthetic Producer Integration passed (`48870604895`), Foundation is still running (`48870605035`). It adds metadata-only lookahead, deferred blob hydration, exact-prefix replay and full-next-batch reservation, and passes the invocation budget through catalogue/root reads, lazy B+ nodes and the object-directory scan.
-- **#882:** closed unmerged as a duplicate of #885. The older #879 payload branch was also closed unmerged after the implementation was consolidated and restacked.
-- **#880:** remains an older catalogue-object stack on the #874 branch. #883 is the selected current-main restack; exact-head validation for #883 is the relevant acceptance evidence.
+- **#885, payload chunk inventory:** Draft on current main `f02f6629fa67d986f9501d74b768b2e015785789`. Exact head `1ee80a7984f022363211a58339022baff5a28392`; Foundation **838 passed** (run `48871348540`) and Synthetic Producer Integration **2 passed** (run `48871348577`). It adds V2/V3 replay-only continuation, rebuilds the temporary V3 SQLite reconciliation map on every invocation, revalidates the complete saved prefix, and charges network-backed directory walks to the invocation-owned Tree budget.
+- **#883, catalogue-object inventory:** Draft on current main. Exact head `a2753426dd709be9da1815a0b2a02875c93a3d66`; Foundation **838 passed** (run `48870605035`) and Synthetic Producer Integration **2 passed** (run `48870604895`). It adds metadata-only lookahead, deferred blob hydration, full-next-batch reservation and a shared Tree GET budget across catalogue roots, B+ node reads and the object-directory walk.
+- **#890, catalogue-object resource envelope:** Draft test-only stack on #883 at exact parent `a2753426dd709be9da1815a0b2a02875c93a3d66`. It compares a 512-object and 4,096-object synthetic audit and limits its claim to Python allocations measured with `tracemalloc`, not SQLite native cache or process RSS. Producer Integration passed (run `48871888349`); Foundation is running (run `48871888585`).
+- **#887, historical reachability Tree GET budget:** Draft on current main, exact head `89d670ad3f51769b32b404fd6e99fa29f9dc3254`. Producer Integration passed (run `48871884496`); Foundation is running (run `48871884432`). It shares one 4,096-attempt budget across current-root anchors, retained root directories and historical node directories; network-backed path-only adapters fail before reads.
+- **Superseded duplicates:** #877/#878, #880, #886 and #888 are closed unmerged. #879 and #882 were also closed after consolidation/restacking. The active review targets are #883, #885, #887 and #890.
 
 ### Actual runtime boundary
 
-Current main supports event-page continuation and terminal inventory continuation for `orphan_event_records`, `orphan_taxonomy_snapshots` and `orphan_assignment_references`. Phase-complete continuation for `orphan_payload_chunks` and `catalogue_objects` remains under review in #885 and #883; neither Draft candidate is yet merged.
+Current main supports event-page continuation and terminal inventory continuation for `orphan_event_records`, `orphan_taxonomy_snapshots` and `orphan_assignment_references`. Payload-chunk continuation is implemented in Draft #885; catalogue-object continuation is implemented in Draft #883. Neither is merged. Historical reachability resource budgeting is under review in #887.
 
-Mode A remains replay-only: every resume must revalidate the complete prerequisite event history and the saved prefix of the selected phase at the same immutable commit. A cursor position is a replay target, not proof that work was completed. Large prefixes may exhaust a fixed per-invocation work budget and fail to make forward progress; this is an explicit trade-off, not permission to skip checks.
+Mode A remains replay-only: every resume revalidates the complete prerequisite EventLedger history and the saved prefix of the selected phase at the same immutable commit. A cursor position is a replay target, not proof that work was completed. Large prefixes may exhaust a fixed per-invocation work budget and fail to make forward progress; this is an explicit trade-off, not permission to skip checks.
 
 Mode B remains unimplemented and requires a separate owner-approved trust anchor, key lifecycle, revocation and recovery model. No secret or checkpoint service is introduced by this design.
 
