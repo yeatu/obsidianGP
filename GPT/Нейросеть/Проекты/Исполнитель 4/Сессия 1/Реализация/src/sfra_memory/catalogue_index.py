@@ -592,6 +592,7 @@ class PersistentBPlusTree:
     ) -> "PersistentBPlusTree":
         """Build a balanced tree from strictly increasing keys in linear time."""
         tree = cls(kind, leaf_capacity=leaf_capacity, fanout=fanout)
+        initial_root_sha = tree.root.sha256
         leaves: list[NodeRef] = []
         chunk: list[tuple[int | str, str]] = []
         previous: int | str | None = None
@@ -640,6 +641,13 @@ class PersistentBPlusTree:
                 offset += group_size
             level = next_level
         tree.root = level[0]
+        # The constructor creates an empty placeholder root. For a non-empty
+        # bulk load the real root replaces it; do not retain or persist that
+        # now-unreachable blob as a created index node.
+        if tree.root.sha256 != initial_root_sha:
+            tree.nodes.pop(initial_root_sha, None)
+            tree.refs.pop(initial_root_sha, None)
+            tree.created_nodes.pop(initial_root_sha, None)
         return tree
 
     @property
