@@ -4084,11 +4084,11 @@ def test_phase_inventory_profile_preflights_full_event_replay_before_page_reads(
     assert port.path_scan_calls == []
 
 
-def test_phase_inventory_cursor_is_restricted_to_its_current_runtime_slice() -> None:
+def test_phase_inventory_cursor_requires_a_selected_terminal_phase() -> None:
     port, _root = make_empty_atomic_ledger_port()
     with pytest.raises(
         EventLedgerStreamAuditError,
-        match="currently supports only the orphan_event_records terminal phase",
+        match="currently supports exactly one terminal phase",
     ):
         audit_event_ledger_stream(
             port,
