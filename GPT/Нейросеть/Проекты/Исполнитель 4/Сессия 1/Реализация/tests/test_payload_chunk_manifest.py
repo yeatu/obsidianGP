@@ -546,3 +546,32 @@ def test_manifest_verifier_reuses_validated_parts_without_round_trip_parse(monke
     assert result.verified_parts == 2
     assert result.byte_size == raw["byte_size"]
     assert result.sha256 == raw["sha256"]
+
+def test_manifest_verifier_rejects_forged_v2_unsupported_chunk_scheme() -> None:
+    raw, _content_by_path = _payload_manifest_with_bytes([
+        ("artifacts", SHA256_PREFIX_2_V1, b"valid v2 chunk"),
+    ])
+    parsed = parse_payload_chunk_manifest(raw, namespace="artifacts")
+    original = parsed.parts[0]
+    forged_part = PayloadChunkManifestPart(
+        path=original.path,
+        sha256=original.sha256,
+        byte_size=original.byte_size,
+        path_scheme="unknown-scheme",
+    )
+    forged = type(parsed)(
+        version=2,
+        namespace=parsed.namespace,
+        media_type=parsed.media_type,
+        sha256=parsed.sha256,
+        byte_size=parsed.byte_size,
+        parts=(forged_part,),
+    )
+
+    with pytest.raises(PayloadChunkManifestError, match="scheme is unsupported"):
+        verify_payload_chunk_manifest(
+            forged,
+            read_part=lambda _part: pytest.fail(
+                "unsupported public dataclass path scheme must fail before reading bytes"
+            ),
+        )
