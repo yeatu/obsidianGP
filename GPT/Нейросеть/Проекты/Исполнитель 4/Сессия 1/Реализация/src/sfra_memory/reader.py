@@ -12,6 +12,11 @@ from typing import Any
 from jsonschema import Draft202012Validator, FormatChecker, SchemaError, ValidationError
 
 from .canonical import canonical_json_bytes, content_digest, logical_record_id
+from .payload_chunk_manifest import (
+    PayloadChunkManifestError,
+    parse_payload_chunk_manifest,
+    verify_payload_chunk_manifest,
+)
 from .catalogue_index import (
     CatalogueIndexError,
     MAX_PAGE_ENTRIES,
@@ -100,6 +105,61 @@ class MemoryReader:
         if callable(streaming_reader):
             return streaming_reader(commit_sha, path)
         return self.port.read_file(commit_sha, path)
+
+    def _read_payload_manifest_bytes(
+        self,
+        head: str,
+        manifest: Mapping[str, Any],
+        *,
+        namespace: str,
+        expected_media_type: str | None = None,
+    ) -> bytes:
+        """Validate and hydrate a v1/v2 payload manifest from one exact commit.
+
+        V1 remains flat-path-only. V2 accepts only explicitly declared canonical
+        flat or SHA-256-prefix paths. The verifier reads each part through the
+        exact-commit callback and checks both part and aggregate identities.
+        The caller receives joined bytes only after the complete manifest passes.
+        """
+        chunks: list[bytes] = []
+        try:
+            parsed = parse_payload_chunk_manifest(
+                manifest,
+                namespace=namespace,
+                expected_media_type=expected_media_type,
+            )
+
+            def read_part(part: Any) -> bytes | None:
+                raw = self._read_exact_file(head, part.path)
+                if isinstance(raw, bytes):
+                    chunks.append(raw)
+                return raw
+
+            verification = verify_payload_chunk_manifest(
+                parsed,
+                read_part=read_part,
+            )
+        except PayloadChunkManifestError:
+            raise MemoryReadError(
+                f"{namespace} payload manifest or chunk integrity verification failed"
+            ) from None
+
+        if (
+            len(chunks) != verification.verified_parts
+            or sum(len(chunk) for chunk in chunks) != verification.byte_size
+        ):
+            raise MemoryReadError(
+                f"{namespace} payload manifest hydration is incomplete"
+            )
+        combined = b"".join(chunks)
+        if (
+            len(combined) != verification.byte_size
+            or content_digest(combined) != verification.sha256
+        ):
+            raise MemoryReadError(
+                f"{namespace} complete payload integrity verification failed"
+            )
+        return combined
 
     def _snapshot(
         self,
@@ -1156,42 +1216,12 @@ class MemoryReader:
             return entries
         if not isinstance(manifest, Mapping):
             raise MemoryReadError("interaction transcript manifest is invalid")
-        if manifest.get("media_type") != "application/vnd.sfra.interaction-entries+json":
-            raise MemoryReadError("interaction transcript media type is unsupported")
-        parts = manifest.get("parts")
-        total_size = manifest.get("byte_size")
-        total_sha = manifest.get("sha256")
-        if (
-            not isinstance(parts, list)
-            or not parts
-            or type(total_size) is not int
-            or not 1 <= total_size <= 20 * 1024 * 1024
-            or not isinstance(total_sha, str)
-            or not _SHA256_RE.fullmatch(total_sha)
-        ):
-            raise MemoryReadError("interaction transcript manifest bounds or digest are invalid")
-        prefix = f"{MEMORY_ROOT}interactions/chunks/"
-        chunks: list[bytes] = []
-        for part in parts:
-            if not isinstance(part, Mapping):
-                raise MemoryReadError("interaction transcript chunk descriptor is invalid")
-            digest = part.get("sha256")
-            path = part.get("path")
-            byte_size = part.get("byte_size")
-            if not isinstance(digest, str) or not _SHA256_RE.fullmatch(digest):
-                raise MemoryReadError("interaction transcript chunk digest is invalid")
-            expected_path = f"{prefix}{digest.split(':', 1)[1]}.bin"
-            if not isinstance(path, str) or path != expected_path:
-                raise MemoryReadError("interaction transcript path does not match its digest")
-            if type(byte_size) is not int or not 1 <= byte_size <= MAX_BLOB_BYTES:
-                raise MemoryReadError("interaction transcript chunk size is invalid")
-            chunk = self._read_exact_file(head, path)
-            if chunk is None or len(chunk) != byte_size or content_digest(chunk) != digest:
-                raise MemoryReadError("interaction transcript chunk integrity verification failed")
-            chunks.append(chunk)
-        combined = b"".join(chunks)
-        if len(combined) != total_size or content_digest(combined) != total_sha:
-            raise MemoryReadError("complete interaction transcript integrity verification failed")
+        combined = self._read_payload_manifest_bytes(
+            head,
+            manifest,
+            namespace="interactions",
+            expected_media_type="application/vnd.sfra.interaction-entries+json",
+        )
         try:
             decoded = json.loads(combined.decode("utf-8", errors="strict"))
         except (UnicodeDecodeError, json.JSONDecodeError):
@@ -1745,33 +1775,8 @@ class MemoryReader:
         payload = artifact.get("payload")
         if not isinstance(payload, Mapping):
             raise MemoryReadError("artifact payload manifest is invalid")
-        parts = payload.get("parts")
-        total_size = payload.get("byte_size")
-        if not isinstance(parts, list) or not parts:
-            raise MemoryReadError("artifact has no payload parts")
-        if type(total_size) is not int or not 1 <= total_size <= 20 * 1024 * 1024:
-            raise MemoryReadError("artifact total byte size is outside the configured limit")
-
-        chunks: list[bytes] = []
-        for part in parts:
-            if not isinstance(part, Mapping):
-                raise MemoryReadError("artifact part descriptor is invalid")
-            path = part.get("path")
-            digest = part.get("sha256")
-            byte_size = part.get("byte_size")
-            prefix = f"{MEMORY_ROOT}artifacts/chunks/"
-            if not isinstance(digest, str) or not _SHA256_RE.fullmatch(digest):
-                raise MemoryReadError("artifact part digest identity is invalid")
-            expected_path = f"{prefix}{digest.split(':', 1)[1]}.bin"
-            if not isinstance(path, str) or path != expected_path:
-                raise MemoryReadError("artifact part path does not match its digest identity")
-            if type(byte_size) is not int or not 1 <= byte_size <= MAX_BLOB_BYTES:
-                raise MemoryReadError("artifact part byte size is invalid")
-            chunk = self._read_exact_file(head, path)
-            if chunk is None or len(chunk) != byte_size or content_digest(chunk) != digest:
-                raise MemoryReadError("artifact chunk integrity verification failed")
-            chunks.append(chunk)
-        combined = b"".join(chunks)
-        if len(combined) != payload.get("byte_size") or content_digest(combined) != payload.get("sha256"):
-            raise MemoryReadError("complete artifact payload integrity verification failed")
-        return combined
+        return self._read_payload_manifest_bytes(
+            head,
+            payload,
+            namespace="artifacts",
+        )
