@@ -6127,3 +6127,44 @@ def test_chunked_interaction_transcript_parser_decodes_each_entry_only_once() ->
     assert decoder.calls == 1
     assert decoder.input_characters == len(object_bytes)
     assert verifier._buffer == bytearray()
+
+def test_event_ledger_ordered_index_bulk_loads_one_million_synthetic_references() -> None:
+    """Exercise million-entry sequence coverage without a million Git blobs."""
+    event_count = 1_000_000
+    index = PersistentBPlusTree.bulk_load(
+        "ordered",
+        ((sequence, event_sha(sequence)) for sequence in range(event_count)),
+        leaf_capacity=1_024,
+        fanout=128,
+    )
+
+    root = index.validate()
+    assert root == index.root
+    assert root.count == event_count
+    assert (root.minimum, root.maximum) == (0, event_count - 1)
+    # 977 leaves -> 8 bounded internal groups -> one root.
+    assert index.height == 2
+    assert index.nodes
+    assert all(len(raw) <= MAX_BLOB_BYTES for raw in index.nodes.values())
+
+    # Exercise both a leaf boundary and the final page through the same
+    # bounded page reader used by EventLedger continuation.
+    assert index.page(0, 1) == [(0, event_sha(0))]
+    assert index.page(1_023, 3) == [
+        (1_023, event_sha(1_023)),
+        (1_024, event_sha(1_024)),
+        (1_025, event_sha(1_025)),
+    ]
+    assert index.page(event_count - 10, 10) == [
+        (sequence, event_sha(sequence))
+        for sequence in range(event_count - 10, event_count)
+    ]
+
+    scanned = 0
+    for sequence, digest_value in index.iter_items():
+        assert sequence == scanned
+        assert digest_value.startswith("sha256:")
+        if sequence in {0, 500_000, event_count - 1}:
+            assert digest_value == event_sha(sequence)
+        scanned += 1
+    assert scanned == event_count
