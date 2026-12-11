@@ -411,3 +411,30 @@ def test_v2_entity_registry_paginates_facet_assignment_catalogue_beyond_one_page
     assert len(assignment_node_reads) >= 3
     assert all(commit_sha == COMMIT for commit_sha, _path in port.calls)
     assert not hasattr(port, "list_paths")
+
+
+def test_v2_entity_registry_returns_relation_facet_assignments_on_relation_edges():
+    ada = _entity_record("fixture/person/relation-facets-ada", "Synthetic Ada")
+    bob = _entity_record("fixture/person/relation-facets-bob", "Synthetic Bob")
+    ada_id = ada["body"]["entity"]["entity_id"]
+    bob_id = bob["body"]["entity"]["entity_id"]
+    relation = _relation_record("member_of", ada_id, bob_id)
+    relation_id = relation["body"]["relation"]["relation_id"]
+    assignment = _assignment(
+        relation_id,
+        target_type="relation",
+        facet_id="relation.kind",
+        value="membership",
+    )
+    port = _registry_port([ada, bob, relation], [assignment])
+
+    result = MemoryReader(port).list_entity_relations(
+        ada_id,
+        direction="outgoing",
+        commit_sha=COMMIT,
+    )
+
+    assert result["match_count"] == 1
+    edge = result["relations"][0]
+    assert edge["relation_id"] == relation_id
+    assert edge["facet_assignments"] == [assignment]
