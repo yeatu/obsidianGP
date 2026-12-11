@@ -701,7 +701,9 @@ def test_public_v3_audit_charges_head_and_root_bootstrap_reads_to_one_shared_bud
 
     assert walk_budgets[descriptor_prefix].parent is descriptor_budget
     assert walk_budgets[descriptor_prefix].limit == 263
-    assert descriptor_budget.used == walk_budgets[descriptor_prefix].used
+    assert descriptor_budget.used == (
+        len(descriptor_exact_reads) + walk_budgets[descriptor_prefix].used
+    )
     assert walk_budgets[interaction_prefix].parent is interaction_budget
     assert walk_budgets[interaction_prefix].limit == 262
     assert walk_budgets[artifact_prefix].parent is artifact_budget
