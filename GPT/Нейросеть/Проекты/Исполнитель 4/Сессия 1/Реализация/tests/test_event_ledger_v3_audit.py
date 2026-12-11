@@ -265,3 +265,67 @@ def test_payload_index_cache_can_be_cleared_between_bounded_audit_pages() -> Non
 
     assert payload_index._payload_chunks.nodes == {}
     assert payload_index._payload_chunks.refs == {}
+
+def test_auditor_verifies_v3_artifact_namespace_and_payload_bytes() -> None:
+    payload = b"synthetic computation artifact payload for the v3 Auditor"
+    chunks = (payload[:19], payload[19:])
+    port = ExactCommitPort()
+    parts = []
+    refs = []
+    descriptor_bytes = {}
+    for chunk, scheme in zip(chunks, (FLAT_SHA256_V1, SHA256_PREFIX_2_V1), strict=True):
+        digest = content_digest(chunk)
+        path = payload_chunk_path("artifacts", digest, scheme)
+        parts.append(
+            PayloadChunkManifestPart(
+                path=path,
+                sha256=digest,
+                byte_size=len(chunk),
+                path_scheme=scheme,
+            )
+        )
+        port.files[path] = chunk
+        descriptor = build_payload_chunk_location_object("artifacts", digest, scheme)
+        descriptor_bytes[descriptor.path] = descriptor.raw
+        refs.append(
+            PayloadChunkLocationRef(
+                namespace="artifacts",
+                chunk_sha256=digest,
+                location_descriptor_sha256=descriptor.sha256,
+            )
+        )
+
+    manifest = build_payload_chunk_manifest_v2(
+        namespace="artifacts",
+        media_type="application/octet-stream",
+        sha256=content_digest(payload),
+        byte_size=len(payload),
+        parts=parts,
+    )
+    writer = EventLedgerV3IndexWriter.empty_for_commit(port, COMMIT)
+    writer.append_event(
+        "auditor-v3-artifact-seed",
+        content_digest(b"auditor v3 artifact seed event"),
+        chunk_locations=refs,
+    )
+    root_bytes = writer.root_descriptor()
+    port.files.update(writer.pending_updates())
+    port.files.update(descriptor_bytes)
+    root_path = event_ledger_root_path(content_digest(root_bytes))
+    port.files[root_path] = root_bytes
+
+    pair, payload_index = _open_event_ledger_audit_indexes(port, COMMIT, root_bytes)
+    verified = _verify_event_payload_chunks(
+        {"payload": manifest},
+        record_kind="computation_artifact",
+        commit_sha=COMMIT,
+        read_file=port.read_file_streaming,
+        payload_index=payload_index,
+    )
+
+    assert pair.event_count == 1
+    assert payload_index.schema_version == 3
+    assert verified == len(parts)
+    assert b"".join(port.files[part.path] for part in parts) == payload
+    assert all((COMMIT, part.path) in port.calls for part in parts)
+
