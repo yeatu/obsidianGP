@@ -1713,13 +1713,13 @@ def audit_event_ledger_stream(
     inventory_read_blob_entry = getattr(port, "read_blob_entry", None)
     has_inventory_entries = callable(inventory_iter_file_entries)
     has_inventory_blob_reader = callable(inventory_read_blob_entry)
-    if has_inventory_entries != has_inventory_blob_reader:
-        raise EventLedgerStreamAuditError(
-            "payload inventory exact-commit blob capability must expose "
-            "iter_file_entries() and read_blob_entry() together"
-        )
     inventory_blob_entries = has_inventory_entries and has_inventory_blob_reader
     if scan_orphan_payload_chunks:
+        if has_inventory_entries != has_inventory_blob_reader:
+            raise EventLedgerStreamAuditError(
+                "payload inventory exact-commit blob capability must expose "
+                "iter_file_entries() and read_blob_entry() together"
+            )
         if not inventory_blob_entries and not callable(inventory_iter_paths):
             raise EventLedgerStreamAuditError(
                 "payload inventory requires paired exact-commit blob-entry capability "
@@ -1757,7 +1757,6 @@ def audit_event_ledger_stream(
                         "v3 descriptor-reference count exceeds the shared audit inventory item budget"
                     )
                 for map_key, descriptor_sha in payload_index.iter_location_references():
-                    consume_inventory_item("payload location references")
                     if (
                         not isinstance(map_key, str)
                         or not SHA256_REF_RE.fullmatch(map_key)
