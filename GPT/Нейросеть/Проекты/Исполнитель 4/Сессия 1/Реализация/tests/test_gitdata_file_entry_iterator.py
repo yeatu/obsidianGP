@@ -24,6 +24,17 @@ CHUNKS_TREE_SHA = "5" * 40
 SHA256_TREE_SHA = "6" * 40
 SHARD_A_TREE_SHA = "7" * 40
 SHARD_B_TREE_SHA = "8" * 40
+LEDGER_TREE_SHA = "9" * 40
+LEDGER_V3_TREE_SHA = "a" * 40
+LOCATION_OBJECTS_TREE_SHA = "b" * 40
+DESCRIPTOR_SHA256_TREE_SHA = "c" * 40
+DESCRIPTOR_SHARD_TREE_SHA = "d" * 40
+DESCRIPTOR_PATH = (
+    "memory/v1/ledger/v3/payload-chunk-locations/sha256/"
+    + "aa/"
+    + "e" * 62
+    + ".json"
+)
 PREFIX = "memory/v1/interactions/chunks/sha256/"
 
 
@@ -87,7 +98,31 @@ class FakeGitHubApi:
                 {"path": "memory", "mode": "040000", "type": "tree", "sha": MEMORY_TREE_SHA},
             ],
             MEMORY_TREE_SHA: [{"path": "v1", "mode": "040000", "type": "tree", "sha": V1_TREE_SHA}],
-            V1_TREE_SHA: [{"path": "interactions", "mode": "040000", "type": "tree", "sha": INTERACTIONS_TREE_SHA}],
+            V1_TREE_SHA: [
+                {"path": "interactions", "mode": "040000", "type": "tree", "sha": INTERACTIONS_TREE_SHA},
+                {"path": "ledger", "mode": "040000", "type": "tree", "sha": LEDGER_TREE_SHA},
+            ],
+            LEDGER_TREE_SHA: [
+                {"path": "v3", "mode": "040000", "type": "tree", "sha": LEDGER_V3_TREE_SHA},
+            ],
+            LEDGER_V3_TREE_SHA: [
+                {"path": "payload-chunk-locations", "mode": "040000", "type": "tree", "sha": LOCATION_OBJECTS_TREE_SHA},
+            ],
+            LOCATION_OBJECTS_TREE_SHA: [
+                {"path": "sha256", "mode": "040000", "type": "tree", "sha": DESCRIPTOR_SHA256_TREE_SHA},
+            ],
+            DESCRIPTOR_SHA256_TREE_SHA: [
+                {"path": "aa", "mode": "040000", "type": "tree", "sha": DESCRIPTOR_SHARD_TREE_SHA},
+            ],
+            DESCRIPTOR_SHARD_TREE_SHA: [
+                {
+                    "path": "e" * 62 + ".json",
+                    "mode": "100644",
+                    "type": "blob",
+                    "sha": "f" * 40,
+                    "size": 96,
+                },
+            ],
             INTERACTIONS_TREE_SHA: [{"path": "chunks", "mode": "040000", "type": "tree", "sha": CHUNKS_TREE_SHA}],
             CHUNKS_TREE_SHA: [{"path": "sha256", "mode": "040000", "type": "tree", "sha": SHA256_TREE_SHA}],
             SHA256_TREE_SHA: [
@@ -174,6 +209,41 @@ def test_file_entry_iterator_yields_exact_commit_blob_identity_and_avoids_path_r
     ]
     assert tree_reads_after_blob_fetch == tree_reads_after_inventory
     assert len(blob_reads) == 2
+
+
+def test_payload_tree_budget_is_shared_with_exact_descriptor_reads(monkeypatch):
+    fake = FakeGitHubApi()
+    port = make_port(monkeypatch, fake)
+    budget = port.new_payload_chunk_tree_get_budget()
+    budget.limit = 10
+
+    entries = list(
+        port.iter_file_entries(
+            COMMIT_SHA,
+            PREFIX,
+            tree_get_budget=budget,
+        )
+    )
+    assert len(entries) == 2
+    assert budget.used == 8
+
+    # Simulate cache pressure/eviction between chunk-directory enumeration
+    # and later exact descriptor reads. The same request budget must survive.
+    port._tree_entry_cache.clear()
+    with pytest.raises(GitDataError, match="10-request"):
+        port.read_file_streaming(
+            COMMIT_SHA,
+            DESCRIPTOR_PATH,
+            tree_get_budget=budget,
+        )
+
+    tree_reads = [
+        call for call in fake.calls
+        if call[0] == "GET" and "/git/trees/" in call[1]
+    ]
+    assert budget.used == 10
+    assert len(tree_reads) == 10
+    assert not any(call[0] == "GET" and "/git/blobs/" in call[1] for call in fake.calls)
 
 
 def test_iter_paths_remains_a_compatible_projection_of_file_entries(monkeypatch):
