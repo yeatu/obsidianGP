@@ -1527,6 +1527,8 @@ def audit_event_ledger_stream(
     the legacy exact-commit iter_paths(commit_sha, prefix) + read_file fallback.
     Physical orphan scans reconcile v2 digest-only entries against flat
     paths and v3 descriptor entries against their exact flat or sharded paths.
+    Phase-aware runtime continuation currently supports only orphan_event_records;
+    other terminal inventory phases retain their existing all-or-fail behavior.
     Every v3 descriptor is resolved from the same pinned commit. Taxonomy
     proposal/activation snapshots are replayed in event
     order against the initial taxonomy and final catalogue pointer. Facet
