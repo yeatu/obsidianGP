@@ -154,7 +154,7 @@ def parse_payload_chunk_root_value_contract(
     if schema_version == 3 and ledger_format == EVENT_LEDGER_V3_FORMAT:
         if root.get("payload_chunk_value") != PAYLOAD_CHUNK_LOCATION_REF_VALUE_V1:
             raise PayloadChunkRootContractError(
-                "EventLedger v3 must explicitly declare the payload-chunk location value format"
+                "EventLedger v3 must explicitly declare the location-descriptor SHA-256 reference value format"
             )
         return PayloadChunkRootValueContract(
             schema_version=3,
