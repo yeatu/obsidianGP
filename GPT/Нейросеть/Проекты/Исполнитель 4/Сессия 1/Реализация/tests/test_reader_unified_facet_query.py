@@ -355,7 +355,7 @@ def test_artifact_query_scans_bounded_family_before_selecting_newest_window(monk
     # Deliberately make catalogue append order differ from creation-time order.
     reader._snapshot = lambda commit_sha=None: (
         HEAD,
-        {"computation_artifacts": [artifacts[0], artifacts[1], artifacts[2]], "facet_assignments": []},
+        {"computation_artifacts": [artifacts[0], artifacts[1], artifacts[2], artifacts[3]], "facet_assignments": []},
     )
     reader._load_object = lambda head, digest: artifacts_by_digest[digest]
 
