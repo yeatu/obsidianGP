@@ -297,11 +297,18 @@ class AuditResumeCursor:
                 "max_event_pages_per_invocation"
             )
 
+        # An events-phase cursor before the end of the ledger must leave
+        # room for at least one new page after replaying its saved prefix.
+        # Later-phase cursors replay the complete event prerequisite and then
+        # move to a non-event phase, so they need no additional event page.
+        required_work_pages = required_replay_pages
+        if self.phase == "events" and self.phase_position < self.event_count:
+            required_work_pages += 1
         work_page_cap = profile.max_event_work_pages_per_invocation
-        if work_page_cap is not None and required_replay_pages > work_page_cap:
+        if work_page_cap is not None and required_work_pages > work_page_cap:
             raise AuditResumeCursorError(
-                "audit cursor replay requires "
-                f"{required_replay_pages} event work page(s), exceeding "
+                "audit cursor replay/progress requires "
+                f"{required_work_pages} event work page(s), exceeding "
                 "max_event_work_pages_per_invocation"
             )
 
