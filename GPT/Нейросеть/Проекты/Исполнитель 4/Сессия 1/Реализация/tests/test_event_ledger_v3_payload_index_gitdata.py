@@ -190,10 +190,32 @@ def test_v3_payload_index_reads_nodes_and_location_blobs_through_real_exact_comm
 
     # The fake exposes only exact commit/tree/blob endpoints; any ref lookup
     # fails immediately, and every successful read below is pinned to COMMIT_SHA.
+    shared_budget = port.new_payload_chunk_tree_get_budget()
+    descriptor_read_budgets = []
+    original_read_file_streaming = port.read_file_streaming
+
+    def tracked_read_file_streaming(
+        commit_sha: str,
+        path: str,
+        *,
+        tree_get_budget=None,
+    ):
+        if "/payload-chunk-locations/" in path:
+            descriptor_read_budgets.append(tree_get_budget)
+        if tree_get_budget is None:
+            return original_read_file_streaming(commit_sha, path)
+        return original_read_file_streaming(
+            commit_sha,
+            path,
+            tree_get_budget=tree_get_budget,
+        )
+
+    monkeypatch.setattr(port, "read_file_streaming", tracked_read_file_streaming)
     index = EventLedgerPayloadChunkIndex.from_root_descriptor(
         port,
         COMMIT_SHA,
         root_bytes,
+        tree_get_budget=shared_budget,
     )
 
     expected = [
@@ -226,6 +248,9 @@ def test_v3_payload_index_reads_nodes_and_location_blobs_through_real_exact_comm
 
     assert tree_gets
     assert all(query != "recursive=1" for _route, query in tree_gets)
+    assert len(descriptor_read_budgets) == len(expected)
+    assert all(budget is shared_budget for budget in descriptor_read_budgets)
+    assert shared_budget.used > 0
     assert len(commit_gets) == 1
     assert commit_gets[0].endswith("/git/commits/" + COMMIT_SHA)
     assert not any("/git/ref/heads/" in route for _method, route, _query in fake.calls)
