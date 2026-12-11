@@ -66,7 +66,11 @@ class ExactCommitPort:
         return self.read_file_streaming(commit_sha, path)
 
     def iter_paths_with_budget(self, commit_sha: str, prefix: str, *, tree_get_budget):
-        yield from (path for _sha, path in self.calls if _sha == commit_sha and path.startswith(prefix))
+        if commit_sha != COMMIT:
+            raise AssertionError("Auditor escaped its exact immutable commit")
+        for path in sorted(self.files):
+            if path.startswith(prefix):
+                yield path
 
 
 def _chunked_payload_fixture(
