@@ -64,6 +64,7 @@ from .facet_assignment_lineage import (
 )
 from .github_gitdata import (
     MAX_PAYLOAD_CHUNK_NAMESPACE_TREE_GETS,
+    MAX_PAYLOAD_LOCATION_DESCRIPTOR_TREE_GETS,
     MAX_V3_PAYLOAD_MAP_NODE_TREE_GETS,
     MAX_V3_PAYLOAD_PATH_TREE_GETS,
     MEMORY_ROOT,
@@ -1686,17 +1687,22 @@ def audit_event_ledger_stream(
         if payload_index.schema_version == 3
         else None
     )
-    def make_payload_child_budget(purpose: str) -> _TreeGetBudget | None:
+    def make_payload_child_budget(
+        purpose: str,
+        *,
+        limit: int = MAX_PAYLOAD_CHUNK_NAMESPACE_TREE_GETS,
+    ) -> _TreeGetBudget | None:
         if payload_path_tree_budget is None:
             return None
         return _TreeGetBudget(
-            MAX_PAYLOAD_CHUNK_NAMESPACE_TREE_GETS,
+            limit,
             purpose=purpose,
             parent=payload_path_tree_budget,
         )
 
     descriptor_object_tree_budget = make_payload_child_budget(
-        "v3 payload location descriptor reads"
+        "v3 payload location descriptor reads",
+        limit=MAX_PAYLOAD_LOCATION_DESCRIPTOR_TREE_GETS,
     )
     interaction_manifest_tree_budget = make_payload_child_budget(
         "v3 interaction manifest-part path reads"
