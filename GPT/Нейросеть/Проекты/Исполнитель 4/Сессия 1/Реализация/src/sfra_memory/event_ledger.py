@@ -56,6 +56,7 @@ from .facet_assignment_lineage import (
     FACET_ASSIGNMENT_LINEAGE_REF_PATH_PREFIX,
     FacetAssignmentLineageError,
     FacetAssignmentLineageIndex,
+    FacetAssignmentLineageReference,
     build_facet_assignment_lineage_head,
     cardinality_group_key_for_assignment,
     facet_assignment_cardinality_group_key,
@@ -3294,7 +3295,12 @@ def audit_event_ledger_stream(
                 if lineage is None:
                     orphan_facet_assignment_reference_count += 1
                 else:
-                    reference = lineage.read_reference(digest)
+                    # The exact blob bytes were just read and digest-checked
+                    # above. Parse that same canonical payload instead of
+                    # issuing a second exact-path read through lineage.read_reference().
+                    reference = FacetAssignmentLineageReference.from_bytes(
+                        raw_reference
+                    )
                     if lineage.assignment_sequences.get(
                         facet_assignment_sequence_key(reference.sequence)
                     ) == digest:
