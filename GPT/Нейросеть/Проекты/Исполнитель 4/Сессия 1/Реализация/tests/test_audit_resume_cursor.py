@@ -8,6 +8,8 @@ from sfra_memory.audit_contract import AuditProfile, AuditSnapshot
 from sfra_memory.audit_resume_cursor import (
     AUDIT_RESUME_CURSOR_PREFIX,
     AUDIT_RESUME_CURSOR_FORMAT,
+    MAX_AUDIT_RESUME_CURSOR_BYTES,
+    MAX_AUDIT_RESUME_CURSOR_TOKEN_CHARS,
     AuditReplayStep,
     AuditResumeCursor,
     AuditResumeCursorError,
@@ -505,6 +507,26 @@ def test_decode_rejects_malformed_prefix_and_oversized_token() -> None:
                 expected_snapshot=snapshot,
                 expected_event_count=0,
             )
+
+
+def test_decode_rejects_deeply_nested_json_within_size_limit() -> None:
+    profile = profile_with("orphan_payload_chunks")
+    snapshot = make_snapshot()
+    raw = b"[" * 1500 + b"0" + b"]" * 1500
+
+    assert len(raw) < MAX_AUDIT_RESUME_CURSOR_BYTES
+    token = AUDIT_RESUME_CURSOR_PREFIX + (
+        base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
+    )
+    assert len(token) <= MAX_AUDIT_RESUME_CURSOR_TOKEN_CHARS
+
+    with pytest.raises(AuditResumeCursorError, match="malformed or non-canonical"):
+        AuditResumeCursor.decode(
+            token,
+            expected_profile=profile,
+            expected_snapshot=snapshot,
+            expected_event_count=2,
+        )
 
 
 def test_cursor_has_no_paths_semantic_state_or_authentication_material() -> None:
