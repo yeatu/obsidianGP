@@ -115,6 +115,7 @@ class PersistentBPlusTree:
         # legacy flat root switches this tree back to flat for all path copies.
         self._read_node_path_sharded = True
         self._read_path_streaming = False
+        self._read_tree_get_budget: Any | None = None
         self.root = self._store_leaf([])
 
     def _store(self, payload: dict[str, Any], minimum: int | str, maximum: int | str, count: int) -> NodeRef:
@@ -198,26 +199,41 @@ class PersistentBPlusTree:
                 requested_path = self._read_node_path_prefix + digest_hex[:2] + "/" + digest_hex[2:] + ".json"
             else:
                 requested_path = self._read_node_path_prefix + digest_hex + ".json"
-            streaming_reader = (
-                getattr(self._read_port, "read_file_streaming", None)
-                if self._read_path_streaming
-                else None
-            )
-            if callable(streaming_reader):
-                raw = streaming_reader(self._read_commit_sha, requested_path)
+            tree_get_budget = getattr(self, "_read_tree_get_budget", None)
+            if tree_get_budget is not None:
+                bounded_reader = getattr(
+                    self._read_port,
+                    "read_file_streaming_with_budget",
+                    None,
+                )
+                if not callable(bounded_reader):
+                    raise CatalogueIndexError(
+                        "bounded persisted index reads require read_file_streaming_with_budget()"
+                    )
+                read_exact = lambda path: bounded_reader(
+                    self._read_commit_sha,
+                    path,
+                    tree_get_budget=tree_get_budget,
+                )
             else:
-                raw = self._read_port.read_file(self._read_commit_sha, requested_path)
+                streaming_reader = (
+                    getattr(self._read_port, "read_file_streaming", None)
+                    if self._read_path_streaming
+                    else None
+                )
+                read_exact = (
+                    (lambda path: streaming_reader(self._read_commit_sha, path))
+                    if callable(streaming_reader)
+                    else (lambda path: self._read_port.read_file(self._read_commit_sha, path))
+                )
+            raw = read_exact(requested_path)
             if (
                 raw is None
                 and self._read_node_path_sharded
                 and self._read_node_path_prefix == INDEX_NODE_PATH_PREFIX
             ):
                 requested_path = catalogue_index_node_path(ref.sha256, sharded=False)
-                raw = (
-                    streaming_reader(self._read_commit_sha, requested_path)
-                    if callable(streaming_reader)
-                    else self._read_port.read_file(self._read_commit_sha, requested_path)
-                )
+                raw = read_exact(requested_path)
                 # A flat root identifies a wholly pre-sharding graph. Avoid a
                 # failed sharded-path lookup for every descendant of that root.
                 if raw is not None and ref.sha256 == self.root.sha256:
@@ -350,6 +366,7 @@ class PersistentBPlusTree:
         node_path_prefix: str = INDEX_NODE_PATH_PREFIX,
         node_path_sharded: bool = False,
         read_path_streaming: bool = False,
+        tree_get_budget: Any | None = None,
     ) -> "PersistentBPlusTree":
         """Create a lazy mutation view over one immutable exact-commit root."""
         if not isinstance(commit_sha, str) or not GIT_SHA_RE.fullmatch(commit_sha):
@@ -382,6 +399,13 @@ class PersistentBPlusTree:
         tree._read_node_path_prefix = node_path_prefix
         tree._read_node_path_sharded = node_path_sharded
         tree._read_path_streaming = read_path_streaming
+        if tree_get_budget is not None and not callable(
+            getattr(port, "read_file_streaming_with_budget", None)
+        ):
+            raise CatalogueIndexError(
+                "bounded persisted index reads require read_file_streaming_with_budget()"
+            )
+        tree._read_tree_get_budget = tree_get_budget
         tree.root = root
         # Verify only the root envelope now; inserts lazily load each path they touch.
         tree._load(root)

@@ -498,14 +498,8 @@ def test_public_auditor_replays_v3_chunked_interaction_through_exact_location_ma
 
 def test_public_auditor_verifies_v3_chunked_event_and_physical_inventory() -> None:
     from sfra_memory.event_ledger import audit_event_ledger_stream
-    from sfra_memory.store import MemoryStore
-    from test_store_v3 import _append_args, _candidate_port, _chunked_interaction
 
-    port = _candidate_port()
-    record, chunks = _chunked_interaction()
-    result = MemoryStore(port).append_record_v3(
-        **_append_args("auditor-v3-public-interaction", record, chunks)
-    )
+    port, _record, chunks, result = _append_public_v3_chunked_interaction()
 
     report = audit_event_ledger_stream(
         port,
@@ -524,14 +518,8 @@ def test_public_auditor_verifies_v3_chunked_event_and_physical_inventory() -> No
 
 def test_public_auditor_rejects_duplicate_v3_chunk_at_unindexed_flat_location() -> None:
     from sfra_memory.event_ledger import audit_event_ledger_stream
-    from sfra_memory.store import MemoryStore
-    from test_store_v3 import _append_args, _candidate_port, _chunked_interaction
 
-    port = _candidate_port()
-    record, chunks = _chunked_interaction()
-    result = MemoryStore(port).append_record_v3(
-        **_append_args("auditor-v3-duplicate-location", record, chunks)
-    )
+    port, record, _chunks, result = _append_public_v3_chunked_interaction()
     snapshot = port.snapshots[result.commit_sha]
     stored_record = json.loads(snapshot[result.object_path])
     part = stored_record["transcript_payload"]["parts"][0]
@@ -555,6 +543,33 @@ def test_public_auditor_rejects_duplicate_v3_chunk_at_unindexed_flat_location() 
             scan_orphan_payload_chunks=True,
         )
 
+def _enable_synthetic_blob_entry_capability(port) -> None:
+    """Expose exact snapshot blobs without simulating network Tree GETs."""
+    def iter_file_entries(commit_sha: str, prefix: str, *, tree_get_budget=None):
+        if commit_sha not in port.snapshots:
+            raise AssertionError("synthetic blob listing escaped its immutable commit")
+        for path, raw in sorted(port.snapshots[commit_sha].items()):
+            if path.startswith(prefix):
+                yield SimpleNamespace(
+                    commit_sha=commit_sha,
+                    path=path,
+                    size=len(raw),
+                    blob_sha=content_digest(raw),
+                )
+
+    def read_blob_entry(entry) -> bytes:
+        snapshot = port.snapshots.get(entry.commit_sha)
+        if snapshot is None:
+            raise AssertionError("synthetic blob read escaped its immutable commit")
+        raw = snapshot.get(entry.path)
+        if not isinstance(raw, bytes) or len(raw) != entry.size:
+            raise ValueError("synthetic blob entry is missing or changed")
+        return raw
+
+    port.iter_file_entries = iter_file_entries
+    port.read_blob_entry = read_blob_entry
+
+
 def _append_public_v3_chunked_interaction():
     """Persist one synthetic sharded interaction through the public Store API."""
     from sfra_memory.store import MemoryStore
@@ -565,6 +580,7 @@ def _append_public_v3_chunked_interaction():
     result = MemoryStore(port).append_record_v3(
         **_append_args("auditor-public-v3-location-mismatch", record, chunks)
     )
+    _enable_synthetic_blob_entry_capability(port)
     return port, record, chunks, result
 
 
@@ -587,8 +603,19 @@ def test_public_auditor_rejects_v3_manifest_location_mismatch_before_chunk_read(
     monkeypatch.setattr(port, "read_file_streaming", tracked_read)
     original_open = event_ledger_module._open_event_ledger_audit_indexes
 
-    def open_with_mismatched_location(port_arg, commit_sha: str, root_bytes: bytes):
-        pair, payload_index = original_open(port_arg, commit_sha, root_bytes)
+    def open_with_mismatched_location(
+        port_arg,
+        commit_sha: str,
+        root_bytes: bytes,
+        *,
+        tree_get_budget=None,
+    ):
+        pair, payload_index = original_open(
+            port_arg,
+            commit_sha,
+            root_bytes,
+            tree_get_budget=tree_get_budget,
+        )
         original_resolve = payload_index.resolve
 
         def resolve(namespace: str, digest: str):

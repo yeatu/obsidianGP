@@ -11,6 +11,7 @@ import pytest
 from sfra_memory.github_gitdata import (
     GitDataError,
     GitHubGitDataPort,
+    GitTreeRequestBudget,
     MAX_PAYLOAD_CHUNK_NAMESPACE_TREE_GETS,
     _TreeGetBudget,
 )
@@ -463,4 +464,80 @@ def test_payload_namespace_tree_budget_counts_retry_attempts_and_ignores_warm_ca
         method == "GET" and route == tree_route
         for method, route, _query in fake.calls
     ) == 2
+
+def test_budgeted_exact_path_read_counts_tree_gets_separately_from_blob_get(monkeypatch) -> None:
+    path = "memory/v1/ledger/v3/payload-chunk-locations/sha256/ab/" + "1" * 62 + ".json"
+    payload = b"synthetic descriptor bytes"
+    fake = ShardedChunkGitHub({path: payload})
+    monkeypatch.setattr("sfra_memory.github_gitdata.urlopen", fake.urlopen)
+    port = GitHubGitDataPort(
+        REPOSITORY,
+        "synthetic-token",
+        api_url="https://api.github.com",
+        timeout=1.0,
+    )
+    budget = GitTreeRequestBudget(
+        8,
+        purpose="synthetic exact descriptor read",
+    )
+
+    restored = port.read_file_streaming_with_budget(
+        COMMIT_SHA,
+        path,
+        tree_get_budget=budget,
+    )
+
+    tree_gets = [
+        call for call in fake.calls
+        if call[0] == "GET" and "/git/trees/" in call[1]
+    ]
+    blob_gets = [
+        call for call in fake.calls
+        if call[0] == "GET" and "/git/blobs/" in call[1]
+    ]
+
+    assert restored == payload
+    assert len(tree_gets) == 8
+    assert len(blob_gets) == 1
+    assert budget.used == len(tree_gets)
+    assert budget.used == 8
+
+
+def test_budgeted_exact_path_read_rejects_over_budget_before_blob_get(monkeypatch) -> None:
+    path = "memory/v1/ledger/v3/payload-chunk-locations/sha256/cd/" + "2" * 62 + ".json"
+    payload = b"synthetic descriptor bytes"
+    fake = ShardedChunkGitHub({path: payload})
+    monkeypatch.setattr("sfra_memory.github_gitdata.urlopen", fake.urlopen)
+    port = GitHubGitDataPort(
+        REPOSITORY,
+        "synthetic-token",
+        api_url="https://api.github.com",
+        timeout=1.0,
+    )
+    budget = GitTreeRequestBudget(
+        7,
+        purpose="synthetic exact descriptor read",
+    )
+
+    with pytest.raises(
+        GitDataError,
+        match="synthetic exact descriptor read exceeded its 7-request non-recursive Git tree GET budget",
+    ):
+        port.read_file_streaming_with_budget(
+            COMMIT_SHA,
+            path,
+            tree_get_budget=budget,
+        )
+
+    tree_gets = [
+        call for call in fake.calls
+        if call[0] == "GET" and "/git/trees/" in call[1]
+    ]
+    blob_gets = [
+        call for call in fake.calls
+        if call[0] == "GET" and "/git/blobs/" in call[1]
+    ]
+    assert len(tree_gets) == 7
+    assert blob_gets == []
+    assert budget.used == 7
 

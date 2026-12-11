@@ -385,6 +385,8 @@ class EventLedgerIndexPair:
         port: CatalogueIndexReadPort,
         commit_sha: str,
         root_bytes: bytes,
+        *,
+        tree_get_budget: Any | None = None,
     ) -> "EventLedgerIndexPair":
         """Open all four roots at one immutable commit without scanning the trees."""
         if not isinstance(commit_sha, str) or not GIT_SHA_RE.fullmatch(commit_sha):
@@ -455,6 +457,7 @@ class EventLedgerIndexPair:
             node_path_prefix=EVENT_LEDGER_NODE_PATH_PREFIX,
             node_path_sharded=True,
             read_path_streaming=True,
+            tree_get_budget=tree_get_budget,
         )
         event_ids = PersistentBPlusTree.from_persisted_root(
             "mapping",
@@ -466,6 +469,7 @@ class EventLedgerIndexPair:
             node_path_prefix=EVENT_LEDGER_NODE_PATH_PREFIX,
             node_path_sharded=True,
             read_path_streaming=True,
+            tree_get_budget=tree_get_budget,
         )
         event_digests = PersistentBPlusTree.from_persisted_root(
             "mapping",
@@ -477,6 +481,7 @@ class EventLedgerIndexPair:
             node_path_prefix=EVENT_LEDGER_NODE_PATH_PREFIX,
             node_path_sharded=True,
             read_path_streaming=True,
+            tree_get_budget=tree_get_budget,
         )
         payload_chunks = PersistentBPlusTree.from_persisted_root(
             "mapping",
@@ -488,6 +493,7 @@ class EventLedgerIndexPair:
             node_path_prefix=EVENT_LEDGER_NODE_PATH_PREFIX,
             node_path_sharded=True,
             read_path_streaming=True,
+            tree_get_budget=tree_get_budget,
         )
         return cls(
             ordered,
@@ -1393,6 +1399,8 @@ def _open_event_ledger_audit_indexes(
     port: Any,
     commit_sha: str,
     root_bytes: bytes,
+    *,
+    tree_get_budget: Any | None = None,
 ):
     """Open event indexes plus the version-aware payload map at one exact commit."""
     from .event_ledger_payload_contract import (
@@ -1411,6 +1419,7 @@ def _open_event_ledger_audit_indexes(
                 port,
                 commit_sha,
                 root_bytes,
+                tree_get_budget=tree_get_budget,
             )
             payload_index = EventLedgerPayloadChunkIndex(
                 port,
@@ -1424,6 +1433,7 @@ def _open_event_ledger_audit_indexes(
             port,
             commit_sha,
             root_bytes,
+            tree_get_budget=tree_get_budget,
         )
         root = _strict_json_object(root_bytes, "EventLedger v3 root descriptor")
         legacy_view = dict(root)
@@ -1438,6 +1448,7 @@ def _open_event_ledger_audit_indexes(
             port,
             commit_sha,
             canonical_json_bytes(legacy_view),
+            tree_get_budget=tree_get_budget,
         )
         # Keep the pair's internal B+ cursor bound to the canonical v2
         # compatibility-view descriptor passed to from_root_descriptor().
@@ -1653,10 +1664,31 @@ def audit_event_ledger_stream(
     if content_digest(root_bytes) != head["root_sha256"]:
         raise EventLedgerStreamAuditError("candidate EventLedger root digest does not match HEAD")
 
+    from .event_ledger_payload_contract import parse_payload_chunk_root_value_contract
+    from .github_gitdata import (
+        GitTreeRequestBudget,
+        MAX_V3_PAYLOAD_AUDIT_TREE_GETS,
+    )
+
+    try:
+        payload_root_contract = parse_payload_chunk_root_value_contract(root_bytes)
+    except ValueError as exc:
+        raise EventLedgerStreamAuditError(
+            f"event-ledger payload root contract is invalid: {exc}"
+        ) from exc
+    payload_tree_get_budget = (
+        GitTreeRequestBudget(
+            MAX_V3_PAYLOAD_AUDIT_TREE_GETS,
+            purpose="EventLedger v3 payload audit",
+        )
+        if payload_root_contract.schema_version == 3
+        else None
+    )
     pair, payload_index = _open_event_ledger_audit_indexes(
         port,
         commit_sha,
         root_bytes,
+        tree_get_budget=payload_tree_get_budget,
     )
     if pair.event_count != event_count:
         raise EventLedgerStreamAuditError("event-ledger HEAD count disagrees with its event index roots")
@@ -1683,6 +1715,25 @@ def audit_event_ledger_stream(
         payload_index.clear_cache()
 
     clear_audit_index_caches()
+
+    def read_payload_file(pinned_commit: str, path: str) -> bytes | None:
+        if payload_tree_get_budget is None:
+            return read_exact_file(pinned_commit, path)
+        bounded_reader = getattr(port, "read_file_streaming_with_budget", None)
+        if not callable(bounded_reader):
+            raise EventLedgerStreamAuditError(
+                "bounded v3 payload auditing requires read_file_streaming_with_budget()"
+            )
+        try:
+            return bounded_reader(
+                pinned_commit,
+                path,
+                tree_get_budget=payload_tree_get_budget,
+            )
+        except Exception as exc:
+            raise EventLedgerStreamAuditError(
+                f"bounded exact-commit payload read failed: {exc}"
+            ) from exc
 
 
     resume_position = 0
@@ -2380,7 +2431,7 @@ def audit_event_ledger_stream(
                     payload_record,
                     record_kind=record_kind,
                     commit_sha=commit_sha,
-                    read_file=read_exact_file,
+                    read_file=read_payload_file,
                     payload_index=payload_index,
                 )
 
@@ -3021,7 +3072,35 @@ def audit_event_ledger_stream(
 
     payload_chunk_file_count: int | None = None
     orphan_payload_chunk_file_count: int | None = None
-    if scan_orphan_payload_chunks:
+    payload_location_inventory_summary: dict[str, int] | None = None
+    if scan_orphan_payload_chunks and payload_index.schema_version == 3:
+        from .event_ledger_v3_payload_inventory import (
+            EventLedgerV3PayloadInventoryError,
+            audit_event_ledger_v3_payload_locations,
+        )
+
+        try:
+            inventory_result = audit_event_ledger_v3_payload_locations(
+                port,
+                commit_sha,
+                payload_index,
+                tree_get_budget=payload_tree_get_budget,
+                consume_inventory_item=consume_inventory_item,
+            )
+        except EventLedgerV3PayloadInventoryError as exc:
+            raise EventLedgerStreamAuditError(
+                f"v3 payload location inventory audit failed: {exc}"
+            ) from exc
+        payload_chunk_file_count = inventory_result.payload_chunk_file_count
+        orphan_payload_chunk_file_count = 0
+        payload_location_inventory_summary = {
+            "location_reference_count": inventory_result.location_reference_count,
+            "location_descriptor_file_count": inventory_result.location_descriptor_file_count,
+            "payload_chunk_file_count": inventory_result.payload_chunk_file_count,
+            "tree_get_attempts": inventory_result.tree_get_attempts,
+            "blob_entry_reads": inventory_result.blob_entry_reads,
+        }
+    elif scan_orphan_payload_chunks:
         iter_file_entries = getattr(port, "iter_file_entries", None)
         read_blob_entry = getattr(port, "read_blob_entry", None)
         has_file_entries = callable(iter_file_entries)
@@ -3228,6 +3307,10 @@ def audit_event_ledger_stream(
             "file_count": payload_chunk_file_count or 0,
             "orphan_count": orphan_payload_chunk_file_count or 0,
         }
+        if payload_location_inventory_summary is not None:
+            phase_counts["orphan_payload_chunks"].update(
+                payload_location_inventory_summary
+            )
     if scan_orphan_taxonomy_snapshots:
         phase_counts["orphan_taxonomy_snapshots"] = {
             "file_count": taxonomy_snapshot_file_count or 0,

@@ -124,11 +124,16 @@ class EventLedgerPayloadChunkIndex:
         commit_sha: str,
         schema_version: int,
         payload_chunks: PersistentBPlusTree,
+        *,
+        tree_get_budget: Any | None = None,
     ) -> None:
         self._port = port
         self.commit_sha = commit_sha
         self.schema_version = schema_version
         self._payload_chunks = payload_chunks
+        self._tree_get_budget = None
+        if tree_get_budget is not None:
+            self.bind_tree_get_budget(tree_get_budget)
 
     @classmethod
     def from_root_descriptor(
@@ -136,6 +141,8 @@ class EventLedgerPayloadChunkIndex:
         port: Any,
         commit_sha: str,
         root_bytes: bytes,
+        *,
+        tree_get_budget: Any | None = None,
     ) -> "EventLedgerPayloadChunkIndex":
         """Open only the payload-chunk root at one exact commit.
 
@@ -172,8 +179,15 @@ class EventLedgerPayloadChunkIndex:
                 node_path_prefix=EVENT_LEDGER_NODE_PATH_PREFIX,
                 node_path_sharded=True,
                 read_path_streaming=True,
+                tree_get_budget=tree_get_budget,
             )
-            return cls(port, commit_sha, 3, tree)
+            return cls(
+                port,
+                commit_sha,
+                3,
+                tree,
+                tree_get_budget=tree_get_budget,
+            )
         except (
             CatalogueIndexError,
             EventLedgerIndexError,
@@ -188,6 +202,15 @@ class EventLedgerPayloadChunkIndex:
             if isinstance(exc, EventLedgerPayloadIndexError):
                 raise
             raise EventLedgerPayloadIndexError(f"payload-chunk root cannot be opened: {exc}") from exc
+
+    def bind_tree_get_budget(self, tree_get_budget: Any) -> None:
+        """Bind the shared audit request budget to B+ node and descriptor reads."""
+        if not callable(getattr(self._port, "read_file_streaming_with_budget", None)):
+            raise EventLedgerPayloadIndexError(
+                "bounded v3 payload auditing requires read_file_streaming_with_budget()"
+            )
+        self._tree_get_budget = tree_get_budget
+        self._payload_chunks._read_tree_get_budget = tree_get_budget
 
     def clear_cache(self) -> None:
         """Drop lazy B+ node/reference caches after one bounded audit page."""
@@ -230,8 +253,14 @@ class EventLedgerPayloadChunkIndex:
                 f"EventLedger v3 payload-reference iteration failed: {exc}"
             ) from exc
 
-    def resolve(self, namespace: str, digest: str) -> ResolvedPayloadChunkLocation | None:
-        """Resolve a namespace-qualified chunk digest to one exact canonical path."""
+    def resolve(
+        self,
+        namespace: str,
+        digest: str,
+        *,
+        tree_get_budget: Any | None = None,
+    ) -> ResolvedPayloadChunkLocation | None:
+        """Resolve a namespace-qualified digest using the shared audit budget when bound."""
         try:
             key = payload_chunk_key(namespace, digest)
             value = self._payload_chunks.get(key)
@@ -263,12 +292,29 @@ class EventLedgerPayloadChunkIndex:
                 "EventLedger v3 payload-chunk map value is not a location-descriptor SHA-256 reference"
             )
         descriptor_path = payload_chunk_location_object_path(value)
-        exact_read = getattr(self._port, "read_file_streaming", None)
-        if not callable(exact_read):
-            exact_read = getattr(self._port, "read_file", None)
-        if not callable(exact_read):
-            raise EventLedgerPayloadIndexError("Git-data port has no exact-path file reader")
-        raw = exact_read(self.commit_sha, descriptor_path)
+        active_budget = tree_get_budget if tree_get_budget is not None else self._tree_get_budget
+        if active_budget is not None:
+            bounded_read = getattr(
+                self._port,
+                "read_file_streaming_with_budget",
+                None,
+            )
+            if not callable(bounded_read):
+                raise EventLedgerPayloadIndexError(
+                    "bounded v3 descriptor reads require read_file_streaming_with_budget()"
+                )
+            raw = bounded_read(
+                self.commit_sha,
+                descriptor_path,
+                tree_get_budget=active_budget,
+            )
+        else:
+            exact_read = getattr(self._port, "read_file_streaming", None)
+            if not callable(exact_read):
+                exact_read = getattr(self._port, "read_file", None)
+            if not callable(exact_read):
+                raise EventLedgerPayloadIndexError("Git-data port has no exact-path file reader")
+            raw = exact_read(self.commit_sha, descriptor_path)
         try:
             location_object = parse_payload_chunk_location_object(
                 raw,
