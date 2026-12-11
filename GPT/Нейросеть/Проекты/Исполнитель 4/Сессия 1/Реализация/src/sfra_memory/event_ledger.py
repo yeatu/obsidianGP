@@ -1810,6 +1810,8 @@ def audit_event_ledger_stream(
     # item counter. This installs a verified lookup so replay does not read each
     # descriptor again through an unbounded exact-path call.
     if scan_orphan_payload_chunks and payload_index.schema_version == 3:
+        payload_chunk_descriptor_file_count = 0
+        orphan_payload_chunk_descriptor_count = 0
         iter_file_entries = getattr(port, "iter_file_entries", None)
         read_blob_entry = getattr(port, "read_blob_entry", None)
         has_file_entries = callable(iter_file_entries)
@@ -3245,6 +3247,8 @@ def audit_event_ledger_stream(
             )
 
     inventory_items_scanned = 0
+    payload_chunk_descriptor_file_count: int | None = None
+    orphan_payload_chunk_descriptor_count: int | None = None
 
     def consume_inventory_item(phase: str) -> None:
         nonlocal inventory_items_scanned
@@ -3669,6 +3673,8 @@ def audit_event_ledger_stream(
         phase_counts["orphan_payload_chunks"] = {
             "file_count": payload_chunk_file_count or 0,
             "orphan_count": orphan_payload_chunk_file_count or 0,
+            "descriptor_file_count": payload_chunk_descriptor_file_count or 0,
+            "descriptor_orphan_count": orphan_payload_chunk_descriptor_count or 0,
         }
     if scan_orphan_taxonomy_snapshots:
         phase_counts["orphan_taxonomy_snapshots"] = {
@@ -3730,6 +3736,8 @@ def audit_event_ledger_stream(
         ),
         payload_chunk_file_count=payload_chunk_file_count,
         orphan_payload_chunk_file_count=orphan_payload_chunk_file_count,
+        payload_chunk_descriptor_file_count=payload_chunk_descriptor_file_count,
+        orphan_payload_chunk_descriptor_count=orphan_payload_chunk_descriptor_count,
         taxonomy_snapshots_verified=taxonomy_snapshots_verified,
         taxonomy_snapshot_file_count=taxonomy_snapshot_file_count,
         orphan_taxonomy_snapshot_count=orphan_taxonomy_snapshot_count,
