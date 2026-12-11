@@ -22,12 +22,12 @@ from .audit_contract import (
 from .canonical import canonical_json_bytes, content_digest
 from .catalogue_index import GIT_SHA_RE, SHA256_REF_RE
 from .catalogue_object_audit import CATALOGUE_FAMILIES, CATALOGUE_V2_PATH
-from .event_ledger import EVENT_LEDGER_HEAD_PATH
+from .event_ledger import EVENT_LEDGER_HEAD_PATH, event_ledger_root_path
 from .facet_assignment_lineage import (
     FACET_ASSIGNMENT_LINEAGE_HEAD_PATH,
     validate_facet_assignment_lineage_head,
 )
-from .github_gitdata import MAX_BLOB_BYTES, MEMORY_ROOT
+from .github_gitdata import MAX_BLOB_BYTES, MEMORY_BRANCH, MEMORY_ROOT
 
 
 _EVENT_LEDGER_AUDITOR_CONTRACT = "sfra.memory.event-ledger-stream-audit.v1"
@@ -384,16 +384,51 @@ def build_event_ledger_audit_report(
     event_root_sha256 = head.get("root_sha256")
     result_root_sha256 = getattr(result, "root_sha256", None)
     if (
-        not isinstance(event_root_sha256, str)
+        head.get("format") != "sfra.memory.event-ledger-head.v2"
+        or type(head.get("schema_version")) is not int
+        or head["schema_version"] != 2
+        or not isinstance(event_root_sha256, str)
         or not SHA256_REF_RE.fullmatch(event_root_sha256)
         or event_root_sha256 != result_root_sha256
     ):
         raise EventLedgerAuditReportError(
-            "EventLedger HEAD root does not match the completed audit result"
+            "EventLedger HEAD identity/root does not match the completed audit result"
         )
-    if type(head.get("event_count")) is not int or head["event_count"] != event_count:
+    if (
+        type(head.get("event_count")) is not int
+        or head["event_count"] != event_count
+        or type(head.get("sequence")) is not int
+        or head["sequence"] != event_count
+        or head.get("root_path") != event_ledger_root_path(event_root_sha256)
+    ):
         raise EventLedgerAuditReportError(
-            "EventLedger HEAD count does not match the completed audit result"
+            "EventLedger HEAD count or root path does not match the completed audit result"
+        )
+    if event_count == 0:
+        if any(
+            head.get(field) is not None
+            for field in ("event_id_key", "event_sha256", "previous_event_sha256")
+        ):
+            raise EventLedgerAuditReportError(
+                "empty EventLedger HEAD contains non-empty tail metadata"
+            )
+    else:
+        for field in ("event_id_key", "event_sha256"):
+            value = head.get(field)
+            if not isinstance(value, str) or not SHA256_REF_RE.fullmatch(value):
+                raise EventLedgerAuditReportError(
+                    f"non-empty EventLedger HEAD has an invalid {field}"
+                )
+        previous = head.get("previous_event_sha256")
+        if previous is not None and (
+            not isinstance(previous, str) or not SHA256_REF_RE.fullmatch(previous)
+        ):
+            raise EventLedgerAuditReportError(
+                "non-empty EventLedger HEAD has an invalid previous_event_sha256"
+            )
+    if getattr(result, "last_event_sha256", None) != head.get("event_sha256"):
+        raise EventLedgerAuditReportError(
+            "EventLedger HEAD tail digest does not match the completed audit result"
         )
 
     if "catalogue_objects" in profile.required_phases:
