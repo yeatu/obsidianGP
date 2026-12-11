@@ -19,6 +19,10 @@ from .store import MemoryStore, MemoryStoreError
 from .auditor import MemoryAuditError, MemoryAuditor
 from .audit_contract import MAX_AUDIT_ITEMS_PER_INVOCATION
 from .event_ledger import EventLedgerStreamAuditError, audit_event_ledger_stream
+from .historical_index_audit import (
+    HistoricalIndexAuditError,
+    audit_historical_index_nodes,
+)
 from .reader import MemoryReadError, MemoryReader
 from .capture import (
     CaptureError,
@@ -78,6 +82,17 @@ def _parser() -> argparse.ArgumentParser:
         type=int,
         default=MAX_AUDIT_ITEMS_PER_INVOCATION,
         help="maximum inventory files/objects across all requested scans in this invocation (default: 100000)",
+    )
+
+    historical_audit = commands.add_parser(
+        "audit-historical-index",
+        help="verify retained candidate B+ roots and node reachability at one exact commit (read-only)",
+    )
+    historical_audit.add_argument("--repository", required=True)
+    historical_audit.add_argument(
+        "--commit-sha",
+        required=True,
+        help="full exact commit SHA; branch-head lookup is never used",
     )
 
     preview = commands.add_parser(
@@ -1401,6 +1416,22 @@ def main(argv: list[str] | None = None) -> int:
     if args.repository != "yeatu/obsidianGP":
         print("SFRA_MEMORY_REPOSITORY_REJECTED", file=sys.stderr)
         return 2
+
+    if args.command == "audit-historical-index":
+        try:
+            port = GitHubGitDataPort(args.repository, token)
+            report = audit_historical_index_nodes(port, args.commit_sha)
+        except (HistoricalIndexAuditError, GitDataError, OSError, ValueError) as exc:
+            detail = str(exc) if isinstance(
+                exc, (HistoricalIndexAuditError, GitDataError, ValueError)
+            ) else "operating-system error"
+            print(
+                f"SFRA_MEMORY_HISTORICAL_INDEX_AUDIT_FAILED [{type(exc).__name__}]: {detail}",
+                file=sys.stderr,
+            )
+            return 1
+        print(json.dumps(asdict(report), sort_keys=True))
+        return 0
 
     if args.command == "audit-event-ledger":
         try:
