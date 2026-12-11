@@ -51,8 +51,14 @@ class FixturePort:
 
 
 def object_bytes(family: str, number: int) -> bytes:
+    formats = {
+        "knowledge_records": "sfra.knowledge-record.v1",
+        "interaction_records": "sfra.interaction-record.v1",
+        "facet_assignments": "sfra.facet-assignment.v1",
+        "computation_artifacts": "sfra.computation-artifact.v1",
+    }
     return canonical_json_bytes({
-        "format": f"sfra.{family}.v1",
+        "format": formats.get(family, f"sfra.{family}.v1"),
         "schema_version": 1,
         "synthetic_id": f"{family}-{number}",
         "value": number,
