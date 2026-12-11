@@ -26,6 +26,10 @@ MAX_BLOB_BYTES = 512 * 1024
 # global path-count ceiling; MAX_TREE_ENTRIES applies to one directory response only.
 MAX_TREE_ENTRIES = 250_000
 MAX_PENDING_TREE_NODES = 8_192
+# One namespace walk resolves the four prefix directories, the chunks tree
+# (which may be re-fetched if its response was too large to cache), the sha256
+# directory, and at most 256 one-byte prefix directories.
+MAX_PAYLOAD_CHUNK_TREE_GETS_PER_NAMESPACE = 262
 MAX_CACHEABLE_DIRECT_TREE_RESPONSE_BYTES = 512 * 1024
 MAX_CACHED_TREE_ENTRY_BYTES = 4 * 1024 * 1024
 _MAX_GET_ATTEMPTS = 3
@@ -344,11 +348,30 @@ class GitHubGitDataPort:
         normalized_prefix = prefix.rstrip("/")
         prefix_parts = normalized_prefix.split("/")
         tree_sha = self._commit_tree_sha(commit_sha)
+        is_payload_chunk_namespace = normalized_prefix in {
+            f"{MEMORY_ROOT}interactions/chunks",
+            f"{MEMORY_ROOT}artifacts/chunks",
+        }
+        payload_tree_gets = 0
+
+        def read_tree_entries(tree_identity: str) -> list[dict[str, Any]]:
+            nonlocal payload_tree_gets
+            # _tree_entries() may serve a cached immutable tree without a GET.
+            # Count only cache misses, including a repeat when an oversized
+            # chunks-directory response could not be retained in the cache.
+            if is_payload_chunk_namespace and tree_identity not in self._tree_entry_cache:
+                payload_tree_gets += 1
+                if payload_tree_gets > MAX_PAYLOAD_CHUNK_TREE_GETS_PER_NAMESPACE:
+                    raise GitDataError(
+                        "payload chunk namespace traversal exceeded "
+                        f"the {MAX_PAYLOAD_CHUNK_TREE_GETS_PER_NAMESPACE}-GET tree budget"
+                    )
+            return self._tree_entries(tree_identity)
 
         # Resolve the requested prefix one directory at a time, pruning every
         # unrelated repository subtree before the full walk begins.
         for part in prefix_parts:
-            entries = self._tree_entries(tree_sha)
+            entries = read_tree_entries(tree_sha)
             match = next((item for item in entries if item["path"] == part), None)
             if match is None:
                 return
@@ -362,7 +385,7 @@ class GitHubGitDataPort:
         pending: list[tuple[str, str]] = [(normalized_prefix, tree_sha)]
         while pending:
             base_path, current_tree_sha = pending.pop()
-            entries = self._tree_entries(current_tree_sha)
+            entries = read_tree_entries(current_tree_sha)
             child_trees: list[tuple[str, str]] = []
             for item in entries:
                 name = item["path"]
