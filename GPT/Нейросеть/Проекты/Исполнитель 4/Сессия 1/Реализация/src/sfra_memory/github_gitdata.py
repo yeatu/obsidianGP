@@ -52,8 +52,8 @@ class _TreeGetBudget:
     """Count actual non-recursive Git tree GET attempts for one namespace walk."""
 
     limit: int
-    label: str = "payload chunk namespace"
     used: int = 0
+    label: str = "payload chunk namespace"
 
     def consume(self) -> None:
         if self.used >= self.limit:
