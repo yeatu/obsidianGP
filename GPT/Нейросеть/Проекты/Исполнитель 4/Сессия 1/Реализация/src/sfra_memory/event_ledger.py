@@ -896,8 +896,8 @@ def _prepare_payload_chunk_refs(
         if observed_total > total_size or observed_total > MAX_EVENT_PAYLOAD_BYTES:
             raise EventLedgerIndexError("payload chunk aggregate exceeds its declared size")
         running_hash.update(chunk)
-        if transcript_verifier is not None:
-            transcript_verifier.feed(chunk)
+        if transcript_bytes is not None:
+            transcript_bytes.extend(chunk)
 
     if observed_total != total_size or f"sha256:{running_hash.hexdigest()}" != total_digest:
         raise EventLedgerIndexError("payload chunks do not match the aggregate manifest digest/size")
@@ -1539,8 +1539,8 @@ def _verify_event_payload_chunks(
             raise EventLedgerStreamAuditError(
                 "payload chunk content digest does not match its exact location-map key"
             )
-        if transcript_bytes is not None:
-            transcript_bytes.extend(chunk)
+        if transcript_verifier is not None:
+            transcript_verifier.feed(chunk)
         return chunk
 
     try:
