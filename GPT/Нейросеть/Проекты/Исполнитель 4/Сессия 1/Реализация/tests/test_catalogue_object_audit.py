@@ -405,3 +405,100 @@ def test_audit_catalogue_objects_rejects_file_entry_from_another_commit() -> Non
 
     assert port.blob_reads == []
     assert port.object_path_reads == []
+
+def test_audit_catalogue_objects_resumes_by_replaying_exact_snapshot_prefix() -> None:
+    fixture = populated_fixture()
+    port = BlobEntryFixturePort(fixture.files)
+    phase_position = 0
+    partial_positions: list[int] = []
+
+    while True:
+        result = audit_catalogue_object_files(
+            port,
+            PINNED_COMMIT,
+            page_size=2,
+            phase_position=phase_position,
+            max_phase_items_per_invocation=3,
+            ensure_next_batch_capacity=lambda: None,
+        )
+        if result.complete:
+            break
+        assert result.next_phase_position is not None
+        assert result.object_file_count == result.next_phase_position
+        assert result.next_phase_position > phase_position
+        partial_positions.append(result.next_phase_position)
+        phase_position = result.next_phase_position
+
+    assert partial_positions == [3, 6]
+    assert result.next_phase_position is None
+    assert result.object_file_count == 8
+    assert result.family_counts == tuple((family, 2) for family in CATALOGUE_FAMILIES)
+    assert result.object_total_bytes == sum(
+        len(raw)
+        for raw in port.files.values()
+        if raw.startswith(b'{"format":"sfra.')
+    )
+    # The SQLite index and every object prefix are reconstructed/revalidated
+    # from the immutable commit on each invocation; no prefix bytes are trusted.
+    assert len(port.blob_reads) == 3 + 6 + 8
+    assert port.blob_reads.count(port.entry_paths[0]) == 3
+
+
+def test_audit_catalogue_objects_completes_at_exact_batch_boundary() -> None:
+    fixture = populated_fixture()
+    port = BlobEntryFixturePort(fixture.files)
+    capacity_checks: list[bool] = []
+
+    result = audit_catalogue_object_files(
+        port,
+        PINNED_COMMIT,
+        page_size=2,
+        phase_position=0,
+        max_phase_items_per_invocation=8,
+        ensure_next_batch_capacity=lambda: capacity_checks.append(True),
+    )
+
+    assert result.complete is True
+    assert result.next_phase_position is None
+    assert result.object_file_count == 8
+    assert result.family_counts == tuple((family, 2) for family in CATALOGUE_FAMILIES)
+    assert capacity_checks == []
+
+
+def test_audit_catalogue_objects_rejects_cursor_beyond_exact_inventory() -> None:
+    port = populated_fixture()
+
+    with pytest.raises(
+        CatalogueObjectAuditError,
+        match="phase-aware cursor position exceeds",
+    ):
+        audit_catalogue_object_files(
+            port,
+            PINNED_COMMIT,
+            phase_position=9,
+            max_phase_items_per_invocation=2,
+            ensure_next_batch_capacity=lambda: None,
+        )
+
+
+def test_audit_catalogue_objects_requires_next_batch_capacity_before_partial_return() -> None:
+    port = populated_fixture()
+
+    def reject_next_batch() -> None:
+        raise CatalogueObjectAuditError(
+            "catalogue object phase cannot reserve the full next batch"
+        )
+
+    with pytest.raises(
+        CatalogueObjectAuditError,
+        match="cannot reserve the full next batch",
+    ):
+        audit_catalogue_object_files(
+            port,
+            PINNED_COMMIT,
+            page_size=2,
+            phase_position=0,
+            max_phase_items_per_invocation=3,
+            ensure_next_batch_capacity=reject_next_batch,
+        )
+
