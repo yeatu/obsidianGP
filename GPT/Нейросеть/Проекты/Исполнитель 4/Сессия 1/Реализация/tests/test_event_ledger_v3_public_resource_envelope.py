@@ -186,9 +186,9 @@ def _build_public_v3_snapshot(chunk_count: int) -> tuple[str, dict[str, bytes]]:
 
     for event_number in range(event_count):
         record = sample_interaction(
-            content=(
-                f"synthetic resource-envelope payload fragment {event_number:06d} "
-                + ("x" * 48)
+            content="".join(
+                f"{event_number:06d}:{value:06d};"
+                for value in range(512)
             )
         )
         record["session_id"] = f"resource-session-{event_number:06d}"

@@ -2032,7 +2032,7 @@ def audit_event_ledger_stream(
     # v2 retains its existing per-namespace inventory contract.
     payload_tree_get_budget = (
         bootstrap_tree_get_budget
-        if payload_root_contract.schema_version == 3 or network_backed
+        if payload_root_contract.schema_version == 3
         else None
     )
     # Exact-path descriptor resolution and manifest-part reads are separate
