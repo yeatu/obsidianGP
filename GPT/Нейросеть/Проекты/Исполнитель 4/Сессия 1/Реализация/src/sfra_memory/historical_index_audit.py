@@ -571,6 +571,7 @@ def audit_historical_index_nodes(
     *,
     max_root_descriptors: int = 100_000,
     max_node_files: int = 1_000_000,
+    max_node_total_bytes: int = 512 * 1024 * 1024,
     max_pending_nodes: int = MAX_PENDING_TREE_NODES,
     max_reachable_nodes: int = 4_000_000,
 ) -> HistoricalIndexAuditResult:
@@ -587,6 +588,7 @@ def audit_historical_index_nodes(
     for value, label, maximum in (
         (max_root_descriptors, "root descriptor limit", 1_000_000),
         (max_node_files, "node file limit", 5_000_000),
+        (max_node_total_bytes, "total node byte limit", 16 * 1024 * 1024 * 1024),
         (max_pending_nodes, "pending node limit", MAX_PENDING_TREE_NODES),
         (max_reachable_nodes, "reachable node limit", 10_000_000),
     ):
@@ -683,6 +685,10 @@ def audit_historical_index_nodes(
                             if content_digest(raw) != digest:
                                 raise HistoricalIndexAuditError(
                                     f"{namespace} node content does not match its path digest"
+                                )
+                            if node_total_bytes + len(raw) > max_node_total_bytes:
+                                raise HistoricalIndexAuditError(
+                                    "historical B+ node inventory exceeded its total byte budget"
                                 )
                             try:
                                 connection.execute(
