@@ -3141,57 +3141,59 @@ def audit_event_ledger_stream(
 
                     consume_inventory_item("payload chunks")
                     payload_chunk_file_count += 1
-                    chunk = (
-                        read_blob_entry(entry)
-                        if use_blob_entries
-                        else read_exact_file(commit_sha, path)
-                    )
-                    if (
-                        not isinstance(chunk, bytes)
-                        or not 1 <= len(chunk) <= MAX_EVENT_PAYLOAD_CHUNK_BYTES
-                        or (
-                            use_blob_entries
-                            and declared_size is not None
-                            and len(chunk) != declared_size
-                        )
-                        or content_digest(chunk) != digest
-                    ):
-                        raise EventLedgerStreamAuditError(
-                            "payload chunk file is missing, oversized or corrupt"
-                        )
+
+                    # Resolve membership and the exact physical location before
+                    # hydrating the chunk blob. An unindexed duplicate/orphan is
+                    # counted from its path alone; its bytes are not fetched.
+                    is_indexed_location = False
                     if payload_index.schema_version == 3:
-                        # A v3 physical file is indexed only when its exact
-                        # descriptor binds this namespace, digest, path and scheme.
-                        # resolve() validates descriptor bytes/hash/key at commit_sha.
                         try:
                             location = payload_index.resolve(namespace, digest)
                         except ValueError as exc:
                             raise EventLedgerStreamAuditError(
                                 f"payload chunk location descriptor is invalid: {exc}"
                             ) from exc
-                        if (
-                            location is None
-                            or location.schema_version != 3
-                            or location.namespace != namespace
-                            or location.sha256 != digest
-                            or location.location_descriptor_sha256 is None
-                            or location.path != path
-                            or location.path_scheme != _path_scheme
-                        ):
-                            orphan_payload_chunk_file_count += 1
-                        else:
-                            indexed_payload_chunk_file_count += 1
+                        is_indexed_location = (
+                            location is not None
+                            and location.schema_version == 3
+                            and location.namespace == namespace
+                            and location.sha256 == digest
+                            and location.location_descriptor_sha256 is not None
+                            and location.path == path
+                            and location.path_scheme == _path_scheme
+                        )
                     else:
                         # A v2 digest-only root has no path-scheme/location
                         # value and therefore certifies only the legacy flat
                         # location. A v2 digest hit never certifies a shard.
+                        is_indexed_location = (
+                            _path_scheme == FLAT_SHA256_V1
+                            and pair.payload_chunks.get(payload_chunk_key(namespace, digest)) == digest
+                        )
+
+                    if not is_indexed_location:
+                        orphan_payload_chunk_file_count += 1
+                    else:
+                        chunk = (
+                            read_blob_entry(entry)
+                            if use_blob_entries
+                            else read_exact_file(commit_sha, path)
+                        )
                         if (
-                            _path_scheme != FLAT_SHA256_V1
-                            or pair.payload_chunks.get(payload_chunk_key(namespace, digest)) != digest
+                            not isinstance(chunk, bytes)
+                            or not 1 <= len(chunk) <= MAX_EVENT_PAYLOAD_CHUNK_BYTES
+                            or (
+                                use_blob_entries
+                                and declared_size is not None
+                                and len(chunk) != declared_size
+                            )
+                            or content_digest(chunk) != digest
                         ):
-                            orphan_payload_chunk_file_count += 1
-                        else:
-                            indexed_payload_chunk_file_count += 1
+                            raise EventLedgerStreamAuditError(
+                                "payload chunk file is missing, oversized or corrupt"
+                            )
+                        indexed_payload_chunk_file_count += 1
+
                     if payload_chunk_file_count % page_size == 0:
                         clear_audit_index_caches()
         except EventLedgerStreamAuditError:
