@@ -346,11 +346,6 @@ def test_complete_report_distinguishes_zero_findings_from_unrequested_scan() -> 
             "follow the audit profile order",
         ),
         (
-            ("events", "orphan_payload_chunks"),
-            {},
-            "contiguous profile prefix",
-        ),
-        (
             ("events", "events"),
             {},
             "duplicate phases",
@@ -384,6 +379,22 @@ def test_report_rejects_forged_phase_coverage_or_counters(completed, counts, mes
             make_snapshot(),
             completed_phases=completed,
             phase_counts=counts,
+        )
+
+
+def test_report_rejects_skipping_an_intermediate_required_phase() -> None:
+    profile = AuditProfile(
+        required_phases=(
+            "events",
+            "index_reconciliation",
+            "orphan_payload_chunks",
+        )
+    )
+    with pytest.raises(AuditContractError, match="contiguous profile prefix"):
+        build_audit_report(
+            profile,
+            make_snapshot(),
+            completed_phases=("events", "orphan_payload_chunks"),
         )
 
 
