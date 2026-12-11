@@ -896,8 +896,8 @@ def _prepare_payload_chunk_refs(
         if observed_total > total_size or observed_total > MAX_EVENT_PAYLOAD_BYTES:
             raise EventLedgerIndexError("payload chunk aggregate exceeds its declared size")
         running_hash.update(chunk)
-        if transcript_bytes is not None:
-            transcript_bytes.extend(chunk)
+        if transcript_verifier is not None:
+            transcript_verifier.feed(chunk)
 
     if observed_total != total_size or f"sha256:{running_hash.hexdigest()}" != total_digest:
         raise EventLedgerIndexError("payload chunks do not match the aggregate manifest digest/size")
@@ -1281,6 +1281,156 @@ def _validate_candidate_source_snapshots(catalogue: Mapping[str, Any]) -> None:
             )
 
 
+
+class _CanonicalJsonObjectArrayStream:
+    """Validate a canonical JSON object array with one pass over its bytes.
+
+    JSON structural characters are ASCII, so framing can be tracked safely at
+    the byte level even when UTF-8 code points cross chunk boundaries. The
+    decoder parses each complete object once; only that current object is
+    retained. The payload-manifest verifier separately checks aggregate size
+    and SHA-256 across the exact ordered chunk stream.
+    """
+
+    __slots__ = (
+        "_json_decoder",
+        "_buffer",
+        "_state",
+        "_finished",
+        "_depth",
+        "_in_string",
+        "_escaped",
+    )
+
+    def __init__(self) -> None:
+        self._json_decoder = json.JSONDecoder()
+        self._buffer = bytearray()
+        self._state = "start"
+        self._finished = False
+        self._depth = 0
+        self._in_string = False
+        self._escaped = False
+
+    @staticmethod
+    def _invalid() -> EventLedgerStreamAuditError:
+        return EventLedgerStreamAuditError(
+            "chunked interaction transcript is not a canonical array of entry objects"
+        )
+
+    def feed(self, chunk: bytes) -> None:
+        if self._finished or not isinstance(chunk, bytes):
+            raise self._invalid()
+        try:
+            self._consume(chunk)
+        except EventLedgerStreamAuditError:
+            raise
+        except (UnicodeDecodeError, ValueError, RecursionError, TypeError):
+            raise self._invalid() from None
+
+    def finish(self) -> None:
+        if self._finished:
+            raise self._invalid()
+        self._finished = True
+        if (
+            self._state != "done"
+            or self._buffer
+            or self._depth != 0
+            or self._in_string
+            or self._escaped
+        ):
+            raise self._invalid()
+
+    def _start_item(self) -> None:
+        self._buffer.clear()
+        self._buffer.append(ord("{"))
+        self._depth = 1
+        self._in_string = False
+        self._escaped = False
+        self._state = "item"
+
+    def _finish_item(self) -> None:
+        raw = bytes(self._buffer)
+        try:
+            text = raw.decode("utf-8", errors="strict")
+            value, end = self._json_decoder.raw_decode(text)
+        except (UnicodeDecodeError, json.JSONDecodeError, RecursionError):
+            raise self._invalid() from None
+        if not isinstance(value, dict) or end != len(text):
+            raise self._invalid()
+        if canonical_json_bytes(value) != raw:
+            raise self._invalid()
+        self._buffer.clear()
+        self._state = "separator"
+
+    def _consume(self, chunk: bytes) -> None:
+        index = 0
+        while index < len(chunk):
+            byte = chunk[index]
+
+            if self._state == "start":
+                if byte != ord("["):
+                    raise self._invalid()
+                self._state = "first_item_or_end"
+                index += 1
+                continue
+
+            if self._state == "first_item_or_end":
+                if byte == ord("]"):
+                    self._state = "done"
+                elif byte == ord("{"):
+                    self._start_item()
+                else:
+                    raise self._invalid()
+                index += 1
+                continue
+
+            if self._state == "item_start":
+                if byte != ord("{"):
+                    raise self._invalid()
+                self._start_item()
+                index += 1
+                continue
+
+            if self._state == "item":
+                self._buffer.append(byte)
+                index += 1
+
+                if self._in_string:
+                    if self._escaped:
+                        self._escaped = False
+                    elif byte == ord("\\"):
+                        self._escaped = True
+                    elif byte == ord('"'):
+                        self._in_string = False
+                    continue
+
+                if byte == ord('"'):
+                    self._in_string = True
+                elif byte in (ord("{"), ord("[")):
+                    self._depth += 1
+                elif byte in (ord("}"), ord("]")):
+                    self._depth -= 1
+                    if self._depth < 0:
+                        raise self._invalid()
+                    if self._depth == 0:
+                        self._finish_item()
+                continue
+
+            if self._state == "separator":
+                if byte == ord(","):
+                    self._state = "item_start"
+                elif byte == ord("]"):
+                    self._state = "done"
+                else:
+                    raise self._invalid()
+                index += 1
+                continue
+
+            if self._state == "done":
+                raise self._invalid()
+
+            raise self._invalid()
+
 def _verify_event_payload_chunks(
     record: Mapping[str, Any],
     *,
@@ -1336,7 +1486,11 @@ def _verify_event_payload_chunks(
             f"payload manifest is invalid or outside configured bounds: {exc}"
         ) from exc
 
-    transcript_bytes = bytearray() if record_kind == "interaction_record" else None
+    transcript_verifier = (
+        _CanonicalJsonObjectArrayStream()
+        if record_kind == "interaction_record"
+        else None
+    )
 
     def read_indexed_part(part) -> bytes | None:
         if consume_inventory_item is not None:
@@ -1401,22 +1555,8 @@ def _verify_event_payload_chunks(
             f"payload chunk integrity verification failed: {exc}"
         ) from exc
 
-    if transcript_bytes is not None:
-        raw_transcript = bytes(transcript_bytes)
-        try:
-            entries = json.loads(raw_transcript.decode("utf-8", errors="strict"))
-        except (UnicodeDecodeError, json.JSONDecodeError):
-            raise EventLedgerStreamAuditError(
-                "chunked interaction transcript is not valid UTF-8 JSON"
-            ) from None
-        if (
-            not isinstance(entries, list)
-            or any(not isinstance(item, dict) for item in entries)
-            or canonical_json_bytes(entries) != raw_transcript
-        ):
-            raise EventLedgerStreamAuditError(
-                "chunked interaction transcript is not a canonical array of entry objects"
-            )
+    if transcript_verifier is not None:
+        transcript_verifier.finish()
     return verification.verified_parts
 
 
