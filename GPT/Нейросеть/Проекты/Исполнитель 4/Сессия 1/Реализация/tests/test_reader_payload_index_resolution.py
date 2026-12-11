@@ -219,6 +219,13 @@ def test_reader_keeps_legacy_v1_manifest_reads_when_no_eventledger_head_exists()
         "parts": [{"path": path, "sha256": digest, "byte_size": len(payload)}],
     }
     port.files[path] = payload
+    catalogue_path = "memory/v1/catalogue/current.json"
+    port.files[catalogue_path] = canonical_json_bytes({
+        "branch": "sfra-memory",
+        "root": "memory/v1",
+        "format": "sfra.memory.catalogue.v1",
+        "schema_version": 1,
+    })
 
     restored = MemoryReader(port)._read_payload_manifest_bytes(
         COMMIT,
@@ -227,7 +234,7 @@ def test_reader_keeps_legacy_v1_manifest_reads_when_no_eventledger_head_exists()
     )
 
     assert restored == payload
-    assert (COMMIT, path) in port.calls
+    assert port.calls == [(COMMIT, catalogue_path), (COMMIT, path)]
 
 
 def test_candidate_v2_snapshot_with_records_fails_closed_when_eventledger_head_is_missing() -> None:
