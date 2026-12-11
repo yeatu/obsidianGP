@@ -1217,6 +1217,10 @@ def append_synthetic_payload_event(
         # The payload's logical artifact ID is independent of its event sequence.
         # Bind the event target to the actual immutable record, not the sequence.
         event_value["target"]["target_id"] = payload_record.get("artifact_id")
+    elif record_kind == "interaction_record":
+        # Mixed inventory fixtures may use a logical interaction ID that differs
+        # from the event sequence; bind the synthetic target to the payload itself.
+        event_value["target"]["target_id"] = payload_record.get("interaction_id")
     event_bytes = canonical_json_bytes(event_value)
     plan = prepare_event_ledger_commit(
         pair,
