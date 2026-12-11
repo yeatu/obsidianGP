@@ -1198,7 +1198,7 @@ def _decode_event_ledger_audit_cursor(token: str) -> dict[str, Any]:
     encoded = token[len(_AUDIT_CURSOR_PREFIX):]
     try:
         raw = base64.b64decode(
-            encoded + ("=" * ((4 - len(encoded) % 4) % 4),
+            encoded + ("=" * ((4 - len(encoded) % 4) % 4)),
             altchars=b"-_",
             validate=True,
         )
