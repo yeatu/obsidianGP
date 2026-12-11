@@ -74,16 +74,28 @@ class GatewayTests(unittest.IsolatedAsyncioTestCase):
         args.update(overrides)
         return await self.service.get_json(**args)
 
-    async def test_owner_deadline_cannot_exceed_lease_ttl(self):
-        with self.assertRaisesRegex(ValueError, "no longer than lease_ttl"):
-            GatewayService(
-                self.store,
-                self.transport,
-                allowed_repositories={"yeatu/obsidianGP"},
-                lease_ttl=1.0,
-                heartbeat_interval=0.1,
-                owner_total_timeout=1.1,
-            )
+    async def test_owner_deadline_can_exceed_lease_ttl_with_heartbeat(self):
+        service = GatewayService(
+            self.store,
+            self.transport,
+            allowed_repositories={"yeatu/obsidianGP"},
+            lease_ttl=1.0,
+            heartbeat_interval=0.1,
+            owner_total_timeout=1.1,
+        )
+        self.assertEqual(service.owner_total_timeout, 1.1)
+        self.assertEqual(service.lease_ttl, 1.0)
+
+    async def test_owner_deadline_must_be_finite_and_positive(self):
+        for invalid in (0, -1, float("inf"), float("nan"), True):
+            with self.subTest(value=invalid):
+                with self.assertRaisesRegex(ValueError, "finite positive"):
+                    GatewayService(
+                        self.store,
+                        self.transport,
+                        allowed_repositories={"yeatu/obsidianGP"},
+                        owner_total_timeout=invalid,
+                    )
 
     async def test_twenty_concurrent_misses_issue_one_upstream_get(self):
         self.transport.delay = 0.06
