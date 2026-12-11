@@ -61,6 +61,8 @@ class CatalogueObjectAuditResult:
     family_counts: tuple[tuple[str, int], ...]
     object_file_count: int
     object_total_bytes: int
+    complete: bool = True
+    next_position: int | None = None
 
 
 def _read_exact(port: CatalogueObjectAuditPort, commit_sha: str, path: str) -> bytes | None:
@@ -124,16 +126,15 @@ def _validate_object_directory_path(object_path: object) -> str:
     return object_path
 
 
-def _iter_object_file_contents(
+def _iter_object_file_readers(
     port: CatalogueObjectAuditPort,
     commit_sha: str,
-    *,
-    consume_inventory_item: Callable[[str], None] | None = None,
 ):
-    """Yield exact-commit object paths and bytes without re-resolving streamed blob paths.
+    """Yield validated exact-commit object paths with deferred blob readers.
 
-    New GitDataPort adapters expose immutable file entries and direct blob reads.
-    Older ports keep the exact-path fallback until they implement that pair.
+    Metadata is validated before yielding. The caller charges the inventory
+    budget before invoking each reader, and can inspect one next path without
+    hydrating its blob when deciding whether a batch cursor is necessary.
     """
     entry_iterator = getattr(port, "iter_file_entries", None)
     blob_reader = getattr(port, "read_blob_entry", None)
@@ -163,14 +164,21 @@ def _iter_object_file_contents(
                 raise CatalogueObjectAuditError(
                     "object file iterator returned an invalid or differently pinned blob entry"
                 )
-            if consume_inventory_item is not None:
-                consume_inventory_item("catalogue objects")
-            raw = blob_reader(entry)
-            if not isinstance(raw, bytes) or (size is not None and len(raw) != size):
-                raise CatalogueObjectAuditError(
-                    "object blob read did not match its exact-commit tree entry"
-                )
-            yield object_path, raw
+
+            def read_blob(
+                current_entry=entry,
+                expected_size=size,
+            ) -> bytes:
+                raw = blob_reader(current_entry)
+                if not isinstance(raw, bytes) or (
+                    expected_size is not None and len(raw) != expected_size
+                ):
+                    raise CatalogueObjectAuditError(
+                        "object blob read did not match its exact-commit tree entry"
+                    )
+                return raw
+
+            yield object_path, read_blob
         return
 
     iter_paths = getattr(port, "iter_paths", None)
@@ -180,9 +188,9 @@ def _iter_object_file_contents(
         )
     for object_path in iter_paths(commit_sha, OBJECT_DIRECTORY_PREFIX):
         _validate_object_directory_path(object_path)
-        if consume_inventory_item is not None:
-            consume_inventory_item("catalogue objects")
-        yield object_path, _read_exact(port, commit_sha, object_path)
+        yield object_path, lambda current_path=object_path: _read_exact(
+            port, commit_sha, current_path
+        )
 
 
 def audit_catalogue_object_files(
@@ -191,6 +199,9 @@ def audit_catalogue_object_files(
     *,
     page_size: int = MAX_PAGE_ENTRIES,
     consume_inventory_item: Callable[[str], None] | None = None,
+    phase_position: int = 0,
+    max_phase_items_per_invocation: int | None = None,
+    reserve_next_batch: Callable[[int], None] | None = None,
 ) -> CatalogueObjectAuditResult:
     """Reconcile all v2 catalogue membership roots with exact object files.
 
@@ -199,13 +210,33 @@ def audit_catalogue_object_files(
     exactly one family membership root. It streams B+ entries and Git paths,
     and stores only SHA-256 metadata in a temporary SQLite database on disk.
     The optional consume_inventory_item callback is invoked once per physical
-    object file before its blob bytes are hydrated. No repository writes or
-    live-branch resolution occur.
+    object file before its blob bytes are hydrated. A phase_position is always
+    replayed from the start; max_phase_items_per_invocation limits only the new
+    suffix. A next-batch reservation is required before returning a partial
+    result. No repository writes or live-branch resolution occur.
     """
     if not isinstance(commit_sha, str) or not GIT_SHA_RE.fullmatch(commit_sha):
         raise CatalogueObjectAuditError("catalogue object audit commit SHA is invalid")
     if type(page_size) is not int or not 1 <= page_size <= MAX_PAGE_ENTRIES:
         raise CatalogueObjectAuditError("catalogue object audit page size is outside the bounded range")
+    if type(phase_position) is not int or not 0 <= phase_position < (1 << 63):
+        raise CatalogueObjectAuditError("catalogue object audit phase position is outside the bounded range")
+    if max_phase_items_per_invocation is not None and (
+        type(max_phase_items_per_invocation) is not int
+        or max_phase_items_per_invocation < 1
+    ):
+        raise CatalogueObjectAuditError(
+            "catalogue object audit phase item limit must be a positive integer"
+        )
+    if max_phase_items_per_invocation is None:
+        if phase_position != 0 or reserve_next_batch is not None:
+            raise CatalogueObjectAuditError(
+                "catalogue object audit replay position requires a phase item limit"
+            )
+    elif not callable(reserve_next_batch):
+        raise CatalogueObjectAuditError(
+            "catalogue object audit continuation requires a next-batch reservation callback"
+        )
     entry_iterator = getattr(port, "iter_file_entries", None)
     blob_reader = getattr(port, "read_blob_entry", None)
     if callable(entry_iterator) != callable(blob_reader):
@@ -340,12 +371,32 @@ def audit_catalogue_object_files(
                 # Every physical file must match exactly one catalogue family
                 # and one streamed ordered reference.
                 try:
-                    object_files = _iter_object_file_contents(
-                        port,
-                        commit_sha,
-                        consume_inventory_item=consume_inventory_item,
-                    )
-                    for object_path, raw in object_files:
+                    object_files = _iter_object_file_readers(port, commit_sha)
+                    for object_path, read_object in object_files:
+                        # The iterator yields validated metadata and a deferred
+                        # reader. At the batch boundary, obtaining this next
+                        # handle proves a suffix exists without charging or
+                        # hydrating its blob.
+                        if (
+                            max_phase_items_per_invocation is not None
+                            and object_file_count
+                            >= phase_position + max_phase_items_per_invocation
+                        ):
+                            reserve_next_batch(max_phase_items_per_invocation)
+                            return CatalogueObjectAuditResult(
+                                commit_sha=commit_sha,
+                                family_counts=tuple(
+                                    (family, family_counts[family])
+                                    for family in CATALOGUE_FAMILIES
+                                ),
+                                object_file_count=object_file_count,
+                                object_total_bytes=object_total_bytes,
+                                complete=False,
+                                next_position=object_file_count,
+                            )
+                        if consume_inventory_item is not None:
+                            consume_inventory_item("catalogue objects")
+                        raw = read_object()
                         if not isinstance(object_path, str) or not object_path.startswith(OBJECT_DIRECTORY_PREFIX):
                             raise CatalogueObjectAuditError(
                                 "object path iterator returned a path outside the candidate object directory"
@@ -405,6 +456,10 @@ def audit_catalogue_object_files(
                         "candidate object directory streaming failed"
                     ) from None
 
+                if object_file_count < phase_position:
+                    raise CatalogueObjectAuditError(
+                        "phase-aware audit cursor position exceeds the exact-commit catalogue object inventory"
+                    )
                 connection.commit()
                 remaining = connection.execute(
                     "SELECT family, COUNT(*) FROM indexed_objects GROUP BY family"
