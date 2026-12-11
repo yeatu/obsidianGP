@@ -63,6 +63,7 @@ from .facet_assignment_lineage import (
     validate_facet_assignment_lineage_head,
 )
 from .github_gitdata import (
+    MAX_PAYLOAD_CHUNK_NAMESPACE_TREE_GETS,
     MAX_V3_PAYLOAD_MAP_NODE_TREE_GETS,
     MAX_V3_PAYLOAD_PATH_TREE_GETS,
     MEMORY_ROOT,
@@ -1673,18 +1674,47 @@ def audit_event_ledger_stream(
         commit_sha,
         root_bytes,
     )
-    # v3 exact payload-path work has five independent worst-case walks:
-    # descriptor objects, both manifest-part namespaces, and both physical
-    # chunk namespaces. Each can consume the existing 262-request namespace
-    # ceiling, so one audit-wide counter uses their sum.
-    descriptor_tree_budget = (
+    # Five v3 payload path walks each have their own 262-attempt ceiling:
+    # descriptor objects, interaction manifest parts, artifact manifest parts,
+    # and the two physical chunk namespace inventories. Child budgets charge
+    # one aggregate ceiling as well, so no walk can borrow another's allowance.
+    payload_path_tree_budget = (
         _TreeGetBudget(
             MAX_V3_PAYLOAD_PATH_TREE_GETS,
-            purpose="v3 payload descriptor/manifest/physical path walks",
+            purpose="aggregate v3 payload path walks",
         )
         if payload_index.schema_version == 3
         else None
     )
+    def make_payload_child_budget(purpose: str) -> _TreeGetBudget | None:
+        if payload_path_tree_budget is None:
+            return None
+        return _TreeGetBudget(
+            MAX_PAYLOAD_CHUNK_NAMESPACE_TREE_GETS,
+            purpose=purpose,
+            parent=payload_path_tree_budget,
+        )
+
+    descriptor_object_tree_budget = make_payload_child_budget(
+        "v3 payload location descriptor reads"
+    )
+    interaction_manifest_tree_budget = make_payload_child_budget(
+        "v3 interaction manifest-part path reads"
+    )
+    artifact_manifest_tree_budget = make_payload_child_budget(
+        "v3 artifact manifest-part path reads"
+    )
+    interaction_inventory_tree_budget = make_payload_child_budget(
+        "v3 interaction physical inventory"
+    )
+    artifact_inventory_tree_budget = make_payload_child_budget(
+        "v3 artifact physical inventory"
+    )
+    physical_inventory_tree_budgets = {
+        "interactions": interaction_inventory_tree_budget,
+        "artifacts": artifact_inventory_tree_budget,
+    }
+
     # Payload-map B+ point lookups are a separate workload: they may repeat
     # across event pages as node caches are cleared. They have an independent
     # hard ceiling and are surfaced separately in the audit result.
@@ -1710,11 +1740,19 @@ def audit_event_ledger_stream(
             ) from exc
 
     def read_payload_file(pinned_commit: str, path: str) -> bytes | None:
-        if descriptor_tree_budget is not None:
+        if payload_path_tree_budget is not None:
+            if path.startswith("memory/v1/interactions/chunks/"):
+                path_budget = interaction_manifest_tree_budget
+            elif path.startswith("memory/v1/artifacts/chunks/"):
+                path_budget = artifact_manifest_tree_budget
+            else:
+                raise EventLedgerStreamAuditError(
+                    "v3 payload manifest path is outside its namespace-specific request budget"
+                )
             return bounded_exact_read(
                 pinned_commit,
                 path,
-                tree_get_budget=descriptor_tree_budget,
+                tree_get_budget=path_budget,
             )
         return read_exact_file(pinned_commit, path)
 
@@ -2442,7 +2480,7 @@ def audit_event_ledger_stream(
                     commit_sha=commit_sha,
                     read_file=read_payload_file,
                     payload_index=payload_index,
-                    tree_get_budget=descriptor_tree_budget,
+                    tree_get_budget=descriptor_object_tree_budget,
                 )
 
                 if record_kind == "computation_artifact":
@@ -2673,7 +2711,7 @@ def audit_event_ledger_stream(
                 last_event_sha256=last_event_sha,
                 payload_chunks_verified=payload_chunks_verified,
                 payload_path_tree_get_attempts=(
-                    None if descriptor_tree_budget is None else descriptor_tree_budget.used
+                    None if payload_path_tree_budget is None else payload_path_tree_budget.used
                 ),
                 payload_map_node_tree_get_attempts=(
                     None
@@ -3136,7 +3174,7 @@ def audit_event_ledger_stream(
                     inventory = iter_file_entries_with_budget(
                         commit_sha,
                         prefix,
-                        tree_get_budget=descriptor_tree_budget,
+                        tree_get_budget=physical_inventory_tree_budgets[namespace],
                     )
                 elif use_blob_entries:
                     inventory = iter_file_entries(commit_sha, prefix)
@@ -3148,7 +3186,7 @@ def audit_event_ledger_stream(
                     inventory = iter_paths_with_budget(
                         commit_sha,
                         prefix,
-                        tree_get_budget=descriptor_tree_budget,
+                        tree_get_budget=physical_inventory_tree_budgets[namespace],
                     )
                 else:
                     inventory = iter_paths(commit_sha, prefix)
@@ -3207,7 +3245,7 @@ def audit_event_ledger_stream(
                             location = payload_index.resolve(
                                 namespace,
                                 digest,
-                                tree_get_budget=descriptor_tree_budget,
+                                tree_get_budget=descriptor_object_tree_budget,
                             )
                         except ValueError as exc:
                             raise EventLedgerStreamAuditError(
