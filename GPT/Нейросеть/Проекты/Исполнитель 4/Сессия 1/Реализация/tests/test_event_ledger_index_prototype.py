@@ -3888,7 +3888,7 @@ def test_streaming_audit_resumes_terminal_event_record_inventory_phase() -> None
         "max_items_per_invocation": 10,
         "max_phase_items_per_invocation": 2,
     }
-    exact_commit = orphan_commit
+    exact_commit = port.head
     first = audit_event_ledger_stream(port, exact_commit, **common)
     assert first.complete is False
     assert first.verified_event_count == first.event_count == 5
