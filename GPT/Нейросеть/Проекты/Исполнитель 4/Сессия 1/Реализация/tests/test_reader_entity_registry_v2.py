@@ -344,6 +344,48 @@ def test_v2_entity_registry_fails_closed_on_missing_relation_endpoint():
         MemoryReader(port).list_entity_registry(commit_sha=COMMIT)
 
 
+def test_v2_entity_registry_rejects_revision_predecessor_after_successor():
+    root = _entity_record("fixture/person/reverse-order", "Synthetic Root")
+    child = _entity_record(
+        "fixture/person/reverse-order",
+        "Synthetic Child",
+        supersedes=root["record_id"],
+    )
+    port = _registry_port([child, root])
+
+    with pytest.raises(
+        MemoryReadError,
+        match="revision predecessor must appear earlier in the catalogue",
+    ):
+        MemoryReader(port).list_entity_registry(commit_sha=COMMIT)
+
+
+@pytest.mark.parametrize("record_kind", ["entity", "relation"])
+def test_v2_entity_registry_rejects_unsupported_knowledge_schema_version(record_kind):
+    if record_kind == "entity":
+        record = _entity_record("fixture/person/schema-version", "Synthetic Person")
+        records = [record]
+    else:
+        left = _entity_record("fixture/person/schema-left", "Synthetic Left")
+        right = _entity_record("fixture/person/schema-right", "Synthetic Right")
+        record = _relation_record(
+            "member_of",
+            left["body"]["entity"]["entity_id"],
+            right["body"]["entity"]["entity_id"],
+        )
+        records = [left, right, record]
+
+    record["schema_version"] = 2
+    record["record_id"] = logical_record_id(record, "record_id")
+    port = _registry_port(records)
+
+    with pytest.raises(
+        MemoryReadError,
+        match="unsupported schema version",
+    ):
+        MemoryReader(port).list_entity_registry(commit_sha=COMMIT)
+
+
 def test_v2_entity_registry_fails_closed_on_noncanonical_content_addressed_objects():
     entity = _entity_record("fixture/person/canonical", "Synthetic Person")
     port = _registry_port([entity], bad_object_digest=True)
