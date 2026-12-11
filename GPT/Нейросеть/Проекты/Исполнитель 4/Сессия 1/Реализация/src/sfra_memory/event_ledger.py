@@ -1705,8 +1705,8 @@ def audit_event_ledger_stream(
     chunk_tree_budgets = (
         {
             namespace: _TreeGetBudget(
-                MAX_PAYLOAD_CHUNK_NAMESPACE_TREE_GETS,
-                purpose=f"v3 {namespace} chunk exact-path and directory inventory",
+                2 * MAX_PAYLOAD_CHUNK_NAMESPACE_TREE_GETS,
+                purpose=f"v3 {namespace} chunk directory and exact-path inventory",
             )
             for namespace in ("interactions", "artifacts")
         }
