@@ -193,6 +193,44 @@ GITHUB_TOKEN=... python -m sfra_memory.cli audit-historical-index \
 
 The command requires an explicit full commit SHA and is read-only. It treats every canonical root descriptor physically present in the specified snapshot as retained, validates the corresponding versioned B+ roots, and detects missing, corrupt and orphan index-node files. Temporary SQLite tables keep repository-wide reachability bookkeeping off the Python heap; exact Git blob entries are used when the adapter supports them. It audits B+ index-node reachability only. It does not audit payload chunk or location-descriptor blob inventories, and it does not authenticate Git ancestry. Supply a commit from the approved candidate history; do not point it at the authoritative `sfra-memory` branch without explicit owner authorization.
 
+### Bounded replay-only EventLedger terminal inventory
+
+The candidate `audit-event-ledger` command exposes two distinct untrusted replay cursors:
+
+- `--resume-cursor` continues the event-page prefix.
+- `--phase-resume-cursor` continues one terminal inventory phase after the full exact-commit EventLedger replay.
+
+Do not pass both cursor options together. Phase continuation requires a finite `--max-work-pages` and a positive `--max-phase-items-per-invocation`. Exactly one terminal phase may be selected per run: `--scan-orphan-event-records`, `--scan-orphan-taxonomy-snapshots`, or `--scan-orphan-facet-assignment-references`. Payload-chunk and catalogue-object inventories remain all-or-fail.
+
+Example for the assignment-reference inventory:
+
+```bash
+GITHUB_TOKEN=... python -m sfra_memory.cli audit-event-ledger \
+  --repository yeatu/obsidianGP \
+  --commit-sha <full-40-character-candidate-commit-sha> \
+  --scan-orphan-facet-assignment-references \
+  --max-pages 4 \
+  --max-work-pages 4 \
+  --max-items-per-invocation 100000 \
+  --max-phase-items-per-invocation 100
+```
+
+When the command returns `complete: false`, pass its `next_cursor` value to the next invocation with `--phase-resume-cursor`, preserving the same exact commit SHA and every profile/budget/scan option:
+
+```bash
+GITHUB_TOKEN=... python -m sfra_memory.cli audit-event-ledger \
+  --repository yeatu/obsidianGP \
+  --commit-sha <same-candidate-commit-sha> \
+  --scan-orphan-facet-assignment-references \
+  --max-pages 4 \
+  --max-work-pages 4 \
+  --max-items-per-invocation 100000 \
+  --max-phase-items-per-invocation 100 \
+  --phase-resume-cursor "$NEXT_CURSOR"
+```
+
+A phase cursor is an ordinal replay target, not proof of prior verification and not a seek offset. Every invocation replays the complete pinned EventLedger and re-enumerates the saved terminal directory prefix. Partial reports leave that phase's orphan count unset until the full directory has been checked. The CLI does not resolve branch heads; use only an approved candidate commit SHA from `main`, never the authoritative `sfra-memory` branch without separate owner authorization.
+
 ## Run tests
 
 ```bash

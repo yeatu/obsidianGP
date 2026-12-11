@@ -74,7 +74,11 @@ def _parser() -> argparse.ArgumentParser:
         action="store_true",
         help="reconcile candidate catalogue family roots with content-addressed object files",
     )
-    event_audit.add_argument("--resume-cursor", help="untrusted Mode A replay cursor returned by a partial audit")
+    event_audit.add_argument("--resume-cursor", help="untrusted event-page replay cursor returned by a partial audit")
+    event_audit.add_argument(
+        "--phase-resume-cursor",
+        help="untrusted replay cursor for one selected terminal inventory phase; do not combine with --resume-cursor",
+    )
     event_audit.add_argument("--max-pages", type=int, help="maximum new event pages to verify in this invocation")
     event_audit.add_argument("--max-work-pages", type=int, help="maximum event pages to read in this invocation, including replay")
     event_audit.add_argument(
@@ -82,6 +86,11 @@ def _parser() -> argparse.ArgumentParser:
         type=int,
         default=MAX_AUDIT_ITEMS_PER_INVOCATION,
         help="maximum inventory files/objects across all requested scans in this invocation (default: 100000)",
+    )
+    event_audit.add_argument(
+        "--max-phase-items-per-invocation",
+        type=int,
+        help="maximum new items in the selected terminal inventory phase; requires finite --max-work-pages",
     )
 
     historical_audit = commands.add_parser(
@@ -1446,9 +1455,11 @@ def main(argv: list[str] | None = None) -> int:
                 scan_orphan_facet_assignment_references=args.scan_orphan_facet_assignment_references,
                 scan_catalogue_objects=args.scan_catalogue_objects,
                 resume_cursor=args.resume_cursor,
+                phase_resume_cursor=args.phase_resume_cursor,
                 max_pages=args.max_pages,
                 max_work_pages=args.max_work_pages,
                 max_items_per_invocation=args.max_items_per_invocation,
+                max_phase_items_per_invocation=args.max_phase_items_per_invocation,
             )
         except (EventLedgerStreamAuditError, GitDataError, OSError, ValueError) as exc:
             detail = str(exc) if isinstance(
