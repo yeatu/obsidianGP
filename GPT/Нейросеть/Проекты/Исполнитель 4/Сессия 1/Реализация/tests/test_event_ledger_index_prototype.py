@@ -3696,7 +3696,7 @@ def test_inventory_item_budget_stops_catalogue_object_scan_before_excess_hydrati
 
     with pytest.raises(
         EventLedgerStreamAuditError,
-        match="catalogue object inventory audit failed: event-ledger inventory item budget 1 exceeded during catalogue objects",
+        match="catalogue object inventory audit failed: catalogue object inventory cannot complete under the shared item budget",
     ):
         audit_event_ledger_stream(
             port,
@@ -3710,7 +3710,8 @@ def test_inventory_item_budget_stops_catalogue_object_scan_before_excess_hydrati
         path for _commit, path in port.read_calls
         if path.startswith(OBJECT_DIRECTORY_PREFIX)
     ]
-    assert len(object_reads) == 1
+    assert object_reads == []
+    assert port.path_scan_calls == []
 
 
 def test_inventory_item_budget_changes_the_cursor_profile_and_resume_binding():
@@ -3745,7 +3746,7 @@ def test_inventory_item_budget_changes_the_cursor_profile_and_resume_binding():
         )
 
 
-@pytest.mark.parametrize("value", [0, -1, True, 100_001, "3"])
+@pytest.mark.parametrize("value", [0, -1, True, 300_001, "3"])
 def test_inventory_item_budget_rejects_invalid_bounds(value):
     port, _root = make_empty_atomic_ledger_port()
     with pytest.raises(
@@ -5139,10 +5140,17 @@ def test_network_terminal_path_inventories_share_invocation_tree_budget() -> Non
                     size=len(snapshot[entry_path]),
                 )
 
+    def read_blob_entry(entry):
+        assert entry.commit_sha == exact_commit
+        raw = snapshot.get(entry.path)
+        assert raw is not None and len(raw) == entry.size
+        return raw
+
     port.network_backed = True
     port.read_file_streaming_with_budget = read_file_streaming_with_budget
-    # These path-only scans need tree-entry metadata, not blob contents.
+    # These path-only scans still advertise the complete immutable-entry pair.
     port.iter_file_entries = iter_file_entries
+    port.read_blob_entry = read_blob_entry
 
     result = audit_event_ledger_stream(
         port,
@@ -5869,10 +5877,14 @@ def test_payload_chunk_inventory_preflights_replayed_manifests_plus_full_map_bef
         )
 
     assert port.path_scan_calls == []
-    assert not any(
-        path in {interaction_path, artifact_path}
-        for _commit, path in port.read_calls
-    )
+    # Event replay must hydrate each referenced payload chunk once to verify
+    # its manifest. The capacity preflight prevents the separate terminal
+    # directory walk; it does not skip required replay reads.
+    replayed_chunk_reads = [
+        path for _commit, path in port.read_calls
+        if path in {interaction_path, artifact_path}
+    ]
+    assert sorted(replayed_chunk_reads) == sorted([interaction_path, artifact_path])
 
 
 def test_streaming_event_audit_resumes_catalogue_objects_from_exact_prefix() -> None:
@@ -6005,7 +6017,7 @@ def test_streaming_event_audit_preflights_full_catalogue_inventory_before_cursor
     with pytest.raises(
         EventLedgerStreamAuditError,
         match=(
-            r"catalogue object audit failed: catalogue object inventory cannot complete "
+            r"catalogue object inventory audit failed: catalogue object inventory cannot complete "
             r"under the shared item budget: 0 replay item\(s\) plus 3 indexed object\(s\) "
             r"require 3 items, but the selected profile allows 2"
         ),
@@ -6054,7 +6066,7 @@ def test_catalogue_object_preflight_accounts_for_replayed_manifest_parts() -> No
             # The replayed EventRecord's immutable payload object is itself a
             # physical catalogue object, so count it in the exact interaction
             # family root rather than leaving an unrelated orphan in the scan.
-            "interaction_records": [interaction],
+            "interaction_records": [canonical_json_bytes(interaction)],
         },
         generation=1,
     )
@@ -6697,6 +6709,7 @@ def test_catalogue_object_phase_preflights_uncompletable_inventory_before_cursor
             port,
             exact_commit,
             page_size=1,
+            max_work_pages=1,
             max_items_per_invocation=2,
             max_phase_items_per_invocation=1,
             scan_catalogue_objects=True,
@@ -6737,8 +6750,8 @@ def test_v2_payload_inventory_preflights_replayed_occurrences_plus_unique_refs()
         number=2,
         record_kind="interaction_record",
         payload_record=interaction_two,
-        chunk_path=interaction_path,
-        chunk_bytes=interaction_bytes,
+        chunk_path=None,
+        chunk_bytes=None,
     )
 
     artifact_one, artifact_path, artifact_bytes = artifact_chunk_record(3)
@@ -6757,8 +6770,8 @@ def test_v2_payload_inventory_preflights_replayed_occurrences_plus_unique_refs()
         number=4,
         record_kind="computation_artifact",
         payload_record=artifact_two,
-        chunk_path=artifact_path,
-        chunk_bytes=artifact_bytes,
+        chunk_path=None,
+        chunk_bytes=None,
     )
 
     interaction_three, interaction_path_two, interaction_bytes_two = interaction_chunk_record(5)
