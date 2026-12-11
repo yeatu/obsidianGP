@@ -230,8 +230,19 @@ class EventLedgerPayloadChunkIndex:
                 f"EventLedger v3 payload-reference iteration failed: {exc}"
             ) from exc
 
-    def resolve(self, namespace: str, digest: str) -> ResolvedPayloadChunkLocation | None:
-        """Resolve a namespace-qualified chunk digest to one exact canonical path."""
+    def resolve(
+        self,
+        namespace: str,
+        digest: str,
+        *,
+        tree_get_budget: Any | None = None,
+    ) -> ResolvedPayloadChunkLocation | None:
+        """Resolve one exact location; optionally bound descriptor path Tree GET attempts.
+
+        A GitHub GitDataPort consumes the shared budget at its outbound tree
+        request boundary. Synthetic exact-snapshot ports may expose only the
+        ordinary exact-path reader because they perform no network Tree GETs.
+        """
         try:
             key = payload_chunk_key(namespace, digest)
             value = self._payload_chunks.get(key)
@@ -268,7 +279,26 @@ class EventLedgerPayloadChunkIndex:
             exact_read = getattr(self._port, "read_file", None)
         if not callable(exact_read):
             raise EventLedgerPayloadIndexError("Git-data port has no exact-path file reader")
-        raw = exact_read(self.commit_sha, descriptor_path)
+        if tree_get_budget is not None:
+            bounded_read = getattr(self._port, "read_file_streaming_with_budget", None)
+        else:
+            bounded_read = None
+        try:
+            raw = (
+                bounded_read(
+                    self.commit_sha,
+                    descriptor_path,
+                    tree_get_budget=tree_get_budget,
+                )
+                if callable(bounded_read)
+                else exact_read(self.commit_sha, descriptor_path)
+            )
+        except EventLedgerPayloadIndexError:
+            raise
+        except Exception as exc:
+            raise EventLedgerPayloadIndexError(
+                f"payload location descriptor exact-commit read failed: {exc}"
+            ) from exc
         try:
             location_object = parse_payload_chunk_location_object(
                 raw,
