@@ -567,9 +567,12 @@ def test_public_v3_audit_charges_head_and_root_bootstrap_reads_to_one_shared_bud
     assert len({id(budget) for budget in budget_objects}) == 1
     counters = report.audit_report["phase_counters"]["orphan_payload_chunks"]
     assert counters["tree_get_attempts"] == budget_objects[0].used
-    assert counters["tree_get_attempts"] > len(
-        [item for item in observed if item[0] == "inventory"]
-    )
+    inventory_walks = [
+        path for _budget_id, path in observed
+        if path.startswith("inventory:")
+    ]
+    assert len(inventory_walks) == 3
+    assert counters["tree_get_attempts"] > len(inventory_walks)
 
 
 @pytest.mark.parametrize(
