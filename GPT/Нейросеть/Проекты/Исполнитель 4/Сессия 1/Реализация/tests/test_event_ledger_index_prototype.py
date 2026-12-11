@@ -1056,6 +1056,12 @@ def artifact_chunk_record(number: int) -> tuple[dict[str, object], str, bytes]:
         "format": "sfra.computation-artifact.v1",
         "schema_version": 1,
         "artifact_id": f"artifact-{number}",
+        "source_binding": {
+            "repository": "yeatu/obsidianGP",
+            "branch": "main",
+            "scope": "ГП/",
+            "commit_sha": "a" * 40,
+        },
         "payload": {
             "media_type": "application/vnd.sfra.context-pack+json",
             "sha256": digest,
