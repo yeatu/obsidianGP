@@ -645,20 +645,28 @@ def test_public_v3_audit_charges_head_and_root_bootstrap_reads_to_one_shared_bud
     assert len(inventory_walks) == 3
     assert counters["tree_get_attempts"] > len(inventory_walks)
 
-    interaction_path_reads = [
+    descriptor_exact_reads = [
         (budget, path)
         for budget, path in budget_paths
         if not path.startswith(("inventory:", "inventory_scope:"))
-        and (
-            "/payload-chunk-locations/sha256/" in path
-            or path.startswith(interaction_prefix)
-        )
+        and path.startswith(descriptor_prefix)
     ]
-    assert interaction_path_reads
-    interaction_budget = interaction_path_reads[0][0]
+    interaction_chunk_reads = [
+        (budget, path)
+        for budget, path in budget_paths
+        if not path.startswith(("inventory:", "inventory_scope:"))
+        and path.startswith(interaction_prefix)
+    ]
+    assert descriptor_exact_reads
+    assert interaction_chunk_reads
+    descriptor_budget = descriptor_exact_reads[0][0]
+    interaction_budget = interaction_chunk_reads[0][0]
+    assert descriptor_budget.parent is parent_budget
+    assert descriptor_budget.limit == 263
+    assert all(budget is descriptor_budget for budget, _path in descriptor_exact_reads)
     assert interaction_budget.parent is parent_budget
     assert interaction_budget.limit == 262
-    assert all(budget is interaction_budget for budget, _path in interaction_path_reads)
+    assert all(budget is interaction_budget for budget, _path in interaction_chunk_reads)
 
     scope_budgets = {
         path.removeprefix("inventory_scope:"): budget
@@ -670,8 +678,8 @@ def test_public_v3_audit_charges_head_and_root_bootstrap_reads_to_one_shared_bud
         for budget, path in budget_paths
         if path.startswith("inventory:")
     }
-    descriptor_budget = scope_budgets[descriptor_prefix]
     artifact_budget = scope_budgets[artifact_prefix]
+    assert scope_budgets[descriptor_prefix] is descriptor_budget
     assert scope_budgets[interaction_prefix] is interaction_budget
     assert descriptor_budget.parent is parent_budget
     assert descriptor_budget.limit == 263
@@ -690,26 +698,28 @@ def test_public_v3_audit_charges_head_and_root_bootstrap_reads_to_one_shared_bud
     assert artifact_budget.used == walk_budgets[artifact_prefix].used
 
 
-def test_public_v3_audit_combines_interaction_replay_and_inventory_under_one_262_get_child(
+def test_public_v3_audit_keeps_descriptor_and_chunk_namespace_budgets_separate(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from sfra_memory.event_ledger import (
         EVENT_LEDGER_HEAD_PATH,
         audit_event_ledger_stream,
     )
-    from sfra_memory.github_gitdata import GitDataError, GitTreeRequestBudget
+    from sfra_memory.github_gitdata import GitTreeRequestBudget
     from sfra_memory.store import MemoryStore
     from test_store import sample_interaction
     from test_store_v3 import _append_args, _candidate_port
 
-    # 131 manifest parts require 131 descriptor reads plus 131 exact chunk
-    # reads during replay. The same 262-attempt child must then deny the first
-    # physical interaction-directory GET, which would be attempt 263.
+    # 262 manifest parts cause 262 descriptor reads and 262 chunk-body reads
+    # during replay. They must consume separate children: descriptor=263,
+    # interactions=262. The descriptor physical walk uses the spare 263rd
+    # request successfully; the subsequent interaction walk is denied because
+    # its own namespace child is already exhausted.
     record = sample_interaction(
-        content="".join(f"{value:08x}" for value in range(3000))
+        content="".join(f"{value:08x}" for value in range(6000))
     )
     entries_bytes = canonical_json_bytes(record["entries"])
-    chunk_count = 131
+    chunk_count = 262
     parts: list[PayloadChunkManifestPart] = []
     chunks: dict[str, bytes] = {}
     for index in range(chunk_count):
@@ -728,6 +738,7 @@ def test_public_v3_audit_combines_interaction_replay_and_inventory_under_one_262
             )
         )
         chunks[path] = chunk
+    assert len(parts) == len(chunks) == chunk_count
 
     record["entries"] = []
     record["transcript_payload"] = build_payload_chunk_manifest_v2(
@@ -741,7 +752,7 @@ def test_public_v3_audit_combines_interaction_replay_and_inventory_under_one_262
 
     port = _candidate_port()
     appended = MemoryStore(port).append_record_v3(
-        **_append_args("auditor-interaction-262-replay-budget", record, chunks)
+        **_append_args("auditor-v3-separate-descriptor-and-chunk-budgets", record, chunks)
     )
     _enable_synthetic_blob_entry_capability(port)
 
@@ -750,17 +761,17 @@ def test_public_v3_audit_combines_interaction_replay_and_inventory_under_one_262
 
     def capture_child(self, limit: int, *, purpose: str):
         child = original_child(self, limit, purpose=purpose)
-        if purpose == "interactions event manifest/descriptor exact-path reads":
+        if purpose == "interactions manifest chunk reads and physical inventory":
             created_budgets["interactions"] = child
-        elif purpose == "artifacts event manifest/descriptor exact-path reads":
+        elif purpose == "artifacts manifest chunk reads and physical inventory":
             created_budgets["artifacts"] = child
-        elif purpose == "v3 descriptor-directory replay/inventory":
+        elif purpose == "v3 descriptor exact-path reads and directory inventory":
             created_budgets["descriptors"] = child
         return child
 
     monkeypatch.setattr(GitTreeRequestBudget, "child", capture_child)
 
-    exact_namespace_reads: list[tuple[object, str]] = []
+    exact_reads: list[tuple[object, str]] = []
     attempted_inventory_prefixes: list[str] = []
     delegated_inventory_prefixes: list[str] = []
     parent_budgets: list[object] = []
@@ -783,8 +794,7 @@ def test_public_v3_audit_combines_interaction_replay_and_inventory_under_one_262
                 path.startswith("memory/v1/ledger/v3/payload-chunk-locations/sha256/")
                 or path in chunks
             ):
-                exact_namespace_reads.append((tree_get_budget, path))
-            # The in-memory fake performs no network Tree GET by itself.
+                exact_reads.append((tree_get_budget, path))
             tree_get_budget.consume()
             return original_read(
                 commit_sha,
@@ -823,8 +833,8 @@ def test_public_v3_audit_combines_interaction_replay_and_inventory_under_one_262
                 262,
                 purpose=f"synthetic {namespace} physical walk",
             )
-            # This is the 263rd combined interaction Tree GET. consume() must
-            # refuse before the fake port can enumerate the directory.
+            # The interaction namespace child has already charged 262 exact
+            # chunk-body reads. Its physical-walk GET is rejected before I/O.
             walk_budget.consume()
             delegated_inventory_prefixes.append(prefix)
             yield from port.iter_file_entries(
@@ -845,13 +855,20 @@ def test_public_v3_audit_combines_interaction_replay_and_inventory_under_one_262
     interaction_budget = created_budgets["interactions"]
     artifact_budget = created_budgets["artifacts"]
     descriptor_budget = created_budgets["descriptors"]
-    interaction_paths = [
-        path for budget, path in exact_namespace_reads
-        if budget is interaction_budget
+    descriptor_reads = [
+        (budget, path)
+        for budget, path in exact_reads
+        if path.startswith("memory/v1/ledger/v3/payload-chunk-locations/sha256/")
     ]
-    assert len(interaction_paths) == 2 * chunk_count == 262
-    assert sum(path.startswith("memory/v1/ledger/v3/payload-chunk-locations/sha256/") for path in interaction_paths) == chunk_count
-    assert sum(path in chunks for path in interaction_paths) == chunk_count
+    interaction_reads = [
+        (budget, path)
+        for budget, path in exact_reads
+        if path in chunks
+    ]
+    assert len(descriptor_reads) == chunk_count
+    assert len(interaction_reads) == chunk_count
+    assert all(budget is descriptor_budget for budget, _path in descriptor_reads)
+    assert all(budget is interaction_budget for budget, _path in interaction_reads)
 
     assert interaction_budget.parent is parent_budget
     assert interaction_budget.limit == 262
@@ -862,6 +879,9 @@ def test_public_v3_audit_combines_interaction_replay_and_inventory_under_one_262
     assert artifact_budget is not interaction_budget
     assert descriptor_budget.parent is parent_budget
     assert descriptor_budget.limit == 263
+    # 262 exact descriptor reads plus one successful descriptor inventory
+    # Tree GET consume, but do not exceed, the 263-attempt descriptor ceiling.
+    assert descriptor_budget.used == 263
 
     assert attempted_inventory_prefixes == [
         "memory/v1/ledger/v3/payload-chunk-locations/sha256/",
@@ -870,8 +890,6 @@ def test_public_v3_audit_combines_interaction_replay_and_inventory_under_one_262
     assert delegated_inventory_prefixes == [
         "memory/v1/ledger/v3/payload-chunk-locations/sha256/",
     ]
-    # Descriptor blobs are inspected first, but the refused interaction walk
-    # never reaches the payload blob reader.
     assert not any(path in chunks for path in port.blob_reads)
 
 
