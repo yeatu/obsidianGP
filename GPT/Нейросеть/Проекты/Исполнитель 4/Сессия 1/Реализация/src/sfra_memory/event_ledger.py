@@ -1161,10 +1161,10 @@ class EventLedgerStreamAuditResult:
     facet_assignment_cardinality_groups_verified: int = 0
     facet_assignment_reference_file_count: int | None = None
     orphan_facet_assignment_reference_count: int | None = None
-    entity_revisions_verified: int = 0
-    entities_verified: int = 0
-    relation_revisions_verified: int = 0
-    relations_verified: int = 0
+    entity_revisions_verified: int | None = None
+    entities_verified: int | None = None
+    relation_revisions_verified: int | None = None
+    relations_verified: int | None = None
     complete: bool = True
     verified_event_count: int | None = None
     next_cursor: str | None = None
