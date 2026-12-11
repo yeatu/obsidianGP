@@ -32,6 +32,9 @@ MAX_PAYLOAD_CHUNK_NAMESPACE_TREE_GETS = 262
 # One shared exact-path + physical-inventory budget for v3 payload descriptor,
 # manifest-part and chunk-directory walks within a single audit invocation.
 MAX_V3_PAYLOAD_PATH_TREE_GETS = 262
+# A v3 descriptor-object directory has one extra root level before its
+# sha256 directory, then at most 256 two-hex shard trees.
+MAX_V3_PAYLOAD_DESCRIPTOR_TREE_GETS = MAX_V3_PAYLOAD_PATH_TREE_GETS + 1
 MAX_CACHEABLE_DIRECT_TREE_RESPONSE_BYTES = 512 * 1024
 MAX_CACHED_TREE_ENTRY_BYTES = 4 * 1024 * 1024
 _MAX_GET_ATTEMPTS = 3
