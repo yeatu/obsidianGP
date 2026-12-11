@@ -4728,7 +4728,7 @@ def test_taxonomy_terminal_cursor_reserves_full_next_batch_after_manifest_replay
 
     # Chunk-manifest work precedes the taxonomy lifecycle so proposal/activation
     # refresh catalogue.event_head to the final EventLedger sequence.
-    for number in (101, 102):
+    for number in (1, 2):
         record, chunk_path, chunk_bytes = interaction_chunk_record(number)
         append_synthetic_payload_event(
             port,
@@ -4804,7 +4804,7 @@ def test_assignment_reference_terminal_cursor_reserves_full_next_batch_after_man
         port.read_file(port.head, "memory/v1/catalogue/current.json")
     )
     taxonomy_digest = catalogue["taxonomy"]["sha256"]
-    for number in (101, 102):
+    for number in (3, 4):
         record, chunk_path, chunk_bytes = interaction_chunk_record(number)
         append_synthetic_payload_event(
             port,
