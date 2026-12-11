@@ -12,7 +12,7 @@ from typing import Any, Mapping, Protocol
 from jsonschema import Draft202012Validator, FormatChecker, SchemaError, ValidationError
 
 from .canonical import canonical_json_bytes, content_digest, logical_record_id
-from .catalogue_index import CatalogueIndexError, CatalogueIndexPair, INDEX_NODE_PATH_PREFIX
+from .catalogue_index import CatalogueIndexError, CatalogueIndexPair, INDEX_NODE_PATH_PREFIX, MAX_PAGE_ENTRIES
 from .event_ledger import (
     EVENT_LEDGER_HEAD_PATH,
     EventIdempotencyConflict as EventLedgerIdempotencyConflict,
@@ -1078,6 +1078,148 @@ class MemoryStore:
         except EntityRegistryValidationError:
             raise MemorySchemaError("knowledge entity identity or relation link failed validation") from None
 
+    def _validate_candidate_entity_registry_append(
+        self,
+        head: str,
+        index_pair: CatalogueIndexPair,
+        existing_count: int,
+        incoming: Mapping[str, Any],
+        read_exact,
+    ) -> None:
+        """Validate one candidate Entity/Relation write using bounded exact-commit pages.
+
+        The v1 contract caps the complete knowledge catalogue at 1,000 records
+        while enforcing stable entity/relation revision chains and relation
+        endpoint integrity. Candidate v2 keeps those semantics but obtains the
+        append-ordered object references from its immutable B+ index rather
+        than a materialized catalogue array.
+        """
+        incoming_kind = incoming.get("record_kind")
+        if incoming_kind not in {"entity", "relation"}:
+            return
+        if type(existing_count) is not int or not 0 <= existing_count < 1000:
+            raise MemorySchemaError(
+                "candidate entity registry exceeds the v1 knowledge-record bound"
+            )
+
+        existing: list[dict[str, Any]] = []
+        record_positions: dict[str, int] = {}
+        page_size = min(MAX_PAGE_ENTRIES, 128)
+        for start in range(0, existing_count, page_size):
+            expected_count = min(page_size, existing_count - start)
+            try:
+                page = index_pair.ordered.page(start, expected_count)
+            except CatalogueIndexError:
+                raise MemorySchemaError(
+                    "candidate knowledge catalogue page failed exact index validation"
+                ) from None
+            if len(page) != expected_count:
+                raise MemorySchemaError(
+                    "candidate knowledge catalogue page is incomplete"
+                )
+
+            for offset, entry in enumerate(page):
+                if not isinstance(entry, tuple) or len(entry) != 2:
+                    raise MemorySchemaError(
+                        "candidate knowledge catalogue page contains a malformed reference"
+                    )
+                sequence, digest = entry
+                if (
+                    type(sequence) is not int
+                    or sequence != start + offset
+                    or not isinstance(digest, str)
+                    or not re.fullmatch(r"sha256:[0-9a-f]{64}", digest)
+                ):
+                    raise MemorySchemaError(
+                        "candidate knowledge catalogue reference ordering or identity is invalid"
+                    )
+                try:
+                    membership = index_pair.membership.get(digest)
+                except CatalogueIndexError:
+                    raise MemorySchemaError(
+                        "candidate knowledge membership index failed exact validation"
+                    ) from None
+                if membership != digest:
+                    raise MemorySchemaError(
+                        "candidate knowledge reference is missing from its membership index"
+                    )
+
+                object_path = (
+                    f"{MEMORY_ROOT}objects/sha256/{digest.split(':', 1)[1]}.json"
+                )
+                raw = read_exact(head, object_path)
+                if (
+                    not isinstance(raw, bytes)
+                    or not raw
+                    or len(raw) > MAX_BLOB_BYTES
+                    or content_digest(raw) != digest
+                ):
+                    raise MemorySchemaError(
+                        "candidate knowledge catalogue references a missing or corrupt object"
+                    )
+                previous = self._json_object(raw, "existing candidate knowledge record")
+                if (
+                    canonical_json_bytes(previous) != raw
+                    or previous.get("format") != "sfra.knowledge-record.v1"
+                    or previous.get("record_id") != logical_record_id(previous, "record_id")
+                ):
+                    raise MemorySchemaError(
+                        "existing candidate knowledge record identity or canonical form is invalid"
+                    )
+                record_id = previous["record_id"]
+                if record_id in record_positions:
+                    raise MemorySchemaError(
+                        "candidate knowledge catalogue contains duplicate record IDs"
+                    )
+                record_positions[record_id] = sequence
+                existing.append(previous)
+
+            # Bound cached tree material to one page even if this catalogue
+            # later grows to the full v1-compatible Entity Registry ceiling.
+            for tree in (index_pair.ordered, index_pair.membership):
+                tree.nodes.clear()
+                tree.refs.clear()
+
+        # The streaming Auditor uses EventLedger order to validate revision
+        # chronology. Catalogue append order is the same sequence in candidate
+        # v2, so the Writer must reject a pre-existing chain whose predecessor
+        # is not strictly earlier before it accepts another revision.
+        for record in existing:
+            if record.get("record_kind") not in {"entity", "relation"}:
+                continue
+            predecessor_id = record.get("supersedes")
+            if predecessor_id is None:
+                continue
+            record_position = record_positions[record["record_id"]]
+            predecessor_position = record_positions.get(predecessor_id)
+            if (
+                predecessor_position is not None
+                and predecessor_position >= record_position
+            ):
+                raise MemorySchemaError(
+                    "candidate entity registry revision predecessor must appear earlier in the EventLedger"
+                )
+
+        try:
+            current = build_entity_registry(existing)
+            if incoming_kind == "entity":
+                validate_entity_record(incoming)
+                validate_entity_revision(existing, incoming)
+            else:
+                relation = validate_relation_record(incoming)
+                validate_relation_revision(existing, incoming)
+                if (
+                    relation.get("source_entity_id") not in current["entities"]
+                    or relation.get("target_entity_id") not in current["entities"]
+                ):
+                    raise EntityRegistryValidationError(
+                        "new relation must resolve both endpoints in the current memory snapshot"
+                    )
+        except EntityRegistryValidationError:
+            raise MemorySchemaError(
+                "candidate entity identity or relation link failed validation"
+            ) from None
+
     def append_record(
         self,
         record: Mapping[str, Any],
@@ -1321,12 +1463,13 @@ class MemoryStore:
         target_type: str,
         additional_objects: Mapping[str, bytes] | None = None,
     ) -> AppendResult:
-        """Append a record to a candidate v2 catalogue in one atomic Git commit.
+        """Append one supported record to a candidate v2 catalogue atomically.
 
-        This opt-in path supports Knowledge, Interaction, Computation Artifact
-        and candidate facet-assignment records. Candidate facet assignments
-        use exact-commit taxonomy checks and bounded lineage sidecar lookups.
-        The live v1 Store/Auditor path remains unchanged.
+        Knowledge, Interaction, Computation Artifact and facet-assignment
+        records are supported. Entity/Relation knowledge records additionally
+        validate the existing Entity Registry through bounded exact-commit
+        catalogue pages. Candidate facet assignments use taxonomy checks and
+        a bounded lineage sidecar. The live v1 Store/Auditor path is unchanged.
         """
         if record_kind not in {"knowledge_record", "interaction_record", "computation_artifact", "facet_assignment"}:
             raise ValueError(
@@ -1352,6 +1495,9 @@ class MemoryStore:
         }.get(record_kind)
         if expected_target_type is not None and target_type != expected_target_type:
             raise ValueError(f"{record_kind} events require target_type={expected_target_type!r}")
+        if record_kind == "knowledge_record" and record.get("record_kind") in {"entity", "relation"}:
+            if target_type != record.get("record_kind"):
+                raise ValueError("entity/relation knowledge events require a matching target_type")
         if not isinstance(created_at, str):
             raise ValueError("created_at must be an ISO-8601 string")
 
@@ -1372,8 +1518,6 @@ class MemoryStore:
             event_type = default_event_type
 
         supplied = dict(record)
-        if record_kind == "knowledge_record" and supplied.get("record_kind") in {"entity", "relation"}:
-            raise ValueError("entity/relation writes require the v2 entity-registry integration")
         computed_logical_id = logical_record_id(supplied, id_field)
         existing_id = supplied.get(id_field)
         if existing_id is not None and existing_id != computed_logical_id:
@@ -1750,6 +1894,20 @@ class MemoryStore:
                 )
                 if index_pair.ordered.root.count != root_count:
                     raise MemoryStoreError("v2 catalogue root pointer count mismatch")
+                prior_event_key = event_id_key(event_id)
+                prior_event_sha = event_pair.event_ids.get(prior_event_key)
+                if (
+                    record_kind == "knowledge_record"
+                    and supplied.get("record_kind") in {"entity", "relation"}
+                    and prior_event_sha is None
+                ):
+                    self._validate_candidate_entity_registry_append(
+                        head,
+                        index_pair,
+                        root_count,
+                        supplied,
+                        read_exact,
+                    )
                 index_changed = index_pair.append(object_sha)
                 new_root_bytes = index_pair.root_descriptor() if index_changed else root_bytes
             except CatalogueIndexError:
@@ -1776,8 +1934,6 @@ class MemoryStore:
             if existing_object is not None and existing_object != object_bytes:
                 raise MemoryStoreError("content-addressed object path collision")
 
-            prior_event_key = event_id_key(event_id)
-            prior_event_sha = event_pair.event_ids.get(prior_event_key)
             if prior_event_sha is not None:
                 prior_event_bytes = read_exact(head, event_record_path(prior_event_sha))
                 if (
