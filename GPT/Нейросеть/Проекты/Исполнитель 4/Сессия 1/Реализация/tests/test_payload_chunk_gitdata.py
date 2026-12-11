@@ -11,6 +11,7 @@ from sfra_memory.github_gitdata import (
     GitDataError,
     GitHubGitDataPort,
     MAX_PAYLOAD_CHUNK_NAMESPACE_TREE_GETS,
+    MAX_PAYLOAD_LOCATION_DIRECTORY_TREE_GETS,
 )
 from sfra_memory.payload_chunks import (
     MAX_FILES_PER_PREFIX_SHARD,
@@ -221,6 +222,95 @@ def test_payload_namespace_inventory_fails_before_the_263rd_tree_get(monkeypatch
         for method, route, _query in fake.calls
     )
     assert tree_gets == MAX_PAYLOAD_CHUNK_NAMESPACE_TREE_GETS
+    assert blob_gets == 0
+
+
+def test_v3_location_descriptor_directory_has_its_own_263_tree_get_budget(monkeypatch) -> None:
+    files: dict[str, bytes] = {}
+    for shard in range(256):
+        digest_hex = f"{shard:02x}" + f"{shard + 1:062x}"
+        path = (
+            "memory/v1/ledger/v3/payload-chunk-locations/sha256/"
+            + digest_hex[:2]
+            + "/"
+            + digest_hex[2:]
+            + ".json"
+        )
+        files[path] = f"synthetic-descriptor-{shard}".encode("ascii")
+
+    fake = ShardedChunkGitHub(files)
+    monkeypatch.setattr("sfra_memory.github_gitdata.urlopen", fake.urlopen)
+    port = GitHubGitDataPort(
+        REPOSITORY,
+        "synthetic-token",
+        api_url="https://api.github.com",
+        timeout=1.0,
+    )
+    monkeypatch.setattr(
+        port,
+        "_tree_index",
+        lambda _sha: pytest.fail("descriptor inventory must not build a global path index"),
+    )
+
+    prefix = "memory/v1/ledger/v3/payload-chunk-locations/"
+    entries = list(port.iter_file_entries(COMMIT_SHA, prefix))
+
+    assert MAX_PAYLOAD_LOCATION_DIRECTORY_TREE_GETS == 263
+    assert len(entries) == 256
+    assert all(entry.commit_sha == COMMIT_SHA for entry in entries)
+    tree_gets = sum(
+        method == "GET" and "/git/trees/" in route
+        for method, route, _query in fake.calls
+    )
+    assert tree_gets == MAX_PAYLOAD_LOCATION_DIRECTORY_TREE_GETS
+
+
+def test_v3_location_descriptor_directory_fails_before_the_264th_tree_get(monkeypatch) -> None:
+    files: dict[str, bytes] = {}
+    for shard in range(256):
+        digest_hex = f"{shard:02x}" + f"{shard + 1:062x}"
+        path = (
+            "memory/v1/ledger/v3/payload-chunk-locations/sha256/"
+            + digest_hex[:2]
+            + "/"
+            + digest_hex[2:]
+            + ".json"
+        )
+        files[path] = f"synthetic-descriptor-{shard}".encode("ascii")
+    files[
+        "memory/v1/ledger/v3/payload-chunk-locations/sha256/overflow/extra.json"
+    ] = b"non-canonical descriptor path"
+
+    fake = ShardedChunkGitHub(files)
+    monkeypatch.setattr("sfra_memory.github_gitdata.urlopen", fake.urlopen)
+    port = GitHubGitDataPort(
+        REPOSITORY,
+        "synthetic-token",
+        api_url="https://api.github.com",
+        timeout=1.0,
+    )
+    monkeypatch.setattr(
+        port,
+        "_tree_index",
+        lambda _sha: pytest.fail("descriptor inventory must not build a global path index"),
+    )
+
+    prefix = "memory/v1/ledger/v3/payload-chunk-locations/"
+    with pytest.raises(
+        GitDataError,
+        match=f"{MAX_PAYLOAD_LOCATION_DIRECTORY_TREE_GETS}-request non-recursive Git tree GET budget",
+    ):
+        list(port.iter_file_entries(COMMIT_SHA, prefix))
+
+    tree_gets = sum(
+        method == "GET" and "/git/trees/" in route
+        for method, route, _query in fake.calls
+    )
+    blob_gets = sum(
+        method == "GET" and "/git/blobs/" in route
+        for method, route, _query in fake.calls
+    )
+    assert tree_gets == MAX_PAYLOAD_LOCATION_DIRECTORY_TREE_GETS
     assert blob_gets == 0
 
 
