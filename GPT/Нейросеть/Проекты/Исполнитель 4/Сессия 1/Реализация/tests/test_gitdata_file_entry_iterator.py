@@ -270,6 +270,110 @@ def test_cold_v3_descriptor_directory_stops_at_a_262_tree_get_budget(monkeypatch
     assert len(tree_reads) == 262
 
 
+def test_exact_descriptor_read_consumes_the_same_aggregate_tree_budget(monkeypatch):
+    fake = _descriptor_directory_fake()
+    port = make_port(monkeypatch, fake)
+    prefix = "memory/v1/ledger/v3/payload-chunk-locations/sha256/"
+    shard_sha = f"{0x1000 + 0xAA:040x}"
+    filename = "e" * 62 + ".json"
+    descriptor_path = prefix + "aa/" + filename
+    descriptor_bytes = b'{"format":"synthetic-location-descriptor"}'
+    descriptor_blob_sha = git_blob_sha(descriptor_bytes)
+    fake.blobs[descriptor_blob_sha] = descriptor_bytes
+    fake.trees[shard_sha] = [
+        {
+            "path": filename,
+            "mode": "100644",
+            "type": "blob",
+            "sha": descriptor_blob_sha,
+            "size": len(descriptor_bytes),
+        }
+    ]
+
+    budget = GitTreeRequestBudget(271)
+    entries = list(
+        port.iter_file_entries(
+            COMMIT_SHA,
+            prefix,
+            tree_get_budget=budget,
+        )
+    )
+    assert len(entries) == 1
+    assert entries[0].path == descriptor_path
+    assert budget.used == 263
+
+    # A descriptor exact-path read walks the path again if the bounded tree
+    # cache has been evicted; it must charge those eight GETs to the same budget.
+    port._tree_entry_cache.clear()
+    actual = port.read_file_streaming(
+        COMMIT_SHA,
+        descriptor_path,
+        tree_get_budget=budget,
+    )
+    tree_reads = [
+        call for call in fake.calls
+        if call[0] == "GET" and "/git/trees/" in call[1]
+    ]
+    blob_reads = [
+        call for call in fake.calls
+        if call[0] == "GET" and "/git/blobs/" in call[1]
+    ]
+    assert actual == descriptor_bytes
+    assert budget.used == 271
+    assert len(tree_reads) == 271
+    assert len(blob_reads) == 1
+
+
+def test_exact_descriptor_read_fails_closed_when_shared_budget_is_exhausted(monkeypatch):
+    fake = _descriptor_directory_fake()
+    port = make_port(monkeypatch, fake)
+    prefix = "memory/v1/ledger/v3/payload-chunk-locations/sha256/"
+    shard_sha = f"{0x1000 + 0xAA:040x}"
+    filename = "e" * 62 + ".json"
+    descriptor_path = prefix + "aa/" + filename
+    descriptor_bytes = b'{"format":"synthetic-location-descriptor"}'
+    descriptor_blob_sha = git_blob_sha(descriptor_bytes)
+    fake.blobs[descriptor_blob_sha] = descriptor_bytes
+    fake.trees[shard_sha] = [
+        {
+            "path": filename,
+            "mode": "100644",
+            "type": "blob",
+            "sha": descriptor_blob_sha,
+            "size": len(descriptor_bytes),
+        }
+    ]
+
+    budget = GitTreeRequestBudget(270)
+    list(
+        port.iter_file_entries(
+            COMMIT_SHA,
+            prefix,
+            tree_get_budget=budget,
+        )
+    )
+    assert budget.used == 263
+    port._tree_entry_cache.clear()
+
+    with pytest.raises(GitDataError, match="270-request non-recursive Git tree GET budget"):
+        port.read_file_streaming(
+            COMMIT_SHA,
+            descriptor_path,
+            tree_get_budget=budget,
+        )
+    tree_reads = [
+        call for call in fake.calls
+        if call[0] == "GET" and "/git/trees/" in call[1]
+    ]
+    blob_reads = [
+        call for call in fake.calls
+        if call[0] == "GET" and "/git/blobs/" in call[1]
+    ]
+    assert budget.used == 270
+    assert len(tree_reads) == 270
+    assert blob_reads == []
+
+
 def test_descriptor_and_chunk_prefix_walks_share_the_same_budget(monkeypatch):
     fake = _descriptor_directory_fake()
     port = make_port(monkeypatch, fake)
