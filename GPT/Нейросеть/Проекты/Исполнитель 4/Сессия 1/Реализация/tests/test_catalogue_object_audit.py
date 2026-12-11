@@ -56,9 +56,16 @@ class FakeBlobEntry:
 class BlobEntryFixturePort(FixturePort):
     """Port double proving object blobs are read from entries, not paths."""
 
-    def __init__(self, files: dict[str, bytes], *, tamper_commit: bool = False) -> None:
+    def __init__(
+        self,
+        files: dict[str, bytes],
+        *,
+        tamper_commit: bool = False,
+        tamper_path: bool = False,
+    ) -> None:
         super().__init__(files)
         self.tamper_commit = tamper_commit
+        self.tamper_path = tamper_path
         self.entry_paths: list[str] = []
         self.blob_reads: list[str] = []
         self.object_path_reads: list[str] = []
@@ -79,7 +86,12 @@ class BlobEntryFixturePort(FixturePort):
             ).hexdigest()
             self.entry_paths.append(path)
             entry_commit = "b" * 40 if self.tamper_commit and index == 0 else commit_sha
-            yield FakeBlobEntry(entry_commit, path, blob_sha, len(raw))
+            entry_path = (
+                f"{MEMORY_ROOT}unrelated/not-an-object.json"
+                if self.tamper_path and index == 0
+                else path
+            )
+            yield FakeBlobEntry(entry_commit, entry_path, blob_sha, len(raw))
 
     def read_blob_entry(self, entry: FakeBlobEntry) -> bytes:
         if entry.commit_sha != PINNED_COMMIT:
@@ -301,6 +313,20 @@ def test_audit_catalogue_objects_uses_blob_entries_without_path_reresolution() -
     assert len(port.blob_reads) == 8
     assert port.object_path_reads == []
     assert set(port.blob_reads) == set(port.entry_paths)
+
+
+def test_audit_catalogue_objects_rejects_out_of_scope_blob_entry_before_read() -> None:
+    fixture = populated_fixture()
+    port = BlobEntryFixturePort(fixture.files, tamper_path=True)
+
+    with pytest.raises(
+        CatalogueObjectAuditError,
+        match="out-of-scope or non-content-addressed path",
+    ):
+        audit_catalogue_object_files(port, PINNED_COMMIT)
+
+    assert port.blob_reads == []
+    assert port.object_path_reads == []
 
 
 def test_audit_catalogue_objects_rejects_file_entry_from_another_commit() -> None:
