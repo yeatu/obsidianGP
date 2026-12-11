@@ -714,7 +714,10 @@ def audit_historical_index_nodes(
     """
     if not isinstance(commit_sha, str) or not GIT_SHA_RE.fullmatch(commit_sha):
         raise HistoricalIndexAuditError("audit commit must be an exact 40-character Git SHA")
-    if type(max_tree_gets) is not int or not 1 <= max_tree_gets <= 100_000:
+    if (
+        type(max_tree_gets) is not int
+        or not 1 <= max_tree_gets <= MAX_HISTORICAL_INDEX_AUDIT_TREE_GETS
+    ):
         raise HistoricalIndexAuditError(
             "historical Tree GET limit is outside its configured bound"
         )
