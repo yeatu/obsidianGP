@@ -5805,7 +5805,49 @@ def test_streaming_event_audit_completes_catalogue_objects_at_exact_batch_bounda
     assert final.audit_report["phase_counters"]["catalogue_objects"]["object_file_count"] == 2
 
 
-def test_streaming_event_audit_rejects_catalogue_object_cursor_without_next_batch_budget() -> None:
+def test_streaming_event_audit_preflights_full_catalogue_inventory_before_cursor() -> None:
+    port, _root = make_empty_atomic_ledger_port()
+    seed_candidate_v2_catalogue(
+        port,
+        {
+            "knowledge_records": [
+                synthetic_catalogue_object("knowledge_records", number)
+                for number in range(1, 4)
+            ],
+        },
+    )
+    port.path_scan_calls.clear()
+    port.read_calls.clear()
+
+    with pytest.raises(
+        EventLedgerStreamAuditError,
+        match=(
+            r"catalogue object audit failed: catalogue object inventory cannot complete "
+            r"under the shared item budget: 0 replay item\(s\) plus 3 indexed object\(s\) "
+            r"require 3 items, but the selected profile allows 2"
+        ),
+    ):
+        audit_event_ledger_stream(
+            port,
+            port.head,
+            page_size=1,
+            max_work_pages=1,
+            max_items_per_invocation=2,
+            max_phase_items_per_invocation=1,
+            scan_catalogue_objects=True,
+        )
+
+    # A valid three-object catalogue cannot complete under a two-item replay
+    # budget. Reject it before scanning the physical object directory or
+    # hydrating any object, rather than issuing a cursor that can never finish.
+    assert OBJECT_DIRECTORY_PREFIX not in port.path_scan_calls
+    assert not [
+        path for _commit, path in port.read_calls
+        if path.startswith(OBJECT_DIRECTORY_PREFIX)
+    ]
+
+
+def test_streaming_event_audit_resumes_catalogue_objects_at_exact_shared_budget() -> None:
     port, _root = make_empty_atomic_ledger_port()
     seed_candidate_v2_catalogue(
         port,
@@ -5819,34 +5861,29 @@ def test_streaming_event_audit_rejects_catalogue_object_cursor_without_next_batc
     common = {
         "page_size": 1,
         "max_work_pages": 1,
-        "max_items_per_invocation": 2,
+        "max_items_per_invocation": 3,
         "max_phase_items_per_invocation": 1,
         "scan_catalogue_objects": True,
     }
 
-    first = audit_event_ledger_stream(port, port.head, **common)
-    assert first.complete is False
-    assert first.next_cursor is not None
-
-    with pytest.raises(
-        EventLedgerStreamAuditError,
-        match="catalogue object inventory audit failed: catalogue object phase cannot reserve",
-    ):
-        audit_event_ledger_stream(
+    report = audit_event_ledger_stream(port, port.head, **common)
+    resumes = 0
+    while not report.complete:
+        assert report.next_cursor is not None
+        report = audit_event_ledger_stream(
             port,
             port.head,
             **common,
-            phase_resume_cursor=first.next_cursor,
+            phase_resume_cursor=report.next_cursor,
         )
+        resumes += 1
+        assert resumes <= 2
 
-    # The second invocation replays the saved first object and hydrates one
-    # new object; it rejects the continuation before reading a third blob.
-    hydrated_objects = [
-        path for _commit, path in port.read_calls
-        if path.startswith(OBJECT_DIRECTORY_PREFIX)
-    ]
-    assert len(hydrated_objects) == 3
-
+    assert report.complete is True
+    assert report.next_cursor is None
+    assert report.catalogue_object_files_verified == 3
+    assert report.inventory_items_scanned == 3
+    assert resumes == 2
 
 def test_network_catalogue_object_inventory_rejects_path_only_adapter_before_reads() -> None:
     port, _root = make_empty_atomic_ledger_port()
