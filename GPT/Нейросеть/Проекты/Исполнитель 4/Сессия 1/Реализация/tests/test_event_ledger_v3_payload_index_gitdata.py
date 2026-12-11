@@ -101,7 +101,7 @@ class ExactCommitGitHub:
 
     @staticmethod
     def _git_blob_sha(content: bytes) -> str:
-        header = b"blob " + str(len(content)).encode("ascii") + b"\\0"
+        header = b"blob " + str(len(content)).encode("ascii") + b"\0"
         return hashlib.sha1(header + content).hexdigest()
 
     def urlopen(self, request, timeout):
@@ -240,3 +240,10 @@ def test_v3_payload_index_reads_nodes_and_location_blobs_through_real_exact_comm
     }
     observed_blob_shas = {route.rsplit("/", 1)[1] for route in blob_gets}
     assert expected_descriptor_blob_shas.issubset(observed_blob_shas)
+
+def test_fixture_git_blob_sha_uses_git_object_header_nul() -> None:
+    content = b"payload"
+    expected = hashlib.sha1(
+        b"blob " + str(len(content)).encode("ascii") + b"\\0" + content
+    ).hexdigest()
+    assert ExactCommitGitHub._git_blob_sha(content) == expected
