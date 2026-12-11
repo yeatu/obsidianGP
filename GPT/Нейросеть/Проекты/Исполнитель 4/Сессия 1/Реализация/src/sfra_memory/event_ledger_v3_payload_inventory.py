@@ -33,6 +33,12 @@ from .payload_chunks import (
     parse_payload_chunk_inventory_path,
 )
 
+# One public v3 reconciliation may touch a cold descriptor prefix (up to 263
+# tree GETs), two chunk prefixes (up to 262 each), and lazy B+ node directories.
+# The single aggregate budget is intentionally larger than the three physical
+# prefix worst-case (787) while remaining a hard per-invocation ceiling.
+MAX_EVENT_LEDGER_V3_PAYLOAD_INVENTORY_TREE_GETS = 2048
+
 _SHA256_REF_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
 _LOCATION_OBJECT_RELATIVE_PATH_RE = re.compile(r"^([0-9a-f]{2})/([0-9a-f]{62})[.]json$")
 _NAMESPACE_PATH_PREFIXES = {
@@ -52,7 +58,8 @@ class EventLedgerV3PayloadInventoryResult:
     location_reference_count: int
     location_descriptor_file_count: int
     payload_chunk_file_count: int
-    tree_get_attempts: int
+    tree_get_attempts: int | None
+    tree_get_budget_enforced: bool
 
 
 def _read_exact(port: Any, commit_sha: str, path: str) -> bytes | None:
@@ -230,7 +237,8 @@ def audit_event_ledger_v3_payload_locations(
     *,
     consume_inventory_item: Callable[[str], None] | None = None,
     max_map_references: int = 100_000,
-    max_tree_gets: int = MAX_PAYLOAD_CHUNK_NAMESPACE_TREE_GETS,
+    max_tree_gets: int = MAX_EVENT_LEDGER_V3_PAYLOAD_INVENTORY_TREE_GETS,
+    tree_get_budget: GitTreeRequestBudget | None = None,
 ) -> EventLedgerV3PayloadInventoryResult:
     """Reconcile v3 map references, descriptor objects and physical chunks at one commit.
 
@@ -263,11 +271,15 @@ def audit_event_ledger_v3_payload_locations(
         raise EventLedgerV3PayloadInventoryError("v3 payload map reference bound is invalid")
     if (
         type(max_tree_gets) is not int
-        or not 1 <= max_tree_gets <= MAX_PAYLOAD_CHUNK_NAMESPACE_TREE_GETS
+        or not 1 <= max_tree_gets <= MAX_EVENT_LEDGER_V3_PAYLOAD_INVENTORY_TREE_GETS
     ):
         raise EventLedgerV3PayloadInventoryError(
-            "v3 payload inventory Tree GET budget must be a positive integer "
-            f"no greater than {MAX_PAYLOAD_CHUNK_NAMESPACE_TREE_GETS}"
+            "v3 payload inventory aggregate Tree GET budget must be a positive integer "
+            f"no greater than {MAX_EVENT_LEDGER_V3_PAYLOAD_INVENTORY_TREE_GETS}"
+        )
+    if tree_get_budget is not None and not isinstance(tree_get_budget, GitTreeRequestBudget):
+        raise EventLedgerV3PayloadInventoryError(
+            "v3 payload inventory shared Tree GET budget has an invalid type"
         )
 
     reference_count = payload_index.location_reference_count
@@ -285,7 +297,17 @@ def audit_event_ledger_v3_payload_locations(
             "v3 payload inventory requires iter_file_entries() and read_blob_entry() together"
         )
     use_blob_entries = has_file_entries and has_blob_reader
-    tree_get_budget = GitTreeRequestBudget(max_tree_gets) if use_blob_entries else None
+    if use_blob_entries:
+        if tree_get_budget is None:
+            tree_get_budget = GitTreeRequestBudget(max_tree_gets)
+        elif tree_get_budget.limit > max_tree_gets:
+            raise EventLedgerV3PayloadInventoryError(
+                "shared Tree GET budget exceeds the configured aggregate inventory ceiling"
+            )
+    elif tree_get_budget is not None:
+        raise EventLedgerV3PayloadInventoryError(
+            "a shared Tree GET budget requires the paired immutable blob-entry capability"
+        )
     iter_paths = getattr(port, "iter_paths", None)
     if not use_blob_entries and not callable(iter_paths):
         raise EventLedgerV3PayloadInventoryError(
@@ -445,6 +467,36 @@ def audit_event_ledger_v3_payload_locations(
                                     f"{MAX_FILES_PER_PREFIX_SHARD}-file limit"
                                 )
                         consume("payload chunks")
+                        map_key = payload_chunk_key(namespace, chunk_sha)
+                        row = connection.execute(
+                            "SELECT namespace, chunk_sha256, path, path_scheme, descriptor_seen, chunk_seen "
+                            "FROM payload_locations WHERE map_key = ?",
+                            (map_key,),
+                        ).fetchone()
+                        chunk_file_count += 1
+                        if row is None:
+                            # The path itself proves this is not indexed. Avoid
+                            # fetching its bytes merely to count an orphan.
+                            orphan_chunk_count += 1
+                            continue
+                        if row[4] != 1:
+                            raise EventLedgerV3PayloadInventoryError(
+                                "v3 payload chunk has no verified location descriptor"
+                            )
+                        if (
+                            row[0] != namespace
+                            or row[1] != chunk_sha
+                            or row[2] != path
+                            or row[3] != path_scheme
+                        ):
+                            # Same digest at a different path/scheme is an
+                            # unindexed physical duplicate, not the map target.
+                            orphan_chunk_count += 1
+                            continue
+                        if row[5] != 0:
+                            orphan_chunk_count += 1
+                            continue
+
                         raw = _read_inventory_blob(
                             port,
                             commit_sha,
@@ -461,33 +513,6 @@ def audit_event_ledger_v3_payload_locations(
                         ):
                             raise EventLedgerV3PayloadInventoryError(
                                 "v3 physical payload chunk is corrupt or does not match its path digest"
-                            )
-                        map_key = payload_chunk_key(namespace, chunk_sha)
-                        row = connection.execute(
-                            "SELECT namespace, chunk_sha256, path, path_scheme, descriptor_seen, chunk_seen "
-                            "FROM payload_locations WHERE map_key = ?",
-                            (map_key,),
-                        ).fetchone()
-                        chunk_file_count += 1
-                        if row is None:
-                            orphan_chunk_count += 1
-                            continue
-                        if row[4] != 1:
-                            raise EventLedgerV3PayloadInventoryError(
-                                "v3 payload chunk has no verified location descriptor"
-                            )
-                        if (
-                            row[0] != namespace
-                            or row[1] != chunk_sha
-                            or row[2] != path
-                            or row[3] != path_scheme
-                        ):
-                            raise EventLedgerV3PayloadInventoryError(
-                                "v3 physical payload chunk path or scheme disagrees with its location descriptor"
-                            )
-                        if row[5] != 0:
-                            raise EventLedgerV3PayloadInventoryError(
-                                "v3 payload location resolves to more than one physical chunk file"
                             )
                         connection.execute(
                             "UPDATE payload_locations SET chunk_seen = 1 WHERE map_key = ?",
@@ -531,5 +556,6 @@ def audit_event_ledger_v3_payload_locations(
         location_reference_count=reference_count,
         location_descriptor_file_count=descriptor_file_count,
         payload_chunk_file_count=chunk_file_count,
-        tree_get_attempts=0 if tree_get_budget is None else tree_get_budget.used,
+        tree_get_attempts=None if tree_get_budget is None else tree_get_budget.used,
+        tree_get_budget_enforced=tree_get_budget is not None,
     )
