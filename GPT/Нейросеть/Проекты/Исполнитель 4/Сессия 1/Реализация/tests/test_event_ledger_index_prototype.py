@@ -4776,10 +4776,16 @@ def test_network_terminal_path_inventories_share_invocation_tree_budget() -> Non
                     size=len(snapshot[entry_path]),
                 )
 
+    def read_blob_entry(entry) -> bytes:
+        assert entry.commit_sha == exact_commit
+        raw = snapshot.get(entry.path)
+        assert raw is not None and len(raw) == entry.size
+        return raw
+
     port.network_backed = True
     port.read_file_streaming_with_budget = read_file_streaming_with_budget
-    # These path-only scans need tree-entry metadata, not blob contents.
     port.iter_file_entries = iter_file_entries
+    port.read_blob_entry = read_blob_entry
 
     result = audit_event_ledger_stream(
         port,
