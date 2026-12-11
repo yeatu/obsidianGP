@@ -1195,24 +1195,48 @@ class GatewayService:
         credential_scope: str,
         circuit_resource: str,
     ) -> float:
+        def valid_retry_timestamp(value: float) -> bool:
+            if not math.isfinite(value):
+                return False
+            # GatewayThrottled formats this value as a UTC datetime. Reject finite
+            # but out-of-range timestamps as malformed upstream header data too.
+            try:
+                datetime.fromtimestamp(value, timezone.utc)
+            except (OSError, OverflowError, ValueError):
+                return False
+            return True
+
         retry_after = _header(headers, "Retry-After")
         if retry_after:
             try:
-                return now + max(0.0, float(retry_after))
+                retry_after_seconds = float(retry_after)
             except ValueError:
                 try:
                     parsed = parsedate_to_datetime(retry_after)
                     if parsed.tzinfo is None:
                         parsed = parsed.replace(tzinfo=timezone.utc)
-                    return max(now, parsed.timestamp())
-                except (TypeError, ValueError, OverflowError):
+                    parsed_timestamp = parsed.timestamp()
+                    if valid_retry_timestamp(parsed_timestamp):
+                        retry_at = max(now, parsed_timestamp)
+                        if valid_retry_timestamp(retry_at):
+                            return retry_at
+                except (TypeError, ValueError, OverflowError, OSError):
                     pass
+            else:
+                if math.isfinite(retry_after_seconds):
+                    retry_at = now + max(0.0, retry_after_seconds)
+                    if valid_retry_timestamp(retry_at):
+                        return retry_at
 
         remaining = _header(headers, "X-RateLimit-Remaining")
         reset = _header(headers, "X-RateLimit-Reset")
         if remaining == "0" and reset:
             try:
-                return max(now, float(reset))
+                reset_timestamp = float(reset)
+                if math.isfinite(reset_timestamp):
+                    retry_at = max(now, reset_timestamp)
+                    if valid_retry_timestamp(retry_at):
+                        return retry_at
             except ValueError:
                 pass
 
