@@ -4156,6 +4156,24 @@ def audit_event_ledger_stream(
                 "orphan payload-chunk scan requires exact-commit iter_file_entries()/read_blob_entry() "
                 "or iter_paths() support"
             )
+        # V2 has one physical file per unique exact-index reference. Every
+        # manifest-part occurrence was already charged during replay, and every
+        # continuation replays that same prefix again. Check the full M + R
+        # lower bound before opening either namespace directory so the Auditor
+        # cannot issue a cursor that can never complete under this profile.
+        indexed_chunk_count = pair.payload_chunk_count
+        if type(indexed_chunk_count) is not int or indexed_chunk_count < 0:
+            raise EventLedgerStreamAuditError(
+                "v2 payload index chunk count is invalid"
+            )
+        minimum_complete_items = inventory_items_scanned + indexed_chunk_count
+        if minimum_complete_items > max_items_per_invocation:
+            raise EventLedgerStreamAuditError(
+                "v2 payload inventory cannot complete under the shared item budget: "
+                f"{inventory_items_scanned} replay item(s) plus {indexed_chunk_count} "
+                f"indexed physical chunk file(s) require at least {minimum_complete_items} "
+                f"items, but the selected profile allows {max_items_per_invocation}"
+            )
         payload_chunk_file_count = 0
         orphan_payload_chunk_file_count = 0
         indexed_payload_chunk_file_count = 0
