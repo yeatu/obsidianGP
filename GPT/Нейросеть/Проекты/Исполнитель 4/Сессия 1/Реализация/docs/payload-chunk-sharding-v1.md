@@ -15,19 +15,18 @@ A flat directory eventually exceeds provider/Git tree enumeration limits even wh
 
 Keep the existing flat path as manifest version 1. Introduce a new explicit manifest version 2 whose part path is derived from the namespace and digest:
 
-    memory/v1/{namespace}/chunks/sha256/{h0h1}/{h2h3}/{h4...h63}.bin
+    memory/v1/{namespace}/chunks/sha256/{h0h1}/{h2...h63}.bin
 
 Where:
 
 - namespace is exactly interactions or artifacts;
 - h0...h63 are the 64 lowercase hexadecimal characters of the raw SHA-256 digest;
-- the first two hex characters form the first shard;
-- the next two hex characters form the second shard;
-- the remaining 60 characters form the filename.
+- the first two hex characters form the only shard directory;
+- the remaining 62 characters form the filename.
 
 Example shape only:
 
-    memory/v1/interactions/chunks/sha256/ab/cd/ef0123...<remaining hex>.bin
+    memory/v1/interactions/chunks/sha256/ab/cd...<remaining hex>.bin
 
 The path is deterministic. The writer must recompute it from the digest and reject a caller-supplied path that differs. No arbitrary path prefix, traversal segment, alternate case, extension, or namespace is accepted.
 
@@ -73,7 +72,7 @@ For the proposed two-level scheme, the auditor can call iter_paths once per name
     memory/v1/interactions/chunks/sha256/
     memory/v1/artifacts/chunks/sha256/
 
-The iterator walks the 256 first-level directories, their 256 second-level directories, and the digest files below them. Each leaf directory contains only digests sharing the first four hex characters. The audit then:
+The iterator walks the 256 first-level directories and the digest files below them. Each shard directory contains only digests sharing the first two hex characters. This avoids the two-level design's fan-out of up to 65,536 occupied leaf directories. The audit then:
 
 1. Validates each yielded path against the canonical digest-derived path and expected namespace.
 2. Reads the bytes at the pinned commit and verifies the declared size and SHA-256.
@@ -81,7 +80,13 @@ The iterator walks the 256 first-level directories, their 256 second-level direc
 4. Counts indexed and unindexed files. After the stream ends, compares the physical file count with the location-root count. A second physical path for one key fails because only the one descriptor path can match; missing indexed files and unindexed physical files also fail.
 5. Clears B+ node caches at bounded intervals, as the existing streaming audit does.
 
-The path layout bounds direct directory responses rather than imposing a cap on the total number of chunks in a namespace. Hash distribution is not treated as a proof: any individual directory that exceeds the configured direct-entry, response-byte or traversal-frontier bound fails closed. The auditor must not fall back to a global tree index.
+The path layout bounds direct directory responses. Because iter_paths() does not impose an aggregate file limit for the requested prefix, the Auditor must enforce a caller-side MAX_FILES_PER_SHARD = 16,384 while counting every yielded file within each first-level shard. It must stop and fail closed immediately after the count exceeds that bound; it must not retain a shard's full path list or fall back to a global tree index.
+
+This gives a hard upper bound of 256 × 16,384 = 4,194,304 distinct chunk files per namespace for this path-scheme version. That is a theoretical storage-layout ceiling, not a throughput guarantee. At one million uniformly distributed digests the mean is about 3,907 files per shard. Skewed/adversarial distributions can hit the per-shard cap earlier and must fail closed. A practical supported operating target must leave headroom below the mathematical ceiling.
+
+The expected Git Trees enumeration cost is approximately one iter_paths() prefix-resolution walk plus one request for each of the 256 occupied shard directories: at most about 262 tree reads per namespace (about 524 for both namespaces), excluding cache hits and retries. This is the relevant directory-enumeration budget and avoids the tens of thousands of leaf-directory requests caused by a two-level 2×2 scheme.
+
+Important limitation: the current audit verifies chunk bytes against SHA-256 by fetching each blob individually. Therefore complete content verification still costs O(number of distinct chunks) blob reads, even after path sharding. The 524-tree-read estimate does not include those blob GETs. A multi-million-chunk full audit is not an acceptable operational claim based on directory sharding alone. Before claiming that scale, a separate versioned bounded-pack/batched-verification design or an explicit resumable per-invocation I/O budget is required.
 
 The selected depth is a versioned capacity choice, not an assumption that hashing makes the problem disappear. Before increasing the supported corpus ceiling, define a new path-scheme version with a deeper scan partition and prove its worst-case per-directory entries, API request count, response bytes, and failure behavior.
 
@@ -97,7 +102,7 @@ The selected depth is a versioned capacity choice, not an assumption that hashin
 ## Synthetic acceptance matrix
 
 - Canonical path derivation for all-zero, all-f, and mixed digests; both namespaces.
-- First- and second-level shard boundary cases, including equal first-byte and different second-byte digests.
+- First-level shard boundary cases, including equal first-byte and different second-byte digests.
 - Reject uppercase hex, malformed lengths, wrong extension, wrong namespace, traversal paths and a manifest path that does not equal the derived path.
 - Manifest v1 flat-path compatibility and manifest v2 sharded-path compatibility at the same exact commit.
 - Reject unknown manifest versions and mixed path rules.
@@ -106,7 +111,9 @@ The selected depth is a versioned capacity choice, not an assumption that hashin
 - Reject a second physical copy of the same namespace+digest, even when both copies contain identical bytes.
 - Reject v2 digest-only root descriptors where location descriptors are required; preserve read-only v2 compatibility without silent conversion.
 - Detect missing referenced files, corrupt bytes, wrong filenames, unindexed orphan files and index entries with no physical file.
-- Exercise a shard just below, at, and above its configured enumeration bound; above-bound behavior must fail closed without building a global path index.
+- Exercise a shard just below, at, and above MAX_FILES_PER_SHARD=16,384; above-bound behavior must fail closed without building a global path index.
+- Assert the two-namespace directory-enumeration budget is no more than about 524 tree reads on a cache-cold exact-commit fixture.
+- Count blob payload reads separately and do not claim O(1) full-audit I/O; validate any future batching/pack design against the Git blob-size ceiling.
 - Verify exact-commit reads when the branch head advances after the audited snapshot is pinned.
 - Inject a stale expected-head conflict and prove that catalogue, EventLedger roots, HEAD, objects and chunks publish only on a successful retry.
 - Run the full adapter path with the actual GitHubGitDataPort fake transport and _tree_index() disabled.
@@ -117,4 +124,4 @@ This proposal is candidate-only. Existing v1 flat chunk paths remain unchanged a
 
 ## Open design gate
 
-The two-level prefix scheme is a concrete candidate, not a claim of unlimited capacity. The current adapter source already implements depth-first bounded subtree enumeration with the limits recorded above. Acceptance still requires synthetic integration tests that exercise direct-directory entry limits, response-byte limits, pending-frontier limits, and exact-commit orphan reconciliation against the actual GitHubGitDataPort fake transport. If those tests expose a limit, the path scheme or iterator contract must be revised before acceptance.
+The one-level prefix scheme is a concrete candidate, not a claim of unlimited capacity. The current adapter source already implements depth-first bounded subtree enumeration with per-directory entry/response and pending-frontier limits. Acceptance requires synthetic integration tests for the caller-side 16,384-file shard cap, direct-directory entry limits, response-byte limits, pending-frontier limits, exact-commit orphan reconciliation and the expected tree-request count against the actual GitHubGitDataPort fake transport. Content-blob request counts must be measured and reported separately.
