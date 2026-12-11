@@ -1,0 +1,246 @@
+from __future__ import annotations
+
+from typing import Iterator
+
+import pytest
+
+from sfra_memory.canonical import canonical_json_bytes, content_digest
+from sfra_memory.catalogue_index import (
+    CATALOGUE_INDEX_NODE_PATH_PREFIX if False else INDEX_NODE_PATH_PREFIX,
+)
+from sfra_memory.catalogue_index import CatalogueIndexPair, PersistentBPlusTree
+from sfra_memory.catalogue_object_audit import CATALOGUE_FAMILIES
+from sfra_memory.event_ledger import (
+    EVENT_LEDGER_HEAD_PATH,
+    EVENT_LEDGER_NODE_PATH_PREFIX,
+    EVENT_LEDGER_ROOT_PATH_PREFIX,
+    build_event_ledger_indexes,
+    event_ledger_root_path,
+)
+from sfra_memory.facet_assignment_lineage import (
+    FACET_ASSIGNMENT_LINEAGE_HEAD_PATH,
+    FACET_ASSIGNMENT_LINEAGE_NODE_PATH_PREFIX,
+    FacetAssignmentLineageIndex,
+    build_facet_assignment_lineage_head,
+    facet_assignment_lineage_node_path,
+    facet_assignment_lineage_root_path,
+)
+from sfra_memory.github_gitdata import MEMORY_BRANCH, MEMORY_ROOT
+from sfra_memory.historical_index_audit import (
+    HistoricalIndexAuditError,
+    audit_historical_index_nodes,
+)
+
+
+PINNED_COMMIT = "a" * 40
+CATALOGUE_NODE_PREFIX = INDEX_NODE_PATH_PREFIX
+
+
+class FixturePort:
+    def __init__(self, files: dict[str, bytes]) -> None:
+        self.files = dict(files)
+        self.reads: list[tuple[str, str]] = []
+
+    def read_file(self, commit_sha: str, path: str) -> bytes | None:
+        self.reads.append((commit_sha, path))
+        if commit_sha != PINNED_COMMIT:
+            raise AssertionError("audit escaped its pinned commit")
+        return self.files.get(path)
+
+    def read_file_streaming(self, commit_sha: str, path: str) -> bytes | None:
+        return self.read_file(commit_sha, path)
+
+    def iter_paths(self, commit_sha: str, prefix: str) -> Iterator[str]:
+        if commit_sha != PINNED_COMMIT:
+            raise AssertionError("path inventory escaped its pinned commit")
+        yield from sorted(path for path in self.files if path.startswith(prefix))
+
+
+def catalogue_node_path(digest: str) -> str:
+    return CATALOGUE_NODE_PREFIX + digest.split(":", 1)[1] + ".json"
+
+
+def add_catalogue_history(files: dict[str, bytes], family: str) -> dict[str, object]:
+    ordered = PersistentBPlusTree("ordered", leaf_capacity=2, fanout=3)
+    membership = PersistentBPlusTree("membership", leaf_capacity=2, fanout=3)
+    pair = CatalogueIndexPair(ordered, membership)
+    prefix = f"{MEMORY_ROOT}catalogue/index-roots/{family}/sha256/"
+
+    def save_root() -> dict[str, object]:
+        for tree in (pair.ordered, pair.membership):
+            for digest, raw in tree.created_nodes.items():
+                files[catalogue_node_path(digest)] = raw
+        raw_root = pair.root_descriptor()
+        root_sha = content_digest(raw_root)
+        root_path = prefix + root_sha.split(":", 1)[1] + ".json"
+        files[root_path] = raw_root
+        return {
+            "count": pair.ordered.root.count,
+            "path": root_path,
+            "sha256": root_sha,
+        }
+
+    pointer = save_root()
+    for number in range(1, 8):
+        pair.append(f"sha256:{number:064x}")
+        pointer = save_root()
+    return pointer
+
+
+def add_event_ledger_root(files: dict[str, bytes]) -> str:
+    pair, root_bytes = build_event_ledger_indexes(
+        [],
+        leaf_capacity=2,
+        fanout=3,
+    )
+    for tree in (pair.ordered, pair.event_ids, pair.event_digests, pair.payload_chunks):
+        for digest, raw in tree.created_nodes.items():
+            files[event_ledger_root_node_path(digest)] = raw
+    root_sha = content_digest(root_bytes)
+    root_path = event_ledger_root_path(root_sha)
+    files[root_path] = root_bytes
+    files[EVENT_LEDGER_HEAD_PATH] = canonical_json_bytes({
+        "format": "sfra.memory.event-ledger-head.v2",
+        "schema_version": 2,
+        "sequence": 0,
+        "event_count": 0,
+        "event_id_key": None,
+        "event_sha256": None,
+        "previous_event_sha256": None,
+        "root_path": root_path,
+        "root_sha256": root_sha,
+    })
+    return root_sha
+
+
+def event_ledger_root_node_path(digest: str) -> str:
+    hex_digest = digest.split(":", 1)[1]
+    return EVENT_LEDGER_NODE_PATH_PREFIX + hex_digest[:2] + "/" + hex_digest[2:] + ".json"
+
+
+def add_lineage_root(files: dict[str, bytes], event_root_sha: str) -> None:
+    index = FacetAssignmentLineageIndex.create_empty(
+        leaf_capacity=2,
+        fanout=3,
+        commit_sha=PINNED_COMMIT,
+    )
+    root_bytes = index.root_descriptor()
+    for tree in (
+        index.assignment_sequences,
+        index.assignment_ids,
+        index.reviewed_successors,
+        index.cardinality_groups,
+    ):
+        for digest, raw in tree.created_nodes.items():
+            files[facet_assignment_lineage_node_path(digest)] = raw
+    files[FACET_ASSIGNMENT_LINEAGE_HEAD_PATH] = build_facet_assignment_lineage_head(
+        event_count=0,
+        event_ledger_root_sha256=event_root_sha,
+        lineage_root_bytes=root_bytes,
+    )
+    root_sha = content_digest(root_bytes)
+    files[facet_assignment_lineage_root_path(root_sha)] = root_bytes
+
+
+def populated_fixture() -> FixturePort:
+    files: dict[str, bytes] = {}
+    indexes = {
+        family: add_catalogue_history(files, family)
+        for family in CATALOGUE_FAMILIES
+    }
+    event_root_sha = add_event_ledger_root(files)
+    add_lineage_root(files, event_root_sha)
+    files[f"{MEMORY_ROOT}catalogue/current.json"] = canonical_json_bytes({
+        "format": "sfra.memory.catalogue.v2",
+        "schema_version": 2,
+        "generation": 0,
+        "branch": MEMORY_BRANCH,
+        "root": "memory/v1",
+        "taxonomy": {
+            "taxonomy_id": "sfra.core",
+            "version": 1,
+            "path": f"{MEMORY_ROOT}taxonomy/core-v1.json",
+            "sha256": None,
+            "status": "draft",
+        },
+        "source_snapshots": [],
+        "catalogue_indexes": indexes,
+        "event_head": None,
+        "updated_at": None,
+    })
+    return FixturePort(files)
+
+
+def test_historical_audit_reaches_every_retained_path_copy_root_without_false_orphans():
+    port = populated_fixture()
+
+    report = audit_historical_index_nodes(port, PINNED_COMMIT)
+
+    assert report.commit_sha == PINNED_COMMIT
+    assert report.catalogue_root_descriptor_count == len(CATALOGUE_FAMILIES) * 8
+    assert report.event_ledger_root_descriptor_count == 1
+    assert report.facet_lineage_root_descriptor_count == 1
+    assert report.root_descriptor_count == len(CATALOGUE_FAMILIES) * 8 + 2
+    assert report.node_file_count == report.reachable_node_count
+    assert report.orphan_node_count == 0
+    assert report.node_total_bytes > 0
+    assert dict(report.namespace_node_counts)["catalogue"] > 0
+    assert dict(report.namespace_node_counts)["event_ledger"] == 4
+    assert dict(report.namespace_node_counts)["facet_lineage"] == 4
+    assert port.reads
+    assert {sha for sha, _path in port.reads} == {PINNED_COMMIT}
+
+
+def test_historical_audit_rejects_a_node_file_not_reachable_from_any_retained_root():
+    port = populated_fixture()
+    orphan = canonical_json_bytes({
+        "entries": [
+            ["sha256:" + "f" * 64, "sha256:" + "e" * 64],
+        ],
+        "format": "sfra.memory.catalogue-index-node.v2",
+        "kind": "mapping",
+        "leaf": True,
+        "schema_version": 2,
+    })
+    digest = content_digest(orphan)
+    port.files[catalogue_node_path(digest)] = orphan
+
+    with pytest.raises(HistoricalIndexAuditError, match="orphan node file"):
+        audit_historical_index_nodes(port, PINNED_COMMIT)
+
+
+def test_historical_audit_fails_when_a_historical_root_references_a_missing_node():
+    port = populated_fixture()
+    event_node = next(
+        path for path in port.files
+        if path.startswith(EVENT_LEDGER_NODE_PATH_PREFIX)
+    )
+    del port.files[event_node]
+
+    with pytest.raises(HistoricalIndexAuditError, match="missing or corrupt"):
+        audit_historical_index_nodes(port, PINNED_COMMIT)
+
+
+def test_historical_audit_checks_current_catalogue_root_anchors():
+    port = populated_fixture()
+    catalogue_path = f"{MEMORY_ROOT}catalogue/current.json"
+    catalogue = __import__("json").loads(port.files[catalogue_path])
+    catalogue["catalogue_indexes"]["knowledge_records"]["sha256"] = "sha256:" + "0" * 64
+    port.files[catalogue_path] = canonical_json_bytes(catalogue)
+
+    with pytest.raises(HistoricalIndexAuditError, match="non-canonical root path"):
+        audit_historical_index_nodes(port, PINNED_COMMIT)
+
+
+@pytest.mark.parametrize(
+    "limits",
+    [
+        {"max_root_descriptors": 0},
+        {"max_node_files": 0},
+        {"max_pending_nodes": True},
+        {"max_reachable_nodes": 0},
+    ],
+)
+def test_historical_audit_rejects_invalid_resource_bounds(limits):
+    with pytest.raises(HistoricalIndexAuditError, match="configured bound"):
+        audit_historical_index_nodes(populated_fixture(), PINNED_COMMIT, **limits)
