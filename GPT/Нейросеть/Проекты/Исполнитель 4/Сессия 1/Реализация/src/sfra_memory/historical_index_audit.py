@@ -406,8 +406,73 @@ def _event_ledger_trees(
     commit_sha: str,
     root_bytes: bytes,
 ) -> tuple[list[PersistentBPlusTree], int]:
-    pair = EventLedgerIndexPair.from_root_descriptor(port, commit_sha, root_bytes)
-    return [pair.ordered, pair.event_ids, pair.event_digests, pair.payload_chunks], pair.event_count
+    """Open the four retained EventLedger B+ roots under their declared version.
+
+    v3 changes the semantic meaning of the fourth-root values but reuses the
+    same SHA-256 mapping-leaf format, NodeRef envelope and immutable node
+    namespace. Validate the explicit v3 marker first, then open the common
+    four-root geometry through the strict v2 structural parser. The generic
+    mapping tree accepts the v3 descriptor SHA-256 values without interpreting
+    them as chunk digests.
+    """
+    from .event_ledger_payload_contract import (
+        EVENT_LEDGER_V2_FORMAT,
+        parse_payload_chunk_root_value_contract,
+    )
+    try:
+        contract = parse_payload_chunk_root_value_contract(root_bytes)
+        if contract.schema_version == 2:
+            pair = EventLedgerIndexPair.from_root_descriptor(
+                port,
+                commit_sha,
+                root_bytes,
+            )
+            return [
+                pair.ordered,
+                pair.event_ids,
+                pair.event_digests,
+                pair.payload_chunks,
+            ], pair.event_count
+
+        if contract.schema_version != 3:
+            raise HistoricalIndexAuditError(
+                "retained EventLedger root declares an unsupported schema version"
+            )
+
+        root = _strict_json_object(root_bytes, "EventLedger v3 root descriptor")
+
+        # The v3 marker has already been checked by the payload value contract.
+        # Its B+ node envelope and all four NodeRefs are unchanged; only the
+        # fourth-root value semantics differ. Open the complete graph once via
+        # the strict common v2 B+ descriptor parser. Mapping leaves accept
+        # SHA-256 values, which is exactly the v3 location-descriptor reference
+        # representation. This avoids resolving the fourth root twice.
+        legacy_view = dict(root)
+        legacy_view["format"] = EVENT_LEDGER_V2_FORMAT
+        legacy_view["schema_version"] = 2
+        legacy_view.pop("payload_chunk_value", None)
+        pair = EventLedgerIndexPair.from_root_descriptor(
+            port,
+            commit_sha,
+            canonical_json_bytes(legacy_view),
+        )
+        return [
+            pair.ordered,
+            pair.event_ids,
+            pair.event_digests,
+            pair.payload_chunks,
+        ], pair.event_count
+    except HistoricalIndexAuditError:
+        raise
+    except (
+        CatalogueIndexError,
+        EventLedgerIndexError,
+        ValueError,
+        TypeError,
+    ) as exc:
+        raise HistoricalIndexAuditError(
+            f"retained EventLedger root is invalid or unsupported: {exc}"
+        ) from None
 
 
 def _lineage_trees(
