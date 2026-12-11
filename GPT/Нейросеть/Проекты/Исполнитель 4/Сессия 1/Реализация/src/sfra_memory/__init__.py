@@ -13,6 +13,11 @@ from .store import AppendResult, IdempotencyConflict, MemoryStore, MemoryStoreEr
 from .reader import MemoryReadError, MemoryReader
 from .write_request import MemoryWriteRequestError, process_write_request
 from .auditor import MemoryAuditError, MemoryAuditor
+from .catalogue_object_audit import (
+    CatalogueObjectAuditError,
+    CatalogueObjectAuditResult,
+    audit_catalogue_object_files,
+)
 
 __all__ = [
     "AppendResult",
@@ -31,6 +36,9 @@ __all__ = [
     "MemoryReadError",
     "MemoryAuditError",
     "MemoryAuditor",
+    "CatalogueObjectAuditError",
+    "CatalogueObjectAuditResult",
+    "audit_catalogue_object_files",
     "MemoryWriteRequestError",
     "process_write_request",
     "canonical_json_bytes",
