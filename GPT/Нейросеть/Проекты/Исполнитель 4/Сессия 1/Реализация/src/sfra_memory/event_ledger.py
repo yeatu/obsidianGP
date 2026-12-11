@@ -1523,6 +1523,7 @@ def audit_event_ledger_stream(
     scan_orphan_facet_assignment_references: bool = False,
     scan_catalogue_objects: bool = False,
     resume_cursor: str | None = None,
+    phase_resume_cursor: str | None = None,
     max_pages: int | None = None,
     max_work_pages: int | None = None,
     max_items_per_invocation: int = MAX_AUDIT_ITEMS_PER_INVOCATION,
@@ -1639,7 +1640,18 @@ def audit_event_ledger_stream(
                 "to bound exact-prefix EventLedger replay"
             )
 
-    canonical_cursor_token = (
+    if resume_cursor is not None and phase_resume_cursor is not None:
+        raise EventLedgerStreamAuditError(
+            "resume_cursor and phase_resume_cursor cannot be used together"
+        )
+    if phase_resume_cursor is not None and (
+        not isinstance(phase_resume_cursor, str)
+        or not phase_resume_cursor.startswith(AUDIT_RESUME_CURSOR_PREFIX)
+    ):
+        raise EventLedgerStreamAuditError(
+            "phase_resume_cursor must use the canonical audit resume cursor format"
+        )
+    canonical_event_cursor_token = (
         resume_cursor
         if isinstance(resume_cursor, str)
         and resume_cursor.startswith(AUDIT_RESUME_CURSOR_PREFIX)
@@ -1879,7 +1891,7 @@ def audit_event_ledger_stream(
         inventory_items_scanned += 1
 
     resume_position = 0
-    if resume_cursor is not None and canonical_cursor_token is None:
+    if resume_cursor is not None and canonical_event_cursor_token is None:
         cursor = _decode_event_ledger_audit_cursor(resume_cursor)
         cursor_fields = {
             "format",
@@ -2085,17 +2097,22 @@ def audit_event_ledger_stream(
         ) from exc
 
     phase_cursor: AuditResumeCursor | None = None
-    if canonical_cursor_token is not None:
+    active_canonical_token = (
+        phase_resume_cursor
+        if phase_resume_cursor is not None
+        else canonical_event_cursor_token
+    )
+    if active_canonical_token is not None:
         try:
-            phase_cursor = AuditResumeCursor.decode(
-                canonical_cursor_token,
+            decoded_cursor = AuditResumeCursor.decode(
+                active_canonical_token,
                 expected_profile=audit_profile,
                 expected_snapshot=audit_snapshot,
                 expected_event_count=event_count,
             )
             replay_plan = build_audit_replay_plan(
                 audit_profile,
-                phase_cursor,
+                decoded_cursor,
                 snapshot=audit_snapshot,
                 event_count=event_count,
             )
@@ -2104,17 +2121,11 @@ def audit_event_ledger_stream(
                 f"canonical audit resume cursor is invalid: {exc}"
             ) from exc
 
-        if phase_cursor.phase == "events":
-            if (
-                len(replay_plan) != 1
-                or replay_plan[0].phase != "events"
-                or replay_plan[0].stop_after_items != phase_cursor.phase_position
-            ):
+        if phase_resume_cursor is not None:
+            if decoded_cursor.phase != "orphan_event_records":
                 raise EventLedgerStreamAuditError(
-                    "canonical EventLedger event cursor produced an unexpected replay plan"
+                    "phase_resume_cursor must target the orphan_event_records terminal phase"
                 )
-            resume_position = phase_cursor.phase_position
-        elif phase_cursor.phase == "orphan_event_records":
             if max_phase_items_per_invocation is None:
                 raise EventLedgerStreamAuditError(
                     "orphan-event inventory cursor requires the profile-bound "
@@ -2128,17 +2139,28 @@ def audit_event_ledger_stream(
                 or tuple(step.phase for step in replay_plan[:-1]) != expected_predecessors
                 or any(step.stop_after_items is not None for step in replay_plan[:-1])
                 or replay_plan[-1].phase != "orphan_event_records"
-                or replay_plan[-1].stop_after_items != phase_cursor.phase_position
+                or replay_plan[-1].stop_after_items != decoded_cursor.phase_position
             ):
                 raise EventLedgerStreamAuditError(
                     "canonical orphan-event inventory cursor produced an unexpected replay plan"
                 )
+            phase_cursor = decoded_cursor
         else:
-            raise EventLedgerStreamAuditError(
-                "this EventLedger runtime currently supports canonical events and "
-                "orphan_event_records phase cursors only"
-            )
-    elif max_phase_items_per_invocation is not None:
+            if decoded_cursor.phase != "events":
+                raise EventLedgerStreamAuditError(
+                    "resume_cursor accepts only the canonical events phase; "
+                    "use phase_resume_cursor for terminal inventory"
+                )
+            if (
+                len(replay_plan) != 1
+                or replay_plan[0].phase != "events"
+                or replay_plan[0].stop_after_items != decoded_cursor.phase_position
+            ):
+                raise EventLedgerStreamAuditError(
+                    "canonical EventLedger event cursor produced an unexpected replay plan"
+                )
+            resume_position = decoded_cursor.phase_position
+    elif max_phase_items_per_invocation is not None and phase_resume_cursor is None:
         # Validate that the entire prerequisite event replay can complete
         # before the first event page is read.
         try:
