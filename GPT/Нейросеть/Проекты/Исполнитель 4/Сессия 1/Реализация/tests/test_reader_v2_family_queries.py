@@ -880,3 +880,86 @@ def test_candidate_v2_assignment_rejects_empty_target_type_before_taxonomy(monke
             limit=10,
             commit_sha=COMMIT,
         )
+
+
+
+def test_candidate_v2_store_append_round_trips_into_reader_facet_query() -> None:
+    from sfra_memory.store import MemoryStore
+    from test_store import (
+        make_candidate_assignment,
+        make_v2_fake_port,
+        seed_candidate_assignment_environment,
+    )
+
+    # The Store starts from an empty synthetic v2 catalogue and writes every
+    # immutable object, B+ root/node, EventLedger update and assignment lineage
+    # commit. The Reader then consumes only the resulting exact commit.
+    port = make_v2_fake_port()
+    taxonomy_sha = seed_candidate_assignment_environment(port)
+    store = MemoryStore(port)
+
+    source_commit = "a" * 40
+    artifact = {
+        "format": "sfra.computation-artifact.v1",
+        "schema_version": 1,
+        "artifact_kind": "b1_context_pack",
+        "created_at": "2026-12-09T12:00:00Z",
+        "source_binding": {
+            "repository": "yeatu/obsidianGP",
+            "branch": "main",
+            "commit_sha": source_commit,
+            "scope": "SFRA_TEST/",
+        },
+        "producer": {"component": "B1", "version": "1.0", "schema_version": 1},
+        "payload": {"media_type": "application/octet-stream"},
+    }
+    appended_artifact = store.append_artifact_payload_v2(
+        artifact,
+        b"synthetic candidate-v2 artifact payload",
+        event_id="reader-store-round-trip-artifact",
+        actor_type="system",
+        actor_id="synthetic-test",
+        created_at=artifact["created_at"],
+    )
+    persisted_artifact = json.loads(
+        port.snapshots[appended_artifact.commit_sha][appended_artifact.object_path]
+    )
+
+    assignment = make_candidate_assignment(
+        created_at="2026-12-09T12:01:00Z",
+    )
+    assignment["target"].update({
+        "target_id": appended_artifact.logical_id,
+        "content_hash": persisted_artifact["payload"]["sha256"],
+        "source_commit_sha": source_commit,
+    })
+    assignment["taxonomy"]["taxonomy_sha256"] = taxonomy_sha
+    assignment["assignment_id"] = logical_record_id(assignment, "assignment_id")
+    appended_assignment = store.append_record_v2(
+        assignment,
+        record_kind="facet_assignment",
+        event_id="reader-store-round-trip-assignment",
+        actor_type="assistant",
+        actor_id="synthetic-test",
+        created_at=assignment["created_at"],
+        target_type="facet_assignment",
+    )
+
+    result = MemoryReader(port).query_memory_records(
+        [{"facet_id": "artifact.kind", "value": "artifact.kind.one"}],
+        states=("proposed",),
+        families=("artifacts",),
+        limit=10,
+        commit_sha=appended_assignment.commit_sha,
+    )
+
+    assert result["memory_commit_sha"] == appended_assignment.commit_sha
+    assert result["family_match_counts"] == {"artifacts": 1}
+    assert result["total_matches"] == 1
+    assert result["candidate_window_full"] is False
+    assert len(result["results"]) == 1
+    selected = result["results"][0]
+    assert selected["family"] == "artifacts"
+    assert selected["object_sha256"] == appended_artifact.object_sha256
+    assert selected["record"]["artifact_id"] == appended_artifact.logical_id
+    assert selected["facet_assignments"] == [assignment]
