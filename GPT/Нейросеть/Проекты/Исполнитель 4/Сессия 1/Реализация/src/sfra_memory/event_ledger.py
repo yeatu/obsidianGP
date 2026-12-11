@@ -1649,6 +1649,7 @@ def audit_event_ledger_stream(
             "computation_artifacts",
         )
     }
+    catalogue_snapshot_sha256: str | None = None
     if catalogue_bytes is not None:
         if len(catalogue_bytes) > MAX_BLOB_BYTES:
             raise EventLedgerStreamAuditError("candidate v2 catalogue is missing or oversized")
@@ -1671,15 +1672,28 @@ def audit_event_ledger_stream(
             )
         _validate_candidate_source_snapshots(catalogue)
         catalogue_indexes = catalogue.get("catalogue_indexes")
-        if not isinstance(catalogue_indexes, Mapping):
-            raise EventLedgerStreamAuditError(
-                "candidate v2 catalogue family index roots are missing"
-            )
-        for family in catalogue_family_roots:
-            pointer = catalogue_indexes.get(family)
-            catalogue_family_roots[family] = (
-                pointer.get("sha256") if isinstance(pointer, Mapping) else None
-            )
+        candidate_roots: dict[str, str] = {}
+        if isinstance(catalogue_indexes, Mapping):
+            for family in catalogue_family_roots:
+                pointer = catalogue_indexes.get(family)
+                digest = pointer.get("sha256") if isinstance(pointer, Mapping) else None
+                if isinstance(digest, str) and SHA256_REF_RE.fullmatch(digest):
+                    candidate_roots[family] = digest
+        # Older taxonomy-only synthetic snapshots may not carry the candidate
+        # family roots. Do not pretend their descriptor is fully root-bound.
+        # Root-dependent phases still fail closed below.
+        if len(candidate_roots) == len(catalogue_family_roots):
+            catalogue_family_roots = candidate_roots
+            catalogue_snapshot_sha256 = content_digest(catalogue_bytes)
+
+    if (
+        "catalogue_objects" in audit_profile.required_phases
+        and catalogue_snapshot_sha256 is None
+    ):
+        raise EventLedgerStreamAuditError(
+            "event-ledger audit snapshot/profile binding failed: "
+            "catalogue_objects phase requires a pinned catalogue descriptor and family roots"
+        )
 
     lineage_family_roots: dict[str, str | None] = {
         "assignment_event_sequence": None,
@@ -1701,9 +1715,7 @@ def audit_event_ledger_stream(
             memory_commit_sha=commit_sha,
             event_head_sha256=content_digest(head_bytes),
             event_root_sha256=head["root_sha256"],
-            catalogue_descriptor_sha256=(
-                None if catalogue_bytes is None else content_digest(catalogue_bytes)
-            ),
+            catalogue_descriptor_sha256=catalogue_snapshot_sha256,
             catalogue_family_root_sha256=catalogue_family_roots,
             facet_assignment_lineage_head_sha256=(
                 None if lineage_head_bytes is None else content_digest(lineage_head_bytes)
