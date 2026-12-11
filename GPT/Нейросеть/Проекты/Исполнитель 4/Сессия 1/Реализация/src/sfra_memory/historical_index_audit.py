@@ -1,0 +1,832 @@
+"""Exact-commit reachability audit for retained candidate B+ index roots.
+
+Every canonical root descriptor retained below the candidate root namespaces is
+treated as a historical root. The audit recursively validates its B+ nodes and
+reconciles the union of reachable node digests with the physical node files.
+Temporary SQLite tables keep repository-wide identity bookkeeping off the
+Python heap; node bytes are read through exact Git blob entries when available.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass
+import json
+import re
+import sqlite3
+import tempfile
+from typing import Any, Iterator, Mapping, Protocol
+
+from .canonical import canonical_json_bytes, content_digest
+from .catalogue_index import (
+    CatalogueIndexError,
+    GIT_SHA_RE,
+    INDEX_NODE_PATH_PREFIX,
+    MAX_PAGE_ENTRIES,
+    NodeRef,
+    PersistentBPlusTree,
+    PersistentCatalogueIndexReader,
+    SHA256_REF_RE,
+)
+from .catalogue_object_audit import CATALOGUE_FAMILIES, CATALOGUE_V2_PATH
+from .event_ledger import (
+    EVENT_LEDGER_HEAD_PATH,
+    EVENT_LEDGER_NODE_PATH_PREFIX,
+    EVENT_LEDGER_ROOT_PATH_PREFIX,
+    EventLedgerIndexError,
+    EventLedgerIndexPair,
+    event_ledger_root_path,
+)
+from .facet_assignment_lineage import (
+    FACET_ASSIGNMENT_LINEAGE_HEAD_PATH,
+    FACET_ASSIGNMENT_LINEAGE_NODE_PATH_PREFIX,
+    FACET_ASSIGNMENT_LINEAGE_ROOT_PATH_PREFIX,
+    FacetAssignmentLineageError,
+    FacetAssignmentLineageIndex,
+    facet_assignment_lineage_root_path,
+    validate_facet_assignment_lineage_head,
+)
+from .github_gitdata import MAX_BLOB_BYTES, MAX_PENDING_TREE_NODES, MEMORY_ROOT
+
+
+CATALOGUE_NODE_PREFIXES = tuple(dict.fromkeys((
+    INDEX_NODE_PATH_PREFIX,
+    "memory/v1/catalogue/index-nodes/sha256/",
+)))
+EVENT_NODE_PREFIXES = (EVENT_LEDGER_NODE_PATH_PREFIX,)
+LINEAGE_NODE_PREFIXES = (FACET_ASSIGNMENT_LINEAGE_NODE_PATH_PREFIX,)
+CATALOGUE_ROOT_PREFIXES = tuple(
+    (
+        f"{MEMORY_ROOT}catalogue/index-roots/{family}/sha256/",
+        family,
+    )
+    for family in CATALOGUE_FAMILIES
+)
+
+
+class HistoricalIndexAuditError(RuntimeError):
+    """A retained candidate B+ root or immutable node failed exact-commit audit."""
+
+
+class HistoricalIndexAuditPort(Protocol):
+    def read_file(self, commit_sha: str, path: str) -> bytes | None: ...
+
+    def iter_paths(self, commit_sha: str, prefix: str) -> Iterator[str]: ...
+
+
+@dataclass(frozen=True, slots=True)
+class HistoricalIndexAuditResult:
+    """Content-free summary of one complete retained-root reachability audit."""
+
+    commit_sha: str
+    root_descriptor_count: int
+    catalogue_root_descriptor_count: int
+    event_ledger_root_descriptor_count: int
+    facet_lineage_root_descriptor_count: int
+    node_file_count: int
+    reachable_node_count: int
+    orphan_node_count: int
+    node_total_bytes: int
+    namespace_node_counts: tuple[tuple[str, int], ...]
+
+
+def _strict_json_object(raw: bytes, label: str) -> dict[str, Any]:
+    def reject_duplicates(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        value: dict[str, Any] = {}
+        for key, item in pairs:
+            if key in value:
+                raise ValueError("duplicate JSON key")
+            value[key] = item
+        return value
+
+    try:
+        value = json.loads(
+            raw.decode("utf-8", errors="strict"),
+            object_pairs_hook=reject_duplicates,
+        )
+        if not isinstance(value, dict) or canonical_json_bytes(value) != raw:
+            raise ValueError("non-canonical object")
+        return value
+    except (UnicodeDecodeError, json.JSONDecodeError, TypeError, ValueError):
+        raise HistoricalIndexAuditError(
+            f"{label} is not a canonical UTF-8 JSON object"
+        ) from None
+
+
+def _digest_from_path(
+    path: object,
+    prefix: str,
+    *,
+    allow_flat: bool,
+    allow_sharded: bool,
+    label: str,
+) -> str:
+    if not isinstance(path, str) or not path.startswith(prefix):
+        raise HistoricalIndexAuditError(f"{label} path is outside its fixed namespace")
+    relative = path[len(prefix):]
+    flat = re.fullmatch(r"([0-9a-f]{64})\.json", relative)
+    sharded = re.fullmatch(r"([0-9a-f]{2})/([0-9a-f]{62})\.json", relative)
+    if flat and allow_flat:
+        return "sha256:" + flat.group(1)
+    if sharded and allow_sharded:
+        return "sha256:" + sharded.group(1) + sharded.group(2)
+    raise HistoricalIndexAuditError(
+        f"{label} path is not a canonical content-addressed file path"
+    )
+
+
+def _iter_exact_files(
+    port: HistoricalIndexAuditPort,
+    commit_sha: str,
+    prefix: str,
+    *,
+    label: str,
+) -> Iterator[tuple[str, bytes]]:
+    entry_iterator = getattr(port, "iter_file_entries", None)
+    blob_reader = getattr(port, "read_blob_entry", None)
+    has_iterator = callable(entry_iterator)
+    has_reader = callable(blob_reader)
+    if has_iterator != has_reader:
+        raise HistoricalIndexAuditError(
+            f"{label} adapter exposes an incomplete exact Git blob-entry interface"
+        )
+
+    if has_iterator:
+        try:
+            for entry in entry_iterator(commit_sha, prefix):
+                path = getattr(entry, "path", None)
+                entry_commit = getattr(entry, "commit_sha", None)
+                blob_sha = getattr(entry, "blob_sha", None)
+                size = getattr(entry, "size", None)
+                if (
+                    entry_commit != commit_sha
+                    or not isinstance(path, str)
+                    or not path.startswith(prefix)
+                    or not isinstance(blob_sha, str)
+                    or not GIT_SHA_RE.fullmatch(blob_sha)
+                    or (
+                        size is not None
+                        and (
+                            type(size) is not int
+                            or size < 0
+                            or size > MAX_BLOB_BYTES
+                        )
+                    )
+                ):
+                    raise HistoricalIndexAuditError(
+                        f"{label} iterator returned an invalid or differently pinned entry"
+                    )
+                raw = blob_reader(entry)
+                if (
+                    not isinstance(raw, bytes)
+                    or not raw
+                    or len(raw) > MAX_BLOB_BYTES
+                    or (size is not None and len(raw) != size)
+                ):
+                    raise HistoricalIndexAuditError(
+                        f"{label} blob does not match its exact-commit tree entry"
+                    )
+                yield path, raw
+        except HistoricalIndexAuditError:
+            raise
+        except Exception:
+            raise HistoricalIndexAuditError(
+                f"{label} exact Git blob-entry traversal failed"
+            ) from None
+        return
+
+    iterator = getattr(port, "iter_paths", None)
+    if not callable(iterator):
+        raise HistoricalIndexAuditError(
+            f"{label} requires exact-commit iter_paths() or Git blob-entry streaming"
+        )
+    reader = getattr(port, "read_file_streaming", None)
+    if not callable(reader):
+        reader = port.read_file
+    try:
+        for path in iterator(commit_sha, prefix):
+            if not isinstance(path, str) or not path.startswith(prefix):
+                raise HistoricalIndexAuditError(
+                    f"{label} iterator returned a path outside its fixed namespace"
+                )
+            raw = reader(commit_sha, path)
+            if (
+                not isinstance(raw, bytes)
+                or not raw
+                or len(raw) > MAX_BLOB_BYTES
+            ):
+                raise HistoricalIndexAuditError(
+                    f"{label} file is missing, empty or oversized"
+                )
+            yield path, raw
+    except HistoricalIndexAuditError:
+        raise
+    except Exception:
+        raise HistoricalIndexAuditError(
+            f"{label} exact-commit path traversal failed"
+        ) from None
+
+
+class _SQLiteNodePort:
+    """Resolve tree-reader point lookups from the disk-backed exact node inventory."""
+
+    def __init__(
+        self,
+        connection: sqlite3.Connection,
+        commit_sha: str,
+        namespace: str,
+        prefixes: tuple[str, ...],
+    ) -> None:
+        self.connection = connection
+        self.commit_sha = commit_sha
+        self.namespace = namespace
+        self.prefixes = prefixes
+
+    def read_file_streaming(self, commit_sha: str, path: str) -> bytes | None:
+        if commit_sha != self.commit_sha:
+            raise HistoricalIndexAuditError("B+ traversal escaped its pinned memory commit")
+        digest = None
+        for prefix in self.prefixes:
+            if path.startswith(prefix):
+                digest = _digest_from_path(
+                    path,
+                    prefix,
+                    allow_flat=True,
+                    allow_sharded=True,
+                    label="B+ node lookup",
+                )
+                break
+        if digest is None:
+            raise HistoricalIndexAuditError("B+ node lookup escaped its fixed namespace")
+        row = self.connection.execute(
+            "SELECT raw FROM node_files WHERE namespace = ? AND digest = ?",
+            (self.namespace, digest),
+        ).fetchone()
+        return None if row is None else bytes(row[0])
+
+    def read_file(self, commit_sha: str, path: str) -> bytes | None:
+        return self.read_file_streaming(commit_sha, path)
+
+
+def _walk_tree(
+    connection: sqlite3.Connection,
+    namespace: str,
+    tree: PersistentBPlusTree,
+    *,
+    max_pending_nodes: int,
+    max_reachable_nodes: int,
+) -> int:
+    """Validate every node under one retained root and record disk-backed reachability."""
+    pending: list[tuple[NodeRef, bool, bool]] = [(tree.root, True, False)]
+    tree.nodes.clear()
+    tree.refs.clear()
+    newly_reachable = 0
+
+    while pending:
+        if len(pending) > max_pending_nodes:
+            raise HistoricalIndexAuditError(
+                "historical B+ traversal exceeded its pending-node frontier bound"
+            )
+        ref, is_root, exiting = pending.pop()
+        descriptor = canonical_json_bytes(ref.as_json())
+        row = connection.execute(
+            """
+            SELECT descriptor, state
+            FROM reachable_nodes
+            WHERE namespace = ? AND kind = ? AND digest = ?
+            """,
+            (namespace, tree.kind, ref.sha256),
+        ).fetchone()
+
+        if exiting:
+            if row is None:
+                raise HistoricalIndexAuditError("historical B+ traversal lost an active node")
+            connection.execute(
+                """
+                UPDATE reachable_nodes SET state = 2
+                WHERE namespace = ? AND kind = ? AND digest = ?
+                """,
+                (namespace, tree.kind, ref.sha256),
+            )
+            tree.nodes.clear()
+            tree.refs.clear()
+            continue
+
+        if row is not None:
+            if bytes(row[0]) != descriptor:
+                raise HistoricalIndexAuditError(
+                    "one immutable B+ node is referenced by conflicting range/count descriptors"
+                )
+            if row[1] == 1:
+                raise HistoricalIndexAuditError("historical B+ index contains a cycle")
+            continue
+
+        try:
+            node = tree._load(ref)
+        except CatalogueIndexError as exc:
+            raise HistoricalIndexAuditError(
+                f"historical B+ node failed structural or digest validation: {exc}"
+            ) from None
+
+        connection.execute(
+            """
+            INSERT INTO reachable_nodes(namespace, kind, digest, descriptor, state)
+            VALUES (?, ?, ?, ?, 1)
+            """,
+            (namespace, tree.kind, ref.sha256, descriptor),
+        )
+        newly_reachable += 1
+        if newly_reachable > max_reachable_nodes:
+            raise HistoricalIndexAuditError(
+                "historical B+ traversal exceeded its total reachable-node bound"
+            )
+
+        if node["leaf"] is False:
+            children = [
+                NodeRef(item["sha256"], item["min"], item["max"], item["count"])
+                for item in node["children"]
+            ]
+            pending.append((ref, is_root, True))
+            for child in reversed(children):
+                pending.append((child, False, False))
+        else:
+            connection.execute(
+                """
+                UPDATE reachable_nodes SET state = 2
+                WHERE namespace = ? AND kind = ? AND digest = ?
+                """,
+                (namespace, tree.kind, ref.sha256),
+            )
+        tree.nodes.clear()
+        tree.refs.clear()
+
+    return newly_reachable
+
+
+def _catalogue_trees(
+    port: _SQLiteNodePort,
+    commit_sha: str,
+    root_bytes: bytes,
+) -> list[PersistentBPlusTree]:
+    reader = PersistentCatalogueIndexReader(port, commit_sha, root_bytes)
+    common = {
+        "leaf_capacity": reader.leaf_capacity,
+        "fanout": reader.fanout,
+        "port": port,
+        "commit_sha": commit_sha,
+        "node_path_prefix": INDEX_NODE_PATH_PREFIX,
+        "read_path_streaming": True,
+    }
+    return [
+        PersistentBPlusTree.from_persisted_root(
+            "ordered",
+            reader.ordered_root,
+            node_path_sharded=False,
+            **common,
+        ),
+        PersistentBPlusTree.from_persisted_root(
+            "membership",
+            reader.membership_root,
+            node_path_sharded=False,
+            **common,
+        ),
+    ]
+
+
+def _event_ledger_trees(
+    port: _SQLiteNodePort,
+    commit_sha: str,
+    root_bytes: bytes,
+) -> list[PersistentBPlusTree]:
+    pair = EventLedgerIndexPair.from_root_descriptor(port, commit_sha, root_bytes)
+    return [pair.ordered, pair.event_ids, pair.event_digests, pair.payload_chunks]
+
+
+def _lineage_trees(
+    port: _SQLiteNodePort,
+    commit_sha: str,
+    root_bytes: bytes,
+) -> list[PersistentBPlusTree]:
+    index = FacetAssignmentLineageIndex.from_root_descriptor(
+        port,
+        commit_sha,
+        root_bytes,
+    )
+    return [
+        index.assignment_sequences,
+        index.assignment_ids,
+        index.reviewed_successors,
+        index.cardinality_groups,
+    ]
+
+
+def _read_exact(
+    port: HistoricalIndexAuditPort,
+    commit_sha: str,
+    path: str,
+) -> bytes | None:
+    reader = getattr(port, "read_file_streaming", None)
+    if not callable(reader):
+        reader = port.read_file
+    return reader(commit_sha, path)
+
+
+def _verify_current_root_anchors(
+    port: HistoricalIndexAuditPort,
+    commit_sha: str,
+    connection: sqlite3.Connection,
+) -> None:
+    catalogue_raw = _read_exact(port, commit_sha, CATALOGUE_V2_PATH)
+    if catalogue_raw is not None:
+        catalogue = _strict_json_object(catalogue_raw, "current candidate catalogue")
+        if catalogue.get("format") == "sfra.memory.catalogue.v2":
+            indexes = catalogue.get("catalogue_indexes")
+            if not isinstance(indexes, Mapping) or set(indexes) != set(CATALOGUE_FAMILIES):
+                raise HistoricalIndexAuditError(
+                    "current candidate catalogue does not reference all four family roots"
+                )
+            for family in CATALOGUE_FAMILIES:
+                pointer = indexes.get(family)
+                if not isinstance(pointer, Mapping):
+                    raise HistoricalIndexAuditError(
+                        f"current catalogue pointer for {family} is malformed"
+                    )
+                digest = pointer.get("sha256")
+                path = pointer.get("path")
+                if not isinstance(digest, str) or not SHA256_REF_RE.fullmatch(digest):
+                    raise HistoricalIndexAuditError(
+                        f"current catalogue pointer for {family} has an invalid root digest"
+                    )
+                expected_prefix = f"{MEMORY_ROOT}catalogue/index-roots/{family}/sha256/"
+                if path != expected_prefix + digest.split(":", 1)[1] + ".json":
+                    raise HistoricalIndexAuditError(
+                        f"current catalogue pointer for {family} has a non-canonical root path"
+                    )
+                found = connection.execute(
+                    """
+                    SELECT 1 FROM root_files
+                    WHERE category = ? AND digest = ? AND path = ?
+                    """,
+                    (f"catalogue:{family}", digest, path),
+                ).fetchone()
+                if found is None:
+                    raise HistoricalIndexAuditError(
+                        f"current catalogue {family} root is absent from the retained root inventory"
+                    )
+
+    event_head_raw = _read_exact(port, commit_sha, EVENT_LEDGER_HEAD_PATH)
+    if event_head_raw is None:
+        event_head = None
+    else:
+        event_head = _strict_json_object(event_head_raw, "current EventLedger HEAD")
+        root_sha = event_head.get("root_sha256")
+        root_path = event_head.get("root_path")
+        if (
+            event_head.get("format") != "sfra.memory.event-ledger-head.v2"
+            or type(event_head.get("schema_version")) is not int
+            or event_head.get("schema_version") != 2
+            or type(event_head.get("event_count")) is not int
+            or event_head.get("event_count") < 0
+            or event_head.get("sequence") != event_head.get("event_count")
+            or not isinstance(root_sha, str)
+            or not SHA256_REF_RE.fullmatch(root_sha)
+            or root_path != event_ledger_root_path(root_sha)
+        ):
+            raise HistoricalIndexAuditError("current EventLedger HEAD root identity is malformed")
+        found = connection.execute(
+            """
+            SELECT 1 FROM root_files
+            WHERE category = 'event_ledger' AND digest = ? AND path = ?
+            """,
+            (root_sha, root_path),
+        ).fetchone()
+        if found is None:
+            raise HistoricalIndexAuditError(
+                "current EventLedger root is absent from the retained root inventory"
+            )
+
+    lineage_head_raw = _read_exact(port, commit_sha, FACET_ASSIGNMENT_LINEAGE_HEAD_PATH)
+    if lineage_head_raw is not None:
+        if event_head is None:
+            raise HistoricalIndexAuditError(
+                "facet-assignment lineage HEAD exists without an EventLedger v2 HEAD"
+            )
+        try:
+            lineage_head = validate_facet_assignment_lineage_head(
+                lineage_head_raw,
+                expected_event_count=event_head["event_count"],
+                expected_event_ledger_root_sha256=event_head["root_sha256"],
+            )
+        except FacetAssignmentLineageError:
+            raise HistoricalIndexAuditError(
+                "current facet-assignment lineage HEAD is not anchored to the exact EventLedger root"
+            ) from None
+        found = connection.execute(
+            """
+            SELECT 1 FROM root_files
+            WHERE category = 'facet_lineage'
+              AND digest = ?
+              AND path = ?
+            """,
+            (
+                lineage_head["lineage_root_sha256"],
+                lineage_head["lineage_root_path"],
+            ),
+        ).fetchone()
+        if found is None:
+            raise HistoricalIndexAuditError(
+                "current facet-assignment lineage root is absent from the retained root inventory"
+            )
+
+
+def audit_historical_index_nodes(
+    port: HistoricalIndexAuditPort,
+    commit_sha: str,
+    *,
+    max_root_descriptors: int = 100_000,
+    max_node_files: int = 1_000_000,
+    max_pending_nodes: int = MAX_PENDING_TREE_NODES,
+    max_reachable_nodes: int = 4_000_000,
+) -> HistoricalIndexAuditResult:
+    """Validate all retained candidate B+ roots and prove no immutable node is orphaned.
+
+    Retention is explicit in the exact snapshot: every canonical root descriptor
+    present below a recognized root namespace is treated as a retained historical
+    root. Current catalogue/EventLedger/lineage HEAD pointers are separately
+    checked against that inventory. The audit does not infer retention from a
+    mutable branch name or from unpinned repository history.
+    """
+    if not isinstance(commit_sha, str) or not GIT_SHA_RE.fullmatch(commit_sha):
+        raise HistoricalIndexAuditError("audit commit must be an exact 40-character Git SHA")
+    for value, label, maximum in (
+        (max_root_descriptors, "root descriptor limit", 1_000_000),
+        (max_node_files, "node file limit", 5_000_000),
+        (max_pending_nodes, "pending node limit", MAX_PENDING_TREE_NODES),
+        (max_reachable_nodes, "reachable node limit", 10_000_000),
+    ):
+        if type(value) is not int or not 1 <= value <= maximum:
+            raise HistoricalIndexAuditError(f"{label} is outside its configured bound")
+
+    node_scans = [
+        ("catalogue", prefix, True, True)
+        for prefix in CATALOGUE_NODE_PREFIXES
+    ] + [
+        ("event_ledger", prefix, False, True)
+        for prefix in EVENT_NODE_PREFIXES
+    ] + [
+        ("facet_lineage", prefix, False, True)
+        for prefix in LINEAGE_NODE_PREFIXES
+    ]
+    root_scans = [
+        (f"catalogue:{family}", prefix, "catalogue", family, True, True)
+        for prefix, family in CATALOGUE_ROOT_PREFIXES
+    ] + [
+        ("event_ledger", EVENT_LEDGER_ROOT_PATH_PREFIX, "event_ledger", None, False, True),
+        ("facet_lineage", FACET_ASSIGNMENT_LINEAGE_ROOT_PATH_PREFIX, "facet_lineage", None, False, True),
+    ]
+
+    node_file_count = 0
+    node_total_bytes = 0
+    namespace_counts = {"catalogue": 0, "event_ledger": 0, "facet_lineage": 0}
+    root_counts = {"catalogue": 0, "event_ledger": 0, "facet_lineage": 0}
+    reachable_node_count = 0
+
+    try:
+        with tempfile.TemporaryDirectory(prefix="sfra-historical-index-audit-") as directory:
+            connection = sqlite3.connect(f"{directory}/historical-index.sqlite3")
+            try:
+                connection.execute("PRAGMA journal_mode=OFF")
+                connection.execute("PRAGMA synchronous=OFF")
+                connection.execute("PRAGMA temp_store=FILE")
+                connection.execute("PRAGMA cache_size=-2048")
+                connection.execute(
+                    """
+                    CREATE TABLE node_files (
+                        namespace TEXT NOT NULL,
+                        digest TEXT NOT NULL,
+                        path TEXT NOT NULL,
+                        raw BLOB NOT NULL,
+                        byte_size INTEGER NOT NULL,
+                        PRIMARY KEY(namespace, digest),
+                        UNIQUE(namespace, path)
+                    ) WITHOUT ROWID
+                    """
+                )
+                connection.execute(
+                    """
+                    CREATE TABLE root_files (
+                        category TEXT NOT NULL,
+                        digest TEXT NOT NULL,
+                        path TEXT NOT NULL,
+                        PRIMARY KEY(category, digest),
+                        UNIQUE(category, path)
+                    ) WITHOUT ROWID
+                    """
+                )
+                connection.execute(
+                    """
+                    CREATE TABLE reachable_nodes (
+                        namespace TEXT NOT NULL,
+                        kind TEXT NOT NULL,
+                        digest TEXT NOT NULL,
+                        descriptor BLOB NOT NULL,
+                        state INTEGER NOT NULL,
+                        PRIMARY KEY(namespace, kind, digest)
+                    ) WITHOUT ROWID
+                    """
+                )
+
+                # Inventory and verify every physical node blob once.
+                for namespace, prefix, allow_flat, allow_sharded in node_scans:
+                    try:
+                        for node_path, raw in _iter_exact_files(
+                            port,
+                            commit_sha,
+                            prefix,
+                            label=f"{namespace} node inventory",
+                        ):
+                            digest = _digest_from_path(
+                                node_path,
+                                prefix,
+                                allow_flat=allow_flat,
+                                allow_sharded=allow_sharded,
+                                label=f"{namespace} node inventory",
+                            )
+                            if content_digest(raw) != digest:
+                                raise HistoricalIndexAuditError(
+                                    f"{namespace} node content does not match its path digest"
+                                )
+                            try:
+                                connection.execute(
+                                    """
+                                    INSERT INTO node_files(namespace, digest, path, raw, byte_size)
+                                    VALUES (?, ?, ?, ?, ?)
+                                    """,
+                                    (namespace, digest, node_path, raw, len(raw)),
+                                )
+                            except sqlite3.IntegrityError:
+                                raise HistoricalIndexAuditError(
+                                    f"{namespace} node digest appears at multiple physical paths"
+                                ) from None
+                            node_file_count += 1
+                            node_total_bytes += len(raw)
+                            namespace_counts[namespace] += 1
+                            if node_file_count > max_node_files:
+                                raise HistoricalIndexAuditError(
+                                    "historical B+ node inventory exceeded its file-count bound"
+                                )
+                            if node_file_count % MAX_PAGE_ENTRIES == 0:
+                                connection.commit()
+                    except HistoricalIndexAuditError:
+                        raise
+                    except Exception:
+                        raise HistoricalIndexAuditError(
+                            f"{namespace} node inventory failed"
+                        ) from None
+                connection.commit()
+
+                # Each root descriptor is an immutable retained starting point.
+                for category, prefix, root_type, family, allow_flat, allow_sharded in root_scans:
+                    try:
+                        for root_path, raw in _iter_exact_files(
+                            port,
+                            commit_sha,
+                            prefix,
+                            label=f"{category} root inventory",
+                        ):
+                            digest = _digest_from_path(
+                                root_path,
+                                prefix,
+                                allow_flat=allow_flat,
+                                allow_sharded=allow_sharded,
+                                label=f"{category} root inventory",
+                            )
+                            if content_digest(raw) != digest:
+                                raise HistoricalIndexAuditError(
+                                    f"{category} root descriptor content does not match its path digest"
+                                )
+                            try:
+                                connection.execute(
+                                    """
+                                    INSERT INTO root_files(category, digest, path)
+                                    VALUES (?, ?, ?)
+                                    """,
+                                    (category, digest, root_path),
+                                )
+                            except sqlite3.IntegrityError:
+                                raise HistoricalIndexAuditError(
+                                    f"{category} root descriptor digest appears at multiple paths"
+                                ) from None
+
+                            namespace = root_type
+                            prefixes = (
+                                CATALOGUE_NODE_PREFIXES
+                                if root_type == "catalogue"
+                                else EVENT_NODE_PREFIXES
+                                if root_type == "event_ledger"
+                                else LINEAGE_NODE_PREFIXES
+                            )
+                            node_port = _SQLiteNodePort(
+                                connection,
+                                commit_sha,
+                                namespace,
+                                prefixes,
+                            )
+                            try:
+                                if root_type == "catalogue":
+                                    trees = _catalogue_trees(node_port, commit_sha, raw)
+                                    tree_namespace = "catalogue"
+                                elif root_type == "event_ledger":
+                                    trees = _event_ledger_trees(node_port, commit_sha, raw)
+                                    tree_namespace = "event_ledger"
+                                else:
+                                    trees = _lineage_trees(node_port, commit_sha, raw)
+                                    tree_namespace = "facet_lineage"
+                            except (
+                                CatalogueIndexError,
+                                EventLedgerIndexError,
+                                FacetAssignmentLineageError,
+                            ) as exc:
+                                raise HistoricalIndexAuditError(
+                                    f"{category} root descriptor or root nodes are invalid: {exc}"
+                                ) from None
+
+                            for tree in trees:
+                                reachable_node_count += _walk_tree(
+                                    connection,
+                                    tree_namespace,
+                                    tree,
+                                    max_pending_nodes=max_pending_nodes,
+                                    max_reachable_nodes=max_reachable_nodes - reachable_node_count,
+                                )
+                                if reachable_node_count > max_reachable_nodes:
+                                    raise HistoricalIndexAuditError(
+                                        "historical B+ traversal exceeded its total reachable-node bound"
+                                    )
+                            root_counts[root_type] += 1
+                            if sum(root_counts.values()) > max_root_descriptors:
+                                raise HistoricalIndexAuditError(
+                                    "historical B+ root inventory exceeded its descriptor-count bound"
+                                )
+                            if sum(root_counts.values()) % 128 == 0:
+                                connection.commit()
+                    except HistoricalIndexAuditError:
+                        raise
+                    except Exception:
+                        raise HistoricalIndexAuditError(
+                            f"{category} root inventory failed"
+                        ) from None
+                connection.commit()
+
+                _verify_current_root_anchors(port, commit_sha, connection)
+
+                orphan_rows = connection.execute(
+                    """
+                    SELECT COUNT(*)
+                    FROM node_files AS nodes
+                    LEFT JOIN reachable_nodes AS reachable
+                      ON reachable.namespace = nodes.namespace
+                     AND reachable.digest = nodes.digest
+                    WHERE reachable.digest IS NULL
+                    """
+                ).fetchone()
+                orphan_node_count = int(orphan_rows[0]) if orphan_rows else 0
+                if orphan_node_count:
+                    orphan_by_namespace = connection.execute(
+                        """
+                        SELECT nodes.namespace, COUNT(*)
+                        FROM node_files AS nodes
+                        LEFT JOIN reachable_nodes AS reachable
+                          ON reachable.namespace = nodes.namespace
+                         AND reachable.digest = nodes.digest
+                        WHERE reachable.digest IS NULL
+                        GROUP BY nodes.namespace
+                        ORDER BY nodes.namespace
+                        """
+                    ).fetchall()
+                    summary = ", ".join(
+                        f"{namespace}={count}"
+                        for namespace, count in orphan_by_namespace
+                    )
+                    raise HistoricalIndexAuditError(
+                        f"candidate B+ node inventory contains {orphan_node_count} orphan node file(s) ({summary})"
+                    )
+            finally:
+                connection.close()
+    except HistoricalIndexAuditError:
+        raise
+    except (OSError, sqlite3.Error):
+        raise HistoricalIndexAuditError(
+            "historical B+ reachability temporary index failed"
+        ) from None
+
+    return HistoricalIndexAuditResult(
+        commit_sha=commit_sha,
+        root_descriptor_count=sum(root_counts.values()),
+        catalogue_root_descriptor_count=root_counts["catalogue"],
+        event_ledger_root_descriptor_count=root_counts["event_ledger"],
+        facet_lineage_root_descriptor_count=root_counts["facet_lineage"],
+        node_file_count=node_file_count,
+        reachable_node_count=reachable_node_count,
+        orphan_node_count=0,
+        node_total_bytes=node_total_bytes,
+        namespace_node_counts=tuple(sorted(namespace_counts.items())),
+    )
