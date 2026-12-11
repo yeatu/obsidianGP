@@ -224,7 +224,9 @@ def test_payload_chunk_shard_inventory_rejects_noncanonical_or_wrong_namespace_p
     paths: list[str],
 ) -> None:
     with pytest.raises(PayloadChunkPathError):
-        count_payload_chunk_shards(paths, namespace="interactions")\n\ndef test_payload_chunk_shard_limit_cannot_be_raised_above_contract() -> None:
+        count_payload_chunk_shards(paths, namespace="interactions")
+
+def test_payload_chunk_shard_limit_cannot_be_raised_above_contract() -> None:
     with pytest.raises(PayloadChunkPathError, match="20,000"):
         count_payload_chunk_shards(
             (),
