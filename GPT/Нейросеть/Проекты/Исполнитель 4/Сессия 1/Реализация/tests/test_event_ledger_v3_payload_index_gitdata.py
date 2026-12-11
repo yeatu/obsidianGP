@@ -3,6 +3,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+from urllib.error import HTTPError
 from urllib.parse import urlparse
 
 import pytest
@@ -21,7 +22,12 @@ from sfra_memory.event_ledger_payload_index import (
     EventLedgerPayloadChunkIndex,
     payload_chunk_location_object_path,
 )
-from sfra_memory.github_gitdata import GitDataError, GitHubGitDataPort, _TreeGetBudget
+from sfra_memory.github_gitdata import (
+    GitDataError,
+    GitHubGitDataPort,
+    MAX_V3_PAYLOAD_PATH_TREE_GETS,
+    _TreeGetBudget,
+)
 from sfra_memory.payload_chunks import (
     FLAT_SHA256_V1,
     SHA256_PREFIX_2_V1,
@@ -370,6 +376,164 @@ def test_chunk_inventory_and_descriptor_path_reads_share_one_tree_get_budget(
     ]
     assert budget.used == budget.limit == 14
     assert len(tree_gets) == 14
+
+
+def test_two_full_256_shard_namespaces_share_path_budget_with_retries(monkeypatch) -> None:
+    files: dict[str, bytes] = {}
+    for namespace in ("interactions", "artifacts"):
+        for shard in range(256):
+            digest_hex = f"{shard:02x}" + "1" * 62
+            path = (
+                f"memory/v1/{namespace}/chunks/sha256/"
+                f"{digest_hex[:2]}/{digest_hex[2:]}.bin"
+            )
+            files[path] = f"{namespace}:{shard}".encode("ascii")
+
+    fake = ExactCommitGitHub(files)
+    retry_tree_paths = (
+        "memory/v1/interactions/chunks/sha256/00",
+        "memory/v1/artifacts/chunks/sha256/ff",
+    )
+    retry_routes = {
+        f"/repos/{REPOSITORY}/git/trees/{fake.tree_sha_by_path[path]}"
+        for path in retry_tree_paths
+    }
+    attempted_retries: set[str] = set()
+    original_urlopen = fake.urlopen
+
+    def retry_once_per_namespace(request, timeout):
+        parsed = urlparse(request.full_url)
+        route = parsed.path
+        if (
+            request.get_method() == "GET"
+            and route in retry_routes
+            and route not in attempted_retries
+        ):
+            attempted_retries.add(route)
+            fake.calls.append(("GET", route, parsed.query))
+            raise HTTPError(
+                request.full_url,
+                503,
+                "synthetic retryable Tree response",
+                hdrs=None,
+                fp=None,
+            )
+        return original_urlopen(request, timeout)
+
+    import sfra_memory.github_gitdata as gitdata_module
+
+    monkeypatch.setattr(gitdata_module, "urlopen", retry_once_per_namespace)
+    port = GitHubGitDataPort(REPOSITORY, "synthetic-token", timeout=1.0)
+    budget = _TreeGetBudget(
+        limit=MAX_V3_PAYLOAD_PATH_TREE_GETS,
+        purpose="combined v3 descriptor/manifest/physical paths",
+    )
+
+    observed = []
+    for namespace in ("interactions", "artifacts"):
+        entries = list(
+            port.iter_file_entries_with_budget(
+                COMMIT_SHA,
+                f"memory/v1/{namespace}/chunks/",
+                tree_get_budget=budget,
+            )
+        )
+        assert len(entries) == 256
+        observed.extend(entry.path for entry in entries)
+
+    actual_tree_attempts = [
+        route
+        for method, route, _query in fake.calls
+        if method == "GET" and "/git/trees/" in route
+    ]
+    assert len(observed) == 512
+    assert len(attempted_retries) == 2
+    assert all(
+        sum(route == retry_route for route in actual_tree_attempts) == 2
+        for retry_route in retry_routes
+    )
+    assert budget.used == len(actual_tree_attempts)
+    assert budget.used <= MAX_V3_PAYLOAD_PATH_TREE_GETS
+    assert not any("/git/blobs/" in route for method, route, _ in fake.calls)
+
+
+def test_multinode_v3_payload_map_reads_obey_their_separate_tree_get_budget(
+    monkeypatch,
+) -> None:
+    pair, _v2_root = build_event_ledger_indexes(
+        [],
+        payload_chunks=[],
+        leaf_capacity=2,
+        fanout=2,
+    )
+    files: dict[str, bytes] = {}
+    for index in range(32):
+        digest = "sha256:" + f"{index:064x}"
+        descriptor = build_payload_chunk_location_value(
+            "interactions",
+            digest,
+            SHA256_PREFIX_2_V1,
+        ).encode("utf-8")
+        descriptor_sha = content_digest(descriptor)
+        pair.payload_chunks.insert(
+            payload_chunk_key("interactions", digest),
+            descriptor_sha,
+        )
+        files[payload_chunk_location_object_path(descriptor_sha)] = descriptor
+
+    root = json.loads(pair.root_descriptor().decode("utf-8"))
+    root["format"] = EVENT_LEDGER_V3_FORMAT
+    root["schema_version"] = 3
+    root["payload_chunk_value"] = PAYLOAD_CHUNK_LOCATION_REF_VALUE_V1
+    root["payload_chunk_count"] = pair.payload_chunk_count
+    root["payload_chunk_root"] = pair.payload_chunks.root.as_json()
+    root_bytes = canonical_json_bytes(root)
+    for digest, raw in pair.payload_chunks.nodes.items():
+        files[event_ledger_node_path(digest)] = raw
+
+    fake = ExactCommitGitHub(files)
+    import sfra_memory.github_gitdata as gitdata_module
+
+    monkeypatch.setattr(gitdata_module, "urlopen", fake.urlopen)
+    port = GitHubGitDataPort(REPOSITORY, "synthetic-token", timeout=1.0)
+    index = EventLedgerPayloadChunkIndex.from_root_descriptor(
+        port,
+        COMMIT_SHA,
+        root_bytes,
+    )
+    budget = _TreeGetBudget(
+        limit=10,
+        purpose="synthetic B+ payload-map node reads",
+    )
+    index.bind_node_tree_get_budget(budget)
+
+    original_read = port.read_file_streaming_with_budget
+
+    def cold_cache_read(commit_sha: str, path: str, *, tree_get_budget):
+        # Evict immutable directory metadata before each node read so this
+        # regression exercises the real outbound Tree GET boundary repeatedly.
+        port._tree_entry_cache.clear()
+        port._tree_entry_cache_bytes = 0
+        return original_read(
+            commit_sha,
+            path,
+            tree_get_budget=tree_get_budget,
+        )
+
+    monkeypatch.setattr(port, "read_file_streaming_with_budget", cold_cache_read)
+    with pytest.raises(
+        GitDataError,
+        match="synthetic B+ payload-map node reads exceeded its 10-request",
+    ):
+        list(index.iter_location_references())
+
+    tree_gets = [
+        route
+        for method, route, _query in fake.calls
+        if method == "GET" and "/git/trees/" in route
+    ]
+    assert budget.used == budget.limit == 10
+    assert len(tree_gets) == 10
 
 
 def test_fixture_git_blob_sha_uses_git_object_header_nul() -> None:
