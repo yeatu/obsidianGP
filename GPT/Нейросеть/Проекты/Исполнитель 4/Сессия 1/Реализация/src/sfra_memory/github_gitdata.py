@@ -413,7 +413,7 @@ class GitHubGitDataPort:
             raise GitDataError("memory object exceeds the configured blob size limit")
         if entry.size is not None and len(content) != entry.size:
             raise GitDataError("GitHub blob content size differs from its exact-commit tree entry")
-        git_blob_header = f"blob {len(content)}\\x00".encode("ascii")
+        git_blob_header = f"blob {len(content)}\x00".encode("ascii")
         actual_blob_sha = hashlib.sha1(git_blob_header + content).hexdigest()
         if actual_blob_sha != entry.blob_sha:
             raise GitDataError("GitHub blob content does not match its immutable Git blob SHA")
