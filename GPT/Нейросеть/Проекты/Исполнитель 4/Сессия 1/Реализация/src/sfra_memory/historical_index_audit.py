@@ -408,10 +408,12 @@ def _event_ledger_trees(
 ) -> tuple[list[PersistentBPlusTree], int]:
     """Open the four retained EventLedger B+ roots under their declared version.
 
-    v3 changes the fourth-root value contract but intentionally reuses the
-    immutable B+ node format and namespace. Validate the v3 payload-map
-    contract first, then open the unchanged event roots through a strict v2
-    compatibility view and take the fourth tree from the version-aware reader.
+    v3 changes the semantic meaning of the fourth-root values but reuses the
+    same SHA-256 mapping-leaf format, NodeRef envelope and immutable node
+    namespace. Validate the explicit v3 marker first, then open the common
+    four-root geometry through the strict v2 structural parser. The generic
+    mapping tree accepts the v3 descriptor SHA-256 values without interpreting
+    them as chunk digests.
     """
     from .event_ledger_payload_contract import (
         EVENT_LEDGER_V2_FORMAT,
