@@ -36,6 +36,12 @@ from .audit_contract import (
     build_audit_report,
     validate_audit_report,
 )
+from .audit_resume_cursor import (
+    AUDIT_RESUME_CURSOR_PREFIX,
+    AuditResumeCursor,
+    AuditResumeCursorError,
+    build_audit_replay_plan,
+)
 from .facet_engine import (
     FacetValidationError,
     validate_assignment_review_transition,
@@ -1844,7 +1850,16 @@ def audit_event_ledger_stream(
         inventory_items_scanned += 1
 
     resume_position = 0
-    if resume_cursor is not None:
+    phase_cursor_token = (
+        resume_cursor
+        if isinstance(resume_cursor, str)
+        and resume_cursor.startswith(AUDIT_RESUME_CURSOR_PREFIX)
+        else None
+    )
+    if resume_cursor is not None and phase_cursor_token is None:
+        # Backward compatibility: accept the previous event-only cursor
+        # envelope, but emit the canonical snapshot-bound cursor on the next
+        # partial result.
         cursor = _decode_event_ledger_audit_cursor(resume_cursor)
         cursor_fields = {
             "format",
@@ -2048,6 +2063,35 @@ def audit_event_ledger_stream(
         raise EventLedgerStreamAuditError(
             f"event-ledger audit snapshot/profile binding failed: {exc}"
         ) from exc
+
+    if phase_cursor_token is not None:
+        try:
+            phase_cursor = AuditResumeCursor.decode(
+                phase_cursor_token,
+                expected_profile=audit_profile,
+                expected_snapshot=audit_snapshot,
+                expected_event_count=event_count,
+            )
+            replay_plan = build_audit_replay_plan(
+                audit_profile,
+                phase_cursor,
+                snapshot=audit_snapshot,
+                event_count=event_count,
+            )
+        except AuditResumeCursorError as exc:
+            raise EventLedgerStreamAuditError(
+                f"canonical audit resume cursor is invalid: {exc}"
+            ) from exc
+        if (
+            phase_cursor.phase != "events"
+            or len(replay_plan) != 1
+            or replay_plan[0].phase != "events"
+            or replay_plan[0].stop_after_items != phase_cursor.phase_position
+        ):
+            raise EventLedgerStreamAuditError(
+                "this EventLedger runtime currently supports canonical events-phase cursors only"
+            )
+        resume_position = phase_cursor.phase_position
 
     def build_report(
         completed_phases: Sequence[str],
@@ -2748,22 +2792,18 @@ def audit_event_ledger_stream(
                 raise EventLedgerStreamAuditError(
                     "audit work budget cannot replay the emitted cursor prefix and verify a new page"
                 )
-            cursor_payload = {
-                "format": _AUDIT_CURSOR_FORMAT,
-                "schema_version": 1,
-                "repository": _AUDIT_CURSOR_REPOSITORY,
-                "memory_commit_sha": commit_sha,
-                "event_head_sha256": content_digest(head_bytes),
-                "event_root_sha256": head["root_sha256"],
-                "event_count": event_count,
-                "auditor_contract": audit_profile.auditor_contract,
-                "audit_profile_sha256": audit_profile_sha256,
-                "page_size": page_size,
-                "phase": "events",
-                "phase_position": phase_position,
-                "checkpoint_mode": "replay",
-            }
-            encoded_cursor = _encode_event_ledger_audit_cursor(cursor_payload)
+            try:
+                encoded_cursor = AuditResumeCursor.create(
+                    audit_profile,
+                    audit_snapshot,
+                    event_count=event_count,
+                    phase="events",
+                    phase_position=phase_position,
+                ).encode()
+            except AuditResumeCursorError as exc:
+                raise EventLedgerStreamAuditError(
+                    f"canonical EventLedger resume cursor cannot be emitted: {exc}"
+                ) from exc
             return EventLedgerStreamAuditResult(
                 commit_sha=commit_sha,
                 root_sha256=head["root_sha256"],
