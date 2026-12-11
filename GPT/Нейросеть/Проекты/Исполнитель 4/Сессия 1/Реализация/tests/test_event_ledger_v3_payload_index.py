@@ -438,3 +438,9 @@ def test_v2_payload_index_rejects_v3_location_reference_iteration() -> None:
     ):
         list(index.iter_location_references())
 
+    with pytest.raises(
+        EventLedgerPayloadIndexError,
+        match="requires an EventLedger v3 payload map",
+    ):
+        _ = index.location_reference_count
+
