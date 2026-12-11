@@ -2741,6 +2741,10 @@ def audit_event_ledger_stream(
                 "checkpoint_mode": "replay",
             }
             encoded_cursor = _encode_event_ledger_audit_cursor(cursor_payload)
+            if descriptor_inventory is not None:
+                payload_index.set_location_resolver(None)
+                descriptor_inventory.close()
+                descriptor_inventory = None
             return EventLedgerStreamAuditResult(
                 commit_sha=commit_sha,
                 root_sha256=head["root_sha256"],
@@ -3402,6 +3406,18 @@ def audit_event_ledger_stream(
             "orphan_count": orphan_payload_chunk_file_count or 0,
             "descriptor_object_file_count": payload_location_descriptor_file_count or 0,
             "descriptor_object_orphan_count": orphan_payload_location_descriptor_count or 0,
+            "descriptor_directory_tree_gets": (
+                0 if descriptor_directory_tree_budget is None else descriptor_directory_tree_budget.used
+            ),
+            "payload_map_node_tree_gets": (
+                0 if payload_map_node_tree_budget is None else payload_map_node_tree_budget.used
+            ),
+            "interactions_chunk_tree_gets": (
+                0 if "interactions" not in chunk_tree_budgets else chunk_tree_budgets["interactions"].used
+            ),
+            "artifacts_chunk_tree_gets": (
+                0 if "artifacts" not in chunk_tree_budgets else chunk_tree_budgets["artifacts"].used
+            ),
         }
     if scan_orphan_taxonomy_snapshots:
         phase_counts["orphan_taxonomy_snapshots"] = {
