@@ -5832,9 +5832,9 @@ def test_chunked_interaction_transcript_stream_accepts_empty_array() -> None:
 )
 def test_chunked_interaction_transcript_stream_rejects_noncanonical_json(raw: bytes) -> None:
     verifier = event_ledger_module._CanonicalJsonObjectArrayStream()
-    for offset in range(0, len(raw), 3):
-        verifier.feed(raw[offset:offset + 3])
     with pytest.raises(EventLedgerStreamAuditError):
+        for offset in range(0, len(raw), 3):
+            verifier.feed(raw[offset:offset + 3])
         verifier.finish()
 
 
