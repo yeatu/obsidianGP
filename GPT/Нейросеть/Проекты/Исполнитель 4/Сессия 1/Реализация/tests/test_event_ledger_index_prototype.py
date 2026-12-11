@@ -4110,6 +4110,18 @@ def test_phase_inventory_cursor_requires_exactly_one_supported_terminal_phase() 
 
     with pytest.raises(
         EventLedgerStreamAuditError,
+        match="exactly one terminal phase",
+    ):
+        audit_event_ledger_stream(
+            port,
+            port.head,
+            scan_orphan_event_records=True,
+            scan_orphan_facet_assignment_references=True,
+            max_phase_items_per_invocation=1,
+        )
+
+    with pytest.raises(
+        EventLedgerStreamAuditError,
         match="finite max_work_pages",
     ):
         audit_event_ledger_stream(
@@ -4828,3 +4840,431 @@ def test_assignment_reference_cursor_reserves_a_full_forward_batch_after_manifes
             max_phase_items_per_invocation=1,
         )
 
+def test_streaming_audit_resumes_terminal_assignment_reference_inventory_phase() -> None:
+    port = make_candidate_assignment_history()
+    catalogue = json.loads(
+        port.read_file(port.head, "memory/v1/catalogue/current.json")
+    )
+    taxonomy_digest = catalogue["taxonomy"]["sha256"]
+    proposal_time = "2026-12-10T11:00:00Z"
+    proposal = make_candidate_assignment_record(
+        taxonomy_digest,
+        state="proposed",
+        created_at=proposal_time,
+    )
+    append_candidate_assignment(
+        port,
+        proposal,
+        event_id="phase-inventory-reference-proposal",
+        actor_type="assistant",
+        actor_id="synthetic-model",
+        created_at=proposal_time,
+    )
+    review_time = "2026-12-10T11:15:00Z"
+    review = make_candidate_assignment_record(
+        taxonomy_digest,
+        state="confirmed",
+        created_at=review_time,
+        supersedes=proposal["assignment_id"],
+        review={
+            "reviewer": "owner",
+            "reviewed_at": review_time,
+            "outcome": "confirmed",
+        },
+    )
+    append_candidate_assignment(
+        port,
+        review,
+        event_id="phase-inventory-reference-review",
+        actor_type="user",
+        actor_id="owner",
+        created_at=review_time,
+    )
+    exact_commit = port.head
+
+    full = audit_event_ledger_stream(
+        port,
+        exact_commit,
+        page_size=1,
+        scan_orphan_facet_assignment_references=True,
+        max_items_per_invocation=10,
+    )
+    assert full.complete is True
+    assert full.event_count == 4
+    assert full.facet_assignment_events_verified == 2
+    assert full.facet_assignment_reference_file_count == 2
+    assert full.orphan_facet_assignment_reference_count == 0
+
+    common = {
+        "page_size": 1,
+        "scan_orphan_facet_assignment_references": True,
+        "max_pages": 4,
+        "max_work_pages": 4,
+        "max_items_per_invocation": 10,
+        "max_phase_items_per_invocation": 1,
+    }
+    port.read_calls.clear()
+    port.path_scan_calls.clear()
+
+    first = audit_event_ledger_stream(port, exact_commit, **common)
+    assert first.complete is False
+    assert first.verified_event_count == first.event_count == 4
+    assert first.facet_assignment_events_verified == 2
+    assert first.facet_assignment_reference_file_count == 1
+    assert first.orphan_facet_assignment_reference_count is None
+    assert first.resume_phase == "orphan_assignment_references"
+    assert first.verified_phase_items == 1
+    assert first.next_cursor is not None
+    assert first.audit_report is not None
+    assert first.audit_report["phase_coverage"]["completed"] == [
+        "events",
+        "index_reconciliation",
+        "catalogue_taxonomy_reconciliation",
+    ]
+    assert first.audit_report["phase_coverage"]["incomplete"] == [
+        "orphan_assignment_references"
+    ]
+    assert first.audit_report["phase_counters"]["orphan_assignment_references"] is None
+
+    first_cursor = AuditResumeCursor.decode(
+        first.next_cursor,
+        expected_profile=AuditProfile.for_event_ledger_stream(
+            page_size=1,
+            max_pages=4,
+            max_work_pages=4,
+            max_items_per_invocation=10,
+            max_phase_items_per_invocation=1,
+            scan_orphan_facet_assignment_references=True,
+        ),
+        expected_snapshot=AuditSnapshot(**first.audit_report["snapshot"]),
+        expected_event_count=4,
+    )
+    assert first_cursor.phase == "orphan_assignment_references"
+    assert first_cursor.phase_position == 1
+
+    second = audit_event_ledger_stream(
+        port,
+        exact_commit,
+        phase_resume_cursor=first.next_cursor,
+        **common,
+    )
+    assert second.complete is True
+    assert second.next_cursor is None
+    assert second.resume_phase is None
+    assert second.verified_phase_items is None
+    assert second.verified_event_count == 4
+    assert second.facet_assignment_reference_file_count == full.facet_assignment_reference_file_count == 2
+    assert second.orphan_facet_assignment_reference_count == full.orphan_facet_assignment_reference_count == 0
+    assert second.inventory_items_scanned == 2
+    assert second.audit_report is not None
+    assert second.audit_report["completion_status"] == "complete"
+    assert second.audit_report["phase_coverage"]["completed"] == (
+        second.audit_report["audit_profile"]["required_phases"]
+    )
+    assert port.path_scan_calls[-1] == (
+        exact_commit,
+        FACET_ASSIGNMENT_LINEAGE_REF_PATH_PREFIX,
+    )
+
+def test_assignment_reference_resume_detects_orphan_in_unscanned_suffix() -> None:
+    port = make_candidate_assignment_history()
+    catalogue = json.loads(
+        port.read_file(port.head, "memory/v1/catalogue/current.json")
+    )
+    taxonomy_digest = catalogue["taxonomy"]["sha256"]
+    proposal_time = "2026-12-10T11:00:00Z"
+    proposal = make_candidate_assignment_record(
+        taxonomy_digest,
+        state="proposed",
+        created_at=proposal_time,
+    )
+    append_candidate_assignment(
+        port,
+        proposal,
+        event_id="phase-inventory-reference-late-orphan",
+        actor_type="assistant",
+        actor_id="synthetic-model",
+        created_at=proposal_time,
+    )
+
+    valid_paths = sorted(
+        path
+        for path in port.snapshots[port.head]
+        if path.startswith(FACET_ASSIGNMENT_LINEAGE_REF_PATH_PREFIX)
+    )
+    assert len(valid_paths) == 1
+    valid_relative_path = valid_paths[0][
+        len(FACET_ASSIGNMENT_LINEAGE_REF_PATH_PREFIX):
+    ].removesuffix(".json")
+    valid_shard, valid_suffix = valid_relative_path.split("/", 1)
+    valid_digest = valid_shard + valid_suffix
+
+    orphan_raw = b""
+    orphan_digest = ""
+    for number in range(1, 10_000):
+        candidate = canonical_json_bytes({
+            "assignment_sha256": "sha256:" + "1" * 64,
+            "event_sha256": "sha256:" + "2" * 64,
+            "format": "sfra.memory.facet-assignment-lineage-ref.v1",
+            "schema_version": 1,
+            "sequence": 10_000 + number,
+        })
+        digest = content_digest(candidate).removeprefix("sha256:")
+        if digest > valid_digest:
+            orphan_raw = candidate
+            orphan_digest = digest
+            break
+    assert orphan_digest
+    orphan_path = (
+        FACET_ASSIGNMENT_LINEAGE_REF_PATH_PREFIX
+        + orphan_digest[:2]
+        + "/"
+        + orphan_digest[2:]
+        + ".json"
+    )
+    port.snapshots[port.head][orphan_path] = orphan_raw
+
+    common = {
+        "page_size": 1,
+        "scan_orphan_facet_assignment_references": True,
+        "max_pages": 3,
+        "max_work_pages": 3,
+        "max_items_per_invocation": 10,
+        "max_phase_items_per_invocation": 1,
+    }
+    exact_commit = port.head
+    first = audit_event_ledger_stream(port, exact_commit, **common)
+    assert first.complete is False
+    assert first.facet_assignment_reference_file_count == 1
+    assert first.orphan_facet_assignment_reference_count is None
+    assert first.resume_phase == "orphan_assignment_references"
+    assert first.next_cursor is not None
+
+    # The valid reference forms the saved prefix. The orphan sorts after it,
+    # so it must be found when the next invocation replays that prefix and
+    # examines the previously unseen suffix.
+    with pytest.raises(
+        EventLedgerStreamAuditError,
+        match="facet-assignment reference directory contains 1 orphan file",
+    ):
+        audit_event_ledger_stream(
+            port,
+            exact_commit,
+            phase_resume_cursor=first.next_cursor,
+            **common,
+        )
+
+def test_assignment_reference_cursor_rejects_changed_profile_and_snapshot() -> None:
+    port = make_candidate_assignment_history()
+    catalogue = json.loads(
+        port.read_file(port.head, "memory/v1/catalogue/current.json")
+    )
+    taxonomy_digest = catalogue["taxonomy"]["sha256"]
+    proposal_time = "2026-12-10T11:00:00Z"
+    proposal = make_candidate_assignment_record(
+        taxonomy_digest,
+        state="proposed",
+        created_at=proposal_time,
+    )
+    append_candidate_assignment(
+        port,
+        proposal,
+        event_id="phase-inventory-reference-binding",
+        actor_type="assistant",
+        actor_id="synthetic-model",
+        created_at=proposal_time,
+    )
+    review_time = "2026-12-10T11:15:00Z"
+    review = make_candidate_assignment_record(
+        taxonomy_digest,
+        state="confirmed",
+        created_at=review_time,
+        supersedes=proposal["assignment_id"],
+        review={
+            "reviewer": "owner",
+            "reviewed_at": review_time,
+            "outcome": "confirmed",
+        },
+    )
+    append_candidate_assignment(
+        port,
+        review,
+        event_id="phase-inventory-reference-binding-review",
+        actor_type="user",
+        actor_id="owner",
+        created_at=review_time,
+    )
+
+    common = {
+        "page_size": 1,
+        "scan_orphan_facet_assignment_references": True,
+        "max_pages": 4,
+        "max_work_pages": 4,
+        "max_items_per_invocation": 10,
+        "max_phase_items_per_invocation": 1,
+    }
+    exact_commit = port.head
+    partial = audit_event_ledger_stream(port, exact_commit, **common)
+    assert partial.complete is False
+    assert partial.next_cursor is not None
+
+    with pytest.raises(EventLedgerStreamAuditError, match="phase-aware audit cursor"):
+        audit_event_ledger_stream(
+            port,
+            exact_commit,
+            phase_resume_cursor=partial.next_cursor,
+            **{**common, "max_phase_items_per_invocation": 2},
+        )
+
+    port.commit_files(
+        {"memory/v1/test-assignment-reference-inventory-resume.json": b"synthetic"},
+        expected_head=exact_commit,
+        message="Synthetic unrelated commit for assignment-reference cursor binding",
+        branch=MEMORY_BRANCH,
+    )
+    with pytest.raises(EventLedgerStreamAuditError, match="phase-aware audit cursor"):
+        audit_event_ledger_stream(
+            port,
+            port.head,
+            phase_resume_cursor=partial.next_cursor,
+            **common,
+        )
+
+def test_assignment_reference_profile_preflights_full_event_replay_before_directory_scan() -> None:
+    port = make_candidate_assignment_history()
+    catalogue = json.loads(
+        port.read_file(port.head, "memory/v1/catalogue/current.json")
+    )
+    taxonomy_digest = catalogue["taxonomy"]["sha256"]
+    proposal_time = "2026-12-10T11:00:00Z"
+    proposal = make_candidate_assignment_record(
+        taxonomy_digest,
+        state="proposed",
+        created_at=proposal_time,
+    )
+    append_candidate_assignment(
+        port,
+        proposal,
+        event_id="phase-inventory-reference-budget",
+        actor_type="assistant",
+        actor_id="synthetic-model",
+        created_at=proposal_time,
+    )
+    exact_commit = port.head
+    port.read_calls.clear()
+    port.path_scan_calls.clear()
+
+    with pytest.raises(
+        EventLedgerStreamAuditError,
+        match="phase-aware audit profile is not replay-feasible.*max_event_pages_per_invocation",
+    ):
+        audit_event_ledger_stream(
+            port,
+            exact_commit,
+            page_size=1,
+            max_pages=2,
+            max_work_pages=3,
+            scan_orphan_facet_assignment_references=True,
+            max_items_per_invocation=10,
+            max_phase_items_per_invocation=1,
+        )
+
+    assert not any(
+        path.startswith(EVENT_RECORD_PATH_PREFIX)
+        for _commit, path in port.read_calls
+    )
+    assert not any(
+        path.startswith(FACET_ASSIGNMENT_LINEAGE_REF_PATH_PREFIX)
+        for _commit, path in port.read_calls
+    )
+    assert port.path_scan_calls == []
+
+def test_assignment_reference_cursor_reserves_a_full_forward_batch_after_manifest_replay() -> None:
+    port = make_candidate_assignment_history()
+    catalogue = json.loads(
+        port.read_file(port.head, "memory/v1/catalogue/current.json")
+    )
+    taxonomy_digest = catalogue["taxonomy"]["sha256"]
+    proposal_time = "2026-12-10T11:00:00Z"
+    proposal = make_candidate_assignment_record(
+        taxonomy_digest,
+        state="proposed",
+        created_at=proposal_time,
+    )
+    append_candidate_assignment(
+        port,
+        proposal,
+        event_id="phase-inventory-reference-headroom-proposal",
+        actor_type="assistant",
+        actor_id="synthetic-model",
+        created_at=proposal_time,
+    )
+    review_time = "2026-12-10T11:15:00Z"
+    review = make_candidate_assignment_record(
+        taxonomy_digest,
+        state="confirmed",
+        created_at=review_time,
+        supersedes=proposal["assignment_id"],
+        review={
+            "reviewer": "owner",
+            "reviewed_at": review_time,
+            "outcome": "confirmed",
+        },
+    )
+    append_candidate_assignment(
+        port,
+        review,
+        event_id="phase-inventory-reference-headroom-review",
+        actor_type="user",
+        actor_id="owner",
+        created_at=review_time,
+    )
+
+    payload_record, chunk_path, chunk_bytes = interaction_chunk_record(5)
+    append_synthetic_payload_event(
+        port,
+        number=5,
+        record_kind="interaction_record",
+        payload_record=payload_record,
+        chunk_path=chunk_path,
+        chunk_bytes=chunk_bytes,
+    )
+
+    pair = load_pair_from_atomic_port(port)
+    final_event_sha = pair.ordered.get(pair.event_count - 1)
+    final_event_raw = port.read_file(port.head, event_record_path(final_event_sha))
+    assert final_event_raw is not None
+    final_event = json.loads(final_event_raw)
+    catalogue = json.loads(
+        port.read_file(port.head, "memory/v1/catalogue/current.json")
+    )
+    catalogue.update({
+        "generation": pair.event_count,
+        "event_head": {
+            "sequence": final_event["sequence"],
+            "event_id": final_event["event_id"],
+            "event_sha256": final_event_sha,
+        },
+        "updated_at": final_event["created_at"],
+    })
+    port.commit_files(
+        {"memory/v1/catalogue/current.json": canonical_json_bytes(catalogue)},
+        expected_head=port.head,
+        message="Synthetic catalogue generation for assignment cursor headroom test",
+        branch=MEMORY_BRANCH,
+    )
+
+    with pytest.raises(
+        EventLedgerStreamAuditError,
+        match="cannot replay its saved prefix and process the full next forward batch",
+    ):
+        audit_event_ledger_stream(
+            port,
+            port.head,
+            page_size=1,
+            max_pages=5,
+            max_work_pages=5,
+            scan_orphan_facet_assignment_references=True,
+            max_items_per_invocation=2,
+            max_phase_items_per_invocation=1,
+        )
