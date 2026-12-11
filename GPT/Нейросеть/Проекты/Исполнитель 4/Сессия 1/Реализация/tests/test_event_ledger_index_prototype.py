@@ -2835,6 +2835,35 @@ def test_streaming_event_audit_cursor_binds_exact_snapshot_and_audit_profile() -
             max_pages=1,
         )
 
+    # The catalogue-object phase is part of the canonical profile in both
+    # directions: disabling or enabling it mid-resume invalidates the token.
+    with pytest.raises(EventLedgerStreamAuditError, match="cursor"):
+        audit_event_ledger_stream(
+            port,
+            exact_head,
+            page_size=1,
+            scan_catalogue_objects=True,
+            resume_cursor=partial.next_cursor,
+            max_pages=1,
+        )
+
+    catalogue_enabled = audit_event_ledger_stream(
+        port,
+        exact_head,
+        page_size=1,
+        scan_catalogue_objects=True,
+        max_pages=1,
+    )
+    assert catalogue_enabled.next_cursor is not None
+    with pytest.raises(EventLedgerStreamAuditError, match="cursor"):
+        audit_event_ledger_stream(
+            port,
+            exact_head,
+            page_size=1,
+            resume_cursor=catalogue_enabled.next_cursor,
+            max_pages=1,
+        )
+
     next_commit = port.commit_files(
         {"memory/v1/test-resume-unrelated.json": b"synthetic"},
         expected_head=exact_head,
@@ -2885,25 +2914,18 @@ def test_streaming_event_audit_forged_later_cursor_position_cannot_skip_prefix()
     assert resumed.replayed_page_count == 4
 
 
-def test_streaming_event_audit_rejects_resume_when_replay_exceeds_work_budget() -> None:
+def test_streaming_event_audit_does_not_issue_dead_end_cursor_for_replay_budget() -> None:
     port, _root = make_empty_atomic_ledger_port()
     for number in range(1, 4):
         append_synthetic_event(port, number)
-    partial = audit_event_ledger_stream(
-        port,
-        port.head,
-        page_size=1,
-        max_pages=1,
-        max_work_pages=1,
-    )
-    assert partial.complete is False
-    assert partial.next_cursor is not None
+
+    # The first page could be audited, but the bound profile would leave no
+    # budget to replay it and verify a new page on the next invocation.
     with pytest.raises(EventLedgerStreamAuditError, match="work budget"):
         audit_event_ledger_stream(
             port,
             port.head,
             page_size=1,
-            resume_cursor=partial.next_cursor,
             max_pages=1,
             max_work_pages=1,
         )
