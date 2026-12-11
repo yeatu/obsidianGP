@@ -62,7 +62,7 @@ from .facet_assignment_lineage import (
     validate_cardinality_one_assignment,
     validate_facet_assignment_lineage_head,
 )
-from .github_gitdata import MEMORY_ROOT
+from .github_gitdata import GitTreeRequestBudget, MEMORY_ROOT
 from .payload_chunk_manifest import (
     PayloadChunkManifestError,
     parse_payload_chunk_manifest,
@@ -1393,6 +1393,8 @@ def _open_event_ledger_audit_indexes(
     port: Any,
     commit_sha: str,
     root_bytes: bytes,
+    *,
+    tree_get_budget: GitTreeRequestBudget | None = None,
 ):
     """Open event indexes plus the version-aware payload map at one exact commit."""
     from .event_ledger_payload_contract import (
@@ -1424,6 +1426,7 @@ def _open_event_ledger_audit_indexes(
             port,
             commit_sha,
             root_bytes,
+            tree_get_budget=tree_get_budget,
         )
         root = _strict_json_object(root_bytes, "EventLedger v3 root descriptor")
         legacy_view = dict(root)
@@ -1574,9 +1577,28 @@ def audit_event_ledger_stream(
         raise EventLedgerStreamAuditError(f"invalid event-ledger audit profile: {exc}") from exc
     audit_profile_sha256 = audit_profile.sha256
 
-    read_exact_file = getattr(port, "read_file_streaming", None)
-    if not callable(read_exact_file):
-        read_exact_file = port.read_file
+    payload_tree_get_budget: GitTreeRequestBudget | None = None
+    raw_read_exact_file = getattr(port, "read_file_streaming", None)
+    if not callable(raw_read_exact_file):
+        raw_read_exact_file = port.read_file
+
+    _BUDGETED_PAYLOAD_PREFIXES = (
+        "memory/v1/ledger/v3/",
+        "memory/v1/interactions/chunks/",
+        "memory/v1/artifacts/chunks/",
+    )
+
+    def read_exact_file(exact_commit_sha: str, exact_path: str):
+        if (
+            payload_tree_get_budget is not None
+            and any(exact_path.startswith(prefix) for prefix in _BUDGETED_PAYLOAD_PREFIXES)
+        ):
+            return raw_read_exact_file(
+                exact_commit_sha,
+                exact_path,
+                tree_get_budget=payload_tree_get_budget,
+            )
+        return raw_read_exact_file(exact_commit_sha, exact_path)
 
     head_bytes = read_exact_file(commit_sha, EVENT_LEDGER_HEAD_PATH)
     if head_bytes is None:
@@ -1653,11 +1675,44 @@ def audit_event_ledger_stream(
     if content_digest(root_bytes) != head["root_sha256"]:
         raise EventLedgerStreamAuditError("candidate EventLedger root digest does not match HEAD")
 
-    pair, payload_index = _open_event_ledger_audit_indexes(
-        port,
-        commit_sha,
-        root_bytes,
-    )
+    if scan_orphan_payload_chunks:
+        from .event_ledger_payload_contract import parse_payload_chunk_root_value_contract
+        from .event_ledger_v3_payload_inventory import (
+            MAX_EVENT_LEDGER_V3_PAYLOAD_INVENTORY_TREE_GETS,
+        )
+
+        try:
+            payload_contract = parse_payload_chunk_root_value_contract(root_bytes)
+        except ValueError as exc:
+            raise EventLedgerStreamAuditError(
+                f"payload root contract cannot be opened for inventory: {exc}"
+            ) from exc
+        if payload_contract.schema_version == 3:
+            if not (
+                callable(getattr(port, "iter_file_entries", None))
+                and callable(getattr(port, "read_blob_entry", None))
+            ):
+                raise EventLedgerStreamAuditError(
+                    "public v3 payload inventory requires bounded iter_file_entries()/read_blob_entry() "
+                    "capabilities; an unmetered iter_paths() fallback is not accepted"
+                )
+            payload_tree_get_budget = GitTreeRequestBudget(
+                MAX_EVENT_LEDGER_V3_PAYLOAD_INVENTORY_TREE_GETS
+            )
+
+    if payload_tree_get_budget is None:
+        pair, payload_index = _open_event_ledger_audit_indexes(
+            port,
+            commit_sha,
+            root_bytes,
+        )
+    else:
+        pair, payload_index = _open_event_ledger_audit_indexes(
+            port,
+            commit_sha,
+            root_bytes,
+            tree_get_budget=payload_tree_get_budget,
+        )
     if pair.event_count != event_count:
         raise EventLedgerStreamAuditError("event-ledger HEAD count disagrees with its event index roots")
     _validate_payload_inventory_mode(
