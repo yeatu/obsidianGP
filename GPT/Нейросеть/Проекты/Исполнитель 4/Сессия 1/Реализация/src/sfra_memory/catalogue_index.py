@@ -799,6 +799,7 @@ class CatalogueIndexPair:
         root_bytes: bytes,
         *,
         read_path_streaming: bool = False,
+        tree_get_budget: Any | None = None,
     ) -> "CatalogueIndexPair":
         """Open a lazy append view over a persisted immutable pair of roots."""
         if type(read_path_streaming) is not bool:
@@ -814,6 +815,7 @@ class CatalogueIndexPair:
             node_path_prefix=INDEX_NODE_PATH_PREFIX,
             node_path_sharded=True,
             read_path_streaming=read_path_streaming,
+            tree_get_budget=tree_get_budget,
         )
         membership = PersistentBPlusTree.from_persisted_root(
             "membership",
@@ -825,6 +827,7 @@ class CatalogueIndexPair:
             node_path_prefix=INDEX_NODE_PATH_PREFIX,
             node_path_sharded=True,
             read_path_streaming=read_path_streaming,
+            tree_get_budget=tree_get_budget,
         )
         return cls(ordered, membership)
 
