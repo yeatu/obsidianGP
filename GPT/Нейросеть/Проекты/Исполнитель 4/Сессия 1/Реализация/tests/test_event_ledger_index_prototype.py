@@ -3007,6 +3007,39 @@ def test_phase_inventory_cursor_rejects_changed_batch_profile_or_snapshot() -> N
         )
 
 
+def test_phase_inventory_profile_preflights_full_event_replay_before_page_reads() -> None:
+    port, _root = make_empty_atomic_ledger_port()
+    for number in range(1, 4):
+        append_synthetic_event(port, number)
+    exact_commit = port.head
+    port.read_calls.clear()
+    port.path_scan_calls.clear()
+
+    with pytest.raises(
+        EventLedgerStreamAuditError,
+        match="phase-aware audit profile is not replay-feasible.*max_event_pages_per_invocation",
+    ):
+        audit_event_ledger_stream(
+            port,
+            exact_commit,
+            page_size=1,
+            max_pages=2,
+            max_work_pages=3,
+            scan_orphan_event_records=True,
+            max_items_per_invocation=10,
+            max_phase_items_per_invocation=1,
+        )
+
+    # The later terminal phase needs a complete three-page event replay.
+    # Reject the impossible two-page profile before reading an event record
+    # or beginning any terminal inventory enumeration.
+    assert not any(
+        path.startswith(EVENT_RECORD_PATH_PREFIX)
+        for _commit, path in port.read_calls
+    )
+    assert port.path_scan_calls == []
+
+
 def test_phase_inventory_cursor_is_restricted_to_its_current_runtime_slice() -> None:
     port, _root = make_empty_atomic_ledger_port()
     with pytest.raises(
