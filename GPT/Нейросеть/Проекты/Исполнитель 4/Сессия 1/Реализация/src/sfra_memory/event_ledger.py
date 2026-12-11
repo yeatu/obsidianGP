@@ -3278,11 +3278,19 @@ def audit_event_ledger_stream(
                             indexed_payload_chunk_file_count += 1
 
                     if indexed_location:
-                        chunk = (
-                            read_blob_entry(entry)
-                            if use_blob_entries
-                            else read_exact_file(commit_sha, path)
-                        )
+                        if use_blob_entries:
+                            chunk = read_blob_entry(entry)
+                        elif payload_path_tree_budget is not None:
+                            # Path-only v3 adapters must meter the exact chunk
+                            # lookup too; the directory walk budget alone does
+                            # not bound this per-file tree traversal.
+                            chunk = bounded_exact_read(
+                                commit_sha,
+                                path,
+                                tree_get_budget=physical_inventory_tree_budgets[namespace],
+                            )
+                        else:
+                            chunk = read_exact_file(commit_sha, path)
                         if (
                             not isinstance(chunk, bytes)
                             or not 1 <= len(chunk) <= MAX_EVENT_PAYLOAD_CHUNK_BYTES
