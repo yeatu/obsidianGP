@@ -1606,6 +1606,11 @@ def audit_event_ledger_stream(
             "phase-aware continuation currently supports only the "
             "orphan_event_records terminal phase"
         )
+    if max_phase_items_per_invocation is not None and max_work_pages is None:
+        raise EventLedgerStreamAuditError(
+            "phase-aware continuation requires a finite max_work_pages value "
+            "to bound exact-prefix EventLedger replay"
+        )
 
     read_exact_file = getattr(port, "read_file_streaming", None)
     if not callable(read_exact_file):
