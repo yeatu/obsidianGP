@@ -166,6 +166,7 @@ class PublicAuditMeasurement:
     max_active_entries: int
     inventory_items_scanned: int
     peak_traced_bytes: int
+    allocation_sites: tuple[str, ...]
 
 
 def _build_public_v3_snapshot(chunk_count: int) -> tuple[str, dict[str, bytes]]:
@@ -244,6 +245,10 @@ def _measure_public_audit(chunk_count: int) -> PublicAuditMeasurement:
             scan_orphan_payload_chunks=True,
         )
         _current_bytes, peak_bytes = tracemalloc.get_traced_memory()
+        allocation_sites = tuple(
+            str(stat)
+            for stat in tracemalloc.take_snapshot().statistics("lineno")[:12]
+        )
     finally:
         tracemalloc.stop()
 
@@ -290,6 +295,7 @@ def _measure_public_audit(chunk_count: int) -> PublicAuditMeasurement:
         max_active_entries=port._max_active_entries,
         inventory_items_scanned=result.inventory_items_scanned,
         peak_traced_bytes=peak_bytes,
+        allocation_sites=allocation_sites,
     )
 
 
@@ -313,5 +319,6 @@ def test_public_v3_auditor_allocation_envelope_includes_replay_and_physical_inve
     assert large.peak_traced_bytes <= small.peak_traced_bytes + 768 * 1024, (
         "public v3 Auditor Python working set grew with physical inventory: "
         f"32 chunks peak={small.peak_traced_bytes} bytes, "
-        f"256 chunks peak={large.peak_traced_bytes} bytes"
+        f"256 chunks peak={large.peak_traced_bytes} bytes; "
+        f"large current allocation sites={large.allocation_sites}"
     )
