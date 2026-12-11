@@ -1280,6 +1280,7 @@ def _verify_event_payload_chunks(
     read_file,
     payload_index: Any,
     consume_inventory_item: Any | None = None,
+    namespace_tree_get_budgets: Mapping[str, Any] | None = None,
 ) -> int:
     """Verify versioned chunk manifests against the exact v2/v3 payload map.
 
@@ -1334,8 +1335,17 @@ def _verify_event_payload_chunks(
             # Repeated references therefore consume the same invocation cap as
             # physical descriptor/chunk inventory and cannot amplify reads.
             consume_inventory_item("event payload manifest parts")
+        namespace_tree_get_budget = (
+            None
+            if namespace_tree_get_budgets is None
+            else namespace_tree_get_budgets.get(namespace)
+        )
         try:
-            location = payload_index.resolve(namespace, part.sha256)
+            location = payload_index.resolve(
+                namespace,
+                part.sha256,
+                tree_get_budget=namespace_tree_get_budget,
+            )
         except ValueError as exc:
             raise EventLedgerStreamAuditError(
                 f"payload chunk location index or descriptor is invalid: {exc}"
@@ -1606,7 +1616,9 @@ def audit_event_ledger_stream(
         read_exact_file = port.read_file
 
     from .github_gitdata import (
+        GitHubGitDataPort,
         GitTreeRequestBudget,
+        MAX_PAYLOAD_CHUNK_NAMESPACE_TREE_GETS,
         MAX_V3_PAYLOAD_AUDIT_TREE_GETS,
     )
 
@@ -1618,6 +1630,17 @@ def audit_event_ledger_stream(
         purpose="EventLedger v3 payload audit",
     )
     budgeted_exact_read = getattr(port, "read_file_streaming_with_budget", None)
+    network_backed = (
+        isinstance(port, GitHubGitDataPort)
+        or getattr(port, "network_backed", False) is True
+        or getattr(port, "is_network_backed", False) is True
+    )
+    if network_backed and not callable(budgeted_exact_read):
+        # Refuse before HEAD/root path resolution: even bootstrap reads can
+        # require multiple uncached Tree GETs and must remain budgeted.
+        raise EventLedgerStreamAuditError(
+            "network-backed EventLedger auditing requires read_file_streaming_with_budget()"
+        )
 
     def read_bootstrap_file(pinned_commit: str, path: str) -> bytes | None:
         if callable(budgeted_exact_read):
@@ -1723,6 +1746,21 @@ def audit_event_ledger_stream(
         if payload_root_contract.schema_version == 3
         else None
     )
+    if payload_root_contract.schema_version == 3 and not callable(budgeted_exact_read):
+        # Preserve legacy v2 synthetic adapters, but v3 must never perform
+        # B+ node, descriptor or chunk path reads outside the request budget.
+        raise EventLedgerStreamAuditError(
+            "v3 EventLedger auditing requires budget-aware exact-commit reads"
+        )
+    payload_namespace_tree_get_budgets: dict[str, GitTreeRequestBudget] | None = None
+    if payload_tree_get_budget is not None:
+        payload_namespace_tree_get_budgets = {
+            namespace: payload_tree_get_budget.child(
+                MAX_PAYLOAD_CHUNK_NAMESPACE_TREE_GETS,
+                purpose=f"{namespace} payload manifest/descriptor exact-path reads",
+            )
+            for namespace in ("interactions", "artifacts")
+        }
     pair, payload_index = _open_event_ledger_audit_indexes(
         port,
         commit_sha,
@@ -1763,11 +1801,22 @@ def audit_event_ledger_stream(
             raise EventLedgerStreamAuditError(
                 "bounded v3 payload auditing requires read_file_streaming_with_budget()"
             )
+        namespace = None
+        if payload_namespace_tree_get_budgets is not None:
+            if path.startswith("memory/v1/interactions/chunks/"):
+                namespace = "interactions"
+            elif path.startswith("memory/v1/artifacts/chunks/"):
+                namespace = "artifacts"
+        path_tree_get_budget = (
+            payload_namespace_tree_get_budgets[namespace]
+            if namespace is not None
+            else payload_tree_get_budget
+        )
         try:
             return bounded_reader(
                 pinned_commit,
                 path,
-                tree_get_budget=payload_tree_get_budget,
+                tree_get_budget=path_tree_get_budget,
             )
         except Exception as exc:
             raise EventLedgerStreamAuditError(
@@ -2483,6 +2532,7 @@ def audit_event_ledger_stream(
                     read_file=read_payload_file,
                     payload_index=payload_index,
                     consume_inventory_item=consume_inventory_item,
+                    namespace_tree_get_budgets=payload_namespace_tree_get_budgets,
                 )
 
                 if record_kind == "computation_artifact":
