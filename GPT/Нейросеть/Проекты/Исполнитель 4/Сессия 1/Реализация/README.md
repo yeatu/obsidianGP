@@ -200,7 +200,13 @@ The candidate `audit-event-ledger` command exposes two distinct untrusted replay
 - `--resume-cursor` continues the event-page prefix.
 - `--phase-resume-cursor` continues one terminal inventory phase after the full exact-commit EventLedger replay.
 
-Do not pass both cursor options together. Phase continuation requires a finite `--max-work-pages` and a positive `--max-phase-items-per-invocation`. Exactly one terminal phase may be selected per run: `--scan-orphan-event-records`, `--scan-orphan-payload-chunks`, `--scan-orphan-taxonomy-snapshots`, or `--scan-orphan-facet-assignment-references`. Catalogue-object inventory remains all-or-fail. Payload continuation uses one ordinal across v3 location-descriptor objects, interaction chunks, then artifact chunks (v2 starts at interaction chunks); every resume rebuilds the v3 SQLite reconciliation and replays the complete saved physical prefix at the same commit. The cursor never authorizes a seek or an unchecked skip.
+Do not pass both cursor options together. Phase continuation requires a finite `--max-work-pages` and a positive `--max-phase-items-per-invocation`. Exactly one terminal phase may be selected per run: `--scan-orphan-event-records`, `--scan-orphan-payload-chunks`, `--scan-orphan-taxonomy-snapshots`, `--scan-orphan-facet-assignment-references`, or `--scan-catalogue-objects`.
+
+Payload-chunk continuation uses one ordinal across v3 location-descriptor objects, interaction chunks, then artifact chunks (v2 starts at interaction chunks). Every invocation rebuilds the v3 SQLite reconciliation and replays the complete saved physical prefix at the same exact commit.
+
+Catalogue-object continuation re-enumerates and revalidates the complete saved object-directory prefix on every invocation. Blob hydration is deferred until after an item is charged, and the full next batch must fit the shared aggregate inventory budget before a cursor is returned.
+
+Both phases use the canonical snapshot/profile-bound replay cursor. It never authorizes a seek, unchecked skip or partial completion claim. Payload and catalogue counters remain unset in partial reports until the selected inventory is fully reconciled.
 
 Example for the assignment-reference inventory:
 
@@ -229,9 +235,24 @@ GITHUB_TOKEN=... python -m sfra_memory.cli audit-event-ledger \
   --phase-resume-cursor "$NEXT_CURSOR"
 ```
 
+Example for bounded catalogue-object reconciliation:
+
+```bash
+GITHUB_TOKEN=... python -m sfra_memory.cli audit-event-ledger \\
+  --repository yeatu/obsidianGP \\
+  --commit-sha <full-40-character-candidate-commit-sha> \\
+  --scan-catalogue-objects \\
+  --max-pages 4 \\
+  --max-work-pages 4 \\
+  --max-items-per-invocation 100000 \\
+  --max-phase-items-per-invocation 100
+```
+
+When this returns `complete: false`, resume with `--phase-resume-cursor "$NEXT_CURSOR"` and keep the exact commit SHA, profile and all budgets unchanged.
+
 A phase cursor is an ordinal replay target, not proof of prior verification and not a seek offset. Every invocation replays the complete pinned EventLedger and re-enumerates the saved terminal directory prefix. Partial reports leave that phase's orphan count unset until the full directory has been checked. The CLI does not resolve branch heads; use only an approved candidate commit SHA from `main`, never the authoritative `sfra-memory` branch without separate owner authorization.
 
-For network-backed adapters, all three supported terminal path inventories enumerate immutable Git tree entries with the same invocation-owned Tree GET budget used by the audit. Assignment-reference inventory also hydrates each file through its exact blob entry and checks its content digest. Event-record and taxonomy-snapshot inventories reconcile immutable paths without a second path lookup. The path-only compatibility fallback is restricted to local synthetic/legacy adapters.
+For network-backed adapters, all five supported terminal inventory phases share the invocation-owned Tree GET budget. Event-record and taxonomy-snapshot scans enumerate immutable tree entries; payload chunks, assignment references and catalogue objects additionally use the paired `iter_file_entries()` / `read_blob_entry()` interface so content is fetched by immutable blob identity rather than re-resolved by path. Catalogue descriptor/root reads and lazy B+ node reads use the same budget as the catalogue-object directory walk; payload v3 descriptors and both chunk namespaces likewise share the payload budget with their per-directory child ceilings. A network-backed adapter without the required immutable-entry pair fails before bootstrap reads or directory iteration. Path-only compatibility is restricted to local synthetic/legacy adapters.
 
 ## Run tests
 
