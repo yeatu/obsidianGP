@@ -389,13 +389,19 @@ def test_pinned_reader_reads_only_selected_page_nodes_from_exact_commit() -> Non
     assert result == [(sequence, values[sequence]) for sequence in range(37, 44)]
     # This range crosses one leaf boundary, so it reads two leaves plus
     # their shared root-to-leaf path.
-    assert len(port.calls) <= reader_height(ordered) + 2
     sharded_probe_count = sum(
         len(path[len(INDEX_NODE_PATH_PREFIX):].split("/")) == 2
         for _commit, path in port.calls
         if path.startswith(INDEX_NODE_PATH_PREFIX)
     )
+    flat_read_count = sum(
+        len(path[len(INDEX_NODE_PATH_PREFIX):].split("/")) == 1
+        for _commit, path in port.calls
+        if path.startswith(INDEX_NODE_PATH_PREFIX)
+    )
     assert sharded_probe_count == 1  # One root probe selects legacy flat layout.
+    assert flat_read_count <= reader_height(ordered) + 2
+    assert len(port.calls) == sharded_probe_count + flat_read_count
     assert {commit for commit, _path in port.calls} == {"a" * 40}
     assert all(path.startswith(INDEX_NODE_PATH_PREFIX) for _commit, path in port.calls)
     assert len(port.calls) <= len(ordered.nodes) + len(membership.nodes)
