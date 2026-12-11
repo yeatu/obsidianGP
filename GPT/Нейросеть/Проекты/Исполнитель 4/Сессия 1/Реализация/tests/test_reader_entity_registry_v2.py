@@ -312,3 +312,12 @@ def test_v2_entity_registry_fails_closed_on_noncanonical_content_addressed_objec
 
     with pytest.raises(MemoryReadError, match="missing, oversized or corrupt"):
         MemoryReader(port).list_entity_registry(commit_sha=COMMIT)
+
+def test_v2_entity_registry_rejects_assignment_with_wrong_logical_identity():
+    entity = _entity_record("fixture/person/bad-assignment", "Synthetic Person")
+    assignment = _assignment(entity["body"]["entity"]["entity_id"])
+    assignment["assignment_id"] = "sha256:" + "f" * 64
+    port = _registry_port([entity], [assignment])
+
+    with pytest.raises(MemoryReadError, match="canonical form or logical identity"):
+        MemoryReader(port).list_entity_registry(commit_sha=COMMIT)
