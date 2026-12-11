@@ -181,6 +181,18 @@ GITHUB_TOKEN=... python -m sfra_memory.cli audit --repository yeatu/obsidianGP -
 
 A dedicated read-only GitHub Actions workflow audits each push to `sfra-memory` under `memory/v1/**`; it can also be started manually from the Actions page by selecting the `sfra-memory` branch. Both modes check out the exact event SHA and grant only `contents: read`.
 
+### Read-only retained historical B+ index audit
+
+To verify all retained candidate catalogue, EventLedger v2/v3 and facet-lineage root descriptors at one immutable commit, and reconcile their reachable B+ nodes with the physical node inventory:
+
+```bash
+GITHUB_TOKEN=... python -m sfra_memory.cli audit-historical-index \
+  --repository yeatu/obsidianGP \
+  --commit-sha <full-40-character-candidate-commit-sha>
+```
+
+The command requires an explicit full commit SHA and is read-only. It treats every canonical root descriptor physically present in the specified snapshot as retained, validates the corresponding versioned B+ roots, and detects missing, corrupt and orphan index-node files. Temporary SQLite tables keep repository-wide reachability bookkeeping off the Python heap; exact Git blob entries are used when the adapter supports them. It audits B+ index-node reachability only. It does not audit payload chunk or location-descriptor blob inventories, and it does not authenticate Git ancestry. Supply a commit from the approved candidate history; do not point it at the authoritative `sfra-memory` branch without explicit owner authorization.
+
 ## Run tests
 
 ```bash
