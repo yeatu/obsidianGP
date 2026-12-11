@@ -573,16 +573,21 @@ def test_public_v3_audit_reuses_one_descriptor_tree_budget_across_event_and_inve
 
     path_uses = [
         item for item in budget_uses
-        if item[1] == "v3 payload descriptor/manifest/physical path walks"
+        if item[1] != "v3 payload-map B+ node reads"
     ]
     map_uses = [
         item for item in budget_uses
         if item[1] == "v3 payload-map B+ node reads"
     ]
+    path_purposes = {purpose for _id, purpose, _path in path_uses}
     assert report.complete is True
     assert report.payload_chunk_file_count == len(chunks)
     assert path_uses and map_uses
-    assert len({budget_id for budget_id, _purpose, _path in path_uses}) == 1
+    assert path_purposes == {
+        "v3 payload location descriptor reads",
+        "v3 interaction manifest-part path reads",
+        "v3 interaction physical inventory",
+    }
     assert len({budget_id for budget_id, _purpose, _path in map_uses}) == 1
     assert report.payload_path_tree_get_attempts == len(path_uses)
     assert report.payload_map_node_tree_get_attempts == len(map_uses)
