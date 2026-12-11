@@ -246,6 +246,44 @@ def test_payload_tree_budget_is_shared_with_exact_descriptor_reads(monkeypatch):
     assert not any(call[0] == "GET" and "/git/blobs/" in call[1] for call in fake.calls)
 
 
+def test_payload_tree_budget_is_shared_with_exact_descriptor_reads(monkeypatch):
+    fake = FakeGitHubApi()
+    port = make_port(monkeypatch, fake)
+    budget = port.new_payload_chunk_tree_get_budget()
+    budget.limit = 10
+
+    entries = list(
+        port.iter_file_entries(
+            COMMIT_SHA,
+            PREFIX,
+            tree_get_budget=budget,
+        )
+    )
+    assert len(entries) == 2
+    assert budget.used == 8
+
+    # Simulate cache pressure between chunk inventory and descriptor resolution.
+    # Exact-path descriptor reads must consume the same remaining request budget.
+    port._tree_entry_cache.clear()
+    with pytest.raises(GitDataError, match="10-request"):
+        port.read_file_streaming(
+            COMMIT_SHA,
+            DESCRIPTOR_PATH,
+            tree_get_budget=budget,
+        )
+
+    tree_reads = [
+        call for call in fake.calls
+        if call[0] == "GET" and "/git/trees/" in call[1]
+    ]
+    assert budget.used == 10
+    assert len(tree_reads) == 10
+    assert not any(
+        call[0] == "GET" and "/git/blobs/" in call[1]
+        for call in fake.calls
+    )
+
+
 def test_iter_paths_remains_a_compatible_projection_of_file_entries(monkeypatch):
     fake = FakeGitHubApi()
     port = make_port(monkeypatch, fake)
