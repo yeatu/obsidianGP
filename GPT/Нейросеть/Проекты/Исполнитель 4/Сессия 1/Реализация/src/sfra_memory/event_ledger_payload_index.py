@@ -21,6 +21,7 @@ from .catalogue_index import (
     PersistentBPlusTree,
 )
 from .event_ledger import (
+    EVENT_LEDGER_NODE_PATH_PREFIX,
     EventLedgerIndexError,
     EventLedgerIndexPair,
     GIT_SHA_RE,
@@ -42,7 +43,6 @@ from .payload_chunks import (
     payload_chunk_path,
 )
 
-EVENT_LEDGER_V3_NODE_PATH_PREFIX = f"{MEMORY_ROOT}ledger/v3/index-nodes/sha256/"
 PAYLOAD_CHUNK_LOCATION_OBJECT_PATH_PREFIX = (
     f"{MEMORY_ROOT}ledger/v3/payload-chunk-locations/sha256/"
 )
@@ -73,21 +73,6 @@ def payload_chunk_location_object_path(location_sha256: str) -> str:
     digest_hex = match.group(1)
     return (
         PAYLOAD_CHUNK_LOCATION_OBJECT_PATH_PREFIX
-        + digest_hex[:2]
-        + "/"
-        + digest_hex[2:]
-        + ".json"
-    )
-
-
-def event_ledger_v3_node_path(node_sha256: str) -> str:
-    """Return the v3 immutable B+ node path using the existing two-hex sharding."""
-    match = _SHA256_HEX_RE.fullmatch(node_sha256) if isinstance(node_sha256, str) else None
-    if match is None:
-        raise EventLedgerPayloadIndexError("EventLedger v3 node SHA-256 is invalid")
-    digest_hex = match.group(1)
-    return (
-        EVENT_LEDGER_V3_NODE_PATH_PREFIX
         + digest_hex[:2]
         + "/"
         + digest_hex[2:]
@@ -200,7 +185,8 @@ class EventLedgerPayloadChunkIndex:
                 fanout=fanout,
                 port=port,
                 commit_sha=commit_sha,
-                node_path_prefix=EVENT_LEDGER_V3_NODE_PATH_PREFIX,
+                # B+ node format is unchanged; reuse immutable v2 node paths.
+                node_path_prefix=EVENT_LEDGER_NODE_PATH_PREFIX,
                 node_path_sharded=True,
                 read_path_streaming=True,
             )
