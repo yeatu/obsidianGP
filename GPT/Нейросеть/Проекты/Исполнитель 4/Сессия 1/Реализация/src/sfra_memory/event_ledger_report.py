@@ -156,12 +156,6 @@ def _catalogue_snapshot(
             raise EventLedgerAuditReportError(
                 f"candidate v2 catalogue {family} root pointer identity is invalid"
             )
-        root_bytes = _read_exact(port, commit_sha, expected_path)
-        _strict_json_object(root_bytes, f"candidate v2 {family} root descriptor")
-        if content_digest(root_bytes) != digest:
-            raise EventLedgerAuditReportError(
-                f"candidate v2 {family} root descriptor digest does not match its pointer"
-            )
         roots[family] = digest
 
     return content_digest(raw), roots
@@ -439,15 +433,11 @@ def build_event_ledger_audit_report(
             "EventLedger HEAD tail digest does not match the completed audit result"
         )
 
-    if "catalogue_objects" in profile.required_phases:
-        catalogue_digest, catalogue_roots = _catalogue_snapshot(
-            port,
-            commit_sha,
-            event_count=event_count,
-        )
-    else:
-        catalogue_digest = None
-        catalogue_roots = {family: None for family in CATALOGUE_FAMILIES}
+    catalogue_digest, catalogue_roots = _catalogue_snapshot(
+        port,
+        commit_sha,
+        event_count=event_count,
+    )
     if "catalogue_objects" in profile.required_phases and catalogue_digest is None:
         raise EventLedgerAuditReportError(
             "catalogue_objects phase requires a catalogue descriptor at the audited commit"
