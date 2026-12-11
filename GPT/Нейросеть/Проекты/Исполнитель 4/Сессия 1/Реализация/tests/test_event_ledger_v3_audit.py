@@ -791,7 +791,6 @@ def test_public_auditor_stages_each_v3_descriptor_once_for_manifest_and_inventor
 
 def test_public_auditor_rejects_unreferenced_v3_descriptor_blob_without_hydrating_it():
     from sfra_memory.event_ledger import audit_event_ledger_stream
-    from sfra_memory.payload_location_object_audit import PayloadLocationObjectAuditError
     from sfra_memory.store import MemoryStore
     from test_store import BRANCH
     from test_store_v3 import _append_args, _candidate_port, _chunked_interaction
@@ -832,7 +831,8 @@ def test_public_auditor_rejects_unreferenced_v3_descriptor_blob_without_hydratin
             scan_orphan_payload_chunks=True,
         )
 
-    assert port.snapshots[appended.commit_sha][orphan_descriptor.path] if orphan_descriptor.path in port.snapshots[appended.commit_sha] else orphan_descriptor.path not in port.snapshots[appended.commit_sha]
+    assert orphan_descriptor.path not in port.snapshots[appended.commit_sha]
+    assert port.snapshots[child_commit][orphan_descriptor.path] == orphan_descriptor.raw
     assert (child_commit, orphan_descriptor.path) not in reads
     assert not any(
         commit_sha == child_commit and path in chunks
@@ -891,4 +891,23 @@ def test_public_auditor_rejects_corrupt_v3_descriptor_before_any_payload_chunk_r
         commit_sha == child_commit and path in chunks
         for commit_sha, path in reads
     )
+
+def test_public_auditor_bounds_v3_descriptor_map_staging_by_invocation_budget():
+    from sfra_memory.event_ledger import audit_event_ledger_stream
+
+    port, _record, _chunks, appended = _append_public_v3_chunked_interaction_for_descriptor_inventory(
+        "auditor-v3-descriptor-map-count-bound"
+    )
+
+    with pytest.raises(
+        EventLedgerStreamAuditError,
+        match="v3 payload location descriptor inventory failed: v3 payload location map exceeds the bounded descriptor-reference count",
+    ):
+        audit_event_ledger_stream(
+            port,
+            appended.commit_sha,
+            page_size=1,
+            scan_orphan_payload_chunks=True,
+            max_items_per_invocation=1,
+        )
 
