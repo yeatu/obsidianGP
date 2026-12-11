@@ -546,3 +546,69 @@ def test_manifest_verifier_reuses_validated_parts_without_round_trip_parse(monke
     assert result.verified_parts == 2
     assert result.byte_size == raw["byte_size"]
     assert result.sha256 == raw["sha256"]
+
+@pytest.mark.parametrize(
+    "case",
+    ["v1_sharded_path", "v2_unknown_scheme", "duplicate_part"],
+)
+def test_manifest_verifier_rejects_forged_part_metadata_before_reads(case: str) -> None:
+    if case == "v1_sharded_path":
+        parsed = parse_payload_chunk_manifest(
+            v1_manifest(),
+            namespace="interactions",
+        )
+        original = parsed.parts[0]
+        forged_part = PayloadChunkManifestPart(
+            path=payload_chunk_path(
+                "interactions",
+                original.sha256,
+                SHA256_PREFIX_2_V1,
+            ),
+            sha256=original.sha256,
+            byte_size=original.byte_size,
+            path_scheme=SHA256_PREFIX_2_V1,
+        )
+        forged = type(parsed)(
+            version=parsed.version,
+            namespace=parsed.namespace,
+            media_type=parsed.media_type,
+            sha256=parsed.sha256,
+            byte_size=parsed.byte_size,
+            parts=(forged_part,),
+        )
+        expected_error = "part path is not canonical"
+    else:
+        raw, _content_by_path = _payload_manifest_with_bytes(
+            [("artifacts", SHA256_PREFIX_2_V1, b"immutable metadata")]
+        )
+        parsed = parse_payload_chunk_manifest(raw, namespace="artifacts")
+        original = parsed.parts[0]
+        if case == "v2_unknown_scheme":
+            forged_part = PayloadChunkManifestPart(
+                path=original.path,
+                sha256=original.sha256,
+                byte_size=original.byte_size,
+                path_scheme="unknown-scheme",
+            )
+            forged_parts = (forged_part,)
+            expected_error = "part scheme is unsupported"
+        else:
+            forged_parts = (original, original)
+            expected_error = "duplicate physical paths"
+
+        forged = type(parsed)(
+            version=parsed.version,
+            namespace=parsed.namespace,
+            media_type=parsed.media_type,
+            sha256=parsed.sha256,
+            byte_size=parsed.byte_size,
+            parts=forged_parts,
+        )
+
+    with pytest.raises(PayloadChunkManifestError, match=expected_error):
+        verify_payload_chunk_manifest(
+            forged,
+            read_part=lambda _part: pytest.fail(
+                "forged public dataclass metadata must fail before exact-commit reads"
+            ),
+        )
