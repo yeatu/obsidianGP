@@ -444,6 +444,24 @@ def test_event_ledger_ordered_index_bulk_loads_one_million_synthetic_references(
     assert not index.refs
     assert not index.created_nodes
 
+    # Stream the entire persisted tree once with caches cleared before each
+    # bounded leaf batch is yielded. Do not collect the million-item output.
+    index.nodes.clear()
+    index.refs.clear()
+    reads_before_stream = port.read_count
+    scanned = 0
+    for scanned, (sequence, digest_value) in enumerate(
+        index.iter_items(clear_cache_after_node=True),
+        start=0,
+    ):
+        assert sequence == scanned
+        assert not index.nodes and not index.refs and not index.created_nodes
+        if scanned in (0, event_count // 2, event_count - 1):
+            assert digest_value == event_sha(scanned + 1)
+    assert scanned + 1 == event_count
+    assert port.read_count - reads_before_stream == len(node_files)
+    assert not index.nodes and not index.refs and not index.created_nodes
+
 
 def test_unpersisted_event_ledger_draft_cannot_issue_or_serve_persisted_cursors() -> None:
     rows = [(synthetic_id(i), event_sha(i + 1)) for i in range(10)]
