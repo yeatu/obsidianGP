@@ -2147,3 +2147,78 @@ def test_streaming_audit_rejects_orphan_facet_assignment_reference_files() -> No
             page_size=1,
             scan_orphan_facet_assignment_references=True,
         )
+
+
+def test_streaming_audit_accepts_computation_artifact_with_approved_source_binding() -> None:
+    port, _root = make_empty_atomic_ledger_port()
+    artifact, chunk_path, chunk_bytes = artifact_chunk_record(41)
+    artifact["source_binding"] = {
+        "repository": "yeatu/obsidianGP",
+        "branch": "main",
+        "scope": "ГП/",
+        "commit_sha": "a" * 40,
+    }
+    append_synthetic_payload_event(
+        port,
+        number=41,
+        record_kind="computation_artifact",
+        payload_record=artifact,
+        chunk_path=chunk_path,
+        chunk_bytes=chunk_bytes,
+    )
+
+    report = audit_event_ledger_stream(port, port.head, page_size=1)
+
+    assert report.event_count == 1
+    assert report.payload_chunks_verified == 1
+
+
+@pytest.mark.parametrize(
+    "source_binding",
+    [
+        {
+            "repository": "another/repository",
+            "branch": "main",
+            "scope": "ГП/",
+            "commit_sha": "a" * 40,
+        },
+        {
+            "repository": "yeatu/obsidianGP",
+            "branch": "feature",
+            "scope": "ГП/",
+            "commit_sha": "a" * 40,
+        },
+        {
+            "repository": "yeatu/obsidianGP",
+            "branch": "main",
+            "scope": "other/",
+            "commit_sha": "a" * 40,
+        },
+        {
+            "repository": "yeatu/obsidianGP",
+            "branch": "main",
+            "scope": "ГП/",
+            "commit_sha": "not-a-git-sha",
+        },
+    ],
+)
+def test_streaming_audit_rejects_computation_artifact_outside_approved_source_binding(
+    source_binding: dict[str, str],
+) -> None:
+    port, _root = make_empty_atomic_ledger_port()
+    artifact, chunk_path, chunk_bytes = artifact_chunk_record(42)
+    artifact["source_binding"] = source_binding
+    append_synthetic_payload_event(
+        port,
+        number=42,
+        record_kind="computation_artifact",
+        payload_record=artifact,
+        chunk_path=chunk_path,
+        chunk_bytes=chunk_bytes,
+    )
+
+    with pytest.raises(
+        EventLedgerStreamAuditError,
+        match="computation artifact source binding is outside the approved main",
+    ):
+        audit_event_ledger_stream(port, port.head, page_size=1)
