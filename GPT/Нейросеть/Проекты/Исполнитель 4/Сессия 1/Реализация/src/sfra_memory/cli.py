@@ -64,7 +64,11 @@ def _parser() -> argparse.ArgumentParser:
     event_audit.add_argument("--scan-orphan-payload-chunks", action="store_true")
     event_audit.add_argument("--scan-orphan-taxonomy-snapshots", action="store_true")
     event_audit.add_argument("--scan-orphan-facet-assignment-references", action="store_true")
-    event_audit.add_argument("--scan-catalogue-objects", action="store_true")
+    event_audit.add_argument(
+        "--scan-catalogue-objects",
+        action="store_true",
+        help="reconcile catalogue object files at the pinned commit",
+    )
 
     preview = commands.add_parser(
         "preview-artifact",
