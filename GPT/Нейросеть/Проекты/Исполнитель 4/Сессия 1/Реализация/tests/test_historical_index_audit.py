@@ -24,6 +24,7 @@ from sfra_memory.facet_assignment_lineage import (
     facet_assignment_lineage_root_path,
 )
 from sfra_memory.github_gitdata import MEMORY_BRANCH, MEMORY_ROOT
+import sfra_memory.historical_index_audit as historical_index_audit
 from sfra_memory.historical_index_audit import (
     HistoricalIndexAuditError,
     audit_historical_index_nodes,
@@ -383,3 +384,34 @@ def test_historical_audit_uses_real_gitdata_blob_entries_without_global_tree_ind
     # Physical nodes and retained root descriptors are each read once by the
     # adapter's direct blob-entry path; a few exact HEAD pointer reads follow.
     assert len(blob_calls) >= report.node_file_count + report.root_descriptor_count
+
+def test_historical_audit_enforces_node_file_count_limit():
+    with pytest.raises(HistoricalIndexAuditError, match="file-count bound"):
+        audit_historical_index_nodes(
+            populated_fixture(),
+            PINNED_COMMIT,
+            max_node_files=1,
+        )
+
+
+def test_historical_audit_checks_root_descriptor_limit_before_next_tree_walk(monkeypatch):
+    original_walk = historical_index_audit._walk_tree
+    walked = 0
+
+    def count_walks(*args, **kwargs):
+        nonlocal walked
+        walked += 1
+        return original_walk(*args, **kwargs)
+
+    monkeypatch.setattr(historical_index_audit, "_walk_tree", count_walks)
+    with pytest.raises(HistoricalIndexAuditError, match="descriptor-count bound"):
+        audit_historical_index_nodes(
+            populated_fixture(),
+            PINNED_COMMIT,
+            max_root_descriptors=1,
+        )
+
+    # The first catalogue descriptor contains exactly two trees. The next
+    # descriptor must be rejected before its nodes are traversed.
+    assert walked == 2
+
