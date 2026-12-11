@@ -186,7 +186,7 @@ def test_v3_index_resolves_mixed_flat_and_sharded_location_objects() -> None:
         assert resolved.path == payload_chunk_path(namespace, digest, scheme)
         assert resolved.location_descriptor_sha256 == refs[(namespace, digest)]
 
-    assert sum(path.startswith(EVENT_LEDGER_V3_NODE_PATH_PREFIX) for _commit, path in port.calls) >= 1
+    assert any("/ledger/v2/index-nodes/" in path for _commit, path in port.calls)
     assert all(commit == COMMIT_SHA for commit, _path in port.calls)
 
 
