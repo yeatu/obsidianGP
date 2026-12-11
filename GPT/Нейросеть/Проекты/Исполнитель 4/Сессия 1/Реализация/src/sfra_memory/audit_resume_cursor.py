@@ -249,6 +249,14 @@ class AuditResumeCursor:
             raise AuditResumeCursorError(
                 "audit cursor phase is not requested by the audit profile"
             )
+        if (
+            self.phase != "events"
+            and profile.max_new_inventory_items_per_invocation is None
+        ):
+            raise AuditResumeCursorError(
+                "later-phase audit cursor requires an explicit "
+                "max_new_inventory_items_per_invocation forward budget"
+            )
         phase_limit = (
             self.event_count
             if self.phase == "events"
