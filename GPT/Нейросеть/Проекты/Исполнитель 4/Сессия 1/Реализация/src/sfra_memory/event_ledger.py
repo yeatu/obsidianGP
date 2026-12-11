@@ -2550,9 +2550,7 @@ def audit_event_ledger_stream(
         next_cursor = page.get("next_cursor")
         # Drop all lazily fetched tree nodes before the next page. The cursor
         # itself is pinned to the exact commit/root and does not depend on cache.
-        for tree in (pair.ordered, pair.event_ids, pair.event_digests, pair.payload_chunks):
-            tree.nodes.clear()
-            tree.refs.clear()
+        clear_audit_index_caches()
 
         advance_limit_reached = max_pages is not None and new_pages_this_call >= max_pages
         work_limit_reached = max_work_pages is not None and page_count >= max_work_pages
@@ -2986,9 +2984,7 @@ def audit_event_ledger_stream(
                 else:
                     indexed_event_file_count += 1
                 if event_record_file_count % page_size == 0:
-                    for tree in (pair.ordered, pair.event_ids, pair.event_digests, pair.payload_chunks):
-                        tree.nodes.clear()
-                        tree.refs.clear()
+                    clear_audit_index_caches()
         except EventLedgerStreamAuditError:
             raise
         except Exception as exc:
@@ -3108,9 +3104,7 @@ def audit_event_ledger_stream(
                     else:
                         indexed_payload_chunk_file_count += 1
                     if payload_chunk_file_count % page_size == 0:
-                        for tree in (pair.ordered, pair.event_ids, pair.event_digests, pair.payload_chunks):
-                            tree.nodes.clear()
-                            tree.refs.clear()
+                        clear_audit_index_caches()
         except EventLedgerStreamAuditError:
             raise
         except Exception as exc:
