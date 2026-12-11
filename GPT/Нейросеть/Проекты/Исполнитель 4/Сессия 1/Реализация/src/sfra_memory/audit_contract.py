@@ -506,6 +506,12 @@ def validate_audit_report(report: Mapping[str, Any]) -> None:
             max_items_per_invocation=profile_payload["max_items_per_invocation"],
             max_tree_entries=profile_payload["max_tree_entries"],
             max_response_bytes=profile_payload["max_response_bytes"],
+            max_event_pages_per_invocation=profile_payload[
+                "max_event_pages_per_invocation"
+            ],
+            max_event_work_pages_per_invocation=profile_payload[
+                "max_event_work_pages_per_invocation"
+            ],
             auditor_contract=profile_payload["auditor_contract"],
             path_traversal_contract=profile_payload["path_traversal_contract"],
         )
