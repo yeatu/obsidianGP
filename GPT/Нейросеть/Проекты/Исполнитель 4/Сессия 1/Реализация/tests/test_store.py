@@ -4,7 +4,11 @@ import sqlite3
 import pytest
 
 from sfra_memory.canonical import canonical_json_bytes, content_digest, logical_record_id
-from sfra_memory.catalogue_index import INDEX_NODE_PATH_PREFIX, build_catalogue_indexes
+from sfra_memory.catalogue_index import (
+    INDEX_NODE_PATH_PREFIX,
+    catalogue_index_node_path,
+    build_catalogue_indexes,
+)
 from sfra_memory.event_ledger import (
     EVENT_LEDGER_HEAD_PATH,
     EVENT_LEDGER_NODE_PATH_PREFIX,
@@ -1005,7 +1009,7 @@ def test_exact_idempotent_replay_does_not_require_revalidating_immutable_schema(
 
 
 
-def make_v2_fake_port(port=None):
+def make_v2_fake_port(port=None, *, sharded_catalogue_nodes=False):
     port = port or FakeGitDataPort()
     snapshot = port.snapshots[port.branch_head(BRANCH)]
     families = (
@@ -1022,7 +1026,10 @@ def make_v2_fake_port(port=None):
         # by digest before it can path-copy them.
         for tree in (_ordered, _membership):
             for node_digest, node_bytes in tree.nodes.items():
-                node_path = INDEX_NODE_PATH_PREFIX + node_digest.split(":", 1)[1] + ".json"
+                node_path = catalogue_index_node_path(
+                    node_digest,
+                    sharded=sharded_catalogue_nodes,
+                )
                 snapshot[node_path] = node_bytes
         root_sha = content_digest(root_bytes)
         root_path = (
@@ -2317,3 +2324,33 @@ def test_v2_writer_refreshes_existing_sidecar_anchor_for_non_assignment_append()
     assert sidecar_head["event_ledger_root_sha256"] != json.loads(
         port.snapshots[first.commit_sha][EVENT_LEDGER_HEAD_PATH]
     )["root_sha256"]
+
+
+def test_v2_writer_keeps_new_nodes_in_the_existing_one_level_sharded_layout():
+    port = make_v2_fake_port(sharded_catalogue_nodes=True)
+    result = MemoryStore(port).append_record_v2(
+        sample_interaction(),
+        record_kind="interaction_record",
+        event_id="session-26-sharded-index-layout",
+        actor_type="user",
+        actor_id="owner",
+        created_at="2026-12-09T12:00:00Z",
+        target_type="interaction",
+    )
+
+    snapshot = port.snapshots[result.commit_sha]
+    node_paths = [
+        path for path in snapshot
+        if path.startswith(INDEX_NODE_PATH_PREFIX)
+    ]
+    assert node_paths
+    assert all(
+        len(path[len(INDEX_NODE_PATH_PREFIX):].split("/")) == 2
+        for path in node_paths
+    )
+    page = MemoryReader(port).read_catalogue_page(
+        "interaction_records",
+        limit=10,
+        commit_sha=result.commit_sha,
+    )
+    assert page["items"] == [result.object_sha256]
