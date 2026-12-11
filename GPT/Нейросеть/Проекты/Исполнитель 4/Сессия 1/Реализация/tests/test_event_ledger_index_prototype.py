@@ -3143,6 +3143,92 @@ def test_streaming_audit_resumes_terminal_assignment_reference_inventory_phase()
     )
 
 
+def test_assignment_reference_resume_detects_orphan_in_unscanned_suffix() -> None:
+    port = make_candidate_assignment_history()
+    catalogue = json.loads(
+        port.read_file(port.head, "memory/v1/catalogue/current.json")
+    )
+    taxonomy_digest = catalogue["taxonomy"]["sha256"]
+    proposal_time = "2026-12-10T11:00:00Z"
+    proposal = make_candidate_assignment_record(
+        taxonomy_digest,
+        state="proposed",
+        created_at=proposal_time,
+    )
+    append_candidate_assignment(
+        port,
+        proposal,
+        event_id="phase-inventory-reference-late-orphan",
+        actor_type="assistant",
+        actor_id="synthetic-model",
+        created_at=proposal_time,
+    )
+
+    valid_paths = sorted(
+        path
+        for path in port.snapshots[port.head]
+        if path.startswith(FACET_ASSIGNMENT_LINEAGE_REF_PATH_PREFIX)
+    )
+    assert len(valid_paths) == 1
+    valid_digest = valid_paths[0].removesuffix(".json").rsplit("/", 1)[-1]
+    valid_digest = valid_digest[:2] + valid_digest[2:]
+
+    orphan_raw = b""
+    orphan_digest = ""
+    for number in range(1, 10_000):
+        candidate = canonical_json_bytes({
+            "assignment_sha256": "sha256:" + "1" * 64,
+            "event_sha256": "sha256:" + "2" * 64,
+            "format": "sfra.memory.facet-assignment-lineage-ref.v1",
+            "schema_version": 1,
+            "sequence": 10_000 + number,
+        })
+        digest = content_digest(candidate).removeprefix("sha256:")
+        if digest > valid_digest:
+            orphan_raw = candidate
+            orphan_digest = digest
+            break
+    assert orphan_digest
+    orphan_path = (
+        FACET_ASSIGNMENT_LINEAGE_REF_PATH_PREFIX
+        + orphan_digest[:2]
+        + "/"
+        + orphan_digest[2:]
+        + ".json"
+    )
+    port.snapshots[port.head][orphan_path] = orphan_raw
+
+    common = {
+        "page_size": 1,
+        "scan_orphan_facet_assignment_references": True,
+        "max_pages": 3,
+        "max_work_pages": 3,
+        "max_items_per_invocation": 10,
+        "max_phase_items_per_invocation": 1,
+    }
+    exact_commit = port.head
+    first = audit_event_ledger_stream(port, exact_commit, **common)
+    assert first.complete is False
+    assert first.facet_assignment_reference_file_count == 1
+    assert first.orphan_facet_assignment_reference_count is None
+    assert first.resume_phase == "orphan_assignment_references"
+    assert first.next_cursor is not None
+
+    # The valid reference forms the saved prefix. The orphan sorts after it,
+    # so it must be found when the next invocation replays that prefix and
+    # examines the previously unseen suffix.
+    with pytest.raises(
+        EventLedgerStreamAuditError,
+        match="facet-assignment reference directory contains 1 orphan file",
+    ):
+        audit_event_ledger_stream(
+            port,
+            exact_commit,
+            phase_resume_cursor=first.next_cursor,
+            **common,
+        )
+
+
 def test_assignment_reference_cursor_rejects_changed_profile_and_snapshot() -> None:
     port = make_candidate_assignment_history()
     catalogue = json.loads(
