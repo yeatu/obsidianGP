@@ -168,8 +168,13 @@ def count_payload_chunk_shards(
     file limit.
     """
     _validate_namespace(namespace)
-    if type(max_files_per_shard) is not int or max_files_per_shard < 1:
-        raise PayloadChunkPathError("per-shard file limit must be a positive integer")
+    if (
+        type(max_files_per_shard) is not int
+        or not 1 <= max_files_per_shard <= MAX_FILES_PER_PREFIX_SHARD
+    ):
+        raise PayloadChunkPathError(
+            "per-shard file limit must be between 1 and the configured 20,000-file ceiling"
+        )
     prefix = f"memory/v1/{namespace}/chunks/sha256/"
     counts = [0] * SHARD_COUNT
     for path in paths:
