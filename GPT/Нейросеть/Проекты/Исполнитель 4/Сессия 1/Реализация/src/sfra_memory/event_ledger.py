@@ -1801,6 +1801,17 @@ def audit_event_ledger_stream(
 
     clear_audit_index_caches()
 
+    inventory_items_scanned = 0
+
+    def consume_inventory_item(phase: str) -> None:
+        nonlocal inventory_items_scanned
+        if inventory_items_scanned >= max_items_per_invocation:
+            raise EventLedgerStreamAuditError(
+                "event-ledger inventory item budget "
+                f"{max_items_per_invocation} exceeded during {phase}"
+            )
+        inventory_items_scanned += 1
+
     payload_chunk_descriptor_file_count: int | None = None
     orphan_payload_chunk_descriptor_count: int | None = None
 
