@@ -169,6 +169,31 @@ def test_v3_inventory_reconciles_map_descriptors_and_flat_sharded_chunk_files():
     assert index._payload_chunks.refs == {}
 
 
+def test_v3_map_reference_traversal_is_charged_to_the_shared_tree_budget():
+    port, index, entries, chunks, _root_bytes = _inventory_fixture()
+    # from_root_descriptor initially validates/loads the root node. Drop that
+    # node before the audit so iter_location_references must fetch it lazily.
+    index.clear_cache()
+    port.read_calls.clear()
+
+    result = audit_event_ledger_v3_payload_locations(
+        port,
+        COMMIT_SHA,
+        index,
+    )
+
+    assert result.tree_get_budget_enforced is True
+    assert result.tree_get_attempts is not None
+    assert result.tree_get_attempts > 3
+    assert any("/index-nodes/" in path for _commit, path in port.read_calls)
+    assert len(port.tree_budgets) == 3
+    assert all(
+        budget is port.tree_budgets[0]
+        for budget in port.tree_budgets
+    )
+    assert result.tree_get_attempts == port.tree_budgets[0].used
+
+
 def test_v3_inventory_supports_exact_commit_iter_paths_fallback():
     port, _index, entries, chunks, root_bytes = _inventory_fixture()
     fallback = PathOnlyInventoryPort(port.files)
