@@ -17,6 +17,8 @@ from dataclasses import dataclass
 from typing import Any
 
 from .audit_contract import (
+    MAX_AUDIT_PAGE_SIZE,
+    SUPPORTED_AUDIT_PHASES,
     AuditContractError,
     AuditProfile,
     AuditSnapshot,
@@ -88,6 +90,15 @@ class AuditReplayStep:
     phase: str
     stop_after_items: int | None
 
+    def __post_init__(self) -> None:
+        if self.phase not in SUPPORTED_AUDIT_PHASES:
+            raise AuditResumeCursorError("replay step phase is unsupported")
+        if self.stop_after_items is not None and (
+            type(self.stop_after_items) is not int
+            or not 0 <= self.stop_after_items <= _MAX_CURSOR_INTEGER
+        ):
+            raise AuditResumeCursorError("replay step position is outside the bounded range")
+
 
 @dataclass(frozen=True, slots=True)
 class AuditResumeCursor:
@@ -120,19 +131,24 @@ class AuditResumeCursor:
             or not re.fullmatch(r"[a-z0-9][a-z0-9._-]{0,127}", self.auditor_contract)
         ):
             raise AuditResumeCursorError("auditor_contract is invalid")
-        if type(self.page_size) is not int or not 1 <= self.page_size <= 1_000:
+        if type(self.page_size) is not int or not 1 <= self.page_size <= MAX_AUDIT_PAGE_SIZE:
             raise AuditResumeCursorError("page_size is outside the supported range")
         if (
             not isinstance(self.phase, str)
             or not re.fullmatch(r"[a-z][a-z0-9_]{0,63}", self.phase)
         ):
             raise AuditResumeCursorError("phase is invalid")
+        if self.phase not in SUPPORTED_AUDIT_PHASES:
+            raise AuditResumeCursorError("phase is not supported by this audit contract")
         if (
             type(self.phase_position) is not int
             or not 0 <= self.phase_position <= _MAX_CURSOR_INTEGER
         ):
             raise AuditResumeCursorError("phase_position is outside the bounded integer range")
-        if self.checkpoint_mode != AUDIT_RESUME_CURSOR_MODE:
+        if (
+            not isinstance(self.checkpoint_mode, str)
+            or self.checkpoint_mode != AUDIT_RESUME_CURSOR_MODE
+        ):
             raise AuditResumeCursorError("only replay-mode checkpoints are supported")
         if self.phase == "complete":
             raise AuditResumeCursorError("complete is a terminal state, not a resumable phase")
@@ -221,6 +237,14 @@ class AuditResumeCursor:
             raise AuditResumeCursorError(
                 "audit cursor phase is not requested by the audit profile"
             )
+        if (
+            self.phase == "events"
+            and self.phase_position not in (0, self.event_count)
+            and self.phase_position % self.page_size != 0
+        ):
+            raise AuditResumeCursorError(
+                "event replay cursor position must be on a page boundary or at the event count"
+            )
         phase_limit = (
             self.event_count
             if self.phase == "events"
@@ -288,7 +312,7 @@ class AuditResumeCursor:
                 raw.decode("utf-8", errors="strict"),
                 object_pairs_hook=_reject_duplicate_json_keys,
             )
-        except (UnicodeDecodeError, json.JSONDecodeError, ValueError, binascii.Error):
+        except (UnicodeDecodeError, json.JSONDecodeError, ValueError, binascii.Error, RecursionError):
             raise AuditResumeCursorError(
                 "audit resume cursor is malformed or non-canonical"
             ) from None
@@ -311,7 +335,11 @@ class AuditResumeCursor:
             raise AuditResumeCursorError(
                 "audit resume cursor has unknown or missing fields"
             )
-        if canonical_json_bytes(payload) != raw:
+        try:
+            canonical_payload = canonical_json_bytes(payload)
+        except (TypeError, ValueError, RecursionError):
+            raise AuditResumeCursorError("audit resume cursor JSON is not canonical") from None
+        if canonical_payload != raw:
             raise AuditResumeCursorError("audit resume cursor JSON is not canonical")
         if (
             payload.get("format") != AUDIT_RESUME_CURSOR_FORMAT
