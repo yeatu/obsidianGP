@@ -14,7 +14,16 @@ from sfra_memory.event_ledger import (
     build_event_ledger_indexes,
     event_id_key,
     event_ledger_root_path,
+    payload_chunk_key,
 )
+from sfra_memory.event_ledger_payload_contract import (
+    EVENT_LEDGER_V3_FORMAT,
+    PAYLOAD_CHUNK_LOCATION_REF_VALUE_V1,
+)
+from sfra_memory.payload_chunk_location_objects import (
+    build_payload_chunk_location_object,
+)
+from sfra_memory.payload_chunks import SHA256_PREFIX_2_V1
 from sfra_memory.facet_assignment_lineage import (
     FACET_ASSIGNMENT_LINEAGE_HEAD_PATH,
     FACET_ASSIGNMENT_LINEAGE_NODE_PATH_PREFIX,
@@ -119,6 +128,57 @@ def add_event_ledger_root(
     return root_sha
 
 
+def add_event_ledger_v3_root(files: dict[str, bytes]) -> tuple[str, object]:
+    """Add one synthetic v3 EventLedger root with a non-empty fourth B+ map."""
+    pair, _ = build_event_ledger_indexes(
+        [],
+        payload_chunks=[],
+        leaf_capacity=2,
+        fanout=3,
+    )
+    chunk_digest = content_digest(b"synthetic historical v3 payload chunk")
+    location = build_payload_chunk_location_object(
+        "interactions",
+        chunk_digest,
+        SHA256_PREFIX_2_V1,
+    )
+    assert pair.payload_chunks.insert(
+        payload_chunk_key("interactions", chunk_digest),
+        location.sha256,
+    )
+
+    root = __import__("json").loads(pair.root_descriptor())
+    root["format"] = EVENT_LEDGER_V3_FORMAT
+    root["schema_version"] = 3
+    root["payload_chunk_value"] = PAYLOAD_CHUNK_LOCATION_REF_VALUE_V1
+    root_bytes = canonical_json_bytes(root)
+
+    for tree in (pair.ordered, pair.event_ids, pair.event_digests, pair.payload_chunks):
+        for digest, raw in tree.created_nodes.items():
+            files[event_ledger_root_node_path(digest)] = raw
+
+    # The historical B+ audit reconciles the node graph, not payload blobs;
+    # storing the descriptor makes this a realistic, internally consistent v3
+    # root while leaving payload-object inventory to its dedicated audit.
+    files[location.path] = location.raw
+    root_sha = content_digest(root_bytes)
+    root_path = event_ledger_root_path(root_sha)
+    files[root_path] = root_bytes
+    files[EVENT_LEDGER_HEAD_PATH] = canonical_json_bytes({
+        "format": "sfra.memory.event-ledger-head.v2",
+        "schema_version": 2,
+        "sequence": 0,
+        "event_count": 0,
+        "event_id_key": None,
+        "event_sha256": None,
+        "previous_event_sha256": None,
+        "root_path": root_path,
+        "root_sha256": root_sha,
+    })
+    add_lineage_root(files, root_sha, event_count=0)
+    return root_sha, pair
+
+
 def event_ledger_root_node_path(digest: str) -> str:
     hex_digest = digest.split(":", 1)[1]
     return EVENT_LEDGER_NODE_PATH_PREFIX + hex_digest[:2] + "/" + hex_digest[2:] + ".json"
@@ -202,6 +262,27 @@ def test_historical_audit_reaches_every_retained_path_copy_root_without_false_or
     assert dict(report.namespace_node_counts)["facet_lineage"] >= 1
     assert port.reads
     assert {sha for sha, _path in port.reads} == {PINNED_COMMIT}
+
+
+def test_historical_audit_reaches_all_four_v3_event_ledger_roots() -> None:
+    port = populated_fixture()
+    root_sha, pair = add_event_ledger_v3_root(port.files)
+
+    payload_root_path = event_ledger_root_node_path(pair.payload_chunks.root.sha256)
+    assert payload_root_path in port.files
+    assert pair.payload_chunks.root.count == 1
+
+    report = audit_historical_index_nodes(port, PINNED_COMMIT)
+
+    # The fixture retains its original v2 EventLedger root plus the new v3
+    # root. The v3 fourth-root node is part of the physical inventory and must
+    # be reachable, rather than being reported as an orphan.
+    assert root_sha in port.files[event_ledger_root_path(root_sha)].decode("utf-8")
+    assert report.event_ledger_root_descriptor_count == 2
+    assert report.node_file_count == report.reachable_node_count
+    assert report.orphan_node_count == 0
+    assert dict(report.namespace_node_counts)["event_ledger"] >= 5
+    assert {commit_sha for commit_sha, _path in port.reads} == {PINNED_COMMIT}
 
 
 def test_historical_audit_rejects_a_node_file_not_reachable_from_any_retained_root():
