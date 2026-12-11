@@ -573,6 +573,7 @@ def test_public_auditor_verifies_v3_chunked_event_and_physical_inventory() -> No
     assert report.payload_chunks_verified == len(chunks)
     assert report.payload_chunk_file_count == len(chunks)
     assert report.orphan_payload_chunk_file_count == 0
+    assert report.payload_tree_get_budget_enforced is True
     descriptor_paths = {
         path
         for path in port.snapshots[result.commit_sha]
