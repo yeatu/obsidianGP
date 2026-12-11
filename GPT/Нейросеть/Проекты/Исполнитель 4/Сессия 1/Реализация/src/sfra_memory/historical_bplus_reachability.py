@@ -248,15 +248,6 @@ def _walk_tree(
     tree.nodes.clear()
     tree.refs.clear()
     pending: list[tuple[NodeRef, int]] = [(tree.root, 0)]
-    config = (
-        namespace,
-        tree.kind,
-        tree.leaf_capacity,
-        tree.fanout,
-        tree._read_node_path_prefix,
-        bool(tree._read_node_path_sharded),
-    )
-
     while pending:
         if len(pending) > max_pending_nodes:
             raise HistoricalBPlusReachabilityError(
@@ -269,18 +260,31 @@ def _walk_tree(
         if not isinstance(ref.sha256, str) or not SHA256_REF_RE.fullmatch(ref.sha256):
             raise HistoricalBPlusReachabilityError("B+ child node digest is malformed")
 
-        db.execute(
+        inserted_reachable = db.execute(
             "INSERT OR IGNORE INTO reachable_nodes(namespace, digest) VALUES (?, ?)",
             (namespace, ref.sha256),
-        )
+        ).rowcount
+        if inserted_reachable:
+            counters["reachable_nodes"] += 1
+            if counters["reachable_nodes"] > max_nodes:
+                raise HistoricalBPlusReachabilityError(
+                    "reachable B+ graph exceeded the configured node budget"
+                )
         existing = db.execute(
             """
             SELECT 1 FROM validated_nodes
             WHERE namespace=? AND digest=? AND kind=? AND leaf_capacity=?
               AND fanout=? AND path_prefix=? AND sharded=?
             """,
-            (*config, ref.sha256, tree.kind, tree.leaf_capacity, tree.fanout,
-             tree._read_node_path_prefix, int(bool(tree._read_node_path_sharded))),
+            (
+                namespace,
+                ref.sha256,
+                tree.kind,
+                tree.leaf_capacity,
+                tree.fanout,
+                tree._read_node_path_prefix,
+                int(bool(tree._read_node_path_sharded)),
+            ),
         ).fetchone()
         if existing is not None:
             continue
@@ -495,7 +499,12 @@ def audit_historical_bplus_reachability(
         if type(value) is not int or value < minimum:
             raise HistoricalBPlusReachabilityError(f"{name} is outside its positive bounded range")
 
-    counters = {"root_descriptors": 0, "node_reads": 0, "maximum_pending_nodes": 0}
+    counters = {
+        "root_descriptors": 0,
+        "node_reads": 0,
+        "reachable_nodes": 0,
+        "maximum_pending_nodes": 0,
+    }
     with tempfile.TemporaryDirectory(prefix="sfra-bplus-reachability-") as directory:
         db_path = f"{directory}/reachability.sqlite3"
         db = sqlite3.connect(db_path)
@@ -503,6 +512,7 @@ def audit_historical_bplus_reachability(
             db.execute("PRAGMA journal_mode=OFF")
             db.execute("PRAGMA synchronous=OFF")
             db.execute("PRAGMA temp_store=FILE")
+            db.execute("PRAGMA cache_size=-2048")
             db.execute(
                 """
                 CREATE TABLE roots(
