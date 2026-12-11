@@ -3804,7 +3804,14 @@ def test_streaming_audit_uses_exact_commit_blob_entries_for_chunk_inventory() ->
     ]
     assert len(port.exact_read_tree_budgets) > 0
     shared_tree_budget = port.exact_read_tree_budgets[0]
-    assert all(budget is shared_tree_budget for budget in port.exact_read_tree_budgets)
+    assert all(
+        budget is shared_tree_budget
+        or (
+            budget.parent is shared_tree_budget
+            and budget.limit == MAX_PAYLOAD_CHUNK_NAMESPACE_TREE_GETS
+        )
+        for budget in port.exact_read_tree_budgets
+    )
     assert port.blob_entry_tree_budgets == [
         shared_tree_budget,
         shared_tree_budget,
