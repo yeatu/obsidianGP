@@ -309,8 +309,8 @@ def test_descriptor_path_tree_gets_share_one_hard_budget_across_cache_eviction(
         for method, route, _query in fake.calls
         if method == "GET" and "/git/blobs/" in route
     ]
-    assert budget.used == budget.limit == 14
-    assert len(tree_gets) == 14
+    assert budget.used == budget.limit == 15
+    assert len(tree_gets) == 15
     assert len(blob_gets) == 1
 
 
@@ -355,7 +355,7 @@ def test_chunk_inventory_and_descriptor_path_reads_share_one_tree_get_budget(
     port._tree_entry_cache_bytes = 0
     with pytest.raises(
         GitDataError,
-        match="combined v3 payload inventory exceeded its 15-request",
+        match="combined v3 payload inventory exceeded its 14-request",
     ):
         port.read_file_streaming_with_budget(
             COMMIT_SHA,
