@@ -46,18 +46,21 @@ GitHub API-квота является общим ограниченным ре�
 Структура:
 
 ```text
-obsidianGP-shared-state/
-  README.md
-  schema.md
-  events/
-    commits/
-    pull-requests/
-    ci-runs/
-    issues/
-    branches/
-    api-health/
-  snapshots/
+/obsidianGP/
+  shared-state/
+    README.md
+    schema.md
+    events/
+      commits/
+      pull-requests/
+      ci-runs/
+      issues/
+      branches/
+      api-health/
+    snapshots/
 ```
+
+**Важно:** папки с названием `obsidianGP-shared-state` не существует и искать её не нужно. Также `events/` и `snapshots/` находятся не непосредственно в `/obsidianGP/`, а на один уровень глубже: `/obsidianGP/shared-state/events/` и `/obsidianGP/shared-state/snapshots/`.
 
 Точный путь в Dropbox фиксируется при первичной настройке и затем одинаково используется всеми чатами. Не создавать отдельные конкурирующие папки или независимые копии журнала.
 
