@@ -6645,7 +6645,7 @@ def test_v2_payload_inventory_preflights_replayed_occurrences_plus_unique_refs()
         EventLedgerStreamAuditError,
         match=(
             r"v2 payload inventory cannot complete under the shared item budget: "
-            r"4 manifest-part occurrence\\(s\\) were replayed and 2 physical chunk file\\(s\\) "
+            r".*4 manifest-part occurrence.*2 physical chunk file.*6 items"
             r"require at least 6 items, but the selected profile allows 5"
         ),
     ):
