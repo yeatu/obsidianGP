@@ -244,3 +244,14 @@ def test_payload_chunk_location_rejects_isolated_unicode_surrogates(codepoint: i
             digest=digest,
         )
 
+
+def test_payload_chunk_location_rejects_excessively_nested_json() -> None:
+    digest = "sha256:" + "ab" + "c" * 62
+    nested = '{"format":' + "[" * 1200 + "0" + "]" * 1200 + "}"
+
+    with pytest.raises(PayloadChunkPathError, match="unambiguous JSON"):
+        parse_payload_chunk_location_value(
+            nested,
+            namespace="interactions",
+            digest=digest,
+        )
