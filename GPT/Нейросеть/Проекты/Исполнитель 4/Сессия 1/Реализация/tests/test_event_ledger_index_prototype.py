@@ -2522,6 +2522,11 @@ def test_streaming_event_audit_resumes_by_replaying_exact_prefix() -> None:
     assert first.next_cursor is not None
     assert first.event_record_file_count is None
     assert first.orphan_event_record_count is None
+    # Entity Registry is validated only after the complete event stream.
+    assert first.entity_revisions_verified is None
+    assert first.entities_verified is None
+    assert first.relation_revisions_verified is None
+    assert first.relations_verified is None
 
     second = audit_event_ledger_stream(
         port,
@@ -2553,6 +2558,10 @@ def test_streaming_event_audit_resumes_by_replaying_exact_prefix() -> None:
     assert final.last_event_sha256 == full.last_event_sha256
     assert final.event_record_file_count == full.event_record_file_count == 5
     assert final.orphan_event_record_count == full.orphan_event_record_count == 0
+    assert final.entity_revisions_verified == full.entity_revisions_verified == 0
+    assert final.entities_verified == full.entities_verified == 0
+    assert final.relation_revisions_verified == full.relation_revisions_verified == 0
+    assert final.relations_verified == full.relations_verified == 0
     assert final.next_cursor is None
 
 
