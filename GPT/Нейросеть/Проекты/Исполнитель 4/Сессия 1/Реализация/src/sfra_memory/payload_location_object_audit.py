@@ -231,18 +231,12 @@ def audit_payload_location_descriptor_objects(
     tree_get_budget: Any | None = None,
     consume_inventory_item: Callable[[str], None] | None = None,
 ) -> PayloadLocationDescriptorInventory:
-    """Reconcile every referenced v3 location descriptor with its physical object file.
+    """Reconcile every referenced v3 descriptor with physical objects at one exact commit.
 
-    The fourth-root's namespace-key/descriptor-SHA references are first staged
-    in SQLite. The descriptor directory is then enumerated once at the same
-    immutable commit. Referenced descriptors are fetched by their immutable
-    blob entry and checked for SHA, canonical envelope, namespace+digest key,
-    path scheme and canonical chunk path. Unreferenced descriptor files are
-    classified without blob hydration. Missing referenced descriptors and
-    unreferenced physical descriptor blobs fail closed.
-
-    This phase inventories descriptor objects only; it never deletes or rewrites
-    them. Its per-shard ceiling is the same 20,000-file bound as payload chunks.
+    References are streamed from the v3 fourth-root into disk-backed SQLite.
+    The physical descriptor directory is walked once. Referenced blobs are
+    fetched via immutable Git blob entries and validated; unreferenced paths
+    are classified as orphans without blob hydration. No object is mutated.
     """
     if not isinstance(commit_sha, str) or not GIT_SHA_RE.fullmatch(commit_sha):
         raise PayloadLocationObjectAuditError("descriptor inventory commit SHA is invalid")
@@ -250,7 +244,6 @@ def audit_payload_location_descriptor_objects(
         raise PayloadLocationObjectAuditError(
             "descriptor inventory requires a v3 payload index pinned to the audited commit"
         )
-
     if tree_get_budget is not None:
         set_tree_budget = getattr(payload_index, "set_tree_get_budget", None)
         if not callable(set_tree_budget):
@@ -262,58 +255,58 @@ def audit_payload_location_descriptor_objects(
     temporary_directory = tempfile.TemporaryDirectory(prefix="sfra-v3-location-audit-")
     database_path = f"{temporary_directory.name}/location-references.sqlite3"
     connection = sqlite3.connect(database_path)
-    connection.execute("PRAGMA journal_mode = OFF")
-    connection.execute("PRAGMA synchronous = OFF")
-    connection.execute("PRAGMA temp_store = FILE")
-    connection.execute("PRAGMA cache_size = -256")
-    connection.execute(
-        """
-        CREATE TABLE expected_references (
-            descriptor_sha256 TEXT PRIMARY KEY,
-            map_key TEXT NOT NULL UNIQUE
-        ) WITHOUT ROWID
-        """
-    )
-    connection.execute(
-        """
-        CREATE TABLE verified_locations (
-            map_key TEXT PRIMARY KEY,
-            descriptor_sha256 TEXT NOT NULL UNIQUE,
-            path_scheme TEXT NOT NULL,
-            path TEXT NOT NULL
-        ) WITHOUT ROWID
-        """
-    )
-
     try:
+        connection.execute("PRAGMA journal_mode = OFF")
+        connection.execute("PRAGMA synchronous = OFF")
+        connection.execute("PRAGMA temp_store = FILE")
+        connection.execute("PRAGMA cache_size = -256")
+        connection.execute(
+            """
+            CREATE TABLE expected_references (
+                descriptor_sha256 TEXT PRIMARY KEY,
+                map_key TEXT NOT NULL UNIQUE
+            ) WITHOUT ROWID
+            """
+        )
+        connection.execute(
+            """
+            CREATE TABLE verified_locations (
+                map_key TEXT PRIMARY KEY,
+                descriptor_sha256 TEXT NOT NULL UNIQUE,
+                path_scheme TEXT NOT NULL,
+                path TEXT NOT NULL
+            ) WITHOUT ROWID
+            """
+        )
+
         reference_count = 0
-            for map_key, descriptor_sha in payload_index.iter_location_references():
-                if (
-                    not isinstance(map_key, str)
-                    or not SHA256_REF_RE.fullmatch(map_key)
-                    or not isinstance(descriptor_sha, str)
-                    or not SHA256_REF_RE.fullmatch(descriptor_sha)
-                ):
-                    raise PayloadLocationObjectAuditError(
-                        "v3 payload map contains a malformed descriptor reference"
-                    )
-                try:
-                    connection.execute(
-                        "INSERT INTO expected_references(descriptor_sha256, map_key) VALUES (?, ?)",
-                        (descriptor_sha, map_key),
-                    )
-                except sqlite3.IntegrityError as exc:
-                    raise PayloadLocationObjectAuditError(
-                        "v3 payload map contains duplicate descriptor-object references"
-                    ) from exc
-                reference_count += 1
+        for map_key, descriptor_sha in payload_index.iter_location_references():
+            if (
+                not isinstance(map_key, str)
+                or not SHA256_REF_RE.fullmatch(map_key)
+                or not isinstance(descriptor_sha, str)
+                or not SHA256_REF_RE.fullmatch(descriptor_sha)
+            ):
+                raise PayloadLocationObjectAuditError(
+                    "v3 payload map contains a malformed descriptor reference"
+                )
+            try:
+                connection.execute(
+                    "INSERT INTO expected_references(descriptor_sha256, map_key) VALUES (?, ?)",
+                    (descriptor_sha, map_key),
+                )
+            except sqlite3.IntegrityError as exc:
+                raise PayloadLocationObjectAuditError(
+                    "v3 payload map contains duplicate descriptor-object references"
+                ) from exc
+            reference_count += 1
         connection.commit()
         if reference_count != payload_index.location_reference_count:
             raise PayloadLocationObjectAuditError(
                 "streamed descriptor reference count disagrees with the v3 fourth-root"
             )
 
-    file_count = 0
+        file_count = 0
         orphan_count = 0
         referenced_count = 0
         total_bytes = 0
@@ -392,7 +385,7 @@ def audit_payload_location_descriptor_objects(
                     "referenced payload location descriptor is missing, oversized or corrupt"
                 )
 
-            chunk_sha, path_scheme = _strict_descriptor_fields(raw)
+            chunk_sha, _path_scheme = _strict_descriptor_fields(raw)
             map_key = expected[0]
             matching_namespaces = [
                 namespace
@@ -472,7 +465,6 @@ def audit_payload_location_descriptor_objects(
                 descriptor_bytes_verified=total_bytes,
             ),
         )
-
     except Exception:
         connection.close()
         temporary_directory.cleanup()
