@@ -1704,3 +1704,107 @@ def test_public_v3_payload_inventory_preflights_minimum_completion_capacity() ->
     assert report.inventory_items_scanned == 6
     assert len(directory_walks) >= 4
 
+def test_public_v3_payload_inventory_preflights_reused_manifest_parts_against_unique_map_refs() -> None:
+    from sfra_memory.store import MemoryStore
+    from test_store import sample_interaction
+    from test_store_v3 import _append_args, _candidate_port
+    from sfra_memory.event_ledger import audit_event_ledger_stream
+
+    # Two immutable EventRecords reuse the exact same one-chunk transcript.
+    # This produces M=2 manifest-part occurrences but only R=1 unique V3 map
+    # reference. The total terminal audit cost is M + 2R = 4.
+    record = sample_interaction(content="reused immutable transcript chunk")
+    payload = canonical_json_bytes(record["entries"])
+    digest = content_digest(payload)
+    chunk_path = payload_chunk_path("interactions", digest, SHA256_PREFIX_2_V1)
+    chunks = {chunk_path: payload}
+    part = PayloadChunkManifestPart(
+        path=chunk_path,
+        sha256=digest,
+        byte_size=len(payload),
+        path_scheme=SHA256_PREFIX_2_V1,
+    )
+    record["entries"] = []
+    record["transcript_payload"] = build_payload_chunk_manifest_v2(
+        namespace="interactions",
+        media_type=INTERACTION_MEDIA,
+        sha256=digest,
+        byte_size=len(payload),
+        parts=[part],
+        expected_media_type=INTERACTION_MEDIA,
+    )
+
+    port = _candidate_port()
+    store = MemoryStore(port)
+    first = store.append_record_v3(
+        **_append_args("auditor-reused-manifest-part-1", record, chunks)
+    )
+    second = store.append_record_v3(
+        **_append_args("auditor-reused-manifest-part-2", record, chunks)
+    )
+    assert (first.sequence, second.sequence) == (1, 2)
+    _enable_synthetic_blob_entry_capability(port)
+
+    directory_walks: list[str] = []
+    original_iterator = port.iter_file_entries
+
+    def tracked_iter_file_entries(commit_sha, prefix, *, tree_get_budget):
+        directory_walks.append(prefix)
+        yield from original_iterator(
+            commit_sha,
+            prefix,
+            tree_get_budget=tree_get_budget,
+        )
+
+    port.iter_file_entries = tracked_iter_file_entries
+    common = {
+        "page_size": 1,
+        "scan_orphan_payload_chunks": True,
+        "max_work_pages": 10,
+        "max_phase_items_per_invocation": 1,
+    }
+
+    with pytest.raises(
+        EventLedgerStreamAuditError,
+        match=r"2 manifest part\(s\).*at least 4 items.*3-item invocation ceiling",
+    ):
+        audit_event_ledger_stream(
+            port,
+            second.commit_sha,
+            **{**common, "max_items_per_invocation": 3},
+        )
+    # The M + 2R preflight fails before either descriptor or chunk directory
+    # is enumerated, so no unusable terminal cursor can be returned.
+    assert directory_walks == []
+
+    report = audit_event_ledger_stream(
+        port,
+        second.commit_sha,
+        **{**common, "max_items_per_invocation": 4},
+    )
+    resumes = 0
+    while not report.complete:
+        assert report.next_cursor is not None
+        report = audit_event_ledger_stream(
+            port,
+            second.commit_sha,
+            phase_resume_cursor=report.next_cursor,
+            **{**common, "max_items_per_invocation": 4},
+        )
+        resumes += 1
+        assert resumes <= 1
+
+    assert resumes == 1
+    assert report.complete is True
+    assert report.payload_chunks_verified == 2
+    assert report.payload_chunk_file_count == 1
+    assert report.payload_location_inventory_summary["location_reference_count"] == 1
+    assert report.payload_location_inventory_summary["location_descriptor_file_count"] == 1
+    assert report.inventory_items_scanned == 4
+    assert directory_walks == [
+        "memory/v1/ledger/v3/payload-chunk-locations/sha256/",
+        "memory/v1/interactions/chunks/",
+    ] or set(directory_walks) == {
+        "memory/v1/ledger/v3/payload-chunk-locations/sha256/",
+        "memory/v1/interactions/chunks/",
+    }
