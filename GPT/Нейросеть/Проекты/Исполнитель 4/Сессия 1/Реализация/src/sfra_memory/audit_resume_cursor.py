@@ -286,6 +286,24 @@ class AuditResumeCursor:
                     f"{required_replay_pages} event work page(s), exceeding "
                     "max_event_work_pages_per_invocation"
                 )
+        # For a later phase the replay plan must finish the entire event
+        # prerequisite before it can reach the target inventory phase. In
+        # that invocation every event page is forward work (there is no
+        # event-phase cursor prefix), so the profile's max_pages cap applies
+        # in addition to the total-work cap above. Event-phase cursors are
+        # different: their saved prefix is replayed and max_pages applies only
+        # to pages advanced after that prefix.
+        forward_page_cap = profile.max_event_pages_per_invocation
+        if (
+            self.phase != "events"
+            and forward_page_cap is not None
+            and required_replay_pages > forward_page_cap
+        ):
+            raise AuditResumeCursorError(
+                "later-phase audit cursor requires "
+                f"{required_replay_pages} prerequisite event page(s), exceeding "
+                "max_event_pages_per_invocation"
+            )
 
     def to_payload(self) -> dict[str, Any]:
         """Return the strict canonical payload; no paths or semantic state are stored."""
