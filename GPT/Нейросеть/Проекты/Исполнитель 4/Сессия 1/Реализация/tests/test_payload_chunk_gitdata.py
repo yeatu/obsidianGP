@@ -11,6 +11,7 @@ from sfra_memory.github_gitdata import (
     GitDataError,
     GitHubGitDataPort,
     MAX_PAYLOAD_CHUNK_NAMESPACE_TREE_GETS,
+    MAX_PAYLOAD_LOCATION_DESCRIPTOR_TREE_GETS,
 )
 from sfra_memory.payload_chunks import (
     MAX_FILES_PER_PREFIX_SHARD,
@@ -348,5 +349,44 @@ def test_tree_get_budget_factory_rejects_invalid_scope_or_limit():
     with pytest.raises(ValueError, match="scope/limit is invalid"):
         port.new_tree_get_budget(scope="", limit=1)
     with pytest.raises(ValueError, match="scope/limit is invalid"):
-        port.new_tree_get_budget(scope="too-large", limit=263)
+        port.new_tree_get_budget(scope="too-large", limit=264)
+
+def test_descriptor_directory_walk_uses_its_exact_deeper_263_tree_get_ceiling(monkeypatch) -> None:
+    files = {
+        (
+            "memory/v1/ledger/v3/payload-chunk-locations/sha256/"
+            + f"{shard:02x}/"
+            + f"{shard + 1:062x}.json"
+        ): f"descriptor-{shard}".encode("ascii")
+        for shard in range(256)
+    }
+    fake = ShardedChunkGitHub(files)
+    monkeypatch.setattr("sfra_memory.github_gitdata.urlopen", fake.urlopen)
+    port = GitHubGitDataPort(
+        REPOSITORY,
+        "synthetic-token",
+        api_url="https://api.github.com",
+        timeout=1.0,
+    )
+    budget = port.new_tree_get_budget(
+        scope="synthetic full descriptor namespace",
+        limit=MAX_PAYLOAD_LOCATION_DESCRIPTOR_TREE_GETS,
+    )
+
+    with port.use_tree_get_budget(budget):
+        entries = list(
+            port.iter_file_entries(
+                COMMIT_SHA,
+                "memory/v1/ledger/v3/payload-chunk-locations/sha256/",
+            )
+        )
+
+    assert len(entries) == 256
+    assert budget.used == MAX_PAYLOAD_LOCATION_DESCRIPTOR_TREE_GETS == 263
+    tree_gets = sum(
+        method == "GET" and "/git/trees/" in route
+        for method, route, _query in fake.calls
+    )
+    assert tree_gets == MAX_PAYLOAD_LOCATION_DESCRIPTOR_TREE_GETS
+    assert all(entry.commit_sha == COMMIT_SHA for entry in entries)
 
