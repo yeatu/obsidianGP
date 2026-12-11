@@ -364,10 +364,16 @@ class GitHubGitDataPort:
         ).encode("utf-8")
         return hmac.new(self._blob_entry_signing_key, identity, hashlib.sha256).hexdigest()
 
+    def new_payload_chunk_tree_get_budget(self) -> _TreeGetBudget:
+        """Create one request budget shared by all payload inventory walks in an audit."""
+        return _TreeGetBudget(MAX_PAYLOAD_CHUNK_NAMESPACE_TREE_GETS)
+
     def iter_file_entries(
         self,
         commit_sha: str,
         prefix: str = MEMORY_ROOT,
+        *,
+        tree_get_budget: _TreeGetBudget | None = None,
     ) -> Iterator[GitBlobEntry]:
         """Yield path and immutable blob identity below a safe exact-commit prefix.
 
@@ -396,11 +402,10 @@ class GitHubGitDataPort:
             and prefix_parts[2] in {"interactions", "artifacts"}
             and prefix_parts[3] == "chunks"
         )
-        tree_get_budget = (
-            _TreeGetBudget(MAX_PAYLOAD_CHUNK_NAMESPACE_TREE_GETS)
-            if is_payload_chunk_namespace
-            else None
-        )
+        if tree_get_budget is not None and not isinstance(tree_get_budget, _TreeGetBudget):
+            raise ValueError("tree_get_budget must be a GitDataPort-issued tree request budget")
+        if tree_get_budget is None and is_payload_chunk_namespace:
+            tree_get_budget = self.new_payload_chunk_tree_get_budget()
 
         def read_tree(tree_sha: str) -> list[dict[str, Any]]:
             return self._tree_entries(
@@ -469,9 +474,23 @@ class GitHubGitDataPort:
 
             pending.extend(reversed(child_trees))
 
-    def iter_paths(self, commit_sha: str, prefix: str = MEMORY_ROOT) -> Iterator[str]:
+    def iter_paths(
+        self,
+        commit_sha: str,
+        prefix: str = MEMORY_ROOT,
+        *,
+        tree_get_budget: _TreeGetBudget | None = None,
+    ) -> Iterator[str]:
         """Yield regular-file paths below an exact commit without a global path index."""
-        for entry in self.iter_file_entries(commit_sha, prefix):
+        if tree_get_budget is None:
+            entries = self.iter_file_entries(commit_sha, prefix)
+        else:
+            entries = self.iter_file_entries(
+                commit_sha,
+                prefix,
+                tree_get_budget=tree_get_budget,
+            )
+        for entry in entries:
             yield entry.path
 
     def read_blob_entry(self, entry: GitBlobEntry) -> bytes:
@@ -572,18 +591,32 @@ class GitHubGitDataPort:
             raise GitDataError("memory object exceeds the configured blob size limit")
         return content
 
-    def read_file_streaming(self, commit_sha: str, path: str) -> bytes | None:
+    def read_file_streaming(
+        self,
+        commit_sha: str,
+        path: str,
+        *,
+        tree_get_budget: _TreeGetBudget | None = None,
+    ) -> bytes | None:
         """Read one regular memory blob by walking only its exact path at a pinned commit.
 
-        Unlike read_file(), this method never constructs the commit-wide path
-        dictionary. Each direct tree response is bounded and small immutable
-        directory responses are cached under a separate global entry budget.
+        When called by a payload audit, tree_get_budget is shared with the
+        physical chunk iterator so descriptor/path probes consume the same
+        network-attempt ceiling. Ordinary exact reads remain independently bounded.
         """
         self._validate_memory_path(path)
+        if tree_get_budget is not None and not isinstance(tree_get_budget, _TreeGetBudget):
+            raise ValueError("tree_get_budget must be a GitDataPort-issued tree request budget")
         tree_sha = self._commit_tree_sha(commit_sha)
         parts = path.split("/")
         for index, name in enumerate(parts):
-            entries = self._tree_entries(tree_sha)
+            if tree_get_budget is None:
+                entries = self._tree_entries(tree_sha)
+            else:
+                entries = self._tree_entries(
+                    tree_sha,
+                    tree_get_budget=tree_get_budget,
+                )
             entry = next((item for item in entries if item["path"] == name), None)
             if entry is None:
                 return None
