@@ -62,6 +62,7 @@ class ExactCommitPort:
         tree_get_budget,
     ) -> bytes | None:
         tree_get_budget.consume()
+        self.calls.append((commit_sha, path))
         return self.read_file_streaming(commit_sha, path)
 
 
@@ -477,12 +478,15 @@ def test_auditor_verifies_v3_artifact_namespace_and_payload_bytes() -> None:
     assert payload_index.schema_version == 3
     assert verified == len(parts)
     assert b"".join(port.files[part.path] for part in parts) == payload
-    assert {path for path, _budget in exact_reads} == (
-        {part.path for part in parts}
-        | set(descriptor_bytes)
-    )
+    assert {path for path, _budget in exact_reads} == {
+        part.path for part in parts
+    }
+    assert {
+        path for commit_sha, path in port.calls
+        if commit_sha == COMMIT and path in descriptor_bytes
+    } == set(descriptor_bytes)
     assert all(budget is artifact_path_budget for _path, budget in exact_reads)
-    assert artifact_path_budget.used == len(exact_reads) == len(parts) * 2
+    assert artifact_path_budget.used == len(parts) * 2
     assert artifact_path_budget.parent is invocation_budget
     assert invocation_budget.used == parent_used_before_payload + artifact_path_budget.used
 
