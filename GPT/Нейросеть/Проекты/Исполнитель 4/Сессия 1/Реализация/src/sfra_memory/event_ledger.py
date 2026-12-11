@@ -1508,9 +1508,13 @@ def audit_event_ledger_stream(
     and exact snapshot/profile bindings. Every resume replays the prefix from
     sequence zero; cursor contents never authorize skipping earlier events.
 
-    Set the orphan-scan flags when the port provides iter_paths(commit_sha,
-    prefix). Each scan streams its namespace and performs bounded point
-    lookups. Taxonomy proposal/activation snapshots are replayed in event
+    Set the orphan-scan flags when the port provides paired exact-commit
+    iter_file_entries(commit_sha, prefix) and read_blob_entry(entry) methods, or
+    the legacy exact-commit iter_paths(commit_sha, prefix) + read_file fallback.
+    Physical orphan scans remain v2-only until descriptor-aware v3 directory
+    reconciliation exists; manifest-backed v2/v3 payloads are still verified
+    against their exact commit's version-aware location index. Taxonomy
+    proposal/activation snapshots are replayed in event
     order against the initial taxonomy and final catalogue pointer. Facet
     assignment proposals, review transitions, cardinality-one constraints and
     all four companion-index roots are reconciled without a process-wide
