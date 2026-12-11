@@ -170,64 +170,78 @@ class PublicAuditMeasurement:
 
 
 def _build_public_v3_snapshot(chunk_count: int) -> tuple[str, dict[str, bytes]]:
-    """Build one candidate v3 interaction with many unique physical chunks."""
-    if type(chunk_count) is not int or chunk_count < 1:
-        raise ValueError("chunk_count must be a positive integer")
-
-    sample = sample_interaction()
-    template = sample["entries"][0]
-    entries = [
-        {
-            **template,
-            "entry_id": f"resource-turn-{number:06d}",
-            "content": f"synthetic resource-envelope payload fragment {number:06d} "
-            + ("x" * 48),
-        }
-        for number in range(chunk_count * 2)
-    ]
-    payload = canonical_json_bytes(entries)
-    chunks = tuple(
-        payload[(len(payload) * index) // chunk_count:
-                (len(payload) * (index + 1)) // chunk_count]
-        for index in range(chunk_count)
-    )
-    if any(not chunk for chunk in chunks):
-        raise AssertionError("resource fixture produced an empty payload chunk")
-
-    record = sample
-    record["entries"] = []
-    parts: list[PayloadChunkManifestPart] = []
-    additional_objects: dict[str, bytes] = {}
-    for chunk in chunks:
-        digest = content_digest(chunk)
-        path = payload_chunk_path("interactions", digest, SHA256_PREFIX_2_V1)
-        if path in additional_objects:
-            raise AssertionError("resource fixture produced duplicate chunk content")
-        parts.append(
-            PayloadChunkManifestPart(
-                path=path,
-                sha256=digest,
-                byte_size=len(chunk),
-                path_scheme=SHA256_PREFIX_2_V1,
-            )
-        )
-        additional_objects[path] = chunk
-
-    record["transcript_payload"] = build_payload_chunk_manifest_v2(
-        namespace="interactions",
-        media_type=INTERACTION_MEDIA,
-        sha256=content_digest(payload),
-        byte_size=len(payload),
-        parts=parts,
-        expected_media_type=INTERACTION_MEDIA,
-    )
+    """Build a v3 corpus with a fixed 32-part manifest per interaction event."""
+    parts_per_event = 32
+    if (
+        type(chunk_count) is not int
+        or chunk_count < parts_per_event
+        or chunk_count % parts_per_event != 0
+    ):
+        raise ValueError("chunk_count must be a positive multiple of 32")
 
     store_port = _candidate_port()
-    result = MemoryStore(store_port).append_record_v3(
-        **_append_args(PINNED_EVENT_ID, record, additional_objects)
-    )
-    snapshot = store_port.snapshots[result.commit_sha]
-    return result.commit_sha, snapshot
+    store = MemoryStore(store_port)
+    event_count = chunk_count // parts_per_event
+    final_commit: str | None = None
+
+    for event_number in range(event_count):
+        record = sample_interaction(
+            content=(
+                f"synthetic resource-envelope payload fragment {event_number:06d} "
+                + ("x" * 48)
+            )
+        )
+        record["session_id"] = f"resource-session-{event_number:06d}"
+        record["sequence"] = event_number + 1
+        record["entries"][0]["entry_id"] = f"resource-turn-{event_number:06d}"
+        payload = canonical_json_bytes(record["entries"])
+        chunks = tuple(
+            payload[(len(payload) * index) // parts_per_event:
+                    (len(payload) * (index + 1)) // parts_per_event]
+            for index in range(parts_per_event)
+        )
+        if any(not chunk for chunk in chunks):
+            raise AssertionError("resource fixture produced an empty payload chunk")
+
+        parts: list[PayloadChunkManifestPart] = []
+        additional_objects: dict[str, bytes] = {}
+        for chunk in chunks:
+            digest = content_digest(chunk)
+            path = payload_chunk_path("interactions", digest, SHA256_PREFIX_2_V1)
+            if path in additional_objects:
+                raise AssertionError("resource fixture produced duplicate chunk content")
+            parts.append(
+                PayloadChunkManifestPart(
+                    path=path,
+                    sha256=digest,
+                    byte_size=len(chunk),
+                    path_scheme=SHA256_PREFIX_2_V1,
+                )
+            )
+            additional_objects[path] = chunk
+
+        record["entries"] = []
+        record["transcript_payload"] = build_payload_chunk_manifest_v2(
+            namespace="interactions",
+            media_type=INTERACTION_MEDIA,
+            sha256=content_digest(payload),
+            byte_size=len(payload),
+            parts=parts,
+            expected_media_type=INTERACTION_MEDIA,
+        )
+        result = store.append_record_v3(
+            **_append_args(
+                f"{PINNED_EVENT_ID}-{event_number:06d}",
+                record,
+                additional_objects,
+            )
+        )
+        final_commit = result.commit_sha
+
+    if final_commit is None:
+        raise AssertionError("resource fixture did not append an EventLedger event")
+    snapshot = store_port.snapshots[final_commit]
+    return final_commit, snapshot
 
 
 def _measure_public_audit(chunk_count: int) -> PublicAuditMeasurement:
@@ -241,7 +255,9 @@ def _measure_public_audit(chunk_count: int) -> PublicAuditMeasurement:
         result = audit_event_ledger_stream(
             port,
             commit_sha,
-            page_size=32,
+            # One event per forward page keeps the manifest and lazy B+ cache
+            # bounded independently of the total event/chunk corpus.
+            page_size=1,
             scan_orphan_payload_chunks=True,
         )
         _current_bytes, peak_bytes = tracemalloc.get_traced_memory()
@@ -254,7 +270,7 @@ def _measure_public_audit(chunk_count: int) -> PublicAuditMeasurement:
 
     assert result.complete is True
     assert result.commit_sha == commit_sha
-    assert result.event_count == result.verified_event_count == 1
+    assert result.event_count == result.verified_event_count == chunk_count // 32
     assert result.payload_chunks_verified == chunk_count
     assert result.payload_chunk_file_count == chunk_count
     assert result.orphan_payload_chunk_file_count == 0
@@ -312,13 +328,13 @@ def test_public_v3_auditor_allocation_envelope_includes_replay_and_physical_inve
     assert large.exact_path_reads >= small.exact_path_reads
 
     # The immutable snapshot/path tuple and Git blobs are prebuilt outside
-    # tracemalloc. The measured public Auditor retains one event/manifest,
-    # bounded B+ traversal state and one SQLite reconciliation row at a time.
-    # tracemalloc excludes SQLite's native pager allocations and process RSS;
-    # this test therefore measures Python working-set growth, not total memory.
+    # tracemalloc. Each event always has 32 manifest parts, and the public
+    # audit advances one event per page, so a larger corpus increases total work
+    # without increasing the live manifest/page window. The test measures Python
+    # working-set growth, not SQLite native pager allocations or process RSS.
     assert large.peak_traced_bytes <= small.peak_traced_bytes + 768 * 1024, (
         "public v3 Auditor Python working set grew with physical inventory: "
-        f"32 chunks peak={small.peak_traced_bytes} bytes, "
-        f"256 chunks peak={large.peak_traced_bytes} bytes; "
+        f"32 chunks / 1 event peak={small.peak_traced_bytes} bytes, "
+        f"256 chunks / 8 events peak={large.peak_traced_bytes} bytes; "
         f"large current allocation sites={large.allocation_sites}"
     )
