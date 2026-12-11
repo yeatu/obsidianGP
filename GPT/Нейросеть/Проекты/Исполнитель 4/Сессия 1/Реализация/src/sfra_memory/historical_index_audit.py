@@ -20,6 +20,7 @@ from .catalogue_index import (
     CatalogueIndexError,
     GIT_SHA_RE,
     INDEX_NODE_PATH_PREFIX,
+    MAX_CATALOGUE_NODE_FILES_PER_SHARD,
     MAX_PAGE_ENTRIES,
     NodeRef,
     PersistentBPlusTree,
@@ -665,6 +666,10 @@ def audit_historical_index_nodes(
                     """
                 )
 
+                # One-level catalogue paths create 256 direct shards. Bound each
+                # before the temporary inventory can grow past the scale envelope.
+                catalogue_shard_counts = [0] * 256
+
                 # Inventory and verify every physical node blob once.
                 for namespace, prefix, allow_flat, allow_sharded, allow_two_level_sharded in node_scans:
                     try:
@@ -686,6 +691,22 @@ def audit_historical_index_nodes(
                                 raise HistoricalIndexAuditError(
                                     f"{namespace} node content does not match its path digest"
                                 )
+                            if namespace == "catalogue" and prefix == INDEX_NODE_PATH_PREFIX:
+                                relative = node_path[len(prefix):]
+                                shard_match = re.fullmatch(
+                                    r"([0-9a-f]{2})/[0-9a-f]{62}\.json",
+                                    relative,
+                                )
+                                if shard_match is not None:
+                                    shard = int(shard_match.group(1), 16)
+                                    catalogue_shard_counts[shard] += 1
+                                    if (
+                                        catalogue_shard_counts[shard]
+                                        > MAX_CATALOGUE_NODE_FILES_PER_SHARD
+                                    ):
+                                        raise HistoricalIndexAuditError(
+                                            "catalogue node prefix shard exceeds its configured 20,000-file limit"
+                                        )
                             if node_total_bytes + len(raw) > max_node_total_bytes:
                                 raise HistoricalIndexAuditError(
                                     "historical B+ node inventory exceeded its total byte budget"
