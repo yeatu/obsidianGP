@@ -29,14 +29,14 @@ class FakePort:
         assert token == "test-read-token"
 
 
-def install(monkeypatch, audit_function) -> list[dict]:
+def install(monkeypatch) -> list[dict]:
     monkeypatch.setenv("GITHUB_TOKEN", "test-read-token")
     monkeypatch.setattr(cli, "GitHubGitDataPort", FakePort)
     calls: list[dict] = []
 
     def run(port, commit_sha, **kwargs):
         calls.append({"port": port, "commit_sha": commit_sha, **kwargs})
-        return audit_function(*calls[-1].values()) if False else FakeAuditResult(
+        return FakeAuditResult(
             commit_sha=commit_sha,
             root_sha256="b" * 64,
             event_count=3,
@@ -49,7 +49,7 @@ def install(monkeypatch, audit_function) -> list[dict]:
 
 
 def test_candidate_event_audit_cli_uses_exact_commit_and_forwards_scan_flags(monkeypatch, capsys):
-    calls = install(monkeypatch, None)
+    calls = install(monkeypatch)
 
     assert cli.main([
         "audit-event-ledger",
