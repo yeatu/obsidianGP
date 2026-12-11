@@ -38,6 +38,58 @@ COMMIT = "a" * 40
 INTERACTION_MEDIA = "application/vnd.sfra.interaction-entries+json"
 
 
+def _enable_budgeted_blob_inventory(port) -> None:
+    """Give the in-memory candidate port the same explicit capabilities as GitHubGitDataPort."""
+    original_read = port.read_file_streaming
+    port.budgeted_reads = []
+    port.v3_blob_reads = []
+
+    def read_file_streaming(
+        commit_sha: str,
+        path: str,
+        *,
+        tree_get_budget=None,
+    ) -> bytes | None:
+        if tree_get_budget is not None:
+            tree_get_budget.consume()
+            port.budgeted_reads.append((commit_sha, path, tree_get_budget))
+        return original_read(commit_sha, path)
+
+    def iter_file_entries(
+        commit_sha: str,
+        prefix: str,
+        *,
+        tree_get_budget=None,
+    ):
+        if commit_sha not in port.snapshots:
+            raise AssertionError("blob-entry inventory escaped the exact commit")
+        if tree_get_budget is None:
+            raise AssertionError("public v3 inventory omitted its shared Tree GET budget")
+        tree_get_budget.consume()
+        snapshot = port.snapshots[commit_sha]
+        for exact_path, raw in sorted(snapshot.items()):
+            if exact_path.startswith(prefix):
+                yield SimpleNamespace(
+                    commit_sha=commit_sha,
+                    path=exact_path,
+                    size=len(raw),
+                    blob_sha="a" * 40,
+                )
+
+    def read_blob_entry(entry: SimpleNamespace) -> bytes:
+        if entry.commit_sha not in port.snapshots:
+            raise AssertionError("blob-entry read escaped the exact commit")
+        raw = port.snapshots[entry.commit_sha].get(entry.path)
+        if raw is None or len(raw) != entry.size:
+            raise AssertionError("synthetic blob-entry descriptor is stale")
+        port.v3_blob_reads.append(entry.path)
+        return raw
+
+    port.read_file_streaming = read_file_streaming
+    port.iter_file_entries = iter_file_entries
+    port.read_blob_entry = read_blob_entry
+
+
 class ExactCommitPort:
     """Small synthetic immutable snapshot port used only by Auditor unit tests."""
 
@@ -502,6 +554,7 @@ def test_public_auditor_verifies_v3_chunked_event_and_physical_inventory() -> No
     from test_store_v3 import _append_args, _candidate_port, _chunked_interaction
 
     port = _candidate_port()
+    _enable_budgeted_blob_inventory(port)
     record, chunks = _chunked_interaction()
     result = MemoryStore(port).append_record_v3(
         **_append_args("auditor-v3-public-interaction", record, chunks)
@@ -520,6 +573,10 @@ def test_public_auditor_verifies_v3_chunked_event_and_physical_inventory() -> No
     assert report.payload_chunks_verified == len(chunks)
     assert report.payload_chunk_file_count == len(chunks)
     assert report.orphan_payload_chunk_file_count == 0
+    budgets = [item[2] for item in port.budgeted_reads]
+    assert budgets
+    assert all(budget is budgets[0] for budget in budgets)
+    assert budgets[0].used <= budgets[0].limit
 
 
 def test_public_auditor_rejects_duplicate_v3_chunk_at_unindexed_flat_location() -> None:
@@ -528,6 +585,7 @@ def test_public_auditor_rejects_duplicate_v3_chunk_at_unindexed_flat_location() 
     from test_store_v3 import _append_args, _candidate_port, _chunked_interaction
 
     port = _candidate_port()
+    _enable_budgeted_blob_inventory(port)
     record, chunks = _chunked_interaction()
     result = MemoryStore(port).append_record_v3(
         **_append_args("auditor-v3-duplicate-location", record, chunks)
@@ -554,6 +612,11 @@ def test_public_auditor_rejects_duplicate_v3_chunk_at_unindexed_flat_location() 
             page_size=1,
             scan_orphan_payload_chunks=True,
         )
+
+    # An unindexed flat duplicate is classified from its path/map membership.
+    # Only the canonical sharded chunk entries are hydrated as blobs.
+    assert flat_path not in port.v3_blob_reads
+    assert set(port.v3_blob_reads) == set(chunks)
 
 def _append_public_v3_chunked_interaction():
     """Persist one synthetic sharded interaction through the public Store API."""
