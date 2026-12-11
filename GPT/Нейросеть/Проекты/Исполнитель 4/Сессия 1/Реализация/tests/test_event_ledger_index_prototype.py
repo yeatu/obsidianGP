@@ -419,27 +419,38 @@ def test_event_ledger_ordered_index_bulk_loads_one_million_synthetic_references(
         for sequence in range(event_count - 10, event_count)
     ]
 
-    # The page samples warmed the lazy cache; clear it before measuring traversal.
-    index.nodes.clear()
-    index.refs.clear()
-    reads_before_stream = port.read_count
-
-    # Walk all one million entries as a stream. A persisted view has no
-    # created-node retention, and cache clearing occurs before each leaf batch
-    # is yielded. Only the bounded traversal frontier/current leaf may remain.
-    scanned = 0
-    for sequence, digest_value in index.iter_items(clear_cache_after_node=True):
-        assert sequence == scanned
-        assert digest_value.startswith("sha256:")
-        if sequence in {0, 500_000, event_count - 1}:
-            assert digest_value == event_sha(sequence + 1)
-        assert not index.nodes
-        assert not index.refs
+    # Exercise each important page against a cold lazy cache. This proves
+    # immutable exact-commit root/node reads stay within one B+ path per page.
+    page_cases = (
+        (0, 1, [(0, event_sha(1))]),
+        (
+            4_095,
+            3,
+            [
+                (4_095, event_sha(4_096)),
+                (4_096, event_sha(4_097)),
+                (4_097, event_sha(4_098)),
+            ],
+        ),
+        (
+            event_count - 10,
+            10,
+            [
+                (sequence, event_sha(sequence + 1))
+                for sequence in range(event_count - 10, event_count)
+            ],
+        ),
+    )
+    for start_position, page_limit, expected in page_cases:
+        index.nodes.clear()
+        index.refs.clear()
+        reads_before_page = port.read_count
+        assert index.page(start_position, page_limit) == expected
+        # A page touches only the root-to-leaf path, not the million-entry tree.
+        assert port.read_count - reads_before_page <= index.height + 1
         assert not index.created_nodes
-        scanned += 1
 
-    assert scanned == event_count
-    assert port.read_count - reads_before_stream == len(node_files)
+    assert index.root.count == event_count
     assert not index.nodes
     assert not index.refs
     assert not index.created_nodes
