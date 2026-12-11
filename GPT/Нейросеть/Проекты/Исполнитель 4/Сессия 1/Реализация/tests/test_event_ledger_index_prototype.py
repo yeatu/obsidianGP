@@ -30,7 +30,12 @@ from sfra_memory.catalogue_index import (
     encode_cursor,
 )
 from sfra_memory.catalogue_object_audit import CATALOGUE_FAMILIES, OBJECT_DIRECTORY_PREFIX
-from sfra_memory.github_gitdata import BranchConflict, MEMORY_BRANCH, MEMORY_ROOT
+from sfra_memory.github_gitdata import (
+    BranchConflict,
+    GitTreeRequestBudget,
+    MEMORY_BRANCH,
+    MEMORY_ROOT,
+)
 from sfra_memory.payload_chunks import SHA256_PREFIX_2_V1, payload_chunk_path
 from sfra_memory.facet_assignment_lineage import (
     FACET_ASSIGNMENT_LINEAGE_HEAD_PATH,
@@ -3883,7 +3888,7 @@ def test_streaming_audit_resumes_terminal_event_record_inventory_phase() -> None
         "max_items_per_invocation": 10,
         "max_phase_items_per_invocation": 2,
     }
-    exact_commit = port.head
+    exact_commit = orphan_commit
     first = audit_event_ledger_stream(port, exact_commit, **common)
     assert first.complete is False
     assert first.verified_event_count == first.event_count == 5
@@ -4311,7 +4316,12 @@ def test_assignment_reference_resume_detects_orphan_in_unscanned_suffix() -> Non
         + orphan_digest[2:]
         + ".json"
     )
-    port.snapshots[port.head][orphan_path] = orphan_raw
+    orphan_commit = port.commit_files(
+        {orphan_path: orphan_raw},
+        expected_head=port.head,
+        message="Synthetic immutable snapshot with an unindexed assignment reference",
+        branch=MEMORY_BRANCH,
+    )
 
     common = {
         "page_size": 1,
@@ -4342,6 +4352,160 @@ def test_assignment_reference_resume_detects_orphan_in_unscanned_suffix() -> Non
             phase_resume_cursor=first.next_cursor,
             **common,
         )
+
+
+def test_assignment_reference_inventory_uses_budgeted_blob_entries_without_path_rereads() -> None:
+    port = make_candidate_assignment_history()
+    catalogue = json.loads(
+        port.read_file(port.head, "memory/v1/catalogue/current.json")
+    )
+    taxonomy_digest = catalogue["taxonomy"]["sha256"]
+    proposal_time = "2026-12-10T11:00:00Z"
+    proposal = make_candidate_assignment_record(
+        taxonomy_digest,
+        state="proposed",
+        created_at=proposal_time,
+    )
+    append_candidate_assignment(
+        port,
+        proposal,
+        event_id="phase-inventory-budgeted-reference-proposal",
+        actor_type="assistant",
+        actor_id="synthetic-model",
+        created_at=proposal_time,
+    )
+    review_time = "2026-12-10T11:15:00Z"
+    review = make_candidate_assignment_record(
+        taxonomy_digest,
+        state="confirmed",
+        created_at=review_time,
+        supersedes=proposal["assignment_id"],
+        review={
+            "reviewer": "owner",
+            "reviewed_at": review_time,
+            "outcome": "confirmed",
+        },
+    )
+    append_candidate_assignment(
+        port,
+        review,
+        event_id="phase-inventory-budgeted-reference-review",
+        actor_type="user",
+        actor_id="owner",
+        created_at=review_time,
+    )
+
+    exact_commit = port.head
+    snapshot = dict(port.snapshots[exact_commit])
+    original_read_file = port.read_file
+    walked_budgets: list[GitTreeRequestBudget] = []
+    blob_entry_reads: list[str] = []
+    reference_path_reads: list[str] = []
+
+    def iter_file_entries(
+        commit_sha: str,
+        prefix: str,
+        *,
+        tree_get_budget: GitTreeRequestBudget,
+    ):
+        assert commit_sha == exact_commit
+        assert prefix == FACET_ASSIGNMENT_LINEAGE_REF_PATH_PREFIX
+        walked_budgets.append(tree_get_budget)
+        # Model the iterator's non-recursive tree walk with the exact shared
+        # invocation budget supplied by the Auditor.
+        tree_get_budget.consume()
+        for reference_path in sorted(snapshot):
+            if reference_path.startswith(prefix):
+                raw = snapshot[reference_path]
+                yield SimpleNamespace(
+                    commit_sha=commit_sha,
+                    path=reference_path,
+                    size=len(raw),
+                    blob_sha="a" * 40,
+                )
+
+    def read_blob_entry(entry) -> bytes:
+        assert entry.commit_sha == exact_commit
+        blob_entry_reads.append(entry.path)
+        raw = snapshot.get(entry.path)
+        assert raw is not None
+        return raw
+
+    def read_file(commit_sha: str, reference_path: str) -> bytes | None:
+        if reference_path.startswith(FACET_ASSIGNMENT_LINEAGE_REF_PATH_PREFIX):
+            reference_path_reads.append(reference_path)
+            raise AssertionError("assignment reference blob was re-resolved by path")
+        return original_read_file(commit_sha, reference_path)
+
+    # AtomicEventLedgerPort is a path-only compatibility adapter by default.
+    # Attach the paired exact-commit blob API to prove the scanner prefers it.
+    port.iter_file_entries = iter_file_entries
+    port.read_blob_entry = read_blob_entry
+    port.read_file = read_file
+
+    result = audit_event_ledger_stream(
+        port,
+        exact_commit,
+        page_size=1,
+        scan_orphan_facet_assignment_references=True,
+        max_items_per_invocation=10,
+    )
+
+    assert result.complete is True
+    assert result.facet_assignment_reference_file_count == 2
+    assert result.orphan_facet_assignment_reference_count == 0
+    assert len(blob_entry_reads) == 2
+    assert reference_path_reads == []
+    assert len(walked_budgets) == 1
+    assert walked_budgets[0].used == 1
+
+
+def test_assignment_reference_inventory_rejects_partial_blob_entry_capability_before_walk() -> None:
+    port = make_candidate_assignment_history()
+    catalogue = json.loads(
+        port.read_file(port.head, "memory/v1/catalogue/current.json")
+    )
+    taxonomy_digest = catalogue["taxonomy"]["sha256"]
+    proposal_time = "2026-12-10T11:00:00Z"
+    proposal = make_candidate_assignment_record(
+        taxonomy_digest,
+        state="proposed",
+        created_at=proposal_time,
+    )
+    append_candidate_assignment(
+        port,
+        proposal,
+        event_id="phase-inventory-partial-blob-capability",
+        actor_type="assistant",
+        actor_id="synthetic-model",
+        created_at=proposal_time,
+    )
+
+    iterator_calls: list[str] = []
+
+    def iter_file_entries(
+        commit_sha: str,
+        prefix: str,
+        *,
+        tree_get_budget: GitTreeRequestBudget,
+    ):
+        iterator_calls.append(prefix)
+        raise AssertionError("partial blob-entry capability must fail before iteration")
+        yield  # pragma: no cover
+
+    # Expose only one half of the API. The scanner must fail closed rather
+    # than silently falling back to path reads and losing the immutable blob SHA.
+    port.iter_file_entries = iter_file_entries
+    with pytest.raises(
+        EventLedgerStreamAuditError,
+        match="iter_file_entries\(\) and read_blob_entry\(\) together",
+    ):
+        audit_event_ledger_stream(
+            port,
+            port.head,
+            scan_orphan_facet_assignment_references=True,
+        )
+    assert iterator_calls == []
 
 
 def test_assignment_reference_cursor_rejects_changed_profile_and_snapshot() -> None:
