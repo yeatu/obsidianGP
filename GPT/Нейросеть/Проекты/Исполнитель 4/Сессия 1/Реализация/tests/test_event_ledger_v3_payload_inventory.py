@@ -9,6 +9,7 @@ from sfra_memory.event_ledger import (
     audit_event_ledger_stream,
 )
 from sfra_memory.payload_chunks import FLAT_SHA256_V1, payload_chunk_path
+from sfra_memory.store import MemoryStore
 from test_store_v3 import _append_args, _candidate_port, _chunked_interaction
 
 
@@ -62,6 +63,3 @@ def test_public_auditor_rejects_unindexed_duplicate_v3_chunk_location() -> None:
             page_size=1,
             scan_orphan_payload_chunks=True,
         )
-
-
-from sfra_memory.store import MemoryStore
