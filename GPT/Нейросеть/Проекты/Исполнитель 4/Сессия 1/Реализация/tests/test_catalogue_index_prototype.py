@@ -389,14 +389,24 @@ def test_pinned_reader_reads_only_selected_page_nodes_from_exact_commit() -> Non
     assert result == [(sequence, values[sequence]) for sequence in range(37, 44)]
     # This range crosses one leaf boundary, so it reads two leaves plus
     # their shared root-to-leaf path.
-    assert len(port.calls) <= 2 * (reader_height(ordered) + 2)
+    assert len(port.calls) <= reader_height(ordered) + 2
+    sharded_probe_count = sum(
+        len(path[len(INDEX_NODE_PATH_PREFIX):].split("/")) == 2
+        for _commit, path in port.calls
+        if path.startswith(INDEX_NODE_PATH_PREFIX)
+    )
+    assert sharded_probe_count == 1  # One root probe selects legacy flat layout.
     assert {commit for commit, _path in port.calls} == {"a" * 40}
     assert all(path.startswith(INDEX_NODE_PATH_PREFIX) for _commit, path in port.calls)
     assert len(port.calls) <= len(ordered.nodes) + len(membership.nodes)
 
     port.calls.clear()
     assert reader.page(32, 4) == [(sequence, values[sequence]) for sequence in range(32, 36)]
-    assert len(port.calls) <= 2 * (reader_height(ordered) + 1)
+    assert len(port.calls) <= reader_height(ordered) + 1
+    assert all(
+        len(path[len(INDEX_NODE_PATH_PREFIX):].split("/")) == 1
+        for _commit, path in port.calls
+    )
 
     assert reader.contains(values[51]) is True
     assert reader.contains(digest_for(1000)) is False
@@ -653,6 +663,14 @@ def test_legacy_flat_nodes_can_be_appended_and_path_copied_into_one_level_shards
     )
     new_digest = digest_for(10_000)
     assert pair.append(new_digest)
+    # Each legacy tree probes its root once, then learns to read the remaining
+    # flat nodes without a failed sharded request for every descendant.
+    sharded_probes = [
+        path for _commit, path in port.calls
+        if path.startswith(INDEX_NODE_PATH_PREFIX)
+        and len(path[len(INDEX_NODE_PATH_PREFIX):].split("/")) == 2
+    ]
+    assert len(sharded_probes) == 2  # One root-layout probe for each B+ tree.
 
     created = pair.created_nodes
     assert created
