@@ -2656,3 +2656,95 @@ def test_v3_store_rejects_lineage_sidecar_not_anchored_to_exact_event_ledger_hea
     assert port.head == stale_descendant
     assert port.commits == before_commits
     assert len(port.snapshots) == before_snapshots
+
+
+@pytest.mark.parametrize(
+    "event_override,expected_error,expected_assignment",
+    [
+        pytest.param({"metadata": []}, "strict v1 event envelope", False, id="metadata-not-object"),
+        pytest.param({"sequence": 2}, "ordered index position", False, id="event-sequence-mismatch"),
+        pytest.param(
+            {"event_type": "facet_assignment_proposed", "metadata": {"record_kind": "interaction_record"}},
+            None,
+            True,
+            id="assignment-event-type-with-mismatched-metadata",
+        ),
+        pytest.param(
+            {"event_type": "interaction_record_added", "metadata": {"record_kind": "facet_assignment"}},
+            None,
+            True,
+            id="assignment-record-kind-with-mismatched-event-type",
+        ),
+    ],
+)
+def test_v3_lineage_bootstrap_validates_historical_event_envelopes_and_assignment_markers(
+    event_override: dict[str, object],
+    expected_error: str | None,
+    expected_assignment: bool,
+) -> None:
+    from test_store import BRANCH
+
+    port = _candidate_port()
+    event = {
+        "actor": {"actor_id": "legacy-user", "actor_type": "user"},
+        "created_at": "2026-12-12T12:00:00Z",
+        "event_id": "legacy-bootstrap-event-check",
+        "event_type": "interaction_record_added",
+        "format": "sfra.memory.event.v1",
+        "metadata": {"record_kind": "interaction_record"},
+        "payload_sha256": "sha256:" + ("a" * 64),
+        "previous_event_sha256": None,
+        "schema_version": 1,
+        "sequence": 1,
+        "target": {"target_id": "legacy-interaction", "target_type": "interaction"},
+    }
+    event.update(event_override)
+    event_bytes = canonical_json_bytes(event)
+    event_digest = content_digest(event_bytes)
+    event_path = event_record_path(event_digest)
+    original_head = port.head
+    legacy_head = port.commit_files(
+        {event_path: event_bytes},
+        expected_head=original_head,
+        message="synthetic legacy EventRecord for lineage bootstrap validation",
+        branch=BRANCH,
+    )
+
+    class _CacheTree:
+        def __init__(self) -> None:
+            self.nodes = {}
+            self.refs = {}
+
+    class _OneEventPair:
+        event_count = 1
+
+        def __init__(self) -> None:
+            self.ordered = _CacheTree()
+            self.event_ids = _CacheTree()
+            self.event_digests = _CacheTree()
+            self.payload_chunks = _CacheTree()
+
+        def page(self, start: int, limit: int):
+            assert start == 0
+            assert limit == 128
+            return [(1, event_digest)]
+
+    store = MemoryStore(port)
+    if expected_error is not None:
+        with pytest.raises(MemoryStoreError, match=expected_error):
+            store._candidate_event_history_has_facet_assignments(
+                legacy_head,
+                _OneEventPair(),
+            )
+    else:
+        assert store._candidate_event_history_has_facet_assignments(
+            legacy_head,
+            _OneEventPair(),
+        ) is expected_assignment
+
+    # The read-only bootstrap preflight must not write or reinterpret the
+    # already-issued immutable descendant.
+    assert port.head == legacy_head
+    assert port.commits == 1
+    assert len(port.snapshots) == 2
+    assert port.read_file(legacy_head, event_path) == event_bytes
