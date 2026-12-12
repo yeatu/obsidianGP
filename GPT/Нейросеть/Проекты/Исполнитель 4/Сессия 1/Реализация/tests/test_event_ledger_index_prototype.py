@@ -6953,3 +6953,89 @@ def test_v2_store_chunked_transcript_auditor_inventory_and_reader_share_exact_co
         commit_sha=exact_commit,
     )
     assert restored_entries == expected_entries
+
+
+def test_public_streaming_auditor_replays_4097_events_across_bounded_pages() -> None:
+    """Exercise the public exact-commit Auditor beyond 4,096 indexed events."""
+    event_count = 4_097
+    page_size = 64
+    port, _empty_root = make_empty_atomic_ledger_port()
+
+    event_entries: list[tuple[str, str]] = []
+    updates: dict[str, bytes] = {}
+    previous_event_sha: str | None = None
+    previous_tail_sha: str | None = None
+
+    for number in range(1, event_count + 1):
+        payload_bytes = event_payload(number)
+        payload_sha = content_digest(payload_bytes)
+        event_bytes = event_record(
+            synthetic_id(number),
+            number,
+            payload_sha,
+            previous_event_sha,
+        )
+        event_sha = content_digest(event_bytes)
+        event_entries.append((synthetic_id(number), event_sha))
+        updates[event_record_path(event_sha)] = event_bytes
+        updates[event_payload_object_path(payload_sha)] = payload_bytes
+        previous_tail_sha = previous_event_sha
+        previous_event_sha = event_sha
+
+    pair, _draft_root = build_event_ledger_indexes(
+        event_entries,
+        leaf_capacity=128,
+        fanout=32,
+    )
+    root_bytes = pair.root_descriptor()
+    root_sha = content_digest(root_bytes)
+    root_path = event_ledger_root_path(root_sha)
+    updates.update(persist_all_nodes(pair))
+    updates[root_path] = root_bytes
+    updates[EVENT_LEDGER_HEAD_PATH] = canonical_json_bytes({
+        "event_count": event_count,
+        "event_id_key": event_id_key(synthetic_id(event_count)),
+        "event_sha256": previous_event_sha,
+        "format": "sfra.memory.event-ledger-head.v2",
+        "previous_event_sha256": previous_tail_sha,
+        "root_path": root_path,
+        "root_sha256": root_sha,
+        "schema_version": 2,
+        "sequence": event_count,
+    })
+
+    exact_commit = port.commit_files(
+        updates,
+        expected_head=port.head,
+        message="synthetic 4,097-event EventLedger fixture",
+        branch=MEMORY_BRANCH,
+    )
+    port.read_calls.clear()
+    port.path_scan_calls.clear()
+
+    report = audit_event_ledger_stream(
+        port,
+        exact_commit,
+        page_size=page_size,
+        scan_orphan_event_records=True,
+    )
+
+    expected_pages = (event_count + page_size - 1) // page_size
+    assert expected_pages == 65
+    assert report.complete is True
+    assert report.commit_sha == exact_commit
+    assert report.event_count == event_count
+    assert report.verified_event_count == event_count
+    assert report.page_count == expected_pages
+    assert report.last_event_sha256 == previous_event_sha
+    assert report.event_record_file_count == event_count
+    assert report.orphan_event_record_count == 0
+
+    # The complete event and physical EventRecord census stays pinned to one
+    # immutable snapshot; no partial page or unrelated commit can contribute.
+    assert port.path_scan_calls == [(exact_commit, EVENT_RECORD_PATH_PREFIX)]
+    assert port.read_calls
+    assert {commit_sha for commit_sha, _path in port.read_calls} == {exact_commit}
+    read_paths = {path for _commit_sha, path in port.read_calls}
+    assert event_record_path(event_entries[0][1]) in read_paths
+    assert event_record_path(event_entries[-1][1]) in read_paths
