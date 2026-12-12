@@ -671,3 +671,20 @@ def test_bplus_item_iterator_can_clear_each_node_without_changing_default_cache_
     with pytest.raises(CatalogueIndexError, match="must be a boolean"):
         list(tree.iter_items(clear_cache_after_node=1))
 
+
+
+def test_evicted_unpublished_bplus_nodes_reload_from_transaction_owned_bytes() -> None:
+    tree = PersistentBPlusTree("ordered")
+    root_ref = tree.root
+    expected_raw = tree.created_nodes[root_ref.sha256]
+
+    # The empty write-draft root has not been published to the pinned port.
+    # Bounded traversal may evict ordinary caches, but must not make this
+    # transaction-owned immutable node unreadable to the subsequent append.
+    tree.nodes.clear()
+    tree.refs.clear()
+
+    loaded = tree._load(root_ref)
+    assert loaded["leaf"] is True
+    assert loaded["entries"] == []
+    assert tree.nodes[root_ref.sha256] == expected_raw
