@@ -114,7 +114,7 @@ def test_literal_task_marker_matches_only_standalone_nonempty_task_lines():
 
 @pytest.mark.parametrize(
     "separator",
-    ["\\u2028", "\\u2029", "\\x85", "\\x0b", "\\x0c"],
+    [chr(0x2028), chr(0x2029), chr(0x85), chr(0x0B), chr(0x0C)],
 )
 def test_literal_task_marker_does_not_treat_unicode_separators_as_markdown_line_ends(separator):
     from sfra_context_builder.validation import has_literal_task_marker
@@ -124,7 +124,7 @@ def test_literal_task_marker_does_not_treat_unicode_separators_as_markdown_line_
     assert not has_literal_task_marker(raw_text, markers)
 
 
-@pytest.mark.parametrize("line_ending", ["\\n", "\\r", "\\r\\n"])
+@pytest.mark.parametrize("line_ending", [chr(10), chr(13), chr(13) + chr(10)])
 def test_literal_task_marker_recognizes_markdown_line_endings(line_ending):
     from sfra_context_builder.validation import has_literal_task_marker
 
