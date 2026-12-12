@@ -2412,6 +2412,62 @@ class MemoryStore:
                     raise MemoryStoreError(
                         "candidate facet assignment cannot append without its lineage sidecar"
                     )
+
+                knowledge_index_pair = None
+                knowledge_record_count = None
+                assignment_target = supplied.get("target")
+                if (
+                    isinstance(assignment_target, Mapping)
+                    and assignment_target.get("target_type") in {"entity", "relation"}
+                ):
+                    knowledge_pointer = indexes.get("knowledge_records")
+                    if (
+                        not isinstance(knowledge_pointer, Mapping)
+                        or set(knowledge_pointer) != {"count", "path", "sha256"}
+                    ):
+                        raise MemoryStoreError(
+                            "candidate knowledge catalogue root pointer is malformed for facet target validation"
+                        )
+                    knowledge_record_count = knowledge_pointer.get("count")
+                    knowledge_root_sha = knowledge_pointer.get("sha256")
+                    knowledge_root_path = knowledge_pointer.get("path")
+                    if (
+                        type(knowledge_record_count) is not int
+                        or not 0 <= knowledge_record_count <= 1000
+                        or not isinstance(knowledge_root_sha, str)
+                        or not re.fullmatch(r"^sha256:[0-9a-f]{64}$", knowledge_root_sha)
+                        or knowledge_root_path != (
+                            f"{MEMORY_ROOT}catalogue/index-roots/knowledge_records/sha256/"
+                            f"{knowledge_root_sha.split(':', 1)[1]}.json"
+                        )
+                    ):
+                        raise MemoryStoreError(
+                            "candidate knowledge catalogue root pointer is invalid for facet target validation"
+                        )
+                    knowledge_root_bytes = read_exact(head, knowledge_root_path)
+                    if (
+                        not isinstance(knowledge_root_bytes, bytes)
+                        or content_digest(knowledge_root_bytes) != knowledge_root_sha
+                    ):
+                        raise MemoryStoreError(
+                            "candidate knowledge catalogue root is missing or corrupt for facet target validation"
+                        )
+                    try:
+                        knowledge_index_pair = CatalogueIndexPair.from_root_descriptor(
+                            self.port,
+                            head,
+                            knowledge_root_bytes,
+                            read_path_streaming=callable(getattr(self.port, "read_file_streaming", None)),
+                        )
+                    except CatalogueIndexError:
+                        raise MemoryStoreError(
+                            "candidate knowledge catalogue root failed exact path validation for facet target"
+                        ) from None
+                    if knowledge_index_pair.ordered.root.count != knowledge_record_count:
+                        raise MemoryStoreError(
+                            "candidate knowledge catalogue root count mismatch for facet target validation"
+                        )
+
                 facet_assignment_cardinality_one = self._validate_candidate_facet_assignment_append(
                     head,
                     catalogue,
@@ -2421,6 +2477,8 @@ class MemoryStore:
                     actor_id=actor_id,
                     event_created_at=created_at,
                     next_sequence=sequence,
+                    knowledge_index_pair=knowledge_index_pair,
+                    knowledge_record_count=knowledge_record_count,
                 )
             previous_event_sha = event_pair.ordered.get(event_pair.event_count - 1) if event_pair.event_count else None
             event = {
