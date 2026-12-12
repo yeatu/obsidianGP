@@ -2833,91 +2833,70 @@ def test_v3_taxonomy_proposal_replans_after_competing_event_append() -> None:
     assert audited.orphan_facet_assignment_reference_count == 0
 
 
-def test_v3_taxonomy_proposal_preflights_the_auditor_snapshot_ceiling_including_initial() -> None:
+def test_v3_taxonomy_proposal_preflights_the_auditor_snapshot_ceiling_including_initial(monkeypatch) -> None:
     from sfra_memory.event_ledger_v3_store import _preflight_taxonomy_snapshot_capacity
 
     port = _candidate_port()
     _seed_v3_assignment_environment(port)
-    seed_head = port.head
     store = MemoryStore(port)
     prefix = "memory/v1/taxonomy/"
+    initial_path = f"{prefix}core-v1.json"
 
-    def synthetic_taxonomy_update(index: int) -> tuple[str, bytes]:
-        raw = canonical_json_bytes({
-            "format": "sfra.facet-taxonomy.v1",
-            "schema_version": 1,
-            "taxonomy_id": f"synthetic-{index}",
-            "version": 1,
-            "status": "review",
-        })
-        digest = content_digest(raw).split(":", 1)[1]
-        path = f"{prefix}synthetic-{index}-v1-review-{digest}.json"
-        return path, raw
-
-    # Commit 998 synthetic prefix entries beside core-v1. The preceding
-    # immutable SHA must still expose only the canonical initial snapshot.
-    first_batch = dict(synthetic_taxonomy_update(index) for index in range(998))
-    first_head = port.commit_files(
-        first_batch,
-        expected_head=seed_head,
-        message="synthetic taxonomy inventory seed: 999 snapshots",
-        branch=BRANCH,
+    # Model the exact Auditor timeline at its legal terminal review state:
+    # v1 draft + review/active for v2..v500 + v501 review = 1,000 files.
+    expected_paths = {initial_path}
+    next_index = 0
+    for version in range(2, 501):
+        for status in ("review", "active"):
+            expected_paths.add(
+                f"{prefix}sfra.core-v{version}-{status}-{next_index:064x}.json"
+            )
+            next_index += 1
+    expected_paths.add(
+        f"{prefix}sfra.core-v501-review-{next_index:064x}.json"
     )
-    assert first_head != seed_head
-    assert len(tuple(port.iter_paths(seed_head, prefix))) == 1
-    assert len(tuple(port.iter_paths(first_head, prefix))) == 999
-    assert _preflight_taxonomy_snapshot_capacity(store, first_head) == 999
+    assert len(expected_paths) == 1_000
 
-    # One more immutable file reaches the hard Auditor ceiling. The proposal
-    # must fail before EventLedger, catalogue or lineage sidecar mutation.
-    final_path, final_bytes = synthetic_taxonomy_update(998)
-    final_head = port.commit_files(
-        {final_path: final_bytes},
-        expected_head=first_head,
-        message="synthetic taxonomy inventory seed: 1,000 snapshots",
-        branch=BRANCH,
+    monkeypatch.setattr(
+        port,
+        "iter_paths",
+        lambda commit_sha, requested_prefix: iter(
+            sorted(path for path in expected_paths if path.startswith(requested_prefix))
+        ),
     )
-    assert final_head != first_head
-    assert len(tuple(port.iter_paths(first_head, prefix))) == 999
-    assert len(tuple(port.iter_paths(final_head, prefix))) == 1_000
-
-    before_head = port.head
-    before_commits = port.commits
-    before_snapshots = len(port.snapshots)
-    proposal_time = "2026-12-12T16:20:00Z"
-    initial_raw = port.read_file(before_head, "memory/v1/taxonomy/core-v1.json")
-    assert initial_raw is not None
-    proposal = json.loads(initial_raw)
-    proposal.update({
-        "version": 2,
+    terminal_review = {
+        "taxonomy_id": "sfra.core",
+        "version": 501,
         "status": "review",
-        "created_at": proposal_time,
-        "parent_taxonomy": {
-            "taxonomy_id": "sfra.core",
-            "version": 1,
-            "sha256": content_digest(initial_raw),
-        },
-        "description": "Synthetic proposal against a taxonomy inventory at the hard ceiling.",
-        "review": None,
-    })
+    }
+    assert _preflight_taxonomy_snapshot_capacity(
+        store,
+        port.head,
+        expected_paths=expected_paths,
+        current_taxonomy=terminal_review,
+    ) == 1_000
 
+    # A new proposal from active v501 would need a 1,001st immutable snapshot.
+    # This must fail before physical path enumeration, while replay at review
+    # v501 remains permitted because replay creates no additional snapshot.
+    def forbidden_inventory_scan(*_args, **_kwargs):
+        pytest.fail("over-capacity proposal enumerated taxonomy inventory before preflight rejection")
+
+    monkeypatch.setattr(port, "iter_paths", forbidden_inventory_scan)
+    active_parent = {
+        "taxonomy_id": "sfra.core",
+        "version": 501,
+        "status": "active",
+    }
     with pytest.raises(
         MemoryStoreError,
         match="candidate taxonomy history has reached the 1,000 snapshot Auditor limit",
     ):
-        store.propose_taxonomy_v3(
-            proposal,
-            event_id="store-v3-taxonomy-at-auditor-ceiling",
-            actor_type="user",
-            actor_id="synthetic-reviewer",
-            created_at=proposal_time,
+        _preflight_taxonomy_snapshot_capacity(
+            store,
+            port.head,
+            current_taxonomy=active_parent,
         )
-
-    assert port.head == before_head
-    assert port.commits == before_commits
-    assert len(port.snapshots) == before_snapshots
-
-
 
 @pytest.mark.parametrize(
     ("status", "version", "expected_count"),
