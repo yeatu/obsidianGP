@@ -3644,13 +3644,15 @@ def test_v3_lineage_bootstrap_carries_hash_chain_across_pages_and_finds_late_ass
     monkeypatch.setattr(event_pair, "page", track_page)
 
     exact_reads: list[tuple[str, str]] = []
-    original_read = port.read_file
+    original_streaming_read = port.read_file_streaming
 
     def track_exact_read(commit_sha: str, object_path: str):
         exact_reads.append((commit_sha, object_path))
-        return original_read(commit_sha, object_path)
+        return original_streaming_read(commit_sha, object_path)
 
-    monkeypatch.setattr(port, "read_file", track_exact_read)
+    # MemoryStore deliberately prefers the streaming reader, so instrument
+    # the actual exact-read path rather than the unused compatibility fallback.
+    monkeypatch.setattr(port, "read_file_streaming", track_exact_read)
 
     store = MemoryStore(port)
     assert store._candidate_event_history_has_facet_assignments(
