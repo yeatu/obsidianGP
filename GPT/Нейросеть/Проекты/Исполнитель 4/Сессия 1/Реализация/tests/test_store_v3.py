@@ -1916,7 +1916,6 @@ def test_v3_store_rejects_cardinality_conflict_and_second_review_successor() -> 
 
 def test_v3_assignment_retry_reloads_lineage_after_competing_interaction_append() -> None:
     from sfra_memory.event_ledger import audit_event_ledger_stream
-    from sfra_memory import event_ledger_v3_store as event_ledger_v3_store_module
 
     port = _candidate_port()
     taxonomy_sha = _seed_v3_assignment_environment(port)
@@ -2520,6 +2519,7 @@ def test_v3_entity_revision_fast_forward_race_rejects_stale_competing_successor(
 
 def test_v3_store_proposes_taxonomy_atomically_and_audits_without_activation(monkeypatch) -> None:
     from sfra_memory.event_ledger import audit_event_ledger_stream
+    from sfra_memory import event_ledger_v3_store as event_ledger_v3_store_module
 
     port = _candidate_port()
     initial_taxonomy_sha = _seed_v3_assignment_environment(port)
