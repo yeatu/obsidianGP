@@ -2862,6 +2862,48 @@ def test_v3_taxonomy_proposal_preflights_the_auditor_snapshot_ceiling_including_
     assert len(port.snapshots) == before_snapshots
 
 
+@pytest.mark.parametrize(
+    ("status", "version", "expected_count"),
+    [
+        ("draft", 1, 1),
+        ("active", 2, 3),
+        ("active", 500, 999),
+    ],
+)
+def test_v3_taxonomy_snapshot_count_matches_auditor_timeline(status, version, expected_count) -> None:
+    from sfra_memory.event_ledger_v3_store import (
+        _current_taxonomy_snapshot_count_for_auditor,
+    )
+
+    assert _current_taxonomy_snapshot_count_for_auditor({
+        "status": status,
+        "version": version,
+    }) == expected_count
+
+
+@pytest.mark.parametrize(
+    ("status", "version"),
+    [
+        ("draft", 2),
+        ("review", 2),
+        ("active", 1),
+        ("retired", 2),
+        ("active", True),
+        ("active", 0),
+    ],
+)
+def test_v3_taxonomy_snapshot_count_rejects_non_auditable_timeline(status, version) -> None:
+    from sfra_memory.event_ledger_v3_store import (
+        _current_taxonomy_snapshot_count_for_auditor,
+    )
+
+    with pytest.raises(ValueError):
+        _current_taxonomy_snapshot_count_for_auditor({
+            "status": status,
+            "version": version,
+        })
+
+
 def test_v3_taxonomy_proposal_rejects_inventory_that_does_not_match_timeline() -> None:
     port = _candidate_port()
     initial_taxonomy_sha = _seed_v3_assignment_environment(port)
