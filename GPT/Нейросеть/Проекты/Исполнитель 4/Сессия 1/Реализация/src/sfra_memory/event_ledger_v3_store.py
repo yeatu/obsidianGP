@@ -23,6 +23,8 @@ from .canonical import canonical_json_bytes, content_digest, logical_record_id
 from .catalogue_index import CatalogueIndexError, CatalogueIndexPair
 from .event_ledger import (
     EVENT_LEDGER_HEAD_PATH,
+    MAX_TAXONOMY_SNAPSHOTS,
+    TAXONOMY_INITIAL_PATH,
     event_id_key,
     event_ledger_root_path,
     event_payload_object_path,
@@ -1116,6 +1118,59 @@ def append_record_v3(
 
 
 
+def _preflight_taxonomy_snapshot_capacity(store: Any, commit_sha: str) -> int:
+    """Count the exact taxonomy inventory with the Auditor's initial-snapshot bound.
+
+    The canonical core-v1 snapshot is part of the 1,000-item history limit.
+    Stop as soon as a new proposal could no longer be replayed by the public
+    Auditor. Candidate V3 writes are synthetic-only and require the same
+    lazy exact-commit path iterator used by terminal inventory audits.
+    """
+    from .store import MemoryStoreError
+
+    prefix = f"{MEMORY_ROOT}taxonomy/"
+    path_iterator = getattr(store.port, "iter_paths", None)
+    if not callable(path_iterator):
+        raise MemoryStoreError(
+            "candidate taxonomy proposal requires bounded exact-commit taxonomy path iteration"
+        )
+    try:
+        paths = iter(path_iterator(commit_sha, prefix))
+    except Exception:
+        raise MemoryStoreError(
+            "candidate taxonomy snapshot inventory could not be opened at the exact commit"
+        ) from None
+
+    snapshot_count = 0
+    initial_snapshot_seen = False
+    while True:
+        try:
+            path = next(paths)
+        except StopIteration:
+            break
+        except Exception:
+            raise MemoryStoreError(
+                "candidate taxonomy snapshot inventory failed during exact-commit enumeration"
+            ) from None
+        if not isinstance(path, str) or not path.startswith(prefix):
+            raise MemoryStoreError(
+                "candidate taxonomy inventory returned a path outside its exact prefix"
+            )
+        snapshot_count += 1
+        if path == TAXONOMY_INITIAL_PATH:
+            initial_snapshot_seen = True
+        if snapshot_count >= MAX_TAXONOMY_SNAPSHOTS:
+            raise MemoryStoreError(
+                "candidate taxonomy history has reached the 1,000 snapshot Auditor limit"
+            )
+
+    if not initial_snapshot_seen:
+        raise MemoryStoreError(
+            "candidate taxonomy history is missing its canonical initial core-v1 snapshot"
+        )
+    return snapshot_count
+
+
 def propose_taxonomy_v3(
     store: Any,
     taxonomy: Mapping[str, Any],
@@ -1346,6 +1401,8 @@ def propose_taxonomy_v3(
                 raise MemoryStoreError(
                     "current taxonomy snapshot digest does not match the candidate catalogue"
                 )
+
+            _preflight_taxonomy_snapshot_capacity(store, head)
 
             sequence = writer.event_count + 1
             previous_event_sha = writer.tail_event_sha256
