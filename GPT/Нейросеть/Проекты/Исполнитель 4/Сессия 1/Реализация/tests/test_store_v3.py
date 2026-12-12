@@ -3329,6 +3329,23 @@ def test_taxonomy_activation_preserves_every_reviewed_definition_and_value() -> 
     # Approval is allowed to change only the status and review-decision fields.
     validate_taxonomy_activation_preserves_review_snapshot(reviewed, active)
 
+    # Some legacy-valid reviewed snapshots omit the optional review field
+    # rather than storing it as null. Activation must preserve that exact
+    # field shape while adding the approval decision.
+    reviewed_without_review = json.loads(json.dumps(reviewed))
+    reviewed_without_review.pop("review")
+    active_without_review = json.loads(json.dumps(reviewed_without_review))
+    active_without_review["status"] = "active"
+    active_without_review["review"] = {
+        "reviewer": "synthetic-owner",
+        "reviewed_at": "2026-12-12T18:05:00Z",
+        "outcome": "approved",
+    }
+    validate_taxonomy_activation_preserves_review_snapshot(
+        reviewed_without_review,
+        active_without_review,
+    )
+
     mutations = (
         lambda item: item.update({"description": "Unreviewed replacement."}),
         lambda item: item["facets"][0].update({"definition": "Changed after review."}),
