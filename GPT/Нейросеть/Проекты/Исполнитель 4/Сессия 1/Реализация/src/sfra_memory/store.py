@@ -5,13 +5,15 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import datetime
 from importlib.resources import files as resource_files
+import hashlib
 import json
 import re
-from typing import Any, Mapping, Protocol
+import unicodedata
+from typing import Any, Iterator, Mapping, Protocol
 
 from jsonschema import Draft202012Validator, FormatChecker, SchemaError, ValidationError
 
-from .canonical import canonical_json_bytes, content_digest, logical_record_id
+from .canonical import CanonicalizationError, canonical_json_bytes, content_digest, logical_record_id
 from .catalogue_index import (
     CatalogueIndexError,
     CatalogueIndexPair,
@@ -98,6 +100,195 @@ class IdempotencyConflict(MemoryStoreError):
 
 class MemorySchemaError(MemoryStoreError):
     """A record does not validate against its versioned schema."""
+
+
+def _iter_canonical_json_bytes(value: Any) -> Iterator[bytes]:
+    """Yield canonical JSON bytes in bounded fragments without joining the document."""
+
+    def encode_string(text: str) -> Iterator[bytes]:
+        if not unicodedata.is_normalized("NFC", text):
+            raise CanonicalizationError("string must use Unicode NFC normalization")
+        yield b'"'
+        fragments: list[str] = []
+        for character in text:
+            if unicodedata.category(character) == "Cs":
+                raise CanonicalizationError("string contains an unpaired surrogate")
+            codepoint = ord(character)
+            if character == '"':
+                fragment = '\\"'
+            elif character == "\\":
+                fragment = "\\\\"
+            elif character == "\b":
+                fragment = "\\b"
+            elif character == "\f":
+                fragment = "\\f"
+            elif character == "\n":
+                fragment = "\\n"
+            elif character == "\r":
+                fragment = "\\r"
+            elif character == "\t":
+                fragment = "\\t"
+            elif codepoint < 0x20:
+                fragment = f"\\u{codepoint:04x}"
+            else:
+                fragment = character
+            fragments.append(fragment)
+            if len(fragments) >= 2048:
+                yield "".join(fragments).encode("utf-8", errors="strict")
+                fragments.clear()
+        if fragments:
+            yield "".join(fragments).encode("utf-8", errors="strict")
+        yield b'"'
+
+    def encode(item: Any) -> Iterator[bytes]:
+        if item is None:
+            yield b"null"
+        elif item is True:
+            yield b"true"
+        elif item is False:
+            yield b"false"
+        elif isinstance(item, str):
+            yield from encode_string(item)
+        elif isinstance(item, int):
+            try:
+                yield str(item).encode("ascii")
+            except (ValueError, UnicodeError):
+                raise CanonicalizationError("integer exceeds canonical JSON parser bounds") from None
+        elif isinstance(item, float):
+            try:
+                encoded = json.dumps(
+                    item,
+                    ensure_ascii=False,
+                    allow_nan=False,
+                    separators=(",", ":"),
+                )
+            except (TypeError, ValueError):
+                raise CanonicalizationError("non-finite or unsupported numeric value") from None
+            yield encoded.encode("ascii")
+        elif isinstance(item, dict):
+            keys = list(item.keys())
+            if any(not isinstance(key, str) for key in keys):
+                raise CanonicalizationError("object has a non-string key")
+            try:
+                keys.sort()
+            except TypeError:
+                raise CanonicalizationError("object keys cannot be sorted canonically") from None
+            yield b"{"
+            for index, key in enumerate(keys):
+                if index:
+                    yield b","
+                yield from encode_string(key)
+                yield b":"
+                yield from encode(item[key])
+            yield b"}"
+        elif isinstance(item, (list, tuple)):
+            yield b"["
+            for index, child in enumerate(item):
+                if index:
+                    yield b","
+                yield from encode(child)
+            yield b"]"
+        else:
+            raise CanonicalizationError("value cannot be encoded as canonical JSON")
+
+    yield from encode(value)
+
+
+def _candidate_v3_interaction_entries_size(entries: list[dict[str, Any]]) -> int:
+    """Measure a canonical transcript without retaining its serialized bytes."""
+    total_bytes = 0
+    try:
+        for fragment in _iter_canonical_json_bytes(entries):
+            if len(fragment) > _MAX_ARTIFACT_BYTES - total_bytes:
+                raise MemoryStoreError(
+                    "interaction transcript exceeds the configured total size limit"
+                )
+            total_bytes += len(fragment)
+    except MemoryStoreError:
+        raise
+    except (CanonicalizationError, RecursionError, TypeError, ValueError, UnicodeError):
+        raise MemoryStoreError(
+            "interaction transcript cannot be canonically serialized within the configured bounds"
+        ) from None
+    return total_bytes
+
+
+def _build_candidate_v3_interaction_manifest(
+    entries: list[dict[str, Any]],
+    *,
+    total_bytes: int,
+) -> tuple[dict[str, Any], dict[str, bytes]]:
+    """Build bounded, distinct-size chunks from a second canonical serialization pass."""
+    lengths = _candidate_v3_chunk_lengths(total_bytes)
+    fragments = iter(_iter_canonical_json_bytes(entries))
+    pending = b""
+    pending_offset = 0
+    aggregate = hashlib.sha256()
+    observed_bytes = 0
+    parts: list[PayloadChunkManifestPart] = []
+    additional_objects: dict[str, bytes] = {}
+
+    for chunk_length in lengths:
+        chunk_buffer = bytearray()
+        while len(chunk_buffer) < chunk_length:
+            if pending_offset >= len(pending):
+                try:
+                    pending = next(fragments)
+                except StopIteration:
+                    raise MemoryStoreError(
+                        "interaction transcript changed while bounded chunks were being built"
+                    ) from None
+                pending_offset = 0
+            take = min(chunk_length - len(chunk_buffer), len(pending) - pending_offset)
+            chunk_buffer.extend(pending[pending_offset : pending_offset + take])
+            pending_offset += take
+
+        chunk = bytes(chunk_buffer)
+        chunk_digest = content_digest(chunk)
+        try:
+            chunk_path = payload_chunk_path(
+                "interactions",
+                chunk_digest,
+                SHA256_PREFIX_2_V1,
+            )
+        except PayloadChunkPathError as exc:
+            raise MemoryStoreError(f"candidate v3 interaction chunk path is invalid: {exc}") from None
+        if chunk_path in additional_objects:
+            raise MemoryStoreError("candidate v3 interaction transcript contains a duplicate chunk")
+        additional_objects[chunk_path] = chunk
+        parts.append(PayloadChunkManifestPart(
+            path=chunk_path,
+            sha256=chunk_digest,
+            byte_size=len(chunk),
+            path_scheme=SHA256_PREFIX_2_V1,
+        ))
+        aggregate.update(chunk)
+        observed_bytes += len(chunk)
+
+    if observed_bytes != total_bytes:
+        raise MemoryStoreError(
+            "interaction transcript changed while bounded chunks were being built"
+        )
+    if pending_offset < len(pending) or next(fragments, None) is not None:
+        raise MemoryStoreError(
+            "interaction transcript changed while bounded chunks were being built"
+        )
+
+    aggregate_sha256 = "sha256:" + aggregate.hexdigest()
+    try:
+        manifest = build_payload_chunk_manifest_v2(
+            namespace="interactions",
+            media_type="application/vnd.sfra.interaction-entries+json",
+            sha256=aggregate_sha256,
+            byte_size=total_bytes,
+            parts=parts,
+            expected_media_type="application/vnd.sfra.interaction-entries+json",
+        )
+    except PayloadChunkManifestError as exc:
+        raise MemoryStoreError(
+            f"candidate v3 interaction manifest construction failed: {exc}"
+        ) from None
+    return manifest, additional_objects
 
 
 def _candidate_v3_chunk_lengths(total_bytes: int) -> tuple[int, ...]:
@@ -235,7 +426,7 @@ class MemoryStore:
         record: dict[str, Any],
         *,
         validate_facet_semantics: bool = True,
-    ) -> None:
+    ) -> Draft202012Validator:
         path = f"{MEMORY_ROOT}schemas/{schema_name}"
         streaming_reader = getattr(self.port, "read_file_streaming", None)
         raw_schema = (
@@ -248,12 +439,14 @@ class MemoryStore:
         schema = self._json_object(raw_schema, schema_name)
         try:
             Draft202012Validator.check_schema(schema)
-            Draft202012Validator(schema, format_checker=FormatChecker()).validate(record)
+            validator = Draft202012Validator(schema, format_checker=FormatChecker())
+            validator.validate(record)
         except (SchemaError, ValidationError, TypeError, ValueError) as exc:
             # Do not echo record values or potentially sensitive content.
             raise MemorySchemaError(f"record failed validation against {schema_name}: {type(exc).__name__}") from None
         if schema_name == "facet-assignment.schema.json" and validate_facet_semantics:
             self._validate_facet_assignment(head, record)
+        return validator
 
     def _read_exact_candidate_file(self, head: str, path: str) -> bytes | None:
         streaming_reader = getattr(self.port, "read_file_streaming", None)
@@ -2387,22 +2580,13 @@ class MemoryStore:
         if "transcript_payload" in interaction:
             raise ValueError("high-level interaction V3 append accepts inline entries, not a prebuilt manifest")
 
-        try:
-            entries_bytes = canonical_json_bytes(entries)
-        except (RecursionError, ValueError):
-            raise MemoryStoreError(
-                "interaction transcript cannot be canonically serialized within the configured bounds"
-            ) from None
-        if len(entries_bytes) > _MAX_ARTIFACT_BYTES:
-            raise MemoryStoreError("interaction transcript exceeds the configured total size limit")
+        entries_byte_size = _candidate_v3_interaction_entries_size(entries)
 
         additional_objects: dict[str, bytes] = {}
-        if len(entries_bytes) > _MAX_INLINE_INTERACTION_BYTES:
-            manifest, additional_objects = _build_candidate_v3_payload_manifest(
-                entries_bytes,
-                namespace="interactions",
-                media_type="application/vnd.sfra.interaction-entries+json",
-                expected_media_type="application/vnd.sfra.interaction-entries+json",
+        if entries_byte_size > _MAX_INLINE_INTERACTION_BYTES:
+            manifest, additional_objects = _build_candidate_v3_interaction_manifest(
+                entries,
+                total_bytes=entries_byte_size,
             )
             interaction["entries"] = []
             interaction["transcript_payload"] = manifest
