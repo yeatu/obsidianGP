@@ -21,6 +21,7 @@ from sfra_memory.catalogue_object_audit import (
     audit_catalogue_object_files,
 )
 from sfra_memory.github_gitdata import (
+    GitHubGetRequestBudget,
     GitTreeRequestBudget,
     MEMORY_BRANCH,
     MEMORY_ROOT,
@@ -554,6 +555,9 @@ class BudgetedBlobEntryFixturePort(BlobEntryFixturePort):
         super().__init__(files)
         self.walk_budgets: list[GitTreeRequestBudget] = []
         self.read_budgets: list[GitTreeRequestBudget] = []
+        self.api_walk_budgets: list[GitHubGetRequestBudget] = []
+        self.api_read_budgets: list[GitHubGetRequestBudget] = []
+        self.api_blob_budgets: list[GitHubGetRequestBudget] = []
 
     def read_file_streaming_with_budget(
         self,
@@ -561,8 +565,11 @@ class BudgetedBlobEntryFixturePort(BlobEntryFixturePort):
         path: str,
         *,
         tree_get_budget: GitTreeRequestBudget,
+        request_budget: GitHubGetRequestBudget | None = None,
     ) -> bytes | None:
         self.read_budgets.append(tree_get_budget)
+        if request_budget is not None:
+            self.api_read_budgets.append(request_budget)
         tree_get_budget.consume()
         return super().read_file(commit_sha, path)
 
@@ -572,10 +579,24 @@ class BudgetedBlobEntryFixturePort(BlobEntryFixturePort):
         prefix: str,
         *,
         tree_get_budget: GitTreeRequestBudget,
+        request_budget: GitHubGetRequestBudget | None = None,
     ):
         self.walk_budgets.append(tree_get_budget)
+        if request_budget is not None:
+            self.api_walk_budgets.append(request_budget)
         tree_get_budget.consume()
         yield from super().iter_file_entries(commit_sha, prefix)
+
+    def read_blob_entry(
+        self,
+        entry: FakeBlobEntry,
+        *,
+        request_budget: GitHubGetRequestBudget | None = None,
+    ) -> bytes:
+        if request_budget is not None:
+            self.api_blob_budgets.append(request_budget)
+            request_budget.consume()
+        return super().read_blob_entry(entry)
 
 
 class NetworkPathOnlyFixturePort(FixturePort):
@@ -609,6 +630,66 @@ def test_audit_catalogue_objects_share_invocation_tree_budget_with_blob_walk() -
     assert port.read_budgets
     assert all(item is budget for item in port.read_budgets)
     assert budget.used > len(port.walk_budgets)
+
+
+def test_audit_catalogue_objects_share_invocation_api_and_tree_budgets_with_blob_walk() -> None:
+    port = BudgetedBlobEntryFixturePort(populated_fixture().files)
+    api_budget = GitHubGetRequestBudget(128, purpose="synthetic catalogue API audit")
+    tree_budget = GitTreeRequestBudget(
+        128,
+        purpose="synthetic catalogue Tree audit",
+        parent=api_budget,
+    )
+
+    result = audit_catalogue_object_files(
+        port,
+        PINNED_COMMIT,
+        page_size=2,
+        tree_get_budget=tree_budget,
+        request_budget=api_budget,
+    )
+
+    assert result.complete is True
+    assert result.object_file_count == 8
+    assert port.walk_budgets == [tree_budget]
+    assert port.read_budgets
+    assert all(item is tree_budget for item in port.read_budgets)
+    assert port.api_walk_budgets == [api_budget]
+    assert port.api_read_budgets
+    assert all(item is api_budget for item in port.api_read_budgets)
+    assert len(port.api_blob_budgets) == 8
+    assert all(item is api_budget for item in port.api_blob_budgets)
+    # Every exact-path/prefix Tree GET is charged through the child budget;
+    # every content-bearing Blob GET is charged directly to the invocation.
+    assert api_budget.used == tree_budget.used + len(port.api_blob_budgets)
+    assert api_budget.used > tree_budget.used
+
+
+def test_audit_catalogue_objects_rejects_missing_api_budget_for_nested_tree_scope_before_reads() -> None:
+    port = BudgetedBlobEntryFixturePort(populated_fixture().files)
+    api_budget = GitHubGetRequestBudget(128, purpose="synthetic catalogue API audit")
+    tree_budget = GitTreeRequestBudget(
+        128,
+        purpose="synthetic catalogue Tree audit",
+        parent=api_budget,
+    )
+
+    with pytest.raises(
+        CatalogueObjectAuditError,
+        match="request_budget is required when the Tree GET budget has a GitHub GET budget ancestor",
+    ):
+        audit_catalogue_object_files(
+            port,
+            PINNED_COMMIT,
+            tree_get_budget=tree_budget,
+        )
+
+    assert port.reads == []
+    assert port.walk_budgets == []
+    assert port.read_budgets == []
+    assert port.api_blob_budgets == []
+    assert api_budget.used == 0
+    assert tree_budget.used == 0
 
 
 def test_audit_catalogue_objects_rejects_network_path_only_adapter_before_reads() -> None:
