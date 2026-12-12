@@ -3163,7 +3163,11 @@ def test_v3_taxonomy_proposal_rejects_same_count_snapshot_path_substitution() ->
     assert "memory/v1/taxonomy/core-v1.json" in corrupted_paths
     assert replacement_path in corrupted_paths
     assert proposed.object_path not in corrupted_paths
-    assert port.iter_paths(active_commit, "memory/v1/taxonomy/") != corrupted_paths
+    original_paths = list(
+        port.iter_paths(active_commit, "memory/v1/taxonomy/")
+    )
+    assert len(original_paths) == 3
+    assert original_paths != corrupted_paths
 
     next_proposal_time = "2026-12-12T16:42:00Z"
     next_proposal = dict(active)
