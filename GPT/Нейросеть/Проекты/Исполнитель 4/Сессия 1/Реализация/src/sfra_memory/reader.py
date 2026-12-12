@@ -894,7 +894,6 @@ class MemoryReader:
         catalogue: Mapping[str, Any],
         *,
         limit: int | None = None,
-        include_facet_assignments: bool = True,
         candidate_v2_assignment_items: Sequence[tuple[str, dict[str, Any]]] | None = None,
         taxonomy: Mapping[str, Any] | None = None,
     ) -> list[dict[str, Any]]:
@@ -1585,6 +1584,7 @@ class MemoryReader:
         session_id: str | None = None,
         states: tuple[str, ...] | None = None,
         limit: int | None = None,
+        include_facet_assignments: bool = True,
         candidate_v2_assignment_items: Sequence[tuple[str, dict[str, Any]]] | None = None,
         taxonomy: Mapping[str, Any] | None = None,
     ) -> list[dict[str, Any]]:
