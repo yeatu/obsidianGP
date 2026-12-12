@@ -2514,6 +2514,10 @@ def test_v3_entity_revision_fast_forward_race_rejects_stale_competing_successor(
 
 
 def test_v3_reader_attaches_relation_facet_assignment_and_rejects_missing_relation_target(monkeypatch) -> None:
+    from sfra_memory.event_ledger import (
+        EventLedgerStreamAuditError,
+        audit_event_ledger_stream,
+    )
     from sfra_memory.reader import MemoryReadError, MemoryReader
 
     port = _candidate_port()
@@ -2673,6 +2677,16 @@ def test_v3_reader_attaches_relation_facet_assignment_and_rejects_missing_relati
             states=("proposed",),
             limit=10,
             commit_sha=orphan_result.commit_sha,
+        )
+
+    with pytest.raises(
+        EventLedgerStreamAuditError,
+        match="facet assignment relation target is missing from prior Entity Registry events",
+    ):
+        audit_event_ledger_stream(
+            port,
+            orphan_result.commit_sha,
+            page_size=2,
         )
 
     assert orphan_result.sequence == appended_assignment.sequence + 1
