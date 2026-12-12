@@ -43,7 +43,7 @@ def _candidate_port(port=None):
     candidate = make_v2_fake_port(port)
 
     def git_blob_sha(raw: bytes) -> str:
-        header = f"blob {len(raw)}\\x00".encode("ascii")
+        header = b"blob " + str(len(raw)).encode("ascii") + bytes((0,))
         return hashlib.sha1(header + raw).hexdigest()
 
     def iter_file_entries(commit_sha, prefix, *, tree_get_budget=None):
