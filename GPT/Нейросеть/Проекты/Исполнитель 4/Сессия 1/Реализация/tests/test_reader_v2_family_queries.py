@@ -1507,3 +1507,65 @@ def test_candidate_v2_recent_context_selects_global_newest_across_sessions():
         "b-middle-session",
         "a-newest-session",
     ]
+
+
+def test_candidate_v2_recent_context_normalizes_offsets_and_breaks_timestamp_ties() -> None:
+    port = _v2_port(count=5)
+    initial_reader = MemoryReader(port)
+    catalogue = json.loads(port.files[CATALOGUE_PATH])
+    original_digests = initial_reader._catalogue_family_digests(
+        COMMIT,
+        catalogue,
+        "interaction_records",
+        maximum=1000,
+    )
+    timestamps = {
+        0: ("z-session", "2026-12-12T23:00:00+14:00"),
+        1: ("a-session", "2026-12-12T09:00:00Z"),
+        2: ("z-session", "2026-12-12T09:30:00Z"),
+        3: ("a-session", "2026-12-12T10:00:00Z"),
+        4: ("z-session", "2026-12-12T08:59:59Z"),
+    }
+    updated_digests: dict[int, str] = {}
+    for digest in original_digests:
+        raw = port.files[
+            f"memory/v1/objects/sha256/{digest.split(':', 1)[1]}.json"
+        ]
+        record = json.loads(raw)
+        session_id, created_at = timestamps[record["sequence"]]
+        record["session_id"] = session_id
+        record["created_at"] = created_at
+        record["interaction_id"] = logical_record_id(record, "interaction_id")
+        updated_digests[record["sequence"]] = _replace_v2_family_object(
+            port,
+            "interaction_records",
+            digest,
+            canonical_json_bytes(record),
+        )
+
+    latest = MemoryReader(port).build_recent_context(
+        limit=2,
+        include_transcripts=False,
+        states=None,
+        commit_sha=COMMIT,
+    )
+
+    # 23:00 at +14:00 is 09:00Z, so it must not outrank 10:00Z.
+    # A lexicographic sort of the original timestamp strings gets this wrong.
+    assert [item["sequence"] for item in latest["sessions"]] == [2, 3]
+
+    full_window = MemoryReader(port).build_recent_context(
+        limit=4,
+        include_transcripts=False,
+        states=None,
+        commit_sha=COMMIT,
+    )
+    # 23:00 at +14:00 and 09:00Z are the same instant. Retain both,
+    # and order that tie by immutable object SHA before later timestamps.
+    tied_sequences = sorted((0, 1), key=lambda sequence: updated_digests[sequence])
+    expected_sequences = tied_sequences + [2, 3]
+    assert [item["sequence"] for item in full_window["sessions"]] == expected_sequences
+    assert [
+        item["interaction_ref"] for item in full_window["sessions"]
+    ] == [updated_digests[sequence] for sequence in expected_sequences]
+
