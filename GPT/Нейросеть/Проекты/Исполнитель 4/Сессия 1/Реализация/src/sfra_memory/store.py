@@ -46,6 +46,16 @@ from .facet_engine import (
     validate_taxonomy,
 )
 from .github_gitdata import BranchConflict, MEMORY_BRANCH, MEMORY_ROOT, MAX_BLOB_BYTES
+from .payload_chunk_manifest import (
+    PayloadChunkManifestError,
+    PayloadChunkManifestPart,
+    build_payload_chunk_manifest_v2,
+)
+from .payload_chunks import (
+    PayloadChunkPathError,
+    SHA256_PREFIX_2_V1,
+    payload_chunk_path,
+)
 from .entity_registry import (
     EntityRegistryValidationError,
     build_entity_registry,
@@ -88,6 +98,88 @@ class IdempotencyConflict(MemoryStoreError):
 
 class MemorySchemaError(MemoryStoreError):
     """A record does not validate against its versioned schema."""
+
+
+def _candidate_v3_chunk_lengths(total_bytes: int) -> tuple[int, ...]:
+    """Partition a bounded V3 payload into distinct-size, blob-safe chunks.
+
+    Distinct chunk lengths prevent repeated byte runs from creating duplicate
+    digest/path references in a single manifest. The small reserved headroom
+    keeps every part below the 480 KiB writer target and the 512 KiB Git blob
+    hard ceiling, including the deterministic per-part length offsets.
+    """
+    if type(total_bytes) is not int or not 1 <= total_bytes <= _MAX_ARTIFACT_BYTES:
+        raise MemoryStoreError("candidate v3 payload size is outside the configured total limit")
+    target = _ARTIFACT_CHUNK_BYTES - 1024
+    part_count = 1
+    while total_bytes > (
+        part_count * target - (part_count * (part_count - 1) // 2)
+    ):
+        part_count += 1
+
+    # The largest total that fits in N distinct, blob-bounded parts is the
+    # sum of the N largest allowed lengths: target + (target - 1) + ... .
+    offset_sum = part_count * (part_count - 1) // 2
+    base, remainder = divmod(total_bytes - offset_sum, part_count)
+    lengths = [
+        base + index + (1 if index >= part_count - remainder else 0)
+        for index in range(part_count)
+    ]
+    if (
+        len(set(lengths)) != part_count
+        or any(type(length) is not int or not 1 <= length <= target for length in lengths)
+        or sum(lengths) != total_bytes
+    ):
+        raise MemoryStoreError("candidate v3 payload chunk partition is outside its hard bounds")
+    return tuple(lengths)
+
+
+def _build_candidate_v3_payload_manifest(
+    payload: bytes,
+    *,
+    namespace: str,
+    media_type: str,
+    expected_media_type: str | None = None,
+) -> tuple[dict[str, Any], dict[str, bytes]]:
+    """Build a validated V3-compatible manifest and immutable chunk updates."""
+    parts: list[PayloadChunkManifestPart] = []
+    additional_objects: dict[str, bytes] = {}
+    offset = 0
+
+    for chunk_length in _candidate_v3_chunk_lengths(len(payload)):
+        chunk = payload[offset : offset + chunk_length]
+        offset += chunk_length
+        chunk_digest = content_digest(chunk)
+        try:
+            chunk_path = payload_chunk_path(
+                namespace,
+                chunk_digest,
+                SHA256_PREFIX_2_V1,
+            )
+        except PayloadChunkPathError as exc:
+            raise MemoryStoreError(f"candidate v3 payload chunk path is invalid: {exc}") from None
+        if chunk_path in additional_objects:
+            raise MemoryStoreError("candidate v3 payload contains a duplicate digest/path")
+        additional_objects[chunk_path] = chunk
+        parts.append(PayloadChunkManifestPart(
+            path=chunk_path,
+            sha256=chunk_digest,
+            byte_size=len(chunk),
+            path_scheme=SHA256_PREFIX_2_V1,
+        ))
+
+    try:
+        manifest = build_payload_chunk_manifest_v2(
+            namespace=namespace,
+            media_type=media_type,
+            sha256=content_digest(payload),
+            byte_size=len(payload),
+            parts=parts,
+            expected_media_type=expected_media_type,
+        )
+    except PayloadChunkManifestError as exc:
+        raise MemoryStoreError(f"candidate v3 payload manifest construction failed: {exc}") from None
+    return manifest, additional_objects
 
 
 class GitDataPort(Protocol):
@@ -2268,6 +2360,92 @@ class MemoryStore:
             actor_id=actor_id,
             created_at=created_at,
             target_type=target_type,
+            additional_objects=additional_objects,
+        )
+
+    def append_interaction_record_v3(
+        self,
+        record: Mapping[str, Any],
+        *,
+        event_id: str,
+        actor_type: str,
+        actor_id: str,
+        created_at: str,
+    ) -> AppendResult:
+        """Persist a candidate V3 interaction, externalizing large transcripts."""
+        interaction = dict(record)
+        entries = interaction.get("entries")
+        if not isinstance(entries, list):
+            raise ValueError("interaction entries must be a list")
+        if any(not isinstance(entry, dict) for entry in entries):
+            raise ValueError("interaction entries must contain objects")
+        if "transcript_payload" in interaction:
+            raise ValueError("high-level interaction V3 append accepts inline entries, not a prebuilt manifest")
+
+        entries_bytes = canonical_json_bytes(entries)
+        if len(entries_bytes) > _MAX_ARTIFACT_BYTES:
+            raise MemoryStoreError("interaction transcript exceeds the configured total size limit")
+
+        additional_objects: dict[str, bytes] = {}
+        if len(entries_bytes) > _MAX_INLINE_INTERACTION_BYTES:
+            manifest, additional_objects = _build_candidate_v3_payload_manifest(
+                entries_bytes,
+                namespace="interactions",
+                media_type="application/vnd.sfra.interaction-entries+json",
+                expected_media_type="application/vnd.sfra.interaction-entries+json",
+            )
+            interaction["entries"] = []
+            interaction["transcript_payload"] = manifest
+
+        return self.append_record_v3(
+            interaction,
+            record_kind="interaction_record",
+            event_id=event_id,
+            actor_type=actor_type,
+            actor_id=actor_id,
+            created_at=created_at,
+            target_type="interaction",
+            additional_objects=additional_objects,
+        )
+
+    def append_artifact_payload_v3(
+        self,
+        record: Mapping[str, Any],
+        payload: bytes,
+        *,
+        event_id: str,
+        actor_type: str,
+        actor_id: str,
+        created_at: str,
+    ) -> AppendResult:
+        """Persist a candidate V3 computation artifact and its payload chunks."""
+        if not isinstance(payload, bytes) or not payload:
+            raise ValueError("artifact payload must be non-empty bytes")
+        if len(payload) > _MAX_ARTIFACT_BYTES:
+            raise MemoryStoreError("artifact payload exceeds the configured total size limit")
+
+        artifact = dict(record)
+        payload_metadata = artifact.get("payload")
+        if not isinstance(payload_metadata, Mapping):
+            raise ValueError("artifact payload metadata must be an object")
+        media_type = payload_metadata.get("media_type")
+        if not isinstance(media_type, str) or not media_type.strip():
+            raise ValueError("artifact media_type is required")
+
+        manifest, additional_objects = _build_candidate_v3_payload_manifest(
+            payload,
+            namespace="artifacts",
+            media_type=media_type,
+        )
+        artifact["payload"] = manifest
+        return self.append_record_v3(
+            artifact,
+            record_kind="computation_artifact",
+            event_id=event_id,
+            actor_type=actor_type,
+            actor_id=actor_id,
+            created_at=created_at,
+            target_type="artifact",
             additional_objects=additional_objects,
         )
 
