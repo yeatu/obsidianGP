@@ -34,6 +34,10 @@ from .event_ledger import (
     _TAXONOMY_SNAPSHOT_RE,
     _validated_event_record,
 )
+from .facet_engine import (
+    FacetValidationError,
+    validate_taxonomy_activation_preserves_review_snapshot,
+)
 from .event_ledger_v3_writer_index import (
     EventLedgerV3IndexWriter,
     EventLedgerV3WriterError,
@@ -1444,6 +1448,15 @@ def _preflight_taxonomy_snapshot_event_references(
                         raise MemoryStoreError(
                             "activated taxonomy snapshot does not review its exact preceding proposal"
                         )
+                    try:
+                        validate_taxonomy_activation_preserves_review_snapshot(
+                            timeline_taxonomy,
+                            snapshot,
+                        )
+                    except FacetValidationError:
+                        raise MemoryStoreError(
+                            "activated taxonomy snapshot changed the exact reviewed taxonomy"
+                        ) from None
 
                 referenced_paths.add(taxonomy_path)
                 timeline_taxonomy = snapshot
