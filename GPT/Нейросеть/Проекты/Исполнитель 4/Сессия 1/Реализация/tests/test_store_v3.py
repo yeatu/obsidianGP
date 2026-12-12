@@ -2885,6 +2885,31 @@ def test_v3_taxonomy_preflight_rejects_same_count_version_status_substitution(mo
         )
 
 
+def test_v3_taxonomy_preflight_bounds_expected_history_before_inventory_scan(monkeypatch) -> None:
+    from sfra_memory.event_ledger_v3_store import _preflight_taxonomy_snapshot_capacity
+
+    port = _candidate_port()
+    store = MemoryStore(port)
+
+    def unexpected_inventory_scan(_commit_sha, _prefix):
+        pytest.fail("over-limit taxonomy timeline must fail before inventory enumeration")
+
+    monkeypatch.setattr(port, "iter_paths", unexpected_inventory_scan)
+    with pytest.raises(
+        MemoryStoreError,
+        match="candidate taxonomy history has reached the 1,000 snapshot Auditor limit",
+    ):
+        _preflight_taxonomy_snapshot_capacity(
+            store,
+            port.head,
+            current_taxonomy={
+                "taxonomy_id": "sfra.core",
+                "version": 501,
+                "status": "active",
+            },
+        )
+
+
 @pytest.mark.parametrize(
     ("status", "version", "expected_count"),
     [
