@@ -102,19 +102,49 @@ class MemorySchemaError(MemoryStoreError):
     """A record does not validate against its versioned schema."""
 
 
-def _iter_canonical_json_bytes(value: Any) -> Iterator[bytes]:
-    """Yield canonical JSON bytes in bounded fragments without joining the document."""
+def _iter_canonical_json_bytes(
+    value: Any,
+    *,
+    maximum_bytes: int | None = None,
+) -> Iterator[bytes]:
+    """Yield canonical JSON fragments under an optional aggregate byte ceiling.
+
+    The shared byte counter lets nested strings reject a code-point lower bound
+    against the *remaining* transcript budget before the C-level NFC scan.
+    Escaping can expand beyond that lower bound, so every emitted fragment is
+    also checked before it is yielded.
+    """
+    if maximum_bytes is not None and (
+        type(maximum_bytes) is not int or maximum_bytes < 0
+    ):
+        raise ValueError("maximum_bytes must be a non-negative integer or None")
+
+    emitted_bytes = 0
+
+    def emit(fragment: bytes) -> bytes:
+        nonlocal emitted_bytes
+        if maximum_bytes is not None and len(fragment) > maximum_bytes - emitted_bytes:
+            raise MemoryStoreError(
+                "interaction transcript exceeds the configured total size limit"
+            )
+        emitted_bytes += len(fragment)
+        return fragment
 
     def encode_string(text: str) -> Iterator[bytes]:
-        # UTF-8 output is never shorter than the number of Unicode code points.
-        # Reject a single impossible field before the full NFC scan.
-        if str.__len__(text) > _MAX_ARTIFACT_BYTES:
+        # JSON string quoting adds two bytes and UTF-8 output is never shorter
+        # than the number of code points. Compare with remaining capacity before
+        # the full C-level NFC scan. Bypass subclass overrides for both length
+        # and iteration, preserving a deterministic canonical serialization path.
+        remaining_bytes = (
+            None if maximum_bytes is None else maximum_bytes - emitted_bytes
+        )
+        if remaining_bytes is not None and str.__len__(text) + 2 > remaining_bytes:
             raise MemoryStoreError(
                 "interaction transcript exceeds the configured total size limit"
             )
         if not unicodedata.is_normalized("NFC", text):
             raise CanonicalizationError("string must use Unicode NFC normalization")
-        yield b'"'
+        yield emit(b'"')
         fragments: list[str] = []
         for character in str.__iter__(text):
             if unicodedata.category(character) == "Cs":
@@ -140,19 +170,19 @@ def _iter_canonical_json_bytes(value: Any) -> Iterator[bytes]:
                 fragment = character
             fragments.append(fragment)
             if len(fragments) >= 2048:
-                yield "".join(fragments).encode("utf-8", errors="strict")
+                yield emit("".join(fragments).encode("utf-8", errors="strict"))
                 fragments.clear()
         if fragments:
-            yield "".join(fragments).encode("utf-8", errors="strict")
-        yield b'"'
+            yield emit("".join(fragments).encode("utf-8", errors="strict"))
+        yield emit(b'"')
 
     def encode(item: Any) -> Iterator[bytes]:
         if item is None:
-            yield b"null"
+            yield emit(b"null")
         elif item is True:
-            yield b"true"
+            yield emit(b"true")
         elif item is False:
-            yield b"false"
+            yield emit(b"false")
         elif isinstance(item, str):
             yield from encode_string(item)
         elif isinstance(item, int):
@@ -165,7 +195,7 @@ def _iter_canonical_json_bytes(value: Any) -> Iterator[bytes]:
                 )
             except (TypeError, ValueError):
                 raise CanonicalizationError("integer exceeds canonical JSON parser bounds") from None
-            yield encoded.encode("ascii")
+            yield emit(encoded.encode("ascii"))
         elif isinstance(item, float):
             try:
                 encoded = json.dumps(
@@ -176,7 +206,7 @@ def _iter_canonical_json_bytes(value: Any) -> Iterator[bytes]:
                 )
             except (TypeError, ValueError):
                 raise CanonicalizationError("non-finite or unsupported numeric value") from None
-            yield encoded.encode("ascii")
+            yield emit(encoded.encode("ascii"))
         elif isinstance(item, dict):
             keys = list(item.keys())
             if any(not isinstance(key, str) for key in keys):
@@ -185,21 +215,21 @@ def _iter_canonical_json_bytes(value: Any) -> Iterator[bytes]:
                 keys.sort()
             except TypeError:
                 raise CanonicalizationError("object keys cannot be sorted canonically") from None
-            yield b"{"
+            yield emit(b"{")
             for index, key in enumerate(keys):
                 if index:
-                    yield b","
+                    yield emit(b",")
                 yield from encode_string(key)
-                yield b":"
+                yield emit(b":")
                 yield from encode(item[key])
-            yield b"}"
+            yield emit(b"}")
         elif isinstance(item, (list, tuple)):
-            yield b"["
+            yield emit(b"[")
             for index, child in enumerate(item):
                 if index:
-                    yield b","
+                    yield emit(b",")
                 yield from encode(child)
-            yield b"]"
+            yield emit(b"]")
         else:
             raise CanonicalizationError("value cannot be encoded as canonical JSON")
 
@@ -210,7 +240,10 @@ def _candidate_v3_interaction_entries_size(entries: list[dict[str, Any]]) -> int
     """Measure a canonical transcript without retaining its serialized bytes."""
     total_bytes = 0
     try:
-        for fragment in _iter_canonical_json_bytes(entries):
+        for fragment in _iter_canonical_json_bytes(
+            entries,
+            maximum_bytes=_MAX_ARTIFACT_BYTES,
+        ):
             if len(fragment) > _MAX_ARTIFACT_BYTES - total_bytes:
                 raise MemoryStoreError(
                     "interaction transcript exceeds the configured total size limit"
@@ -232,7 +265,7 @@ def _build_candidate_v3_interaction_manifest(
 ) -> tuple[dict[str, Any], dict[str, bytes]]:
     """Build bounded, distinct-size chunks from a second canonical serialization pass."""
     lengths = _candidate_v3_chunk_lengths(total_bytes)
-    fragments = iter(_iter_canonical_json_bytes(entries))
+    fragments = iter(_iter_canonical_json_bytes(entries, maximum_bytes=total_bytes))
     pending = b""
     pending_offset = 0
     aggregate = hashlib.sha256()

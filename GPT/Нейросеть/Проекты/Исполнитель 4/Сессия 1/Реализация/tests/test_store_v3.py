@@ -209,39 +209,75 @@ def test_v3_high_level_interaction_rejects_single_oversized_string_before_nfc_sc
     assert len(port.snapshots) == 1
 
 
-def test_v3_high_level_interaction_stops_emitting_when_combined_fields_exceed_limit(monkeypatch):
+def test_v3_high_level_interaction_preflights_single_field_before_nfc_scan(monkeypatch):
     from sfra_memory import store as store_module
 
     monkeypatch.setattr(store_module, "_MAX_ARTIFACT_BYTES", 8192)
     monkeypatch.setattr(store_module, "_MAX_INLINE_INTERACTION_BYTES", 4096)
     monkeypatch.setattr(store_module, "_ARTIFACT_CHUNK_BYTES", 4096)
+    normalized_strings = []
+    original_is_normalized = store_module.unicodedata.is_normalized
+
+    def track_normalization(form, value):
+        normalized_strings.append(value)
+        return original_is_normalized(form, value)
+
+    monkeypatch.setattr(store_module.unicodedata, "is_normalized", track_normalization)
 
     port = _candidate_port()
     original_head = port.head
     interaction = sample_interaction(content="")
-    interaction["entries"][0]["content"] = "a" * 6000
+    oversized = "x" * 100_000
+    interaction["entries"][0]["content"] = oversized
+
+    with pytest.raises(
+        MemoryStoreError,
+        match="interaction transcript exceeds the configured total size limit",
+    ):
+        MemoryStore(port).append_interaction_record_v3(
+            interaction,
+            event_id="store-v3-bounded-streaming-oversized-single-field",
+            actor_type="user",
+            actor_id="synthetic-test",
+            created_at=interaction["created_at"],
+        )
+
+    assert not any(value is oversized for value in normalized_strings)
+    assert port.head == original_head
+    assert port.commits == 0
+    assert len(port.snapshots) == 1
+
+
+def test_v3_high_level_interaction_preflights_remaining_bytes_before_nfc_scan(monkeypatch):
+    from sfra_memory import store as store_module
+
+    monkeypatch.setattr(store_module, "_MAX_ARTIFACT_BYTES", 8192)
+    monkeypatch.setattr(store_module, "_MAX_INLINE_INTERACTION_BYTES", 4096)
+    monkeypatch.setattr(store_module, "_ARTIFACT_CHUNK_BYTES", 4096)
+    normalized_strings = []
+    original_is_normalized = store_module.unicodedata.is_normalized
+
+    def track_normalization(form, value):
+        normalized_strings.append(value)
+        return original_is_normalized(form, value)
+
+    monkeypatch.setattr(store_module.unicodedata, "is_normalized", track_normalization)
+
+    port = _candidate_port()
+    original_head = port.head
+    interaction = sample_interaction(content="")
+    first = "a" * 6000
+    second = "b" * 6000
+    interaction["entries"][0]["content"] = first
     second_entry = dict(interaction["entries"][0])
     second_entry["entry_id"] = "turn-2"
-    second_entry["content"] = "b" * 6000
+    second_entry["content"] = second
     interaction["entries"].append(second_entry)
-    full_transcript_size = len(canonical_json_bytes(interaction["entries"]))
-    assert full_transcript_size > store_module._MAX_ARTIFACT_BYTES
 
-    emitted_lengths = []
-    original_encoder = store_module._iter_canonical_json_bytes
-
-    def observe_emitted_fragments(value):
-        for fragment in original_encoder(value):
-            emitted_lengths.append(len(fragment))
-            yield fragment
-
-    monkeypatch.setattr(
-        store_module,
-        "_iter_canonical_json_bytes",
-        observe_emitted_fragments,
-    )
-
-    with pytest.raises(MemoryStoreError, match="interaction transcript exceeds the configured total size limit"):
+    with pytest.raises(
+        MemoryStoreError,
+        match="interaction transcript exceeds the configured total size limit",
+    ):
         MemoryStore(port).append_interaction_record_v3(
             interaction,
             event_id="store-v3-bounded-streaming-combined-oversize",
@@ -250,8 +286,10 @@ def test_v3_high_level_interaction_stops_emitting_when_combined_fields_exceed_li
             created_at=interaction["created_at"],
         )
 
-    emitted_bytes = sum(emitted_lengths)
-    assert 0 < emitted_bytes < full_transcript_size
+    assert any(value is first for value in normalized_strings)
+    # The first transcript entry leaves less room than the second field's
+    # code-point lower bound. Reject it before the full C-level NFC scan.
+    assert not any(value is second for value in normalized_strings)
     assert port.head == original_head
     assert port.commits == 0
     assert len(port.snapshots) == 1
