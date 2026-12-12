@@ -1316,7 +1316,10 @@ def test_v3_payload_preparation_allows_exact_indexed_flat_chunk_reuse():
     # This unit isolates immutable flat-path reuse. Schema semantics are
     # exercised by append_record_v3 integration tests; pass an explicit
     # validator because chunked transcript preparation now requires one.
-    record_schema_validator = Draft202012Validator({"type": "object"})
+    record_schema_validator = Draft202012Validator({
+        "type": "object",
+        "properties": {"entries": {"type": "array", "items": {"type": "object"}}},
+    })
     prepared = _prepare_payload(
         SimpleNamespace(port=ExactReadPort()),
         HEAD_1,
