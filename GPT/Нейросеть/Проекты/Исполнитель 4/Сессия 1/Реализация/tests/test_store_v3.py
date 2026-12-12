@@ -3310,6 +3310,233 @@ def test_v3_full_candidate_snapshot_reconciles_all_four_catalogue_families() -> 
 
 
 @pytest.mark.parametrize("assignment_target_type", ["entity", "relation"])
+
+@pytest.mark.parametrize("assignment_target_type", ["entity", "relation"])
+def test_v3_facet_assignment_idempotent_replay_rejects_target_absent_from_valid_registry(
+    assignment_target_type: str,
+) -> None:
+    from sfra_memory.catalogue_index import PersistentBPlusTree
+    from sfra_memory.event_ledger_v3_store import _catalogue_index
+
+    port = _candidate_port()
+    taxonomy_sha = _seed_v3_assignment_environment(port)
+    _install_candidate_knowledge_schema(port)
+
+    # Make the existing controlled facet legal for both typed Knowledge targets.
+    seed_head = port.head
+    taxonomy_path = "memory/v1/taxonomy/core-v1.json"
+    catalogue_path = "memory/v1/catalogue/current.json"
+    assignment_schema_path = "memory/v1/schemas/facet-assignment.schema.json"
+    taxonomy = json.loads(port.read_file(seed_head, taxonomy_path))
+    facet = next(item for item in taxonomy["facets"] if item.get("facet_id") == "artifact.kind")
+    facet["applies_to"] = ["artifact", "entity", "relation"]
+    taxonomy_bytes = canonical_json_bytes(taxonomy)
+    taxonomy_sha = content_digest(taxonomy_bytes)
+
+    catalogue = json.loads(port.read_file(seed_head, catalogue_path))
+    catalogue["taxonomy"]["sha256"] = taxonomy_sha
+    assignment_schema = json.loads(port.read_file(seed_head, assignment_schema_path))
+    assignment_schema["properties"]["target"]["properties"]["target_type"] = {
+        "enum": ["artifact", "entity", "relation"]
+    }
+    environment_commit = port.commit_files(
+        {
+            taxonomy_path: taxonomy_bytes,
+            catalogue_path: canonical_json_bytes(catalogue),
+            assignment_schema_path: canonical_json_bytes(assignment_schema),
+        },
+        expected_head=seed_head,
+        message="synthetic typed-target membership replay environment",
+        branch=BRANCH,
+    )
+
+    store = MemoryStore(port)
+
+    def append_knowledge(record, event_id):
+        return store.append_record_v3(
+            record,
+            record_kind="knowledge_record",
+            event_id=event_id,
+            actor_type="system",
+            actor_id="synthetic-target-membership-test",
+            created_at=record["created_at"],
+            target_type=record["record_kind"],
+        )
+
+    entity_a = _candidate_entity_record(
+        "sfra",
+        "person",
+        f"fixture/person/v3-replay-target-a-{assignment_target_type}",
+        "Synthetic replay target Entity",
+    )
+    entity_b = _candidate_entity_record(
+        "sfra",
+        "person",
+        f"fixture/person/v3-replay-target-b-{assignment_target_type}",
+        "Synthetic retained Registry Entity",
+    )
+    first = append_knowledge(
+        entity_a,
+        f"v3-replay-target-{assignment_target_type}-entity-a",
+    )
+    second = append_knowledge(
+        entity_b,
+        f"v3-replay-target-{assignment_target_type}-entity-b",
+    )
+
+    if assignment_target_type == "entity":
+        target_record = entity_a
+        target_id = entity_a["body"]["entity"]["entity_id"]
+        target_result = first
+        retained_results = [second]
+    else:
+        relation = _candidate_relation_record(
+            "supports",
+            entity_a["body"]["entity"]["entity_id"],
+            entity_b["body"]["entity"]["entity_id"],
+            {"scope": "synthetic-replay-target-membership"},
+        )
+        relation["created_at"] = "2026-12-12T20:10:00Z"
+        relation["record_id"] = logical_record_id(relation, "record_id")
+        relation_result = append_knowledge(
+            relation,
+            "v3-replay-target-relation",
+        )
+        target_record = relation
+        target_id = relation["body"]["relation"]["relation_id"]
+        target_result = relation_result
+        retained_results = [first, second]
+
+    assignment = _v3_assignment_with_taxonomy(
+        taxonomy_sha,
+        created_at="2026-12-12T20:11:00Z",
+    )
+    assignment["target"].update({
+        "target_type": assignment_target_type,
+        "target_id": target_id,
+        "content_hash": content_digest(canonical_json_bytes(target_record)),
+    })
+    assignment["assignment_id"] = logical_record_id(assignment, "assignment_id")
+    assignment_event_id = f"v3-replay-target-absent-{assignment_target_type}"
+    assignment_args = _v3_assignment_args(
+        assignment,
+        assignment_event_id,
+        actor_type="assistant",
+        actor_id="synthetic-model",
+    )
+    appended = store.append_record_v3(**assignment_args)
+    assert appended.idempotent_replay is False
+    assert port.read_file(appended.commit_sha, appended.object_path) == canonical_json_bytes(
+        assignment
+    )
+
+    # Build a new, internally valid Knowledge Registry index that omits only
+    # the typed target. Keep the target's immutable object/EventRecord/payload
+    # bytes in place: the failure below must be the typed Registry membership
+    # guard, not a missing/corrupt-object or EventLedger digest failure.
+    current_catalogue = json.loads(port.read_file(appended.commit_sha, catalogue_path))
+    original_pair, original_pointer, _old_root_path, _old_root_bytes = _catalogue_index(
+        store,
+        appended.commit_sha,
+        current_catalogue,
+        "knowledge_records",
+    )
+    target_digest = target_result.object_sha256
+    current_digests = [
+        digest
+        for _sequence, digest in original_pair.ordered.iter_items()
+    ]
+    assert target_digest in current_digests
+    remaining_digests = [
+        digest for digest in current_digests if digest != target_digest
+    ]
+    assert len(remaining_digests) == len(current_digests) - 1
+    assert remaining_digests
+
+    ordered = PersistentBPlusTree.bulk_load(
+        "ordered",
+        ((sequence, digest) for sequence, digest in enumerate(remaining_digests)),
+        leaf_capacity=original_pair.ordered.leaf_capacity,
+        fanout=original_pair.ordered.fanout,
+    )
+    membership = PersistentBPlusTree.bulk_load(
+        "membership",
+        ((digest, digest) for digest in sorted(remaining_digests)),
+        leaf_capacity=original_pair.membership.leaf_capacity,
+        fanout=original_pair.membership.fanout,
+    )
+    replacement_pair = CatalogueIndexPair(ordered, membership)
+    replacement_root_bytes = replacement_pair.root_descriptor()
+    replacement_root_sha = content_digest(replacement_root_bytes)
+    replacement_root_path = (
+        "memory/v1/catalogue/index-roots/knowledge_records/sha256/"
+        f"{replacement_root_sha.split(':', 1)[1]}.json"
+    )
+    current_catalogue["catalogue_indexes"]["knowledge_records"] = {
+        "count": len(remaining_digests),
+        "path": replacement_root_path,
+        "sha256": replacement_root_sha,
+    }
+    descendant_updates = dict(replacement_pair.created_node_paths)
+    descendant_updates[replacement_root_path] = replacement_root_bytes
+    descendant_updates[catalogue_path] = canonical_json_bytes(current_catalogue)
+    target_object_bytes = port.read_file(appended.commit_sha, target_result.object_path)
+    assert target_object_bytes == canonical_json_bytes(target_record)
+
+    descendant = port.commit_files(
+        descendant_updates,
+        expected_head=appended.commit_sha,
+        message=f"synthetic descendant omitting indexed {assignment_target_type} target",
+        branch=BRANCH,
+    )
+    assert descendant != appended.commit_sha
+    assert port.read_file(appended.commit_sha, target_result.object_path) == target_object_bytes
+    assert port.read_file(descendant, target_result.object_path) == target_object_bytes
+    assert port.read_file(
+        descendant,
+        event_payload_object_path(target_result.object_sha256),
+    ) == target_object_bytes
+    assert port.read_file(
+        descendant,
+        event_payload_object_path(appended.object_sha256),
+    ) == canonical_json_bytes(assignment)
+
+    descendant_catalogue = json.loads(port.read_file(descendant, catalogue_path))
+    descendant_pair, descendant_pointer, _root_path, _root_bytes = _catalogue_index(
+        store,
+        descendant,
+        descendant_catalogue,
+        "knowledge_records",
+    )
+    assert descendant_pointer["count"] == len(remaining_digests)
+    assert descendant_pair.validate() == len(remaining_digests)
+
+    # Prove the current indexed Entity/Relation Registry is otherwise valid.
+    # This call omits expected_target, so it checks every remaining object,
+    # revision and relation endpoint without asserting the deliberately omitted ID.
+    store._validate_candidate_entity_registry_append(
+        descendant,
+        descendant_pair,
+        descendant_pointer["count"],
+        None,
+        lambda exact_head, object_path: port.read_file(exact_head, object_path),
+    )
+
+    before_commits = port.commits
+    before_snapshots = len(port.snapshots)
+    expected_error = (
+        f"candidate facet assignment {assignment_target_type} target is missing "
+        "from the exact knowledge registry"
+    )
+    with pytest.raises(MemorySchemaError, match=expected_error):
+        store.append_record_v3(**assignment_args)
+
+    assert port.head == descendant
+    assert port.commits == before_commits
+    assert len(port.snapshots) == before_snapshots
+    assert environment_commit != seed_head
+    assert appended.sequence == target_result.sequence + 1
+
 def test_v3_facet_assignment_idempotent_replay_rejects_corrupt_current_knowledge_target(assignment_target_type: str) -> None:
     port = _candidate_port()
     taxonomy_sha = _seed_v3_assignment_environment(port)
