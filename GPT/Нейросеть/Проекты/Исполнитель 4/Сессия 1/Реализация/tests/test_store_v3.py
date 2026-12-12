@@ -2379,3 +2379,136 @@ def test_v3_store_appends_knowledge_entities_and_relations_with_exact_registry_v
     assert port.head == before_head
     assert port.commits == before_commits
     assert len(port.snapshots) == 5
+
+
+def test_v3_entity_revision_fast_forward_race_rejects_stale_competing_successor() -> None:
+    from sfra_memory.event_ledger import audit_event_ledger_stream
+    from sfra_memory.reader import MemoryReader
+
+    port = _candidate_port()
+    _install_candidate_knowledge_schema(port)
+
+    base_entity = _candidate_entity_record(
+        "sfra",
+        "person",
+        "fixture/person/v3-knowledge-race",
+        "Synthetic race base",
+    )
+    base = MemoryStore(port).append_record_v3(
+        base_entity,
+        record_kind="knowledge_record",
+        event_id="store-v3-knowledge-race-base",
+        actor_type="system",
+        actor_id="synthetic-v3-test",
+        created_at=base_entity["created_at"],
+        target_type="entity",
+    )
+
+    winner = _candidate_entity_record(
+        "sfra",
+        "person",
+        "fixture/person/v3-knowledge-race",
+        "Synthetic winning revision",
+        supersedes=base.logical_id,
+    )
+    winner["created_at"] = "2026-12-09T12:01:00Z"
+    winner["record_id"] = logical_record_id(winner, "record_id")
+
+    loser = _candidate_entity_record(
+        "sfra",
+        "person",
+        "fixture/person/v3-knowledge-race",
+        "Synthetic stale competing revision",
+        supersedes=base.logical_id,
+    )
+    loser["created_at"] = "2026-12-09T12:02:00Z"
+    loser["record_id"] = logical_record_id(loser, "record_id")
+
+    original_commit_files = port.commit_files
+    race = {"pending": True, "winner_result": None, "commit_attempts": 0}
+
+    def competing_commit_files(updates, *, expected_head, message, branch=BRANCH):
+        race["commit_attempts"] += 1
+        if race["pending"]:
+            race["pending"] = False
+            # The competing writer advances the exact head after the outer
+            # writer has validated its predecessor but before its commit.
+            race["winner_result"] = MemoryStore(port).append_record_v3(
+                winner,
+                record_kind="knowledge_record",
+                event_id="store-v3-knowledge-race-winner",
+                actor_type="system",
+                actor_id="synthetic-v3-test",
+                created_at=winner["created_at"],
+                target_type="entity",
+            )
+        return original_commit_files(
+            updates,
+            expected_head=expected_head,
+            message=message,
+            branch=branch,
+        )
+
+    port.commit_files = competing_commit_files
+    with pytest.raises(
+        MemorySchemaError,
+        match="candidate entity identity or relation link failed validation",
+    ):
+        MemoryStore(port).append_record_v3(
+            loser,
+            record_kind="knowledge_record",
+            event_id="store-v3-knowledge-race-loser",
+            actor_type="system",
+            actor_id="synthetic-v3-test",
+            created_at=loser["created_at"],
+            target_type="entity",
+        )
+
+    winner_result = race["winner_result"]
+    assert winner_result is not None
+    assert winner_result.sequence == 2
+    assert race["commit_attempts"] == 2  # stale outer attempt plus nested winner
+    assert port.head == winner_result.commit_sha
+    assert port.commits == 2
+    assert len(port.snapshots) == 3
+
+    snapshot = port.snapshots[port.head]
+    event_head = json.loads(snapshot[EVENT_LEDGER_HEAD_PATH])
+    assert event_head["event_count"] == 2
+    catalogue = json.loads(snapshot["memory/v1/catalogue/current.json"])
+    assert catalogue["catalogue_indexes"]["knowledge_records"]["count"] == 2
+
+    page = MemoryReader(port).read_catalogue_page(
+        "knowledge_records",
+        limit=10,
+        commit_sha=port.head,
+    )
+    assert page["items"] == [base.object_sha256, winner_result.object_sha256]
+    winner_payload = MemoryReader(port)._load_v2_catalogue_object(
+        port.head,
+        winner_result.object_sha256,
+        label="winning synthetic knowledge revision",
+    )
+    assert winner_payload["body"]["entity"]["preferred_label"] == "Synthetic winning revision"
+    assert loser["record_id"] not in {
+        item for item in page["items"]
+    }
+
+    audited = audit_event_ledger_stream(
+        port,
+        port.head,
+        page_size=1,
+        scan_orphan_event_records=True,
+        scan_orphan_facet_assignment_references=True,
+        scan_catalogue_objects=True,
+    )
+    assert audited.complete is True
+    assert audited.event_count == audited.verified_event_count == 2
+    assert audited.orphan_event_record_count == 0
+    assert audited.orphan_facet_assignment_reference_count == 0
+    assert dict(audited.catalogue_object_family_counts or ()) == {
+        "knowledge_records": 2,
+        "interaction_records": 0,
+        "facet_assignments": 0,
+        "computation_artifacts": 0,
+    }
