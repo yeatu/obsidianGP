@@ -3194,6 +3194,84 @@ def test_v3_taxonomy_event_replay_respects_public_auditor_work_page_bound(monkey
 
 
 
+def test_v3_taxonomy_idempotent_replay_rejects_corrupt_historical_inventory() -> None:
+    port = _candidate_port()
+    initial_taxonomy_sha = _seed_v3_assignment_environment(port)
+    store = MemoryStore(port)
+
+    proposal_time = "2026-12-12T19:25:00Z"
+    initial_path = "memory/v1/taxonomy/core-v1.json"
+    initial_bytes = port.read_file(port.head, initial_path)
+    assert initial_bytes is not None
+    proposal = json.loads(initial_bytes)
+    proposal.update({
+        "version": 2,
+        "status": "review",
+        "created_at": proposal_time,
+        "parent_taxonomy": {
+            "taxonomy_id": "sfra.core",
+            "version": 1,
+            "sha256": initial_taxonomy_sha,
+        },
+        "description": "Synthetic proposal for idempotent historical replay validation.",
+        "review": None,
+    })
+    event_id = "store-v3-taxonomy-idempotent-history-replay"
+    proposed = store.propose_taxonomy_v3(
+        proposal,
+        event_id=event_id,
+        actor_type="user",
+        actor_id="synthetic-reviewer",
+        created_at=proposal_time,
+    )
+    assert port.read_file(proposed.commit_sha, proposed.object_path) == canonical_json_bytes(proposal)
+
+    # Replace the canonical initial v1 path with a different canonical-looking
+    # content-addressed path in a new immutable descendant. Preserve the number
+    # of physical taxonomy files and keep this proposal's own snapshot/payload
+    # and EventRecord untouched.
+    replacement_bytes = canonical_json_bytes({
+        "format": "sfra.synthetic-unreferenced-taxonomy.v1",
+        "note": "same-count replacement for initial taxonomy inventory",
+    })
+    replacement_digest = content_digest(replacement_bytes)
+    replacement_path = (
+        "memory/v1/taxonomy/sfra.core-v1-draft-"
+        f"{replacement_digest.split(':', 1)[1]}.json"
+    )
+    corrupted_commit = port.commit_files(
+        {replacement_path: replacement_bytes},
+        expected_head=proposed.commit_sha,
+        message="synthetic descendant with same-count initial taxonomy path substitution",
+        branch=BRANCH,
+        remove_paths=(initial_path,),
+    )
+    assert corrupted_commit != proposed.commit_sha
+    assert port.read_file(proposed.commit_sha, initial_path) == initial_bytes
+    assert port.read_file(corrupted_commit, initial_path) is None
+    assert port.read_file(corrupted_commit, replacement_path) == replacement_bytes
+    assert port.read_file(corrupted_commit, proposed.object_path) == canonical_json_bytes(proposal)
+    assert len(tuple(port.iter_paths(corrupted_commit, "memory/v1/taxonomy/"))) == 2
+
+    before_commits = port.commits
+    before_snapshots = len(port.snapshots)
+    with pytest.raises(
+        MemoryStoreError,
+        match="candidate taxonomy history is missing its canonical initial core-v1 snapshot",
+    ):
+        store.propose_taxonomy_v3(
+            proposal,
+            event_id=event_id,
+            actor_type="user",
+            actor_id="synthetic-reviewer",
+            created_at=proposal_time,
+        )
+
+    assert port.head == corrupted_commit
+    assert port.commits == before_commits
+    assert len(port.snapshots) == before_snapshots
+
+
 def test_v3_taxonomy_proposal_rejects_catalogue_pointer_not_matching_event_replay() -> None:
     port = _candidate_port()
     _seed_v3_assignment_environment(port)
