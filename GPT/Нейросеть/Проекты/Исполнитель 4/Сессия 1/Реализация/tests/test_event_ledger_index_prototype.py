@@ -3911,9 +3911,10 @@ def test_streaming_audit_uses_exact_commit_blob_entries_for_chunk_inventory() ->
             self.exact_read_calls.append((commit_sha, path, tree_get_budget))
             if request_budget is not None:
                 self.api_read_budgets.append(request_budget)
-            tree_get_budget.consume()
             if request_budget is not None:
                 request_budget.consume()
+                request_budget.consume()
+            tree_get_budget.consume()
             return self.read_file(commit_sha, path)
 
         def iter_file_entries(
@@ -3923,6 +3924,7 @@ def test_streaming_audit_uses_exact_commit_blob_entries_for_chunk_inventory() ->
             self.blob_entry_tree_budgets.append((prefix, tree_get_budget))
             if request_budget is not None:
                 self.api_walk_budgets.append(request_budget)
+                request_budget.consume()
             if prefix.startswith(("memory/v1/interactions/chunks/", "memory/v1/artifacts/chunks/")):
                 walk_budget = tree_get_budget.child(
                     MAX_PAYLOAD_CHUNK_NAMESPACE_TREE_GETS,
@@ -4102,15 +4104,18 @@ def test_v2_payload_replay_and_physical_walk_share_one_namespace_tree_budget(
             self, commit_sha, path, *, tree_get_budget, request_budget=None
         ):
             self.exact_budget_reads.append((commit_sha, path, tree_get_budget))
-            tree_get_budget.consume()
             if request_budget is not None:
                 request_budget.consume()
+                request_budget.consume()
+            tree_get_budget.consume()
             return self.read_file(commit_sha, path)
 
         def iter_file_entries(
             self, commit_sha, prefix, *, tree_get_budget, request_budget=None
         ):
             self.walk_parent_budgets.append((prefix, tree_get_budget))
+            if request_budget is not None:
+                request_budget.consume()
             if prefix.startswith((
                 "memory/v1/interactions/chunks/",
                 "memory/v1/artifacts/chunks/",
@@ -4903,6 +4908,7 @@ def test_assignment_reference_inventory_uses_budgeted_blob_entries_without_path_
         if request_budget is not None:
             api_budgets.append(request_budget)
             request_budget.consume()
+            request_budget.consume()
         return original_budgeted_read(
             commit_sha,
             path,
@@ -4923,6 +4929,7 @@ def test_assignment_reference_inventory_uses_budgeted_blob_entries_without_path_
         walked_budgets.append(tree_get_budget)
         if request_budget is not None:
             api_budgets.append(request_budget)
+            request_budget.consume()
         # Model the iterator's non-recursive tree walk with the exact shared
         # invocation budget supplied by the Auditor.
         tree_get_budget.consume()
@@ -5191,6 +5198,7 @@ def test_network_terminal_path_inventories_share_invocation_tree_budget() -> Non
         if request_budget is not None:
             api_budgets.append(request_budget)
             request_budget.consume()
+            request_budget.consume()
         tree_get_budget.consume()
         return original_read_file(commit_sha, path)
 
@@ -5205,6 +5213,7 @@ def test_network_terminal_path_inventories_share_invocation_tree_budget() -> Non
         walk_budgets.append((prefix, tree_get_budget))
         if request_budget is not None:
             api_budgets.append(request_budget)
+            request_budget.consume()
         # Model one non-recursive tree response for this directory walk.
         tree_get_budget.consume()
         for entry_path in sorted(snapshot):
@@ -6567,6 +6576,7 @@ def test_network_event_ledger_exact_reads_and_all_index_roots_share_invocation_t
         if request_budget is not None:
             api_budgets.append(request_budget)
             request_budget.consume()
+            request_budget.consume()
         tree_get_budget.consume()
         return original_read_file(commit_sha, path)
 
@@ -6586,6 +6596,7 @@ def test_network_event_ledger_exact_reads_and_all_index_roots_share_invocation_t
         assert commit_sha == exact_commit
         if request_budget is not None:
             api_budgets.append(request_budget)
+            request_budget.consume()
         walk_budgets.append((prefix, tree_get_budget))
         tree_get_budget.consume()
         for path in sorted(snapshot):
