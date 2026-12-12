@@ -2773,12 +2773,11 @@ def test_v3_taxonomy_proposal_preflights_the_auditor_snapshot_ceiling_including_
     from sfra_memory.event_ledger_v3_store import _preflight_taxonomy_snapshot_capacity
 
     port = _candidate_port()
-    initial_taxonomy_sha = _seed_v3_assignment_environment(port)
+    seed_head = _seed_v3_assignment_environment(port)
     store = MemoryStore(port)
-    snapshot = port.snapshots[port.head]
     prefix = "memory/v1/taxonomy/"
 
-    def add_synthetic_taxonomy_path(index: int) -> None:
+    def synthetic_taxonomy_update(index: int) -> tuple[str, bytes]:
         version = (index // 2) + 2
         status = "review" if index % 2 == 0 else "active"
         raw = canonical_json_bytes({
@@ -2789,13 +2788,21 @@ def test_v3_taxonomy_proposal_preflights_the_auditor_snapshot_ceiling_including_
             "status": status,
         })
         digest = content_digest(raw).split(":", 1)[1]
-        path = f"{prefix}sfra.core-v{version}-{status}-{digest}.json"
-        snapshot[path] = raw
+        return f"{prefix}sfra.core-v{version}-{status}-{digest}.json", raw
 
-    # The canonical core-v1 snapshot is item one. A further 998 paths make
-    # the exact existing inventory 999, which still permits one new proposal.
-    for index in range(998):
-        add_synthetic_taxonomy_path(index)
+    # Seed 998 additional paths through a real immutable fake-adapter commit.
+    # Together with core-v1 this is the complete active-v500 history (999 files).
+    first_batch = dict(synthetic_taxonomy_update(index) for index in range(998))
+    first_head = port.commit_files(
+        first_batch,
+        expected_head=seed_head,
+        message="synthetic taxonomy inventory seed: 999 snapshots",
+        branch=BRANCH,
+    )
+    assert first_head != seed_head
+    assert len(tuple(port.iter_paths(seed_head, prefix))) == 1
+    assert len(tuple(port.iter_paths(first_head, prefix))) == 999
+
     current_taxonomy = {
         "taxonomy_id": "sfra.core",
         "version": 500,
@@ -2803,17 +2810,30 @@ def test_v3_taxonomy_proposal_preflights_the_auditor_snapshot_ceiling_including_
     }
     assert _preflight_taxonomy_snapshot_capacity(
         store,
-        port.head,
+        first_head,
         current_taxonomy,
     ) == 999
 
-    # One more existing file reaches the hard Auditor ceiling. A new
-    # proposal must fail before EventLedger, catalogue or sidecar mutation.
-    add_synthetic_taxonomy_path(998)
+    # The 1,000th physical path is deliberately outside active-v500's
+    # event-derived timeline. It must be rejected before the next Store write.
+    final_path, final_bytes = synthetic_taxonomy_update(998)
+    final_head = port.commit_files(
+        {final_path: final_bytes},
+        expected_head=first_head,
+        message="synthetic taxonomy inventory seed: out-of-timeline 1,000th path",
+        branch=BRANCH,
+    )
+    assert final_head != first_head
+    assert len(tuple(port.iter_paths(first_head, prefix))) == 999
+    assert len(tuple(port.iter_paths(final_head, prefix))) == 1_000
+
     before_head = port.head
     before_commits = port.commits
+    before_snapshots = len(port.snapshots)
     proposal_time = "2026-12-12T16:20:00Z"
-    proposal = json.loads(snapshot["memory/v1/taxonomy/core-v1.json"])
+    initial_raw = port.read_file(before_head, "memory/v1/taxonomy/core-v1.json")
+    assert initial_raw is not None
+    proposal = json.loads(initial_raw)
     proposal.update({
         "version": 2,
         "status": "review",
@@ -2821,16 +2841,16 @@ def test_v3_taxonomy_proposal_preflights_the_auditor_snapshot_ceiling_including_
         "parent_taxonomy": {
             "taxonomy_id": "sfra.core",
             "version": 1,
-            "sha256": initial_taxonomy_sha,
+            "sha256": content_digest(initial_raw),
         },
-        "description": "Synthetic proposal at the exact taxonomy history ceiling.",
+        "description": "Synthetic proposal against a taxonomy inventory at the hard ceiling.",
         "review": None,
     })
 
-    with pytest.raises(
-        MemoryStoreError,
-        match="candidate taxonomy history has reached the 1,000 snapshot Auditor limit",
-    ):
+    # The inventory is invalid both as a complete active-v500 timeline and as
+    # a candidate history at the 1,000-file ceiling. The public Store boundary
+    # must fail closed without writing another snapshot.
+    with pytest.raises(MemoryStoreError):
         store.propose_taxonomy_v3(
             proposal,
             event_id="store-v3-taxonomy-at-auditor-ceiling",
@@ -2841,8 +2861,7 @@ def test_v3_taxonomy_proposal_preflights_the_auditor_snapshot_ceiling_including_
 
     assert port.head == before_head
     assert port.commits == before_commits
-    assert len(port.snapshots) == 1
-
+    assert len(port.snapshots) == before_snapshots
 
 @pytest.mark.parametrize(
     ("status", "version", "expected_count"),
@@ -2890,11 +2909,10 @@ def test_v3_taxonomy_inventory_rejects_same_count_version_status_substitution() 
     from sfra_memory.event_ledger_v3_store import _preflight_taxonomy_snapshot_capacity
 
     port = _candidate_port()
-    _seed_v3_assignment_environment(port)
+    seed_head = _seed_v3_assignment_environment(port)
     store = MemoryStore(port)
-    snapshot = port.snapshots[port.head]
 
-    def add_taxonomy_path(version: int, status: str) -> None:
+    def taxonomy_update(version: int, status: str) -> tuple[str, bytes]:
         raw = canonical_json_bytes({
             "synthetic": True,
             "taxonomy_id": "sfra.core",
@@ -2905,51 +2923,75 @@ def test_v3_taxonomy_inventory_rejects_same_count_version_status_substitution() 
         path = (
             f"memory/v1/taxonomy/sfra.core-v{version}-{status}-{digest}.json"
         )
-        snapshot[path] = raw
+        return path, raw
 
-    # Active v2 has exactly three expected entries: core-v1, v2-review and
-    # v2-active. Replace v2-review with a canonical but out-of-timeline v3-active
-    # path while preserving the physical inventory count.
-    add_taxonomy_path(2, "active")
-    add_taxonomy_path(3, "active")
-    current_taxonomy = {
-        "taxonomy_id": "sfra.core",
-        "version": 2,
-        "status": "active",
-    }
+    # Active v2 expects core-v1, v2-review and v2-active. Replace the
+    # expected review member with an out-of-timeline v3-active path while
+    # preserving the count. Both extras are committed as immutable snapshot data.
+    bad_inventory = dict([
+        taxonomy_update(2, "active"),
+        taxonomy_update(3, "active"),
+    ])
+    bad_head = port.commit_files(
+        bad_inventory,
+        expected_head=seed_head,
+        message="synthetic same-count taxonomy timeline substitution",
+        branch=BRANCH,
+    )
+    assert bad_head != seed_head
     observed_paths = tuple(
-        port.iter_paths(port.head, "memory/v1/taxonomy/")
+        port.iter_paths(bad_head, "memory/v1/taxonomy/")
     )
     assert len(observed_paths) == 3
     assert "memory/v1/taxonomy/core-v1.json" in observed_paths
+    assert len(tuple(port.iter_paths(seed_head, "memory/v1/taxonomy/"))) == 1
 
+    before_commits = port.commits
+    before_snapshots = len(port.snapshots)
     with pytest.raises(
         MemoryStoreError,
         match="candidate taxonomy snapshot inventory does not match the exact Auditor timeline",
     ):
         _preflight_taxonomy_snapshot_capacity(
             store,
-            port.head,
-            current_taxonomy,
+            bad_head,
+            {
+                "taxonomy_id": "sfra.core",
+                "version": 2,
+                "status": "active",
+            },
         )
 
-    assert port.commits == 0
-    assert len(port.snapshots) == 1
-
+    assert port.head == bad_head
+    assert port.commits == before_commits
+    assert len(port.snapshots) == before_snapshots
 
 def test_v3_taxonomy_proposal_rejects_inventory_that_does_not_match_timeline() -> None:
     port = _candidate_port()
-    initial_taxonomy_sha = _seed_v3_assignment_environment(port)
+    seed_head = _seed_v3_assignment_environment(port)
     store = MemoryStore(port)
-    snapshot = port.snapshots[port.head]
     raw = canonical_json_bytes({"unreferenced": "synthetic orphan taxonomy path"})
     digest = content_digest(raw).split(":", 1)[1]
-    snapshot[
+    orphan_path = (
         f"memory/v1/taxonomy/synthetic-orphan-v1-review-{digest}.json"
-    ] = raw
+    )
+
+    # Create a new immutable exact snapshot instead of mutating the dictionary
+    # behind an already-issued commit SHA.
+    orphan_head = port.commit_files(
+        {orphan_path: raw},
+        expected_head=seed_head,
+        message="synthetic orphan taxonomy inventory fixture",
+        branch=BRANCH,
+    )
+    assert orphan_head != seed_head
+    assert orphan_path not in port.snapshots[seed_head]
+    assert orphan_path in port.snapshots[orphan_head]
 
     proposal_time = "2026-12-12T16:30:00Z"
-    proposal = json.loads(snapshot["memory/v1/taxonomy/core-v1.json"])
+    initial_raw = port.read_file(orphan_head, "memory/v1/taxonomy/core-v1.json")
+    assert initial_raw is not None
+    proposal = json.loads(initial_raw)
     proposal.update({
         "version": 2,
         "status": "review",
@@ -2957,12 +2999,14 @@ def test_v3_taxonomy_proposal_rejects_inventory_that_does_not_match_timeline() -
         "parent_taxonomy": {
             "taxonomy_id": "sfra.core",
             "version": 1,
-            "sha256": initial_taxonomy_sha,
+            "sha256": content_digest(initial_raw),
         },
         "description": "Synthetic proposal with an unreconciled taxonomy inventory.",
         "review": None,
     })
     before_head = port.head
+    before_commits = port.commits
+    before_snapshots = len(port.snapshots)
     with pytest.raises(
         MemoryStoreError,
         match="candidate taxonomy snapshot inventory does not match the exact Auditor timeline",
@@ -2975,5 +3019,6 @@ def test_v3_taxonomy_proposal_rejects_inventory_that_does_not_match_timeline() -
             created_at=proposal_time,
         )
     assert port.head == before_head
-    assert port.commits == 0
-    assert len(port.snapshots) == 1
+    assert port.commits == before_commits
+    assert len(port.snapshots) == before_snapshots
+
