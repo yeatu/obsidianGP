@@ -113,6 +113,18 @@ def has_literal_task_marker(raw_text: str, markers: Sequence[str]) -> bool:
                 html_code_tag = None
             continue
 
+        # A multiline HTML comment is opaque to Markdown. Consume it before
+        # looking for fences, otherwise a fence-like example inside the comment
+        # can leave the matcher stuck in code mode after the comment closes.
+        if html_comment:
+            comment_end = line.find("-->")
+            if comment_end < 0:
+                continue
+            html_comment = False
+            # This source line began inside a comment, so text after the close
+            # is not a standalone Markdown task-marker line.
+            continue
+
         fence_match = re.match(r"^ {0,3}(\x60{3,}|~{3,})", line)
         if fence_char is not None:
             if fence_match:
@@ -129,27 +141,26 @@ def has_literal_task_marker(raw_text: str, markers: Sequence[str]) -> bool:
             continue
 
         # HTML comments can contain examples that look exactly like task lines.
-        # Strip comments while preserving visible text on either side, including
-        # comments that span multiple source lines.
+        # Strip comments while preserving visible text on either side.
         visible_parts: list[str] = []
         cursor = 0
-        if html_comment:
-            comment_end = line.find("-->")
-            if comment_end < 0:
-                continue
-            cursor = comment_end + 3
-            html_comment = False
+        comment_hides_line = False
         while cursor < len(line):
             comment_start = line.find("<!--", cursor)
             if comment_start < 0:
                 visible_parts.append(line[cursor:])
                 break
-            visible_parts.append(line[cursor:comment_start])
+            prefix = line[cursor:comment_start]
+            visible_parts.append(prefix)
+            if not "".join(visible_parts).strip():
+                comment_hides_line = True
             comment_end = line.find("-->", comment_start + 4)
             if comment_end < 0:
                 html_comment = True
                 break
             cursor = comment_end + 3
+        if comment_hides_line:
+            continue
         line = "".join(visible_parts)
 
         # Raw HTML code/quote containers are not active Markdown task lists.
