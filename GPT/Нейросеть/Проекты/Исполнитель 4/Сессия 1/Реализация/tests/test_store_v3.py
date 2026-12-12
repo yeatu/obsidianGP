@@ -2673,6 +2673,80 @@ def test_v3_entity_revision_fast_forward_race_rejects_stale_competing_successor(
     }
 
 
+def test_v3_store_rejects_entity_facet_assignment_target_missing_from_exact_registry() -> None:
+    port = _candidate_port()
+    taxonomy_sha = _seed_v3_assignment_environment(port)
+    _install_candidate_knowledge_schema(port)
+    snapshot = port.snapshots[port.head]
+
+    taxonomy_path = "memory/v1/taxonomy/core-v1.json"
+    taxonomy = json.loads(snapshot[taxonomy_path])
+    facet = next(item for item in taxonomy["facets"] if item.get("facet_id") == "artifact.kind")
+    facet["applies_to"] = sorted(set(facet["applies_to"]) | {"entity"})
+    taxonomy_bytes = canonical_json_bytes(taxonomy)
+    taxonomy_sha = content_digest(taxonomy_bytes)
+    snapshot[taxonomy_path] = taxonomy_bytes
+    catalogue_path = "memory/v1/catalogue/current.json"
+    catalogue = json.loads(snapshot[catalogue_path])
+    catalogue["taxonomy"]["sha256"] = taxonomy_sha
+    snapshot[catalogue_path] = canonical_json_bytes(catalogue)
+
+    assignment_schema_path = "memory/v1/schemas/facet-assignment.schema.json"
+    assignment_schema = json.loads(snapshot[assignment_schema_path])
+    assignment_schema["properties"]["target"]["properties"]["target_type"] = {
+        "enum": ["artifact", "entity"]
+    }
+    snapshot[assignment_schema_path] = canonical_json_bytes(assignment_schema)
+
+    store = MemoryStore(port)
+    entity = _candidate_entity_record(
+        "sfra",
+        "person",
+        "fixture/person/new-assignment-entity-target",
+        "Synthetic existing Registry entity",
+    )
+    appended_entity = store.append_record_v3(
+        entity,
+        record_kind="knowledge_record",
+        event_id="store-v3-new-assignment-entity-existing-record",
+        actor_type="system",
+        actor_id="synthetic-v3-test",
+        created_at=entity["created_at"],
+        target_type="entity",
+    )
+
+    assignment = _v3_assignment_with_taxonomy(
+        taxonomy_sha,
+        created_at="2026-12-09T12:04:00Z",
+    )
+    assignment["target"].update({
+        "target_type": "entity",
+        "target_id": "ent:" + "f" * 64,
+        "content_hash": content_digest(canonical_json_bytes(entity)),
+        "source_commit_sha": "a" * 40,
+    })
+    assignment["assignment_id"] = logical_record_id(assignment, "assignment_id")
+    before_head = port.head
+    before_commits = port.commits
+    before_snapshots = len(port.snapshots)
+
+    with pytest.raises(
+        MemorySchemaError,
+        match="candidate facet assignment entity target is missing from the exact knowledge registry",
+    ):
+        store.append_record_v3(
+            **_v3_assignment_args(
+                assignment,
+                "store-v3-new-assignment-entity-target-missing",
+            )
+        )
+
+    assert port.head == before_head
+    assert port.commits == before_commits
+    assert len(port.snapshots) == before_snapshots
+    assert appended_entity.sequence == 1
+
+
 def test_v3_public_auditor_rejects_orphan_entity_facet_target(monkeypatch) -> None:
     from sfra_memory.event_ledger import (
         EventLedgerStreamAuditError,
