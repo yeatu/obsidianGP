@@ -1454,3 +1454,56 @@ def test_compact_interaction_projector_accepts_empty_and_incrementally_split_arr
     empty.feed(b"[]")
     empty.finish()
     assert empty_observed == []
+
+
+
+def test_candidate_v2_recent_context_selects_global_newest_across_sessions():
+    port = _v2_port(count=4)
+    reader = MemoryReader(port)
+    catalogue = json.loads(port.files[CATALOGUE_PATH])
+    digests = reader._catalogue_family_digests(
+        COMMIT,
+        catalogue,
+        "interaction_records",
+        maximum=1000,
+    )
+
+    # Append/index order and session-name order are both deliberately different
+    # from global recency. The final appended record is old; two earlier records
+    # from other sessions are the globally newest interactions.
+    fixture_changes = (
+        (0, "z-old-session", "2026-12-11T00:00:00Z"),
+        (1, "a-newest-session", "2026-12-14T00:00:00Z"),
+        (2, "b-middle-session", "2026-12-13T00:00:00Z"),
+    )
+    for index, session_id, created_at in fixture_changes:
+        old_digest = digests[index]
+        object_path = (
+            "memory/v1/objects/sha256/"
+            f"{old_digest.split(':', 1)[1]}.json"
+        )
+        record = json.loads(port.files[object_path])
+        record["session_id"] = session_id
+        record["created_at"] = created_at
+        record["interaction_id"] = logical_record_id(record, "interaction_id")
+        _replace_v2_family_object(
+            port,
+            "interaction_records",
+            old_digest,
+            canonical_json_bytes(record),
+        )
+
+    recent = MemoryReader(port).build_recent_context(
+        limit=2,
+        include_transcripts=False,
+        states=None,
+        commit_sha=COMMIT,
+    )
+
+    # The bounded window is global by creation time, not the lexical tail of
+    # session IDs; output remains chronological within that selected window.
+    assert [item["sequence"] for item in recent["sessions"]] == [2, 1]
+    assert [item["session_id"] for item in recent["sessions"]] == [
+        "b-middle-session",
+        "a-newest-session",
+    ]
