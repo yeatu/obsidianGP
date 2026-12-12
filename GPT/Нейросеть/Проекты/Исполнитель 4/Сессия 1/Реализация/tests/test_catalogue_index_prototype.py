@@ -98,9 +98,9 @@ def test_mapping_point_lookup_materializes_only_selected_child_refs(
     assert tree.get("sha256:" + "f" * 64) is None
 
 
-
-
-def test_persisted_point_lookup_does_not_allocate_aggregate_node_refs(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_persisted_point_lookup_does_not_allocate_aggregate_node_refs(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     import sfra_memory.catalogue_index as catalogue_index
 
     values, ordered, _membership, _root, port, _reader = make_pinned_reader(513)
