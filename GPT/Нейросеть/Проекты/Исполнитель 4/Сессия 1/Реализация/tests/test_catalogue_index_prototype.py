@@ -154,6 +154,62 @@ def test_persisted_point_lookup_does_not_allocate_aggregate_node_refs(
     assert {commit for commit, _path in port.calls} == {commit_sha}
 
 
+def test_persisted_bplus_node_reads_forward_shared_api_and_tree_budgets(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from sfra_memory.github_gitdata import (
+        GitHubGetRequestBudget,
+        GitTreeRequestBudget,
+    )
+
+    values, ordered, _membership, _root, port, _reader = make_pinned_reader(513)
+    commit_sha = "a" * 40
+    api_budget = GitHubGetRequestBudget(limit=128)
+    tree_budget = GitTreeRequestBudget(limit=128, parent=api_budget)
+    observed: list[tuple[object, object | None, str]] = []
+
+    def read_budgeted(
+        exact_commit: str,
+        exact_path: str,
+        *,
+        tree_get_budget,
+        request_budget=None,
+    ):
+        observed.append((tree_get_budget, request_budget, exact_path))
+        return port.read_file(exact_commit, exact_path)
+
+    # Model the GitData adapter boundary and capture the exact shared budget
+    # objects passed for every lazy immutable B+ node read.
+    monkeypatch.setattr(
+        port,
+        "read_file_streaming_with_budget",
+        read_budgeted,
+        raising=False,
+    )
+    lazy = PersistentBPlusTree.from_persisted_root(
+        "ordered",
+        ordered.root,
+        leaf_capacity=ordered.leaf_capacity,
+        fanout=ordered.fanout,
+        port=port,
+        commit_sha=commit_sha,
+        node_path_prefix=INDEX_NODE_PATH_PREFIX,
+        node_path_sharded=False,
+        tree_get_budget=tree_budget,
+        request_budget=api_budget,
+    )
+
+    # Discard the constructor's root-envelope load so the point lookup itself
+    # must pass both shared budgets through every selected node descent.
+    lazy.nodes.clear()
+    lazy.refs.clear()
+    observed.clear()
+    assert lazy.get(512) == values[512]
+    assert len(observed) == ordered.height
+    assert observed
+    assert all(tree is tree_budget and api is api_budget for tree, api, _ in observed)
+
+
 def test_membership_and_order_trees_preserve_distinct_semantics() -> None:
     values = [digest_for(i) for i in range(513)]
     ordered, membership, _ = build_catalogue_indexes(values)
