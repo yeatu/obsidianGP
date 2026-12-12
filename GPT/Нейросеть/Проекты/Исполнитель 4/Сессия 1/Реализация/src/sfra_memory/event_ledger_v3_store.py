@@ -1621,6 +1621,14 @@ def _preflight_taxonomy_snapshot_capacity(
             )
         observed_identities.add(identity)
 
+        if (
+            current_taxonomy is not None
+            and current_taxonomy.get("status") != "review"
+            and snapshot_count >= MAX_TAXONOMY_SNAPSHOTS
+        ):
+            raise MemoryStoreError(
+                "candidate taxonomy history has reached the 1,000 snapshot Auditor limit"
+            )
         if snapshot_count > MAX_TAXONOMY_SNAPSHOTS:
             raise MemoryStoreError(
                 "candidate taxonomy history exceeds the 1,000 snapshot Auditor limit"
