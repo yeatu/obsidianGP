@@ -937,6 +937,33 @@ def append_record_v3(
                     },
                 )
 
+            if record_kind == "facet_assignment":
+                assignment_target = supplied.get("target")
+                if (
+                    isinstance(assignment_target, Mapping)
+                    and assignment_target.get("target_type") in {"entity", "relation"}
+                ):
+                    (
+                        knowledge_index_pair,
+                        knowledge_pointer,
+                        _knowledge_root_path,
+                        _knowledge_root_bytes,
+                    ) = _catalogue_index(
+                        store,
+                        head,
+                        catalogue,
+                        "knowledge_records",
+                    )
+                    store._validate_candidate_entity_registry_append(
+                        head,
+                        knowledge_index_pair,
+                        knowledge_pointer["count"],
+                        None,
+                        lambda exact_head, path: _read_exact(store, exact_head, path),
+                        expected_target=assignment_target,
+                    )
+
+
             return AppendResult(
                 branch=MEMORY_BRANCH,
                 commit_sha=head,
