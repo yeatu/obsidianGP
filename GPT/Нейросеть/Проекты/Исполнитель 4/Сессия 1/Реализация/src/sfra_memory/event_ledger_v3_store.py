@@ -315,8 +315,9 @@ class _CanonicalInteractionEntriesProjector:
     are never materialized.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, validate_entry: Any | None = None) -> None:
         self._utf8 = codecs.getincrementaldecoder("utf-8")("strict")
+        self._validate_entry = validate_entry
         self._decoder = json.JSONDecoder()
         self._entry_parts: list[str] = []
         self._object_depth = 0
@@ -481,6 +482,8 @@ class _CanonicalInteractionEntriesProjector:
                     raise _CanonicalInteractionEntriesError(
                         "transcript entry is not canonical JSON"
                     )
+                if self._validate_entry is not None:
+                    self._validate_entry(item)
                 if item.get("entry_type") == "decision":
                     self.has_decisions = True
                 self._entry_parts.clear()
@@ -499,6 +502,8 @@ def _prepare_payload(
     record_kind: str,
     supplied: Mapping[str, Any],
     additional_objects: Mapping[str, bytes] | None,
+    *,
+    record_schema_validator: Any | None = None,
 ) -> _PreparedPayload:
     from .store import MemoryStoreError
 
@@ -614,8 +619,25 @@ def _prepare_payload(
             "additional payload chunks must exactly match new or byte-identical reused manifest locations"
         )
 
+    def validate_interaction_entry(item: Mapping[str, Any]) -> None:
+        if record_schema_validator is None or not callable(
+            getattr(record_schema_validator, "validate", None)
+        ):
+            raise _CanonicalInteractionEntriesError(
+                "chunked interaction transcript has no exact-commit record schema validator"
+            )
+        candidate_record = dict(supplied)
+        candidate_record.pop("transcript_payload", None)
+        candidate_record["entries"] = [dict(item)]
+        try:
+            record_schema_validator.validate(candidate_record)
+        except ValidationError:
+            raise _CanonicalInteractionEntriesError(
+                "chunked interaction transcript entry does not satisfy the exact-commit interaction schema"
+            ) from None
+
     transcript_projector = (
-        _CanonicalInteractionEntriesProjector()
+        _CanonicalInteractionEntriesProjector(validate_interaction_entry)
         if record_kind == "interaction_record"
         else None
     )
@@ -642,10 +664,8 @@ def _prepare_payload(
             transcript_projector.finish()
     except PayloadChunkManifestError as exc:
         raise MemoryStoreError(f"candidate v3 payload chunk verification failed: {exc}") from None
-    except _CanonicalInteractionEntriesError:
-        raise MemoryStoreError(
-            "chunked interaction transcript is not canonical JSON entries"
-        ) from None
+    except _CanonicalInteractionEntriesError as exc:
+        raise MemoryStoreError(str(exc)) from None
 
     has_decisions = (
         transcript_projector.has_decisions
@@ -730,7 +750,7 @@ def append_record_v3(
 
     for _attempt in range(store.max_retries):
         head = store.port.branch_head(MEMORY_BRANCH)
-        store._schema_validate(head, schema_name, supplied)
+        record_schema_validator = store._schema_validate(head, schema_name, supplied)
         catalogue_raw = _read_exact(store, head, _CATALOGUE_PATH)
         if not isinstance(catalogue_raw, bytes):
             raise MemoryStoreError("candidate v2 catalogue is missing")
@@ -764,6 +784,7 @@ def append_record_v3(
                 record_kind,
                 supplied,
                 additional_objects,
+                record_schema_validator=record_schema_validator,
             )
         except MemoryStoreError:
             raise
