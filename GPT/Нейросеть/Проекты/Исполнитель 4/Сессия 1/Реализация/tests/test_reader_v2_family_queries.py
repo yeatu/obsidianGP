@@ -2058,8 +2058,8 @@ def test_public_facet_queries_reject_invalid_limit_before_snapshot(
 
 @pytest.mark.parametrize(
     "invalid_states",
-    ["confirmed", b"confirmed", None, 1, {}, ["confirmed", None], [""]],
-    ids=["string", "bytes", "none-member-container", "integer", "mapping", "non-string-member", "empty-member"],
+    ["confirmed", b"confirmed", 0.5, 1, {}, ["confirmed", None], [""]],
+    ids=["string", "bytes", "float", "integer", "mapping", "non-string-member", "empty-member"],
 )
 @pytest.mark.parametrize(
     "query_method",
