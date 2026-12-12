@@ -390,9 +390,9 @@ class _CanonicalInteractionEntriesProjector:
                 try:
                     canonical_entry = canonical_json_bytes(item)
                     observed_entry = raw_entry.encode("utf-8", errors="strict")
-                except (TypeError, ValueError, UnicodeError):
+                except (RecursionError, TypeError, ValueError, UnicodeError):
                     raise _CanonicalInteractionEntriesError(
-                        "transcript entry is not canonical JSON"
+                        "transcript entry is not canonical JSON or exceeds the parser depth limit"
                     ) from None
                 if observed_entry != canonical_entry:
                     raise _CanonicalInteractionEntriesError(
