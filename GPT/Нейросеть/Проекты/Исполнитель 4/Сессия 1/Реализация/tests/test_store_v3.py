@@ -3033,16 +3033,6 @@ def test_v3_taxonomy_preflight_bounds_expected_history_before_inventory_scan(mon
         )
 
 
-@pytest.mark.parametrize(
-    ("status", "version", "expected_count"),
-    [
-        ("draft", 1, 1),
-        ("active", 2, 3),
-        ("active", 500, 999),
-    ],
-)
-
-
 def test_v3_taxonomy_snapshot_preflight_rejects_same_count_event_reference_substitution() -> None:
     from sfra_memory.event_ledger_v3_store import (
         _preflight_taxonomy_snapshot_event_references,
