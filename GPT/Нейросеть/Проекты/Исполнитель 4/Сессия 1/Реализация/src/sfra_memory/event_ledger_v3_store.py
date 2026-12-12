@@ -1126,7 +1126,7 @@ def _preflight_taxonomy_snapshot_event_references(
     store: Any,
     commit_sha: str,
     writer: EventLedgerV3IndexWriter,
-) -> set[str]:
+) -> tuple[set[str], dict[str, Any], str, str]:
     """Resolve the bounded taxonomy inventory from exact EventRecord references.
 
     EventLedger has no taxonomy-event secondary index, so this streams its
@@ -1224,6 +1224,7 @@ def _preflight_taxonomy_snapshot_event_references(
         )
 
     timeline_digest = content_digest(initial_bytes)
+    timeline_path = TAXONOMY_INITIAL_PATH
     referenced_paths = {TAXONOMY_INITIAL_PATH}
     previous_event_sha: str | None = None
     expected_sequence = 1
@@ -1423,6 +1424,7 @@ def _preflight_taxonomy_snapshot_event_references(
 
                 referenced_paths.add(taxonomy_path)
                 timeline_taxonomy = snapshot
+                timeline_path = taxonomy_path
                 timeline_digest = payload_sha
 
             previous_event_sha = event_sha
@@ -1441,7 +1443,7 @@ def _preflight_taxonomy_snapshot_event_references(
         raise MemoryStoreError(
             "candidate taxonomy EventLedger traversal did not reconcile with its exact indexed tail"
         )
-    return referenced_paths
+    return referenced_paths, timeline_taxonomy, timeline_path, timeline_digest
 
 
 def _preflight_taxonomy_snapshot_capacity(
@@ -1784,11 +1786,26 @@ def propose_taxonomy_v3(
                 raise MemoryStoreError(
                     f"candidate taxonomy history cannot be reconciled by the public Auditor: {exc}"
                 ) from None
-            referenced_snapshot_paths = _preflight_taxonomy_snapshot_event_references(
+            (
+                referenced_snapshot_paths,
+                replayed_taxonomy,
+                replayed_taxonomy_path,
+                replayed_taxonomy_digest,
+            ) = _preflight_taxonomy_snapshot_event_references(
                 store,
                 head,
                 writer,
             )
+            if (
+                replayed_taxonomy.get("taxonomy_id") != current_ref.get("taxonomy_id")
+                or replayed_taxonomy.get("version") != current_ref.get("version")
+                or replayed_taxonomy.get("status") != current_ref.get("status")
+                or replayed_taxonomy_path != current_ref.get("path")
+                or replayed_taxonomy_digest != current_taxonomy_digest
+            ):
+                raise MemoryStoreError(
+                    "candidate catalogue taxonomy pointer does not match the final exact EventRecord replay state"
+                )
             if len(referenced_snapshot_paths) != expected_snapshot_count:
                 raise MemoryStoreError(
                     "candidate taxonomy EventRecord references do not match the exact Auditor timeline"
