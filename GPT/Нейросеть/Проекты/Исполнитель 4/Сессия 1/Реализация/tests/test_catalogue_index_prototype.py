@@ -55,6 +55,105 @@ def test_duplicate_digest_membership_is_rejected_before_tree_construction() -> N
         build_catalogue_indexes([digest, digest])
 
 
+@pytest.mark.parametrize("fanout", [3, 16, 256])
+def test_mapping_point_lookup_materializes_only_selected_child_refs(
+    fanout: int,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sfra_memory.catalogue_index as catalogue_index
+
+    keys = sorted(digest_for(number) for number in range(513))
+    entries = [
+        (key, digest_for(10_000 + position))
+        for position, key in enumerate(keys)
+    ]
+    tree = PersistentBPlusTree.bulk_load(
+        "mapping",
+        entries,
+        leaf_capacity=8,
+        fanout=fanout,
+    )
+    expected_height = tree.height
+    assert expected_height >= 1
+
+    original_node_ref = catalogue_index.NodeRef
+    constructed_refs: list[str] = []
+
+    def track_node_ref(sha256, minimum, maximum, count):
+        constructed_refs.append(sha256)
+        return original_node_ref(sha256, minimum, maximum, count)
+
+    monkeypatch.setattr(catalogue_index, "NodeRef", track_node_ref)
+
+    # These probes cross leaf and internal fanout boundaries. Each descent
+    # should materialize only the selected child at each level, not every
+    # sibling descriptor in the current internal node.
+    for position in (0, 7, 8, 255, 512):
+        key, expected_value = entries[position]
+        before = len(constructed_refs)
+        assert tree.get(key) == expected_value
+        assert len(constructed_refs) - before == expected_height
+
+    assert tree.get("sha256:" + "0" * 64) is None
+    assert tree.get("sha256:" + "f" * 64) is None
+
+
+def test_persisted_point_lookup_does_not_allocate_aggregate_node_refs(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sfra_memory.catalogue_index as catalogue_index
+
+    values, ordered, _membership, _root, port, _reader = make_pinned_reader(513)
+    commit_sha = "a" * 40
+    lazy = PersistentBPlusTree.from_persisted_root(
+        "ordered",
+        ordered.root,
+        leaf_capacity=ordered.leaf_capacity,
+        fanout=ordered.fanout,
+        port=port,
+        commit_sha=commit_sha,
+        node_path_prefix=INDEX_NODE_PATH_PREFIX,
+        node_path_sharded=False,
+    )
+    expected_height = ordered.height
+    assert expected_height >= 2
+
+    # Force the point lookup through the persisted-node loader, rather than
+    # the builder's already populated in-memory node cache.
+    lazy.nodes.clear()
+    lazy.refs.clear()
+    port.calls.clear()
+
+    original_node_ref = catalogue_index.NodeRef
+    constructed_refs: list[str] = []
+
+    def track_node_ref(sha256, minimum, maximum, count):
+        constructed_refs.append(sha256)
+        return original_node_ref(sha256, minimum, maximum, count)
+
+    monkeypatch.setattr(catalogue_index, "NodeRef", track_node_ref)
+
+    sequence = 512
+    before = len(constructed_refs)
+    assert lazy.get(sequence) == values[sequence]
+    # One selected-child reference per internal level; _load() must not
+    # allocate an additional aggregate NodeRef for the root or any child.
+    assert len(constructed_refs) - before == expected_height
+    assert port.calls
+    assert {commit for commit, _path in port.calls} == {commit_sha}
+
+    # A persisted miss beyond the root range loads only the root and
+    # returns without materializing any child or aggregate NodeRef.
+    lazy.nodes.clear()
+    lazy.refs.clear()
+    port.calls.clear()
+    before = len(constructed_refs)
+    assert lazy.get(10_000) is None
+    assert len(constructed_refs) - before == 0
+    assert len(port.calls) == 1
+    assert {commit for commit, _path in port.calls} == {commit_sha}
+
+
 def test_membership_and_order_trees_preserve_distinct_semantics() -> None:
     values = [digest_for(i) for i in range(513)]
     ordered, membership, _ = build_catalogue_indexes(values)
@@ -381,6 +480,104 @@ def make_pinned_reader(count: int = 100):
     return values, ordered, membership, root_bytes, port, reader
 
 
+def test_persisted_mapping_and_membership_point_lookups_use_selected_child_refs_only(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sfra_memory.catalogue_index as catalogue_index
+
+    keys = sorted(digest_for(number) for number in range(513))
+    mapping_entries = [
+        (key, digest_for(10_000 + position))
+        for position, key in enumerate(keys)
+    ]
+    membership = PersistentBPlusTree.bulk_load(
+        "membership",
+        ((key, key) for key in keys),
+        leaf_capacity=8,
+        fanout=8,
+    )
+    mapping = PersistentBPlusTree.bulk_load(
+        "mapping",
+        mapping_entries,
+        leaf_capacity=8,
+        fanout=8,
+    )
+
+    files: dict[str, bytes] = {}
+    for tree in (membership, mapping):
+        for digest, raw in tree.nodes.items():
+            path = INDEX_NODE_PATH_PREFIX + digest.split(":", 1)[1] + ".json"
+            files[path] = raw
+    commit_sha = "b" * 40
+    port = InMemoryPinnedReadPort(files)
+
+    original_node_ref = catalogue_index.NodeRef
+    constructed_refs: list[str] = []
+
+    def track_node_ref(sha256, minimum, maximum, count):
+        constructed_refs.append(sha256)
+        return original_node_ref(sha256, minimum, maximum, count)
+
+    monkeypatch.setattr(catalogue_index, "NodeRef", track_node_ref)
+
+    lazy_trees = (
+        (
+            "membership",
+            membership,
+            keys[512],
+            keys[512],
+        ),
+        (
+            "mapping",
+            mapping,
+            mapping_entries[512][0],
+            mapping_entries[512][1],
+        ),
+    )
+    for kind, source_tree, hit_key, expected_value in lazy_trees:
+        lazy = PersistentBPlusTree.from_persisted_root(
+            kind,
+            source_tree.root,
+            leaf_capacity=source_tree.leaf_capacity,
+            fanout=source_tree.fanout,
+            port=port,
+            commit_sha=commit_sha,
+            node_path_prefix=INDEX_NODE_PATH_PREFIX,
+            node_path_sharded=False,
+        )
+        expected_height = source_tree.height
+        assert expected_height >= 2
+
+        # Clear both caches so the point lookup validates immutable persisted
+        # nodes. The mapping/membership range checks must not allocate sibling
+        # or aggregate NodeRefs while choosing the selected child.
+        lazy.nodes.clear()
+        lazy.refs.clear()
+        port.calls.clear()
+        before = len(constructed_refs)
+        assert lazy.get(hit_key) == expected_value
+        assert len(constructed_refs) - before == expected_height
+        assert port.calls
+        assert {commit for commit, _path in port.calls} == {commit_sha}
+
+        # A miss above the root maximum is answered from the root descriptor.
+        # It must not hydrate a child or manufacture a temporary NodeRef.
+        lazy.nodes.clear()
+        lazy.refs.clear()
+        port.calls.clear()
+        before = len(constructed_refs)
+        assert lazy.get("sha256:" + "f" * 64) is None
+        assert len(constructed_refs) - before == 0
+        assert port.calls == [
+            (
+                commit_sha,
+                INDEX_NODE_PATH_PREFIX
+                + source_tree.root.sha256.split(":", 1)[1]
+                + ".json",
+            )
+        ]
+
+
 def test_pinned_reader_reads_only_selected_page_nodes_from_exact_commit() -> None:
     values, ordered, membership, _root, port, reader = make_pinned_reader()
 
@@ -671,3 +868,29 @@ def test_bplus_item_iterator_can_clear_each_node_without_changing_default_cache_
     with pytest.raises(CatalogueIndexError, match="must be a boolean"):
         list(tree.iter_items(clear_cache_after_node=1))
 
+
+
+@pytest.mark.parametrize(
+    ("kind", "invalid_key", "message"),
+    [
+        pytest.param("ordered", True, "ordered index keys", id="ordered-bool-is-not-int-sequence"),
+        pytest.param("ordered", "1", "ordered index keys", id="ordered-string-is-not-int-sequence"),
+        pytest.param("mapping", 1, "full sha256", id="mapping-rejects-integer-key"),
+        pytest.param("membership", False, "full sha256", id="membership-rejects-bool-key"),
+        pytest.param("mapping", "not-a-digest", "full sha256", id="mapping-rejects-malformed-digest"),
+    ],
+)
+def test_bplus_point_lookup_rejects_malformed_key_before_loading_root(
+    kind: str,
+    invalid_key: object,
+    message: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    tree = PersistentBPlusTree(kind)
+
+    def unexpected_load(_ref):
+        pytest.fail("invalid point-lookup keys must be rejected before root loading")
+
+    monkeypatch.setattr(tree, "_load", unexpected_load)
+    with pytest.raises(CatalogueIndexError, match=message):
+        tree.get(invalid_key)  # type: ignore[arg-type]
