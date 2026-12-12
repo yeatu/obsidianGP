@@ -382,6 +382,14 @@ class _CanonicalInteractionEntriesProjector:
                             "transcript contains invalid or incomplete JSON"
                         ) from None
                     return
+                except ValueError:
+                    # CPython's integer-string conversion limit is raised as a
+                    # plain ValueError by json.loads/raw_decode, not a
+                    # JSONDecodeError. Normalize it at the same fail-closed
+                    # Store boundary as other malformed transcript scalars.
+                    raise _CanonicalInteractionEntriesError(
+                        "transcript JSON scalar exceeds parser bounds"
+                    ) from None
                 if not isinstance(item, dict):
                     raise _CanonicalInteractionEntriesError(
                         "transcript array entries must be JSON objects"
