@@ -40,7 +40,15 @@ from test_store import (
 
 
 def _candidate_port(port=None):
+    from importlib.resources import files as resource_files
+
     candidate = make_v2_fake_port(port)
+    strict_schema = resource_files("sfra_memory").joinpath(
+        "schemas/interaction-record.schema.json"
+    ).read_bytes()
+    candidate.snapshots[candidate.branch_head(BRANCH)][
+        "memory/v1/schemas/interaction-record.schema.json"
+    ] = strict_schema
 
     def git_blob_sha(raw: bytes) -> str:
         header = b"blob " + str(len(raw)).encode("ascii") + bytes((0,))
@@ -781,6 +789,18 @@ def test_v3_store_decodes_a_large_transcript_entry_once_across_4k_chunks(
     [
         pytest.param(b"[1]", id="non-object-entry"),
         pytest.param(b'[{"z":1,"a":2}]', id="non-canonical-entry"),
+        pytest.param(
+            b'[{"created_at":"2026-12-09T12:00:00Z","entry_id":"bad","entry_type":"message"}]',
+            id="entry-schema-missing-required-content",
+        ),
+        pytest.param(
+            b'[{"content":"x","created_at":"2026-12-09T12:00:00Z","entry_id":"bad","entry_type":"not-a-valid-entry-type"}]',
+            id="entry-schema-invalid-enum",
+        ),
+        pytest.param(
+            b'[{"content":"x","created_at":"2026-12-09T12:00:00Z","entry_id":"bad","entry_type":"message","unexpected":true}]',
+            id="entry-schema-additional-property",
+        ),
         pytest.param(b'[{"entry_type":"decision"},]', id="trailing-comma"),
         pytest.param(b'[{"entry_type":"decision"}]trailing', id="trailing-data"),
         pytest.param(b'[{"entry_type":"decision"', id="incomplete-array"),
@@ -1369,6 +1389,59 @@ def test_v3_candidate_payload_partitioner_rejects_invalid_total_sizes(total_byte
 
     with pytest.raises(MemoryStoreError, match="configured total limit"):
         _candidate_v3_chunk_lengths(total_bytes)
+
+
+def test_v3_high_level_interaction_stops_serialization_at_aggregate_limit(monkeypatch) -> None:
+    from sfra_memory import store as store_module
+
+    port = _candidate_port()
+    original_head = port.head
+    interaction = sample_interaction(
+        content="x" * (store_module._MAX_ARTIFACT_BYTES + 128 * 1024)
+    )
+    observed_bytes = 0
+    original_fragments = store_module._iter_canonical_json_byte_fragments
+
+    def track_fragments(value, markers=None):
+        nonlocal observed_bytes
+        for fragment in original_fragments(value, markers):
+            observed_bytes += len(fragment)
+            yield fragment
+
+    monkeypatch.setattr(
+        store_module,
+        "_iter_canonical_json_byte_fragments",
+        track_fragments,
+    )
+    with pytest.raises(
+        MemoryStoreError,
+        match="interaction transcript exceeds the configured total size limit",
+    ):
+        MemoryStore(port).append_interaction_record_v3(
+            interaction,
+            event_id="store-v3-stop-at-transcript-limit",
+            actor_type="user",
+            actor_id="synthetic-test",
+            created_at=interaction["created_at"],
+        )
+
+    assert store_module._MAX_ARTIFACT_BYTES < observed_bytes
+    assert observed_bytes <= store_module._MAX_ARTIFACT_BYTES + 4096
+    assert port.head == original_head
+    assert port.commits == 0
+    assert len(port.snapshots) == 1
+
+
+def test_v3_bounded_canonical_serializer_matches_standard_canonical_bytes() -> None:
+    from sfra_memory.store import _iter_canonical_json_byte_fragments
+
+    samples = [
+        [],
+        [{"content": 'quote " slash \\ newline\n tab\t', "name": "Калибровка 😀"}],
+        {"nested": [{"b": -0.0, "a": 1.25e-12}, True, None, (1, "é")]},
+    ]
+    for sample in samples:
+        assert b"".join(_iter_canonical_json_byte_fragments(sample)) == canonical_json_bytes(sample)
 
 
 def test_v3_high_level_interaction_rejects_non_object_entry_before_commit() -> None:
