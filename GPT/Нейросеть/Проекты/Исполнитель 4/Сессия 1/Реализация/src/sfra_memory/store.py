@@ -2368,7 +2368,7 @@ class MemoryStore:
         target_type: str,
         additional_objects: Mapping[str, bytes] | None = None,
     ) -> AppendResult:
-        """Append an interaction or artifact to the candidate EventLedger v3 atomically.
+        """Append a record to the candidate EventLedger v3 atomically.
 
         This explicit opt-in path is separate from the authoritative v1 Store
         and candidate v2 writer. Populated v2 EventLedger roots are never
