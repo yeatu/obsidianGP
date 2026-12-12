@@ -1195,7 +1195,7 @@ def test_v3_high_level_payload_apis_replay_identically_and_reject_conflicts_with
             "repository": "yeatu/obsidianGP",
             "branch": "main",
             "commit_sha": "a" * 40,
-            "scope": "synthetic/",
+            "scope": "ГП/",
         },
         "producer": {"component": "B1", "version": "1.0", "schema_version": 1},
         "payload": {"media_type": "application/octet-stream"},
