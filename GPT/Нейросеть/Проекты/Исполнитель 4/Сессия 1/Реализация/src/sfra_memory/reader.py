@@ -1903,7 +1903,7 @@ class MemoryReader:
         )
         try:
             decoded = json.loads(combined.decode("utf-8", errors="strict"))
-        except (UnicodeDecodeError, json.JSONDecodeError):
+        except (UnicodeDecodeError, json.JSONDecodeError, RecursionError):
             raise MemoryReadError("interaction transcript payload is not valid UTF-8 JSON") from None
         if not isinstance(decoded, list) or any(not isinstance(item, dict) for item in decoded):
             raise MemoryReadError("interaction transcript payload must be an array of entry objects")
