@@ -3208,7 +3208,10 @@ def test_v3_taxonomy_preflight_reconciles_review_v2_and_review_vN_identity_sets(
             store,
             port.head,
             current_taxonomy=review_v3,
-        )def test_v3_taxonomy_snapshot_preflight_rejects_same_count_event_reference_substitution() -> None:
+        )
+
+
+def test_v3_taxonomy_snapshot_preflight_rejects_same_count_event_reference_substitution() -> None:
     from sfra_memory.event_ledger_v3_store import (
         _preflight_taxonomy_snapshot_event_references,
     )
