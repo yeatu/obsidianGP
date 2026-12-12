@@ -2775,10 +2775,9 @@ def test_v3_taxonomy_proposal_preflights_the_auditor_snapshot_ceiling_including_
     port = _candidate_port()
     initial_taxonomy_sha = _seed_v3_assignment_environment(port)
     store = MemoryStore(port)
-    snapshot = port.snapshots[port.head]
     prefix = "memory/v1/taxonomy/"
 
-    def add_synthetic_taxonomy_path(index: int) -> None:
+    def synthetic_taxonomy_update(index: int) -> tuple[str, bytes]:
         raw = canonical_json_bytes({
             "format": "sfra.facet-taxonomy.v1",
             "schema_version": 1,
@@ -2788,21 +2787,52 @@ def test_v3_taxonomy_proposal_preflights_the_auditor_snapshot_ceiling_including_
         })
         digest = content_digest(raw).split(":", 1)[1]
         path = f"{prefix}synthetic-{index}-v1-review-{digest}.json"
-        snapshot[path] = raw
+        return path, raw
 
-    # The canonical core-v1 snapshot is item one. A further 998 paths make
-    # the exact existing inventory 999, which still permits one new proposal.
-    for index in range(998):
-        add_synthetic_taxonomy_path(index)
-    assert _preflight_taxonomy_snapshot_capacity(store, port.head) == 999
+    # Commit the synthetic inventory through the fake adapter so every path is
+    # actually part of the immutable SHA passed to iter_paths().
+    seed_head = port.head
+    first_batch = dict(synthetic_taxonomy_update(index) for index in range(998))
+    first_head = port.commit_files(
+        first_batch,
+        expected_head=seed_head,
+        message="synthetic taxonomy inventory seed: 998 immutable paths",
+        branch=BRANCH,
+    )
+    assert first_head != seed_head
+    assert len([
+        path for path in port.snapshots[first_head]
+        if path.startswith(prefix)
+    ]) == 999
+    assert _preflight_taxonomy_snapshot_capacity(store, first_head) == 999
 
-    # One more existing file reaches the hard Auditor ceiling. A new
-    # proposal must fail before EventLedger, catalogue or sidecar mutation.
-    add_synthetic_taxonomy_path(998)
+    # A second immutable update reaches exactly 1,000 existing files. The
+    # previous SHA remains unchanged and still exposes only its original 999.
+    final_path, final_bytes = synthetic_taxonomy_update(998)
+    before_head = port.head
+    final_head = port.commit_files(
+        {final_path: final_bytes},
+        expected_head=before_head,
+        message="synthetic taxonomy inventory seed: 1,000th immutable path",
+        branch=BRANCH,
+    )
+    assert final_head != before_head
+    assert len([
+        path for path in port.snapshots[before_head]
+        if path.startswith(prefix)
+    ]) == 999
+    assert len([
+        path for path in port.snapshots[final_head]
+        if path.startswith(prefix)
+    ]) == 1_000
+
     before_head = port.head
     before_commits = port.commits
+    before_snapshots = len(port.snapshots)
     proposal_time = "2026-12-12T16:20:00Z"
-    proposal = json.loads(snapshot["memory/v1/taxonomy/core-v1.json"])
+    proposal = json.loads(
+        port.read_file(before_head, "memory/v1/taxonomy/core-v1.json")
+    )
     proposal.update({
         "version": 2,
         "status": "review",
@@ -2830,4 +2860,4 @@ def test_v3_taxonomy_proposal_preflights_the_auditor_snapshot_ceiling_including_
 
     assert port.head == before_head
     assert port.commits == before_commits
-    assert len(port.snapshots) == 1
+    assert len(port.snapshots) == before_snapshots
