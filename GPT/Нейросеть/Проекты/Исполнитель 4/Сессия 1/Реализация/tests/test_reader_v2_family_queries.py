@@ -1224,6 +1224,7 @@ def test_candidate_v2_store_interaction_transcript_round_trips_from_chunks() -> 
     # Cross the candidate Store's 240 KiB inline threshold so the writer must
     # externalize the transcript into immutable interaction chunk blobs.
     record = sample_interaction(content="full transcript " + ("x" * 250_000))
+    record["entries"][0]["entry_type"] = "decision"
     expected_entries = record["entries"]
     appended = store.append_interaction_record_v2(
         record,
@@ -1254,6 +1255,10 @@ def test_candidate_v2_store_interaction_transcript_round_trips_from_chunks() -> 
     assert session["memory_commit_sha"] == appended.commit_sha
     assert len(session["records"]) == 1
     assert session["records"][0]["entries"] == expected_entries
+    assert session["records"][0]["decisions"] == [{
+        "entry_id": "turn-1",
+        "content": expected_entries[0]["content"],
+    }]
 
     recent = MemoryReader(port).build_recent_context(
         limit=5,
@@ -1265,6 +1270,24 @@ def test_candidate_v2_store_interaction_transcript_round_trips_from_chunks() -> 
     assert len(recent["sessions"]) == 1
     assert recent["sessions"][0]["session_id"] == record["session_id"]
     assert recent["sessions"][0]["entries"] == expected_entries
+    assert recent["decisions"] == [{
+        "session_id": record["session_id"],
+        "interaction_ref": appended.object_sha256,
+        "entry_id": "turn-1",
+        "decision": expected_entries[0]["content"],
+    }]
+
+    compact_recent = MemoryReader(port).build_recent_context(
+        limit=5,
+        include_transcripts=False,
+        states=None,
+        commit_sha=appended.commit_sha,
+    )
+    assert compact_recent["memory_commit_sha"] == appended.commit_sha
+    assert compact_recent["includes_transcripts"] is False
+    assert len(compact_recent["sessions"]) == 1
+    assert compact_recent["sessions"][0]["entries"] == []
+    assert compact_recent["decisions"] == recent["decisions"]
 
     assert all(
         len(snapshot[part["path"]]) == part["byte_size"]
