@@ -210,11 +210,20 @@ class PersistentBPlusTree:
                     raise CatalogueIndexError(
                         "bounded persisted index reads require read_file_streaming_with_budget()"
                     )
-                read_exact = lambda path: bounded_reader(
-                    self._read_commit_sha,
-                    path,
-                    tree_get_budget=tree_get_budget,
-                )
+                request_budget = getattr(self, "_read_api_request_budget", None)
+                if request_budget is None:
+                    read_exact = lambda path: bounded_reader(
+                        self._read_commit_sha,
+                        path,
+                        tree_get_budget=tree_get_budget,
+                    )
+                else:
+                    read_exact = lambda path: bounded_reader(
+                        self._read_commit_sha,
+                        path,
+                        tree_get_budget=tree_get_budget,
+                        request_budget=request_budget,
+                    )
             else:
                 streaming_reader = (
                     getattr(self._read_port, "read_file_streaming", None)
@@ -854,6 +863,7 @@ class CatalogueIndexPair:
         *,
         read_path_streaming: bool = False,
         tree_get_budget: Any | None = None,
+        request_budget: Any | None = None,
     ) -> "CatalogueIndexPair":
         """Open a lazy append view over a persisted immutable pair of roots."""
         if type(read_path_streaming) is not bool:
@@ -870,6 +880,7 @@ class CatalogueIndexPair:
             node_path_sharded=True,
             read_path_streaming=read_path_streaming,
             tree_get_budget=tree_get_budget,
+            request_budget=request_budget,
         )
         membership = PersistentBPlusTree.from_persisted_root(
             "membership",
@@ -882,6 +893,7 @@ class CatalogueIndexPair:
             node_path_sharded=True,
             read_path_streaming=read_path_streaming,
             tree_get_budget=tree_get_budget,
+            request_budget=request_budget,
         )
         return cls(ordered, membership)
 
