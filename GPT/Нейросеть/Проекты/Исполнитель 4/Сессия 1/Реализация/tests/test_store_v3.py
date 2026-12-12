@@ -905,7 +905,10 @@ def test_v3_store_normalizes_writer_adapter_errors(monkeypatch, failure_point):
 
 
 def test_v3_artifact_store_reader_and_public_auditor_share_exact_commit() -> None:
-    from sfra_memory.event_ledger import audit_event_ledger_stream
+    from sfra_memory.event_ledger import (
+        EventLedgerStreamAuditError,
+        audit_event_ledger_stream,
+    )
     from sfra_memory.reader import MemoryReader
 
     port = _candidate_port()
@@ -2673,6 +2676,16 @@ def test_v3_reader_attaches_relation_facet_assignment_and_rejects_missing_relati
             states=("proposed",),
             limit=10,
             commit_sha=orphan_result.commit_sha,
+        )
+
+    with pytest.raises(
+        EventLedgerStreamAuditError,
+        match="facet assignment relation target is missing from prior Entity Registry events",
+    ):
+        audit_event_ledger_stream(
+            port,
+            orphan_result.commit_sha,
+            page_size=2,
         )
 
     assert orphan_result.sequence == appended_assignment.sequence + 1
