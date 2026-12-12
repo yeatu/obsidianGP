@@ -2058,7 +2058,7 @@ def test_facet_query_apis_reject_invalid_limit_before_snapshot(
 
 @pytest.mark.parametrize(
     "query_method",
-    ["knowledge", "interactions", "combined"],
+    ["knowledge", "interactions", "artifacts", "combined"],
 )
 @pytest.mark.parametrize(
     ("argument_name", "invalid_value", "message"),
@@ -2112,6 +2112,10 @@ def test_facet_query_apis_reject_malformed_arguments_before_snapshot(
         call = lambda: reader.query_interactions(**{
             key: value for key, value in kwargs.items() if key != "families"
         })  # type: ignore[arg-type]
+    elif query_method == "artifacts":
+        call = lambda: reader.query_artifacts(**{
+            key: value for key, value in kwargs.items() if key != "families"
+        })  # type: ignore[arg-type]
     else:
         call = lambda: reader.query_memory_records(**kwargs)  # type: ignore[arg-type]
     with pytest.raises(ValueError, match=message):
@@ -2120,7 +2124,7 @@ def test_facet_query_apis_reject_malformed_arguments_before_snapshot(
 
 @pytest.mark.parametrize(
     "query_method",
-    ["knowledge", "interactions", "combined"],
+    ["knowledge", "interactions", "artifacts", "combined"],
 )
 @pytest.mark.parametrize(
     ("argument_name", "invalid_filter"),
@@ -2161,6 +2165,10 @@ def test_facet_query_apis_reject_malformed_facet_mapping_before_snapshot(
         call = lambda: reader.query_interactions(**{
             key: value for key, value in kwargs.items() if key != "families"
         })  # type: ignore[arg-type]
+    elif query_method == "artifacts":
+        call = lambda: reader.query_artifacts(**{
+            key: value for key, value in kwargs.items() if key != "families"
+        })  # type: ignore[arg-type]
     else:
         call = lambda: reader.query_memory_records(**kwargs)  # type: ignore[arg-type]
 
@@ -2170,3 +2178,22 @@ def test_facet_query_apis_reject_malformed_facet_mapping_before_snapshot(
         match=rf"{expected_label} entries require a non-empty facet_id string",
     ):
         call()
+
+
+@pytest.mark.parametrize(
+    "invalid_limit",
+    [True, False, 0, 501, "10"],
+    ids=["true-is-not-int", "false-is-not-int", "zero", "above-maximum", "string"],
+)
+def test_query_artifacts_rejects_invalid_limit_before_snapshot(
+    invalid_limit: object,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    reader = MemoryReader(_v2_port(count=1))
+
+    def unexpected_snapshot(*_args, **_kwargs):
+        pytest.fail("invalid artifact query limit must be rejected before snapshot reads")
+
+    monkeypatch.setattr(reader, "_snapshot", unexpected_snapshot)
+    with pytest.raises(ValueError, match="limit must be an integer between 1 and 500"):
+        reader.query_artifacts(limit=invalid_limit)  # type: ignore[arg-type]
