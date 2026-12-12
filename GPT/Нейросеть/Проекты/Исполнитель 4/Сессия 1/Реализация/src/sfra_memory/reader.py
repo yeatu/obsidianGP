@@ -1680,6 +1680,7 @@ class MemoryReader:
         limit: int = 100,
         commit_sha: str | None = None,
     ) -> dict[str, Any]:
+        """Query hydrated knowledge records using the current, versioned facet taxonomy."""
         if type(limit) is not int or not 1 <= limit <= 1000:
             raise ValueError("limit must be between 1 and 1000")
         self._validate_facet_query_inputs(
@@ -1689,7 +1690,6 @@ class MemoryReader:
             mode,
             include_descendants,
         )
-        """Query hydrated knowledge records using the current, versioned facet taxonomy."""
         head, catalogue = self._snapshot(commit_sha, allow_v2=True)
         return self._query_knowledge_records_from_snapshot(
             head,
@@ -1945,6 +1945,7 @@ class MemoryReader:
         limit: int = 100,
         commit_sha: str | None = None,
     ) -> dict[str, Any]:
+        """Query interaction records using taxonomy assignments from one exact memory snapshot."""
         if type(limit) is not int or not 1 <= limit <= 1000:
             raise ValueError("limit must be between 1 and 1000")
         self._validate_facet_query_inputs(
@@ -1954,7 +1955,6 @@ class MemoryReader:
             mode,
             include_descendants,
         )
-        """Query interaction records using taxonomy assignments from one exact memory snapshot."""
         head, catalogue = self._snapshot(commit_sha, allow_v2=True)
         return self._query_interactions_from_snapshot(
             head,
