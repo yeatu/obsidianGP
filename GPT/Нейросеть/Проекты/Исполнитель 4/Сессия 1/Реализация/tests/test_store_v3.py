@@ -2576,9 +2576,9 @@ def test_v3_full_candidate_snapshot_reconciles_all_four_catalogue_families() -> 
         content="Synthetic full-stack chunked Interaction " + ("i" * 600_000)
     )
     interaction["created_at"] = "2026-12-09T12:02:00Z"
-    interaction_entries = [dict(entry) for entry in interaction["entries"]]
     for entry in interaction["entries"]:
         entry["created_at"] = interaction["created_at"]
+    interaction_entries = [dict(entry) for entry in interaction["entries"]]
     interaction_result = store.append_interaction_record_v3(
         interaction,
         event_id="v3-full-stack-interaction",
