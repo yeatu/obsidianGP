@@ -181,17 +181,11 @@ class _JsonArrayObjectProjector:
             character = text[index]
 
             if self._ended:
-                if character not in self._JSON_WHITESPACE:
-                    raise MemoryReadError("interaction transcript payload has trailing JSON data")
-                index += 1
-                continue
+                raise MemoryReadError("interaction transcript payload has trailing JSON data")
 
             if not self._started:
-                if character in self._JSON_WHITESPACE:
-                    index += 1
-                    continue
                 if character != "[":
-                    raise MemoryReadError("interaction transcript payload is not a JSON array")
+                    raise MemoryReadError("interaction transcript payload is not a canonical JSON array")
                 self._started = True
                 index += 1
                 continue
@@ -264,6 +258,17 @@ class _JsonArrayObjectProjector:
                         raise MemoryReadError(
                             "interaction transcript payload must contain entry objects"
                         )
+                    try:
+                        canonical_entry = canonical_json_bytes(item)
+                        observed_entry = raw_entry.encode("utf-8", errors="strict")
+                    except (RecursionError, ValueError):
+                        raise MemoryReadError(
+                            "interaction transcript payload is not canonical JSON entries"
+                        ) from None
+                    if observed_entry != canonical_entry:
+                        raise MemoryReadError(
+                            "interaction transcript payload is not canonical JSON entries"
+                        )
                     self._on_object(item)
                     self._entry_parts.clear()
                     self._object_depth = 0
@@ -275,9 +280,6 @@ class _JsonArrayObjectProjector:
                 continue
 
             if not self._expect_value:
-                if character in self._JSON_WHITESPACE:
-                    index += 1
-                    continue
                 if character == ",":
                     self._expect_value = True
                     self._after_comma = True
@@ -289,9 +291,6 @@ class _JsonArrayObjectProjector:
                     continue
                 raise MemoryReadError("interaction transcript payload has invalid array separators")
 
-            if character in self._JSON_WHITESPACE:
-                index += 1
-                continue
             if character == "]":
                 if self._after_comma:
                     raise MemoryReadError("interaction transcript payload has a trailing array comma")
@@ -1997,6 +1996,16 @@ class MemoryReader:
             raise MemoryReadError("interaction transcript payload is not valid UTF-8 JSON") from None
         if not isinstance(decoded, list) or any(not isinstance(item, dict) for item in decoded):
             raise MemoryReadError("interaction transcript payload must be an array of entry objects")
+        try:
+            canonical = canonical_json_bytes(decoded)
+        except (RecursionError, ValueError):
+            raise MemoryReadError(
+                "interaction transcript payload is not canonical JSON entries"
+            ) from None
+        if canonical != combined:
+            raise MemoryReadError(
+                "interaction transcript payload is not canonical JSON entries"
+            )
         return decoded
 
 
