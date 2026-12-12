@@ -191,7 +191,7 @@ def test_parser_accepts_and_preserves_structured_search_filters():
 
 @pytest.mark.parametrize(
     "path",
-    ["/absolute.md", "../outside.md", "a/../outside.md", "a//b.md", "a" + chr(92) + "b.md", "./relative.md"],
+    ["/absolute.md", "../outside.md", "a/../outside.md", "a//b.md", "a" + chr(92) + "b.md", "./relative.md", "a/", " leading.md", "trailing.md ", "\tleading.md"],
 )
 def test_parser_rejects_noncanonical_excluded_paths(path):
     with pytest.raises(IssueRequestError) as error:
@@ -211,3 +211,24 @@ def test_parser_rejects_unsupported_or_duplicate_literal_markers(markers):
             "query": "x", "literal_line_markers": markers
         })))
     assert error.value.code == "invalid_field"
+
+
+def test_published_v1_and_v2_path_schemas_match_canonical_parser_boundary():
+    from pathlib import Path
+    import re
+
+    contract_root = Path(__file__).resolve().parents[1] / "Контракты"
+    invalid_paths = ("a/", " leading.md", "trailing.md ", "\\tleading.md")
+    valid_paths = ("ГП/tasks/current.md", "folder name/task list.md")
+
+    for version in ("v1", "v2"):
+        schema = json.loads(
+            (contract_root / f"sfra-issue-request-{version}.schema.json").read_text(
+                encoding="utf-8"
+            )
+        )
+        pattern = schema["$defs"]["excludedSourcePath"]["pattern"]
+        for path_value in valid_paths:
+            assert re.fullmatch(pattern, path_value), (version, path_value)
+        for path_value in invalid_paths:
+            assert not re.fullmatch(pattern, path_value), (version, path_value)
