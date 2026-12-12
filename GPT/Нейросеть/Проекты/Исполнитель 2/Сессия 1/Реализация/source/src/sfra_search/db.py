@@ -810,9 +810,11 @@ class SFRAIndex:
                 """Keep tier-6 candidates only when a local structural group carries query evidence.
 
                 Normally a multi-token fallback requires at least two distinct informative
-                query terms in one explicit source-document group. A rare anchor (at most
-                2% of active documents, with a one-document floor) preserves the legacy
-                candidate path. Without one, the candidate itself must match at least half
+                query terms in one explicit source-document group. The grouped path treats
+                an anchor in at most 2% of active documents (with a one-document floor) as
+                rare. The single-exact-token exception below uses a strict percentage check
+                so one-off words in small corpora are not misclassified as rare identity
+                anchors. Without a rare anchor, the candidate itself must match at least half
                 of the distinct informative query terms (minimum two), and the group must
                 still contain a selective term (at most 10% of active documents).
                 Groups are limited to the same source document and an explicit parent/child,
@@ -886,17 +888,16 @@ class SFRAIndex:
 
                     only_term_frequency = term_document_frequency[only_term]
                     # Preserve the legacy single-term compatibility path, but do
-                    # not let unrelated high-frequency morphology hits suppress
-                    # a genuinely rare exact anchor (for example a person name).
-                    # The rare-anchor path uses the same conservative 2% document
-                    # frequency threshold as the multi-term structural fallback.
+                    # not let unrelated high-frequency morphology hits suppress a
+                    # genuinely rare exact anchor (for example a person name).
+                    # Use exact integer percentage arithmetic without a one-document
+                    # floor here: 1/11 is 9.1%, not a rare 2% identity anchor.
                     legacy_single_term = (
                         len(all_channel_terms) == 1
                         and only_term_frequency / active_document_count <= 0.20
                     )
                     rare_exact_anchor = (
-                        only_term_frequency
-                        <= max(1, int(active_document_count * 0.02))
+                        only_term_frequency * 100 <= active_document_count * 2
                     )
                     if not (legacy_single_term or rare_exact_anchor):
                         return set()
