@@ -128,14 +128,18 @@ class EventLedgerPayloadChunkIndex:
         payload_chunks: PersistentBPlusTree,
         *,
         tree_get_budget: Any | None = None,
+        request_budget: Any | None = None,
     ) -> None:
         self._port = port
         self.commit_sha = commit_sha
         self.schema_version = schema_version
         self._payload_chunks = payload_chunks
         self._tree_get_budget = None
+        self._request_budget = None
+        if request_budget is not None and tree_get_budget is None:
+            raise EventLedgerPayloadIndexError("API request budget requires a Tree GET budget")
         if tree_get_budget is not None:
-            self.bind_tree_get_budget(tree_get_budget)
+            self.bind_tree_get_budget(tree_get_budget, request_budget=request_budget)
 
     @classmethod
     def from_root_descriptor(
@@ -145,6 +149,7 @@ class EventLedgerPayloadChunkIndex:
         root_bytes: bytes,
         *,
         tree_get_budget: Any | None = None,
+        request_budget: Any | None = None,
     ) -> "EventLedgerPayloadChunkIndex":
         """Open only the payload-chunk root at one exact commit.
 
@@ -163,6 +168,7 @@ class EventLedgerPayloadChunkIndex:
                     commit_sha,
                     root_bytes,
                     tree_get_budget=tree_get_budget,
+                    request_budget=request_budget,
                 )
                 return cls(
                     port,
@@ -170,6 +176,7 @@ class EventLedgerPayloadChunkIndex:
                     2,
                     pair.payload_chunks,
                     tree_get_budget=tree_get_budget,
+                    request_budget=request_budget,
                 )
 
             root = json.loads(root_bytes.decode("utf-8", errors="strict"))
@@ -193,6 +200,7 @@ class EventLedgerPayloadChunkIndex:
                 node_path_sharded=True,
                 read_path_streaming=True,
                 tree_get_budget=tree_get_budget,
+                request_budget=request_budget,
             )
             return cls(
                 port,
@@ -200,6 +208,7 @@ class EventLedgerPayloadChunkIndex:
                 3,
                 tree,
                 tree_get_budget=tree_get_budget,
+                request_budget=request_budget,
             )
         except (
             CatalogueIndexError,
@@ -216,14 +225,35 @@ class EventLedgerPayloadChunkIndex:
                 raise
             raise EventLedgerPayloadIndexError(f"payload-chunk root cannot be opened: {exc}") from exc
 
-    def bind_tree_get_budget(self, tree_get_budget: Any) -> None:
-        """Bind the shared audit request budget to B+ node and descriptor reads."""
+    def bind_tree_get_budget(
+        self,
+        tree_get_budget: Any,
+        *,
+        request_budget: Any | None = None,
+    ) -> None:
+        """Bind the invocation's Tree/API budget pair to all payload-map reads."""
+        from .github_gitdata import GitHubGetRequestBudget, GitTreeRequestBudget
+
+        if not isinstance(tree_get_budget, GitTreeRequestBudget):
+            raise EventLedgerPayloadIndexError("payload index Tree GET budget is invalid")
+        if request_budget is not None:
+            if not isinstance(request_budget, GitHubGetRequestBudget):
+                raise EventLedgerPayloadIndexError("payload index API GET budget is invalid")
+            ancestor = tree_get_budget.parent
+            while ancestor is not None and ancestor is not request_budget:
+                ancestor = ancestor.parent
+            if ancestor is None:
+                raise EventLedgerPayloadIndexError(
+                    "payload index Tree/API GET budgets must share the same parent chain"
+                )
         if not callable(getattr(self._port, "read_file_streaming_with_budget", None)):
             raise EventLedgerPayloadIndexError(
                 "bounded v3 payload auditing requires read_file_streaming_with_budget()"
             )
         self._tree_get_budget = tree_get_budget
+        self._request_budget = request_budget
         self._payload_chunks._read_tree_get_budget = tree_get_budget
+        self._payload_chunks._read_api_request_budget = request_budget
 
     def clear_cache(self) -> None:
         """Drop lazy B+ node/reference caches after one bounded audit page."""
@@ -272,6 +302,7 @@ class EventLedgerPayloadChunkIndex:
         digest: str,
         *,
         tree_get_budget: Any | None = None,
+        request_budget: Any | None = None,
     ) -> ResolvedPayloadChunkLocation | None:
         """Resolve a namespace-qualified digest using the shared audit budget when bound."""
         try:
@@ -306,6 +337,9 @@ class EventLedgerPayloadChunkIndex:
             )
         descriptor_path = payload_chunk_location_object_path(value)
         active_budget = tree_get_budget if tree_get_budget is not None else self._tree_get_budget
+        active_request_budget = (
+            request_budget if request_budget is not None else self._request_budget
+        )
         if active_budget is not None:
             bounded_read = getattr(
                 self._port,
@@ -317,10 +351,13 @@ class EventLedgerPayloadChunkIndex:
                     "bounded v3 descriptor reads require read_file_streaming_with_budget()"
                 )
             try:
+                read_kwargs = {"tree_get_budget": active_budget}
+                if active_request_budget is not None:
+                    read_kwargs["request_budget"] = active_request_budget
                 raw = bounded_read(
                     self.commit_sha,
                     descriptor_path,
-                    tree_get_budget=active_budget,
+                    **read_kwargs,
                 )
             except GitDataError as exc:
                 raise EventLedgerPayloadIndexError(
