@@ -1728,3 +1728,80 @@ def test_memory_reader_v2_catalogue_pages_use_streaming_exact_path_reads(monkeyp
     assert all(query != "recursive=1" for _method, _route, query, _data, _headers in tree_requests)
     assert port._tree_entry_cache_bytes <= 4 * 1024 * 1024
 
+
+
+@pytest.mark.parametrize(
+    ("status", "headers", "expected_hints"),
+    [
+        (
+            429,
+            {
+                "Retry-After": "75",
+                "X-RateLimit-Reset": "1800000000",
+                "X-Secret": "must-not-be-exposed",
+            },
+            ("Retry-After=75s", "X-RateLimit-Reset=1800000000"),
+        ),
+        (
+            429,
+            {"Retry-After": "Wed, 21 Oct 2015 07:28:00 GMT"},
+            ("Retry-After=2015-10-21T07:28:00Z",),
+        ),
+        (
+            403,
+            {
+                "X-RateLimit-Remaining": "0",
+                "X-RateLimit-Reset": "1800000000",
+            },
+            ("X-RateLimit-Reset=1800000000",),
+        ),
+    ],
+)
+def test_gitdata_rate_limit_error_exposes_only_sanitized_backoff_hints(
+    monkeypatch,
+    status,
+    headers,
+    expected_hints,
+):
+    import sfra_memory.github_gitdata as module
+
+    attempts = {"count": 0}
+    sleeps = []
+
+    def rate_limited(request, timeout):
+        attempts["count"] += 1
+        raise HTTPError(
+            request.full_url,
+            status,
+            "rate limit",
+            hdrs=headers,
+            fp=io.BytesIO(b"private response body"),
+        )
+
+    monkeypatch.setattr(module, "urlopen", rate_limited)
+    monkeypatch.setattr(module.time, "sleep", lambda seconds: sleeps.append(seconds))
+    port = GitHubGitDataPort(
+        "yeatu/obsidianGP",
+        "test-token",
+        api_url="https://api.github.com",
+        timeout=1.0,
+    )
+    budget = module.GitHubGetRequestBudget(limit=5)
+
+    with pytest.raises(GitDataError) as raised:
+        port._request(
+            "GET",
+            "/repos/yeatu/obsidianGP/git/commits/" + "a" * 40,
+            request_budget=budget,
+        )
+
+    message = str(raised.value)
+    assert f"HTTP {status}" in message
+    assert "do not retry immediately" in message
+    for hint in expected_hints:
+        assert hint in message
+    assert "must-not-be-exposed" not in message
+    assert "private response body" not in message
+    assert attempts["count"] == 1
+    assert budget.used == 1
+    assert sleeps == []
