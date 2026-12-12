@@ -1505,3 +1505,52 @@ def test_compact_interaction_projector_accepts_empty_and_incrementally_split_arr
     empty.feed(b"[]")
     empty.finish()
     assert empty_observed == []
+
+
+def test_candidate_v2_recent_context_normalizes_offsets_and_breaks_timestamp_ties() -> None:
+    port = _v2_port(count=4)
+    initial_reader = MemoryReader(port)
+    catalogue = json.loads(port.files[CATALOGUE_PATH])
+    original_digests = initial_reader._catalogue_family_digests(
+        COMMIT,
+        catalogue,
+        "interaction_records",
+        maximum=1000,
+    )
+    timestamps = {
+        0: ("z-session", "2026-12-12T10:00:00+09:00"),
+        1: ("a-session", "2026-12-12T01:00:00Z"),
+        2: ("z-session", "2026-12-12T00:59:59Z"),
+        3: ("a-session", "2026-12-11T23:59:59Z"),
+    }
+    updated_digests: dict[int, str] = {}
+    for digest in original_digests:
+        raw = port.files[
+            f"memory/v1/objects/sha256/{digest.split(':', 1)[1]}.json"
+        ]
+        record = json.loads(raw)
+        session_id, created_at = timestamps[record["sequence"]]
+        record["session_id"] = session_id
+        record["created_at"] = created_at
+        record["interaction_id"] = logical_record_id(record, "interaction_id")
+        updated_digests[record["sequence"]] = _replace_v2_family_object(
+            port,
+            "interaction_records",
+            digest,
+            canonical_json_bytes(record),
+        )
+
+    recent = MemoryReader(port).build_recent_context(
+        limit=2,
+        include_transcripts=False,
+        states=None,
+        commit_sha=COMMIT,
+    )
+
+    # 10:00 at +09:00 and 01:00 at Z are the same instant. The two
+    # older UTC timestamps must fall outside the global newest-two window.
+    expected_sequences = sorted((0, 1), key=lambda sequence: updated_digests[sequence])
+    assert [item["sequence"] for item in recent["sessions"]] == expected_sequences
+    assert [
+        item["interaction_ref"] for item in recent["sessions"]
+    ] == [updated_digests[sequence] for sequence in expected_sequences]
