@@ -409,7 +409,10 @@ def test_gitdata_does_not_retry_rate_limited_429_get_and_charges_one_budget_slot
                 request.full_url,
                 429,
                 "secondary rate limit",
-                hdrs=None,
+                hdrs={
+                    "Retry-After": "60",
+                    "X-RateLimit-Reset": "1797001234",
+                },
                 fp=io.BytesIO(b""),
             )
         return fake.urlopen(request, timeout)
@@ -424,7 +427,10 @@ def test_gitdata_does_not_retry_rate_limited_429_get_and_charges_one_budget_slot
     )
     budget = module.GitHubGetRequestBudget(limit=5)
 
-    with pytest.raises(GitDataError, match="HTTP 429"):
+    with pytest.raises(
+        GitDataError,
+        match=r"HTTP 429.*Retry-After=60.*X-RateLimit-Reset=1797001234",
+    ):
         port._request(
             "GET",
             f"/repos/yeatu/obsidianGP/git/commits/{fake.branch_head}",
@@ -438,6 +444,47 @@ def test_gitdata_does_not_retry_rate_limited_429_get_and_charges_one_budget_slot
     assert sleeps == []
 
 
+
+
+def test_gitdata_surfaces_403_rate_limit_reset_without_retry(monkeypatch):
+    import sfra_memory.github_gitdata as module
+
+    attempts = {"count": 0}
+    sleeps = []
+
+    def forbidden_once(request, timeout):
+        attempts["count"] += 1
+        raise HTTPError(
+            request.full_url,
+            403,
+            "API rate limit exceeded",
+            hdrs={"X-RateLimit-Reset": "1797002345"},
+            fp=io.BytesIO(b""),
+        )
+
+    monkeypatch.setattr(module, "urlopen", forbidden_once)
+    monkeypatch.setattr(module.time, "sleep", lambda seconds: sleeps.append(seconds))
+    port = GitHubGitDataPort(
+        "yeatu/obsidianGP",
+        "test-token",
+        api_url="https://api.github.com",
+        timeout=1.0,
+    )
+    budget = module.GitHubGetRequestBudget(limit=5)
+
+    with pytest.raises(
+        GitDataError,
+        match=r"HTTP 403.*X-RateLimit-Reset=1797002345",
+    ):
+        port._request(
+            "GET",
+            f"/repos/yeatu/obsidianGP/git/commits/{'a' * 40}",
+            request_budget=budget,
+        )
+
+    assert attempts["count"] == 1
+    assert budget.used == 1
+    assert sleeps == []
 
 
 def test_gitdata_prefix_iterator_rejects_incomplete_api_budget_before_http(monkeypatch):
