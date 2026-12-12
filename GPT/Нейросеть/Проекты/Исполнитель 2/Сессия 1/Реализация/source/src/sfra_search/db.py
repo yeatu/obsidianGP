@@ -812,11 +812,15 @@ class SFRAIndex:
                 Normally a multi-token fallback requires at least two distinct informative
                 query terms in one explicit source-document group. The grouped path treats
                 an anchor in at most 2% of active documents (with a one-document floor) as
-                rare. The single-exact-token exception below uses a strict percentage check
-                so one-off words in small corpora are not misclassified as rare identity
-                anchors. Without a rare anchor, the candidate itself must match at least half
-                of the distinct informative query terms (minimum two), and the group must
-                still contain a selective term (at most 10% of active documents).
+                rare. The default single-exact-token path uses the strict 2% ceiling. A
+                separate identity exception requires exactly one matching document, a
+                title-cased query token after other query words, and a matching two-word
+                title-cased name in that source; its corpus share may not exceed 5%. This
+                preserves a unique full-name anchor in a mid-sized index without admitting
+                a common token or an ambiguous repeated name. Without an accepted anchor,
+                the candidate itself must match at least half of the distinct informative
+                query terms (minimum two), and the group must still contain a selective
+                term (at most 10% of active documents).
                 Groups are limited to the same source document and an explicit parent/child,
                 shared-parent sibling, or non-empty shared heading-path relationship.
 
@@ -899,11 +903,55 @@ class SFRAIndex:
                     rare_exact_anchor = (
                         only_term_frequency * 100 <= active_document_count * 2
                     )
-                    if not (legacy_single_term or rare_exact_anchor):
-                        return set()
                     only_term_hits = {
                         int(hit["version_id"]) for hit in next(iter(term_hits.values()))
                     }
+
+                    # Keep a narrow identity path for a unique capitalized name
+                    # fragment that appears inside a full two-word proper name in
+                    # the source itself. This is intentionally separate from the
+                    # generic 2% rare-token rule: it requires one matching document
+                    # and caps the corpus share at 5%, so 1/32 is eligible while
+                    # 1/11 and two matches in 2/50 are not.
+                    unique_name_hits: set[int] = set()
+                    if (
+                        only_term_frequency == 1
+                        and only_term_frequency * 100 <= active_document_count * 5
+                    ):
+                        query_name_anchors = [
+                            match.group(1)
+                            for match in re.finditer(
+                                r"(?<!\w)([A-ZА-ЯЁ][a-zа-яё]{2,})(?!\w)",
+                                query,
+                            )
+                            if query[:match.start()].strip()
+                        ]
+                        for anchor in query_name_anchors:
+                            if anchor.casefold() != only_term:
+                                continue
+                            name_pattern = re.compile(
+                                rf"(?<!\w){re.escape(anchor)}\s+[A-ZА-ЯЁ][a-zа-яё]{{2,}}(?!\w)"
+                            )
+                            for candidate in fallback_rows:
+                                version_id = int(candidate["version_id"])
+                                if version_id not in only_term_hits:
+                                    continue
+                                source_fields = (
+                                    candidate["raw_text"],
+                                    candidate["title_original"],
+                                    candidate["heading_original"],
+                                    candidate["path_original"],
+                                )
+                                if any(
+                                    isinstance(value, str) and name_pattern.search(value)
+                                    for value in source_fields
+                                ):
+                                    unique_name_hits.add(version_id)
+
+                    if unique_name_hits:
+                        return unique_name_hits
+                    if not (legacy_single_term or rare_exact_anchor):
+                        return set()
                     return {
                         int(candidate["version_id"])
                         for candidate in fallback_rows
