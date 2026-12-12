@@ -459,3 +459,26 @@ This block supersedes earlier pending B+ and public-Auditor status entries above
 
 All listed work remains synthetic and owner-gated. No production memory writes/migration, live Vault/source reads, network Tree GET accounting, taxonomy activation, W1, permissions/deployment changes or Gateway work.
 
+
+
+## Exact-head B+ / Auditor / V3 transcript refresh — 12 December 2026
+
+This checkpoint supersedes earlier pending entries for the same candidates. Exact-head status only; no result transfers between branch heads.
+
+### B+ and public EventLedger Auditor
+
+- #953 selected-child B+ point lookups: HEAD `1d9c89300987d174940d4af6af38d8ccc77c0125`, based on #947 `12862db93b65e0fd9823274e3c56a48636bc1991`. Persisted `_load()` validates all sibling descriptors through primitive fields without allocating sibling/aggregate NodeRefs; `get()` creates only the selected child per level. Cold-cache persisted lookup covers ordered, mapping and membership; fanouts 3/16/256 are measured. Foundation 908 passed in 211.12s (#49008174232); Producer 2 passed (#49008174135). Draft.
+- #965 malformed B+ descriptors: HEAD `607b20c191e1066e0f4d44fddcf3b5356521905a`, based on #953 above. Seven root descriptor corruptions fail before child hydration; each reads only the pinned root and constructs zero NodeRefs. Foundation 915 passed in 165.13s (#49008945847); Producer 2 passed (#49008945749). Test-only, Draft.
+- #963 canonical 65k public Auditor replay: HEAD `36ea005e8217220d7e2a94c987b82f7bad9fa331`, based on current #953 `1d9c893...`. One parameterized test runs 4,097 events/65 pages and 65,537 events/1,025 pages at page size 64, leaf/fanout 32/32. The 65,537 case crosses the 65,536-event / 2,048-leaf boundary. It validates ordered pages, mapping roots, EventRecord identity/hash chain, exact commit pinning and terminal zero-orphan EventRecord census. Foundation 909 passed in 534.67s (#49008744270); Producer 2 passed (#49008743710). This replaces the earlier #938/#957 children that targeted an older #953 base.
+- The 65,537-event result remains synthetic local-adapter public replay, not network Git Tree GET accounting, process RSS measurement or a one-million-event full Auditor run. #891's one-million-reference B+ traversal is separate evidence.
+
+### Search / Reader / payload stack
+
+- #962 unified Reader assignment paging: HEAD `13f26c28c48ac34e0647544771f40e8075abf08a`, based on #903. A Knowledge/Interaction/Artifact query traverses 133 assignments in exactly two pages once, hydrates each unique assignment once and pins all reads to one exact commit. Foundation 866 passed in 129.84s (#49008334598); Producer 2 passed (#49008334536). Test-only.
+- #908 high-level V3 payload writer / streaming transcript validator: HEAD `f164a9d98fe2b49358996999a7ec54ff68aea32c`, based on #903. Adds high-level Interaction and Artifact payload helpers using immutable sharded chunks and location descriptors. The incremental transcript scanner frames entries with UTF-8/string/escape/depth state and decodes each completed entry once; it no longer reparses a growing incomplete prefix. A >1 MiB single-entry test with 4 KiB chunks instruments `raw_decode` and asserts exactly one decode. UTF-8 split regression includes quotes, backslash, braces and brackets in string content. Foundation 900 passed in 131.87s (#49009701824); Producer 2 passed (#49009701803). Candidate-only fake-port capability; no real GitHub write.
+- #954 typed assignment replay target integrity: HEAD `8fb1ee59d54fbebe2ef3f499a11ea71659126a3b`, based on #919 `084a2308dc3141d99e40940539960ad8038d4c23`. Entity/Relation assignment idempotent replay revalidates the exact current Knowledge Registry and rejects corruption or missing typed target without another commit/snapshot. Foundation 918 passed in 123.54s (#49005382066); Producer 2 passed (#49005382008).
+- #961 immutable descendant fixture semantics: HEAD `70874f53ee60829a8b02cb171800fcc1d87c83c3`, based on #954. V2 schema/tail and V3 lineage-sidecar corruptions now use immutable descendant snapshots; original commit bytes remain intact. Foundation 918 passed in 140.57s (#49007150342); Producer 2 passed (#49007150377).
+- #951 consolidated taxonomy Store/Entity Reader test child: HEAD `4dda2f8b7979647e609fa1a30aa0773851f60d8d`, based on #929. Carries every 57 test functions from #942 and every 53 from #943, plus two additional regressions. Foundation 932 passed in 146.47s (#49003954492); Producer 2 passed (#49003954507).
+- #952 review-state taxonomy replay guard: HEAD `9919a720a79c687eed5cf6675f317ca11f4a3394`, based on synchronized #929 `dfefb66...`. Explicit `reserve_next_snapshot` separates read-only review replay from new proposal slot reservation; exact review-v501/1,000 snapshot history passes replay but cannot be extended. Foundation 933 passed in 123.06s (#49005114313); Producer 2 passed (#49005114296). Preferred over status-derived duplicate branches #956/#958.
+
+All candidates remain Draft/open and unmerged pending stack sequencing and owner acceptance. No production writes, source/Vault reads, migration, taxonomy activation, W1, deployment or Gateway work.
