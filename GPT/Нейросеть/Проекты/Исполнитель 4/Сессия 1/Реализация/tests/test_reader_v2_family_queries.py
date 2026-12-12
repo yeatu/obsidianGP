@@ -2318,3 +2318,33 @@ def test_payload_readers_reject_invalid_object_digest_before_snapshot(
         match="object reference is not an exact SHA-256 identity",
     ):
         method(**{argument_name: invalid_digest})  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize(
+    "invalid_commit_sha",
+    ["", False, 0, [], {}],
+    ids=["empty-string", "false", "zero", "empty-list", "empty-mapping"],
+)
+def test_explicit_invalid_commit_sha_never_falls_back_to_branch_head_before_reads(
+    invalid_commit_sha: object,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    port = ExactCommitFamilyPort()
+    branch_head_calls: list[str] = []
+    original_branch_head = port.branch_head
+
+    def track_branch_head(branch: str = BRANCH) -> str:
+        branch_head_calls.append(branch)
+        return original_branch_head(branch)
+
+    monkeypatch.setattr(port, "branch_head", track_branch_head)
+    reader = MemoryReader(port)
+
+    with pytest.raises(MemoryReadError, match="memory commit identity is invalid"):
+        reader.read_catalogue_page(
+            "knowledge_records",
+            commit_sha=invalid_commit_sha,  # type: ignore[arg-type]
+        )
+
+    assert branch_head_calls == []
+    assert port.calls == []
