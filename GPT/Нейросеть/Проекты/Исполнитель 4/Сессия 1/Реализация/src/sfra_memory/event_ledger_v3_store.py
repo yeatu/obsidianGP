@@ -1140,76 +1140,62 @@ def _preflight_taxonomy_snapshot_event_references(
         raise MemoryStoreError(
             "candidate taxonomy EventLedger writer is not pinned to the exact commit"
         )
-    # Keep the mutable append writer's lazy caches untouched. The initial
-    # EventLedger view may contain immutable nodes that are still resident only
-    # in its exact-commit cache (for example a synthetic bootstrap root). Expose
-    # those already-verified bytes through a read-only overlay so the cloned
-    # reader can evict its own cache without mutating the append writer.
-    cached_nodes: dict[str, bytes] = {}
-    for tree in (
-        writer._pair.ordered,
-        writer._pair.event_ids,
-        writer._pair.event_digests,
-        writer._pair.payload_chunks,
-    ):
-        for source in (tree.nodes, tree.created_nodes):
-            for digest, raw in source.items():
-                previous = cached_nodes.get(digest)
-                if previous is not None and previous != raw:
-                    raise MemoryStoreError(
-                        "candidate taxonomy EventLedger node caches disagree on immutable bytes"
-                    )
-                cached_nodes[digest] = raw
-
-    class _ExactCommitNodeOverlay:
-        def __init__(self) -> None:
-            self._port = store.port
-
-        @staticmethod
-        def _digest_for_path(path: str) -> str | None:
-            if not isinstance(path, str) or not path.startswith(EVENT_LEDGER_NODE_PATH_PREFIX):
-                return None
-            relative = path[len(EVENT_LEDGER_NODE_PATH_PREFIX):]
-            if relative.endswith(".json"):
-                relative = relative[:-5]
-            parts = relative.split("/")
-            if len(parts) == 1 and re.fullmatch(r"[0-9a-f]{64}", parts[0]):
-                return "sha256:" + parts[0]
-            if (
-                len(parts) == 2
-                and re.fullmatch(r"[0-9a-f]{2}", parts[0])
-                and re.fullmatch(r"[0-9a-f]{62}", parts[1])
-            ):
-                return "sha256:" + "".join(parts)
-            return None
-
-        def read_file(self, pinned_commit: str, node_path: str) -> bytes | None:
-            if pinned_commit == commit_sha:
-                digest = self._digest_for_path(node_path)
-                if digest is not None and digest in cached_nodes:
-                    return cached_nodes[digest]
-            return self._port.read_file(pinned_commit, node_path)
-
-        def read_file_streaming(self, pinned_commit: str, node_path: str) -> bytes | None:
-            if pinned_commit == commit_sha:
-                digest = self._digest_for_path(node_path)
-                if digest is not None and digest in cached_nodes:
-                    return cached_nodes[digest]
-            streaming_reader = getattr(self._port, "read_file_streaming", None)
-            if callable(streaming_reader):
-                return streaming_reader(pinned_commit, node_path)
-            return self._port.read_file(pinned_commit, node_path)
-
-    try:
-        read_only_writer = EventLedgerV3IndexWriter.from_root_descriptor(
-            _ExactCommitNodeOverlay(),
+    indexed_event_count = writer.event_count
+    read_only_writer: EventLedgerV3IndexWriter | None = None
+    if indexed_event_count == 0:
+        # Empty candidate ledgers have no persisted root. Their in-memory
+        # bootstrap nodes are not part of this immutable commit and must not
+        # be re-opened as if they were persisted data.
+        if writer.root_sha256 is not None:
+            raise MemoryStoreError(
+                "empty candidate taxonomy EventLedger unexpectedly has a persisted root"
+            )
+        indexed_tail_event_sha = None
+        ordered_events = ()
+    else:
+        # Reopen only the root blob that is actually anchored by the exact
+        # immutable commit. Serializing the mutable writer here would turn
+        # its in-memory tree view into an unpersisted synthetic snapshot.
+        root_sha = writer.root_sha256
+        if not isinstance(root_sha, str) or not _SHA256_RE.fullmatch(root_sha):
+            raise MemoryStoreError(
+                "non-empty candidate taxonomy EventLedger is missing its persisted root anchor"
+            )
+        root_bytes = _read_exact(
+            store,
             commit_sha,
-            writer.root_descriptor(),
+            event_ledger_root_path(root_sha),
         )
-    except EventLedgerV3WriterError as exc:
-        raise MemoryStoreError(
-            f"candidate taxonomy EventLedger read-only traversal could not open its exact root: {exc}"
-        ) from None
+        if (
+            not isinstance(root_bytes, bytes)
+            or not root_bytes
+            or content_digest(root_bytes) != root_sha
+        ):
+            raise MemoryStoreError(
+                "candidate taxonomy EventLedger persisted root is missing or corrupt at its exact commit"
+            )
+        try:
+            read_only_writer = EventLedgerV3IndexWriter.from_root_descriptor(
+                store.port,
+                commit_sha,
+                root_bytes,
+            )
+            if (
+                read_only_writer.event_count != indexed_event_count
+                or read_only_writer.root_sha256 != root_sha
+            ):
+                raise EventLedgerV3WriterError(
+                    "persisted EventLedger root does not match the exact writer anchor"
+                )
+            indexed_tail_event_sha = read_only_writer.tail_event_sha256
+            ordered_events = read_only_writer._pair.ordered.iter_items(
+                clear_cache_after_node=True
+            )
+        except EventLedgerV3WriterError as exc:
+            raise MemoryStoreError(
+                f"candidate taxonomy EventLedger read-only traversal could not open its persisted exact root: {exc}"
+            ) from None
+
 
     initial_bytes = _read_exact(store, commit_sha, TAXONOMY_INITIAL_PATH)
     if (
@@ -1242,9 +1228,6 @@ def _preflight_taxonomy_snapshot_event_references(
     previous_event_sha: str | None = None
     expected_sequence = 1
     try:
-        ordered_events = read_only_writer._pair.ordered.iter_items(
-            clear_cache_after_node=True
-        )
         for ordered_index, event_sha in ordered_events:
             if (
                 type(ordered_index) is not int
@@ -1452,8 +1435,8 @@ def _preflight_taxonomy_snapshot_event_references(
         ) from None
 
     if (
-        expected_sequence != read_only_writer.event_count + 1
-        or previous_event_sha != read_only_writer.tail_event_sha256
+        expected_sequence != indexed_event_count + 1
+        or previous_event_sha != indexed_tail_event_sha
     ):
         raise MemoryStoreError(
             "candidate taxonomy EventLedger traversal did not reconcile with its exact indexed tail"
