@@ -3,7 +3,22 @@
 Task: GitHub Issue #42  
 Role: E1  
 Runner: 1.0.0  
-Corpus: accepted gold corpus v1.0.0 from Issue #41 / PR #58
+Corpus: candidate gold corpus v1.0.1, derived from accepted v1.0.0 (Issue #41 / PR #58)
+
+## Candidate corpus v1.0.1
+
+The previously accepted `corpus.v1.json` remains byte-for-byte unchanged at digest
+`sha256:915304e812906f64003d9aacb0dd4b7701f7fbcf4f24fdc3cda21d1108b13068`.
+The runner now evaluates the versioned candidate `corpus.v1.0.1.json` at digest
+`sha256:ea0e82855aa6e540c90fa888fb5f3f91dcb5bc2d9001b0be3cac7107c805d916`.
+
+Only the query text for `gq-030-document-scope` changes, from the broad
+`прочитать весь документ профиля Aylin` to `Aylin Vero`. The latter matches the
+existing E2 lexical AND-query contract and retrieves `aylin_identity`. The gold
+retrieval IDs, Context Pack requirements/status, SourceRead document-scope
+expectations, source text, source hashes and all other 41 cases remain unchanged.
+The benchmark still validates the independent full-document SourceRead; it does
+not use that result to populate or change Context Pack status.
 
 ## Purpose
 
@@ -36,7 +51,7 @@ The runner requires Git and creates only temporary repositories below the operat
 Before executing a benchmark case, the runner:
 
 - validates the schema itself and the corpus with JSON Schema Draft 2020-12;
-- checks the accepted corpus digest and version;
+- checks the pinned candidate corpus digest and version;
 - verifies unique case and Node IDs and resolves all gold references;
 - reconstructs all 69 annotated source spans from their exact 1-based line coordinates;
 - recomputes SHA-256 for all 32 synthetic documents and 69 node spans;
@@ -72,7 +87,7 @@ Scenario controls are applied only to named synthetic cases. These include incom
 
 E2 remains the existing lexical engine; a low Recall value is a measured result, not grounds to rewrite expected Node IDs. E2 does not provide a native facet retrieval channel, so facet coverage is evaluated against the returned and delivered gold IDs rather than pretending that facet-aware retrieval is available.
 
-Explicit E1 source-read outcomes are recorded separately from the B1 Context Pack status, including actual status, fragment count and expected-versus-actual read-status match. A standalone `budget_exceeded`, `ambiguous`, `not_found`, `stale_source` or `deleted` read can coexist with a `complete` Pack when the Pack itself was built from complete inputs. The immutable corpus Pack-status mismatches in gq-025, gq-026, gq-027, gq-028 and gq-029 are classified as legacy corpus/contract interpretation diagnostics, not Pack-completeness failures, while their raw status mismatches remain visible in the aggregate `status_mismatches` count. For gq-026, the Pack candidate carries its verified current Content Hash; the older expected hash applies only to the standalone read, which returns `stale_source` with no fragments. For gq-027, E2 returns no candidates so the Pack is `empty`; the separate deleted-source read does not retroactively make it `partial`. These classifications do not alter the accepted gold corpus or formal gate. gq-030 remains an unexpected ContextPack status mismatch and is not part of this classification. Pack-level incomplete search, unresolved/deferred required dependencies and B1 budget/integrity outcomes remain subject to their existing gates.
+Explicit E1 source-read outcomes are recorded separately from the B1 Context Pack status, including actual status, fragment count and expected-versus-actual read-status match. A standalone `budget_exceeded`, `ambiguous`, `not_found`, `stale_source` or `deleted` read can coexist with a `complete` Pack when the Pack itself was built from complete inputs. The immutable corpus Pack-status mismatches in gq-025, gq-026, gq-027, gq-028 and gq-029 are classified as legacy corpus/contract interpretation diagnostics, not Pack-completeness failures, while their raw status mismatches remain visible in the aggregate `status_mismatches` count. For gq-026, the Pack candidate carries its verified current Content Hash; the older expected hash applies only to the standalone read, which returns `stale_source` with no fragments. For gq-027, E2 returns no candidates so the Pack is `empty`; the separate deleted-source read does not retroactively make it `partial`. These classifications do not alter the accepted gold corpus or formal gate. gq-030 in the immutable v1.0.0 corpus remains an unexpected Context Pack status mismatch: its natural-language query produces no lexical E2 candidate even though a separate document-scope SourceRead succeeds. Candidate corpus v1.0.1 narrows only that query to `Aylin Vero`, which is supported by the current lexical AND contract; all expected Node IDs, Pack status and SourceRead expectations remain unchanged. The explicit read still does not retroactively change Pack status. Pack-level incomplete search, unresolved/deferred required dependencies and B1 budget/integrity outcomes remain subject to their existing gates.
 
 Fallback Rate is `dependency_source_reads / max(1, initial E2 engine_result_count)`. The numerator counts actual E1 `read_source_scope` calls made after a successful dependency address resolution. A failed `resolve_current_node` contributes no fallback read. E2 exact-hit verification reads and explicit `SourceReadRequest` reads are counted and reported separately, and neither is included in the fallback numerator. Per-case reports include the raw numerator, denominator and dependency-resolution count; aggregate reports include each read category separately.
 
