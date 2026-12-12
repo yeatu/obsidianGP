@@ -511,6 +511,15 @@ def test_persisted_mapping_and_membership_point_lookups_use_selected_child_refs_
     commit_sha = "b" * 40
     port = InMemoryPinnedReadPort(files)
 
+    original_node_ref = catalogue_index.NodeRef
+    constructed_refs: list[str] = []
+
+    def track_node_ref(sha256, minimum, maximum, count):
+        constructed_refs.append(sha256)
+        return original_node_ref(sha256, minimum, maximum, count)
+
+    monkeypatch.setattr(catalogue_index, "NodeRef", track_node_ref)
+
     lazy_trees = (
         (
             "membership",
@@ -545,15 +554,6 @@ def test_persisted_mapping_and_membership_point_lookups_use_selected_child_refs_
         lazy.nodes.clear()
         lazy.refs.clear()
         port.calls.clear()
-
-        original_node_ref = catalogue_index.NodeRef
-        constructed_refs: list[str] = []
-
-        def track_node_ref(sha256, minimum, maximum, count):
-            constructed_refs.append(sha256)
-            return original_node_ref(sha256, minimum, maximum, count)
-
-        monkeypatch.setattr(catalogue_index, "NodeRef", track_node_ref)
         before = len(constructed_refs)
         assert lazy.get(hit_key) == expected_value
         assert len(constructed_refs) - before == expected_height
