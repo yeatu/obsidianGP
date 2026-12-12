@@ -3398,16 +3398,19 @@ def test_v3_store_proposes_taxonomy_atomically_and_audits_without_activation(mon
         *,
         expected_paths=None,
         current_taxonomy=None,
+        reserve_next_snapshot=True,
     ):
         if expected_paths is not None:
-            capacity_timeline_statuses.append(
-                None if current_taxonomy is None else current_taxonomy.get("status")
-            )
+            capacity_timeline_statuses.append((
+                None if current_taxonomy is None else current_taxonomy.get("status"),
+                reserve_next_snapshot,
+            ))
         return original_capacity_preflight(
             candidate_store,
             commit_sha,
             expected_paths=expected_paths,
             current_taxonomy=current_taxonomy,
+            reserve_next_snapshot=reserve_next_snapshot,
         )
 
     monkeypatch.setattr(
@@ -3510,7 +3513,7 @@ def test_v3_store_proposes_taxonomy_atomically_and_audits_without_activation(mon
 
     # New proposal capacity uses the writable parent; replay capacity uses
     # the terminal review snapshot without reserving another history item.
-    assert capacity_timeline_statuses == ["draft", "review"]
+    assert capacity_timeline_statuses == [("draft", True), ("review", False)]
 
     interaction = store.append_record_v3(
         **_append_args(
@@ -3743,7 +3746,7 @@ def test_v3_taxonomy_proposal_rejects_unreferenced_inventory_at_snapshot_ceiling
 
     with pytest.raises(
         MemoryStoreError,
-        match="candidate taxonomy snapshot inventory does not match the exact Auditor timeline",
+        match="candidate taxonomy history has reached the 1,000 snapshot Auditor limit",
     ):
         store.propose_taxonomy_v3(
             proposal,
@@ -3915,6 +3918,13 @@ def test_v3_taxonomy_preflight_rejects_same_count_version_status_substitution(mo
 @pytest.mark.parametrize(
     ("status", "version"),
     [pytest.param("active", 501, id="active-v501-over-auditor-ceiling")],
+)
+@pytest.mark.parametrize(
+    ("status", "version"),
+    [
+        pytest.param("active", 501, id="active-v501-1001-snapshots"),
+        pytest.param("review", 502, id="review-v502-1002-snapshots"),
+    ],
 )
 def test_v3_taxonomy_preflight_bounds_expected_history_before_inventory_scan(
     monkeypatch, status, version
@@ -5018,6 +5028,7 @@ def test_v3_taxonomy_preflight_accepts_exact_1000_snapshot_terminal_review_histo
             "version": 501,
             "status": "review",
         },
+        reserve_next_snapshot=False,
     ) == 1000
 
 def test_v3_taxonomy_preflight_reconciles_review_v2_and_review_vN_identity_sets(monkeypatch) -> None:
@@ -5044,6 +5055,7 @@ def test_v3_taxonomy_preflight_reconciles_review_v2_and_review_vN_identity_sets(
             "version": 2,
             "status": "review",
         },
+        reserve_next_snapshot=False,
     ) == 2
 
     review_v3_paths = [initial, review_v2, active_v2, review_v3]
@@ -5061,6 +5073,7 @@ def test_v3_taxonomy_preflight_reconciles_review_v2_and_review_vN_identity_sets(
         store,
         port.head,
         current_taxonomy=review_v3,
+        reserve_next_snapshot=False,
     ) == 4
 
     # A same-count active-v3 substitution is not the final review-v3 state.
@@ -5083,4 +5096,141 @@ def test_v3_taxonomy_preflight_reconciles_review_v2_and_review_vN_identity_sets(
             store,
             port.head,
             current_taxonomy=review_v3,
+            reserve_next_snapshot=False,
+        )
+
+def test_v3_taxonomy_idempotent_replay_reconciles_review_timeline(monkeypatch) -> None:
+    from sfra_memory import event_ledger_v3_store as event_ledger_v3_store_module
+
+    port = _candidate_port()
+    initial_taxonomy_sha = _seed_v3_assignment_environment(port)
+    store = MemoryStore(port)
+    proposal_time = "2026-12-12T19:35:00Z"
+    proposal = json.loads(
+        port.read_file(port.head, "memory/v1/taxonomy/core-v1.json")
+    )
+    proposal.update({
+        "version": 2,
+        "status": "review",
+        "created_at": proposal_time,
+        "parent_taxonomy": {
+            "taxonomy_id": "sfra.core",
+            "version": 1,
+            "sha256": initial_taxonomy_sha,
+        },
+        "description": "Review-state timeline for idempotent Store replay.",
+        "review": None,
+    })
+
+    observed_timeline_calls = []
+    original_capacity_preflight = (
+        event_ledger_v3_store_module._preflight_taxonomy_snapshot_capacity
+    )
+
+    def observe_capacity_preflight(
+        candidate_store,
+        commit_sha,
+        *,
+        expected_paths=None,
+        current_taxonomy=None,
+        reserve_next_snapshot=True,
+    ):
+        if expected_paths is not None:
+            observed_timeline_calls.append((
+                None if current_taxonomy is None else current_taxonomy.get("status"),
+                reserve_next_snapshot,
+            ))
+        return original_capacity_preflight(
+            candidate_store,
+            commit_sha,
+            expected_paths=expected_paths,
+            current_taxonomy=current_taxonomy,
+            reserve_next_snapshot=reserve_next_snapshot,
+        )
+
+    monkeypatch.setattr(
+        event_ledger_v3_store_module,
+        "_preflight_taxonomy_snapshot_capacity",
+        observe_capacity_preflight,
+    )
+
+    proposed = store.propose_taxonomy_v3(
+        proposal,
+        event_id="store-v3-taxonomy-review-idempotent-timeline",
+        actor_type="user",
+        actor_id="synthetic-reviewer",
+        created_at=proposal_time,
+    )
+    replay = store.propose_taxonomy_v3(
+        proposal,
+        event_id="store-v3-taxonomy-review-idempotent-timeline",
+        actor_type="user",
+        actor_id="synthetic-reviewer",
+        created_at=proposal_time,
+    )
+
+    assert proposed.idempotent_replay is False
+    assert replay.idempotent_replay is True
+    assert replay.commit_sha == proposed.commit_sha
+    assert port.commits == 1
+    assert len(port.snapshots) == 2
+    assert observed_timeline_calls == [("draft", True), ("review", False)]
+
+def test_v3_taxonomy_review_replay_at_auditor_ceiling_does_not_reserve_next_snapshot(
+    monkeypatch,
+) -> None:
+    from sfra_memory.event_ledger_v3_store import (
+        MAX_TAXONOMY_SNAPSHOTS,
+        _preflight_taxonomy_snapshot_capacity,
+    )
+
+    port = _candidate_port()
+    store = MemoryStore(port)
+    taxonomy_paths = {"memory/v1/taxonomy/core-v1.json"}
+    for version in range(2, 501):
+        taxonomy_paths.add(
+            f"memory/v1/taxonomy/sfra.core-v{version}-review-" + ("a" * 64) + ".json"
+        )
+        taxonomy_paths.add(
+            f"memory/v1/taxonomy/sfra.core-v{version}-active-" + ("b" * 64) + ".json"
+        )
+    taxonomy_paths.add(
+        "memory/v1/taxonomy/sfra.core-v501-review-" + ("c" * 64) + ".json"
+    )
+    assert len(taxonomy_paths) == MAX_TAXONOMY_SNAPSHOTS
+
+    current_taxonomy = {
+        "taxonomy_id": "sfra.core",
+        "version": 501,
+        "status": "review",
+    }
+    monkeypatch.setattr(
+        port,
+        "iter_paths",
+        lambda _commit_sha, _prefix: iter(sorted(taxonomy_paths)),
+    )
+
+    # A replay adds no new snapshot, so the exact 1,000-item history is valid.
+    assert _preflight_taxonomy_snapshot_capacity(
+        store,
+        port.head,
+        expected_paths=taxonomy_paths,
+        current_taxonomy=current_taxonomy,
+        reserve_next_snapshot=False,
+    ) == MAX_TAXONOMY_SNAPSHOTS
+
+    def unexpected_inventory_scan(_commit_sha, _prefix):
+        pytest.fail("a new proposal at the snapshot ceiling must fail before inventory scan")
+
+    monkeypatch.setattr(port, "iter_paths", unexpected_inventory_scan)
+    with pytest.raises(
+        MemoryStoreError,
+        match="candidate taxonomy history has reached the 1,000 snapshot Auditor limit",
+    ):
+        _preflight_taxonomy_snapshot_capacity(
+            store,
+            port.head,
+            expected_paths=taxonomy_paths,
+            current_taxonomy=current_taxonomy,
+            reserve_next_snapshot=True,
         )
