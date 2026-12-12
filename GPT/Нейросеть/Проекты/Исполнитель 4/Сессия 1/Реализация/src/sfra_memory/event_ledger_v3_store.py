@@ -23,7 +23,6 @@ from .canonical import canonical_json_bytes, content_digest, logical_record_id
 from .catalogue_index import CatalogueIndexError, CatalogueIndexPair
 from .event_ledger import (
     EVENT_LEDGER_HEAD_PATH,
-    EVENT_LEDGER_NODE_PATH_PREFIX,
     MAX_TAXONOMY_SNAPSHOTS,
     TAXONOMY_INITIAL_PATH,
     event_id_key,
@@ -1195,7 +1194,6 @@ def _preflight_taxonomy_snapshot_event_references(
             raise MemoryStoreError(
                 f"candidate taxonomy EventLedger read-only traversal could not open its persisted exact root: {exc}"
             ) from None
-
 
     initial_bytes = _read_exact(store, commit_sha, TAXONOMY_INITIAL_PATH)
     if (
