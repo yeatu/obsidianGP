@@ -1768,9 +1768,26 @@ def test_v3_store_bootstraps_empty_lineage_sidecar_once_for_legacy_ordinary_hist
             sample_interaction("legacy ordinary V3 event predating lineage sidecar"),
         )
     )
-    legacy_snapshot = port.snapshots[legacy.commit_sha]
-    assert FACET_ASSIGNMENT_LINEAGE_HEAD_PATH in legacy_snapshot
-    legacy_snapshot.pop(FACET_ASSIGNMENT_LINEAGE_HEAD_PATH)
+    legacy_sidecar = port.read_file(
+        legacy.commit_sha,
+        FACET_ASSIGNMENT_LINEAGE_HEAD_PATH,
+    )
+    assert legacy_sidecar is not None
+    legacy_head_without_sidecar = port.commit_files(
+        {},
+        expected_head=legacy.commit_sha,
+        message="synthetic legacy V3 descendant without lineage sidecar",
+        remove_paths=(FACET_ASSIGNMENT_LINEAGE_HEAD_PATH,),
+    )
+    assert legacy_head_without_sidecar != legacy.commit_sha
+    assert port.read_file(
+        legacy.commit_sha,
+        FACET_ASSIGNMENT_LINEAGE_HEAD_PATH,
+    ) == legacy_sidecar
+    assert port.read_file(
+        legacy_head_without_sidecar,
+        FACET_ASSIGNMENT_LINEAGE_HEAD_PATH,
+    ) is None
     history_scans.clear()
 
     # The next normal V3 append checks the one-record historical prefix, then
@@ -1809,8 +1826,8 @@ def test_v3_store_bootstraps_empty_lineage_sidecar_once_for_legacy_ordinary_hist
     assert second_sidecar["event_ledger_root_sha256"] == second_event_head["root_sha256"]
     assert second_sidecar["event_ledger_root_sha256"] != first_sidecar["event_ledger_root_sha256"]
     assert history_scans == [1]
-    assert port.commits == 3
-    assert len(port.snapshots) == 4
+    assert port.commits == 4
+    assert len(port.snapshots) == 5
     assert port.force_used is False
 
     from sfra_memory.event_ledger import audit_event_ledger_stream
