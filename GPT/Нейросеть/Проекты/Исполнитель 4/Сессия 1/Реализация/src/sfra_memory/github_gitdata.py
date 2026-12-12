@@ -295,7 +295,6 @@ class GitHubGitDataPort:
                     and (
                         rate_limit_headers.get("X-RateLimit-Remaining") == "0"
                         or rate_limit_headers.get("Retry-After") is not None
-                        or rate_limit_headers.get("X-RateLimit-Reset") is not None
                     )
                 )
                 if rate_limited:
