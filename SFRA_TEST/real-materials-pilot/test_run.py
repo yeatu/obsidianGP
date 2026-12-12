@@ -165,7 +165,7 @@ def test_manual_dispatch_runs_gq030_regressions_before_source_checkout() -> None
         "partial_fallback_rejects_exact_name_above_rare_anchor_threshold",
         "partial_fallback_does_not_promote_unique_title_case_word_without_full_name",
         "unique_name_anchor_suppresses_unrelated_exact_group_candidates",
-        "unique_name_anchor_prefers_focused_identity_section_over_document_root",
+        "partial_fallback_keeps_unique_name_when_other_exact_terms_hit_unrelated_documents",
     ):
         assert test_name in workflow
 

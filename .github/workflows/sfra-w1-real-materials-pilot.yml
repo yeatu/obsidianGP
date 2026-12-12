@@ -143,7 +143,7 @@ jobs:
         run: |
           set -euo pipefail
           E2_TESTS="GPT/Нейросеть/Проекты/Исполнитель 2/Сессия 1/Реализация/source/tests/test_search_index.py"
-          python -m pytest -q "$E2_TESTS" -k "partial_fallback_keeps_unique_full_name_anchor_in_32_document_index or partial_fallback_rejects_exact_name_above_rare_anchor_threshold or partial_fallback_does_not_promote_unique_title_case_word_without_full_name or unique_name_anchor_suppresses_unrelated_exact_group_candidates or unique_name_anchor_prefers_focused_identity_section_over_document_root"
+          python -m pytest -q "$E2_TESTS" -k "partial_fallback_keeps_unique_full_name_anchor_in_32_document_index or partial_fallback_rejects_exact_name_above_rare_anchor_threshold or partial_fallback_does_not_promote_unique_title_case_word_without_full_name or unique_name_anchor_suppresses_unrelated_exact_group_candidates or partial_fallback_keeps_unique_name_when_other_exact_terms_hit_unrelated_documents"
 
       - name: Check out canonical source at the exact source SHA
         uses: actions/checkout@v4
