@@ -1873,6 +1873,7 @@ def audit_event_ledger_stream(
 
     def request_budget_kwargs() -> dict[str, Any]:
         return {} if api_request_budget is None else {"request_budget": api_request_budget}
+
     if network_backed and not callable(budgeted_exact_read):
         # Refuse before HEAD/root path resolution: even bootstrap reads can
         # issue multiple uncached Tree GETs and must never run unmetered.
