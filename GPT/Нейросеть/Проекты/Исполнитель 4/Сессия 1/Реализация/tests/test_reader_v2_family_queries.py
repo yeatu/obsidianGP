@@ -1435,6 +1435,26 @@ def test_compact_interaction_projector_rejects_malformed_json_arrays(payload: by
         projector.finish()
 
 
+def test_compact_interaction_projector_maps_deep_json_recursion_to_reader_error() -> None:
+    depth = 10_000
+    transcript = (
+        b'[{"entry_type":"message","nested":'
+        + (b'{"x":' * depth)
+        + b"0"
+        + (b"}" * depth)
+        + b"}]"
+    )
+    observed: list[dict] = []
+    projector = reader_module._JsonArrayObjectProjector(observed.append)
+    split_at = len(transcript) // 2
+
+    with pytest.raises(MemoryReadError, match="supported JSON nesting depth"):
+        projector.feed(transcript[:split_at])
+        projector.feed(transcript[split_at:])
+
+    assert observed == []
+
+
 def test_compact_interaction_projector_accepts_empty_and_incrementally_split_arrays() -> None:
     observed: list[dict] = []
     projector = reader_module._JsonArrayObjectProjector(observed.append)
