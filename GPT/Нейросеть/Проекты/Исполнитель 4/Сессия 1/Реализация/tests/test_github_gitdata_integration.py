@@ -458,7 +458,10 @@ def test_gitdata_surfaces_403_rate_limit_reset_without_retry(monkeypatch):
             request.full_url,
             403,
             "API rate limit exceeded",
-            hdrs={"X-RateLimit-Reset": "1797002345"},
+            hdrs={
+                "X-RateLimit-Remaining": "0",
+                "X-RateLimit-Reset": "1797002345",
+            },
             fp=io.BytesIO(b""),
         )
 
