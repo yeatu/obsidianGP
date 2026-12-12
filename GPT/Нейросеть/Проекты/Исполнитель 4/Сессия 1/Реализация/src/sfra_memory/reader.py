@@ -1759,6 +1759,12 @@ class MemoryReader:
         commit_sha: str | None = None,
     ) -> list[dict[str, Any]]:
         """List v1 interactions; candidate-v2 callers use bounded query paths."""
+        if session_id is not None and not isinstance(session_id, str):
+            raise ValueError("session_id must be a string or None")
+        if limit is not None and (
+            type(limit) is not int or not 1 <= limit <= _MAX_INTERACTION_RECORDS
+        ):
+            raise ValueError("limit must be between 1 and 1000")
         self._validate_interaction_states_filter(states)
         head, catalogue = self._snapshot(commit_sha)
         return self._list_interactions_from_snapshot(
