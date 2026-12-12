@@ -2680,3 +2680,70 @@ def test_v3_reader_attaches_relation_facet_assignment_and_rejects_missing_relati
     assert first.sequence == 1
     assert second.sequence == 2
     assert appended_relation.sequence == 3
+
+
+def test_v3_store_rejects_unsupported_superseded_assignment_before_commit() -> None:
+    port = _candidate_port()
+    taxonomy_sha = _seed_v3_assignment_environment(port)
+    store = MemoryStore(port)
+
+    proposal = _v3_assignment_with_taxonomy(taxonomy_sha)
+    proposed = store.append_record_v3(
+        **_v3_assignment_args(proposal, "store-v3-superseded-proposal")
+    )
+    before_head = port.head
+    before_commits = port.commits
+    before_snapshots = len(port.snapshots)
+
+    proposed_with_predecessor = dict(proposal)
+    proposed_with_predecessor.update({
+        "state": "proposed",
+        "origin": "model",
+        "created_at": "2026-12-09T10:16:00Z",
+        "supersedes": proposal["assignment_id"],
+        "review": None,
+    })
+    proposed_with_predecessor["assignment_id"] = logical_record_id(
+        proposed_with_predecessor,
+        "assignment_id",
+    )
+
+    with pytest.raises(
+        MemorySchemaError,
+        match="proposed assignments cannot carry a supersedes predecessor",
+    ):
+        store.append_record_v3(
+            **_v3_assignment_args(
+                proposed_with_predecessor,
+                "store-v3-proposal-with-predecessor",
+                actor_type="system",
+                actor_id="synthetic-system",
+            )
+        )
+
+    superseded = dict(proposal)
+    superseded.update({
+        "state": "superseded",
+        "origin": "model",
+        "created_at": "2026-12-09T10:17:00Z",
+        "supersedes": proposal["assignment_id"],
+        "review": None,
+    })
+    superseded["assignment_id"] = logical_record_id(superseded, "assignment_id")
+
+    with pytest.raises(
+        MemorySchemaError,
+        match="does not yet support superseded assignment records",
+    ):
+        store.append_record_v3(
+            **_v3_assignment_args(
+                superseded,
+                "store-v3-superseded-unsupported",
+                actor_type="system",
+                actor_id="synthetic-system",
+            )
+        )
+
+    assert port.head == before_head == proposed.commit_sha
+    assert port.commits == before_commits == 1
+    assert len(port.snapshots) == before_snapshots == 2
