@@ -1772,6 +1772,8 @@ def test_v3_high_level_interaction_normalizes_canonicalization_value_errors_befo
     assert port.head == original_head
     assert port.commits == 0
     assert len(port.snapshots) == 1
+
+
 def test_v3_writer_retries_after_a_competing_v3_append_wins_fast_forward_race() -> None:
     class CompetingV3AppendPort(FakeGitDataPort):
         def __init__(self):
