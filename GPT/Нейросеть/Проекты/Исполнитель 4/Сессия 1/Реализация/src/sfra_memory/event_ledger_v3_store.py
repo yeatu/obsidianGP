@@ -623,7 +623,7 @@ def _prepare_payload(
         if record_schema_validator is None or not callable(
             getattr(record_schema_validator, "validate", None)
         ):
-            raise _CanonicalInteractionEntriesError(
+            raise MemoryStoreError(
                 "chunked interaction transcript has no exact-commit record schema validator"
             )
         candidate_record = dict(supplied)
@@ -632,7 +632,7 @@ def _prepare_payload(
         try:
             record_schema_validator.validate(candidate_record)
         except ValidationError:
-            raise _CanonicalInteractionEntriesError(
+            raise MemoryStoreError(
                 "chunked interaction transcript entry does not satisfy the exact-commit interaction schema"
             ) from None
 
@@ -664,8 +664,10 @@ def _prepare_payload(
             transcript_projector.finish()
     except PayloadChunkManifestError as exc:
         raise MemoryStoreError(f"candidate v3 payload chunk verification failed: {exc}") from None
-    except _CanonicalInteractionEntriesError as exc:
-        raise MemoryStoreError(str(exc)) from None
+    except _CanonicalInteractionEntriesError:
+        raise MemoryStoreError(
+            "chunked interaction transcript is not canonical JSON entries"
+        ) from None
 
     has_decisions = (
         transcript_projector.has_decisions
