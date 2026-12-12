@@ -2297,8 +2297,28 @@ def test_list_knowledge_records_rejects_invalid_limit_before_snapshot(
 )
 @pytest.mark.parametrize(
     "invalid_digest",
-    ["", None, False, 0, "sha256:" + "G" * 64, "sha256:" + "a" * 63],
-    ids=["empty", "none", "false", "zero", "uppercase-hex", "short-digest"],
+    [
+        "",
+        None,
+        False,
+        0,
+        COMMIT,  # Valid Git commit SHA, not a content digest.
+        [],
+        {},
+        "sha256:" + "G" * 64,
+        "sha256:" + "a" * 63,
+    ],
+    ids=[
+        "empty",
+        "none",
+        "false",
+        "zero",
+        "raw-git-commit-sha",
+        "list",
+        "mapping",
+        "uppercase-hex",
+        "short-digest",
+    ],
 )
 def test_payload_readers_reject_invalid_object_digest_before_snapshot(
     reader_method: str,
