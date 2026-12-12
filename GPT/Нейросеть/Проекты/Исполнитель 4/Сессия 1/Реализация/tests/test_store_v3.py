@@ -850,10 +850,24 @@ def test_v3_artifact_store_reader_and_public_auditor_share_exact_commit() -> Non
     assert appended_interaction.commit_sha != appended.commit_sha
 
     # Reader must resolve both v3 namespaces through the same final exact
-    # snapshot and expose bytes only after part and aggregate checks.
+    # snapshot. Exercise the public artifact query first, then restore the
+    # payload through the object returned by that query at the same commit.
     reader = MemoryReader(port)
+    queried_artifacts = reader.query_artifacts(
+        artifact_kind="other",
+        source_repository="yeatu/obsidianGP",
+        source_branch="main",
+        source_scope="ГП/",
+        source_commit_sha="a" * 40,
+        limit=10,
+        commit_sha=appended_interaction.commit_sha,
+    )
+    assert len(queried_artifacts) == 1
+    queried_artifact = queried_artifacts[0]
+    assert queried_artifact["object_sha256"] == appended.object_sha256
+    assert queried_artifact["record"]["artifact_id"] == persisted["artifact_id"]
     restored = reader.load_artifact_payload(
-        appended.object_sha256,
+        queried_artifact["object_sha256"],
         commit_sha=appended_interaction.commit_sha,
     )
     assert restored == payload_bytes
