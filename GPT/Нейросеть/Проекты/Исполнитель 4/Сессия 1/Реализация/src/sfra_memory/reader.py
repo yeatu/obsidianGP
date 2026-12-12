@@ -423,14 +423,15 @@ class MemoryReader:
                             f"{namespace} manifest location disagrees with the exact EventLedger index"
                         )
                     path = location.path
-                raw = self._read_exact_file(head, path)
-                if isinstance(raw, bytes) and on_chunk is not None:
-                    on_chunk(raw)
-                return raw
+                return self._read_exact_file(head, path)
 
             return verify_payload_chunk_manifest(
                 parsed,
                 read_part=read_part,
+                on_verified_part=(
+                    (lambda _part, chunk: on_chunk(chunk))
+                    if on_chunk is not None else None
+                ),
             )
         except PayloadChunkManifestError:
             raise MemoryReadError(
