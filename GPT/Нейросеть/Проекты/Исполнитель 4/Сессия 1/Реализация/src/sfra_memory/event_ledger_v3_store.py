@@ -957,6 +957,7 @@ def append_record_v3(
                         None,
                         lambda exact_head, path: _read_exact(store, exact_head, path),
                         expected_target=assignment_target,
+                        require_target_content_hash=True,
                     )
 
             return AppendResult(
@@ -1018,6 +1019,7 @@ def append_record_v3(
                 next_sequence=sequence,
                 knowledge_index_pair=knowledge_index_pair,
                 knowledge_record_count=knowledge_record_count,
+                require_target_content_hash=True,
             )
         try:
             previous_event_sha = writer.tail_event_sha256

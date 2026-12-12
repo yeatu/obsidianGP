@@ -404,6 +404,7 @@ class MemoryStore:
         next_sequence: int,
         knowledge_index_pair: CatalogueIndexPair | None = None,
         knowledge_record_count: int | None = None,
+        require_target_content_hash: bool = False,
     ) -> bool:
         """Validate one candidate assignment through bounded sidecar point reads, never a v1 list scan."""
         try:
@@ -441,6 +442,7 @@ class MemoryStore:
                     None,
                     self._read_exact_candidate_file,
                     expected_target=target,
+                    require_target_content_hash=require_target_content_hash,
                 )
             facet_id = assignment.get("facet_id")
             facet = next(
@@ -1212,6 +1214,7 @@ class MemoryStore:
         read_exact,
         *,
         expected_target: Mapping[str, Any] | None = None,
+        require_target_content_hash: bool = False,
     ) -> None:
         """Validate one candidate Entity/Relation write using bounded exact-commit pages.
 
@@ -1381,17 +1384,19 @@ class MemoryStore:
                 raise MemorySchemaError(
                     f"candidate facet assignment {target_type} target is missing from the exact knowledge registry"
                 )
-            # New Store writes must pin typed assignments to an immutable Registry revision.
-            # The versioned v1 schema remains permissive only for legacy reads.
-            target_content_hash = expected_target.get("content_hash")
-            if (
-                not isinstance(target_content_hash, str)
-                or not re.fullmatch(r"sha256:[0-9a-f]{64}", target_content_hash)
-                or target_content_hash not in expected_target_revision_digests
-            ):
-                raise MemorySchemaError(
-                    f"candidate facet assignment {target_type} target content hash does not match an exact knowledge registry revision"
-                )
+            if require_target_content_hash:
+                # The V3 Store must pin each new typed assignment to an immutable
+                # Registry revision. V2 assignments retain their existing contract.
+                # The versioned v1 schema remains permissive for legacy records.
+                target_content_hash = expected_target.get("content_hash")
+                if (
+                    not isinstance(target_content_hash, str)
+                    or not re.fullmatch(r"sha256:[0-9a-f]{64}", target_content_hash)
+                    or target_content_hash not in expected_target_revision_digests
+                ):
+                    raise MemorySchemaError(
+                        f"candidate facet assignment {target_type} target content hash does not match an exact knowledge registry revision"
+                    )
 
         if incoming is None:
             return

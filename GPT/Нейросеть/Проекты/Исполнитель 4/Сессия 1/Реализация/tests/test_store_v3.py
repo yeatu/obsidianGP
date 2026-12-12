@@ -3829,9 +3829,16 @@ def test_v3_facet_assignment_requires_target_content_hash_from_exact_registry_re
     catalogue["taxonomy"]["sha256"] = taxonomy_sha
     catalogue["taxonomy"]["status"] = "draft"
     assignment_schema = json.loads(port.read_file(seed_head, assignment_schema_path))
-    assignment_schema["properties"]["target"]["properties"]["target_type"] = {
+    target_schema = assignment_schema["properties"]["target"]
+    target_schema["properties"]["target_type"] = {
         "enum": ["artifact", "entity", "relation"]
     }
+    # Match the checked-in v1 contract: target content_hash is optional and
+    # nullable for historical records, although new V3 Store writes require it.
+    target_schema["required"] = [
+        field for field in target_schema["required"] if field != "content_hash"
+    ]
+    target_schema["properties"]["content_hash"]["type"] = ["string", "null"]
     environment_commit = port.commit_files(
         {
             taxonomy_path: taxonomy_bytes,
@@ -3904,6 +3911,8 @@ def test_v3_facet_assignment_requires_target_content_hash_from_exact_registry_re
     })
     if target_hash_case == "mismatched":
         assignment["target"]["content_hash"] = "sha256:" + ("f" * 64)
+    elif target_hash_case == "omitted":
+        assignment["target"].pop("content_hash", None)
     elif target_hash_case == "null":
         assignment["target"]["content_hash"] = None
     assignment["assignment_id"] = logical_record_id(assignment, "assignment_id")
@@ -3937,6 +3946,7 @@ def test_v3_facet_assignment_requires_target_content_hash_from_exact_registry_re
         read_exact,
         *,
         expected_target=None,
+        require_target_content_hash=False,
     ):
         if incoming is None and isinstance(expected_target, dict):
             # Simulate a pre-change writer: the stored assignment omits/changes
@@ -3956,6 +3966,7 @@ def test_v3_facet_assignment_requires_target_content_hash_from_exact_registry_re
             incoming,
             read_exact,
             expected_target=expected_target,
+            require_target_content_hash=require_target_content_hash,
         )
 
     monkeypatch.setattr(
