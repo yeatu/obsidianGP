@@ -2737,7 +2737,10 @@ def audit_event_ledger_stream(
 
                 if record_kind == "knowledge_record" and payload_record.get("record_kind") in {"entity", "relation"}:
                     try:
-                        entity_registry_audit.add_knowledge_record(payload_record)
+                        entity_registry_audit.add_knowledge_record(
+                            payload_record,
+                            object_sha256=payload_sha,
+                        )
                     except EntityRegistryStreamAuditError as exc:
                         raise EventLedgerStreamAuditError(
                             f"Entity Registry record failed identity/bounds validation: {exc}"
@@ -2809,14 +2812,24 @@ def audit_event_ledger_stream(
                     if (
                         isinstance(assignment_target, Mapping)
                         and assignment_target.get("target_type") in {"entity", "relation"}
-                        and not entity_registry_audit.contains_target(
-                            assignment_target.get("target_type"),
-                            assignment_target.get("target_id"),
-                        )
                     ):
-                        raise EventLedgerStreamAuditError(
-                            f"facet assignment {assignment_target.get('target_type')} target is missing from prior Entity Registry events"
-                        )
+                        assignment_target_type = assignment_target.get("target_type")
+                        assignment_target_id = assignment_target.get("target_id")
+                        if not entity_registry_audit.contains_target(
+                            assignment_target_type,
+                            assignment_target_id,
+                        ):
+                            raise EventLedgerStreamAuditError(
+                                f"facet assignment {assignment_target_type} target is missing from prior Entity Registry events"
+                            )
+                        if not entity_registry_audit.contains_target_revision(
+                            assignment_target_type,
+                            assignment_target_id,
+                            assignment_target.get("content_hash"),
+                        ):
+                            raise EventLedgerStreamAuditError(
+                                f"facet assignment {assignment_target_type} target content hash does not match a prior Entity Registry revision"
+                            )
 
                     assignment_id = payload_record.get("assignment_id")
                     taxonomy_ref = payload_record.get("taxonomy")
