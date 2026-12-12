@@ -2077,6 +2077,8 @@ class MemoryReader:
         """Restore session records, optionally including complete persisted entries."""
         if not isinstance(session_id, str) or not session_id:
             raise ValueError("session_id is required")
+        if type(include_transcript) is not bool:
+            raise ValueError("include_transcript must be a boolean")
         head, catalogue = self._snapshot(commit_sha, allow_v2=True)
         found = self._list_interactions_from_snapshot(
             head,
@@ -2142,6 +2144,8 @@ class MemoryReader:
         """Build a compact context block from recent durable interaction records."""
         if type(limit) is not int or not 1 <= limit <= _MAX_INTERACTION_RECORDS:
             raise ValueError("limit must be between 1 and 1000")
+        if type(include_transcripts) is not bool:
+            raise ValueError("include_transcripts must be a boolean")
         head, catalogue = self._snapshot(commit_sha, allow_v2=True)
         candidate_v2 = catalogue.get("format") == "sfra.memory.catalogue.v2"
         records = self._list_interactions_from_snapshot(
