@@ -1183,10 +1183,22 @@ def test_v3_payload_preparation_allows_exact_indexed_flat_chunk_reuse():
             assert namespace == "interactions"
             return descriptors[digest].sha256
 
+    from jsonschema import Draft202012Validator
     from sfra_memory.event_ledger_v3_store import _prepare_payload
 
-    prepared = _prepare_payload(SimpleNamespace(port=ExactReadPort()), HEAD_1, IndexedWriter(),
-                                "interaction_record", record, None)
+    # This unit isolates immutable flat-path reuse. Schema semantics are
+    # exercised by append_record_v3 integration tests; pass an explicit
+    # validator because chunked transcript preparation now requires one.
+    record_schema_validator = Draft202012Validator({"type": "object"})
+    prepared = _prepare_payload(
+        SimpleNamespace(port=ExactReadPort()),
+        HEAD_1,
+        IndexedWriter(),
+        "interaction_record",
+        record,
+        None,
+        record_schema_validator=record_schema_validator,
+    )
 
     assert prepared.manifest is not None
     assert prepared.has_decisions is False
