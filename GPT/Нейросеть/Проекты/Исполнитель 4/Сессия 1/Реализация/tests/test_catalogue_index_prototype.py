@@ -631,8 +631,8 @@ def test_pinned_reader_cursor_round_trip_and_exact_commit_rejection() -> None:
         pytest.param("ordered", "ordered_min_type", "ordered child count/range descriptor", id="ordered-min-type"),
         pytest.param("ordered", "ordered_count_mismatch", "ordered child count/range descriptor", id="ordered-count-mismatch"),
         pytest.param("ordered", "ordered_gap", "ordered child ranges are not contiguous", id="ordered-gap"),
-        pytest.param("mapping", "overlap", "mapping child range descriptor", id="mapping-overlap"),
-        pytest.param("membership", "overlap", "membership child range descriptor", id="membership-overlap"),
+        pytest.param("mapping", "overlap", "mapping child ranges overlap", id="mapping-overlap"),
+        pytest.param("membership", "overlap", "membership child ranges overlap", id="membership-overlap"),
     ],
 )
 def test_persisted_point_lookup_rejects_malformed_child_descriptors_before_child_refs(
