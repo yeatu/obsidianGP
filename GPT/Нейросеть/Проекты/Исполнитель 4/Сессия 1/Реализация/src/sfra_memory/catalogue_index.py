@@ -493,20 +493,41 @@ class PersistentBPlusTree:
             node = self._load(ref)
             if node["leaf"]:
                 entries = node["entries"]
-                keys = entries if self.kind == "membership" else [item[0] for item in entries]
-                at = bisect.bisect_left(keys, key)
-                if at < len(keys) and keys[at] == key:
-                    return entries[at] if self.kind == "membership" else entries[at][1]
+                if self.kind == "membership":
+                    at = bisect.bisect_left(entries, key)
+                    if at < len(entries) and entries[at] == key:
+                        return entries[at]
+                else:
+                    # Leaf entries are canonical two-item JSON lists. Search
+                    # directly with a one-item list prefix instead of
+                    # allocating a second list containing every leaf key.
+                    at = bisect.bisect_left(entries, [key])
+                    if at < len(entries) and entries[at][0] == key:
+                        return entries[at][1]
                 return None
-            children = [
-                NodeRef(item["sha256"], item["min"], item["max"], item["count"])
-                for item in node["children"]
-            ]
-            maxima = [child.maximum for child in children]
-            at = bisect.bisect_left(maxima, key)
-            if at == len(children) or key < children[at].minimum:
+
+            # Child descriptors are already sorted by their maximum key.
+            # Binary-search them in place and materialize only the selected
+            # NodeRef. Building a NodeRef for every sibling and a second
+            # maxima array made each random lookup allocate O(fanout) objects.
+            children = node["children"]
+            low = 0
+            high = len(children)
+            while low < high:
+                middle = (low + high) // 2
+                if children[middle]["max"] < key:
+                    low = middle + 1
+                else:
+                    high = middle
+            if low == len(children) or key < children[low]["min"]:
                 return None
-            ref = children[at]
+            child = children[low]
+            ref = NodeRef(
+                child["sha256"],
+                child["min"],
+                child["max"],
+                child["count"],
+            )
 
     def iter_items(
         self,
