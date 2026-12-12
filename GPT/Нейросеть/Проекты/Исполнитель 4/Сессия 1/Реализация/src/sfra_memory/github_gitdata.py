@@ -578,6 +578,16 @@ class GitHubGitDataPort:
                 raise ValueError(
                     "tree and GitHub GET budgets must share the same parent chain"
                 )
+        elif tree_get_budget is not None:
+            ancestor = tree_get_budget.parent
+            while ancestor is not None and not isinstance(
+                ancestor, GitHubGetRequestBudget
+            ):
+                ancestor = ancestor.parent
+            if ancestor is not None:
+                raise ValueError(
+                    "request_budget is required when tree_get_budget has a GitHub GET budget ancestor"
+                )
         if is_payload_chunk_namespace:
             local_budget_limit = MAX_PAYLOAD_CHUNK_NAMESPACE_TREE_GETS
             local_budget_purpose = f"{prefix_parts[2]} payload chunk namespace inventory"
@@ -823,6 +833,16 @@ class GitHubGitDataPort:
             if ancestor is None:
                 raise ValueError(
                     "tree and GitHub GET budgets must share the same parent chain"
+                )
+        else:
+            ancestor = tree_get_budget.parent
+            while ancestor is not None and not isinstance(
+                ancestor, GitHubGetRequestBudget
+            ):
+                ancestor = ancestor.parent
+            if ancestor is not None:
+                raise ValueError(
+                    "request_budget is required when tree_get_budget has a GitHub GET budget ancestor"
                 )
         if request_budget is None:
             return self._read_file_streaming(
