@@ -1005,7 +1005,7 @@ def test_v3_writer_exhausts_retry_budget_without_partial_loser_commit() -> None:
     assert head["event_count"] == 2
     assert head["sequence"] == 2
     assert head["event_sha256"] == port.competitor_results[-1].event_sha256
-    assert head["previous_event_sha256"] == port.competitor_results[-1].event_sha256
+    assert head["previous_event_sha256"] == port.competitor_results[0].event_sha256
 
     persisted_events = [
         json.loads(snapshot[event_record_path(result.event_sha256)])
