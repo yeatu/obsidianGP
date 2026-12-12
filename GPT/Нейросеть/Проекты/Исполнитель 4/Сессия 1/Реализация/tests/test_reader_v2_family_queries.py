@@ -1422,7 +1422,7 @@ def test_candidate_v2_context_apis_reject_over_limit_interaction_family_before_p
         b'[{"entry_id":"one"}',
         b'[{"entry_id":}]',
         b'["not an entry object"]',
-        b"[\\xff]",
+        bytes((91, 255, 93)),
     ],
 )
 def test_compact_interaction_projector_rejects_malformed_json_arrays(payload: bytes) -> None:
@@ -1439,7 +1439,7 @@ def test_compact_interaction_projector_accepts_empty_and_incrementally_split_arr
     observed: list[dict] = []
     projector = reader_module._JsonArrayObjectProjector(observed.append)
 
-    payload = b' [ {"entry_id":"one"}, {"entry_id":"two","content":"ok"} ] \\n'
+    payload = b' [ {"entry_id":"one"}, {"entry_id":"two","content":"ok"} ] ' + bytes((10,))
     for byte in payload:
         projector.feed(bytes((byte,)))
     projector.finish()
