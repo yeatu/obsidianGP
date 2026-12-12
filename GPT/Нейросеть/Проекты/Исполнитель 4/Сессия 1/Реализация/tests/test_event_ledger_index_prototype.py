@@ -6960,6 +6960,10 @@ def test_public_streaming_auditor_replays_4097_events_across_bounded_pages() -> 
     event_count = 4_097
     page_size = 64
     port, _empty_root = make_empty_atomic_ledger_port()
+    # This is a local in-memory adapter, not a GitHub network client. Its
+    # budgeted helper deliberately charges every exact blob read as a Tree GET;
+    # disable that network-only accounting for this many-event replay fixture.
+    port.read_file_streaming_with_budget = None
 
     event_entries: list[tuple[str, str]] = []
     updates: dict[str, bytes] = {}
