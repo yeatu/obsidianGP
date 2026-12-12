@@ -1739,6 +1739,17 @@ class MemoryReader:
             "total_matches": len(selected),
         }
     
+    @staticmethod
+    def _validate_interaction_states_filter(
+        states: Sequence[str] | None,
+    ) -> None:
+        if states is not None and (
+            isinstance(states, (str, bytes))
+            or not isinstance(states, Sequence)
+            or any(not isinstance(state, str) or not state for state in states)
+        ):
+            raise ValueError("states must be a sequence of non-empty strings or None")
+
     def list_interactions(
         self,
         *,
@@ -1748,6 +1759,7 @@ class MemoryReader:
         commit_sha: str | None = None,
     ) -> list[dict[str, Any]]:
         """List v1 interactions; candidate-v2 callers use bounded query paths."""
+        self._validate_interaction_states_filter(states)
         head, catalogue = self._snapshot(commit_sha)
         return self._list_interactions_from_snapshot(
             head,
@@ -2146,12 +2158,7 @@ class MemoryReader:
             raise ValueError("limit must be between 1 and 1000")
         if type(include_transcripts) is not bool:
             raise ValueError("include_transcripts must be a boolean")
-        if states is not None and (
-            isinstance(states, (str, bytes))
-            or not isinstance(states, Sequence)
-            or any(not isinstance(state, str) or not state for state in states)
-        ):
-            raise ValueError("states must be a sequence of non-empty strings or None")
+        self._validate_interaction_states_filter(states)
         head, catalogue = self._snapshot(commit_sha, allow_v2=True)
         candidate_v2 = catalogue.get("format") == "sfra.memory.catalogue.v2"
         records = self._list_interactions_from_snapshot(
