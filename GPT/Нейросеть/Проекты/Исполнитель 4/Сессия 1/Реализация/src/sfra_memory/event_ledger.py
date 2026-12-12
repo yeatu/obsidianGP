@@ -47,6 +47,7 @@ from .facet_engine import (
     validate_assignment_review_transition,
     validate_facet_assignment,
     validate_taxonomy,
+    validate_taxonomy_activation_preserves_review_snapshot,
 )
 from .entity_registry_stream import (
     EntityRegistryStreamAudit,
@@ -2664,6 +2665,15 @@ def audit_event_ledger_stream(
                         raise EventLedgerStreamAuditError(
                             "taxonomy activation does not review the exact preceding review snapshot"
                         )
+                    try:
+                        validate_taxonomy_activation_preserves_review_snapshot(
+                            timeline_taxonomy,
+                            snapshot,
+                        )
+                    except FacetValidationError:
+                        raise EventLedgerStreamAuditError(
+                            "taxonomy activation changed the exact reviewed snapshot"
+                        ) from None
 
                 timeline_taxonomy = snapshot
                 timeline_taxonomy_digest = payload_sha
@@ -2804,19 +2814,6 @@ def audit_event_ledger_stream(
                         raise EventLedgerStreamAuditError(
                             f"facet-assignment event {sequence} failed schema/taxonomy validation: {type(exc).__name__}"
                         ) from exc
-
-                    assignment_target = payload_record.get("target")
-                    if (
-                        isinstance(assignment_target, Mapping)
-                        and assignment_target.get("target_type") in {"entity", "relation"}
-                        and not entity_registry_audit.contains_target(
-                            assignment_target.get("target_type"),
-                            assignment_target.get("target_id"),
-                        )
-                    ):
-                        raise EventLedgerStreamAuditError(
-                            f"facet assignment {assignment_target.get('target_type')} target is missing from prior Entity Registry events"
-                        )
 
                     assignment_id = payload_record.get("assignment_id")
                     taxonomy_ref = payload_record.get("taxonomy")

@@ -51,8 +51,6 @@ class EntityRegistryStreamAudit:
     def __init__(self) -> None:
         self._entities: list[_RevisionRef] = []
         self._relations: list[_RelationRef] = []
-        self._entity_ids: set[str] = set()
-        self._relation_ids: set[str] = set()
         self._validated = False
 
     @property
@@ -80,16 +78,14 @@ class EntityRegistryStreamAudit:
                 raise EntityRegistryStreamAuditError(
                     f"entity identity record is invalid: {exc}"
                 ) from exc
-            entity_id = str(descriptor["entity_id"])
             self._entities.append(
                 _RevisionRef(
-                    stable_id=entity_id,
+                    stable_id=str(descriptor["entity_id"]),
                     record_id=str(record["record_id"]),
                     supersedes=record.get("supersedes"),
                     position=len(self._entities),
                 )
             )
-            self._entity_ids.add(entity_id)
         elif record.get("record_kind") == "relation":
             if len(self._relations) >= _MAX_RELATIONS:
                 raise EntityRegistryStreamAuditError(
@@ -101,10 +97,9 @@ class EntityRegistryStreamAudit:
                 raise EntityRegistryStreamAuditError(
                     f"relation identity record is invalid: {exc}"
                 ) from exc
-            relation_id = str(descriptor["relation_id"])
             self._relations.append(
                 _RelationRef(
-                    stable_id=relation_id,
+                    stable_id=str(descriptor["relation_id"]),
                     record_id=str(record["record_id"]),
                     supersedes=record.get("supersedes"),
                     source_entity_id=str(descriptor["source_entity_id"]),
@@ -112,17 +107,6 @@ class EntityRegistryStreamAudit:
                     position=len(self._relations),
                 )
             )
-            self._relation_ids.add(relation_id)
-
-    def contains_target(self, target_type: str, target_id: str) -> bool:
-        """Check whether a typed stable target ID has appeared earlier in the event stream."""
-        if not isinstance(target_id, str) or not target_id:
-            return False
-        if target_type == "entity":
-            return target_id in self._entity_ids
-        if target_type == "relation":
-            return target_id in self._relation_ids
-        return False
 
     @staticmethod
     def _latest_revisions(
