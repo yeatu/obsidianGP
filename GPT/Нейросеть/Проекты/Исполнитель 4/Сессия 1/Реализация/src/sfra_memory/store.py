@@ -236,9 +236,12 @@ def _iter_canonical_json_bytes(
     yield from encode(value)
 
 
-def _candidate_v3_interaction_entries_size(entries: list[dict[str, Any]]) -> int:
-    """Measure a canonical transcript without retaining its serialized bytes."""
+def _candidate_v3_interaction_entries_identity(
+    entries: list[dict[str, Any]],
+) -> tuple[int, str]:
+    """Measure canonical bytes and digest without retaining the transcript."""
     total_bytes = 0
+    digest = hashlib.sha256()
     try:
         for fragment in _iter_canonical_json_bytes(
             entries,
@@ -249,19 +252,21 @@ def _candidate_v3_interaction_entries_size(entries: list[dict[str, Any]]) -> int
                     "interaction transcript exceeds the configured total size limit"
                 )
             total_bytes += len(fragment)
+            digest.update(fragment)
     except MemoryStoreError:
         raise
     except (CanonicalizationError, RecursionError, TypeError, ValueError, UnicodeError):
         raise MemoryStoreError(
             "interaction transcript cannot be canonically serialized within the configured bounds"
         ) from None
-    return total_bytes
+    return total_bytes, "sha256:" + digest.hexdigest()
 
 
 def _build_candidate_v3_interaction_manifest(
     entries: list[dict[str, Any]],
     *,
     total_bytes: int,
+    expected_sha256: str,
 ) -> tuple[dict[str, Any], dict[str, bytes]]:
     """Build bounded, distinct-size chunks from a second canonical serialization pass."""
     lengths = _candidate_v3_chunk_lengths(total_bytes)
@@ -320,6 +325,10 @@ def _build_candidate_v3_interaction_manifest(
         )
 
     aggregate_sha256 = "sha256:" + aggregate.hexdigest()
+    if aggregate_sha256 != expected_sha256:
+        raise MemoryStoreError(
+            "interaction transcript changed while bounded chunks were being built"
+        )
     try:
         manifest = build_payload_chunk_manifest_v2(
             namespace="interactions",
@@ -2773,13 +2782,16 @@ class MemoryStore:
         if "transcript_payload" in interaction:
             raise ValueError("high-level interaction V3 append accepts inline entries, not a prebuilt manifest")
 
-        entries_byte_size = _candidate_v3_interaction_entries_size(entries)
+        entries_byte_size, entries_sha256 = _candidate_v3_interaction_entries_identity(
+            entries
+        )
 
         additional_objects: dict[str, bytes] = {}
         if entries_byte_size > _MAX_INLINE_INTERACTION_BYTES:
             manifest, additional_objects = _build_candidate_v3_interaction_manifest(
                 entries,
                 total_bytes=entries_byte_size,
+                expected_sha256=entries_sha256,
             )
             interaction["entries"] = []
             interaction["transcript_payload"] = manifest
