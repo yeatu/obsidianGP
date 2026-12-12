@@ -108,7 +108,7 @@ def _iter_canonical_json_bytes(value: Any) -> Iterator[bytes]:
     def encode_string(text: str) -> Iterator[bytes]:
         # UTF-8 output is never shorter than the number of Unicode code points.
         # Reject a single impossible field before the full NFC scan.
-        if len(text) > _MAX_ARTIFACT_BYTES:
+        if str.__len__(text) > _MAX_ARTIFACT_BYTES:
             raise MemoryStoreError(
                 "interaction transcript exceeds the configured total size limit"
             )
@@ -116,7 +116,7 @@ def _iter_canonical_json_bytes(value: Any) -> Iterator[bytes]:
             raise CanonicalizationError("string must use Unicode NFC normalization")
         yield b'"'
         fragments: list[str] = []
-        for character in text:
+        for character in str.__iter__(text):
             if unicodedata.category(character) == "Cs":
                 raise CanonicalizationError("string contains an unpaired surrogate")
             codepoint = ord(character)
@@ -157,9 +157,15 @@ def _iter_canonical_json_bytes(value: Any) -> Iterator[bytes]:
             yield from encode_string(item)
         elif isinstance(item, int):
             try:
-                yield str(item).encode("ascii")
-            except (ValueError, UnicodeError):
+                encoded = json.dumps(
+                    item,
+                    ensure_ascii=False,
+                    allow_nan=False,
+                    separators=(",", ":"),
+                )
+            except (TypeError, ValueError):
                 raise CanonicalizationError("integer exceeds canonical JSON parser bounds") from None
+            yield encoded.encode("ascii")
         elif isinstance(item, float):
             try:
                 encoded = json.dumps(
