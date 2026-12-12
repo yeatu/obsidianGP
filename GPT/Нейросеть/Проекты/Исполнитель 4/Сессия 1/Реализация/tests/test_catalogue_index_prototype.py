@@ -480,6 +480,104 @@ def make_pinned_reader(count: int = 100):
     return values, ordered, membership, root_bytes, port, reader
 
 
+def test_persisted_mapping_and_membership_point_lookups_use_selected_child_refs_only(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sfra_memory.catalogue_index as catalogue_index
+
+    keys = sorted(digest_for(number) for number in range(513))
+    mapping_entries = [
+        (key, digest_for(10_000 + position))
+        for position, key in enumerate(keys)
+    ]
+    membership = PersistentBPlusTree.bulk_load(
+        "membership",
+        ((key, key) for key in keys),
+        leaf_capacity=8,
+        fanout=8,
+    )
+    mapping = PersistentBPlusTree.bulk_load(
+        "mapping",
+        mapping_entries,
+        leaf_capacity=8,
+        fanout=8,
+    )
+
+    files: dict[str, bytes] = {}
+    for tree in (membership, mapping):
+        for digest, raw in tree.nodes.items():
+            path = INDEX_NODE_PATH_PREFIX + digest.split(":", 1)[1] + ".json"
+            files[path] = raw
+    commit_sha = "b" * 40
+    port = InMemoryPinnedReadPort(files)
+
+    lazy_trees = (
+        (
+            "membership",
+            membership,
+            keys[512],
+            keys[512],
+        ),
+        (
+            "mapping",
+            mapping,
+            mapping_entries[512][0],
+            mapping_entries[512][1],
+        ),
+    )
+    for kind, source_tree, hit_key, expected_value in lazy_trees:
+        lazy = PersistentBPlusTree.from_persisted_root(
+            kind,
+            source_tree.root,
+            leaf_capacity=source_tree.leaf_capacity,
+            fanout=source_tree.fanout,
+            port=port,
+            commit_sha=commit_sha,
+            node_path_prefix=INDEX_NODE_PATH_PREFIX,
+            node_path_sharded=False,
+        )
+        expected_height = source_tree.height
+        assert expected_height >= 2
+
+        # Clear both caches so the point lookup validates immutable persisted
+        # nodes. The mapping/membership range checks must not allocate sibling
+        # or aggregate NodeRefs while choosing the selected child.
+        lazy.nodes.clear()
+        lazy.refs.clear()
+        port.calls.clear()
+
+        original_node_ref = catalogue_index.NodeRef
+        constructed_refs: list[str] = []
+
+        def track_node_ref(sha256, minimum, maximum, count):
+            constructed_refs.append(sha256)
+            return original_node_ref(sha256, minimum, maximum, count)
+
+        monkeypatch.setattr(catalogue_index, "NodeRef", track_node_ref)
+        before = len(constructed_refs)
+        assert lazy.get(hit_key) == expected_value
+        assert len(constructed_refs) - before == expected_height
+        assert port.calls
+        assert {commit for commit, _path in port.calls} == {commit_sha}
+
+        # A miss above the root maximum is answered from the root descriptor.
+        # It must not hydrate a child or manufacture a temporary NodeRef.
+        lazy.nodes.clear()
+        lazy.refs.clear()
+        port.calls.clear()
+        before = len(constructed_refs)
+        assert lazy.get("sha256:" + "f" * 64) is None
+        assert len(constructed_refs) - before == 0
+        assert port.calls == [
+            (
+                commit_sha,
+                INDEX_NODE_PATH_PREFIX
+                + source_tree.root.sha256.split(":", 1)[1]
+                + ".json",
+            )
+        ]
+
+
 def test_pinned_reader_reads_only_selected_page_nodes_from_exact_commit() -> None:
     values, ordered, membership, _root, port, reader = make_pinned_reader()
 
