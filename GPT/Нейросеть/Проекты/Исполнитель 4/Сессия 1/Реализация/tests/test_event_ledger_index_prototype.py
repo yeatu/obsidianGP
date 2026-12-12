@@ -6668,6 +6668,311 @@ def test_chunked_interaction_transcript_stream_parses_fragmented_entry_once(monk
     assert decoder_input_sizes == [len(entry_bytes)]
 
 
+@pytest.mark.parametrize(
+    "raw",
+    [
+        b'[{"b":1,"a":2}]',       # keys are not in canonical order
+        b'[{"a": 1}]',            # insignificant whitespace is not canonical
+        b'[1]',                   # entries must be JSON objects
+        b'[{"a":1},]',             # trailing comma
+        b'[{"a":1,"a":1}]',       # duplicate keys
+        b'[{"a":NaN}]',            # non-finite numbers are not canonical JSON
+        b'[{"a":1}] trailing',    # trailing bytes after the array
+        b'[{"a":1}',               # unterminated array
+        b'[{"a":"unterminated}]', # unterminated JSON string/object
+        b'[{"content":"\\ud800"}]', # unpaired Unicode surrogate
+    ],
+)
+def test_chunked_interaction_transcript_stream_rejects_noncanonical_json(raw: bytes) -> None:
+    verifier = event_ledger_module._CanonicalJsonObjectArrayStream()
+    with pytest.raises(EventLedgerStreamAuditError):
+        for offset in range(0, len(raw), 3):
+            verifier.feed(raw[offset:offset + 3])
+        verifier.finish()
+
+
+def test_chunked_interaction_transcript_stream_rejects_invalid_utf8() -> None:
+    verifier = event_ledger_module._CanonicalJsonObjectArrayStream()
+    with pytest.raises(EventLedgerStreamAuditError):
+        verifier.feed(b'[{"content":"\xff"}]')
+        verifier.finish()
+
+
+def test_chunked_interaction_transcript_parser_decodes_each_entry_only_once() -> None:
+    class CountingDecoder:
+        def __init__(self) -> None:
+            self._decoder = json.JSONDecoder()
+            self.calls = 0
+            self.input_characters = 0
+
+        def raw_decode(self, value: str, idx: int = 0):
+            self.calls += 1
+            self.input_characters += len(value) - idx
+            return self._decoder.raw_decode(value, idx)
+
+    entry = {
+        "content": "x" * (1024 * 1024),
+        "entry_id": "one-large-entry",
+    }
+    raw = canonical_json_bytes([entry])
+    object_bytes = canonical_json_bytes(entry)
+    verifier = event_ledger_module._CanonicalJsonObjectArrayStream()
+    decoder = CountingDecoder()
+    verifier._json_decoder = decoder
+
+    for offset in range(0, len(raw), 4_096):
+        verifier.feed(raw[offset:offset + 4_096])
+    verifier.finish()
+
+    # One large object fragmented into many chunks must be parsed once, not
+    # reparsed from byte zero after every incomplete chunk.
+    assert decoder.calls == 1
+    assert decoder.input_characters == len(object_bytes)
+    assert verifier._buffer == bytearray()
+
+
+def test_catalogue_object_phase_preflights_uncompletable_inventory_before_cursor() -> None:
+    port, _root = make_empty_atomic_ledger_port()
+    seed_candidate_v2_catalogue(
+        port,
+        {
+            "knowledge_records": [
+                synthetic_catalogue_object("knowledge_records", number)
+                for number in range(1, 4)
+            ],
+        },
+    )
+    exact_commit = port.head
+    port.path_scan_calls.clear()
+
+    with pytest.raises(
+        EventLedgerStreamAuditError,
+        match="catalogue object inventory audit failed: catalogue object inventory cannot complete",
+    ):
+        audit_event_ledger_stream(
+            port,
+            exact_commit,
+            page_size=1,
+            max_work_pages=1,
+            max_items_per_invocation=2,
+            max_phase_items_per_invocation=1,
+            scan_catalogue_objects=True,
+        )
+
+    from sfra_memory.catalogue_object_audit import OBJECT_DIRECTORY_PREFIX
+
+    assert not any(
+        prefix.startswith(OBJECT_DIRECTORY_PREFIX)
+        for _commit_sha, prefix in port.path_scan_calls
+    )
+    assert not any(
+        path.startswith(OBJECT_DIRECTORY_PREFIX)
+        for _commit_sha, path in port.read_calls
+    )
+
+def test_v2_payload_inventory_preflights_replayed_occurrences_plus_unique_refs() -> None:
+    port, _root = make_empty_atomic_ledger_port()
+
+    # Two interaction manifests and two artifact manifests each reuse one
+    # immutable chunk within their namespace: M=4 occurrences but only R=2
+    # unique namespace+digest references in the exact V2 payload index.
+    interaction_one, interaction_path, interaction_bytes = interaction_chunk_record(1)
+    append_synthetic_payload_event(
+        port,
+        number=1,
+        record_kind="interaction_record",
+        payload_record=interaction_one,
+        chunk_path=interaction_path,
+        chunk_bytes=interaction_bytes,
+    )
+    interaction_two = dict(interaction_one)
+    interaction_two["interaction_id"] = "interaction-2-reusing-chunk-1"
+    interaction_two["record_key"] = "payload-0002"
+    interaction_two["value"] = "synthetic payload reusing interaction chunk"
+    append_synthetic_payload_event(
+        port,
+        number=2,
+        record_kind="interaction_record",
+        payload_record=interaction_two,
+        chunk_path=None,
+        chunk_bytes=None,
+    )
+
+    artifact_one, artifact_path, artifact_bytes = artifact_chunk_record(3)
+    append_synthetic_payload_event(
+        port,
+        number=3,
+        record_kind="computation_artifact",
+        payload_record=artifact_one,
+        chunk_path=artifact_path,
+        chunk_bytes=artifact_bytes,
+    )
+    artifact_two = dict(artifact_one)
+    artifact_two["artifact_id"] = "artifact-4-reusing-chunk-3"
+    append_synthetic_payload_event(
+        port,
+        number=4,
+        record_kind="computation_artifact",
+        payload_record=artifact_two,
+        chunk_path=None,
+        chunk_bytes=None,
+    )
+
+    interaction_three, interaction_path_two, interaction_bytes_two = interaction_chunk_record(5)
+    append_synthetic_payload_event(
+        port,
+        number=5,
+        record_kind="interaction_record",
+        payload_record=interaction_three,
+        chunk_path=interaction_path_two,
+        chunk_bytes=interaction_bytes_two,
+    )
+
+    exact_commit = port.head
+    pair = load_pair_from_atomic_port(port)
+    assert pair.payload_chunk_count == 3
+    port.path_scan_calls.clear()
+
+    common = {
+        "page_size": 1,
+        "max_pages": 5,
+        "max_work_pages": 5,
+        "max_phase_items_per_invocation": 2,
+        "scan_orphan_payload_chunks": True,
+    }
+
+    # Five manifest-part occurrences plus three unique physical chunk files
+    # require eight items. A seven-item profile must reject before either
+    # namespace is walked or a continuation cursor is issued.
+    with pytest.raises(
+        EventLedgerStreamAuditError,
+        match=(
+            r"v2 payload inventory cannot complete under the shared item budget: "
+            r".*5 manifest-part occurrence.*3 physical chunk file.*8 items.*selected profile allows 7"
+        ),
+    ):
+        audit_event_ledger_stream(
+            port,
+            exact_commit,
+            max_items_per_invocation=7,
+            **common,
+        )
+
+    chunk_prefixes = {
+        "memory/v1/interactions/chunks/",
+        "memory/v1/artifacts/chunks/",
+    }
+    assert not any(
+        prefix in chunk_prefixes
+        for _commit_sha, prefix in port.path_scan_calls
+    )
+
+    # The exact M+R boundary completes with a two-item batch and a one-item tail.
+    first = audit_event_ledger_stream(
+        port,
+        exact_commit,
+        max_items_per_invocation=8,
+        **common,
+    )
+    assert first.complete is False
+    assert first.resume_phase == "orphan_payload_chunks"
+    assert first.verified_phase_items == 2
+    assert first.inventory_items_scanned == 7
+    assert first.next_cursor is not None
+
+    final = audit_event_ledger_stream(
+        port,
+        exact_commit,
+        max_items_per_invocation=8,
+        phase_resume_cursor=first.next_cursor,
+        **common,
+    )
+    assert final.complete is True
+    assert final.next_cursor is None
+    assert final.resume_phase is None
+    assert final.payload_chunk_file_count == 3
+    assert final.orphan_payload_chunk_file_count == 0
+    assert final.inventory_items_scanned == 8
+
+    # Each resume replays the saved physical prefix from the exact commit.
+    walked_prefixes = [
+        prefix
+        for _commit_sha, prefix in port.path_scan_calls
+        if prefix in chunk_prefixes
+    ]
+    assert walked_prefixes == [
+        "memory/v1/interactions/chunks/",
+        "memory/v1/artifacts/chunks/",
+        "memory/v1/interactions/chunks/",
+        "memory/v1/artifacts/chunks/",
+    ]
+    read_paths = [path for _commit_sha, path in port.read_calls]
+    assert interaction_path in read_paths
+    assert interaction_path_two in read_paths
+    assert artifact_path in read_paths
+
+
+
+def test_v2_store_chunked_transcript_auditor_inventory_and_reader_share_exact_commit() -> None:
+    from sfra_memory.reader import MemoryReader
+    from sfra_memory.store import MemoryStore
+    from test_store import make_v2_fake_port, sample_interaction
+
+    port = make_v2_fake_port()
+    store = MemoryStore(port)
+
+    # Cross the 240 KiB inline threshold and the 480 KiB chunk size so
+    # Store must persist multiple immutable chunks plus their manifest.
+    record = sample_interaction(content="synthetic transcript " + ("x" * 1_000_000))
+    expected_entries = record["entries"]
+    appended = store.append_interaction_record_v2(
+        record,
+        event_id="auditor-reader-exact-commit-chunked-transcript",
+        actor_type="user",
+        actor_id="synthetic-test",
+        created_at=record["created_at"],
+    )
+    exact_commit = appended.commit_sha
+
+    # Reconcile all requested terminal inventories against the same immutable
+    # Store commit: EventRecord files, physical V2 payload chunks and all four
+    # catalogue-object membership roots.
+    report = audit_event_ledger_stream(
+        port,
+        exact_commit,
+        page_size=1,
+        scan_orphan_event_records=True,
+        scan_orphan_payload_chunks=True,
+        scan_catalogue_objects=True,
+        max_pages=2,
+        max_work_pages=2,
+        max_items_per_invocation=100,
+    )
+
+    assert report.complete is True
+    assert report.commit_sha == exact_commit
+    assert report.event_count == 1
+    assert report.event_record_file_count == 1
+    assert report.orphan_event_record_count == 0
+    assert report.payload_chunk_file_count == 3
+    assert report.orphan_payload_chunk_file_count == 0
+    stored_record = json.loads(port.read_file(exact_commit, appended.object_path))
+    assert stored_record["entries"] == []
+    assert len(stored_record["transcript_payload"]["parts"]) == 3
+    phase_counts = report.audit_report["phase_counters"]
+    assert phase_counts["catalogue_objects"]["object_file_count"] == 1
+    assert phase_counts["catalogue_objects"]["interaction_records"] == 1
+    assert phase_counts["orphan_event_records"]["file_count"] == 1
+    assert phase_counts["orphan_payload_chunks"]["file_count"] == 3
+
+    # Reader restores the complete transcript from the very same exact SHA.
+    restored_entries = MemoryReader(port).load_interaction_transcript(
+        appended.object_sha256,
+        commit_sha=exact_commit,
+    )
+    assert restored_entries == expected_entries
+
+
 def test_public_streaming_auditor_replays_large_event_ledgers_across_bounded_pages(
     event_count: int,
     expected_pages: int,
