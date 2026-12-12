@@ -1343,14 +1343,214 @@ def _derive_expected_taxonomy_snapshot_paths(
     return expected_paths
 
 
+def _verify_taxonomy_inventory_against_event_ledger(
+    store: Any,
+    commit_sha: str,
+    expected_paths: set[str],
+    event_pair: Any,
+) -> None:
+    """Bind reconstructed taxonomy snapshot paths/digests to exact EventRecord events.
+
+    EventLedger replay is streamed in bounded pages. It retains only the current
+    EventRecord and a bounded expected taxonomy path list, and clears B+ caches
+    after every page. This is intentionally a complete ordered replay so an
+    internally consistent snapshot chain cannot replace EventLedger evidence.
+    """
+    from .event_ledger import (
+        TAXONOMY_EVENT_TYPES,
+        _TAXONOMY_SNAPSHOT_RE,
+        _validated_event_record,
+        event_payload_object_path,
+        event_record_path,
+    )
+    from .store import MemoryStoreError
+
+    if getattr(event_pair, "commit_sha", None) != commit_sha:
+        raise MemoryStoreError(
+            "candidate taxonomy history EventLedger pair is not pinned to the audited commit"
+        )
+
+    expected_events: list[tuple[int, str, str, str]] = []
+    for path in expected_paths:
+        if path == TAXONOMY_INITIAL_PATH:
+            continue
+        match = _TAXONOMY_SNAPSHOT_RE.fullmatch(path)
+        if match is None:
+            raise MemoryStoreError("reconstructed taxonomy snapshot path is not canonical")
+        taxonomy_id, version_text, status, digest_hex = match.groups()
+        if taxonomy_id != "sfra.core":
+            raise MemoryStoreError("reconstructed taxonomy path has an unsupported taxonomy ID")
+        expected_events.append(
+            (int(version_text), status, path, f"sha256:{digest_hex}")
+        )
+    expected_events.sort(
+        key=lambda item: (item[0], 0 if item[1] == "review" else 1)
+    )
+
+    expected_index = 0
+    previous_event_sha: str | None = None
+    page_size = 128
+    event_count = event_pair.event_count
+    if type(event_count) is not int or event_count < 0:
+        raise MemoryStoreError("candidate EventLedger event count is invalid for taxonomy history replay")
+
+    for start in range(0, event_count, page_size):
+        try:
+            page = event_pair.page(start, page_size)
+        except Exception as exc:
+            raise MemoryStoreError(
+                f"candidate taxonomy EventLedger page {start // page_size + 1} could not be read: {type(exc).__name__}"
+            ) from None
+        if not isinstance(page, list) or not page or len(page) > page_size:
+            raise MemoryStoreError("candidate taxonomy EventLedger page is empty or outside its bound")
+
+        for page_offset, (sequence, event_sha) in enumerate(page):
+            if (
+                type(sequence) is not int
+                or sequence != start + page_offset + 1
+                or not isinstance(event_sha, str)
+                or not _SHA256_RE.fullmatch(event_sha)
+            ):
+                raise MemoryStoreError("candidate taxonomy EventLedger page sequence or digest is invalid")
+            raw_event = store._read_exact_candidate_file(
+                commit_sha,
+                event_record_path(event_sha),
+            )
+            if not isinstance(raw_event, bytes) or content_digest(raw_event) != event_sha:
+                raise MemoryStoreError(
+                    f"candidate EventRecord {sequence} is missing or corrupt during taxonomy history replay"
+                )
+            try:
+                event = _validated_event_record(raw_event)
+            except Exception as exc:
+                raise MemoryStoreError(
+                    f"candidate EventRecord {sequence} failed strict envelope validation: {type(exc).__name__}"
+                ) from None
+            if (
+                event.get("sequence") != sequence
+                or event.get("previous_event_sha256") != previous_event_sha
+            ):
+                raise MemoryStoreError(
+                    f"candidate EventRecord {sequence} breaks the exact EventLedger sequence/hash chain"
+                )
+            try:
+                event_pair.verify_event(event.get("event_id"), event_sha, sequence)
+            except Exception as exc:
+                raise MemoryStoreError(
+                    f"candidate EventRecord {sequence} fails exact EventLedger index membership: {type(exc).__name__}"
+                ) from None
+
+            event_type = event.get("event_type")
+            if event_type in TAXONOMY_EVENT_TYPES:
+                if expected_index >= len(expected_events):
+                    raise MemoryStoreError(
+                        "EventLedger contains more taxonomy transition events than the reconstructed snapshot history"
+                    )
+                version, status, expected_path, expected_digest = expected_events[expected_index]
+                expected_event_type = (
+                    "facet_taxonomy_proposed"
+                    if status == "review"
+                    else "facet_taxonomy_activated"
+                )
+                metadata = event.get("metadata")
+                expected_metadata_fields = {
+                    "status",
+                    "taxonomy_id",
+                    "taxonomy_path",
+                    "version",
+                }
+                if status == "active":
+                    expected_metadata_fields.update({"reviewer", "reviewed_at"})
+                actor = event.get("actor")
+                target = event.get("target")
+                if (
+                    event_type != expected_event_type
+                    or not isinstance(metadata, Mapping)
+                    or set(metadata) != expected_metadata_fields
+                    or metadata.get("status") != status
+                    or metadata.get("taxonomy_id") != "sfra.core"
+                    or metadata.get("taxonomy_path") != expected_path
+                    or type(metadata.get("version")) is not int
+                    or metadata.get("version") != version
+                    or event.get("payload_sha256") != expected_digest
+                    or not isinstance(actor, Mapping)
+                    or actor.get("actor_type") != "user"
+                    or not isinstance(actor.get("actor_id"), str)
+                    or not actor.get("actor_id")
+                    or not isinstance(target, Mapping)
+                    or set(target) != {"target_id", "target_type"}
+                    or target.get("target_type") != "facet_taxonomy"
+                    or target.get("target_id") != f"sfra.core@v{version}"
+                ):
+                    raise MemoryStoreError(
+                        f"taxonomy EventRecord {sequence} does not bind the exact expected path/digest/transition"
+                    )
+
+                snapshot_bytes = store._read_exact_candidate_file(commit_sha, expected_path)
+                payload_bytes = store._read_exact_candidate_file(
+                    commit_sha,
+                    event_payload_object_path(expected_digest),
+                )
+                if (
+                    not isinstance(snapshot_bytes, bytes)
+                    or content_digest(snapshot_bytes) != expected_digest
+                    or not isinstance(payload_bytes, bytes)
+                    or content_digest(payload_bytes) != expected_digest
+                    or payload_bytes != snapshot_bytes
+                ):
+                    raise MemoryStoreError(
+                        f"taxonomy EventRecord {sequence} payload object differs from its exact immutable snapshot"
+                    )
+                snapshot = store._json_object(snapshot_bytes, "taxonomy EventRecord snapshot")
+                if status == "review":
+                    if (
+                        snapshot.get("status") != "review"
+                        or snapshot.get("review") is not None
+                        or snapshot.get("created_at") != event.get("created_at")
+                    ):
+                        raise MemoryStoreError(
+                            f"taxonomy proposal EventRecord {sequence} does not match its review snapshot"
+                        )
+                else:
+                    review = snapshot.get("review")
+                    if (
+                        snapshot.get("status") != "active"
+                        or not isinstance(review, Mapping)
+                        or review.get("outcome") != "approved"
+                        or review.get("reviewer") != metadata.get("reviewer")
+                        or review.get("reviewed_at") != metadata.get("reviewed_at")
+                        or metadata.get("reviewer") != actor.get("actor_id")
+                        or metadata.get("reviewed_at") != event.get("created_at")
+                    ):
+                        raise MemoryStoreError(
+                            f"taxonomy activation EventRecord {sequence} does not match its approved snapshot"
+                        )
+                expected_index += 1
+
+            previous_event_sha = event_sha
+
+        try:
+            store._clear_event_pair_caches(event_pair)
+        except Exception as exc:
+            raise MemoryStoreError(
+                f"candidate EventLedger page cache could not be cleared: {type(exc).__name__}"
+            ) from None
+
+    if expected_index != len(expected_events):
+        raise MemoryStoreError(
+            "EventLedger taxonomy transition history is incomplete for the reconstructed snapshot chain"
+        )
+
+
 def _preflight_taxonomy_snapshot_capacity(
     store: Any,
     commit_sha: str,
     current_taxonomy: Mapping[str, Any],
     current_taxonomy_path: str,
     current_taxonomy_bytes: bytes,
+    event_pair: Any | None = None,
 ) -> int:
-    """Match the exact physical taxonomy inventory to its derived path/digest chain."""
+    """Match the physical taxonomy inventory and EventLedger to one snapshot chain."""
     from .store import MemoryStoreError
 
     try:
@@ -1428,6 +1628,13 @@ def _preflight_taxonomy_snapshot_capacity(
     ):
         raise MemoryStoreError(
             "candidate taxonomy snapshot inventory does not match the exact Auditor path/digest history"
+        )
+    if event_pair is not None:
+        _verify_taxonomy_inventory_against_event_ledger(
+            store,
+            commit_sha,
+            expected_paths,
+            event_pair,
         )
     return snapshot_count
 
@@ -1700,6 +1907,7 @@ def propose_taxonomy_v3(
                 current_taxonomy,
                 current_ref["path"],
                 current_taxonomy_bytes,
+                writer._pair,
             )
             if observed_snapshot_count != expected_snapshot_count:
                 raise MemoryStoreError(

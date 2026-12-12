@@ -1708,6 +1708,118 @@ def _seed_synthetic_active_taxonomy_history(port, target_version: int):
     return head, current_taxonomy, current_path, current_bytes
 
 
+def _build_synthetic_taxonomy_event_history(port, *, override_proposal_path: str | None = None):
+    from sfra_memory.event_ledger import build_event_ledger_indexes
+
+    _seed_v3_assignment_environment(port)
+    seed_head = port.head
+    initial_path = "memory/v1/taxonomy/core-v1.json"
+    initial_bytes = port.read_file(seed_head, initial_path)
+    assert isinstance(initial_bytes, bytes)
+    initial = json.loads(initial_bytes)
+    transition_time = "2026-12-12T17:10:00Z"
+    (
+        review,
+        review_bytes,
+        review_path,
+        active,
+        active_bytes,
+        active_path,
+    ) = _synthetic_taxonomy_transition(
+        initial,
+        initial_bytes,
+        2,
+        created_at=transition_time,
+    )
+    review_digest = content_digest(review_bytes)
+    active_digest = content_digest(active_bytes)
+
+    def event_bytes(
+        event_id: str,
+        sequence: int,
+        event_type: str,
+        status: str,
+        taxonomy_path: str,
+        payload_digest: str,
+        previous_digest: str | None,
+        *,
+        reviewer: str | None = None,
+    ) -> tuple[bytes, str]:
+        metadata = {
+            "status": status,
+            "taxonomy_id": "sfra.core",
+            "taxonomy_path": taxonomy_path,
+            "version": 2,
+        }
+        if status == "active":
+            metadata.update({
+                "reviewer": reviewer,
+                "reviewed_at": transition_time,
+            })
+        event = {
+            "format": "sfra.memory.event.v1",
+            "schema_version": 1,
+            "event_id": event_id,
+            "sequence": sequence,
+            "event_type": event_type,
+            "created_at": transition_time,
+            "actor": {
+                "actor_type": "user",
+                "actor_id": reviewer or "synthetic-reviewer",
+            },
+            "target": {
+                "target_type": "facet_taxonomy",
+                "target_id": "sfra.core@v2",
+            },
+            "payload_sha256": payload_digest,
+            "previous_event_sha256": previous_digest,
+            "metadata": metadata,
+        }
+        raw = canonical_json_bytes(event)
+        return raw, content_digest(raw)
+
+    proposal_event_bytes, proposal_event_sha = event_bytes(
+        "synthetic-taxonomy-proposed-v2",
+        1,
+        "facet_taxonomy_proposed",
+        "review",
+        override_proposal_path or review_path,
+        review_digest,
+        None,
+    )
+    activation_event_bytes, activation_event_sha = event_bytes(
+        "synthetic-taxonomy-activated-v2",
+        2,
+        "facet_taxonomy_activated",
+        "active",
+        active_path,
+        active_digest,
+        proposal_event_sha,
+        reviewer="synthetic-reviewer",
+    )
+
+    updates = {
+        review_path: review_bytes,
+        active_path: active_bytes,
+        event_record_path(proposal_event_sha): proposal_event_bytes,
+        event_record_path(activation_event_sha): activation_event_bytes,
+        event_payload_object_path(review_digest): review_bytes,
+        event_payload_object_path(active_digest): active_bytes,
+    }
+    head = port.commit_files(
+        updates,
+        expected_head=seed_head,
+        message="synthetic taxonomy review/activation EventLedger history",
+        branch=BRANCH,
+    )
+    pair, _root_descriptor = build_event_ledger_indexes([
+        ("synthetic-taxonomy-proposed-v2", proposal_event_sha),
+        ("synthetic-taxonomy-activated-v2", activation_event_sha),
+    ])
+    pair.commit_sha = head
+    return head, active, active_path, active_bytes, pair
+
+
 def _v3_assignment_args(assignment, event_id, *, actor_type="assistant", actor_id="model"):
     return {
         "record": assignment,
@@ -3055,6 +3167,57 @@ def test_v3_taxonomy_inventory_rejects_same_version_status_digest_substitution()
     assert port.head == bad_head
     assert port.commits == before_commits
     assert len(port.snapshots) == before_snapshots
+
+
+def test_v3_taxonomy_preflight_binds_snapshot_paths_to_exact_event_metadata() -> None:
+    from sfra_memory.event_ledger_v3_store import _preflight_taxonomy_snapshot_capacity
+
+    valid_port = _candidate_port()
+    valid_head, active, active_path, active_bytes, valid_pair = (
+        _build_synthetic_taxonomy_event_history(valid_port)
+    )
+    valid_store = MemoryStore(valid_port)
+    valid_store._clear_event_pair_caches = lambda _pair: None
+    assert _preflight_taxonomy_snapshot_capacity(
+        valid_store,
+        valid_head,
+        active,
+        active_path,
+        active_bytes,
+        valid_pair,
+    ) == 3
+
+    invalid_port = _candidate_port()
+    (
+        invalid_head,
+        invalid_active,
+        invalid_active_path,
+        invalid_active_bytes,
+        invalid_pair,
+    ) = _build_synthetic_taxonomy_event_history(
+        invalid_port,
+        override_proposal_path=(
+            "memory/v1/taxonomy/sfra.core-v2-review-" + ("a" * 64) + ".json"
+        ),
+    )
+    invalid_store = MemoryStore(invalid_port)
+    invalid_store._clear_event_pair_caches = lambda _pair: None
+
+    # Physical snapshots and payload bytes are exact, but the proposal
+    # EventRecord names a different same-version/status path. The Auditor
+    # would reject this exact commit; candidate Store preflight must too.
+    with pytest.raises(
+        MemoryStoreError,
+        match="taxonomy EventRecord 1 does not bind the exact expected path/digest/transition",
+    ):
+        _preflight_taxonomy_snapshot_capacity(
+            invalid_store,
+            invalid_head,
+            invalid_active,
+            invalid_active_path,
+            invalid_active_bytes,
+            invalid_pair,
+        )
 
 
 def test_v3_taxonomy_proposal_rejects_inventory_that_does_not_match_timeline() -> None:
