@@ -3833,7 +3833,7 @@ def test_v3_entity_registry_reader_hydrates_v3_entity_and_relation_assignments()
     appended_relation_assignment = store.append_record_v3(
         **_v3_assignment_args(
             relation_assignment,
-            "store-v3-registry-assignment-relation",
+            "store-v3-registry-assignment-relation-facet-assignment",
         )
     )
 
