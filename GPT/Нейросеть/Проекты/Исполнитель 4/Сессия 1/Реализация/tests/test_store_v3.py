@@ -3718,6 +3718,7 @@ def test_v3_lineage_bootstrap_rejects_histories_over_work_limit_before_event_rea
 )
 def test_v3_lineage_bootstrap_normalizes_corrupt_index_nodes_to_memory_store_error(
     missing_index: str,
+    expected_error: str,
 ) -> None:
     from sfra_memory.event_ledger import (
         EventLedgerIndexPair,
