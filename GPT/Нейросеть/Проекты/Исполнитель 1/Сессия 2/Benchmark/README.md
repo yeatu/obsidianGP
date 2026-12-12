@@ -2,7 +2,7 @@
 
 Task: GitHub Issue #42  
 Role: E1  
-Runner: 1.0.0  
+Runner: 1.0.1  
 Corpus: candidate gold corpus v1.0.1, derived from accepted v1.0.0 (Issue #41 / PR #58)
 
 ## Candidate corpus v1.0.1
