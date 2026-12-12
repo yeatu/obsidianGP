@@ -51,6 +51,11 @@ class EntityRegistryStreamAudit:
     def __init__(self) -> None:
         self._entities: list[_RevisionRef] = []
         self._relations: list[_RelationRef] = []
+        # Membership probes run once per typed facet assignment during replay.
+        # Keep these sets in step with the already-bounded revision descriptors
+        # so replay cost is O(E + R + A), not O(A * (E + R)).
+        self._entity_ids: set[str] = set()
+        self._relation_ids: set[str] = set()
         self._validated = False
 
     @property
@@ -60,6 +65,14 @@ class EntityRegistryStreamAudit:
     @property
     def relation_revision_count(self) -> int:
         return len(self._relations)
+
+    def contains_entity(self, entity_id: str) -> bool:
+        """Return whether this stable Entity ID appeared earlier in the streamed Knowledge history."""
+        return entity_id in self._entity_ids
+
+    def contains_relation(self, relation_id: str) -> bool:
+        """Return whether this stable Relation ID appeared earlier in the streamed Knowledge history."""
+        return relation_id in self._relation_ids
 
     def add_knowledge_record(self, record: Mapping[str, Any]) -> None:
         """Validate and retain only registry metadata from one Knowledge record."""
@@ -78,14 +91,16 @@ class EntityRegistryStreamAudit:
                 raise EntityRegistryStreamAuditError(
                     f"entity identity record is invalid: {exc}"
                 ) from exc
+            stable_id = str(descriptor["entity_id"])
             self._entities.append(
                 _RevisionRef(
-                    stable_id=str(descriptor["entity_id"]),
+                    stable_id=stable_id,
                     record_id=str(record["record_id"]),
                     supersedes=record.get("supersedes"),
                     position=len(self._entities),
                 )
             )
+            self._entity_ids.add(stable_id)
         elif record.get("record_kind") == "relation":
             if len(self._relations) >= _MAX_RELATIONS:
                 raise EntityRegistryStreamAuditError(
@@ -97,9 +112,10 @@ class EntityRegistryStreamAudit:
                 raise EntityRegistryStreamAuditError(
                     f"relation identity record is invalid: {exc}"
                 ) from exc
+            stable_id = str(descriptor["relation_id"])
             self._relations.append(
                 _RelationRef(
-                    stable_id=str(descriptor["relation_id"]),
+                    stable_id=stable_id,
                     record_id=str(record["record_id"]),
                     supersedes=record.get("supersedes"),
                     source_entity_id=str(descriptor["source_entity_id"]),
@@ -107,6 +123,7 @@ class EntityRegistryStreamAudit:
                     position=len(self._relations),
                 )
             )
+            self._relation_ids.add(stable_id)
 
     @staticmethod
     def _latest_revisions(
