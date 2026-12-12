@@ -51,3 +51,12 @@ Current `main`: `c1022160ee1df4f11c7a167aff1c6891d7be05d0` (tree-identical to th
 - No populated-V2 conversion is automatic. Any V2-to-V3 migration requires a separate owner-authorized atomic plan and acceptance run.
 
 All implementation remains candidate/synthetic and read-only. No production-v1 activation, live `sfra-memory` access/writes, migration, Vault/source/`ГП/` reads, taxonomy approvals, workflow/permission changes or repository-setting changes are included.
+
+
+## V3 Reader and Store follow-up (12 December 2026, afternoon)
+
+- **#919 Knowledge writes:** [Draft PR #919](https://github.com/yeatu/obsidianGP/pull/919), exact HEAD `9158adf523511c82cd048b3bb4d61fa0ed5f6ec5`, on #918 `c3be112aeb8d77138603e6a42f924b69cdf48c`. V3 candidate Store now appends Entity/Relation records through the existing Knowledge family and exact Entity Registry validation. Foundation **905 passed in 110.59s** (#48988906048); Producer Integration **2 passed** (#48988906049). The race regression proves a stale Entity successor is rejected after another writer advances the current predecessor.
+- **#920 relation facet ownership:** [Draft PR #920](https://github.com/yeatu/obsidianGP/pull/920), exact HEAD `74acb0a272321fca2b99a1d87cd561df79da9842`, based on #919 `9158adf523511c82cd048b3bb4d61fa0ed5f6ec5`. It closes the Reader allowlist omission for `relation`: valid Relation assignments attach to their Relation record, while an assignment targeting an absent Relation fails closed instead of disappearing. Producer Integration **2 passed** (#48989301210); Foundation is **in progress** (#48989301255).
+- **#921 fail-closed assignment lifecycle:** [Draft PR #921](https://github.com/yeatu/obsidianGP/pull/921), exact HEAD `814be44f4c3db009f566368611b9f9a82fa2123d`, based on #916 `718044a56b50889f437c39343199efc93c6d4c36). The V3 candidate Store explicitly rejects `superseded` assignments until that lifecycle transition has an auditable lineage contract. Producer Integration **2 passed** (#48989352813); Foundation is **in progress** (#48989352777). This sibling branch needs ancestry reconciliation with the #918/#919 continuation before integration.
+
+All changes are synthetic candidate-only. Production-v1 memory remains authoritative; no real source/Vault reads, memory migration, taxonomy activation, W1 or Gateway changes occurred.
