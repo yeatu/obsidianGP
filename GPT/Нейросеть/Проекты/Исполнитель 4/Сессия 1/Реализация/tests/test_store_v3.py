@@ -1003,6 +1003,60 @@ def test_v3_high_level_interaction_rejects_non_object_entry_before_commit() -> N
     assert len(port.snapshots) == 1
 
 
+def test_v3_high_level_chunked_decision_interaction_preserves_event_classification() -> None:
+    from sfra_memory.event_ledger import audit_event_ledger_stream
+    from sfra_memory.reader import MemoryReader
+
+    port = _candidate_port()
+    interaction = sample_interaction(content="large synthetic decision " + ("d" * 600_000))
+    interaction["entries"][0]["entry_type"] = "decision"
+    expected_entries = interaction["entries"]
+
+    appended = MemoryStore(port).append_interaction_record_v3(
+        interaction,
+        event_id="store-v3-high-level-chunked-decision",
+        actor_type="user",
+        actor_id="synthetic-test",
+        created_at=interaction["created_at"],
+    )
+
+    snapshot = port.snapshots[appended.commit_sha]
+    persisted = json.loads(snapshot[appended.object_path])
+    assert persisted["entries"] == []
+    assert len(persisted["transcript_payload"]["parts"]) == 2
+
+    event = json.loads(snapshot[event_record_path(appended.event_sha256)])
+    assert event["event_type"] == "decision_recorded"
+    assert event["sequence"] == 1
+
+    restored = MemoryReader(port).load_interaction_transcript(
+        appended.object_sha256,
+        commit_sha=appended.commit_sha,
+    )
+    assert restored == expected_entries
+
+    audited = audit_event_ledger_stream(
+        port,
+        appended.commit_sha,
+        page_size=1,
+        scan_orphan_event_records=True,
+        scan_orphan_payload_chunks=True,
+        scan_catalogue_objects=True,
+    )
+    assert audited.complete is True
+    assert audited.event_count == audited.verified_event_count == 1
+    assert audited.payload_chunks_verified == 2
+    assert audited.payload_chunk_file_count == 2
+    assert audited.orphan_payload_chunk_file_count == 0
+    assert audited.catalogue_object_files_verified == 1
+    assert dict(audited.catalogue_object_family_counts or ()) == {
+        "knowledge_records": 0,
+        "interaction_records": 1,
+        "facet_assignments": 0,
+        "computation_artifacts": 0,
+    }
+
+
 def test_v3_store_high_level_interaction_and_artifact_helpers_round_trip_atomically() -> None:
     from sfra_memory.reader import MemoryReader
 
