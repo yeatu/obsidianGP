@@ -730,6 +730,16 @@ def append_record_v3(
                 raise MemoryStoreError(
                     "candidate assignment EventLedger history exists without its required lineage sidecar"
                 )
+            # Establish the empty sidecar atomically on the first ordinary V3
+            # append too. Otherwise every later Interaction/Artifact append
+            # would rescan the complete EventRecord history while the sidecar
+            # remains absent, producing cumulative O(N^2) preflight reads.
+            try:
+                lineage_index = FacetAssignmentLineageIndex.create_empty(commit_sha=head)
+            except FacetAssignmentLineageError as exc:
+                raise MemoryStoreError(
+                    f"candidate facet-assignment lineage bootstrap failed: {exc}"
+                ) from None
         elif lineage_index.assignment_id_count != assignment_pointer["count"]:
             raise MemoryStoreError(
                 "candidate facet-assignment lineage ID count disagrees with the catalogue family count"
