@@ -982,3 +982,125 @@ def test_v3_interaction_store_reader_auditor_share_exact_commit() -> None:
         "facet_assignments": 0,
         "computation_artifacts": 0,
     }
+
+def test_v3_store_high_level_interaction_and_artifact_helpers_round_trip_atomically() -> None:
+    from sfra_memory.reader import MemoryReader
+
+    port = _candidate_port()
+    store = MemoryStore(port)
+    source_commit = "a" * 40
+    artifact = {
+        "format": "sfra.computation-artifact.v1",
+        "schema_version": 1,
+        "artifact_kind": "b1_context_pack",
+        "created_at": "2026-12-09T12:00:00Z",
+        "source_binding": {
+            "repository": "yeatu/obsidianGP",
+            "branch": "main",
+            "commit_sha": source_commit,
+            "scope": "ГП/",
+        },
+        "producer": {"component": "B1", "version": "1.0", "schema_version": 1},
+        "payload": {"media_type": "application/octet-stream"},
+    }
+
+    # Repeated-byte payloads prove that the high-level builder creates unique
+    # digest/length parts without relying on random or compressible fixture data.
+    artifact_payload = b"x" * 1_000_000
+    appended_artifact = store.append_artifact_payload_v3(
+        artifact,
+        artifact_payload,
+        event_id="store-v3-high-level-artifact-payload",
+        actor_type="system",
+        actor_id="synthetic-test",
+        created_at=artifact["created_at"],
+    )
+    persisted_artifact = json.loads(
+        port.read_file(appended_artifact.commit_sha, appended_artifact.object_path)
+    )
+    artifact_parts = persisted_artifact["payload"]["parts"]
+    assert len(artifact_parts) == 3
+    assert len({part["sha256"] for part in artifact_parts}) == 3
+    assert len({part["byte_size"] for part in artifact_parts}) == 3
+    assert all(part["path_scheme"] == SHA256_PREFIX_2_V1 for part in artifact_parts)
+    assert all(1 <= part["byte_size"] <= 480 * 1024 for part in artifact_parts)
+
+    interaction = sample_interaction(content="y" * 1_000_000)
+    expected_entries = interaction["entries"]
+    appended_interaction = store.append_interaction_record_v3(
+        interaction,
+        event_id="store-v3-high-level-interaction-transcript",
+        actor_type="user",
+        actor_id="synthetic-test",
+        created_at=interaction["created_at"],
+    )
+    persisted_interaction = json.loads(
+        port.read_file(appended_interaction.commit_sha, appended_interaction.object_path)
+    )
+    interaction_parts = persisted_interaction["transcript_payload"]["parts"]
+    assert persisted_interaction["entries"] == []
+    assert len(interaction_parts) == 3
+    assert len({part["sha256"] for part in interaction_parts}) == 3
+    assert len({part["byte_size"] for part in interaction_parts}) == 3
+    assert all(part["path_scheme"] == SHA256_PREFIX_2_V1 for part in interaction_parts)
+
+    inline_interaction = sample_interaction(content="small inline transcript")
+    appended_inline = store.append_interaction_record_v3(
+        inline_interaction,
+        event_id="store-v3-high-level-inline-interaction",
+        actor_type="user",
+        actor_id="synthetic-test",
+        created_at=inline_interaction["created_at"],
+    )
+    persisted_inline = json.loads(
+        port.read_file(appended_inline.commit_sha, appended_inline.object_path)
+    )
+    assert persisted_inline["entries"] == inline_interaction["entries"]
+    assert "transcript_payload" not in persisted_inline
+
+    final_commit = appended_inline.commit_sha
+    reader = MemoryReader(port)
+    assert reader.load_artifact_payload(
+        appended_artifact.object_sha256,
+        commit_sha=final_commit,
+    ) == artifact_payload
+    assert reader.load_interaction_transcript(
+        appended_interaction.object_sha256,
+        commit_sha=final_commit,
+    ) == expected_entries
+    assert reader.load_interaction_transcript(
+        appended_inline.object_sha256,
+        commit_sha=final_commit,
+    ) == inline_interaction["entries"]
+
+    from sfra_memory.event_ledger import audit_event_ledger_stream
+
+    audited = audit_event_ledger_stream(
+        port,
+        final_commit,
+        page_size=1,
+        scan_orphan_event_records=True,
+        scan_orphan_payload_chunks=True,
+        scan_catalogue_objects=True,
+    )
+    expected_payload_parts = len(artifact_parts) + len(interaction_parts)
+    assert audited.complete is True
+    assert audited.commit_sha == final_commit
+    assert audited.event_count == audited.verified_event_count == 3
+    assert audited.event_record_file_count == 3
+    assert audited.orphan_event_record_count == 0
+    assert audited.payload_chunks_verified == expected_payload_parts
+    assert audited.payload_chunk_file_count == expected_payload_parts
+    assert audited.orphan_payload_chunk_file_count == 0
+    assert audited.audit_report is not None
+    payload_counters = audited.audit_report["phase_counters"]["orphan_payload_chunks"]
+    assert payload_counters["location_reference_count"] == expected_payload_parts
+    assert payload_counters["location_descriptor_file_count"] == expected_payload_parts
+    assert payload_counters["payload_chunk_file_count"] == expected_payload_parts
+    assert audited.catalogue_object_files_verified == 3
+    assert dict(audited.catalogue_object_family_counts or ()) == {
+        "knowledge_records": 0,
+        "interaction_records": 2,
+        "facet_assignments": 0,
+        "computation_artifacts": 1,
+    }
