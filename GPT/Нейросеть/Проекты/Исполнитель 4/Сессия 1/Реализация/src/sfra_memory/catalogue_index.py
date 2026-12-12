@@ -592,6 +592,7 @@ class PersistentBPlusTree:
     ) -> "PersistentBPlusTree":
         """Build a balanced tree from strictly increasing keys in linear time."""
         tree = cls(kind, leaf_capacity=leaf_capacity, fanout=fanout)
+        initial_root_sha = tree.root.sha256
         leaves: list[NodeRef] = []
         chunk: list[tuple[int | str, str]] = []
         previous: int | str | None = None
@@ -640,6 +641,13 @@ class PersistentBPlusTree:
                 offset += group_size
             level = next_level
         tree.root = level[0]
+        # The constructor creates an empty placeholder root. For a non-empty
+        # bulk load the real root replaces it; do not retain or persist that
+        # now-unreachable blob as a created index node.
+        if tree.root.sha256 != initial_root_sha:
+            tree.nodes.pop(initial_root_sha, None)
+            tree.refs.pop(initial_root_sha, None)
+            tree.created_nodes.pop(initial_root_sha, None)
         return tree
 
     @property
@@ -799,6 +807,7 @@ class CatalogueIndexPair:
         root_bytes: bytes,
         *,
         read_path_streaming: bool = False,
+        tree_get_budget: Any | None = None,
     ) -> "CatalogueIndexPair":
         """Open a lazy append view over a persisted immutable pair of roots."""
         if type(read_path_streaming) is not bool:
@@ -814,6 +823,7 @@ class CatalogueIndexPair:
             node_path_prefix=INDEX_NODE_PATH_PREFIX,
             node_path_sharded=True,
             read_path_streaming=read_path_streaming,
+            tree_get_budget=tree_get_budget,
         )
         membership = PersistentBPlusTree.from_persisted_root(
             "membership",
@@ -825,6 +835,7 @@ class CatalogueIndexPair:
             node_path_prefix=INDEX_NODE_PATH_PREFIX,
             node_path_sharded=True,
             read_path_streaming=read_path_streaming,
+            tree_get_budget=tree_get_budget,
         )
         return cls(ordered, membership)
 
