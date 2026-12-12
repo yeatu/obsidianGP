@@ -2833,6 +2833,58 @@ def test_v3_taxonomy_proposal_preflights_the_auditor_snapshot_ceiling_including_
     assert len(port.snapshots) == 1
 
 
+def test_v3_taxonomy_preflight_rejects_same_count_version_status_substitution(monkeypatch) -> None:
+    from sfra_memory.event_ledger_v3_store import _preflight_taxonomy_snapshot_capacity
+
+    port = _candidate_port()
+    store = MemoryStore(port)
+    initial = "memory/v1/taxonomy/core-v1.json"
+    valid_paths = [
+        initial,
+        "memory/v1/taxonomy/sfra.core-v2-review-" + ("a" * 64) + ".json",
+        "memory/v1/taxonomy/sfra.core-v2-active-" + ("b" * 64) + ".json",
+    ]
+    current_taxonomy = {
+        "taxonomy_id": "sfra.core",
+        "version": 2,
+        "status": "active",
+    }
+    monkeypatch.setattr(
+        port,
+        "iter_paths",
+        lambda _commit_sha, _prefix: iter(valid_paths),
+    )
+
+    # The canonical inventory for active v2 is core-v1 + v2-review + v2-active.
+    assert _preflight_taxonomy_snapshot_capacity(
+        store,
+        port.head,
+        current_taxonomy=current_taxonomy,
+    ) == 3
+
+    # Preserve the path count and initial snapshot, but replace v2-review with
+    # a canonical-looking v3-active path. Count-only preflight used to accept it.
+    same_count_substitution = [
+        initial,
+        valid_paths[2],
+        "memory/v1/taxonomy/sfra.core-v3-active-" + ("c" * 64) + ".json",
+    ]
+    monkeypatch.setattr(
+        port,
+        "iter_paths",
+        lambda _commit_sha, _prefix: iter(same_count_substitution),
+    )
+    with pytest.raises(
+        MemoryStoreError,
+        match="candidate taxonomy snapshot inventory does not match the exact Auditor timeline",
+    ):
+        _preflight_taxonomy_snapshot_capacity(
+            store,
+            port.head,
+            current_taxonomy=current_taxonomy,
+        )
+
+
 @pytest.mark.parametrize(
     ("status", "version", "expected_count"),
     [
