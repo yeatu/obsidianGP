@@ -89,3 +89,20 @@ The earlier entries for #921 and #925 are superseded by later, broader candidate
 - **#926, immutable taxonomy test fixtures:** [Draft PR #926](https://github.com/yeatu/obsidianGP/pull/926), exact HEAD `2311c186137c03e7873dc886570330ddedd1b446`, is a test-only child with immutable 999/1,000 boundary and orphan-path snapshots. Its Foundation (**918 passed**, #48991415984) and Producer Integration (**2 passed**, #48991415994) are green. The immutable fake-commit support and equivalent regression coverage are now carried in #929's broader test set; do not integrate this child separately.
 
 All implementation candidates remain Draft/open where not explicitly marked closed above. None is merged or accepted for production. No live `sfra-memory`, Vault/source, migration, taxonomy activation, W1, deployment or Gateway action occurred.
+
+
+## Canonical Store / Reader / Auditor stack correction (12 December 2026, latest)
+
+Use this block as the current status; earlier entries are historical checkpoints. All candidates remain Draft, synthetic-only and unmerged.
+
+- **#923 Store:** [Draft PR #923](https://github.com/yeatu/obsidianGP/pull/923), exact HEAD `4275ef1800820fcf0ebd5f4f61423cd42966746c`. V2/V3 assignment targets are checked against the exact bounded Knowledge registry before commit. Foundation **908 passed** (#48991191838); Producer Integration **2 passed** (#48991191845).
+- **#927 Auditor:** [Draft PR #927](https://github.com/yeatu/obsidianGP/pull/927), exact HEAD `cf3f6aa44f1688d22385466e49a9f6d1d9f1a6a0`, based on #923. Public Auditor replay rejects missing/forward Entity and Relation targets against prior exact-commit typed IDs. Foundation **908 passed** (#48992700671); Producer Integration **2 passed** (#48992700708).
+- **#933 Store lifecycle child:** [Draft PR #933](https://github.com/yeatu/obsidianGP/pull/933), exact HEAD `5f7e3e7e0a97c05678d411831be107920b25423a`, based on #927. V2/V3 candidate writers reject `superseded` and `proposed`-with-`supersedes` assignment shapes before commit. Foundation **909 passed** (#48993432181); Producer Integration **2 passed** (#48993432261).
+- **#934 Reader identity child:** [Draft PR #934](https://github.com/yeatu/obsidianGP/pull/934), exact HEAD `f9d7fa56357ae1c48636234c3f1dcd370fc3d5e3`, based on #927. Reader requires `entity_id` for Entity targets and `relation_id` for Relation targets; it rejects the enclosing Knowledge `record_id` and cross-type IDs. Foundation **909 passed in 95.03s** (#48993716974); Producer Integration **2 passed in 0.90s** (#48993716898).
+- **#929 taxonomy:** [Draft PR #929](https://github.com/yeatu/obsidianGP/pull/929), exact HEAD `9550f047d9a1bee8d4ec2af6e499635e9881e853`, based on taxonomy proposal #922 at `80e92fa5955902db30479cc703c867a5555a9774`. Reconciles exact EventRecord path/digest references with the full bounded physical taxonomy inventory and final catalogue pointer; protects the root binding and limits synchronous preflight to 100,000 EventRecords before reads. Activation preserves the complete reviewed snapshot while retaining the optional-field shape. Foundation **924 passed in 108.39s** (#48994859223); Producer Integration **2 passed in 0.90s** (#48994859244).
+
+**Closed without merge as superseded:** #920 → #934; #930/#932 → #933; #928 → #929; #926 test fixtures are carried in #929; #931 was a duplicate of #929. These are duplicate cleanup actions only.
+
+#933 and #934 are sibling Draft children of #927. They do not yet constitute one integrated branch. Keep them separate pending owner/maintainer stack reconciliation and acceptance. No PR was marked ready or merged.
+
+No production memory, live Source/Vault access, migration, taxonomy approval/activation, W1, deployment, workflow/permission or Gateway action occurred.
