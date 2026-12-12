@@ -2028,3 +2028,91 @@ def test_list_interactions_rejects_invalid_limit_before_snapshot(
         reader.list_interactions(
             limit=invalid_limit,  # type: ignore[arg-type]
         )
+
+
+@pytest.mark.parametrize(
+    "invalid_limit",
+    [True, False, 0, 1001, "10"],
+    ids=["true-is-not-int", "false-is-not-int", "zero", "above-maximum", "string"],
+)
+@pytest.mark.parametrize("query_method", ["knowledge", "interactions"])
+def test_facet_query_apis_reject_invalid_limit_before_snapshot(
+    invalid_limit: object,
+    query_method: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    reader = MemoryReader(_v2_port(count=1))
+
+    def unexpected_snapshot(*_args, **_kwargs):
+        pytest.fail("invalid facet-query limit must be rejected before snapshot reads")
+
+    monkeypatch.setattr(reader, "_snapshot", unexpected_snapshot)
+    method = (
+        reader.query_knowledge_records
+        if query_method == "knowledge"
+        else reader.query_interactions
+    )
+    with pytest.raises(ValueError, match="limit must be between 1 and 1000"):
+        method(limit=invalid_limit)  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize(
+    "query_method",
+    ["knowledge", "interactions", "combined"],
+)
+@pytest.mark.parametrize(
+    ("argument_name", "invalid_value", "message"),
+    [
+        pytest.param("required_facets", "facet", "required_facets must be a sequence", id="required-string"),
+        pytest.param("required_facets", b"facet", "required_facets must be a sequence", id="required-bytes"),
+        pytest.param("required_facets", 1, "required_facets must be a sequence", id="required-integer"),
+        pytest.param("required_facets", [{} , None], "required_facets must contain only facet mappings", id="required-bad-member"),
+        pytest.param("exclude", "facet", "exclude must be a sequence", id="exclude-string"),
+        pytest.param("exclude", {}, "exclude must be a sequence", id="exclude-mapping"),
+        pytest.param("exclude", [None], "exclude must contain only facet mappings", id="exclude-bad-member"),
+        pytest.param("mode", None, "mode must be 'all' or 'any'", id="mode-none"),
+        pytest.param("mode", [], "mode must be 'all' or 'any'", id="mode-list"),
+        pytest.param("mode", "invalid", "mode must be 'all' or 'any'", id="mode-unknown"),
+        pytest.param("include_descendants", "false", "include_descendants must be a boolean", id="descendants-string"),
+        pytest.param("include_descendants", 1, "include_descendants must be a boolean", id="descendants-int"),
+        pytest.param("include_descendants", None, "include_descendants must be a boolean", id="descendants-none"),
+        pytest.param("states", "confirmed", "states must be a sequence of non-empty strings", id="states-string"),
+        pytest.param("states", b"confirmed", "states must be a sequence of non-empty strings", id="states-bytes"),
+        pytest.param("states", None, "states must be a sequence of non-empty strings", id="states-none"),
+        pytest.param("states", 1, "states must be a sequence of non-empty strings", id="states-int"),
+        pytest.param("states", ["confirmed", None], "states must be a sequence of non-empty strings", id="states-bad-member"),
+        pytest.param("states", [""], "states must be a sequence of non-empty strings", id="states-empty-member"),
+        pytest.param("states", ["unknown"], "states contains an unsupported assignment status", id="states-unknown"),
+    ],
+)
+def test_facet_query_apis_reject_malformed_arguments_before_snapshot(
+    query_method: str,
+    argument_name: str,
+    invalid_value: object,
+    message: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    reader = MemoryReader(_v2_port(count=1))
+    valid_filter = ({"facet_id": "knowledge.kind", "value": "knowledge.kind.note"},)
+    kwargs: dict[str, object] = {
+        "required_facets": valid_filter,
+        "families": ("knowledge",),
+    }
+    kwargs[argument_name] = invalid_value
+
+    def unexpected_snapshot(*_args, **_kwargs):
+        pytest.fail("malformed facet-query argument must be rejected before snapshot reads")
+
+    monkeypatch.setattr(reader, "_snapshot", unexpected_snapshot)
+    if query_method == "knowledge":
+        call = lambda: reader.query_knowledge_records(**{
+            key: value for key, value in kwargs.items() if key != "families"
+        })  # type: ignore[arg-type]
+    elif query_method == "interactions":
+        call = lambda: reader.query_interactions(**{
+            key: value for key, value in kwargs.items() if key != "families"
+        })  # type: ignore[arg-type]
+    else:
+        call = lambda: reader.query_memory_records(**kwargs)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match=message):
+        call()
