@@ -191,6 +191,10 @@ class _JsonArrayObjectProjector:
                     continue
                 try:
                     item, end = self._json.raw_decode(self._buffer)
+                except RecursionError:
+                    raise MemoryReadError(
+                        "interaction transcript payload exceeds the supported JSON nesting depth"
+                    ) from None
                 except json.JSONDecodeError:
                     if final:
                         raise MemoryReadError(
