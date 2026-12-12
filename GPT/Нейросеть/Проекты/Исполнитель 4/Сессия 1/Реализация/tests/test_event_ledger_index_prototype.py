@@ -123,11 +123,29 @@ def test_event_membership_after_ordered_page_skips_duplicate_ordered_lookup(monk
     def unexpected_ordered_lookup(_key: int) -> str:
         pytest.fail("ordered membership was already established by the page traversal")
 
+    id_lookup_keys: list[str] = []
+    digest_lookup_keys: list[str] = []
+    original_id_get = pair.event_ids.get
+    original_digest_get = pair.event_digests.get
+
+    def track_id_lookup(key: str):
+        id_lookup_keys.append(key)
+        return original_id_get(key)
+
+    def track_digest_lookup(key: str):
+        digest_lookup_keys.append(key)
+        return original_digest_get(key)
+
     monkeypatch.setattr(pair.ordered, "get", unexpected_ordered_lookup)
+    monkeypatch.setattr(pair.event_ids, "get", track_id_lookup)
+    monkeypatch.setattr(pair.event_digests, "get", track_digest_lookup)
     assert pair.verify_event_from_ordered_page(event_id, digest, sequence) is None
+    assert id_lookup_keys == [event_id_key(event_id)]
+    assert digest_lookup_keys == [digest]
 
     with pytest.raises(EventLedgerIndexError, match="event-ID index"):
         pair.verify_event_from_ordered_page("not-in-the-index", digest, sequence)
+    assert id_lookup_keys == [event_id_key(event_id), event_id_key("not-in-the-index")]
 
 
 def test_event_id_is_domain_separated_and_stable() -> None:
