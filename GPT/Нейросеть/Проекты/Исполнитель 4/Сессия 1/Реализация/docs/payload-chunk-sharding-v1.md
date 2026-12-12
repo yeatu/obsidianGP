@@ -391,3 +391,20 @@ This block supersedes older pending Reader/Store child statuses above.
 
 All Store/Reader v2/v3 candidates remain synthetic, Draft/owner-gated and unmerged. Production memory v1 remains authoritative. No production writes/migration, taxonomy activation, live Vault/source access, W1, permissions/deployment changes or Gateway work.
 
+
+
+## Exact-head payload Store / Reader / B+ refresh — 12 December 2026
+
+This checkpoint supersedes older pending entries for the same candidates. Each result belongs only to its listed exact head.
+
+- **#908 V3 high-level Interaction/Artifact payload writer:** exact HEAD `f164a9d98fe2b49358996999a7ec54ff68aea32c`, based on Reader #903 `60e3b817e3b518ee7006f12689f15ff66f6116fe`. High-level helpers build versioned immutable chunk manifests/location descriptors and call the guarded candidate-only V3 EventLedger writer. Streaming Interaction transcript validation now uses incremental lexical framing across UTF-8 chunks and decodes each JSON object once; the 1 MiB / 4 KiB chunk regression proves a single `raw_decode` of the completed entry. Escaped quotes, backslash and JSON delimiters inside strings are covered across a UTF-8 split. Foundation **900 passed in 131.87s** (#49009701824); Synthetic Producer Integration **2 passed** (#49009701803). Draft; no real GitHub write capability.
+- **#953 B+ selected-child allocation reduction:** exact HEAD `1d9c89300987d174940d4af6af38d8ccc77c0125`; Foundation **908 passed in 211.12s** (#49008174232); Producer **2 passed** (#49008174135). Persisted cold-cache ordered/mapping/membership hit and miss coverage proves that all descriptors are validated but only a selected child NodeRef is materialized.
+- **#965 malformed B+ descriptor negative tests:** exact HEAD `607b20c191e1066e0f4d44fddcf3b5356521905a`, base #953 current. Seven root descriptor corruption forms fail before any child NodeRef construction. Foundation **915 passed in 165.13s** (#49008945847); Producer **2 passed** (#49008945749). Test-only.
+- **#963 current 65k public-Auditor replay:** exact HEAD `36ea005e8217220d7e2a94c987b82f7bad9fa331`, based on #953 `1d9c893...`. Both 4,097/65 pages and 65,537/1,025 pages run in one parameterized test, page size 64 and leaf/fanout32/32. Foundation **909 passed in 534.67s** (#49008744270); Producer **2 passed** (#49008743710). This supersedes previous #938/#957 children on an older B+ parent.
+- **#962 unified Reader assignment stream:** exact HEAD `13f26c28c48ac34e0647544771f40e8075abf08a`; Foundation **866 passed in 129.84s** (#49008334598); Producer **2 passed** (#49008334536). One combined query shares a two-page/133-assignment stream and one object hydration per unique assignment.
+- **#954 typed assignment replay target integrity:** exact HEAD `8fb1ee59d54fbebe2ef3f499a11ea71659126a3b`; Foundation **918 passed in 123.54s** (#49005382066); Producer **2 passed** (#49005382008). Entity/Relation typed-target replay checks the exact descendant registry and fails closed on corrupt members or absent targets.
+- **#961 immutable descendant fixture correction:** HEAD `70874f53ee60829a8b02cb171800fcc1d87c83c3`; Foundation **918 passed in 140.57s** (#49007150342); Producer **2 passed** (#49007150377).
+- **#952 explicit taxonomy replay reservation:** HEAD `9919a720a79c687eed5cf6675f317ca11f4a3394`; Foundation **933 passed in 123.06s** (#49005114313); Producer **2 passed** (#49005114296). Exact terminal review-v501 with 1,000 snapshots is accepted for replay only; proposal extension fails before scan.
+- **#951 consolidated taxonomy/Reader regressions:** HEAD `4dda2f8b7979647e609fa1a30aa0773851f60d8d`; Foundation **932 passed in 146.47s** (#49003954492); Producer **2 passed** (#49003954507).
+
+All V3/Reader candidates remain Draft/open and unmerged. Candidate writer paths still reject the real GitHub adapter; no production payload/source/Vault read, memory migration, taxonomy activation, W1, deployment or Gateway work is included.
