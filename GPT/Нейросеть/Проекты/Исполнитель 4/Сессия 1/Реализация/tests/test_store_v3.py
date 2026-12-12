@@ -3572,6 +3572,88 @@ def test_v3_lineage_bootstrap_validates_historical_event_envelopes_indexes_and_c
     assert port.read_file(legacy_head, event_path) == event_bytes
 
 
+def test_v3_lineage_bootstrap_carries_hash_chain_across_pages_and_finds_late_assignment_marker(
+    monkeypatch,
+) -> None:
+    from test_store import BRANCH
+    from sfra_memory.event_ledger import build_event_ledger_indexes
+
+    port = _candidate_port()
+    updates: dict[str, bytes] = {}
+    event_entries: list[tuple[str, str]] = []
+    previous_event_sha256: str | None = None
+
+    for sequence in range(1, 130):
+        event_id = f"legacy-bootstrap-page-boundary-{sequence:03d}"
+        event = {
+            "actor": {"actor_id": "legacy-user", "actor_type": "user"},
+            "created_at": "2026-12-12T12:00:00Z",
+            "event_id": event_id,
+            "event_type": "interaction_record_added",
+            "format": "sfra.memory.event.v1",
+            "metadata": {"record_kind": "interaction_record"},
+            "payload_sha256": "sha256:" + ("a" * 64),
+            "previous_event_sha256": previous_event_sha256,
+            "schema_version": 1,
+            "sequence": sequence,
+            "target": {
+                "target_id": f"legacy-target-{sequence:03d}",
+                # The only assignment marker is deliberately in page two.
+                "target_type": "facet_assignment" if sequence == 129 else "interaction",
+            },
+        }
+        raw_event = canonical_json_bytes(event)
+        event_sha256 = content_digest(raw_event)
+        updates[event_record_path(event_sha256)] = raw_event
+        event_entries.append((event_id, event_sha256))
+        previous_event_sha256 = event_sha256
+
+    original_head = port.head
+    legacy_head = port.commit_files(
+        updates,
+        expected_head=original_head,
+        message="synthetic 129-event legacy history across lineage bootstrap pages",
+        branch=BRANCH,
+    )
+    event_pair, _root = build_event_ledger_indexes(
+        event_entries,
+        leaf_capacity=8,
+        fanout=4,
+    )
+
+    page_calls: list[tuple[int, int]] = []
+    original_page = event_pair.page
+
+    def track_page(start: int, limit: int):
+        page_calls.append((start, limit))
+        return original_page(start, limit)
+
+    monkeypatch.setattr(event_pair, "page", track_page)
+
+    exact_reads: list[tuple[str, str]] = []
+    original_read = port.read_file
+
+    def track_exact_read(commit_sha: str, object_path: str):
+        exact_reads.append((commit_sha, object_path))
+        return original_read(commit_sha, object_path)
+
+    monkeypatch.setattr(port, "read_file", track_exact_read)
+
+    store = MemoryStore(port)
+    assert store._candidate_event_history_has_facet_assignments(
+        legacy_head,
+        event_pair,
+    ) is True
+
+    assert page_calls == [(0, 128), (128, 128)]
+    assert len(exact_reads) == 129
+    assert all(commit_sha == legacy_head for commit_sha, _ in exact_reads)
+    assert len({object_path for _, object_path in exact_reads}) == 129
+    assert port.head == legacy_head
+    assert port.commits == 1
+    assert len(port.snapshots) == 2
+
+
 def test_v3_lineage_bootstrap_rejects_histories_over_work_limit_before_event_reads(
     monkeypatch,
 ) -> None:
