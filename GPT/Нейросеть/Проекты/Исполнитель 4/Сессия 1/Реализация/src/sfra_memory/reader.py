@@ -817,8 +817,23 @@ class MemoryReader:
                 and target.get("target_id") == record.get("interaction_id")
             )
         target_id = target.get("target_id")
-        candidates = {record.get("record_id")}
         body = record.get("body")
+        if target.get("target_type") == "entity":
+            entity = body.get("entity") if isinstance(body, Mapping) else None
+            return (
+                isinstance(entity, Mapping)
+                and isinstance(entity.get("entity_id"), str)
+                and target_id == entity["entity_id"]
+            )
+        if target.get("target_type") == "relation":
+            relation = body.get("relation") if isinstance(body, Mapping) else None
+            return (
+                isinstance(relation, Mapping)
+                and isinstance(relation.get("relation_id"), str)
+                and target_id == relation["relation_id"]
+            )
+
+        candidates = {record.get("record_id")}
         if isinstance(body, Mapping):
             entity = body.get("entity")
             relation = body.get("relation")
