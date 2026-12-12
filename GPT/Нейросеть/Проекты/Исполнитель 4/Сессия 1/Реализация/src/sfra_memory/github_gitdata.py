@@ -287,28 +287,6 @@ class GitHubGitDataPort:
                 ):
                     time.sleep(0.2 * (2 ** attempt))
                     continue
-                if exc.code in {403, 429}:
-                    retry_guidance: list[str] = []
-                    response_headers = exc.headers
-                    if response_headers is not None:
-                        for header_name in ("Retry-After", "X-RateLimit-Reset"):
-                            value = response_headers.get(header_name)
-                            if isinstance(value, str):
-                                value = value.strip()
-                                if (
-                                    value
-                                    and len(value) <= 128
-                                    and all(ord(character) >= 0x20 for character in value)
-                                ):
-                                    retry_guidance.append(f"{header_name}={value}")
-                    guidance = (
-                        "; " + ", ".join(retry_guidance)
-                        if retry_guidance
-                        else "; no Retry-After or X-RateLimit-Reset headers were supplied"
-                    )
-                    raise GitDataError(
-                        f"GitHub Git-data request failed with HTTP {exc.code}{guidance}"
-                    ) from None
                 message = f"GitHub Git-data request failed with HTTP {exc.code}"
                 rate_limit_headers = exc.headers
                 rate_limited = exc.code == 429 or (
