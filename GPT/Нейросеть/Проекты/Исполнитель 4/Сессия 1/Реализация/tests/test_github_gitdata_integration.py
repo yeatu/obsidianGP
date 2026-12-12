@@ -642,6 +642,53 @@ def test_gitdata_requires_tree_and_api_budgets_to_share_parent_chain(monkeypatch
     assert len(fake.calls) == 1
 
 
+@pytest.mark.parametrize("operation", ["prefix_iterator", "exact_path"])
+def test_gitdata_rejects_nested_tree_budget_without_api_budget_before_http(
+    operation,
+    monkeypatch,
+):
+    import sfra_memory.github_gitdata as module
+
+    fake = FakeGitHubApi()
+    monkeypatch.setattr(module, "urlopen", fake.urlopen)
+    port = GitHubGitDataPort(
+        "yeatu/obsidianGP",
+        "test-token",
+        api_url="https://api.github.com",
+        timeout=1.0,
+    )
+    api_budget = module.GitHubGetRequestBudget(limit=5)
+    tree_budget = module.GitTreeRequestBudget(
+        limit=5,
+        parent=api_budget,
+    )
+
+    with pytest.raises(
+        ValueError,
+        match="request_budget is required when tree_get_budget has a GitHub GET budget ancestor",
+    ):
+        if operation == "prefix_iterator":
+            list(
+                port.iter_file_entries(
+                    fake.branch_head,
+                    "memory/v1/",
+                    tree_get_budget=tree_budget,
+                )
+            )
+        else:
+            port.read_file_streaming_with_budget(
+                fake.branch_head,
+                "memory/v1/catalogue/current.json",
+                tree_get_budget=tree_budget,
+            )
+
+    # Do not silently charge Tree reads while leaving commit/blob GETs outside
+    # the invocation budget: reject the incomplete pair before any request.
+    assert api_budget.used == 0
+    assert tree_budget.used == 0
+    assert fake.calls == []
+
+
 def test_gitdata_does_not_retry_transient_failures_for_write_requests(monkeypatch):
     import sfra_memory.github_gitdata as module
 
