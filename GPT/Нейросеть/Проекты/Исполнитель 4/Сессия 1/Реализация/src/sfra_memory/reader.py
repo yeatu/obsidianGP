@@ -201,6 +201,12 @@ class _JsonArrayObjectProjector:
                             "interaction transcript payload is not valid UTF-8 JSON"
                         ) from None
                     return
+                except ValueError:
+                    # CPython exposes the integer-string conversion limit as a
+                    # plain ValueError rather than JSONDecodeError.
+                    raise MemoryReadError(
+                        "interaction transcript payload contains a JSON scalar beyond parser bounds"
+                    ) from None
                 if not isinstance(item, dict):
                     raise MemoryReadError(
                         "interaction transcript payload must contain entry objects"
@@ -1903,7 +1909,9 @@ class MemoryReader:
         )
         try:
             decoded = json.loads(combined.decode("utf-8", errors="strict"))
-        except (UnicodeDecodeError, json.JSONDecodeError, RecursionError):
+        except (UnicodeDecodeError, json.JSONDecodeError, RecursionError, ValueError):
+            # json.loads() also exposes CPython's integer-string conversion
+            # limit as ValueError, not only malformed JSONDecodeError.
             raise MemoryReadError("interaction transcript payload is not valid UTF-8 JSON") from None
         if not isinstance(decoded, list) or any(not isinstance(item, dict) for item in decoded):
             raise MemoryReadError("interaction transcript payload must be an array of entry objects")
