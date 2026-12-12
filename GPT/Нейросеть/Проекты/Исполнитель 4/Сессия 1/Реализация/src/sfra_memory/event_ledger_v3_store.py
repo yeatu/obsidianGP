@@ -24,7 +24,9 @@ from .catalogue_index import CatalogueIndexError, CatalogueIndexPair
 from .event_ledger import (
     EVENT_LEDGER_HEAD_PATH,
     MAX_TAXONOMY_SNAPSHOTS,
+    TAXONOMY_EVENT_TYPES,
     TAXONOMY_INITIAL_PATH,
+    _validated_event_record,
     event_id_key,
     event_ledger_root_path,
     event_payload_object_path,
@@ -1520,6 +1522,31 @@ def _preflight_taxonomy_snapshot_capacity(
         raise MemoryStoreError(
             "candidate taxonomy history is missing its canonical initial core-v1 snapshot"
         )
+
+    # The EventLedger-derived full path set binds every post-v1 snapshot to a
+    # specific payload digest. Verify the bytes behind each physical path too;
+    # the initial core-v1 bytes were already verified while seeding replay.
+    for observed_path in observed_paths:
+        if observed_path == TAXONOMY_INITIAL_PATH:
+            continue
+        match = _TAXONOMY_SNAPSHOT_INVENTORY_RE.fullmatch(observed_path)
+        if match is None:
+            inventory_mismatch = True
+            continue
+        try:
+            snapshot_bytes = _read_exact(store, commit_sha, observed_path)
+        except Exception:
+            raise MemoryStoreError(
+                "candidate taxonomy snapshot bytes could not be read at the exact commit"
+            ) from None
+        if (
+            not isinstance(snapshot_bytes, bytes)
+            or not snapshot_bytes
+            or len(snapshot_bytes) > MAX_BLOB_BYTES
+            or content_digest(snapshot_bytes).split(":", 1)[1] != match.group(4)
+        ):
+            inventory_mismatch = True
+
     if (
         inventory_mismatch
         or snapshot_count != current_snapshot_count
