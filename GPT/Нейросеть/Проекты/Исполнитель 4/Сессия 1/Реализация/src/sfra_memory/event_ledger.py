@@ -636,19 +636,47 @@ class EventLedgerIndexPair:
         self.payload_chunks.root = chunk_root
         return True
 
-    def verify_event(self, event_id: str, event_sha256: str, sequence: int) -> None:
-        """Verify one streamed event against all three roots with bounded lookups."""
+    @staticmethod
+    def _validate_event_lookup(event_id: str, event_sha256: str, sequence: int) -> str:
         id_key = event_id_key(event_id)
         if not isinstance(event_sha256, str) or not SHA256_REF_RE.fullmatch(event_sha256):
             raise EventLedgerIndexError("streamed event digest is invalid")
         if type(sequence) is not int or sequence < 1:
             raise EventLedgerIndexError("streamed event sequence is invalid")
-        if self.ordered.get(sequence - 1) != event_sha256:
-            raise EventLedgerIndexError("event sequence index does not match the streamed event")
+        return id_key
+
+    def _verify_event_mapping_roots(
+        self,
+        id_key: str,
+        event_sha256: str,
+        sequence: int,
+    ) -> None:
         if self.event_ids.get(id_key) != event_sha256:
             raise EventLedgerIndexError("event-ID index does not match the streamed event")
         if self.event_digests.get(event_sha256) != event_sequence_key(sequence):
             raise EventLedgerIndexError("event-digest index does not bind the exact sequence")
+
+    def verify_event(self, event_id: str, event_sha256: str, sequence: int) -> None:
+        """Verify one event against ordered, ID and digest roots."""
+        id_key = self._validate_event_lookup(event_id, event_sha256, sequence)
+        if self.ordered.get(sequence - 1) != event_sha256:
+            raise EventLedgerIndexError("event sequence index does not match the streamed event")
+        self._verify_event_mapping_roots(id_key, event_sha256, sequence)
+
+    def verify_event_from_ordered_page(
+        self,
+        event_id: str,
+        event_sha256: str,
+        sequence: int,
+    ) -> None:
+        """Verify mapping roots when the event tuple was already read from an ordered page.
+
+        The ordered-page traversal has already established the sequence/digest
+        membership. Repeating an ordered point lookup here performs the same
+        B+ descent and leaf validation a second time for every streamed event.
+        """
+        id_key = self._validate_event_lookup(event_id, event_sha256, sequence)
+        self._verify_event_mapping_roots(id_key, event_sha256, sequence)
 
     def page(self, start: int, limit: int) -> list[tuple[int, str]]:
         """Return a bounded sequence page using one-based ledger sequence numbers."""
@@ -2800,7 +2828,7 @@ def audit_event_ledger_stream(
             if event.get("previous_event_sha256") != previous_event_sha:
                 raise EventLedgerStreamAuditError(f"event record {sequence} breaks the previous-event hash chain")
             try:
-                pair.verify_event(event["event_id"], event_sha, sequence)
+                pair.verify_event_from_ordered_page(event["event_id"], event_sha, sequence)
             except EventLedgerIndexError as exc:
                 raise EventLedgerStreamAuditError(
                     f"event record {sequence} index membership failed: {exc}"
