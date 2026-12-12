@@ -112,6 +112,24 @@ def test_event_ledger_empty_and_single_event_root_contract() -> None:
     assert json.loads(one_descriptor)["event_count"] == 1
 
 
+def test_event_membership_after_ordered_page_skips_duplicate_ordered_lookup(monkeypatch) -> None:
+    event_id = synthetic_id(1)
+    event_sha256 = event_sha(1)
+    pair, _descriptor = build_event_ledger_indexes([(event_id, event_sha256)])
+    page = pair.page(0, 1)
+    assert page == [(1, event_sha256)]
+    sequence, digest = page[0]
+
+    def unexpected_ordered_lookup(_key: int) -> str:
+        pytest.fail("ordered membership was already established by the page traversal")
+
+    monkeypatch.setattr(pair.ordered, "get", unexpected_ordered_lookup)
+    assert pair.verify_event_from_ordered_page(event_id, digest, sequence) is None
+
+    with pytest.raises(EventLedgerIndexError, match="event-ID index"):
+        pair.verify_event_from_ordered_page("not-in-the-index", digest, sequence)
+
+
 def test_event_id_is_domain_separated_and_stable() -> None:
     event_id = "request-42"
     key = event_id_key(event_id)
