@@ -999,6 +999,39 @@ def append_record_v3(
         sequence = writer.event_count + 1
         facet_assignment_cardinality_one = None
         if record_kind == "facet_assignment":
+            assignment_state = supplied.get("state")
+            if assignment_state == "superseded":
+                raise MemorySchemaError(
+                    "candidate v3 Store does not yet support superseded assignment records"
+                )
+            if assignment_state == "proposed" and supplied.get("supersedes") is not None:
+                raise MemorySchemaError(
+                    "candidate v3 proposed assignments cannot carry a supersedes predecessor"
+                )
+            assignment_target = supplied.get("target")
+            if (
+                isinstance(assignment_target, Mapping)
+                and assignment_target.get("target_type") in {"entity", "relation"}
+            ):
+                (
+                    knowledge_index_pair,
+                    knowledge_pointer,
+                    _knowledge_root_path,
+                    _knowledge_root_bytes,
+                ) = _catalogue_index(
+                    store,
+                    head,
+                    catalogue,
+                    "knowledge_records",
+                )
+                store._validate_candidate_entity_registry_append(
+                    head,
+                    knowledge_index_pair,
+                    knowledge_pointer["count"],
+                    None,
+                    lambda exact_head, path: _read_exact(store, exact_head, path),
+                    expected_target=assignment_target,
+                )
             if lineage_index is None:
                 raise MemoryStoreError("candidate facet assignment cannot append without its lineage sidecar")
             facet_assignment_cardinality_one = store._validate_candidate_facet_assignment_append(
@@ -1731,7 +1764,7 @@ def propose_taxonomy_v3(
     taxonomy pointer, V3 EventLedger roots/HEAD, and refreshed assignment
     lineage anchor in one expected-head update.
     """
-    from .store import AppendResult, IdempotencyConflict, MemoryStoreError
+    from .store import AppendResult, IdempotencyConflict, MemorySchemaError, MemoryStoreError
 
     if (
         isinstance(store.port, GitHubGitDataPort)
