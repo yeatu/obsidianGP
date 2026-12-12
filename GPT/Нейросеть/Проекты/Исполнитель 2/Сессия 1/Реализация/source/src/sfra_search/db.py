@@ -881,11 +881,24 @@ class SFRAIndex:
                         term for term, frequency in term_document_frequency.items()
                         if frequency > 0
                     }
-                    if (
-                        len(all_channel_terms) != 1
-                        or active_document_count == 0
-                        or term_document_frequency[only_term] / active_document_count > 0.20
-                    ):
+                    if active_document_count == 0:
+                        return set()
+
+                    only_term_frequency = term_document_frequency[only_term]
+                    # Preserve the legacy single-term compatibility path, but do
+                    # not let unrelated high-frequency morphology hits suppress
+                    # a genuinely rare exact anchor (for example a person name).
+                    # The rare-anchor path uses the same conservative 2% document
+                    # frequency threshold as the multi-term structural fallback.
+                    legacy_single_term = (
+                        len(all_channel_terms) == 1
+                        and only_term_frequency / active_document_count <= 0.20
+                    )
+                    rare_exact_anchor = (
+                        only_term_frequency
+                        <= max(1, int(active_document_count * 0.02))
+                    )
+                    if not (legacy_single_term or rare_exact_anchor):
                         return set()
                     only_term_hits = {
                         int(hit["version_id"]) for hit in next(iter(term_hits.values()))

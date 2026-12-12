@@ -1096,3 +1096,57 @@ def test_distributed_numeric_root_group_excludes_same_heading_lexical_and_number
     assert "same_heading_lexical_only" not in found
     assert "same_heading_numeric_only" not in found
     assert "different_heading_sensor" not in found
+
+
+def test_partial_fallback_keeps_rare_exact_name_when_other_query_terms_are_common_morphology_hits(index):
+    items = [
+        node(
+            "aylin_identity",
+            "profiles/identity.md",
+            "Aylin identity record.",
+        )
+    ]
+    items.extend(
+        node(
+            f"generic_{i}",
+            f"synthetic/generic/{i}.md",
+            "Прочитали все документы профили участников.",
+        )
+        for i in range(49)
+    )
+    index.import_nodes(items)
+
+    # The generic query words are present through morphology, not as the exact
+    # surface forms used by the query. Aylin is the only exact lexical anchor.
+    assert "aylin_identity" not in {
+        item["node_id"] for item in results(index, "прочитать весь документ профиля")
+    }
+    assert len(results(index, "весь")) >= 49
+
+    found = results(index, "прочитать весь документ профиля Aylin")
+    assert {item["node_id"] for item in found} == {"aylin_identity"}
+    assert found[0]["relevance"]["tier"] == 6
+    assert "fts_exact_tokens_or_fallback" in found[0]["match_reasons"]
+
+
+def test_partial_fallback_rejects_exact_name_above_rare_anchor_threshold(index):
+    items = [
+        node("aylin_one", "profiles/one.md", "Aylin identity record one."),
+        node("aylin_two", "profiles/two.md", "Aylin identity record two."),
+    ]
+    items.extend(
+        node(
+            f"generic_{i}",
+            f"synthetic/generic/{i}.md",
+            "Прочитали все документы профили участников.",
+        )
+        for i in range(48)
+    )
+    index.import_nodes(items)
+
+    # Two exact Aylin hits among 50 active documents exceed the 2% rare-anchor
+    # ceiling; common generic morphology terms must not turn them into hits.
+    found = results(index, "прочитать весь документ профиля Aylin")
+    assert found == []
+
+
