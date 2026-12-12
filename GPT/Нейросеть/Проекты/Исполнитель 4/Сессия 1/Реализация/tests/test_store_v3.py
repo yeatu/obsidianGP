@@ -3703,3 +3703,117 @@ def test_public_auditor_and_candidate_preflight_reject_changed_taxonomy_at_activ
     assert port.read_file(proposed.commit_sha, proposed.object_path) == canonical_json_bytes(
         proposal
     )
+
+
+def test_v3_taxonomy_proposal_rejects_missing_event_payload_blob_through_public_store_api() -> None:
+    port = _candidate_port()
+    initial_taxonomy_sha = _seed_v3_assignment_environment(port)
+    store = MemoryStore(port)
+
+    proposal_time = "2026-12-12T18:40:00Z"
+    initial_taxonomy = json.loads(
+        port.read_file(port.head, "memory/v1/taxonomy/core-v1.json")
+    )
+    proposal = dict(initial_taxonomy)
+    proposal.update({
+        "version": 2,
+        "status": "review",
+        "created_at": proposal_time,
+        "parent_taxonomy": {
+            "taxonomy_id": initial_taxonomy["taxonomy_id"],
+            "version": 1,
+            "sha256": initial_taxonomy_sha,
+        },
+        "description": "Synthetic v2 proposal for event payload integrity.",
+        "review": None,
+    })
+    proposed = store.propose_taxonomy_v3(
+        proposal,
+        event_id="store-v3-taxonomy-payload-integrity-v2-proposal",
+        actor_type="user",
+        actor_id="synthetic-reviewer",
+        created_at=proposal_time,
+    )
+    review_bytes = port.read_file(proposed.commit_sha, proposed.object_path)
+    assert review_bytes == canonical_json_bytes(proposal)
+    event_payload_path = event_payload_object_path(proposed.object_sha256)
+    event_payload_bytes = port.read_file(proposed.commit_sha, event_payload_path)
+    assert event_payload_bytes == review_bytes
+
+    active_time = "2026-12-12T18:45:00Z"
+    active_taxonomy = dict(proposal)
+    active_taxonomy.update({
+        "status": "active",
+        "review": {
+            "reviewer": "synthetic-reviewer",
+            "reviewed_at": active_time,
+            "outcome": "approved",
+        },
+    })
+    active_path = (
+        "memory/v1/taxonomy/sfra.core-v2-active-"
+        f"{content_digest(canonical_json_bytes(active_taxonomy)).split(':', 1)[1]}.json"
+    )
+    active_commit = _append_synthetic_taxonomy_activation(
+        store,
+        active_taxonomy,
+        event_id="store-v3-taxonomy-payload-integrity-v2-activation",
+        reviewer="synthetic-reviewer",
+        reviewed_at=active_time,
+    )
+    active_bytes = port.read_file(active_commit, active_path)
+    assert active_bytes == canonical_json_bytes(active_taxonomy)
+    assert port.read_file(active_commit, event_payload_path) == event_payload_bytes
+
+    # Delete only the EventRecord payload object in a new immutable descendant.
+    # The canonical taxonomy snapshot and physical taxonomy path count remain
+    # intact, so the public Store preflight must detect the missing second copy.
+    corrupted_commit = port.commit_files(
+        {},
+        expected_head=active_commit,
+        message="synthetic taxonomy EventRecord payload object removal",
+        branch=BRANCH,
+        remove_paths=(event_payload_path,),
+    )
+    taxonomy_paths = tuple(
+        port.iter_paths(corrupted_commit, "memory/v1/taxonomy/")
+    )
+    assert len(taxonomy_paths) == 3
+    assert proposed.object_path in taxonomy_paths
+    assert port.read_file(corrupted_commit, proposed.object_path) == review_bytes
+    assert port.read_file(corrupted_commit, event_payload_path) is None
+    assert port.read_file(proposed.commit_sha, event_payload_path) == event_payload_bytes
+    assert port.read_file(active_commit, event_payload_path) == event_payload_bytes
+
+    next_time = "2026-12-12T18:50:00Z"
+    next_proposal = dict(active_taxonomy)
+    next_proposal.update({
+        "version": 3,
+        "status": "review",
+        "created_at": next_time,
+        "parent_taxonomy": {
+            "taxonomy_id": active_taxonomy["taxonomy_id"],
+            "version": active_taxonomy["version"],
+            "sha256": content_digest(active_bytes),
+        },
+        "description": "This proposal must fail on the missing EventRecord payload object.",
+        "review": None,
+    })
+
+    before_commits = port.commits
+    before_snapshots = len(port.snapshots)
+    with pytest.raises(
+        MemoryStoreError,
+        match="EventRecord-referenced taxonomy snapshot is missing, corrupt or inconsistent with its payload object",
+    ):
+        store.propose_taxonomy_v3(
+            next_proposal,
+            event_id="store-v3-taxonomy-payload-integrity-v3-reject",
+            actor_type="user",
+            actor_id="synthetic-reviewer",
+            created_at=next_time,
+        )
+
+    assert port.head == corrupted_commit
+    assert port.commits == before_commits
+    assert len(port.snapshots) == before_snapshots
