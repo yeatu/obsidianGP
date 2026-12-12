@@ -713,6 +713,10 @@ def test_v3_store_streams_large_chunked_interaction_without_full_json_materializ
         pytest.param(b'[{"entry_type":"decision"}]trailing', id="trailing-data"),
         pytest.param(b'[{"entry_type":"decision"', id="incomplete-array"),
         pytest.param(b'[{"entry_type":"decision","content":"\xf0\x9f"}]', id="incomplete-utf8"),
+        pytest.param(
+            b'[{"entry_type":"message","value":' + b"9" * 5000 + b'}]',
+            id="integer-conversion-limit",
+        ),
     ],
 )
 def test_v3_store_rejects_malformed_chunked_interaction_stream_before_commit(transcript_bytes: bytes) -> None:
@@ -2307,22 +2311,6 @@ def test_v3_store_decodes_a_large_transcript_entry_once_across_4k_chunks(
     assert port.head == appended.commit_sha
 
 
-@pytest.mark.parametrize(
-    "transcript_bytes",
-    [
-        pytest.param(b"[1]", id="non-object-entry"),
-        pytest.param(b'[{"z":1,"a":2}]', id="non-canonical-entry"),
-        pytest.param(b'[{"entry_type":"decision"},]', id="trailing-comma"),
-        pytest.param(b'[{"entry_type":"decision"}]trailing', id="trailing-data"),
-        pytest.param(b'[{"entry_type":"decision"', id="incomplete-array"),
-        pytest.param(b'[{"entry_type":"decision","content":"\xf0\x9f"}]', id="incomplete-utf8"),
-        pytest.param(
-            b'[{"entry_type":"message","value":' + b"9" * 5000 + b'}]',
-            id="integer-conversion-limit",
-        ),
-    ],
-)
-
 def test_v3_store_accepts_utf8_codepoint_split_across_payload_chunks() -> None:
     from sfra_memory.reader import MemoryReader
 
@@ -2470,14 +2458,6 @@ def test_v3_high_level_interaction_rejects_deeply_nested_entries_before_commit()
     assert port.commits == 0
     assert len(port.snapshots) == 1
 
-
-@pytest.mark.parametrize(
-    "entry_value",
-    [
-        pytest.param(float("nan"), id="non-finite-number"),
-        pytest.param(object(), id="unsupported-python-object"),
-    ],
-)
 
 @pytest.mark.parametrize(
     "entry_value",
