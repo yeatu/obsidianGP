@@ -631,6 +631,13 @@ def test_pinned_reader_cursor_round_trip_and_exact_commit_rejection() -> None:
         pytest.param("ordered", "ordered_min_type", "ordered child count/range descriptor", id="ordered-min-type"),
         pytest.param("ordered", "ordered_count_mismatch", "ordered child count/range descriptor", id="ordered-count-mismatch"),
         pytest.param("ordered", "ordered_gap", "ordered child ranges are not contiguous", id="ordered-gap"),
+        pytest.param("ordered", "ordered_max_before_min", "ordered child count/range descriptor", id="ordered-max-before-min"),
+        pytest.param("mapping", "child_count_zero", "child identity/count is invalid", id="mapping-zero-count"),
+        pytest.param("mapping", "mapping_min_invalid", "child range descriptor is invalid", id="mapping-invalid-min"),
+        pytest.param("membership", "membership_max_invalid", "child range descriptor is invalid", id="membership-invalid-max"),
+        pytest.param("mapping", "extra_field", "index child descriptor is malformed", id="mapping-extra-field"),
+        pytest.param("ordered", "one_child", "index internal node fanout is invalid", id="ordered-single-child"),
+        pytest.param("mapping", "fanout_overflow", "index internal node fanout is invalid", id="mapping-fanout-overflow"),
         pytest.param("mapping", "overlap", "child ranges overlap", id="mapping-overlap"),
         pytest.param("membership", "overlap", "child ranges overlap", id="membership-overlap"),
     ],
@@ -686,6 +693,22 @@ def test_persisted_point_lookup_rejects_malformed_child_descriptors_before_child
     elif corruption == "ordered_gap":
         second["min"] = first["max"] + 2
         second["count"] = second["max"] - second["min"] + 1
+    elif corruption == "ordered_max_before_min":
+        first["max"] = first["min"] - 1
+    elif corruption == "child_count_zero":
+        first["count"] = 0
+    elif corruption == "mapping_min_invalid":
+        first["min"] = "sha256:" + ("z" * 64)
+    elif corruption == "membership_max_invalid":
+        first["max"] = "sha256:" + ("z" * 64)
+    elif corruption == "extra_field":
+        first["unexpected"] = True
+    elif corruption == "one_child":
+        root_node["children"] = [first]
+    elif corruption == "fanout_overflow":
+        root_node["children"] = children + [
+            dict(first) for _ in range(source_tree.fanout - len(children) + 1)
+        ]
     elif corruption == "overlap":
         second["min"] = first["max"]
     else:
