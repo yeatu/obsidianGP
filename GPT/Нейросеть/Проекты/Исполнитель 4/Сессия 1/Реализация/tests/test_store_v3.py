@@ -2891,3 +2891,17 @@ def test_reader_entity_and_relation_assignments_require_the_typed_logical_id() -
         assignment("entity", relation_record["body"]["relation"]["relation_id"]),
         relation_record,
     )
+    assert not MemoryReader._assignment_targets_record(
+        assignment("entity", entity_record["body"]["entity"]["entity_id"]),
+        {
+            **entity_record,
+            "record_kind": "relation",
+        },
+    )
+    assert not MemoryReader._assignment_targets_record(
+        assignment("relation", relation_record["body"]["relation"]["relation_id"]),
+        {
+            **relation_record,
+            "record_kind": "entity",
+        },
+    )
