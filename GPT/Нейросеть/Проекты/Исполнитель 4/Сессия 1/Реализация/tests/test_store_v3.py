@@ -849,25 +849,23 @@ def test_v3_artifact_store_reader_and_public_auditor_share_exact_commit() -> Non
     assert appended_interaction.sequence == 2
     assert appended_interaction.commit_sha != appended.commit_sha
 
-    # Reader must resolve both v3 namespaces through the same final exact
-    # snapshot. Exercise the public artifact query first, then restore the
-    # payload through the object returned by that query at the same commit.
+    # Candidate-v2 catalogue references are read through the bounded page
+    # API. Payload bytes remain a separately verified exact-object read.
     reader = MemoryReader(port)
-    queried_artifacts = reader.query_artifacts(
-        artifact_kind="other",
-        source_repository="yeatu/obsidianGP",
-        source_branch="main",
-        source_scope="ГП/",
-        source_commit_sha="a" * 40,
+    artifact_page = reader.read_catalogue_page(
+        "computation_artifacts",
         limit=10,
         commit_sha=appended_interaction.commit_sha,
     )
-    assert len(queried_artifacts) == 1
-    queried_artifact = queried_artifacts[0]
-    assert queried_artifact["object_sha256"] == appended.object_sha256
-    assert queried_artifact["record"]["artifact_id"] == persisted["artifact_id"]
+    assert artifact_page["memory_commit_sha"] == appended_interaction.commit_sha
+    assert artifact_page["catalogue_format"] == "sfra.memory.catalogue.v2"
+    assert artifact_page["family"] == "computation_artifacts"
+    assert artifact_page["next_cursor"] is None
+    assert len(artifact_page["items"]) == 1
+    queried_artifact_sha = artifact_page["items"][0]
+    assert queried_artifact_sha == appended.object_sha256
     restored = reader.load_artifact_payload(
-        queried_artifact["object_sha256"],
+        queried_artifact_sha,
         commit_sha=appended_interaction.commit_sha,
     )
     assert restored == payload_bytes
@@ -984,7 +982,6 @@ def test_v3_interaction_store_reader_auditor_share_exact_commit() -> None:
         "facet_assignments": 0,
         "computation_artifacts": 0,
     }
-
 
 
 def test_v3_writer_retries_after_a_competing_v3_append_wins_fast_forward_race() -> None:
