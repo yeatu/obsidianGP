@@ -111,11 +111,16 @@ def _candidate_v3_chunk_lengths(total_bytes: int) -> tuple[int, ...]:
     if type(total_bytes) is not int or not 1 <= total_bytes <= _MAX_ARTIFACT_BYTES:
         raise MemoryStoreError("candidate v3 payload size is outside the configured total limit")
     target = _ARTIFACT_CHUNK_BYTES - 1024
-    part_count = (total_bytes + target - 1) // target
+    part_count = 1
+    while total_bytes > part_count * target - part_count * (part_count - 1):
+        part_count += 1
+
     offset_sum = part_count * (part_count - 1)
     base, remainder = divmod(total_bytes - offset_sum, part_count)
-    lengths = [base + 2 * index for index in range(part_count)]
-    lengths[-1] += remainder
+    lengths = [
+        base + (2 * index) + (1 if index >= part_count - remainder else 0)
+        for index in range(part_count)
+    ]
     if (
         len(set(lengths)) != part_count
         or any(type(length) is not int or not 1 <= length <= target for length in lengths)
