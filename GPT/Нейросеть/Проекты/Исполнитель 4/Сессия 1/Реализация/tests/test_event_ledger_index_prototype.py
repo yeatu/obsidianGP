@@ -32,6 +32,7 @@ from sfra_memory.catalogue_index import (
 from sfra_memory.catalogue_object_audit import CATALOGUE_FAMILIES, OBJECT_DIRECTORY_PREFIX
 from sfra_memory.github_gitdata import (
     BranchConflict,
+    GitHubGetRequestBudget,
     GitTreeRequestBudget,
     MAX_PAYLOAD_CHUNK_NAMESPACE_TREE_GETS,
     MEMORY_BRANCH,
@@ -3899,16 +3900,29 @@ def test_streaming_audit_uses_exact_commit_blob_entries_for_chunk_inventory() ->
             self.directory_child_budgets = []
             self.exact_read_tree_budgets = []
             self.exact_read_calls = []
+            self.api_read_budgets = []
+            self.api_walk_budgets = []
+            self.api_blob_budgets = []
 
-        def read_file_streaming_with_budget(self, commit_sha, path, *, tree_get_budget):
+        def read_file_streaming_with_budget(
+            self, commit_sha, path, *, tree_get_budget, request_budget=None
+        ):
             self.exact_read_tree_budgets.append(tree_get_budget)
             self.exact_read_calls.append((commit_sha, path, tree_get_budget))
+            if request_budget is not None:
+                self.api_read_budgets.append(request_budget)
             tree_get_budget.consume()
+            if request_budget is not None:
+                request_budget.consume()
             return self.read_file(commit_sha, path)
 
-        def iter_file_entries(self, commit_sha, prefix, *, tree_get_budget=None):
+        def iter_file_entries(
+            self, commit_sha, prefix, *, tree_get_budget=None, request_budget=None
+        ):
             self.blob_entry_scans.append((commit_sha, prefix))
             self.blob_entry_tree_budgets.append((prefix, tree_get_budget))
+            if request_budget is not None:
+                self.api_walk_budgets.append(request_budget)
             if prefix.startswith(("memory/v1/interactions/chunks/", "memory/v1/artifacts/chunks/")):
                 walk_budget = tree_get_budget.child(
                     MAX_PAYLOAD_CHUNK_NAMESPACE_TREE_GETS,
@@ -3928,7 +3942,10 @@ def test_streaming_audit_uses_exact_commit_blob_entries_for_chunk_inventory() ->
                         blob_sha="a" * 40,
                     )
 
-        def read_blob_entry(self, entry):
+        def read_blob_entry(self, entry, *, request_budget=None):
+            if request_budget is not None:
+                self.api_blob_budgets.append(request_budget)
+                request_budget.consume()
             if entry.commit_sha not in self.snapshots:
                 raise ValueError("blob entry commit is not available")
             content = self.snapshots[entry.commit_sha].get(entry.path)
@@ -4081,12 +4098,18 @@ def test_v2_payload_replay_and_physical_walk_share_one_namespace_tree_budget(
             self.blocked_prefix = None
             self.blob_reads = []
 
-        def read_file_streaming_with_budget(self, commit_sha, path, *, tree_get_budget):
+        def read_file_streaming_with_budget(
+            self, commit_sha, path, *, tree_get_budget, request_budget=None
+        ):
             self.exact_budget_reads.append((commit_sha, path, tree_get_budget))
             tree_get_budget.consume()
+            if request_budget is not None:
+                request_budget.consume()
             return self.read_file(commit_sha, path)
 
-        def iter_file_entries(self, commit_sha, prefix, *, tree_get_budget):
+        def iter_file_entries(
+            self, commit_sha, prefix, *, tree_get_budget, request_budget=None
+        ):
             self.walk_parent_budgets.append((prefix, tree_get_budget))
             if prefix.startswith((
                 "memory/v1/interactions/chunks/",
@@ -4115,7 +4138,9 @@ def test_v2_payload_replay_and_physical_walk_share_one_namespace_tree_budget(
                         blob_sha="a" * 40,
                     )
 
-        def read_blob_entry(self, entry):
+        def read_blob_entry(self, entry, *, request_budget=None):
+            if request_budget is not None:
+                request_budget.consume()
             raw = self.snapshots[entry.commit_sha].get(entry.path)
             if raw is None or len(raw) != entry.size:
                 raise ValueError("immutable blob entry is missing or changed")
@@ -4862,6 +4887,7 @@ def test_assignment_reference_inventory_uses_budgeted_blob_entries_without_path_
     original_budgeted_read = port.read_file_streaming_with_budget
     budgeted_read_budgets: list[GitTreeRequestBudget] = []
     walked_budgets: list[GitTreeRequestBudget] = []
+    api_budgets: list[GitHubGetRequestBudget] = []
     blob_entry_reads: list[str] = []
     reference_path_reads: list[str] = []
     inventory_started = False
@@ -4871,8 +4897,12 @@ def test_assignment_reference_inventory_uses_budgeted_blob_entries_without_path_
         path: str,
         *,
         tree_get_budget: GitTreeRequestBudget,
+        request_budget: GitHubGetRequestBudget | None = None,
     ) -> bytes | None:
         budgeted_read_budgets.append(tree_get_budget)
+        if request_budget is not None:
+            api_budgets.append(request_budget)
+            request_budget.consume()
         return original_budgeted_read(
             commit_sha,
             path,
@@ -4884,12 +4914,15 @@ def test_assignment_reference_inventory_uses_budgeted_blob_entries_without_path_
         prefix: str,
         *,
         tree_get_budget: GitTreeRequestBudget,
+        request_budget: GitHubGetRequestBudget | None = None,
     ):
         nonlocal inventory_started
         assert commit_sha == exact_commit
         assert prefix == FACET_ASSIGNMENT_LINEAGE_REF_PATH_PREFIX
         inventory_started = True
         walked_budgets.append(tree_get_budget)
+        if request_budget is not None:
+            api_budgets.append(request_budget)
         # Model the iterator's non-recursive tree walk with the exact shared
         # invocation budget supplied by the Auditor.
         tree_get_budget.consume()
@@ -4903,8 +4936,15 @@ def test_assignment_reference_inventory_uses_budgeted_blob_entries_without_path_
                     blob_sha="a" * 40,
                 )
 
-    def read_blob_entry(entry) -> bytes:
+    def read_blob_entry(
+        entry,
+        *,
+        request_budget: GitHubGetRequestBudget | None = None,
+    ) -> bytes:
         assert entry.commit_sha == exact_commit
+        if request_budget is not None:
+            api_budgets.append(request_budget)
+            request_budget.consume()
         blob_entry_reads.append(entry.path)
         raw = snapshot.get(entry.path)
         assert raw is not None
@@ -5134,6 +5174,7 @@ def test_network_terminal_path_inventories_share_invocation_tree_budget() -> Non
     )
     original_read_file = port.read_file
     read_budgets: list[GitTreeRequestBudget] = []
+    api_budgets: list[GitHubGetRequestBudget] = []
     walk_budgets: list[tuple[str, GitTreeRequestBudget]] = []
 
     def read_file_streaming_with_budget(
@@ -5141,9 +5182,13 @@ def test_network_terminal_path_inventories_share_invocation_tree_budget() -> Non
         path: str,
         *,
         tree_get_budget: GitTreeRequestBudget,
+        request_budget: GitHubGetRequestBudget | None = None,
     ) -> bytes | None:
         assert commit_sha == exact_commit
         read_budgets.append(tree_get_budget)
+        if request_budget is not None:
+            api_budgets.append(request_budget)
+            request_budget.consume()
         tree_get_budget.consume()
         return original_read_file(commit_sha, path)
 
@@ -5152,9 +5197,12 @@ def test_network_terminal_path_inventories_share_invocation_tree_budget() -> Non
         prefix: str,
         *,
         tree_get_budget: GitTreeRequestBudget,
+        request_budget: GitHubGetRequestBudget | None = None,
     ):
         assert commit_sha == exact_commit
         walk_budgets.append((prefix, tree_get_budget))
+        if request_budget is not None:
+            api_budgets.append(request_budget)
         # Model one non-recursive tree response for this directory walk.
         tree_get_budget.consume()
         for entry_path in sorted(snapshot):
@@ -5166,8 +5214,15 @@ def test_network_terminal_path_inventories_share_invocation_tree_budget() -> Non
                     size=len(snapshot[entry_path]),
                 )
 
-    def read_blob_entry(entry):
+    def read_blob_entry(
+        entry,
+        *,
+        request_budget: GitHubGetRequestBudget | None = None,
+    ):
         assert entry.commit_sha == exact_commit
+        if request_budget is not None:
+            api_budgets.append(request_budget)
+            request_budget.consume()
         raw = snapshot.get(entry.path)
         assert raw is not None and len(raw) == entry.size
         return raw
@@ -6489,6 +6544,7 @@ def test_network_event_ledger_exact_reads_and_all_index_roots_share_invocation_t
     original_read_file = port.read_file
 
     read_budgets: list[GitTreeRequestBudget] = []
+    api_budgets: list[GitHubGetRequestBudget] = []
     exact_read_paths: list[str] = []
     walk_budgets: list[tuple[str, GitTreeRequestBudget]] = []
     blob_entry_reads: list[str] = []
@@ -6499,10 +6555,14 @@ def test_network_event_ledger_exact_reads_and_all_index_roots_share_invocation_t
         path: str,
         *,
         tree_get_budget: GitTreeRequestBudget,
+        request_budget: GitHubGetRequestBudget | None = None,
     ) -> bytes | None:
         assert commit_sha == exact_commit
         read_budgets.append(tree_get_budget)
         exact_read_paths.append(path)
+        if request_budget is not None:
+            api_budgets.append(request_budget)
+            request_budget.consume()
         tree_get_budget.consume()
         return original_read_file(commit_sha, path)
 
@@ -6517,8 +6577,11 @@ def test_network_event_ledger_exact_reads_and_all_index_roots_share_invocation_t
         prefix: str,
         *,
         tree_get_budget: GitTreeRequestBudget,
+        request_budget: GitHubGetRequestBudget | None = None,
     ):
         assert commit_sha == exact_commit
+        if request_budget is not None:
+            api_budgets.append(request_budget)
         walk_budgets.append((prefix, tree_get_budget))
         tree_get_budget.consume()
         for path in sorted(snapshot):
@@ -6562,6 +6625,8 @@ def test_network_event_ledger_exact_reads_and_all_index_roots_share_invocation_t
     assert result.orphan_facet_assignment_reference_count == 0
     assert unbudgeted_reads == []
     assert read_budgets
+    assert api_budgets
+    assert len({id(budget) for budget in api_budgets}) == 1
     assert walk_budgets
     shared_budget = read_budgets[0]
     assert all(budget is shared_budget for budget in read_budgets)
