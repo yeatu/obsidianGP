@@ -1592,6 +1592,19 @@ def _preflight_taxonomy_snapshot_capacity(
         observed_paths.add(path)
         snapshot_count += 1
 
+        # A terminal review history at exactly 1,000 snapshots is valid for
+        # read-only replay. A draft/active parent is about to create another
+        # proposal, so a physically full inventory must fail before identity
+        # reconciliation (and before any writer mutation).
+        if (
+            snapshot_count >= MAX_TAXONOMY_SNAPSHOTS
+            and current_taxonomy is not None
+            and current_taxonomy.get("status") != "review"
+        ):
+            raise MemoryStoreError(
+                "candidate taxonomy history has reached the 1,000 snapshot Auditor limit"
+            )
+
         if path == TAXONOMY_INITIAL_PATH:
             initial_snapshot_seen = True
             identity = ("sfra.core", 1, "draft")
