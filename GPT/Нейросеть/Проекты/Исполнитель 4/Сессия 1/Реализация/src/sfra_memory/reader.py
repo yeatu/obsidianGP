@@ -1836,8 +1836,12 @@ class MemoryReader:
         """Restore session records, optionally including complete persisted entries."""
         if not isinstance(session_id, str) or not session_id:
             raise ValueError("session_id is required")
-        head, _ = self._snapshot(commit_sha)
-        found = self.list_interactions(session_id=session_id, commit_sha=head)
+        head, catalogue = self._snapshot(commit_sha, allow_v2=True)
+        found = self._list_interactions_from_snapshot(
+            head,
+            catalogue,
+            session_id=session_id,
+        )
         if not found:
             raise MemoryReadError("requested session does not exist in durable memory")
 
@@ -1887,8 +1891,13 @@ class MemoryReader:
         commit_sha: str | None = None,
     ) -> dict[str, Any]:
         """Build a compact context block from recent durable interaction records."""
-        head, _ = self._snapshot(commit_sha)
-        records = self.list_interactions(states=states, limit=limit, commit_sha=head)
+        head, catalogue = self._snapshot(commit_sha, allow_v2=True)
+        records = self._list_interactions_from_snapshot(
+            head,
+            catalogue,
+            states=states,
+            limit=limit,
+        )
         sessions: list[dict[str, Any]] = []
         decisions: list[dict[str, Any]] = []
         open_questions: list[dict[str, Any]] = []

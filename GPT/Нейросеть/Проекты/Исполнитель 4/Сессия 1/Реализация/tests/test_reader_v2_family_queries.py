@@ -374,6 +374,56 @@ FACET_FILTERS = [
 ]
 
 
+def test_candidate_v2_session_restore_and_recent_context_use_bounded_family_pages() -> None:
+    port = _v2_port(count=130)
+    reader = MemoryReader(port)
+    page_calls: list[tuple[str, str | None]] = []
+    original_read_page = reader.read_catalogue_page
+
+    def tracked_read_page(family: str, *, cursor=None, limit=128, commit_sha=None):
+        page_calls.append((family, cursor))
+        return original_read_page(
+            family,
+            cursor=cursor,
+            limit=limit,
+            commit_sha=commit_sha,
+        )
+
+    reader.read_catalogue_page = tracked_read_page
+    restored = reader.restore_session("synthetic-session", commit_sha=COMMIT)
+
+    assert restored["memory_commit_sha"] == COMMIT
+    assert restored["session_id"] == "synthetic-session"
+    assert len(restored["records"]) == 130
+    assert [item["sequence"] for item in restored["records"]] == list(range(1, 131))
+    assert all(item["entries"] == [] for item in restored["records"])
+    interaction_pages = [
+        cursor for family, cursor in page_calls
+        if family == "interaction_records"
+    ]
+    assert len(interaction_pages) == 2
+    assert interaction_pages[0] is None
+    assert interaction_pages[1] is not None
+
+    recent = reader.build_recent_context(
+        limit=7,
+        include_transcripts=False,
+        states=None,
+        commit_sha=COMMIT,
+    )
+    assert recent["memory_commit_sha"] == COMMIT
+    assert [item["sequence"] for item in recent["sessions"]] == list(range(124, 131))
+    assert all(item["entries"] == [] for item in recent["sessions"])
+    interaction_pages = [
+        cursor for family, cursor in page_calls
+        if family == "interaction_records"
+    ]
+    assert len(interaction_pages) == 4
+    assert len({commit_sha for commit_sha, _path in port.calls}) == 1
+    assert {commit_sha for commit_sha, _path in port.calls} == {COMMIT}
+    assert not hasattr(port, "list_paths")
+
+
 def test_candidate_v2_family_queries_page_all_search_families_on_one_exact_commit():
     port = _v2_port()
     reader = MemoryReader(port)
@@ -1185,6 +1235,15 @@ def test_candidate_v2_store_interaction_transcript_round_trips_from_chunks() -> 
     )
 
     assert restored == expected_entries
+
+    session = MemoryReader(port).restore_session(
+        record["session_id"],
+        commit_sha=appended.commit_sha,
+    )
+    assert session["memory_commit_sha"] == appended.commit_sha
+    assert len(session["records"]) == 1
+    assert session["records"][0]["entries"] == expected_entries
+
     assert all(
         len(snapshot[part["path"]]) == part["byte_size"]
         for part in manifest["parts"]
