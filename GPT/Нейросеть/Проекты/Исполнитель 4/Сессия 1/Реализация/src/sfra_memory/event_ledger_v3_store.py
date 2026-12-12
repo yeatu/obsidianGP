@@ -20,6 +20,7 @@ from typing import Any
 from jsonschema import Draft202012Validator, FormatChecker, SchemaError, ValidationError
 
 from .canonical import canonical_json_bytes, content_digest, logical_record_id
+from .audit_contract import MAX_AUDIT_EVENT_WORK_PAGES_PER_INVOCATION
 from .catalogue_index import CatalogueIndexError, CatalogueIndexPair
 from .event_ledger import (
     EVENT_LEDGER_HEAD_PATH,
@@ -1132,6 +1133,10 @@ def _preflight_taxonomy_snapshot_event_references(
     ordered digest root and hydrates one EventRecord at a time. B+ node caches
     are cleared as traversal advances. Only taxonomy snapshot paths are
     retained; the public Auditor caps that set at 1,000 entries.
+
+    This atomic Store operation has no continuation cursor. It therefore
+    treats each EventRecord as one work unit and rejects histories above the
+    public Auditor's 100,000-work-page ceiling before reading any EventRecord.
     """
     from .store import MemoryStoreError
 
@@ -1140,6 +1145,11 @@ def _preflight_taxonomy_snapshot_event_references(
             "candidate taxonomy EventLedger writer is not pinned to the exact commit"
         )
     indexed_event_count = writer.event_count
+    if indexed_event_count > MAX_AUDIT_EVENT_WORK_PAGES_PER_INVOCATION:
+        raise MemoryStoreError(
+            "candidate taxonomy EventLedger replay exceeds the public Auditor "
+            f"work-page limit of {MAX_AUDIT_EVENT_WORK_PAGES_PER_INVOCATION} EventRecords"
+        )
     read_only_writer: EventLedgerV3IndexWriter | None = None
     if indexed_event_count == 0:
         # Empty candidate ledgers have no persisted root. Their in-memory
