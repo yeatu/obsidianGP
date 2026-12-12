@@ -1952,6 +1952,65 @@ def test_v3_store_rejects_cardinality_conflict_and_second_review_successor() -> 
     assert port.head == rejected.commit_sha
     assert len(port.snapshots) == 3
 
+
+@pytest.mark.parametrize(
+    "state",
+    [
+        pytest.param("superseded", id="unsupported-superseded-transition"),
+        pytest.param("proposed", id="proposal-cannot-carry-predecessor"),
+    ],
+)
+def test_v3_store_rejects_unsupported_assignment_predecessor_edges_before_commit(
+    state: str,
+) -> None:
+    port = _candidate_port()
+    taxonomy_sha = _seed_v3_assignment_environment(port)
+    store = MemoryStore(port)
+
+    proposal = _v3_assignment_with_taxonomy(taxonomy_sha)
+    proposed = store.append_record_v3(
+        **_v3_assignment_args(proposal, "store-v3-unsupported-predecessor-proposal")
+    )
+    before_head = port.head
+    before_commits = port.commits
+    before_snapshot_count = len(port.snapshots)
+    before_snapshot = dict(port.snapshots[before_head])
+    sidecar = json.loads(before_snapshot[FACET_ASSIGNMENT_LINEAGE_HEAD_PATH])
+    lineage_root_bytes = before_snapshot[sidecar["lineage_root_path"]]
+    lineage = FacetAssignmentLineageIndex.from_root_descriptor(
+        port,
+        before_head,
+        lineage_root_bytes,
+    )
+    assert lineage.assignment_event_count == 1
+    assert lineage.get_reviewed_successor_reference(proposal["assignment_id"]) is None
+
+    invalid = dict(proposal)
+    invalid["state"] = state
+    invalid["supersedes"] = proposal["assignment_id"]
+    invalid["assignment_id"] = logical_record_id(invalid, "assignment_id")
+    with pytest.raises(MemorySchemaError, match="candidate facet assignment failed"):
+        store.append_record_v3(
+            **_v3_assignment_args(
+                invalid,
+                f"store-v3-unsupported-predecessor-{state}",
+                actor_type="assistant",
+                actor_id="model",
+            )
+        )
+
+    assert port.head == before_head == proposed.commit_sha
+    assert port.commits == before_commits
+    assert len(port.snapshots) == before_snapshot_count
+    assert port.snapshots[before_head] == before_snapshot
+    after_lineage = FacetAssignmentLineageIndex.from_root_descriptor(
+        port,
+        before_head,
+        lineage_root_bytes,
+    )
+    assert after_lineage.assignment_event_count == 1
+    assert after_lineage.get_reviewed_successor_reference(proposal["assignment_id"]) is None
+
 def test_v3_assignment_retry_reloads_lineage_after_competing_interaction_append() -> None:
     from sfra_memory.event_ledger import audit_event_ledger_stream
 
