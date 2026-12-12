@@ -4225,4 +4225,5 @@ def test_v3_taxonomy_preflight_accepts_exact_1000_snapshot_terminal_review_histo
             "version": 501,
             "status": "review",
         },
+        reserve_next_snapshot=False,
     ) == 1000
