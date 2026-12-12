@@ -1680,6 +1680,15 @@ class MemoryReader:
         limit: int = 100,
         commit_sha: str | None = None,
     ) -> dict[str, Any]:
+        if type(limit) is not int or not 1 <= limit <= 1000:
+            raise ValueError("limit must be between 1 and 1000")
+        self._validate_facet_query_inputs(
+            required_facets,
+            exclude,
+            states,
+            mode,
+            include_descendants,
+        )
         """Query hydrated knowledge records using the current, versioned facet taxonomy."""
         head, catalogue = self._snapshot(commit_sha, allow_v2=True)
         return self._query_knowledge_records_from_snapshot(
@@ -1749,6 +1758,37 @@ class MemoryReader:
             or any(not isinstance(state, str) or not state for state in states)
         ):
             raise ValueError("states must be a sequence of non-empty strings or None")
+
+    @staticmethod
+    def _validate_facet_query_inputs(
+        required_facets: Sequence[Mapping[str, Any]],
+        exclude: Sequence[Mapping[str, Any]],
+        states: Sequence[str],
+        mode: str,
+        include_descendants: bool,
+    ) -> None:
+        for label, filters in (
+            ("required_facets", required_facets),
+            ("exclude", exclude),
+        ):
+            if isinstance(filters, (str, bytes)) or not isinstance(filters, Sequence):
+                raise ValueError(f"{label} must be a sequence of facet mappings")
+            if any(not isinstance(item, Mapping) for item in filters):
+                raise ValueError(f"{label} must contain only facet mappings")
+        if not isinstance(mode, str) or mode not in {"all", "any"}:
+            raise ValueError("mode must be 'all' or 'any'")
+        if type(include_descendants) is not bool:
+            raise ValueError("include_descendants must be a boolean")
+        if (
+            isinstance(states, (str, bytes))
+            or not isinstance(states, Sequence)
+            or any(not isinstance(state, str) or not state for state in states)
+        ):
+            raise ValueError("states must be a sequence of non-empty strings")
+        if not set(states).issubset(
+            {"proposed", "confirmed", "rejected", "disputed", "superseded"}
+        ):
+            raise ValueError("states contains an unsupported assignment status")
 
     def list_interactions(
         self,
@@ -1905,6 +1945,15 @@ class MemoryReader:
         limit: int = 100,
         commit_sha: str | None = None,
     ) -> dict[str, Any]:
+        if type(limit) is not int or not 1 <= limit <= 1000:
+            raise ValueError("limit must be between 1 and 1000")
+        self._validate_facet_query_inputs(
+            required_facets,
+            exclude,
+            states,
+            mode,
+            include_descendants,
+        )
         """Query interaction records using taxonomy assignments from one exact memory snapshot."""
         head, catalogue = self._snapshot(commit_sha, allow_v2=True)
         return self._query_interactions_from_snapshot(
@@ -2605,6 +2654,13 @@ class MemoryReader:
         fills its candidate window; this is reported rather than silently
         claiming an exact total.
         """
+        self._validate_facet_query_inputs(
+            required_facets,
+            exclude,
+            states,
+            mode,
+            include_descendants,
+        )
         if type(limit) is not int or not 1 <= limit <= 500:
             raise ValueError("limit must be between 1 and 500")
         if isinstance(families, (str, bytes)) or not isinstance(families, Sequence):
