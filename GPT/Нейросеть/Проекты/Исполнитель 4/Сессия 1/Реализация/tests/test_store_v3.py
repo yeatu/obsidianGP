@@ -1771,9 +1771,26 @@ def test_v3_store_bootstraps_empty_lineage_sidecar_once_for_legacy_ordinary_hist
             sample_interaction("legacy ordinary V3 event predating lineage sidecar"),
         )
     )
-    legacy_snapshot = port.snapshots[legacy.commit_sha]
-    assert FACET_ASSIGNMENT_LINEAGE_HEAD_PATH in legacy_snapshot
-    legacy_snapshot.pop(FACET_ASSIGNMENT_LINEAGE_HEAD_PATH)
+    legacy_sidecar = port.read_file(
+        legacy.commit_sha,
+        FACET_ASSIGNMENT_LINEAGE_HEAD_PATH,
+    )
+    assert legacy_sidecar is not None
+    legacy_head_without_sidecar = port.commit_files(
+        {},
+        expected_head=legacy.commit_sha,
+        message="synthetic legacy V3 descendant without lineage sidecar",
+        remove_paths=(FACET_ASSIGNMENT_LINEAGE_HEAD_PATH,),
+    )
+    assert legacy_head_without_sidecar != legacy.commit_sha
+    assert port.read_file(
+        legacy.commit_sha,
+        FACET_ASSIGNMENT_LINEAGE_HEAD_PATH,
+    ) == legacy_sidecar
+    assert port.read_file(
+        legacy_head_without_sidecar,
+        FACET_ASSIGNMENT_LINEAGE_HEAD_PATH,
+    ) is None
     history_scans.clear()
 
     # The next normal V3 append checks the one-record historical prefix, then
@@ -1812,8 +1829,8 @@ def test_v3_store_bootstraps_empty_lineage_sidecar_once_for_legacy_ordinary_hist
     assert second_sidecar["event_ledger_root_sha256"] == second_event_head["root_sha256"]
     assert second_sidecar["event_ledger_root_sha256"] != first_sidecar["event_ledger_root_sha256"]
     assert history_scans == [1]
-    assert port.commits == 3
-    assert len(port.snapshots) == 4
+    assert port.commits == 4
+    assert len(port.snapshots) == 5
     assert port.force_used is False
 
     from sfra_memory.event_ledger import audit_event_ledger_stream
@@ -1849,8 +1866,32 @@ def test_v3_store_refuses_missing_lineage_sidecar_after_assignment_history() -> 
     proposed = MemoryStore(port).append_record_v3(
         **_v3_assignment_args(proposal, "store-v3-missing-lineage-sidecar-seed")
     )
-    port.snapshots[proposed.commit_sha].pop(FACET_ASSIGNMENT_LINEAGE_HEAD_PATH)
+    original_sidecar = port.read_file(
+        proposed.commit_sha,
+        FACET_ASSIGNMENT_LINEAGE_HEAD_PATH,
+    )
+    assert original_sidecar is not None
+
+    # Model a damaged descendant snapshot through an immutable commit. Never
+    # delete bytes behind the already-issued proposal SHA.
+    sidecarless_commit = port.commit_files(
+        {},
+        expected_head=proposed.commit_sha,
+        message="synthetic descendant with missing assignment lineage sidecar",
+        remove_paths=(FACET_ASSIGNMENT_LINEAGE_HEAD_PATH,),
+    )
+    assert sidecarless_commit != proposed.commit_sha
+    assert port.read_file(
+        proposed.commit_sha,
+        FACET_ASSIGNMENT_LINEAGE_HEAD_PATH,
+    ) == original_sidecar
+    assert port.read_file(
+        sidecarless_commit,
+        FACET_ASSIGNMENT_LINEAGE_HEAD_PATH,
+    ) is None
+
     before_commits = port.commits
+    before_snapshots = len(port.snapshots)
     with pytest.raises(MemoryStoreError, match="required lineage sidecar"):
         MemoryStore(port).append_record_v3(
             **_append_args(
@@ -1858,9 +1899,9 @@ def test_v3_store_refuses_missing_lineage_sidecar_after_assignment_history() -> 
                 sample_interaction("do not silently ignore assignment history"),
             )
         )
-    assert port.head == proposed.commit_sha
+    assert port.head == sidecarless_commit
     assert port.commits == before_commits
-    assert len(port.snapshots) == 2
+    assert len(port.snapshots) == before_snapshots
 
 
 def test_v3_store_rejects_cardinality_conflict_and_second_review_successor() -> None:
