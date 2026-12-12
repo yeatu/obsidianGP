@@ -2067,7 +2067,7 @@ def test_v3_store_appends_knowledge_entities_and_relations_with_exact_registry_v
 
     second = append_knowledge(entity_b, "store-v3-knowledge-entity-b", "entity")
     relation = _candidate_relation_record(
-        "works_with",
+        "supports",
         entity_a["body"]["entity"]["entity_id"],
         entity_b["body"]["entity"]["entity_id"],
         {"scope": "synthetic-v3-fixture"},
@@ -2121,9 +2121,9 @@ def test_v3_store_appends_knowledge_entities_and_relations_with_exact_registry_v
     before_head = port.head
     before_commits = port.commits
     invalid_relation = _candidate_relation_record(
-        "works_with",
+        "supports",
         entity_a["body"]["entity"]["entity_id"],
-        "sha256:" + "f" * 64,
+        "ent:" + "f" * 64,
         {"scope": "synthetic-missing-endpoint"},
     )
     with pytest.raises(MemorySchemaError, match="candidate entity identity or relation link"):
