@@ -192,15 +192,6 @@ class PersistentBPlusTree:
 
     def _load(self, ref: NodeRef) -> dict[str, Any]:
         raw = self.nodes.get(ref.sha256)
-        if raw is None:
-            # Cache eviction is used by bounded iterators while an index may
-            # still be an unpublished write draft. Nodes created by this
-            # transaction are not present in the pinned repository commit;
-            # recover them from the transaction-owned immutable byte set
-            # instead of attempting an impossible remote read.
-            raw = self.created_nodes.get(ref.sha256)
-            if raw is not None:
-                self.nodes[ref.sha256] = raw
         requested_path: str | None = None
         if raw is None and self._read_port is not None and self._read_commit_sha is not None:
             digest_hex = ref.sha256.split(":", 1)[1]
