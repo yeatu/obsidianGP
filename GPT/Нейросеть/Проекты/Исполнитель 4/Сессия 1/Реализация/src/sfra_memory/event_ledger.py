@@ -3129,6 +3129,28 @@ def audit_event_ledger_stream(
                             f"facet-assignment event {sequence} cardinality lineage failed: {exc}"
                         ) from exc
 
+                    assignment_target = payload_record.get("target")
+                    if not isinstance(assignment_target, Mapping):
+                        raise EventLedgerStreamAuditError(
+                            "facet assignment target is malformed"
+                        )
+                    assignment_target_type = assignment_target.get("target_type")
+                    assignment_target_id = assignment_target.get("target_id")
+                    if assignment_target_type == "entity" and not (
+                        isinstance(assignment_target_id, str)
+                        and entity_registry_audit.contains_entity(assignment_target_id)
+                    ):
+                        raise EventLedgerStreamAuditError(
+                            "facet assignment entity target is missing from prior Entity Registry events"
+                        )
+                    if assignment_target_type == "relation" and not (
+                        isinstance(assignment_target_id, str)
+                        and entity_registry_audit.contains_relation(assignment_target_id)
+                    ):
+                        raise EventLedgerStreamAuditError(
+                            "facet assignment relation target is missing from prior Entity Registry events"
+                        )
+
                     assignment_state = payload_record.get("state")
                     if assignment_state in {"confirmed", "rejected", "disputed"}:
                         predecessor_id = payload_record.get("supersedes")
@@ -3305,7 +3327,8 @@ def audit_event_ledger_stream(
             if (
                 sequence_entries != lineage.assignment_event_count
                 or sequence_entries != facet_assignment_events_verified
-                or maximum_assignment_sequence != lineage.last_assignment_event_sequence
+                or (maximum_assignment_sequence if sequence_entries else None)
+                != lineage.last_assignment_event_sequence
             ):
                 raise EventLedgerStreamAuditError(
                     "assignment sequence root count or numeric tail does not reconcile with the event stream"
