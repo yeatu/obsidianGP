@@ -2091,3 +2091,76 @@ def test_public_facet_queries_reject_malformed_states_before_snapshot(
         match="states must be a sequence of non-empty strings or None",
     ):
         call()
+
+
+@pytest.mark.parametrize(
+    ("invalid_kwargs", "expected_error", "without_filters"),
+    [
+        pytest.param({"mode": []}, "mode must be 'all' or 'any'", False, id="unhashable-mode"),
+        pytest.param({"mode": None}, "mode must be 'all' or 'any'", False, id="none-mode"),
+        pytest.param({"include_descendants": 1}, "include_descendants must be a boolean", False, id="integer-descendant-flag"),
+        pytest.param({"include_descendants": "true"}, "include_descendants must be a boolean", False, id="string-descendant-flag"),
+        pytest.param({"required_facets": "facet"}, "required_facets must be a sequence", False, id="required-facets-string"),
+        pytest.param({"required_facets": b"facet"}, "required_facets must be a sequence", False, id="required-facets-bytes"),
+        pytest.param({"required_facets": [None]}, "required_facets items must be mappings", False, id="required-facets-non-mapping"),
+        pytest.param({"required_facets": [{}]}, "each facet filter requires facet_id", False, id="required-facets-missing-id"),
+        pytest.param({"required_facets": [{"facet_id": ""}]}, "each facet filter requires facet_id", False, id="required-facets-empty-id"),
+        pytest.param({"exclude": "facet"}, "exclude must be a sequence", False, id="exclude-string"),
+        pytest.param({"exclude": [{"facet_id": None}]}, "each facet filter requires facet_id", False, id="exclude-invalid-id"),
+        pytest.param({"states": ["unknown-state"]}, "states contains an unsupported facet assignment state", False, id="unsupported-assignment-state"),
+        pytest.param({"include_descendants": True}, "include_descendants requires at least one facet filter", True, id="descendants-without-filter"),
+    ],
+)
+@pytest.mark.parametrize("query_method", ["knowledge", "interactions", "combined"])
+def test_public_facet_queries_reject_malformed_filters_and_flags_before_snapshot(
+    invalid_kwargs: dict[str, object],
+    expected_error: str,
+    without_filters: bool,
+    query_method: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    reader = MemoryReader(_v2_port(count=1))
+
+    def unexpected_snapshot(*_args, **_kwargs):
+        pytest.fail("malformed facet-query inputs must be rejected before snapshot reads")
+
+    monkeypatch.setattr(reader, "_snapshot", unexpected_snapshot)
+    kwargs: dict[str, object] = {
+        "required_facets": () if without_filters else ({"facet_id": "knowledge.kind"},),
+        "exclude": (),
+        "mode": "all",
+        "states": ("confirmed",),
+        "include_descendants": False,
+    }
+    kwargs.update(invalid_kwargs)
+    if query_method == "knowledge":
+        call = lambda: reader.query_knowledge_records(**kwargs)  # type: ignore[arg-type]
+    elif query_method == "interactions":
+        call = lambda: reader.query_interactions(**kwargs)  # type: ignore[arg-type]
+    else:
+        call = lambda: reader.query_memory_records(
+            families=("knowledge",),
+            **kwargs,
+        )  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match=expected_error):
+        call()
+
+
+def test_facet_query_states_none_means_no_assignment_state_filter() -> None:
+    from sfra_memory.facet_engine import filter_candidates_by_facets
+
+    candidate = {
+        "record": {"record_id": "synthetic-record"},
+        "facet_assignments": [
+            {
+                "facet_id": "knowledge.kind",
+                "state": "proposed",
+            },
+        ],
+    }
+    assert filter_candidates_by_facets(
+        [candidate],
+        [{"facet_id": "knowledge.kind"}],
+        states=None,
+    ) == [candidate]
+
