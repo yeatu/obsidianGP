@@ -596,3 +596,13 @@ This section supersedes earlier entries above for current candidate status. Ever
 - Taxonomy activation remains validation-only. No activation operation is added or executed.
 
 All implementation candidates remain Draft/unmerged and owner-gated. No production memory writes/migration, live Vault/source reads, taxonomy activation, W1, workflow/permission/deployment changes or Gateway work.
+
+## Superseding exact-head correction — 12 December 2026, 19:18 UTC
+
+The preceding 19:15 checkpoint correctly marked #929 as in progress at the time it was written. That exact run has since completed successfully:
+
+- #929 current exact HEAD `3499ac4ce1fe36304af6c4cf367668fea9f193c2`: Foundation **943 passed in 75.48s** (#49014853160); Synthetic Producer Integration **2 passed** (#49014853170).
+
+The prior HEAD `6f78f513...` result (938 passed, 3 failed, 1 setup error) is historical only. The current head fixes test parametrization/error-message expectations and stray assertions without changing the EventRecord/path reconciliation runtime. This completion note supersedes the earlier "IN PROGRESS" line for the same exact SHA.
+
+The preceding docs HEAD `67486a2bbcdc13a73209f3c27663b6be3097caf7` also completed Foundation **827 passed in 115.05s** (#49014968141) and Synthetic Producer Integration **2 passed** (#49014968162). A final documentation-only correction follows, so those results are evidence for `67486a2...` only and are not transferred to the next docs SHA.
