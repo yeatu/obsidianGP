@@ -1224,6 +1224,7 @@ def _preflight_taxonomy_snapshot_event_references(
         )
 
     timeline_digest = content_digest(initial_bytes)
+    timeline_path = TAXONOMY_INITIAL_PATH
     referenced_paths = {TAXONOMY_INITIAL_PATH}
     previous_event_sha: str | None = None
     expected_sequence = 1
@@ -1424,6 +1425,7 @@ def _preflight_taxonomy_snapshot_event_references(
                 referenced_paths.add(taxonomy_path)
                 timeline_taxonomy = snapshot
                 timeline_digest = payload_sha
+                timeline_path = taxonomy_path
 
             previous_event_sha = event_sha
             expected_sequence += 1
@@ -1440,6 +1442,34 @@ def _preflight_taxonomy_snapshot_event_references(
     ):
         raise MemoryStoreError(
             "candidate taxonomy EventLedger traversal did not reconcile with its exact indexed tail"
+        )
+
+    # The catalogue pointer is the live Reader/Writer entry point. Its
+    # identity must be the exact terminal snapshot produced by EventRecord
+    # replay; matching only taxonomy_id/version/status would allow the pointer
+    # to be redirected to a different valid snapshot outside the audited
+    # chronological history.
+    catalogue_raw = _read_exact(store, commit_sha, _CATALOGUE_PATH)
+    if not isinstance(catalogue_raw, bytes) or not catalogue_raw:
+        raise MemoryStoreError(
+            "candidate taxonomy catalogue is missing at the exact EventLedger commit"
+        )
+    catalogue = _parse_object(store, catalogue_raw, "candidate taxonomy catalogue")
+    if canonical_json_bytes(catalogue) != catalogue_raw:
+        raise MemoryStoreError(
+            "candidate taxonomy catalogue is not in canonical exact-commit form"
+        )
+    _validate_catalogue(catalogue)
+    current_ref = store._taxonomy_ref(catalogue)
+    if (
+        current_ref.get("taxonomy_id") != timeline_taxonomy.get("taxonomy_id")
+        or current_ref.get("version") != timeline_taxonomy.get("version")
+        or current_ref.get("status") != timeline_taxonomy.get("status")
+        or current_ref.get("path") != timeline_path
+        or current_ref.get("sha256") != timeline_digest
+    ):
+        raise MemoryStoreError(
+            "candidate taxonomy catalogue pointer does not match final EventRecord replay"
         )
     return referenced_paths
 
