@@ -769,6 +769,10 @@ def test_v3_store_streams_valid_utf8_codepoint_across_payload_chunk_boundary() -
         pytest.param(b'[{"entry_type":"decision"}]trailing', id="trailing-data"),
         pytest.param(b'[{"entry_type":"decision"', id="incomplete-array"),
         pytest.param(b'[{"entry_type":"decision","content":"\xf0\x9f"}]', id="incomplete-utf8"),
+        pytest.param(
+            b'[{"entry_type":"message","value":' + b"9" * 5000 + b'}]',
+            id="integer-conversion-limit",
+        ),
     ],
 )
 def test_v3_store_rejects_malformed_chunked_interaction_stream_before_commit(transcript_bytes: bytes) -> None:
