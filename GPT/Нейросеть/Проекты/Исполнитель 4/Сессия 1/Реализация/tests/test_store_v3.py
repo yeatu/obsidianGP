@@ -692,6 +692,74 @@ def test_v3_store_streams_large_chunked_interaction_without_full_json_materializ
     assert all(part.path in snapshot for part in parts)
     assert port.head == result.commit_sha
 
+def test_v3_store_streams_valid_utf8_codepoint_across_payload_chunk_boundary() -> None:
+    from sfra_memory.reader import MemoryReader
+
+    port = _candidate_port()
+    record = sample_interaction(content="")
+    entries = [
+        {
+            "entry_id": "turn-split-utf8",
+            "entry_type": "message",
+            "created_at": record["created_at"],
+            "speaker_id": "owner",
+            "content": "prefix-Ж-suffix",
+            "content_format": "plain_text",
+        }
+    ]
+    transcript_bytes = canonical_json_bytes(entries)
+    codepoint = "Ж".encode("utf-8")
+    codepoint_start = transcript_bytes.index(codepoint)
+    split_at = codepoint_start + 1
+    assert transcript_bytes[split_at - 1 : split_at + 1] == codepoint
+
+    chunks = (transcript_bytes[:split_at], transcript_bytes[split_at:])
+    assert len(chunks) == 2
+    assert chunks[0][-1:] == codepoint[:1]
+    assert chunks[1][:1] == codepoint[1:]
+
+    parts = []
+    additional = {}
+    for chunk in chunks:
+        digest = content_digest(chunk)
+        part_path = payload_chunk_path("interactions", digest, SHA256_PREFIX_2_V1)
+        parts.append(
+            PayloadChunkManifestPart(
+                path=part_path,
+                sha256=digest,
+                byte_size=len(chunk),
+                path_scheme=SHA256_PREFIX_2_V1,
+            )
+        )
+        additional[part_path] = chunk
+
+    record["entries"] = []
+    record["transcript_payload"] = build_payload_chunk_manifest_v2(
+        namespace="interactions",
+        media_type="application/vnd.sfra.interaction-entries+json",
+        sha256=content_digest(transcript_bytes),
+        byte_size=len(transcript_bytes),
+        parts=parts,
+        expected_media_type="application/vnd.sfra.interaction-entries+json",
+    )
+
+    appended = MemoryStore(port).append_record_v3(
+        **_append_args(
+            "store-v3-valid-utf8-split-across-payload-chunks",
+            record,
+            additional,
+        )
+    )
+    restored = MemoryReader(port).load_interaction_transcript(
+        appended.object_sha256,
+        commit_sha=appended.commit_sha,
+    )
+
+    assert restored == entries
+    assert restored[0]["content"] == "prefix-Ж-suffix"
+    assert port.head == appended.commit_sha
+
+
 @pytest.mark.parametrize(
     "transcript_bytes",
     [
