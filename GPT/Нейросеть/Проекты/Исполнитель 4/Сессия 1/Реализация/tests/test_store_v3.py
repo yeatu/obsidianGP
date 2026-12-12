@@ -3608,13 +3608,6 @@ def test_v3_lineage_bootstrap_carries_hash_chain_across_pages_and_finds_late_ass
         event_entries.append((event_id, event_sha256))
         previous_event_sha256 = event_sha256
 
-    original_head = port.head
-    legacy_head = port.commit_files(
-        updates,
-        expected_head=original_head,
-        message="synthetic 129-event legacy history across lineage bootstrap pages",
-        branch=BRANCH,
-    )
     draft_pair, _root = build_event_ledger_indexes(
         event_entries,
         leaf_capacity=8,
