@@ -2196,11 +2196,37 @@ def test_v3_store_rejects_unsupported_superseded_assignment_before_commit() -> N
     before_commits = port.commits
     before_snapshots = len(port.snapshots)
 
+    proposed_with_predecessor = dict(proposal)
+    proposed_with_predecessor.update({
+        "state": "proposed",
+        "origin": "model",
+        "created_at": "2026-12-09T10:16:00Z",
+        "supersedes": proposal["assignment_id"],
+        "review": None,
+    })
+    proposed_with_predecessor["assignment_id"] = logical_record_id(
+        proposed_with_predecessor,
+        "assignment_id",
+    )
+
+    with pytest.raises(
+        MemorySchemaError,
+        match="proposed assignments cannot carry a supersedes predecessor",
+    ):
+        store.append_record_v3(
+            **_v3_assignment_args(
+                proposed_with_predecessor,
+                "store-v3-proposal-with-predecessor",
+                actor_type="system",
+                actor_id="synthetic-system",
+            )
+        )
+
     superseded = dict(proposal)
     superseded.update({
         "state": "superseded",
         "origin": "model",
-        "created_at": "2026-12-09T10:16:00Z",
+        "created_at": "2026-12-09T10:17:00Z",
         "supersedes": proposal["assignment_id"],
         "review": None,
     })
