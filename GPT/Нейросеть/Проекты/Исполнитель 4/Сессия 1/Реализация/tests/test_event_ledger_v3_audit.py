@@ -576,6 +576,7 @@ def test_public_v3_audit_charges_head_and_root_bootstrap_reads_to_one_shared_bud
             path: str,
             *,
             tree_get_budget,
+            request_budget=None,
         ) -> bytes | None:
             observed.append((id(tree_get_budget), path))
             budget_paths.append((tree_get_budget, path))
@@ -594,6 +595,7 @@ def test_public_v3_audit_charges_head_and_root_bootstrap_reads_to_one_shared_bud
             prefix: str,
             *,
             tree_get_budget,
+            request_budget=None,
         ):
             # Model GitHubGitDataPort's per-directory child beneath the
             # persistent descriptor or namespace budget supplied by the Auditor.
@@ -801,6 +803,7 @@ def test_public_v3_audit_keeps_descriptor_and_chunk_namespace_budgets_separate(
             path: str,
             *,
             tree_get_budget,
+            request_budget=None,
         ) -> bytes | None:
             if path == EVENT_LEDGER_HEAD_PATH:
                 parent_budgets.append(tree_get_budget)
@@ -822,6 +825,7 @@ def test_public_v3_audit_keeps_descriptor_and_chunk_namespace_budgets_separate(
             prefix: str,
             *,
             tree_get_budget,
+            request_budget=None,
         ):
             attempted_inventory_prefixes.append(prefix)
             if prefix == "memory/v1/ledger/v3/payload-chunk-locations/sha256/":
@@ -968,6 +972,7 @@ def test_public_v3_audit_normalizes_budget_exhaustion_during_persisted_reads(
             path: str,
             *,
             tree_get_budget,
+            request_budget=None,
         ) -> bytes | None:
             if blocked_path_fragment in path:
                 raise GitDataError("synthetic shared Tree GET budget exhausted")
@@ -1040,7 +1045,7 @@ def _enable_synthetic_blob_entry_capability(port) -> None:
     """Expose exact snapshot blobs without simulating network Tree GETs."""
     port.blob_reads = []
 
-    def iter_file_entries(commit_sha: str, prefix: str, *, tree_get_budget=None):
+    def iter_file_entries(commit_sha: str, prefix: str, *, tree_get_budget=None, request_budget=None):
         if commit_sha not in port.snapshots:
             raise AssertionError("synthetic blob listing escaped its immutable commit")
         for path, raw in sorted(port.snapshots[commit_sha].items()):
@@ -1052,7 +1057,7 @@ def _enable_synthetic_blob_entry_capability(port) -> None:
                     blob_sha=content_digest(raw),
                 )
 
-    def read_blob_entry(entry) -> bytes:
+    def read_blob_entry(entry, *, request_budget=None) -> bytes:
         snapshot = port.snapshots.get(entry.commit_sha)
         if snapshot is None:
             raise AssertionError("synthetic blob read escaped its immutable commit")
@@ -1105,12 +1110,14 @@ def test_public_auditor_rejects_v3_manifest_location_mismatch_before_chunk_read(
         root_bytes: bytes,
         *,
         tree_get_budget=None,
+        request_budget=None,
     ):
         pair, payload_index = original_open(
             port_arg,
             commit_sha,
             root_bytes,
             tree_get_budget=tree_get_budget,
+            request_budget=request_budget,
         )
         original_resolve = payload_index.resolve
 
@@ -1119,11 +1126,13 @@ def test_public_auditor_rejects_v3_manifest_location_mismatch_before_chunk_read(
             digest: str,
             *,
             tree_get_budget=None,
+            request_budget=None,
         ):
             location = original_resolve(
                 namespace,
                 digest,
                 tree_get_budget=tree_get_budget,
+                request_budget=request_budget,
             )
             if location is None or digest != part["sha256"]:
                 return location
