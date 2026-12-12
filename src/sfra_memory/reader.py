@@ -1,0 +1,2822 @@
+"""Read-only restoration of durable SFRA interaction and computation memory."""
+
+from __future__ import annotations
+
+import codecs
+import heapq
+import json
+import re
+from datetime import datetime, timezone
+from functools import lru_cache
+from importlib.resources import files
+from collections.abc import Mapping, Sequence
+from typing import Any
+
+from jsonschema import Draft202012Validator, FormatChecker, SchemaError, ValidationError
+
+from .canonical import canonical_json_bytes, content_digest, logical_record_id
+from .payload_chunk_manifest import (
+    PayloadChunkManifestError,
+    parse_payload_chunk_manifest,
+    verify_payload_chunk_manifest,
+)
+from .event_ledger import EVENT_LEDGER_HEAD_PATH, event_id_key, event_ledger_root_path
+from .event_ledger_payload_index import EventLedgerPayloadChunkIndex, EventLedgerPayloadIndexError
+from .catalogue_index import (
+    CatalogueIndexError,
+    MAX_PAGE_ENTRIES,
+    PersistentCatalogueIndexReader,
+    decode_cursor,
+    encode_cursor,
+)
+from .facet_engine import (
+    FacetValidationError,
+    filter_candidates_by_facets,
+    validate_facet_assignment,
+    validate_taxonomy,
+)
+from .github_gitdata import MEMORY_BRANCH, MEMORY_ROOT, MAX_BLOB_BYTES
+from .store import GitDataPort
+from .entity_registry import (
+    EntityRegistryValidationError,
+    alias_candidates,
+    build_entity_registry,
+)
+
+_SHA256_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
+_GIT_SHA_RE = re.compile(r"^[0-9a-f]{40}$")
+_MAX_INTERACTION_RECORDS = 1000
+_MAX_KNOWLEDGE_RECORDS = 1000
+_MAX_FACET_ASSIGNMENTS = 5000
+_MAX_COMPUTATION_ARTIFACTS = 5000
+_ARTIFACT_KINDS = frozenset({
+    "e1_index_snapshot",
+    "e2_search_index",
+    "entity_registry",
+    "intermediate_result",
+    "retrieval_result",
+    "b1_context_pack",
+    "snapshot_bundle",
+    "diagnostics",
+    "other",
+    "snapshot_manifest",
+})
+
+
+class MemoryReadError(RuntimeError):
+    """A durable memory object is missing or fails integrity checks."""
+
+
+@lru_cache(maxsize=1)
+def _catalogue_v2_validator() -> Draft202012Validator:
+    """Load the packaged, strict candidate v2 catalogue schema once."""
+    try:
+        raw = files("sfra_memory").joinpath("schemas", "catalogue-v2.schema.json").read_bytes()
+        schema = json.loads(raw.decode("utf-8", errors="strict"))
+        Draft202012Validator.check_schema(schema)
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError, SchemaError, TypeError, ValueError):
+        raise MemoryReadError("packaged v2 catalogue schema is missing or invalid") from None
+    return Draft202012Validator(schema, format_checker=FormatChecker())
+
+
+def _validate_catalogue_v2(catalogue: Mapping[str, Any]) -> None:
+    """Reject incomplete/extended candidate v2 catalogues before any index I/O."""
+    try:
+        _catalogue_v2_validator().validate(catalogue)
+    except ValidationError:
+        # Catalogue fields are metadata, but keep the error projection stable and terse.
+        raise MemoryReadError("v2 catalogue failed strict schema validation") from None
+
+
+def _candidate_created_at(record: Mapping[str, Any]) -> tuple[bool, datetime]:
+    """Return an absolute UTC creation-time key; legacy records without one sort last."""
+    value = record.get("created_at")
+    if not isinstance(value, str):
+        return False, datetime.min.replace(tzinfo=timezone.utc)
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        if parsed.tzinfo is None or parsed.utcoffset() is None:
+            raise MemoryReadError("record created_at must include a timezone")
+        normalized = parsed.astimezone(timezone.utc)
+    except MemoryReadError:
+        raise
+    except (OverflowError, ValueError):
+        raise MemoryReadError(
+            "record created_at is not a representable timezone-aware ISO 8601 timestamp"
+        ) from None
+    return True, normalized
+
+
+def _sort_candidates_newest(candidates: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Return record candidates in the same deterministic newest-first order used by combined search.
+
+    Catalogue append order and interaction session order are not necessarily
+    global creation-time order (for example, imported or delayed records).
+    Combined search takes a bounded window from each family before merging, so
+    each family must select its window using the same key as the final merge.
+    """
+    return sorted(
+        candidates,
+        key=lambda item: (
+            _candidate_created_at(item["record"]),
+            item["object_sha256"],
+        ),
+        reverse=True,
+    )
+
+
+class _JsonArrayObjectProjector:
+    """Project JSON array objects incrementally while retaining only one object.
+
+    A lexical scanner carries UTF-8, nesting and string-escape state across
+    chunks. It finds each complete object before invoking JSONDecoder, so a
+    large unfinished entry is never reparsed as its prefix grows.
+    """
+
+    _JSON_WHITESPACE = " \t\r\n"
+
+    def __init__(self, on_object: Any) -> None:
+        self._utf8 = codecs.getincrementaldecoder("utf-8")("strict")
+        self._json = json.JSONDecoder()
+        self._on_object = on_object
+        self._entry_parts: list[str] = []
+        self._object_depth = 0
+        self._array_depth = 0
+        self._in_string = False
+        self._escaped = False
+        self._started = False
+        self._ended = False
+        self._expect_value = True
+        self._after_comma = False
+
+    def feed(self, chunk: bytes) -> None:
+        if not isinstance(chunk, bytes):
+            raise MemoryReadError("interaction transcript chunk is not bytes")
+        try:
+            text = self._utf8.decode(chunk, final=False)
+        except UnicodeDecodeError:
+            raise MemoryReadError("interaction transcript payload is not valid UTF-8 JSON") from None
+        self._consume(text)
+
+    def finish(self) -> None:
+        try:
+            tail = self._utf8.decode(b"", final=True)
+        except UnicodeDecodeError:
+            raise MemoryReadError("interaction transcript payload is not valid UTF-8 JSON") from None
+        self._consume(tail)
+        if (
+            not self._started
+            or not self._ended
+            or self._entry_parts
+            or self._object_depth
+            or self._array_depth
+            or self._in_string
+            or self._escaped
+        ):
+            raise MemoryReadError("interaction transcript payload is not a complete JSON array")
+
+    def _consume(self, text: str) -> None:
+        index = 0
+        while index < len(text):
+            character = text[index]
+
+            if self._ended:
+                raise MemoryReadError("interaction transcript payload has trailing JSON data")
+
+            if not self._started:
+                if character != "[":
+                    raise MemoryReadError("interaction transcript payload is not a canonical JSON array")
+                self._started = True
+                index += 1
+                continue
+
+            if self._entry_parts:
+                # Scan only the new text from this chunk. Depth and string
+                # state survive chunk boundaries; JSON decoding happens once,
+                # only after the current object is structurally complete.
+                segment_start = index
+                while index < len(text):
+                    character = text[index]
+                    if self._in_string:
+                        if self._escaped:
+                            self._escaped = False
+                        elif character == "\\":
+                            self._escaped = True
+                        elif character == '"':
+                            self._in_string = False
+                    else:
+                        if character == '"':
+                            self._in_string = True
+                        elif character == "{":
+                            self._object_depth += 1
+                        elif character == "}":
+                            self._object_depth -= 1
+                            if self._object_depth < 0:
+                                raise MemoryReadError(
+                                    "interaction transcript object structure is malformed"
+                                )
+                        elif character == "[":
+                            self._array_depth += 1
+                        elif character == "]":
+                            self._array_depth -= 1
+                            if self._array_depth < 0:
+                                raise MemoryReadError(
+                                    "interaction transcript object array structure is malformed"
+                                )
+                    index += 1
+                    if (
+                        self._object_depth == 0
+                        and self._array_depth == 0
+                        and not self._in_string
+                    ):
+                        break
+
+                self._entry_parts.append(text[segment_start:index])
+                if (
+                    self._object_depth == 0
+                    and self._array_depth == 0
+                    and not self._in_string
+                ):
+                    raw_entry = "".join(self._entry_parts)
+                    try:
+                        item, end = self._json.raw_decode(raw_entry)
+                    except RecursionError:
+                        raise MemoryReadError(
+                            "interaction transcript payload exceeds the supported JSON nesting depth"
+                        ) from None
+                    except ValueError:
+                        # CPython exposes the integer-string conversion limit
+                        # as a plain ValueError as well as JSON decoding errors.
+                        raise MemoryReadError(
+                            "interaction transcript payload contains invalid JSON or a scalar beyond parser bounds"
+                        ) from None
+                    if end != len(raw_entry):
+                        raise MemoryReadError(
+                            "interaction transcript entry contains trailing JSON data"
+                        )
+                    if not isinstance(item, dict):
+                        raise MemoryReadError(
+                            "interaction transcript payload must contain entry objects"
+                        )
+                    try:
+                        canonical_entry = canonical_json_bytes(item)
+                        observed_entry = raw_entry.encode("utf-8", errors="strict")
+                    except (RecursionError, ValueError):
+                        raise MemoryReadError(
+                            "interaction transcript payload is not canonical JSON entries"
+                        ) from None
+                    if observed_entry != canonical_entry:
+                        raise MemoryReadError(
+                            "interaction transcript payload is not canonical JSON entries"
+                        )
+                    self._on_object(item)
+                    self._entry_parts.clear()
+                    self._object_depth = 0
+                    self._array_depth = 0
+                    self._in_string = False
+                    self._escaped = False
+                    self._expect_value = False
+                    self._after_comma = False
+                continue
+
+            if not self._expect_value:
+                if character == ",":
+                    self._expect_value = True
+                    self._after_comma = True
+                    index += 1
+                    continue
+                if character == "]":
+                    self._ended = True
+                    index += 1
+                    continue
+                raise MemoryReadError("interaction transcript payload has invalid array separators")
+
+            if character == "]":
+                if self._after_comma:
+                    raise MemoryReadError("interaction transcript payload has a trailing array comma")
+                self._ended = True
+                index += 1
+                continue
+            if character != "{":
+                raise MemoryReadError(
+                    "interaction transcript payload must contain entry objects"
+                )
+            self._entry_parts.append("{")
+            self._object_depth = 1
+            self._array_depth = 0
+            self._in_string = False
+            self._escaped = False
+            index += 1
+
+
+class MemoryReader:
+    """Read immutable memory records from one exact sfra-memory commit."""
+
+    def __init__(self, port: GitDataPort) -> None:
+        self.port = port
+        # Cache only immutable exact-commit metadata and payload roots. Both maps
+        # are deliberately small so a long-lived Reader cannot accumulate an
+        # unbounded history of snapshots.
+        self._snapshot_meta: dict[str, tuple[str, int]] = {}
+        self._payload_index_cache: dict[tuple[str, str], EventLedgerPayloadChunkIndex] = {}
+
+    def _remember_snapshot(self, head: str, catalogue: Mapping[str, Any]) -> None:
+        catalogue_format = catalogue.get("format")
+        generation = catalogue.get("generation", 0)
+        if type(generation) is not int or generation < 0:
+            generation = 0
+        self._snapshot_meta[head] = (str(catalogue_format), generation)
+        while len(self._snapshot_meta) > 8:
+            self._snapshot_meta.pop(next(iter(self._snapshot_meta)))
+
+    @staticmethod
+    def _json_object(raw: bytes, label: str) -> dict[str, Any]:
+        try:
+            value = json.loads(raw.decode("utf-8", errors="strict"))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            raise MemoryReadError(f"{label} is not valid UTF-8 JSON") from None
+        if not isinstance(value, dict):
+            raise MemoryReadError(f"{label} must be a JSON object")
+        return value
+
+    def _read_exact_file(self, commit_sha: str, path: str) -> bytes | None:
+        """Read one blob at an exact commit without requiring a commit-wide path index."""
+        streaming_reader = getattr(self.port, "read_file_streaming", None)
+        if callable(streaming_reader):
+            return streaming_reader(commit_sha, path)
+        return self.port.read_file(commit_sha, path)
+
+    def _load_payload_chunk_index(
+        self,
+        commit_sha: str,
+    ) -> EventLedgerPayloadChunkIndex | None:
+        """Open the EventLedger payload map at exactly one immutable commit.
+
+        Legacy v1 snapshots may predate the EventLedger HEAD and retain their
+        verified manifest-path read behaviour. A v2 catalogue with published
+        records may not silently fall back when its EventLedger HEAD is absent.
+        """
+        snapshot = self._snapshot_meta.get(commit_sha)
+        if snapshot is None:
+            # Snapshot metadata is a bounded LRU optimization, not an authority
+            # boundary. Reclassify an evicted commit from its catalogue at that
+            # same immutable SHA; an unknown commit must never inherit v1 fallback.
+            _, catalogue = self._snapshot(commit_sha, allow_v2=True)
+            generation = catalogue.get("generation", 0)
+            if type(generation) is not int or generation < 0:
+                generation = 0
+            snapshot = (str(catalogue.get("format")), generation)
+        if snapshot[0] != "sfra.memory.catalogue.v2":
+            return None
+
+        head_bytes = self._read_exact_file(commit_sha, EVENT_LEDGER_HEAD_PATH)
+        if head_bytes is None:
+            if (
+                snapshot is not None
+                and snapshot[0] == "sfra.memory.catalogue.v2"
+                and snapshot[1] > 0
+            ):
+                raise MemoryReadError(
+                    "candidate v2 catalogue has records but its EventLedger HEAD is missing"
+                )
+            return None
+        if not isinstance(head_bytes, bytes) or not 1 <= len(head_bytes) <= MAX_BLOB_BYTES:
+            raise MemoryReadError("EventLedger HEAD is empty or exceeds the Git blob size limit")
+
+        head = self._json_object(head_bytes, "EventLedger HEAD")
+        required = {
+            "event_count",
+            "event_id_key",
+            "event_sha256",
+            "format",
+            "previous_event_sha256",
+            "root_path",
+            "root_sha256",
+            "schema_version",
+            "sequence",
+        }
+        event_count = head.get("event_count")
+        sequence = head.get("sequence")
+        event_id_digest = head.get("event_id_key")
+        event_digest = head.get("event_sha256")
+        previous_digest = head.get("previous_event_sha256")
+        root_digest = head.get("root_sha256")
+        if (
+            canonical_json_bytes(head) != head_bytes
+            or set(head) != required
+            or head.get("format") != "sfra.memory.event-ledger-head.v2"
+            or type(head.get("schema_version")) is not int
+            or head.get("schema_version") != 2
+            or type(event_count) is not int
+            or event_count < 1
+            or type(sequence) is not int
+            or sequence != event_count
+            or not isinstance(event_id_digest, str)
+            or not _SHA256_RE.fullmatch(event_id_digest)
+            or not isinstance(event_digest, str)
+            or not _SHA256_RE.fullmatch(event_digest)
+            or (
+                previous_digest is not None
+                and (
+                    not isinstance(previous_digest, str)
+                    or not _SHA256_RE.fullmatch(previous_digest)
+                )
+            )
+            or not isinstance(root_digest, str)
+            or not _SHA256_RE.fullmatch(root_digest)
+            or head.get("root_path") != event_ledger_root_path(root_digest)
+        ):
+            raise MemoryReadError("EventLedger HEAD envelope or exact root identity is invalid")
+
+        cache_key = (commit_sha, root_digest)
+        cached = self._payload_index_cache.get(cache_key)
+        if cached is not None:
+            return cached
+
+        root_bytes = self._read_exact_file(commit_sha, head["root_path"])
+        if (
+            not isinstance(root_bytes, bytes)
+            or not root_bytes
+            or content_digest(root_bytes) != root_digest
+        ):
+            raise MemoryReadError("EventLedger root is missing or fails its exact SHA-256 reference")
+        root = self._json_object(root_bytes, "EventLedger root descriptor")
+        if canonical_json_bytes(root) != root_bytes or root.get("event_count") != event_count:
+            raise MemoryReadError("EventLedger root is non-canonical or disagrees with HEAD event_count")
+        try:
+            index = EventLedgerPayloadChunkIndex.from_root_descriptor(
+                self.port,
+                commit_sha,
+                root_bytes,
+            )
+        except EventLedgerPayloadIndexError as exc:
+            raise MemoryReadError(f"EventLedger payload-chunk index is invalid: {exc}") from None
+
+        self._payload_index_cache[cache_key] = index
+        while len(self._payload_index_cache) > 8:
+            self._payload_index_cache.pop(next(iter(self._payload_index_cache)))
+        return index
+
+    def _verify_payload_manifest_chunks(
+        self,
+        head: str,
+        manifest: Mapping[str, Any],
+        *,
+        namespace: str,
+        expected_media_type: str | None = None,
+        on_chunk: Any | None = None,
+    ) -> Any:
+        """Verify exact-commit payload chunks and optionally consume each verified part.
+
+        The verifier retains only the current chunk. Consumers such as compact
+        transcript projections can process entries incrementally without joining
+        the complete transcript into another bytes object.
+        """
+        try:
+            parsed = parse_payload_chunk_manifest(
+                manifest,
+                namespace=namespace,
+                expected_media_type=expected_media_type,
+            )
+            payload_index = self._load_payload_chunk_index(head)
+
+            def read_part(part: Any) -> bytes | None:
+                path = part.path
+                if payload_index is not None:
+                    try:
+                        location = payload_index.resolve(namespace, part.sha256)
+                    except EventLedgerPayloadIndexError as exc:
+                        raise MemoryReadError(
+                            f"{namespace} payload location index verification failed: {exc}"
+                        ) from None
+                    if location is None:
+                        raise MemoryReadError(
+                            f"{namespace} payload chunk is absent from the exact EventLedger index"
+                        )
+                    if (
+                        location.namespace != namespace
+                        or location.sha256 != part.sha256
+                        or location.path != part.path
+                        or location.path_scheme != part.path_scheme
+                    ):
+                        raise MemoryReadError(
+                            f"{namespace} manifest location disagrees with the exact EventLedger index"
+                        )
+                    path = location.path
+                return self._read_exact_file(head, path)
+
+            return verify_payload_chunk_manifest(
+                parsed,
+                read_part=read_part,
+                on_verified_part=(
+                    (lambda _part, chunk: on_chunk(chunk))
+                    if on_chunk is not None else None
+                ),
+            )
+        except PayloadChunkManifestError:
+            raise MemoryReadError(
+                f"{namespace} payload manifest or chunk integrity verification failed"
+            ) from None
+
+    def _read_payload_manifest_bytes(
+        self,
+        head: str,
+        manifest: Mapping[str, Any],
+        *,
+        namespace: str,
+        expected_media_type: str | None = None,
+    ) -> bytes:
+        """Validate and hydrate a payload while retaining bytes for full-transcript callers."""
+        chunks: list[bytes] = []
+        verification = self._verify_payload_manifest_chunks(
+            head,
+            manifest,
+            namespace=namespace,
+            expected_media_type=expected_media_type,
+            on_chunk=chunks.append,
+        )
+        if (
+            len(chunks) != verification.verified_parts
+            or sum(len(chunk) for chunk in chunks) != verification.byte_size
+        ):
+            raise MemoryReadError(
+                f"{namespace} payload manifest hydration is incomplete"
+            )
+        combined = b"".join(chunks)
+        if (
+            len(combined) != verification.byte_size
+            or content_digest(combined) != verification.sha256
+        ):
+            raise MemoryReadError(
+                f"{namespace} complete payload integrity verification failed"
+            )
+        return combined
+
+    def _snapshot(
+        self,
+        commit_sha: str | None = None,
+        *,
+        allow_v2: bool = False,
+    ) -> tuple[str, dict[str, Any]]:
+        head = commit_sha or self.port.branch_head(MEMORY_BRANCH)
+        if not isinstance(head, str) or not _GIT_SHA_RE.fullmatch(head):
+            raise MemoryReadError("memory commit identity is invalid")
+        raw = self._read_exact_file(head, f"{MEMORY_ROOT}catalogue/current.json")
+        if raw is None:
+            raise MemoryReadError("memory catalogue is missing at the requested commit")
+        catalogue = self._json_object(raw, "memory catalogue")
+        if catalogue.get("branch") != MEMORY_BRANCH or catalogue.get("root") != "memory/v1":
+            raise MemoryReadError("memory catalogue branch/root identity mismatch")
+        catalogue_format = catalogue.get("format")
+        schema_version = catalogue.get("schema_version")
+        if catalogue_format == "sfra.memory.catalogue.v1" and type(schema_version) is int and schema_version == 1:
+            self._remember_snapshot(head, catalogue)
+            return head, catalogue
+        if (
+            allow_v2
+            and catalogue_format == "sfra.memory.catalogue.v2"
+            and type(schema_version) is int
+            and schema_version == 2
+        ):
+            _validate_catalogue_v2(catalogue)
+            self._remember_snapshot(head, catalogue)
+            return head, catalogue
+        if catalogue_format == "sfra.memory.catalogue.v2":
+            raise MemoryReadError("v2 catalogue requires the bounded page API; legacy full-list reads are disabled")
+        raise MemoryReadError("memory catalogue format/version is unsupported or inconsistent")
+
+    def read_catalogue_page(
+        self,
+        family: str,
+        *,
+        cursor: str | None = None,
+        limit: int = 128,
+        commit_sha: str | None = None,
+    ) -> dict[str, Any]:
+        """Read a bounded reference page from one exact v1 or candidate v2 snapshot.
+
+        v1 keeps its existing flat-array contract and size ceilings. Candidate
+        v2 snapshots resolve one family root and read only the required
+        content-addressed B+ tree nodes. This page API does not switch the
+        existing record-family methods or authorize a live v2 migration.
+        """
+        families = {
+            "knowledge_records": _MAX_KNOWLEDGE_RECORDS,
+            "interaction_records": _MAX_INTERACTION_RECORDS,
+            "facet_assignments": _MAX_FACET_ASSIGNMENTS,
+            "computation_artifacts": _MAX_COMPUTATION_ARTIFACTS,
+        }
+        if not isinstance(family, str) or family not in families:
+            raise MemoryReadError("catalogue page family is unsupported")
+        if type(limit) is not int or not 1 <= limit <= MAX_PAGE_ENTRIES:
+            raise MemoryReadError(f"catalogue page limit must be between 1 and {MAX_PAGE_ENTRIES}")
+        if cursor is not None and (not isinstance(cursor, str) or not cursor):
+            raise MemoryReadError("catalogue page cursor is invalid")
+
+        head, catalogue = self._snapshot(commit_sha, allow_v2=True)
+        catalogue_format = catalogue["format"]
+        if catalogue_format == "sfra.memory.catalogue.v1":
+            references = catalogue.get(family)
+            if not isinstance(references, list) or len(references) > families[family]:
+                raise MemoryReadError(f"v1 catalogue {family} is invalid or exceeds its legacy bound")
+            if any(not isinstance(item, str) or not _SHA256_RE.fullmatch(item) for item in references):
+                raise MemoryReadError(f"v1 catalogue {family} contains an invalid digest reference")
+            if len(set(references)) != len(references):
+                raise MemoryReadError(f"v1 catalogue {family} contains duplicate references")
+            root_sha = content_digest(canonical_json_bytes({
+                "family": family,
+                "format": "sfra.memory.catalogue-page.v1",
+                "references": references,
+            }))
+            try:
+                start = 0 if cursor is None else decode_cursor(
+                    cursor,
+                    expected_commit_sha=head,
+                    expected_root_sha=root_sha,
+                )
+            except CatalogueIndexError:
+                raise MemoryReadError("catalogue cursor is invalid for this exact v1 snapshot") from None
+            if start > len(references):
+                raise MemoryReadError("catalogue cursor position exceeds the v1 catalogue family size")
+            end = min(start + limit, len(references))
+            next_cursor = encode_cursor(head, root_sha, end) if end < len(references) else None
+            items = references[start:end]
+        else:
+            indexes = catalogue.get("catalogue_indexes")
+            if not isinstance(indexes, Mapping) or set(indexes) != set(families):
+                raise MemoryReadError("v2 catalogue index root map is missing or malformed")
+            pointer = indexes.get(family)
+            if not isinstance(pointer, Mapping) or set(pointer) != {"count", "path", "sha256"}:
+                raise MemoryReadError("v2 catalogue family root pointer is malformed")
+            root_digest = pointer.get("sha256")
+            count = pointer.get("count")
+            root_path = pointer.get("path")
+            if (
+                not isinstance(root_digest, str)
+                or not _SHA256_RE.fullmatch(root_digest)
+                or type(count) is not int
+                or count < 0
+                or not isinstance(root_path, str)
+                or root_path != (
+                    f"{MEMORY_ROOT}catalogue/index-roots/{family}/sha256/"
+                    f"{root_digest.split(':', 1)[1]}.json"
+                )
+            ):
+                raise MemoryReadError("v2 catalogue family root identity/path/count is invalid")
+            root_bytes = self._read_exact_file(head, root_path)
+            if root_bytes is None or content_digest(root_bytes) != root_digest:
+                raise MemoryReadError("v2 catalogue family root is missing or has a digest mismatch")
+            try:
+                index_reader = PersistentCatalogueIndexReader(self.port, head, root_bytes)
+                if index_reader.record_count != count:
+                    raise MemoryReadError("v2 catalogue family root count differs from its pointer")
+                if cursor is None:
+                    start = 0
+                    items = index_reader.page(start, limit)
+                    next_sequence = start + len(items)
+                    next_cursor = (
+                        index_reader.cursor(next_sequence)
+                        if next_sequence < index_reader.record_count else None
+                    )
+                else:
+                    page = index_reader.page_from_cursor(cursor, limit)
+                    items = page["items"]
+                    next_cursor = page["next_cursor"]
+            except CatalogueIndexError:
+                raise MemoryReadError("v2 catalogue page failed index integrity or cursor validation") from None
+            if any(not isinstance(item, tuple) or len(item) != 2 for item in items):
+                raise MemoryReadError("v2 catalogue page returned malformed sequence entries")
+            if any(
+                type(sequence) is not int
+                or not isinstance(digest, str)
+                or not _SHA256_RE.fullmatch(digest)
+                for sequence, digest in items
+            ):
+                raise MemoryReadError("v2 catalogue page contains an invalid reference")
+            items = [digest for _sequence, digest in items]
+
+        return {
+            "format": "sfra.catalogue-page-result.v1",
+            "memory_branch": MEMORY_BRANCH,
+            "memory_commit_sha": head,
+            "catalogue_format": catalogue_format,
+            "family": family,
+            "items": items,
+            "next_cursor": next_cursor,
+        }
+
+    def _load_object(self, head: str, object_sha256: str) -> dict[str, Any]:
+        if not isinstance(object_sha256, str) or not _SHA256_RE.fullmatch(object_sha256):
+            raise MemoryReadError("object reference is not an exact SHA-256 identity")
+        path = f"{MEMORY_ROOT}objects/sha256/{object_sha256.split(':', 1)[1]}.json"
+        raw = self._read_exact_file(head, path)
+        if raw is None:
+            raise MemoryReadError("referenced immutable memory object is missing")
+        if content_digest(raw) != object_sha256:
+            raise MemoryReadError("memory object digest verification failed")
+        return self._json_object(raw, "memory object")
+
+
+    def _catalogue_family_digests(
+        self,
+        head: str,
+        catalogue: Mapping[str, Any],
+        family: str,
+        *,
+        maximum: int,
+    ) -> list[str]:
+        """Read one family at a pinned snapshot, paging candidate-v2 B+ indexes.
+
+        The record-hydration APIs deliberately retain their existing per-family
+        object-count ceilings. Candidate-v2 references are fetched in bounded
+        128-entry pages rather than materializing the catalogue root's B+ index.
+        """
+        if family not in {
+            "knowledge_records",
+            "interaction_records",
+            "facet_assignments",
+            "computation_artifacts",
+        }:
+            raise MemoryReadError("catalogue family is unsupported")
+        if type(maximum) is not int or maximum < 0:
+            raise MemoryReadError("catalogue family bound is invalid")
+
+        if catalogue.get("format") == "sfra.memory.catalogue.v1":
+            digests = catalogue.get(family)
+            if not isinstance(digests, list) or len(digests) > maximum:
+                raise MemoryReadError(f"catalogue {family} is invalid or exceeds its bounded read contract")
+            if any(not isinstance(item, str) or not _SHA256_RE.fullmatch(item) for item in digests):
+                raise MemoryReadError(f"catalogue {family} contains an invalid digest reference")
+            if len(set(digests)) != len(digests):
+                raise MemoryReadError(f"catalogue {family} contains duplicate references")
+            return list(digests)
+
+        if catalogue.get("format") != "sfra.memory.catalogue.v2":
+            raise MemoryReadError("catalogue format is unsupported for family pagination")
+        indexes = catalogue.get("catalogue_indexes")
+        expected_families = {
+            "knowledge_records",
+            "interaction_records",
+            "facet_assignments",
+            "computation_artifacts",
+        }
+        if not isinstance(indexes, Mapping) or set(indexes) != expected_families:
+            raise MemoryReadError("v2 catalogue family index map is malformed")
+        pointer = indexes.get(family)
+        count = pointer.get("count") if isinstance(pointer, Mapping) else None
+        if type(count) is not int or not 0 <= count <= maximum:
+            raise MemoryReadError(
+                f"v2 catalogue {family} exceeds its bounded object hydration limit"
+            )
+
+        page_size = 128
+        cursor: str | None = None
+        seen_cursors: set[str] = set()
+        seen_digests: set[str] = set()
+        digests: list[str] = []
+        observed = 0
+        while True:
+            page = self.read_catalogue_page(
+                family,
+                cursor=cursor,
+                limit=page_size,
+                commit_sha=head,
+            )
+            items = page.get("items")
+            next_cursor = page.get("next_cursor")
+            if (
+                page.get("memory_commit_sha") != head
+                or page.get("catalogue_format") != "sfra.memory.catalogue.v2"
+                or page.get("family") != family
+                or not isinstance(items, list)
+                or len(items) > page_size
+            ):
+                raise MemoryReadError(f"v2 {family} page is not bound to the requested exact snapshot")
+            if not items and (observed < count or cursor is not None):
+                raise MemoryReadError(f"v2 {family} pagination returned an unexpected empty page")
+            if any(not isinstance(item, str) or not _SHA256_RE.fullmatch(item) for item in items):
+                raise MemoryReadError(f"v2 {family} page contains an invalid object reference")
+            for digest in items:
+                if digest in seen_digests:
+                    raise MemoryReadError(f"v2 {family} pages contain duplicate object references")
+                seen_digests.add(digest)
+            observed += len(items)
+            if observed > count:
+                raise MemoryReadError(f"v2 {family} pages exceed their declared root count")
+            digests.extend(items)
+
+            if next_cursor is None:
+                if observed != count:
+                    raise MemoryReadError(f"v2 {family} pages do not cover their declared root count")
+                break
+            if len(items) != page_size or observed >= count:
+                raise MemoryReadError(f"v2 {family} pagination cursor is inconsistent with its root count")
+            if next_cursor in seen_cursors:
+                raise MemoryReadError(f"v2 {family} pagination cursor repeated")
+            seen_cursors.add(next_cursor)
+            cursor = next_cursor
+
+        return digests
+
+    def _load_v2_catalogue_object(
+        self,
+        head: str,
+        object_sha256: str,
+        *,
+        label: str,
+    ) -> dict[str, Any]:
+        """Load one canonical candidate-v2 content-addressed object at an exact commit."""
+        if not isinstance(object_sha256, str) or not _SHA256_RE.fullmatch(object_sha256):
+            raise MemoryReadError(f"{label} reference is not an exact SHA-256 identity")
+        path = f"{MEMORY_ROOT}objects/sha256/{object_sha256.split(':', 1)[1]}.json"
+        raw = self._read_exact_file(head, path)
+        if (
+            not isinstance(raw, bytes)
+            or not raw
+            or len(raw) > MAX_BLOB_BYTES
+            or content_digest(raw) != object_sha256
+        ):
+            raise MemoryReadError(f"{label} is missing, oversized or has a digest mismatch")
+        value = self._json_object(raw, label)
+        try:
+            canonical = canonical_json_bytes(value)
+        except (TypeError, ValueError):
+            raise MemoryReadError(f"{label} cannot be represented as canonical JSON") from None
+        if canonical != raw:
+            raise MemoryReadError(f"{label} is not canonical JSON")
+        return value
+
+    def _candidate_v2_facet_assignments(
+        self,
+        head: str,
+        catalogue: Mapping[str, Any],
+        taxonomy: Mapping[str, Any],
+        *,
+        digests: Sequence[str] | None = None,
+    ) -> list[tuple[str, dict[str, Any]]]:
+        """Load and validate the bounded v2 assignment stream in append order.
+
+        A caller that already paged the assignment family passes that validated
+        sequence so one family query does not repeat the same B+ traversal.
+        """
+        if digests is None:
+            digests = self._catalogue_family_digests(
+                head,
+                catalogue,
+                "facet_assignments",
+                maximum=_MAX_FACET_ASSIGNMENTS,
+            )
+        if (
+            isinstance(digests, (str, bytes))
+            or not isinstance(digests, Sequence)
+            or len(digests) > _MAX_FACET_ASSIGNMENTS
+            or any(not isinstance(item, str) or not _SHA256_RE.fullmatch(item) for item in digests)
+            or len(set(digests)) != len(digests)
+        ):
+            raise MemoryReadError("v2 facet assignment digest sequence is invalid or duplicated")
+        prior: list[Mapping[str, Any]] = []
+        result: list[tuple[str, dict[str, Any]]] = []
+        for digest in digests:
+            assignment = self._load_v2_catalogue_object(
+                head,
+                digest,
+                label="v2 facet assignment object",
+            )
+            if (
+                assignment.get("format") != "sfra.facet-assignment.v1"
+                or type(assignment.get("schema_version")) is not int
+                or assignment.get("schema_version") != 1
+                or assignment.get("assignment_id") != logical_record_id(assignment, "assignment_id")
+            ):
+                raise MemoryReadError("v2 facet assignment canonical identity or schema is invalid")
+            # Reject malformed target structure before taxonomy validation.
+            # This keeps the public failure contract deterministic and avoids
+            # sending an invalid target into downstream facet applicability logic.
+            target = assignment.get("target")
+            if (
+                not isinstance(target, Mapping)
+                or not isinstance(target.get("target_type"), str)
+                or not target.get("target_type")
+                or not isinstance(target.get("target_id"), str)
+                or not target.get("target_id")
+            ):
+                raise MemoryReadError("v2 facet assignment target identity is malformed")
+            try:
+                validate_facet_assignment(
+                    assignment,
+                    taxonomy,
+                    existing_assignments=prior,
+                )
+            except FacetValidationError:
+                raise MemoryReadError(
+                    "v2 facet assignment does not validate against its exact taxonomy"
+                ) from None
+            prior.append(assignment)
+            result.append((digest, assignment))
+        return result
+
+
+    def _load_current_taxonomy(
+        self,
+        head: str,
+        catalogue: Mapping[str, Any],
+    ) -> dict[str, Any]:
+        """Load and validate the exact taxonomy snapshot referenced by the catalogue."""
+        taxonomy_ref = catalogue.get("taxonomy")
+        if not isinstance(taxonomy_ref, Mapping):
+            raise MemoryReadError("memory catalogue taxonomy reference is invalid")
+        taxonomy_id = taxonomy_ref.get("taxonomy_id")
+        version = taxonomy_ref.get("version")
+        path = taxonomy_ref.get("path")
+        expected_digest = taxonomy_ref.get("sha256")
+        if (
+            not isinstance(taxonomy_id, str)
+            or not taxonomy_id
+            or type(version) is not int
+            or version < 1
+            or not isinstance(path, str)
+            or not path.startswith(f"{MEMORY_ROOT}taxonomy/")
+            or any(part in {"", ".", ".."} for part in path.split("/"))
+        ):
+            raise MemoryReadError("memory catalogue taxonomy identity or path is invalid")
+        if expected_digest is not None and (
+            not isinstance(expected_digest, str) or not _SHA256_RE.fullmatch(expected_digest)
+        ):
+            raise MemoryReadError("memory catalogue taxonomy digest is invalid")
+        raw = self._read_exact_file(head, path)
+        if raw is None:
+            raise MemoryReadError("current facet taxonomy object is missing")
+        if expected_digest is not None and content_digest(raw) != expected_digest:
+            raise MemoryReadError("current facet taxonomy digest verification failed")
+        taxonomy = self._json_object(raw, "facet taxonomy")
+        if taxonomy.get("taxonomy_id") != taxonomy_id or taxonomy.get("version") != version:
+            raise MemoryReadError("taxonomy content identity differs from the catalogue pointer")
+        try:
+            validate_taxonomy(taxonomy)
+        except FacetValidationError:
+            raise MemoryReadError("current facet taxonomy failed structural validation") from None
+        return taxonomy
+
+    def get_taxonomy_snapshot(
+        self,
+        *,
+        commit_sha: str | None = None,
+    ) -> dict[str, Any]:
+        """Return the validated current taxonomy from one exact memory commit."""
+        head, catalogue = self._snapshot(commit_sha)
+        taxonomy = self._load_current_taxonomy(head, catalogue)
+        return {
+            "memory_branch": MEMORY_BRANCH,
+            "memory_commit_sha": head,
+            "taxonomy": taxonomy,
+        }
+
+    def _load_facet_assignment(
+        self,
+        head: str,
+        digest: str,
+        taxonomy: Mapping[str, Any],
+        *,
+        existing_assignments: Sequence[Mapping[str, Any]] = (),
+    ) -> dict[str, Any]:
+        assignment = self._load_object(head, digest)
+        if assignment.get("format") != "sfra.facet-assignment.v1":
+            raise MemoryReadError("facet assignment reference points to a different record type")
+        try:
+            validate_facet_assignment(
+                assignment,
+                taxonomy,
+                existing_assignments=existing_assignments,
+            )
+        except FacetValidationError:
+            raise MemoryReadError("facet assignment does not validate against the current taxonomy") from None
+        return assignment
+
+    @staticmethod
+    def _assignment_targets_record(
+        assignment: Mapping[str, Any],
+        record: Mapping[str, Any],
+    ) -> bool:
+        target = assignment.get("target")
+        if not isinstance(target, Mapping):
+            return False
+        record_kind = record.get("record_kind")
+        body = record.get("body")
+        if record_kind == "entity":
+            entity = body.get("entity") if isinstance(body, Mapping) else None
+            return (
+                target.get("target_type") == "entity"
+                and isinstance(entity, Mapping)
+                and target.get("target_id") == entity.get("entity_id")
+            )
+        if record_kind == "relation":
+            relation = body.get("relation") if isinstance(body, Mapping) else None
+            return (
+                target.get("target_type") == "relation"
+                and isinstance(relation, Mapping)
+                and target.get("target_id") == relation.get("relation_id")
+            )
+        if "artifact_id" in record:
+            payload = record.get("payload")
+            source = record.get("source_binding")
+            if not isinstance(payload, Mapping) or not isinstance(source, Mapping):
+                return False
+            return (
+                target.get("target_type") == "artifact"
+                and target.get("target_id") == record.get("artifact_id")
+                and target.get("content_hash") == payload.get("sha256")
+                and target.get("source_commit_sha") == source.get("commit_sha")
+            )
+        if "interaction_id" in record:
+            return (
+                target.get("target_type") == "interaction"
+                and target.get("target_id") == record.get("interaction_id")
+            )
+        # Entity/Relation assignment targets are typed logical identities.
+        # They must never attach to another Knowledge record merely because
+        # its generic body happens to carry a similarly named nested field.
+        if target.get("target_type") in {"entity", "relation"}:
+            return False
+        body = record.get("body")
+        if isinstance(body, Mapping):
+            entity = body.get("entity")
+            if isinstance(entity, Mapping):
+                return (
+                    target.get("target_type") == "entity"
+                    and target.get("target_id") == entity.get("entity_id")
+                )
+            relation = body.get("relation")
+            if isinstance(relation, Mapping):
+                return (
+                    target.get("target_type") == "relation"
+                    and target.get("target_id") == relation.get("relation_id")
+                )
+        target_id = target.get("target_id")
+        candidates = {record.get("record_id")}
+        source = record.get("source")
+        if isinstance(source, Mapping):
+            candidates.update({
+                source.get("path"),
+                source.get("node_id"),
+                source.get("content_hash"),
+                source.get("document_hash"),
+            })
+        candidates.discard(None)
+        return target_id in candidates
+
+    def list_facet_assignments(
+        self,
+        *,
+        target_id: str | None = None,
+        states: tuple[str, ...] | None = None,
+        limit: int | None = None,
+        commit_sha: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """List assignments belonging to the exact current taxonomy version."""
+        if limit is not None and (type(limit) is not int or not 1 <= limit <= _MAX_FACET_ASSIGNMENTS):
+            raise ValueError("limit must be between 1 and 5000")
+        head, catalogue = self._snapshot(commit_sha, allow_v2=True)
+        taxonomy = self._load_current_taxonomy(head, catalogue)
+        candidate_v2 = catalogue.get("format") == "sfra.memory.catalogue.v2"
+        if candidate_v2:
+            assignment_items = self._candidate_v2_facet_assignments(head, catalogue, taxonomy)
+        else:
+            digests = catalogue.get("facet_assignments", [])
+            if not isinstance(digests, list) or len(digests) > _MAX_FACET_ASSIGNMENTS:
+                raise MemoryReadError("catalogue facet_assignments exceeds its bounded read contract")
+            prior: list[Mapping[str, Any]] = []
+            assignment_items = []
+            for digest in digests:
+                assignment = self._load_facet_assignment(
+                    head,
+                    digest,
+                    taxonomy,
+                    existing_assignments=prior,
+                )
+                prior.append(assignment)
+                assignment_items.append((digest, assignment))
+        result: list[dict[str, Any]] = []
+        for digest, assignment in assignment_items:
+            target = assignment.get("target", {})
+            if target_id is not None and target.get("target_id") != target_id:
+                continue
+            if states is not None and assignment.get("state") not in states:
+                continue
+            result.append({"object_sha256": digest, "record": assignment})
+        return result[-limit:] if limit is not None else result
+
+    def list_knowledge_records(
+        self,
+        *,
+        limit: int | None = None,
+        commit_sha: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """List v1 knowledge records; candidate-v2 callers use bounded query paths."""
+        head, catalogue = self._snapshot(commit_sha)
+        return self._list_knowledge_records_from_snapshot(head, catalogue, limit=limit)
+
+    def _list_knowledge_records_from_snapshot(
+        self,
+        head: str,
+        catalogue: Mapping[str, Any],
+        *,
+        limit: int | None = None,
+        candidate_v2_assignment_items: Sequence[tuple[str, dict[str, Any]]] | None = None,
+        taxonomy: Mapping[str, Any] | None = None,
+    ) -> list[dict[str, Any]]:
+        """Hydrate knowledge records and target-matched assignments at one exact snapshot.
+
+        Candidate-v2 query callers enter through this private, page-backed path.
+        Public full-list compatibility APIs remain restricted to v1 catalogues.
+        """
+        if limit is not None and (type(limit) is not int or not 1 <= limit <= _MAX_KNOWLEDGE_RECORDS):
+            raise ValueError("limit must be between 1 and 1000")
+        candidate_v2 = catalogue.get("format") == "sfra.memory.catalogue.v2"
+        taxonomy = taxonomy if taxonomy is not None else self._load_current_taxonomy(head, catalogue)
+        digests = self._catalogue_family_digests(
+            head,
+            catalogue,
+            "knowledge_records",
+            maximum=_MAX_KNOWLEDGE_RECORDS,
+        )
+        if candidate_v2_assignment_items is not None:
+            if not candidate_v2:
+                raise MemoryReadError("candidate-v2 assignment context was supplied for a v1 snapshot")
+            assignment_digests = [digest for digest, _assignment in candidate_v2_assignment_items]
+            candidate_v2_assignments = dict(candidate_v2_assignment_items)
+        else:
+            assignment_digests = self._catalogue_family_digests(
+                head,
+                catalogue,
+                "facet_assignments",
+                maximum=_MAX_FACET_ASSIGNMENTS,
+            )
+            candidate_v2_assignments = (
+                dict(self._candidate_v2_facet_assignments(
+                    head,
+                    catalogue,
+                    taxonomy,
+                    digests=assignment_digests,
+                ))
+                if candidate_v2 else {}
+            )
+
+        # Validate the complete assignment stream in append order, including
+        # supersession relationships, before hydrating any family-specific view.
+        assignment_order = {digest: index for index, digest in enumerate(assignment_digests)}
+        assignments_by_target_id: dict[str, list[tuple[str, dict[str, Any]]]] = {}
+        catalogue_assignments: dict[str, dict[str, Any]] = {}
+        prior_assignments: list[Mapping[str, Any]] = []
+        for assignment_digest in assignment_digests:
+            if candidate_v2:
+                assignment = candidate_v2_assignments[assignment_digest]
+            else:
+                assignment = self._load_facet_assignment(
+                    head,
+                    assignment_digest,
+                    taxonomy,
+                    existing_assignments=prior_assignments,
+                )
+            prior_assignments.append(assignment)
+            catalogue_assignments[assignment_digest] = assignment
+            target = assignment.get("target")
+            if not isinstance(target, Mapping):
+                raise MemoryReadError("facet assignment target is malformed")
+            target_type = target.get("target_type")
+            target_id = target.get("target_id")
+            if not isinstance(target_type, str) or not isinstance(target_id, str) or not target_id:
+                raise MemoryReadError("facet assignment target identity is malformed")
+            if target_type in {"interaction", "message", "artifact"}:
+                continue
+            assignments_by_target_id.setdefault(target_id, []).append(
+                (assignment_digest, assignment)
+            )
+
+        loaded_records: list[tuple[str, dict[str, Any]]] = []
+        for digest in digests:
+            record = (
+                self._load_v2_catalogue_object(head, digest, label="v2 knowledge object")
+                if candidate_v2 else self._load_object(head, digest)
+            )
+            if candidate_v2 and (
+                type(record.get("schema_version")) is not int
+                or record.get("schema_version") != 1
+                or record.get("record_id") != logical_record_id(record, "record_id")
+            ):
+                raise MemoryReadError("v2 knowledge record schema or logical identity is invalid")
+            if record.get("format") != "sfra.knowledge-record.v1":
+                raise MemoryReadError("knowledge catalogue points to a different record type")
+            record_id = record.get("record_id")
+            if not isinstance(record_id, str) or not _SHA256_RE.fullmatch(record_id):
+                raise MemoryReadError("knowledge record logical identity is invalid")
+            raw_refs = record.get("facet_assignments", [])
+            if (
+                not isinstance(raw_refs, list)
+                or len(raw_refs) > _MAX_FACET_ASSIGNMENTS
+                or any(not isinstance(item, str) or not _SHA256_RE.fullmatch(item) for item in raw_refs)
+                or len(set(raw_refs)) != len(raw_refs)
+            ):
+                raise MemoryReadError("knowledge record facet reference list is invalid or oversized")
+            for assignment_digest in raw_refs:
+                assignment = catalogue_assignments.get(assignment_digest)
+                if assignment is None:
+                    raise MemoryReadError("knowledge record references a facet assignment outside the catalogue")
+                if not self._assignment_targets_record(assignment, record):
+                    raise MemoryReadError("facet assignment target does not match its knowledge record")
+            loaded_records.append((digest, record))
+
+        result_by_digest: dict[str, list[dict[str, Any]]] = {}
+        matched_assignment_owners: dict[str, str] = {}
+        for digest, record in loaded_records:
+            target_ids = {record["record_id"]}
+            body = record.get("body")
+            if isinstance(body, Mapping):
+                entity = body.get("entity")
+                relation = body.get("relation")
+                if isinstance(entity, Mapping) and isinstance(entity.get("entity_id"), str):
+                    target_ids.add(entity["entity_id"])
+                if isinstance(relation, Mapping) and isinstance(relation.get("relation_id"), str):
+                    target_ids.add(relation["relation_id"])
+            source = record.get("source")
+            if isinstance(source, Mapping):
+                target_ids.update(
+                    value for value in (
+                        source.get("path"),
+                        source.get("node_id"),
+                        source.get("content_hash"),
+                        source.get("document_hash"),
+                    )
+                    if isinstance(value, str) and value
+                )
+
+            attached: list[tuple[str, dict[str, Any]]] = []
+            seen_assignment_digests: set[str] = set()
+            for target_id in target_ids:
+                for assignment_digest, assignment in assignments_by_target_id.get(target_id, []):
+                    if assignment_digest in seen_assignment_digests:
+                        continue
+                    if not self._assignment_targets_record(assignment, record):
+                        continue
+                    previous_owner = matched_assignment_owners.get(assignment_digest)
+                    if previous_owner is not None and previous_owner != digest:
+                        raise MemoryReadError("knowledge facet assignment target matches multiple knowledge records")
+                    matched_assignment_owners[assignment_digest] = digest
+                    seen_assignment_digests.add(assignment_digest)
+                    attached.append((assignment_digest, assignment))
+            attached.sort(key=lambda item: assignment_order[item[0]])
+            raw_refs = set(record.get("facet_assignments", []))
+            if not raw_refs.issubset(seen_assignment_digests):
+                raise MemoryReadError("knowledge record references a facet assignment that is not target-matched")
+            result_by_digest[digest] = [assignment for _assignment_digest, assignment in attached]
+
+        # Every non-interaction/non-message/non-artifact catalogue assignment
+        # belongs to one knowledge target. Reject orphaned or ambiguous targets
+        # instead of silently hiding them from search and review.
+        knowledge_target_types = {
+            "document", "node", "passage", "entity", "relation", "claim", "fact",
+            "event", "decision", "plan", "question",
+        }
+        for assignment_digest, assignment in catalogue_assignments.items():
+            target_type = assignment["target"]["target_type"]
+            if target_type in knowledge_target_types and assignment_digest not in matched_assignment_owners:
+                raise MemoryReadError("knowledge facet assignment points to a missing knowledge record")
+
+        result = [
+            {
+                "object_sha256": digest,
+                "record": record,
+                "facet_assignments": result_by_digest[digest],
+            }
+            for digest, record in loaded_records
+        ]
+        try:
+            build_entity_registry([item["record"] for item in result])
+        except EntityRegistryValidationError:
+            raise MemoryReadError("knowledge records contain an invalid entity registry or relation link") from None
+        return result[-limit:] if limit is not None else result
+
+    def _candidate_v2_entity_registry_snapshot(
+        self,
+        head: str,
+        catalogue: Mapping[str, Any],
+    ) -> dict[str, Any]:
+        """Load an Entity Registry from bounded candidate-v2 catalogue pages.
+
+        All catalogue pages and immutable objects are resolved from one exact
+        memory commit. The API keeps the v1 1,000-knowledge-record ceiling and
+        never asks the Git-data port to enumerate the complete tree.
+        """
+        indexes = catalogue.get("catalogue_indexes")
+        family_names = {
+            "knowledge_records",
+            "interaction_records",
+            "facet_assignments",
+            "computation_artifacts",
+        }
+        if not isinstance(indexes, Mapping) or set(indexes) != family_names:
+            raise MemoryReadError("v2 entity registry catalogue index map is malformed")
+
+        knowledge_pointer = indexes.get("knowledge_records")
+        knowledge_count = (
+            knowledge_pointer.get("count")
+            if isinstance(knowledge_pointer, Mapping)
+            else None
+        )
+        if type(knowledge_count) is not int or not 0 <= knowledge_count <= _MAX_KNOWLEDGE_RECORDS:
+            raise MemoryReadError("v2 knowledge catalogue exceeds the Entity Registry read bound")
+
+        knowledge_records: list[dict[str, Any]] = []
+        item_by_record_id: dict[str, dict[str, Any]] = {}
+        record_positions: dict[str, int] = {}
+        seen_object_digests: set[str] = set()
+        cursor: str | None = None
+        observed = 0
+        while True:
+            page = self.read_catalogue_page(
+                "knowledge_records",
+                cursor=cursor,
+                limit=128,
+                commit_sha=head,
+            )
+            if (
+                page.get("memory_commit_sha") != head
+                or page.get("catalogue_format") != "sfra.memory.catalogue.v2"
+                or not isinstance(page.get("items"), list)
+            ):
+                raise MemoryReadError("v2 Entity Registry page is not bound to the requested memory commit")
+            digests = page["items"]
+            if not digests and (cursor is not None or knowledge_count != 0):
+                raise MemoryReadError("v2 Entity Registry catalogue page is unexpectedly empty")
+            for offset, digest in enumerate(digests):
+                if not isinstance(digest, str) or not _SHA256_RE.fullmatch(digest):
+                    raise MemoryReadError("v2 knowledge catalogue contains an invalid object reference")
+                if digest in seen_object_digests:
+                    raise MemoryReadError("v2 knowledge catalogue contains duplicate object references")
+                seen_object_digests.add(digest)
+                object_path = (
+                    f"{MEMORY_ROOT}objects/sha256/{digest.split(':', 1)[1]}.json"
+                )
+                raw = self._read_exact_file(head, object_path)
+                if (
+                    not isinstance(raw, bytes)
+                    or not raw
+                    or len(raw) > MAX_BLOB_BYTES
+                    or content_digest(raw) != digest
+                ):
+                    raise MemoryReadError("v2 knowledge object is missing, oversized or corrupt")
+                record = self._json_object(raw, "v2 knowledge object")
+                if (
+                    canonical_json_bytes(record) != raw
+                    or record.get("format") != "sfra.knowledge-record.v1"
+                    or record.get("record_id") != logical_record_id(record, "record_id")
+                ):
+                    raise MemoryReadError("v2 knowledge object canonical form or logical identity is invalid")
+                record_kind = record.get("record_kind")
+                if record_kind in {"entity", "relation"}:
+                    if (
+                        type(record.get("schema_version")) is not int
+                        or record.get("schema_version") != 1
+                    ):
+                        raise MemoryReadError(
+                            "v2 Entity Registry knowledge record has an unsupported schema version"
+                        )
+                    record_id = record["record_id"]
+                    if record_id in item_by_record_id:
+                        raise MemoryReadError("v2 Entity Registry repeats an immutable record identity")
+                    record_positions[record_id] = observed + offset
+                    item_by_record_id[record_id] = {
+                        "object_sha256": digest,
+                        "record": record,
+                        "facet_assignments": [],
+                    }
+                    knowledge_records.append(record)
+            observed += len(digests)
+            next_cursor = page.get("next_cursor")
+            if next_cursor is None:
+                break
+            if len(digests) != 128 or observed >= knowledge_count:
+                raise MemoryReadError("v2 Entity Registry pagination cursor is inconsistent")
+            cursor = next_cursor
+
+        if observed != knowledge_count:
+            raise MemoryReadError("v2 Entity Registry page sequence does not cover its declared count")
+
+        for record in knowledge_records:
+            predecessor_id = record.get("supersedes")
+            if not isinstance(predecessor_id, str):
+                continue
+            predecessor_position = record_positions.get(predecessor_id)
+            record_position = record_positions[record["record_id"]]
+            if (
+                predecessor_position is not None
+                and predecessor_position >= record_position
+            ):
+                raise MemoryReadError(
+                    "v2 Entity Registry revision predecessor must appear earlier in the catalogue"
+                )
+
+        try:
+            registry = build_entity_registry(knowledge_records)
+        except EntityRegistryValidationError:
+            raise MemoryReadError("v2 entity registry failed identity, revision or relation validation") from None
+
+        assignment_pointer = indexes.get("facet_assignments")
+        assignment_count = (
+            assignment_pointer.get("count")
+            if isinstance(assignment_pointer, Mapping)
+            else None
+        )
+        if type(assignment_count) is not int or not 0 <= assignment_count <= _MAX_FACET_ASSIGNMENTS:
+            raise MemoryReadError("v2 facet assignment catalogue exceeds the Entity Registry read bound")
+
+        if assignment_count:
+            taxonomy = self._load_current_taxonomy(head, catalogue)
+            prior_assignments: list[Mapping[str, Any]] = []
+            seen_assignment_digests: set[str] = set()
+            assignment_cursor: str | None = None
+            assignment_observed = 0
+            latest_records = [
+                *registry["entities"].values(),
+                *registry["relations"].values(),
+            ]
+            while True:
+                page = self.read_catalogue_page(
+                    "facet_assignments",
+                    cursor=assignment_cursor,
+                    limit=128,
+                    commit_sha=head,
+                )
+                if (
+                    page.get("memory_commit_sha") != head
+                    or page.get("catalogue_format") != "sfra.memory.catalogue.v2"
+                    or not isinstance(page.get("items"), list)
+                ):
+                    raise MemoryReadError("v2 facet assignment page is not bound to the requested commit")
+                digests = page["items"]
+                if not digests and (assignment_cursor is not None or assignment_count != 0):
+                    raise MemoryReadError("v2 facet assignment page is unexpectedly empty")
+                for digest in digests:
+                    if (
+                        not isinstance(digest, str)
+                        or not _SHA256_RE.fullmatch(digest)
+                        or digest in seen_assignment_digests
+                    ):
+                        raise MemoryReadError("v2 facet assignment references are invalid or duplicated")
+                    seen_assignment_digests.add(digest)
+                    assignment_path = (
+                        f"{MEMORY_ROOT}objects/sha256/{digest.split(':', 1)[1]}.json"
+                    )
+                    assignment_raw = self._read_exact_file(head, assignment_path)
+                    if (
+                        not isinstance(assignment_raw, bytes)
+                        or not assignment_raw
+                        or len(assignment_raw) > MAX_BLOB_BYTES
+                        or content_digest(assignment_raw) != digest
+                    ):
+                        raise MemoryReadError("v2 facet assignment object is missing, oversized or corrupt")
+                    assignment = self._json_object(assignment_raw, "v2 facet assignment object")
+                    if (
+                        canonical_json_bytes(assignment) != assignment_raw
+                        or assignment.get("format") != "sfra.facet-assignment.v1"
+                        or type(assignment.get("schema_version")) is not int
+                        or assignment.get("schema_version") != 1
+                        or assignment.get("assignment_id") != logical_record_id(assignment, "assignment_id")
+                    ):
+                        raise MemoryReadError(
+                            "v2 facet assignment schema, canonical form or logical identity is invalid"
+                        )
+                    target = assignment.get("target")
+                    if (
+                        not isinstance(target, Mapping)
+                        or not isinstance(target.get("target_type"), str)
+                        or not target.get("target_type")
+                        or not isinstance(target.get("target_id"), str)
+                        or not target.get("target_id")
+                    ):
+                        raise MemoryReadError("v2 facet assignment target identity is malformed")
+                    try:
+                        validate_facet_assignment(
+                            assignment,
+                            taxonomy,
+                            existing_assignments=prior_assignments,
+                        )
+                    except FacetValidationError:
+                        raise MemoryReadError(
+                            "v2 facet assignment does not validate against its exact taxonomy"
+                        ) from None
+                    prior_assignments.append(assignment)
+                    target_type = target["target_type"]
+                    target_id = target["target_id"]
+                    selected_record: Mapping[str, Any] | None = None
+                    if target_type == "entity":
+                        selected_record = registry["entities"].get(target_id)
+                        if selected_record is None:
+                            raise MemoryReadError("v2 entity facet assignment points to a missing entity")
+                    elif target_type == "relation":
+                        selected_record = registry["relations"].get(target_id)
+                        if selected_record is None:
+                            raise MemoryReadError("v2 relation facet assignment points to a missing relation")
+                    else:
+                        matches = [
+                            record
+                            for record in latest_records
+                            if self._assignment_targets_record(assignment, record)
+                        ]
+                        if len(matches) > 1:
+                            raise MemoryReadError("v2 facet assignment target matches multiple registry records")
+                        if matches:
+                            selected_record = matches[0]
+
+                    if selected_record is not None:
+                        item = item_by_record_id.get(selected_record.get("record_id"))
+                        if item is None:
+                            raise MemoryReadError("v2 facet assignment resolved to a missing immutable record")
+                        item["facet_assignments"].append(assignment)
+
+                assignment_observed += len(digests)
+                next_cursor = page.get("next_cursor")
+                if next_cursor is None:
+                    break
+                if len(digests) != 128 or assignment_observed >= assignment_count:
+                    raise MemoryReadError("v2 facet assignment pagination cursor is inconsistent")
+                assignment_cursor = next_cursor
+
+            if assignment_observed != assignment_count:
+                raise MemoryReadError("v2 facet assignment pages do not cover their declared count")
+
+        return {
+            "memory_commit_sha": head,
+            "registry": registry,
+            "item_by_record_id": item_by_record_id,
+        }
+
+    def _entity_registry_snapshot(self, commit_sha: str | None = None) -> dict[str, Any]:
+        head, catalogue = self._snapshot(commit_sha, allow_v2=True)
+        if catalogue.get("format") == "sfra.memory.catalogue.v2":
+            return self._candidate_v2_entity_registry_snapshot(head, catalogue)
+
+        knowledge_items = self.list_knowledge_records(commit_sha=head)
+        records = [item["record"] for item in knowledge_items]
+        try:
+            registry = build_entity_registry(records)
+        except EntityRegistryValidationError:
+            raise MemoryReadError("entity registry failed identity, revision or relation validation") from None
+        item_by_record_id = {
+            item["record"]["record_id"]: item for item in knowledge_items
+        }
+        return {
+            "memory_commit_sha": head,
+            "registry": registry,
+            "item_by_record_id": item_by_record_id,
+        }
+
+    def list_entity_registry(self, *, commit_sha: str | None = None) -> dict[str, Any]:
+        """Return the latest entity revisions and link counts from one exact memory snapshot."""
+        snapshot = self._entity_registry_snapshot(commit_sha)
+        registry = snapshot["registry"]
+        item_by_record_id = snapshot["item_by_record_id"]
+        entities = []
+        for entity_id, record in sorted(registry["entities"].items()):
+            item = item_by_record_id[record["record_id"]]
+            entities.append({
+                "entity_id": entity_id,
+                "record_id": record["record_id"],
+                "object_sha256": item["object_sha256"],
+                "entity": record["body"]["entity"],
+                "facet_assignments": item["facet_assignments"],
+            })
+        return {
+            "format": "sfra.entity-registry-result.v1",
+            "memory_branch": MEMORY_BRANCH,
+            "memory_commit_sha": snapshot["memory_commit_sha"],
+            "entity_count": len(entities),
+            "relation_count": len(registry["relations"]),
+            "entities": entities,
+        }
+
+    def resolve_entity(
+        self,
+        identifier: str,
+        *,
+        entity_type: str | None = None,
+        namespace: str | None = None,
+        language: str | None = None,
+        scope: str | None = None,
+        commit_sha: str | None = None,
+    ) -> dict[str, Any]:
+        """Resolve an exact entity ID or label/alias without guessing across collisions."""
+        if not isinstance(identifier, str) or not identifier.strip():
+            raise ValueError("entity identifier is required")
+        snapshot = self._entity_registry_snapshot(commit_sha)
+        entities = snapshot["registry"]["entities"]
+        if identifier.startswith("ent:"):
+            exact = entities.get(identifier)
+            matches = []
+            if exact is not None:
+                descriptor = exact["body"]["entity"]
+                if (entity_type is None or descriptor["entity_type"] == entity_type) and (
+                    namespace is None or descriptor["namespace"] == namespace
+                ):
+                    matches = [exact]
+        else:
+            try:
+                matches = alias_candidates(
+                    entities,
+                    identifier,
+                    entity_type=entity_type,
+                    namespace=namespace,
+                    language=language,
+                    scope=scope,
+                )
+            except EntityRegistryValidationError:
+                raise ValueError("entity alias query is invalid") from None
+        item_by_record_id = snapshot["item_by_record_id"]
+        candidates = []
+        for record in matches:
+            descriptor = record["body"]["entity"]
+            item = item_by_record_id[record["record_id"]]
+            candidates.append({
+                "entity_id": descriptor["entity_id"],
+                "entity_type": descriptor["entity_type"],
+                "namespace": descriptor["namespace"],
+                "preferred_label": descriptor["preferred_label"],
+                "record_id": record["record_id"],
+                "object_sha256": item["object_sha256"],
+            })
+        status = "not_found" if not candidates else "resolved" if len(candidates) == 1 else "ambiguous"
+        return {
+            "format": "sfra.entity-resolution.v1",
+            "memory_branch": MEMORY_BRANCH,
+            "memory_commit_sha": snapshot["memory_commit_sha"],
+            "query": identifier,
+            "status": status,
+            "match_count": len(candidates),
+            "candidates": candidates,
+        }
+
+    def list_entity_relations(
+        self,
+        entity_id: str | None = None,
+        *,
+        relation_type: str | None = None,
+        direction: str = "both",
+        commit_sha: str | None = None,
+    ) -> dict[str, Any]:
+        """List one-hop relation edges without recursively embedding related objects."""
+        if entity_id is not None and (
+            not isinstance(entity_id, str) or not re.fullmatch(r"ent:[0-9a-f]{64}", entity_id)
+        ):
+            raise ValueError("entity_id must be an exact stable entity ID")
+        if direction not in {"both", "outgoing", "incoming"}:
+            raise ValueError("direction must be both, outgoing or incoming")
+        snapshot = self._entity_registry_snapshot(commit_sha)
+        registry = snapshot["registry"]
+        item_by_record_id = snapshot["item_by_record_id"]
+        if entity_id is not None and entity_id not in registry["entities"]:
+            raise ValueError("entity_id does not exist in the pinned registry")
+        edges = []
+        for relation_id, record in sorted(registry["relations"].items()):
+            relation = record["body"]["relation"]
+            if relation_type is not None and relation["relation_type"] != relation_type:
+                continue
+            source_id = relation["source_entity_id"]
+            target_id = relation["target_entity_id"]
+            if entity_id is not None:
+                if direction == "outgoing" and source_id != entity_id:
+                    continue
+                if direction == "incoming" and target_id != entity_id:
+                    continue
+                if direction == "both" and entity_id not in {source_id, target_id}:
+                    continue
+            source = registry["entities"][source_id]["body"]["entity"]
+            target = registry["entities"][target_id]["body"]["entity"]
+            item = item_by_record_id[record["record_id"]]
+            edges.append({
+                "relation_id": relation_id,
+                "record_id": record["record_id"],
+                "object_sha256": item["object_sha256"],
+                "relation_type": relation["relation_type"],
+                "source": {
+                    "entity_id": source_id,
+                    "preferred_label": source["preferred_label"],
+                },
+                "target": {
+                    "entity_id": target_id,
+                    "preferred_label": target["preferred_label"],
+                },
+                "qualifiers": relation["qualifiers"],
+                "facet_assignments": item["facet_assignments"],
+            })
+        return {
+            "format": "sfra.entity-relations-result.v1",
+            "memory_branch": MEMORY_BRANCH,
+            "memory_commit_sha": snapshot["memory_commit_sha"],
+            "match_count": len(edges),
+            "relations": edges,
+        }
+
+    def query_knowledge_records(
+        self,
+        required_facets: tuple[Mapping[str, Any], ...] | list[Mapping[str, Any]] = (),
+        *,
+        mode: str = "all",
+        exclude: tuple[Mapping[str, Any], ...] | list[Mapping[str, Any]] = (),
+        states: tuple[str, ...] = ("confirmed",),
+        include_descendants: bool = False,
+        limit: int = 100,
+        commit_sha: str | None = None,
+    ) -> dict[str, Any]:
+        """Query hydrated knowledge records using the current, versioned facet taxonomy."""
+        head, catalogue = self._snapshot(commit_sha, allow_v2=True)
+        return self._query_knowledge_records_from_snapshot(
+            head,
+            catalogue,
+            required_facets,
+            mode=mode,
+            exclude=exclude,
+            states=states,
+            include_descendants=include_descendants,
+            limit=limit,
+        )
+
+    def _query_knowledge_records_from_snapshot(
+        self,
+        head: str,
+        catalogue: Mapping[str, Any],
+        required_facets: tuple[Mapping[str, Any], ...] | list[Mapping[str, Any]] = (),
+        *,
+        mode: str = "all",
+        exclude: tuple[Mapping[str, Any], ...] | list[Mapping[str, Any]] = (),
+        states: tuple[str, ...] = ("confirmed",),
+        include_descendants: bool = False,
+        limit: int = 100,
+        candidate_v2_assignment_items: Sequence[tuple[str, dict[str, Any]]] | None = None,
+        _taxonomy: Mapping[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Query one exact snapshot, optionally reusing its private validated assignment stream."""
+        if type(limit) is not int or not 1 <= limit <= 1000:
+            raise ValueError("limit must be between 1 and 1000")
+        taxonomy = _taxonomy if _taxonomy is not None else self._load_current_taxonomy(head, catalogue)
+        records = self._list_knowledge_records_from_snapshot(
+            head,
+            catalogue,
+            candidate_v2_assignment_items=candidate_v2_assignment_items,
+            taxonomy=taxonomy,
+        )
+        selected = filter_candidates_by_facets(
+            records,
+            required_facets,
+            mode=mode,
+            exclude=exclude,
+            states=states,
+            taxonomy=taxonomy,
+            include_descendants=include_descendants,
+        )
+        selected = _sort_candidates_newest(selected)
+        return {
+            "format": "sfra.knowledge-query-result.v1",
+            "memory_branch": MEMORY_BRANCH,
+            "memory_commit_sha": head,
+            "taxonomy_id": taxonomy["taxonomy_id"],
+            "taxonomy_version": taxonomy["version"],
+            "match_mode": mode,
+            "assignment_states": list(states),
+            "results": selected[:limit],
+            "total_matches": len(selected),
+        }
+    
+    def list_interactions(
+        self,
+        *,
+        session_id: str | None = None,
+        states: tuple[str, ...] | None = None,
+        limit: int | None = None,
+        commit_sha: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """List v1 interactions; candidate-v2 callers use bounded query paths."""
+        head, catalogue = self._snapshot(commit_sha)
+        return self._list_interactions_from_snapshot(
+            head,
+            catalogue,
+            session_id=session_id,
+            states=states,
+            limit=limit,
+        )
+
+    def _list_interactions_from_snapshot(
+        self,
+        head: str,
+        catalogue: Mapping[str, Any],
+        *,
+        session_id: str | None = None,
+        states: tuple[str, ...] | None = None,
+        limit: int | None = None,
+        include_facet_assignments: bool = True,
+        candidate_v2_assignment_items: Sequence[tuple[str, dict[str, Any]]] | None = None,
+        taxonomy: Mapping[str, Any] | None = None,
+    ) -> list[dict[str, Any]]:
+        """Hydrate interactions from one exact snapshot, paging candidate-v2 families."""
+        if limit is not None and (type(limit) is not int or not 1 <= limit <= _MAX_INTERACTION_RECORDS):
+            raise ValueError("limit must be between 1 and 1000")
+        candidate_v2 = catalogue.get("format") == "sfra.memory.catalogue.v2"
+        digests = self._catalogue_family_digests(
+            head,
+            catalogue,
+            "interaction_records",
+            maximum=_MAX_INTERACTION_RECORDS,
+        )
+
+        records: list[dict[str, Any]] = []
+        records_by_id: dict[str, dict[str, Any]] = {}
+        for digest in digests:
+            record = (
+                self._load_v2_catalogue_object(head, digest, label="v2 interaction object")
+                if candidate_v2 else self._load_object(head, digest)
+            )
+            if candidate_v2 and (
+                type(record.get("schema_version")) is not int
+                or record.get("schema_version") != 1
+            ):
+                raise MemoryReadError("v2 interaction object has an unsupported schema version")
+            if record.get("format") != "sfra.interaction-record.v1":
+                raise MemoryReadError("interaction catalogue points to a different record type")
+            interaction_id = record.get("interaction_id")
+            if not isinstance(interaction_id, str) or not _SHA256_RE.fullmatch(interaction_id):
+                raise MemoryReadError("interaction record logical identity is invalid")
+            if logical_record_id(record, "interaction_id") != interaction_id:
+                raise MemoryReadError("interaction record logical identity does not match its content")
+            if interaction_id in records_by_id:
+                raise MemoryReadError("multiple interaction records share one logical identity")
+            item = {
+                "object_sha256": digest,
+                "record": record,
+                "facet_assignments": [],
+            }
+            records.append(item)
+            records_by_id[interaction_id] = item
+
+        if not include_facet_assignments:
+            if candidate_v2_assignment_items is not None:
+                raise MemoryReadError(
+                    "candidate-v2 assignment context cannot be supplied when facets are excluded"
+                )
+            assignment_digests = []
+            candidate_v2_assignments = {}
+        elif candidate_v2_assignment_items is not None:
+            if not candidate_v2:
+                raise MemoryReadError("candidate-v2 assignment context was supplied for a v1 snapshot")
+            assignment_digests = [digest for digest, _assignment in candidate_v2_assignment_items]
+            candidate_v2_assignments = dict(candidate_v2_assignment_items)
+        else:
+            assignment_digests = self._catalogue_family_digests(
+                head,
+                catalogue,
+                "facet_assignments",
+                maximum=_MAX_FACET_ASSIGNMENTS,
+            )
+            candidate_v2_assignments = {}
+        if assignment_digests:
+            taxonomy = taxonomy if taxonomy is not None else self._load_current_taxonomy(head, catalogue)
+            if candidate_v2 and candidate_v2_assignment_items is None:
+                candidate_v2_assignments = dict(self._candidate_v2_facet_assignments(
+                    head,
+                    catalogue,
+                    taxonomy,
+                    digests=assignment_digests,
+                ))
+            existing_assignments: list[Mapping[str, Any]] = []
+            for assignment_digest in assignment_digests:
+                if candidate_v2:
+                    assignment = candidate_v2_assignments[assignment_digest]
+                else:
+                    assignment = self._load_facet_assignment(
+                        head,
+                        assignment_digest,
+                        taxonomy,
+                        existing_assignments=existing_assignments,
+                    )
+                existing_assignments.append(assignment)
+                target = assignment.get("target")
+                if not isinstance(target, Mapping) or target.get("target_type") != "interaction":
+                    continue
+                target_id = target.get("target_id")
+                item = records_by_id.get(target_id) if isinstance(target_id, str) else None
+                if item is None:
+                    raise MemoryReadError("interaction facet assignment points to a missing interaction")
+                if not self._assignment_targets_record(assignment, item["record"]):
+                    raise MemoryReadError("interaction facet assignment target does not match its interaction")
+                item["facet_assignments"].append(assignment)
+
+        selected = [
+            item for item in records
+            if (session_id is None or item["record"].get("session_id") == session_id)
+            and (states is None or item["record"].get("state") in states)
+        ]
+        selected.sort(
+            key=lambda item: (
+                item["record"].get("session_id", ""),
+                item["record"].get("sequence", 0),
+                item["record"].get("created_at", ""),
+            )
+        )
+        return selected[-limit:] if limit is not None else selected
+
+
+    def query_interactions(
+        self,
+        required_facets: tuple[Mapping[str, Any], ...] | list[Mapping[str, Any]] = (),
+        *,
+        mode: str = "all",
+        exclude: tuple[Mapping[str, Any], ...] | list[Mapping[str, Any]] = (),
+        states: tuple[str, ...] = ("confirmed",),
+        include_descendants: bool = False,
+        limit: int = 100,
+        commit_sha: str | None = None,
+    ) -> dict[str, Any]:
+        """Query interaction records using taxonomy assignments from one exact memory snapshot."""
+        head, catalogue = self._snapshot(commit_sha, allow_v2=True)
+        return self._query_interactions_from_snapshot(
+            head,
+            catalogue,
+            required_facets,
+            mode=mode,
+            exclude=exclude,
+            states=states,
+            include_descendants=include_descendants,
+            limit=limit,
+        )
+
+    def _query_interactions_from_snapshot(
+        self,
+        head: str,
+        catalogue: Mapping[str, Any],
+        required_facets: tuple[Mapping[str, Any], ...] | list[Mapping[str, Any]] = (),
+        *,
+        mode: str = "all",
+        exclude: tuple[Mapping[str, Any], ...] | list[Mapping[str, Any]] = (),
+        states: tuple[str, ...] = ("confirmed",),
+        include_descendants: bool = False,
+        limit: int = 100,
+        candidate_v2_assignment_items: Sequence[tuple[str, dict[str, Any]]] | None = None,
+        _taxonomy: Mapping[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Query one exact snapshot, optionally reusing its private validated assignment stream."""
+        if type(limit) is not int or not 1 <= limit <= 1000:
+            raise ValueError("limit must be between 1 and 1000")
+        taxonomy = _taxonomy if _taxonomy is not None else self._load_current_taxonomy(head, catalogue)
+        records = self._list_interactions_from_snapshot(
+            head,
+            catalogue,
+            candidate_v2_assignment_items=candidate_v2_assignment_items,
+            taxonomy=taxonomy,
+        )
+        selected = filter_candidates_by_facets(
+            records,
+            required_facets,
+            mode=mode,
+            exclude=exclude,
+            states=states,
+            taxonomy=taxonomy,
+            include_descendants=include_descendants,
+        )
+        selected = _sort_candidates_newest(selected)
+        return {
+            "format": "sfra.interaction-query-result.v1",
+            "memory_branch": MEMORY_BRANCH,
+            "memory_commit_sha": head,
+            "taxonomy_id": taxonomy["taxonomy_id"],
+            "taxonomy_version": taxonomy["version"],
+            "match_mode": mode,
+            "assignment_states": list(states),
+            "results": selected[:limit],
+            "total_matches": len(selected),
+        }
+    
+    def _load_interaction_entries(
+        self,
+        head: str,
+        record: Mapping[str, Any],
+    ) -> list[dict[str, Any]]:
+        """Load inline or chunked transcript entries with exact digest verification."""
+        entries = record.get("entries", [])
+        manifest = record.get("transcript_payload")
+        if manifest is None:
+            if not isinstance(entries, list) or any(not isinstance(item, dict) for item in entries):
+                raise MemoryReadError("interaction record entries are invalid")
+            return entries
+        if entries != []:
+            raise MemoryReadError("chunked interaction also contains inline transcript entries")
+        if not isinstance(manifest, Mapping):
+            raise MemoryReadError("interaction transcript manifest is invalid")
+        combined = self._read_payload_manifest_bytes(
+            head,
+            manifest,
+            namespace="interactions",
+            expected_media_type="application/vnd.sfra.interaction-entries+json",
+        )
+        try:
+            decoded = json.loads(combined.decode("utf-8", errors="strict"))
+        except (UnicodeDecodeError, json.JSONDecodeError, RecursionError, ValueError):
+            # json.loads() also exposes CPython's integer-string conversion
+            # limit as ValueError, not only malformed JSONDecodeError.
+            raise MemoryReadError("interaction transcript payload is not valid UTF-8 JSON") from None
+        if not isinstance(decoded, list) or any(not isinstance(item, dict) for item in decoded):
+            raise MemoryReadError("interaction transcript payload must be an array of entry objects")
+        try:
+            canonical = canonical_json_bytes(decoded)
+        except (RecursionError, ValueError):
+            raise MemoryReadError(
+                "interaction transcript payload is not canonical JSON entries"
+            ) from None
+        if canonical != combined:
+            raise MemoryReadError(
+                "interaction transcript payload is not canonical JSON entries"
+            )
+        return decoded
+
+
+    def _load_interaction_decisions(
+        self,
+        head: str,
+        record: Mapping[str, Any],
+    ) -> list[dict[str, Any]]:
+        """Extract decisions while verifying chunked transcripts without materializing all entries."""
+        entries = record.get("entries", [])
+        manifest = record.get("transcript_payload")
+        decisions: list[dict[str, Any]] = []
+
+        def collect(entry: Mapping[str, Any]) -> None:
+            if entry.get("entry_type") == "decision":
+                decisions.append({
+                    "entry_id": entry.get("entry_id"),
+                    "content": entry.get("content"),
+                })
+
+        if manifest is None:
+            if not isinstance(entries, list) or any(not isinstance(item, dict) for item in entries):
+                raise MemoryReadError("interaction record entries are invalid")
+            for entry in entries:
+                collect(entry)
+            return decisions
+
+        if entries != []:
+            raise MemoryReadError("chunked interaction also contains inline transcript entries")
+        if not isinstance(manifest, Mapping):
+            raise MemoryReadError("interaction transcript manifest is invalid")
+
+        projector = _JsonArrayObjectProjector(collect)
+        self._verify_payload_manifest_chunks(
+            head,
+            manifest,
+            namespace="interactions",
+            expected_media_type="application/vnd.sfra.interaction-entries+json",
+            on_chunk=projector.feed,
+        )
+        projector.finish()
+        return decisions
+
+    def load_interaction_transcript(
+        self,
+        interaction_sha256: str,
+        *,
+        commit_sha: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """Load one interaction transcript from a bounded v1/v2 exact snapshot.
+
+        This explicit single-object API is suitable for an interaction digest
+        obtained from a bounded candidate-v2 catalogue page. It does not enable
+        the legacy unbounded list/restore APIs for v2 catalogues.
+        """
+        head, catalogue = self._snapshot(commit_sha, allow_v2=True)
+        candidate_v2 = catalogue.get("format") == "sfra.memory.catalogue.v2"
+        record = (
+            self._load_v2_catalogue_object(
+                head,
+                interaction_sha256,
+                label="v2 interaction object",
+            )
+            if candidate_v2 else self._load_object(head, interaction_sha256)
+        )
+        if candidate_v2 and (
+            type(record.get("schema_version")) is not int
+            or record.get("schema_version") != 1
+        ):
+            raise MemoryReadError("v2 interaction object has an unsupported schema version")
+        if record.get("format") != "sfra.interaction-record.v1":
+            raise MemoryReadError("interaction transcript reference points to another record type")
+        interaction_id = record.get("interaction_id")
+        if (
+            not isinstance(interaction_id, str)
+            or not _SHA256_RE.fullmatch(interaction_id)
+            or logical_record_id(record, "interaction_id") != interaction_id
+        ):
+            raise MemoryReadError("interaction transcript record identity is invalid")
+        return self._load_interaction_entries(head, record)
+
+    def restore_session(
+        self,
+        session_id: str,
+        *,
+        include_transcript: bool = True,
+        commit_sha: str | None = None,
+    ) -> dict[str, Any]:
+        """Restore session records, optionally including complete persisted entries."""
+        if not isinstance(session_id, str) or not session_id:
+            raise ValueError("session_id is required")
+        head, catalogue = self._snapshot(commit_sha, allow_v2=True)
+        found = self._list_interactions_from_snapshot(
+            head,
+            catalogue,
+            session_id=session_id,
+            # Preserve strict v1 validation; v2 context projections do not expose facets.
+            include_facet_assignments=(
+                catalogue.get("format") != "sfra.memory.catalogue.v2"
+            ),
+        )
+        if not found:
+            raise MemoryReadError("requested session does not exist in durable memory")
+
+        restored: list[dict[str, Any]] = []
+        for item in found:
+            record = item["record"]
+            entries = (
+                self._load_interaction_entries(head, record)
+                if include_transcript
+                else []
+            )
+            selected_entries = entries if include_transcript else []
+            decisions = (
+                [
+                    {"entry_id": entry.get("entry_id"), "content": entry.get("content")}
+                    for entry in entries
+                    if isinstance(entry, Mapping) and entry.get("entry_type") == "decision"
+                ]
+                if include_transcript
+                else self._load_interaction_decisions(head, record)
+            )
+            restored.append({
+                "interaction_id": record.get("interaction_id"),
+                "object_sha256": item["object_sha256"],
+                "sequence": record.get("sequence"),
+                "capture_mode": record.get("capture_mode"),
+                "created_at": record.get("created_at"),
+                "summary": record.get("summary"),
+                "state": record.get("state"),
+                "decisions": decisions,
+                "open_questions": list(record.get("open_questions", [])),
+                "intents": list(record.get("intents", [])),
+                "entries": selected_entries,
+                "source_commit_sha": record.get("source_commit_sha"),
+            })
+        return {
+            "format": "sfra.interaction-context.v1",
+            "memory_branch": MEMORY_BRANCH,
+            "memory_commit_sha": head,
+            "session_id": session_id,
+            "records": restored,
+            "include_transcript": include_transcript,
+        }
+
+    def build_recent_context(
+        self,
+        *,
+        limit: int = 20,
+        include_transcripts: bool = False,
+        states: tuple[str, ...] | None = ("open",),
+        commit_sha: str | None = None,
+    ) -> dict[str, Any]:
+        """Build a compact context block from recent durable interaction records."""
+        if type(limit) is not int or not 1 <= limit <= _MAX_INTERACTION_RECORDS:
+            raise ValueError("limit must be between 1 and 1000")
+        head, catalogue = self._snapshot(commit_sha, allow_v2=True)
+        candidate_v2 = catalogue.get("format") == "sfra.memory.catalogue.v2"
+        records = self._list_interactions_from_snapshot(
+            head,
+            catalogue,
+            states=states,
+            # Candidate-v2 recent context selects a global timestamp window after
+            # bounded family hydration. V1 retains its legacy session/sequence window.
+            limit=None if candidate_v2 else limit,
+            # Preserve strict v1 validation; v2 context projections do not expose facets.
+            include_facet_assignments=not candidate_v2,
+        )
+        if candidate_v2:
+            # Select globally newest records across all sessions, then retain
+            # chronological order within the chosen context window.
+            records = list(reversed(_sort_candidates_newest(records)[:limit]))
+        sessions: list[dict[str, Any]] = []
+        decisions: list[dict[str, Any]] = []
+        open_questions: list[dict[str, Any]] = []
+        for item in records:
+            record = item["record"]
+            record_ref = item["object_sha256"]
+            entries = (
+                self._load_interaction_entries(head, record)
+                if include_transcripts
+                else []
+            )
+            decisions_for_record = (
+                [
+                    {"entry_id": entry.get("entry_id"), "content": entry.get("content")}
+                    for entry in entries
+                    if isinstance(entry, Mapping) and entry.get("entry_type") == "decision"
+                ]
+                if include_transcripts
+                else self._load_interaction_decisions(head, record)
+            )
+            for question in record.get("open_questions", []):
+                open_questions.append({
+                    "session_id": record.get("session_id"),
+                    "interaction_ref": record_ref,
+                    "question": question,
+                })
+            for decision in decisions_for_record:
+                decisions.append({
+                    "session_id": record.get("session_id"),
+                    "interaction_ref": record_ref,
+                    "entry_id": decision.get("entry_id"),
+                    "decision": decision.get("content"),
+                })
+            sessions.append({
+                "session_id": record.get("session_id"),
+                "sequence": record.get("sequence"),
+                "interaction_ref": record_ref,
+                "summary": record.get("summary"),
+                "intents": list(record.get("intents", [])),
+                "state": record.get("state"),
+                "entries": entries if include_transcripts else [],
+            })
+        return {
+            "format": "sfra.interaction-context.v1",
+            "memory_branch": MEMORY_BRANCH,
+            "memory_commit_sha": head,
+            "sessions": sessions,
+            "decisions": decisions,
+            "open_questions": open_questions,
+            "includes_transcripts": include_transcripts,
+        }
+
+    def list_artifacts(self, *, commit_sha: str | None = None) -> list[dict[str, Any]]:
+        """List v1 artifacts; candidate-v2 callers use the bounded query API."""
+        head, catalogue = self._snapshot(commit_sha)
+        digests = catalogue.get("computation_artifacts", [])
+        if not isinstance(digests, list):
+            raise MemoryReadError("catalogue computation_artifacts is invalid")
+        result: list[dict[str, Any]] = []
+        for digest in digests:
+            record = self._load_object(head, digest)
+            if record.get("format") != "sfra.computation-artifact.v1":
+                raise MemoryReadError("artifact catalogue points to a different record type")
+            result.append({"object_sha256": digest, "record": record})
+        return result
+
+    def query_artifacts(
+        self,
+        *,
+        artifact_kind: str | None = None,
+        source_commit_sha: str | None = None,
+        source_repository: str | None = None,
+        source_branch: str | None = None,
+        source_scope: str | None = None,
+        snapshot_id: str | None = None,
+        producer_component: str | None = None,
+        producer_version: str | None = None,
+        node_id: str | None = None,
+        node_content_hash: str | None = None,
+        node_role: str | None = None,
+        interaction_ref: str | None = None,
+        required_facets: Sequence[Mapping[str, Any]] = (),
+        mode: str = "all",
+        exclude: Sequence[Mapping[str, Any]] = (),
+        states: Sequence[str] = ("confirmed",),
+        include_descendants: bool = False,
+        limit: int = 100,
+        commit_sha: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """Find computation artifacts at one exact snapshot."""
+        head, catalogue = self._snapshot(commit_sha, allow_v2=True)
+        return self._query_artifacts_from_snapshot(
+            head,
+            catalogue,
+            artifact_kind=artifact_kind,
+            source_commit_sha=source_commit_sha,
+            source_repository=source_repository,
+            source_branch=source_branch,
+            source_scope=source_scope,
+            snapshot_id=snapshot_id,
+            producer_component=producer_component,
+            producer_version=producer_version,
+            node_id=node_id,
+            node_content_hash=node_content_hash,
+            node_role=node_role,
+            interaction_ref=interaction_ref,
+            required_facets=required_facets,
+            mode=mode,
+            exclude=exclude,
+            states=states,
+            include_descendants=include_descendants,
+            limit=limit,
+        )
+
+    def _query_artifacts_from_snapshot(
+        self,
+        head: str,
+        catalogue: Mapping[str, Any],
+        *,
+        artifact_kind: str | None = None,
+        source_commit_sha: str | None = None,
+        source_repository: str | None = None,
+        source_branch: str | None = None,
+        source_scope: str | None = None,
+        snapshot_id: str | None = None,
+        producer_component: str | None = None,
+        producer_version: str | None = None,
+        node_id: str | None = None,
+        node_content_hash: str | None = None,
+        node_role: str | None = None,
+        interaction_ref: str | None = None,
+        required_facets: Sequence[Mapping[str, Any]] = (),
+        mode: str = "all",
+        exclude: Sequence[Mapping[str, Any]] = (),
+        states: Sequence[str] = ("confirmed",),
+        include_descendants: bool = False,
+        limit: int = 100,
+        candidate_v2_assignment_items: Sequence[tuple[str, dict[str, Any]]] | None = None,
+        _taxonomy: Mapping[str, Any] | None = None,
+    ) -> list[dict[str, Any]]:
+        """Find computation artifacts using combined provenance, links and taxonomy facets.
+
+        Facet assignments are loaded from the exact catalogue snapshot and
+        validated against that snapshot's exact taxonomy. Only confirmed
+        assignments participate by default; proposed labels require an
+        explicit states=("proposed",) opt-in. The memory commit pins the
+        complete query view, and payload bytes remain separately loadable.
+        """
+        if artifact_kind is not None and (
+            not isinstance(artifact_kind, str) or artifact_kind not in _ARTIFACT_KINDS
+        ):
+            raise ValueError("artifact_kind is not a supported computation artifact kind")
+        if source_commit_sha is not None and (
+            not isinstance(source_commit_sha, str)
+            or not _GIT_SHA_RE.fullmatch(source_commit_sha)
+        ):
+            raise ValueError("source_commit_sha must be a lowercase 40-character Git SHA")
+        if snapshot_id is not None and (
+            not isinstance(snapshot_id, str) or not _SHA256_RE.fullmatch(snapshot_id)
+        ):
+            raise ValueError("snapshot_id must be sha256:<64 lowercase hex>")
+        if node_content_hash is not None and (
+            not isinstance(node_content_hash, str) or not _SHA256_RE.fullmatch(node_content_hash)
+        ):
+            raise ValueError("node_content_hash must be sha256:<64 lowercase hex>")
+        if interaction_ref is not None and (
+            not isinstance(interaction_ref, str) or not _SHA256_RE.fullmatch(interaction_ref)
+        ):
+            raise ValueError("interaction_ref must be sha256:<64 lowercase hex>")
+
+        for value, name in (
+            (source_repository, "source_repository"),
+            (source_branch, "source_branch"),
+            (source_scope, "source_scope"),
+            (producer_component, "producer_component"),
+            (producer_version, "producer_version"),
+            (node_id, "node_id"),
+            (node_role, "node_role"),
+        ):
+            if value is not None and (
+                not isinstance(value, str) or not value or value != value.strip()
+            ):
+                raise ValueError(f"{name} must be a non-empty trimmed string")
+
+        for value, name in (
+            (required_facets, "required_facets"),
+            (exclude, "exclude"),
+            (states, "states"),
+        ):
+            if isinstance(value, (str, bytes)) or not isinstance(value, Sequence):
+                raise ValueError(f"{name} must be a sequence")
+        if mode not in {"all", "any"}:
+            raise ValueError("mode must be 'all' or 'any'")
+        if any(
+            not isinstance(state, str)
+            or state not in {"proposed", "confirmed", "rejected", "disputed", "superseded"}
+            for state in states
+        ):
+            raise ValueError("states contains an unsupported facet assignment state")
+        if type(include_descendants) is not bool:
+            raise ValueError("include_descendants must be a boolean")
+        if include_descendants and not (required_facets or exclude):
+            raise ValueError("include_descendants requires at least one facet filter")
+        if type(limit) is not int or not 1 <= limit <= 500:
+            raise ValueError("limit must be an integer between 1 and 500")
+
+        candidate_v2 = catalogue.get("format") == "sfra.memory.catalogue.v2"
+        digests = self._catalogue_family_digests(
+            head,
+            catalogue,
+            "computation_artifacts",
+            maximum=_MAX_COMPUTATION_ARTIFACTS,
+        )
+
+        has_facet_filter = bool(required_facets or exclude)
+
+        def matches_base_filters(
+            record: Mapping[str, Any],
+            node_refs: list[Mapping[str, Any]],
+            interaction_refs: list[str],
+        ) -> bool:
+            source = record["source_binding"]
+            producer = record["producer"]
+            if artifact_kind is not None and record["artifact_kind"] != artifact_kind:
+                return False
+            if source_commit_sha is not None and source.get("commit_sha") != source_commit_sha:
+                return False
+            if source_repository is not None and source.get("repository") != source_repository:
+                return False
+            if source_branch is not None and source.get("branch") != source_branch:
+                return False
+            if source_scope is not None and source.get("scope") != source_scope:
+                return False
+            if snapshot_id is not None and source.get("snapshot_id") != snapshot_id:
+                return False
+            if producer_component is not None and producer.get("component") != producer_component:
+                return False
+            if producer_version is not None and producer.get("version") != producer_version:
+                return False
+            if node_id is not None and not any(item.get("node_id") == node_id for item in node_refs):
+                return False
+            if node_content_hash is not None and not any(
+                item.get("content_hash") == node_content_hash for item in node_refs
+            ):
+                return False
+            if node_role is not None and not any(item.get("role") == node_role for item in node_refs):
+                return False
+            if interaction_ref is not None and interaction_ref not in interaction_refs:
+                return False
+            return True
+
+        artifacts_by_id: dict[str, dict[str, Any]] = {}
+        ordered: list[dict[str, Any]] = []
+        candidates: list[dict[str, Any]] = []
+        newest_heap: list[tuple[tuple[bool, datetime], str, dict[str, Any]]] = []
+        for digest in reversed(digests):
+            record = (
+                self._load_v2_catalogue_object(head, digest, label="v2 computation artifact")
+                if candidate_v2 else self._load_object(head, digest)
+            )
+            if candidate_v2 and (
+                type(record.get("schema_version")) is not int
+                or record.get("schema_version") != 1
+            ):
+                raise MemoryReadError("v2 computation artifact has an unsupported schema version")
+            if record.get("format") != "sfra.computation-artifact.v1":
+                raise MemoryReadError("artifact catalogue points to a different record type")
+            artifact_id = record.get("artifact_id")
+            if not isinstance(artifact_id, str) or not _SHA256_RE.fullmatch(artifact_id):
+                raise MemoryReadError("computation artifact logical identity is invalid")
+            if logical_record_id(record, "artifact_id") != artifact_id:
+                raise MemoryReadError("computation artifact logical identity does not match its content")
+            if has_facet_filter and artifact_id in artifacts_by_id:
+                raise MemoryReadError("multiple computation artifacts share one logical identity")
+
+            kind = record.get("artifact_kind")
+            source = record.get("source_binding")
+            producer = record.get("producer")
+            if (
+                not isinstance(kind, str)
+                or kind not in _ARTIFACT_KINDS
+                or not isinstance(source, Mapping)
+                or not isinstance(producer, Mapping)
+            ):
+                raise MemoryReadError("computation artifact metadata is malformed")
+
+            node_refs = record.get("node_refs", [])
+            if not isinstance(node_refs, list) or len(node_refs) > 10000:
+                raise MemoryReadError("computation artifact node_refs are invalid or oversized")
+            for item in node_refs:
+                if (
+                    not isinstance(item, Mapping)
+                    or not isinstance(item.get("node_id"), str)
+                    or not item.get("node_id")
+                    or not isinstance(item.get("content_hash"), str)
+                    or not _SHA256_RE.fullmatch(item["content_hash"])
+                    or (
+                        item.get("role") is not None
+                        and (not isinstance(item.get("role"), str) or not item.get("role"))
+                    )
+                ):
+                    raise MemoryReadError("computation artifact node_refs are malformed")
+
+            interaction_refs = record.get("interaction_refs", [])
+            if (
+                not isinstance(interaction_refs, list)
+                or len(interaction_refs) > 10000
+                or any(not isinstance(item, str) or not _SHA256_RE.fullmatch(item) for item in interaction_refs)
+            ):
+                raise MemoryReadError("computation artifact interaction_refs are malformed")
+
+            artifact = {"object_sha256": digest, "record": record}
+            if not has_facet_filter:
+                if matches_base_filters(record, node_refs, interaction_refs):
+                    heap_item = (_candidate_created_at(record), digest, artifact)
+                    if len(newest_heap) < limit:
+                        heapq.heappush(newest_heap, heap_item)
+                    elif heap_item[:2] > newest_heap[0][:2]:
+                        heapq.heapreplace(newest_heap, heap_item)
+                continue
+            artifacts_by_id[artifact_id] = artifact
+            ordered.append(artifact)
+
+        if not has_facet_filter:
+            newest_heap.sort(key=lambda item: (item[0], item[1]), reverse=True)
+            return [item[2] for item in newest_heap]
+
+        assignments_by_artifact: dict[str, list[dict[str, Any]]] = {}
+        taxonomy = None
+        if has_facet_filter:
+            taxonomy = _taxonomy if _taxonomy is not None else self._load_current_taxonomy(head, catalogue)
+            if candidate_v2_assignment_items is not None:
+                if not candidate_v2:
+                    raise MemoryReadError("candidate-v2 assignment context was supplied for a v1 snapshot")
+                assignment_digests = [digest for digest, _assignment in candidate_v2_assignment_items]
+                candidate_v2_assignments = dict(candidate_v2_assignment_items)
+            else:
+                assignment_digests = self._catalogue_family_digests(
+                    head,
+                    catalogue,
+                    "facet_assignments",
+                    maximum=_MAX_FACET_ASSIGNMENTS,
+                )
+                candidate_v2_assignments = (
+                    dict(self._candidate_v2_facet_assignments(
+                        head,
+                        catalogue,
+                        taxonomy,
+                        digests=assignment_digests,
+                    ))
+                    if candidate_v2 else {}
+                )
+            prior_assignments: list[Mapping[str, Any]] = []
+            for assignment_digest in assignment_digests:
+                if candidate_v2:
+                    assignment = candidate_v2_assignments[assignment_digest]
+                else:
+                    assignment = self._load_facet_assignment(
+                        head,
+                        assignment_digest,
+                        taxonomy,
+                        existing_assignments=prior_assignments,
+                    )
+                prior_assignments.append(assignment)
+                target = assignment.get("target")
+                if not isinstance(target, Mapping):
+                    raise MemoryReadError("facet assignment target is malformed")
+                if target.get("target_type") != "artifact":
+                    continue
+                target_id = target.get("target_id")
+                if not isinstance(target_id, str) or target_id not in artifacts_by_id:
+                    raise MemoryReadError("artifact facet assignment points to a missing artifact")
+                if not self._assignment_targets_record(assignment, artifacts_by_id[target_id]["record"]):
+                    raise MemoryReadError("artifact facet assignment target does not match its artifact")
+                assignments_by_artifact.setdefault(target_id, []).append(assignment)
+
+        for artifact in ordered:
+            record = artifact["record"]
+            if not matches_base_filters(
+                record,
+                record.get("node_refs", []),
+                record.get("interaction_refs", []),
+            ):
+                continue
+            candidates.append({
+                **artifact,
+                "facet_assignments": assignments_by_artifact.get(record["artifact_id"], []),
+            })
+
+        if has_facet_filter:
+            try:
+                candidates = list(filter_candidates_by_facets(
+                    candidates,
+                    required_facets,
+                    mode=mode,
+                    exclude=exclude,
+                    states=states,
+                    taxonomy=taxonomy,
+                    include_descendants=include_descendants,
+                ))
+            except (FacetValidationError, ValueError):
+                raise MemoryReadError("computation artifact facet query is invalid") from None
+
+        return _sort_candidates_newest(candidates)[:limit]
+    def query_memory_records(
+        self,
+        required_facets: tuple[Mapping[str, Any], ...] | list[Mapping[str, Any]] = (),
+        *,
+        mode: str = "all",
+        exclude: tuple[Mapping[str, Any], ...] | list[Mapping[str, Any]] = (),
+        states: tuple[str, ...] = ("confirmed",),
+        families: tuple[str, ...] | list[str] = ("knowledge", "interactions", "artifacts"),
+        include_descendants: bool = False,
+        limit: int = 100,
+        commit_sha: str | None = None,
+    ) -> dict[str, Any]:
+        """Search knowledge, interactions and computation artifacts in one pinned facet view.
+
+        Each family contributes at most the requested global limit of newest
+        candidates. The merged top-limit result is therefore complete for the
+        requested window. Artifact counts become a lower bound if that family
+        fills its candidate window; this is reported rather than silently
+        claiming an exact total.
+        """
+        if type(limit) is not int or not 1 <= limit <= 500:
+            raise ValueError("limit must be between 1 and 500")
+        if isinstance(families, (str, bytes)) or not isinstance(families, Sequence):
+            raise ValueError("families must be a sequence")
+        allowed_families = {"knowledge", "interactions", "artifacts"}
+        if (
+            not families
+            or any(not isinstance(item, str) or item not in allowed_families for item in families)
+            or len(set(families)) != len(families)
+        ):
+            raise ValueError("families must be a non-empty unique subset of knowledge, interactions and artifacts")
+        if not (required_facets or exclude):
+            raise ValueError("combined memory search requires at least one facet filter")
+        if mode not in {"all", "any"}:
+            raise ValueError("mode must be 'all' or 'any'")
+        if include_descendants and not (required_facets or exclude):
+            raise ValueError("include_descendants requires at least one facet filter")
+        head, catalogue = self._snapshot(commit_sha, allow_v2=True)
+        taxonomy = self._load_current_taxonomy(head, catalogue)
+        candidate_v2_assignment_items: Sequence[tuple[str, dict[str, Any]]] | None = None
+        if catalogue.get("format") == "sfra.memory.catalogue.v2":
+            assignment_digests = self._catalogue_family_digests(
+                head,
+                catalogue,
+                "facet_assignments",
+                maximum=_MAX_FACET_ASSIGNMENTS,
+            )
+            candidate_v2_assignment_items = self._candidate_v2_facet_assignments(
+                head,
+                catalogue,
+                taxonomy,
+                digests=assignment_digests,
+            )
+
+        grouped: dict[str, list[dict[str, Any]]] = {
+            "knowledge": [],
+            "interactions": [],
+            "artifacts": [],
+        }
+        exact_total = 0
+        exact_total_known = True
+        family_total_counts: dict[str, int | None] = {}
+
+        if "knowledge" in families:
+            result = self._query_knowledge_records_from_snapshot(
+                head,
+                catalogue,
+                required_facets,
+                mode=mode,
+                exclude=exclude,
+                states=states,
+                include_descendants=include_descendants,
+                limit=limit,
+                candidate_v2_assignment_items=candidate_v2_assignment_items,
+                _taxonomy=taxonomy,
+            )
+            grouped["knowledge"] = [
+                {"family": "knowledge", **item}
+                for item in result["results"]
+            ]
+            family_total_counts["knowledge"] = result["total_matches"]
+            exact_total += result["total_matches"]
+
+        if "interactions" in families:
+            result = self._query_interactions_from_snapshot(
+                head,
+                catalogue,
+                required_facets,
+                mode=mode,
+                exclude=exclude,
+                states=states,
+                include_descendants=include_descendants,
+                limit=limit,
+                candidate_v2_assignment_items=candidate_v2_assignment_items,
+                _taxonomy=taxonomy,
+            )
+            grouped["interactions"] = [
+                {"family": "interactions", **item}
+                for item in result["results"]
+            ]
+            family_total_counts["interactions"] = result["total_matches"]
+            exact_total += result["total_matches"]
+
+        if "artifacts" in families:
+            artifact_results = self._query_artifacts_from_snapshot(
+                head,
+                catalogue,
+                required_facets=required_facets,
+                mode=mode,
+                exclude=exclude,
+                states=states,
+                include_descendants=include_descendants,
+                limit=limit,
+                candidate_v2_assignment_items=candidate_v2_assignment_items,
+                _taxonomy=taxonomy,
+            )
+            grouped["artifacts"] = [
+                {"family": "artifacts", **item}
+                for item in artifact_results
+            ]
+            if len(artifact_results) >= limit:
+                exact_total_known = False
+                family_total_counts["artifacts"] = None
+            else:
+                family_total_counts["artifacts"] = len(artifact_results)
+                exact_total += len(artifact_results)
+
+        merged = [
+            item
+            for family in families
+            for item in grouped[family]
+        ]
+        merged.sort(
+            key=lambda item: (
+                _candidate_created_at(item["record"]),
+                item.get("object_sha256", ""),
+                item["family"],
+            ),
+            reverse=True,
+        )
+        selected = merged[:limit]
+        lower_bound = sum(
+            len(grouped[family])
+            for family in families
+        )
+        # Family results are each bounded by the global limit; a full window
+        # means additional matches may exist even when the merged list is short.
+        candidate_window_full = any(
+            (
+                family == "artifacts" and len(grouped[family]) >= limit
+            ) or (
+                family in {"knowledge", "interactions"}
+                and family_total_counts.get(family, 0) > len(grouped[family])
+            )
+            for family in families
+        )
+        return {
+            "format": "sfra.memory.query-result.v1",
+            "memory_branch": MEMORY_BRANCH,
+            "memory_commit_sha": head,
+            "taxonomy_id": taxonomy["taxonomy_id"],
+            "taxonomy_version": taxonomy["version"],
+            "match_mode": mode,
+            "assignment_states": list(states),
+            "families": list(families),
+            "family_match_counts": family_total_counts,
+            "match_count": len(selected),
+            "total_matches": exact_total if exact_total_known else None,
+            "total_matches_lower_bound": (
+                exact_total + (len(grouped["artifacts"]) if not family_total_counts.get("artifacts") else 0)
+                if not exact_total_known else None
+            ),
+            "candidate_window_full": candidate_window_full,
+            "results": selected,
+        }
+
+
+    def load_artifact_payload(
+        self,
+        artifact_sha256: str,
+        *,
+        commit_sha: str | None = None,
+    ) -> bytes:
+        """Read and verify every chunk of one exact computation artifact."""
+        head, catalogue = self._snapshot(commit_sha, allow_v2=True)
+        candidate_v2 = catalogue.get("format") == "sfra.memory.catalogue.v2"
+        artifact = (
+            self._load_v2_catalogue_object(
+                head,
+                artifact_sha256,
+                label="v2 computation artifact",
+            )
+            if candidate_v2 else self._load_object(head, artifact_sha256)
+        )
+        if candidate_v2 and (
+            type(artifact.get("schema_version")) is not int
+            or artifact.get("schema_version") != 1
+            or not isinstance(artifact.get("artifact_id"), str)
+            or not _SHA256_RE.fullmatch(artifact["artifact_id"])
+            or artifact["artifact_id"] != logical_record_id(artifact, "artifact_id")
+        ):
+            raise MemoryReadError("v2 computation artifact schema or logical identity is invalid")
+        if candidate_v2 and artifact.get("format") != "sfra.computation-artifact.v1":
+            raise MemoryReadError("v2 artifact payload reference points to another record type")
+        payload = artifact.get("payload")
+        if not isinstance(payload, Mapping):
+            raise MemoryReadError("artifact payload manifest is invalid")
+        return self._read_payload_manifest_bytes(
+            head,
+            payload,
+            namespace="artifacts",
+        )
