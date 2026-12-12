@@ -757,6 +757,64 @@ def test_v3_store_rejects_malformed_chunked_interaction_stream_before_commit(tra
     assert len(port.snapshots[original_head]) > 0
 
 
+def test_v3_store_rejects_deeply_nested_chunked_interaction_before_commit() -> None:
+    record = sample_interaction(content="")
+    depth = 10_000
+    transcript_bytes = (
+        b'[{"entry_type":"message","nested":'
+        + (b'{"x":' * depth)
+        + b"0"
+        + (b"}" * depth)
+        + b"}]"
+    )
+    split_at = len(transcript_bytes) // 2
+    chunks = (transcript_bytes[:split_at], transcript_bytes[split_at:])
+    parts = []
+    additional = {}
+    for chunk in chunks:
+        digest = content_digest(chunk)
+        part_path = payload_chunk_path("interactions", digest, SHA256_PREFIX_2_V1)
+        parts.append(
+            PayloadChunkManifestPart(
+                path=part_path,
+                sha256=digest,
+                byte_size=len(chunk),
+                path_scheme=SHA256_PREFIX_2_V1,
+            )
+        )
+        additional[part_path] = chunk
+
+    record["entries"] = []
+    record["transcript_payload"] = build_payload_chunk_manifest_v2(
+        namespace="interactions",
+        media_type="application/vnd.sfra.interaction-entries+json",
+        sha256=content_digest(transcript_bytes),
+        byte_size=len(transcript_bytes),
+        parts=parts,
+        expected_media_type="application/vnd.sfra.interaction-entries+json",
+    )
+
+    port = _candidate_port()
+    original_head = port.head
+    with pytest.raises(
+        MemoryStoreError,
+        match="chunked interaction transcript is not canonical JSON entries",
+    ):
+        MemoryStore(port).append_record_v3(
+            **_append_args(
+                "store-v3-deeply-nested-interaction",
+                record,
+                additional,
+            )
+        )
+
+    # A deeply nested but well-formed JSON object must fail closed through the
+    # Store contract, without leaking RecursionError or publishing partial blobs.
+    assert port.head == original_head
+    assert port.commits == 0
+    assert len(port.snapshots) == 1
+
+
 def test_v3_store_classifies_chunked_decision_transcript_as_decision_event():
     port = _candidate_port()
     record, chunks = _chunked_interaction(decision=True)
