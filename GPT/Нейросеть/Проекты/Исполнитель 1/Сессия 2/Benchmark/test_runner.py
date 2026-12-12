@@ -370,8 +370,8 @@ def _corpus_node_map(corpus):
 
 def test_gq_007_and_gq_008_token_baselines_include_allowed_additional_documents():
     corpus, _ = runner.validate_corpus(
-        runner.CORPUS_DIR / "corpus.v1.json",
-        runner.CORPUS_DIR / "gold-case.schema.json",
+        runner.CORPUS_FILE,
+        runner.CORPUS_SCHEMA_FILE,
     )
     node_map = _corpus_node_map(corpus)
     cases = {case["id"]: case for case in corpus["cases"]}
@@ -507,8 +507,8 @@ def test_gq015_e1_derived_runtime_reaches_b1_dependency_resolver(tmp_path):
     from sfra_search.runtime import search_structural_database
 
     corpus, _ = runner.validate_corpus(
-        runner.CORPUS_DIR / "corpus.v1.json",
-        runner.CORPUS_DIR / "gold-case.schema.json",
+        runner.CORPUS_FILE,
+        runner.CORPUS_SCHEMA_FILE,
     )
     case = next(item for item in corpus["cases"] if item["id"] == "gq-015-unresolved-dependency")
     fixture = runner._create_disposable_repositories(corpus, tmp_path)
