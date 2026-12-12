@@ -3,6 +3,7 @@ from __future__ import annotations
 import pytest
 
 from sfra_memory.canonical import canonical_json_bytes, content_digest, logical_record_id
+from sfra_memory import reader as reader_module
 from sfra_memory.reader import MemoryReadError, MemoryReader
 
 
@@ -195,10 +196,10 @@ def test_query_memory_merges_three_families_on_one_pinned_commit(monkeypatch):
     reader = MemoryReader(InteractionFacetPort())
     calls = []
 
-    def fake_knowledge(required_facets=(), **kwargs):
-        calls.append(("knowledge", kwargs["commit_sha"]))
+    def fake_knowledge(head, catalogue, required_facets=(), **kwargs):
+        calls.append(("knowledge", head))
         return {
-            "memory_commit_sha": kwargs["commit_sha"],
+            "memory_commit_sha": head,
             "taxonomy_id": "interaction-query",
             "taxonomy_version": 1,
             "results": [
@@ -208,12 +209,12 @@ def test_query_memory_merges_three_families_on_one_pinned_commit(monkeypatch):
             "total_matches": 2,
         }
 
-    def fake_artifacts(**kwargs):
-        calls.append(("artifacts", kwargs["commit_sha"]))
+    def fake_artifacts(head, catalogue, **kwargs):
+        calls.append(("artifacts", head))
         return [_artifact_item("2026-12-09T12:00:03Z", "c")]
 
-    monkeypatch.setattr(reader, "query_knowledge_records", fake_knowledge)
-    monkeypatch.setattr(reader, "query_artifacts", fake_artifacts)
+    monkeypatch.setattr(reader, "_query_knowledge_records_from_snapshot", fake_knowledge)
+    monkeypatch.setattr(reader, "_query_artifacts_from_snapshot", fake_artifacts)
 
     result = reader.query_memory_records(
         [INTERACTION_FACET],
@@ -242,20 +243,20 @@ def test_query_memory_merges_three_families_on_one_pinned_commit(monkeypatch):
 def test_query_memory_reports_a_lower_bound_when_artifact_window_is_full(monkeypatch):
     reader = MemoryReader(InteractionFacetPort())
 
-    def fake_knowledge(required_facets=(), **kwargs):
+    def fake_knowledge(head, catalogue, required_facets=(), **kwargs):
         return {
-            "memory_commit_sha": kwargs["commit_sha"],
+            "memory_commit_sha": head,
             "taxonomy_id": "interaction-query",
             "taxonomy_version": 1,
             "results": [_knowledge_item("2026-12-09T12:00:01Z", "a")],
             "total_matches": 2,
         }
 
-    def fake_artifacts(**kwargs):
+    def fake_artifacts(head, catalogue, **kwargs):
         return [_artifact_item(f"2026-12-09T12:00:{i:02d}Z", "c") for i in range(1, 2)]
 
-    monkeypatch.setattr(reader, "query_knowledge_records", fake_knowledge)
-    monkeypatch.setattr(reader, "query_artifacts", fake_artifacts)
+    monkeypatch.setattr(reader, "_query_knowledge_records_from_snapshot", fake_knowledge)
+    monkeypatch.setattr(reader, "_query_artifacts_from_snapshot", fake_artifacts)
 
     result = reader.query_memory_records(
         [INTERACTION_FACET],
@@ -276,3 +277,184 @@ def test_query_memory_rejects_duplicate_or_empty_families():
         reader.query_memory_records([INTERACTION_FACET], families=())
     with pytest.raises(ValueError, match="families"):
         reader.query_memory_records([INTERACTION_FACET], families=("knowledge", "knowledge"))
+
+def _interaction_item(created_at, marker):
+    return {
+        "object_sha256": "sha256:" + marker * 64,
+        "record": {
+            "interaction_id": "sha256:" + marker * 64,
+            "created_at": created_at,
+            "session_id": "session-" + marker,
+            "sequence": 1,
+            "state": "open",
+        },
+        "facet_assignments": [],
+    }
+
+
+def test_family_queries_select_newest_created_records_before_applying_limit(monkeypatch):
+    reader = MemoryReader(InteractionFacetPort())
+    taxonomy = _taxonomy()
+    knowledge_items = [
+        _knowledge_item("2026-12-09T10:00:00+09:00", "a"),
+        _knowledge_item("2026-12-09T02:00:00Z", "b"),
+        _knowledge_item("2026-12-09T01:30:00Z", "c"),
+    ]
+    interaction_items = [
+        _interaction_item("2026-12-09T10:00:00+09:00", "d"),
+        _interaction_item("2026-12-09T02:00:00Z", "e"),
+        _interaction_item("2026-12-09T01:30:00Z", "f"),
+    ]
+
+    monkeypatch.setattr(reader, "_load_current_taxonomy", lambda head, catalogue: taxonomy)
+    monkeypatch.setattr(
+        reader,
+        "_list_knowledge_records_from_snapshot",
+        lambda head, catalogue, **kwargs: knowledge_items,
+    )
+    monkeypatch.setattr(
+        reader,
+        "_list_interactions_from_snapshot",
+        lambda head, catalogue, **kwargs: interaction_items,
+    )
+    monkeypatch.setattr(
+        reader_module,
+        "filter_candidates_by_facets",
+        lambda candidates, *args, **kwargs: list(candidates),
+    )
+
+    knowledge = reader.query_knowledge_records(limit=2)
+    interactions = reader.query_interactions(limit=2)
+
+    assert [item["object_sha256"][-1] for item in knowledge["results"]] == ["b", "c"]
+    assert [item["object_sha256"][-1] for item in interactions["results"]] == ["e", "f"]
+
+
+def test_artifact_query_scans_bounded_family_before_selecting_newest_window(monkeypatch):
+    reader = MemoryReader(InteractionFacetPort())
+    artifacts = []
+    artifacts_by_digest = {}
+    for marker, created_at in (
+        ("a", "2026-12-09T10:00:00+09:00"),
+        ("b", "2026-12-09T01:30:00Z"),
+        ("c", "2026-12-09T02:00:00Z"),
+        ("d", None),
+    ):
+        record = {
+            "format": "sfra.computation-artifact.v1",
+            "artifact_kind": "b1_context_pack",
+            "source_binding": {
+                "repository": "yeatu/obsidianGP",
+                "branch": "main",
+                "scope": "synthetic",
+                "commit_sha": "a" * 40,
+            },
+            "producer": {"component": "synthetic-test", "version": "1"},
+            "node_refs": [],
+            "interaction_refs": [],
+        }
+        if created_at is not None:
+            record["created_at"] = created_at
+        record["artifact_id"] = logical_record_id(record, "artifact_id")
+        digest = content_digest(canonical_json_bytes(record))
+        artifacts.append(digest)
+        artifacts_by_digest[digest] = record
+
+    # Deliberately make catalogue append order differ from creation-time order.
+    reader._snapshot = lambda commit_sha=None, **kwargs: (
+        HEAD,
+        {
+            "format": "sfra.memory.catalogue.v1",
+            "schema_version": 1,
+            "computation_artifacts": [artifacts[0], artifacts[1], artifacts[2], artifacts[3]],
+            "facet_assignments": [],
+        },
+    )
+    reader._load_object = lambda head, digest: artifacts_by_digest[digest]
+    monkeypatch.setattr(reader, "_load_current_taxonomy", lambda head, catalogue: _taxonomy())
+    monkeypatch.setattr(
+        reader_module,
+        "filter_candidates_by_facets",
+        lambda candidates, *args, **kwargs: list(candidates),
+    )
+
+    # The no-filter path retains only the newest limit in an O(limit) heap.
+    no_filter_result = reader.query_artifacts(limit=2)
+    no_filter_full_result = reader.query_artifacts(limit=4)
+
+    # Facet filtering must apply the same newest-first ordering after filtering.
+    result = reader.query_artifacts(required_facets=[INTERACTION_FACET], limit=2)
+    full_result = reader.query_artifacts(required_facets=[INTERACTION_FACET], limit=4)
+
+    expected = [artifacts[2], artifacts[1], artifacts[0], artifacts[3]]
+    assert [item["object_sha256"] for item in no_filter_result] == expected[:2]
+    assert [item["object_sha256"] for item in no_filter_full_result] == expected
+    assert [item["object_sha256"] for item in result] == expected[:2]
+    assert [item["object_sha256"] for item in full_result] == expected
+
+def test_query_memory_sorts_legacy_candidates_without_string_timestamps_last(monkeypatch):
+    reader = MemoryReader(InteractionFacetPort())
+    legacy = _knowledge_item("2026-12-09T12:00:00Z", "a")
+    legacy["record"]["created_at"] = None
+    dated = _knowledge_item("2026-12-09T12:00:02Z", "b")
+
+    def fake_knowledge(head, catalogue, required_facets=(), **kwargs):
+        return {
+            "memory_commit_sha": head,
+            "taxonomy_id": "interaction-query",
+            "taxonomy_version": 1,
+            "results": [legacy, dated],
+            "total_matches": 2,
+        }
+
+    def fake_artifacts(head, catalogue, **kwargs):
+        return [_artifact_item("2026-12-09T10:00:00+09:00", "c")]
+
+    monkeypatch.setattr(reader, "_query_knowledge_records_from_snapshot", fake_knowledge)
+    monkeypatch.setattr(reader, "_query_artifacts_from_snapshot", fake_artifacts)
+
+    result = reader.query_memory_records(
+        [INTERACTION_FACET],
+        families=("knowledge", "artifacts"),
+        limit=3,
+        commit_sha=HEAD,
+    )
+
+    assert [item["object_sha256"] for item in result["results"]] == [
+        "sha256:" + "b" * 64,
+        "sha256:" + "c" * 64,
+        "sha256:" + "a" * 64,
+    ]
+
+def test_newest_candidate_sort_compares_timezone_offsets_as_absolute_time():
+    earlier_utc = _knowledge_item("2026-12-09T12:00:00+02:00", "a")
+    later_utc = _knowledge_item("2026-12-09T09:30:00-01:00", "b")
+
+    # Lexicographic string order puts the +02:00 timestamp first, although it
+    # represents 10:00 UTC and is 30 minutes earlier than the -01:00 timestamp.
+    selected = reader_module._sort_candidates_newest([earlier_utc, later_utc])
+
+    assert [item["object_sha256"][-1] for item in selected] == ["b", "a"]
+
+@pytest.mark.parametrize(
+    "created_at",
+    ["not-an-iso-timestamp", "2026-12-09T12:00:00"],
+)
+def test_newest_candidate_sort_rejects_invalid_or_timezone_naive_timestamps(created_at: str) -> None:
+    malformed = _knowledge_item(created_at, "a")
+
+    with pytest.raises(MemoryReadError, match="created_at"):
+        reader_module._sort_candidates_newest([malformed])
+
+@pytest.mark.parametrize(
+    "created_at",
+    [
+        "0001-01-01T00:00:00+14:00",
+        "9999-12-31T23:59:59-14:00",
+    ],
+)
+def test_newest_candidate_sort_normalizes_utc_range_overflow(created_at: str) -> None:
+    unrepresentable = _knowledge_item(created_at, "a")
+
+    with pytest.raises(MemoryReadError, match="representable timezone-aware"):
+        reader_module._sort_candidates_newest([unrepresentable])
