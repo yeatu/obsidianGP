@@ -1013,17 +1013,27 @@ def test_exact_idempotent_replay_does_not_require_revalidating_immutable_schema(
         target_type="interaction",
     )
     first = store.append_record(**args)
-    del port.snapshots[port.head][SCHEMA]
+    original_schema = port.read_file(first.commit_sha, SCHEMA)
+    assert original_schema is not None
+    schema_less_commit = port.commit_files(
+        {},
+        expected_head=first.commit_sha,
+        message="synthetic descendant missing replay schema",
+        branch=BRANCH,
+        remove_paths=(SCHEMA,),
+    )
+    assert schema_less_commit != first.commit_sha
+    assert port.read_file(first.commit_sha, SCHEMA) == original_schema
+    assert port.read_file(schema_less_commit, SCHEMA) is None
 
     replay = store.append_record(**args)
 
     assert first.idempotent_replay is False
     assert replay.idempotent_replay is True
     assert replay.object_sha256 == first.object_sha256
-    assert len(port.snapshots) == 2
-
-
-
+    assert port.head == schema_less_commit
+    assert port.commits == 2
+    assert len(port.snapshots) == 3
 def make_v2_fake_port(port=None, *, sharded_catalogue_nodes=False):
     port = port or FakeGitDataPort()
     snapshot = port.snapshots[port.branch_head(BRANCH)]
