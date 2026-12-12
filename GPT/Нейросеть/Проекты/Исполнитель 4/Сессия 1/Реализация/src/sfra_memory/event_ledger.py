@@ -396,6 +396,7 @@ class EventLedgerIndexPair:
         root_bytes: bytes,
         *,
         tree_get_budget: Any | None = None,
+        request_budget: Any | None = None,
     ) -> "EventLedgerIndexPair":
         """Open all four roots at one immutable commit without scanning the trees."""
         if not isinstance(commit_sha, str) or not GIT_SHA_RE.fullmatch(commit_sha):
@@ -467,6 +468,7 @@ class EventLedgerIndexPair:
             node_path_sharded=True,
             read_path_streaming=True,
             tree_get_budget=tree_get_budget,
+            request_budget=request_budget,
         )
         event_ids = PersistentBPlusTree.from_persisted_root(
             "mapping",
@@ -1568,6 +1570,7 @@ def _open_event_ledger_audit_indexes(
     root_bytes: bytes,
     *,
     tree_get_budget: Any | None = None,
+    request_budget: Any | None = None,
 ):
     """Open event indexes plus the version-aware payload map at one exact commit."""
     from .github_gitdata import GitDataError
@@ -1588,6 +1591,7 @@ def _open_event_ledger_audit_indexes(
                 commit_sha,
                 root_bytes,
                 tree_get_budget=tree_get_budget,
+                request_budget=request_budget,
             )
             payload_index = EventLedgerPayloadChunkIndex(
                 port,
@@ -1602,6 +1606,7 @@ def _open_event_ledger_audit_indexes(
             commit_sha,
             root_bytes,
             tree_get_budget=tree_get_budget,
+                request_budget=request_budget,
         )
         root = _strict_json_object(root_bytes, "EventLedger v3 root descriptor")
         legacy_view = dict(root)
@@ -1617,6 +1622,7 @@ def _open_event_ledger_audit_indexes(
             commit_sha,
             canonical_json_bytes(legacy_view),
             tree_get_budget=tree_get_budget,
+                request_budget=request_budget,
         )
         # Keep the pair's internal B+ cursor bound to the canonical v2
         # compatibility-view descriptor passed to from_root_descriptor().
