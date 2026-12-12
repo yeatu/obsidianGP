@@ -2389,6 +2389,74 @@ def test_v3_store_bootstraps_empty_lineage_sidecar_once_for_legacy_ordinary_hist
     }
 
 
+@pytest.mark.parametrize(
+    ("metadata", "event_type", "target_type"),
+    [
+        ({"record_kind": "facet_assignment"}, "ordinary_event", "artifact"),
+        ({}, "facet_assignment_proposed", "artifact"),
+        ({}, "ordinary_event", "facet_assignment"),
+    ],
+)
+def test_v3_legacy_history_detector_recognizes_each_assignment_marker(
+    metadata, event_type, target_type
+) -> None:
+    store = MemoryStore(_candidate_port())
+    event = {
+        "format": "sfra.memory.event.v1",
+        "metadata": metadata,
+        "event_type": event_type,
+        "target": {"target_type": target_type, "target_id": "synthetic-target"},
+    }
+    raw = canonical_json_bytes(event)
+    digest = content_digest(raw)
+    store._read_exact_candidate_file = lambda _head, _path: raw
+
+    empty_tree = lambda: SimpleNamespace(nodes={}, refs={})
+    event_pair = SimpleNamespace(
+        event_count=1,
+        ordered=empty_tree(),
+        event_ids=empty_tree(),
+        event_digests=empty_tree(),
+        payload_chunks=empty_tree(),
+        page=lambda _start, _limit: [(1, digest)],
+    )
+
+    assert store._candidate_event_history_has_facet_assignments(
+        "a" * 40,
+        event_pair,
+    ) is True
+
+
+@pytest.mark.parametrize("metadata", [None, [], "not-an-object"])
+def test_v3_legacy_history_detector_rejects_malformed_event_metadata(metadata) -> None:
+    store = MemoryStore(_candidate_port())
+    event = {
+        "format": "sfra.memory.event.v1",
+        "metadata": metadata,
+        "event_type": "ordinary_event",
+        "target": {"target_type": "artifact", "target_id": "synthetic-target"},
+    }
+    raw = canonical_json_bytes(event)
+    digest = content_digest(raw)
+    store._read_exact_candidate_file = lambda _head, _path: raw
+
+    empty_tree = lambda: SimpleNamespace(nodes={}, refs={})
+    event_pair = SimpleNamespace(
+        event_count=1,
+        ordered=empty_tree(),
+        event_ids=empty_tree(),
+        event_digests=empty_tree(),
+        payload_chunks=empty_tree(),
+        page=lambda _start, _limit: [(1, digest)],
+    )
+
+    with pytest.raises(MemoryStoreError, match="historical event metadata is malformed"):
+        store._candidate_event_history_has_facet_assignments(
+            "a" * 40,
+            event_pair,
+        )
+
+
 def test_v3_store_refuses_missing_lineage_sidecar_after_assignment_history() -> None:
     port = _candidate_port()
     taxonomy_sha = _seed_v3_assignment_environment(port)
