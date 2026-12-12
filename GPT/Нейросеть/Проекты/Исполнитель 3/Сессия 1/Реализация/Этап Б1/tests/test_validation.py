@@ -68,3 +68,92 @@ def test_non_finite_signal_is_rejected():
     candidate = make_candidate("n1", "text", signals={"bm25": float("nan")})
     with pytest.raises(ContractValidationError, match="finite"):
         parse_search_batch(make_batch(candidate))
+
+
+def test_search_request_accepts_explicit_hard_source_filters():
+    from sfra_context_builder.validation import SUPPORTED_LITERAL_TASK_MARKERS
+
+    request = parse_search_request({
+        "query": "literal task scan",
+        "excluded_paths": ["Хогвартс/Устройство Хогвартса.md", "разобрать/Не использовать.md"],
+        "literal_line_markers": list(SUPPORTED_LITERAL_TASK_MARKERS),
+    })
+    assert request.excluded_paths == (
+        "Хогвартс/Устройство Хогвартса.md",
+        "разобрать/Не использовать.md",
+    )
+    assert request.literal_line_markers == SUPPORTED_LITERAL_TASK_MARKERS
+
+
+@pytest.mark.parametrize(
+    "path",
+    ["/absolute.md", "../outside.md", "a/../outside.md", "a//b.md", "a" + chr(92) + "b.md", "./relative.md"],
+)
+def test_search_request_rejects_noncanonical_excluded_paths(path):
+    with pytest.raises(ContractValidationError, match="canonical relative POSIX"):
+        parse_search_request({"query": "x", "excluded_paths": [path]})
+
+
+@pytest.mark.parametrize("marker", ["TODO", "- [ ]", "todo —", "## TODO:", "* [X] "])
+def test_search_request_rejects_markers_outside_literal_allowlist(marker):
+    with pytest.raises(ContractValidationError, match="unsupported or duplicate"):
+        parse_search_request({"query": "x", "literal_line_markers": [marker]})
+
+
+def test_literal_task_marker_matches_only_standalone_nonempty_task_lines():
+    from sfra_context_builder.validation import has_literal_task_marker
+    markers = ("- [ ] ", "TODO:", "FIXME:")
+    assert has_literal_task_marker("раздел\n- [ ] Исправить поиск", markers)
+    assert has_literal_task_marker("todo: проверить буквально", markers)
+    assert has_literal_task_marker("  FIXME: уточнить контракт", markers)
+    assert not has_literal_task_marker("нужно TODO: проверить поиск", markers)
+    assert not has_literal_task_marker("> - [ ] quoted task", markers)
+    fenced = chr(96) * 3 + "md\n- [ ] code example\n" + chr(96) * 3
+    assert not has_literal_task_marker(fenced, markers)
+    assert not has_literal_task_marker("- [ ] ", markers)
+
+@pytest.mark.parametrize(
+    "separator",
+    [chr(0x2028), chr(0x2029), chr(0x85), chr(0x0B), chr(0x0C)],
+)
+def test_literal_task_marker_does_not_treat_unicode_separators_as_markdown_line_ends(separator):
+    from sfra_context_builder.validation import has_literal_task_marker
+
+    markers = ("- [ ] ", "TODO:", "FIXME:")
+    raw_text = "ordinary paragraph" + separator + "- [ ] not a separate Markdown line"
+    assert not has_literal_task_marker(raw_text, markers)
+
+
+@pytest.mark.parametrize("line_ending", [chr(10), chr(13), chr(13) + chr(10)])
+def test_literal_task_marker_recognizes_markdown_line_endings(line_ending):
+    from sfra_context_builder.validation import has_literal_task_marker
+
+    assert has_literal_task_marker(
+        "ordinary paragraph" + line_ending + "- [ ] an actual task line",
+        ("- [ ] ",),
+    )
+
+def test_literal_task_marker_ignores_html_comments_and_raw_html_code_or_quote_blocks():
+    from sfra_context_builder.validation import has_literal_task_marker
+
+    markers = ("- [ ] ", "TODO:", "FIXME:")
+    commented = "<!--\n- [ ] commented task\nTODO: commented work\n-->"
+    html_pre = "<pre>\n- [ ] code example\nTODO: code example\n</pre>"
+    html_code = "<code>\n- [ ] code example\n</code>"
+    html_quote = "<blockquote>\n- [ ] quoted task\n</blockquote>"
+    html_pre_commented_close = "<pre>\n<!-- </pre> -->\n- [ ] code hidden after commented close\n</pre>"
+
+    assert not has_literal_task_marker(commented, markers)
+    assert not has_literal_task_marker(html_pre, markers)
+    assert not has_literal_task_marker(html_code, markers)
+    assert not has_literal_task_marker(html_quote, markers)
+    assert not has_literal_task_marker(html_pre_commented_close, markers)
+    assert has_literal_task_marker("<!-- note -->\n- [ ] real task", markers)
+    assert has_literal_task_marker("- [ ] real task <!-- note -->", markers)
+
+    # A fence-like example inside a comment must not open a Markdown fence
+    # that then hides a real task after the comment closes.
+    commented_fence = "<!--\n" + chr(96) * 3 + "markdown\n- [ ] comment example\n-->\n- [ ] real task"
+    assert has_literal_task_marker(commented_fence, markers)
+    assert not has_literal_task_marker("<!-- note --> - [ ] not a standalone line", markers)
+
