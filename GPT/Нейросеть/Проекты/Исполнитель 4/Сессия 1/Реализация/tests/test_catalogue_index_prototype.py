@@ -150,7 +150,7 @@ def test_persisted_point_lookup_does_not_allocate_aggregate_node_refs(
     before = len(constructed_refs)
     assert lazy.get(10_000) is None
     assert len(constructed_refs) - before == 0
-    assert port.calls
+    assert len(port.calls) == 1
     assert {commit for commit, _path in port.calls} == {commit_sha}
 
 
