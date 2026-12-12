@@ -17,6 +17,7 @@ from typing import Any, Callable, Mapping
 from .canonical import content_digest
 from .audit_contract import MAX_EVENT_LEDGER_V3_PAYLOAD_MAP_REFERENCES
 from .github_gitdata import (
+    GitHubGetRequestBudget,
     GitTreeRequestBudget,
     MAX_BLOB_BYTES,
     MAX_PAYLOAD_CHUNK_NAMESPACE_TREE_GETS,
@@ -67,12 +68,16 @@ def _iter_inventory_entries(
     prefix: str,
     *,
     tree_get_budget: GitTreeRequestBudget,
+    request_budget: GitHubGetRequestBudget | None = None,
 ):
     """Enumerate blob identities only through the budget-aware exact-commit API."""
+    iterator_kwargs = {"tree_get_budget": tree_get_budget}
+    if request_budget is not None:
+        iterator_kwargs["request_budget"] = request_budget
     for entry in port.iter_file_entries(
         commit_sha,
         prefix,
-        tree_get_budget=tree_get_budget,
+        **iterator_kwargs,
     ):
         entry_commit = getattr(entry, "commit_sha", None)
         path = getattr(entry, "path", None)
@@ -95,11 +100,16 @@ def _read_inventory_blob(
     *,
     maximum_bytes: int,
     label: str,
+    request_budget: GitHubGetRequestBudget | None = None,
 ) -> bytes:
     """Hydrate only a previously classified exact GitBlobEntry."""
     if declared_size is not None and declared_size > maximum_bytes:
         raise EventLedgerV3PayloadInventoryError(f"{label} blob entry exceeds its byte limit")
-    raw = port.read_blob_entry(entry)
+    raw = (
+        port.read_blob_entry(entry, request_budget=request_budget)
+        if request_budget is not None
+        else port.read_blob_entry(entry)
+    )
     if (
         not isinstance(raw, bytes)
         or not raw
@@ -215,6 +225,7 @@ def audit_event_ledger_v3_payload_locations(
     max_map_references: int = MAX_EVENT_LEDGER_V3_PAYLOAD_MAP_REFERENCES,
     max_tree_gets: int = MAX_V3_PAYLOAD_AUDIT_TREE_GETS,
     tree_get_budget: GitTreeRequestBudget | None = None,
+    request_budget: GitHubGetRequestBudget | None = None,
     namespace_tree_get_budgets: Mapping[str, GitTreeRequestBudget] | None = None,
     descriptor_tree_get_budget: GitTreeRequestBudget | None = None,
     phase_position: int = 0,
@@ -352,7 +363,10 @@ def audit_event_ledger_v3_payload_locations(
             "bounded v3 payload inventory requires read_file_streaming_with_budget()"
         )
     try:
-        payload_index.bind_tree_get_budget(tree_get_budget)
+        payload_index.bind_tree_get_budget(
+            tree_get_budget,
+            request_budget=request_budget,
+        )
     except Exception as exc:
         raise EventLedgerV3PayloadInventoryError(
             f"v3 B+ payload-map reads cannot use the shared Tree GET budget: {exc}"
@@ -468,6 +482,7 @@ def audit_event_ledger_v3_payload_locations(
                     commit_sha,
                     descriptor_prefix,
                     tree_get_budget=descriptor_tree_get_budget,
+                    request_budget=request_budget,
                 ):
                     descriptor_sha, shard_index = _parse_location_object_path(path)
                     if (
@@ -512,6 +527,7 @@ def audit_event_ledger_v3_payload_locations(
                         declared_size,
                         maximum_bytes=MAX_PAYLOAD_CHUNK_LOCATION_OBJECT_BYTES,
                         label="v3 payload location descriptor",
+                        request_budget=request_budget,
                     )
                     namespace, chunk_sha, path_scheme, chunk_path = _descriptor_identity_from_bytes(
                         raw,
@@ -551,6 +567,7 @@ def audit_event_ledger_v3_payload_locations(
                         commit_sha,
                         chunk_prefix,
                         tree_get_budget=namespace_tree_get_budgets[namespace],
+                        request_budget=request_budget,
                     ):
                         try:
                             chunk_sha, path_scheme, shard_index = parse_payload_chunk_inventory_path(
@@ -619,6 +636,7 @@ def audit_event_ledger_v3_payload_locations(
                             declared_size,
                             maximum_bytes=MAX_EVENT_PAYLOAD_CHUNK_BYTES,
                             label="v3 payload chunk",
+                            request_budget=request_budget,
                         )
                         if content_digest(raw) != chunk_sha:
                             raise EventLedgerV3PayloadInventoryError(
