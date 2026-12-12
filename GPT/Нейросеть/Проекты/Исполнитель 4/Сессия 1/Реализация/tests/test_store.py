@@ -2505,3 +2505,82 @@ def test_v2_store_validates_entity_and_relation_facet_targets_on_exact_knowledge
     assert entity_result.sequence == 4
     assert relation_result.sequence == 5
     assert port.head == relation_result.commit_sha
+
+
+def test_v2_writer_rejects_unreconciled_assignment_predecessor_shapes_before_commit() -> None:
+    port = make_v2_fake_port()
+    taxonomy_sha = seed_candidate_assignment_environment(port)
+    store = MemoryStore(port)
+
+    proposal = make_candidate_assignment()
+    proposal["taxonomy"]["taxonomy_sha256"] = taxonomy_sha
+    proposal["assignment_id"] = logical_record_id(proposal, "assignment_id")
+    first = store.append_record_v2(
+        proposal,
+        record_kind="facet_assignment",
+        event_id="v2-lineage-predecessor-root",
+        actor_type="assistant",
+        actor_id="model",
+        created_at=proposal["created_at"],
+        target_type="facet_assignment",
+    )
+    before_head = port.head
+    before_commits = port.commits
+    before_snapshots = len(port.snapshots)
+
+    proposed_child = dict(proposal)
+    proposed_child.update({
+        "state": "proposed",
+        "origin": "model",
+        "created_at": "2026-12-09T10:01:00Z",
+        "supersedes": proposal["assignment_id"],
+        "review": None,
+    })
+    proposed_child["assignment_id"] = logical_record_id(
+        proposed_child,
+        "assignment_id",
+    )
+    with pytest.raises(
+        MemorySchemaError,
+        match="candidate facet assignment failed",
+    ):
+        store.append_record_v2(
+            proposed_child,
+            record_kind="facet_assignment",
+            event_id="v2-proposed-assignment-with-predecessor",
+            actor_type="assistant",
+            actor_id="model",
+            created_at=proposed_child["created_at"],
+            target_type="facet_assignment",
+        )
+
+    superseded_child = dict(proposal)
+    superseded_child.update({
+        "state": "superseded",
+        "origin": "model",
+        "created_at": "2026-12-09T10:02:00Z",
+        "supersedes": proposal["assignment_id"],
+        "review": None,
+    })
+    superseded_child["assignment_id"] = logical_record_id(
+        superseded_child,
+        "assignment_id",
+    )
+    with pytest.raises(
+        MemorySchemaError,
+        match="candidate facet assignment failed",
+    ):
+        store.append_record_v2(
+            superseded_child,
+            record_kind="facet_assignment",
+            event_id="v2-superseded-assignment-with-predecessor",
+            actor_type="assistant",
+            actor_id="model",
+            created_at=superseded_child["created_at"],
+            target_type="facet_assignment",
+        )
+
+    assert port.head == before_head == first.commit_sha
+    assert port.commits == before_commits == 1
+    assert len(port.snapshots) == before_snapshots == 2
+
