@@ -378,3 +378,20 @@ This block supersedes earlier status lines above for the listed PRs. Exact-head 
 - **#954 typed assignment replay:** HEAD `8fb1ee59d54fbebe2ef3f499a11ea71659126a3b`. Foundation **918 passed in 123.54s** (#49005382066); Producer **2 passed** (#49005382008). Entity/Relation assignment replay revalidates the current exact Registry and rejects corrupt or absent typed targets with no extra commit/snapshot.
 
 All implementation candidates remain Draft/open/unmerged pending owner acceptance and dependency sequencing. The 65k Foundation on #938 and both Foundation checks on #959 remain pending at this checkpoint. The #957 exact green result does not transfer to #938's distinct SHA. No production writes, source/Vault reads, migration, taxonomy approval/activation, W1, deployment/permissions or Gateway work are included.
+
+
+
+## Final exact-head checkpoint — optimized Auditor, taxonomy replay and persisted lookup — 12 December 2026
+
+This is the newest authoritative status block; older pending entries above are historical.
+
+- **#938 canonical optimized 65k public replay:** exact HEAD `12e339182376e2d1b0f565bde7e15aa10177b64c`, parent #953 `b645f7f1eb73f6fa7870a85df516f2fa78a067c5`. Foundation **907 passed in 803.97s (13m23s)** (#49005848196); Synthetic Producer Integration **2 passed** (#49005848063). Both scale cases ran: 4,097 events/65 pages and 65,537 events/1,025 pages at page size 64, leaf/fanout 32/32. The fixture is synthetic and commit-pinned; no network GET or one-million-event full Auditor claim.
+- **#957 duplicate 65k child:** exact HEAD `06ac6037755e5a28f8327d2b745dae2a3fa8712b`, same #953 runtime parent. Foundation **907 passed in 537.61s (8m57s)** (#49005803876); Producer **2 passed** (#49005803873). It carries the same parameterized scale test. #938 remains the preferred history-preserving canonical child; #957 is duplicate coverage, not an additional scale capability.
+- **#959 persisted B+ point-lookup allocation test:** exact HEAD `d5456c7785053a9cb2e44b8e7d0e741cd25087f2`, base #953. Foundation **907 passed in 131.06s (2m11s)** (#49006961956); Producer **2 passed** (#49006961940). It clears persisted-tree node/ref caches, verifies one selected child NodeRef per level for a hit, and a root-only read/zero child refs for an out-of-range miss, with all reads on one pinned synthetic commit.
+- **#953 B+ runtime:** exact HEAD `b645f7f1eb73f6fa7870a85df516f2fa78a067c5`. Foundation **906 passed in 240.11s** (#49004925501); Producer **2 passed** (#49004925520). All persisted child descriptors remain validated without sibling NodeRef allocation.
+- **#952 taxonomy replay/capacity guard:** exact HEAD `2e52c73c4c46487aa93eb998db88be5dfb6aadd8`. Foundation **935 passed in 145.29s** (#49006438706); Producer **2 passed** (#49006438658). Explicit reserve/replay mode, same-count identity rejection and the physical 1,000-path boundary regression pass.
+- **#954 typed assignment replay validation:** exact HEAD `8fb1ee59d54fbebe2ef3f499a11ea71659126a3b`. Foundation **918 passed in 123.54s** (#49005382066); Producer **2 passed** (#49005382008). Entity/Relation assignment replay revalidates the exact current Registry and rejects corrupt or absent typed targets.
+- **#919 composite V3 Store/Reader snapshot:** exact HEAD `084a2308dc3141d99e40940539960ad8038d4c23`. Foundation **914 passed in 148.60s** (#49004014901); Producer **2 passed** (#49004014836).
+- **#884 docs-only status update:** current HEAD `06e329bbdcc80ef1c82b95f1ef0eacb3efd8742a`; Foundation **827 passed in 73.78s** (#49007145488); Producer **2 passed** (#49007145473). The change remains exactly two Markdown files.
+
+All implementation candidates remain Draft/open and unmerged, pending owner acceptance and dependency sequencing. No production writes, source/Vault reads, migration, taxonomy approval/activation, W1, deployment/permissions or Gateway work are included.
