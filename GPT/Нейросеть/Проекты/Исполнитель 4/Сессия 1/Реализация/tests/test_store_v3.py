@@ -1338,6 +1338,7 @@ def test_v3_writer_fast_forward_retry_preserves_both_chunked_payload_maps() -> N
                         for part in winning_record["transcript_payload"]["parts"]
                     ).decode("utf-8")
                 )
+                self.winning_payload_paths = set(winning_chunks)
             return super().commit_files(
                 updates,
                 expected_head=expected_head,
@@ -1402,12 +1403,22 @@ def test_v3_writer_fast_forward_retry_preserves_both_chunked_payload_maps() -> N
         original.commit_sha,
         page_size=1,
         scan_orphan_event_records=True,
+        scan_orphan_payload_chunks=True,
         scan_catalogue_objects=True,
     )
     assert audited.complete is True
     assert audited.event_count == audited.verified_event_count == 2
     assert audited.event_record_file_count == 2
     assert audited.orphan_event_record_count == 0
+    expected_payload_paths = set(losing_chunks) | port.winning_payload_paths
+    assert audited.payload_chunks_verified == len(expected_payload_paths)
+    assert audited.payload_chunk_file_count == len(expected_payload_paths)
+    assert audited.orphan_payload_chunk_file_count == 0
+    assert audited.audit_report is not None
+    payload_counters = audited.audit_report["phase_counters"]["orphan_payload_chunks"]
+    assert payload_counters["location_reference_count"] == len(expected_payload_paths)
+    assert payload_counters["location_descriptor_file_count"] == len(expected_payload_paths)
+    assert payload_counters["payload_chunk_file_count"] == len(expected_payload_paths)
     assert audited.catalogue_object_files_verified == 2
     assert dict(audited.catalogue_object_family_counts or ()) == {
         "knowledge_records": 0,
