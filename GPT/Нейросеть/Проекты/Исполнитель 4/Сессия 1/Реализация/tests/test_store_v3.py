@@ -1125,6 +1125,148 @@ def test_v3_store_high_level_interaction_and_artifact_helpers_round_trip_atomica
         "computation_artifacts": 1,
     }
 
+def test_v3_high_level_payload_apis_replay_identically_and_reject_conflicts_without_orphans() -> None:
+    from sfra_memory.reader import MemoryReader
+    from sfra_memory.store import IdempotencyConflict
+
+    port = _candidate_port()
+    store = MemoryStore(port)
+
+    artifact = {
+        "format": "sfra.computation-artifact.v1",
+        "schema_version": 1,
+        "artifact_kind": "b1_context_pack",
+        "created_at": "2026-12-12T12:00:00Z",
+        "source_binding": {
+            "repository": "yeatu/obsidianGP",
+            "branch": "main",
+            "commit_sha": "a" * 40,
+            "scope": "synthetic/",
+        },
+        "producer": {"component": "B1", "version": "1.0", "schema_version": 1},
+        "payload": {"media_type": "application/octet-stream"},
+    }
+    artifact_bytes = b"A" * 1_000_000
+    artifact_first = store.append_artifact_payload_v3(
+        artifact,
+        artifact_bytes,
+        event_id="store-v3-high-level-artifact-idempotency",
+        actor_type="system",
+        actor_id="synthetic-test",
+        created_at=artifact["created_at"],
+    )
+    artifact_replay = store.append_artifact_payload_v3(
+        artifact,
+        artifact_bytes,
+        event_id="store-v3-high-level-artifact-idempotency",
+        actor_type="system",
+        actor_id="synthetic-test",
+        created_at=artifact["created_at"],
+    )
+    assert artifact_first.idempotent_replay is False
+    assert artifact_replay.idempotent_replay is True
+    assert artifact_replay.commit_sha == artifact_first.commit_sha
+    assert artifact_replay.event_sha256 == artifact_first.event_sha256
+    assert artifact_replay.object_sha256 == artifact_first.object_sha256
+    assert port.commits == 1
+    assert len(port.snapshots) == 2
+
+    artifact_conflict_bytes = b"B" * 1_000_000
+    with pytest.raises(IdempotencyConflict):
+        store.append_artifact_payload_v3(
+            artifact,
+            artifact_conflict_bytes,
+            event_id="store-v3-high-level-artifact-idempotency",
+            actor_type="system",
+            actor_id="synthetic-test",
+            created_at=artifact["created_at"],
+        )
+    assert port.head == artifact_first.commit_sha
+    assert port.commits == 1
+    assert len(port.snapshots) == 2
+
+    interaction = sample_interaction(content="I" * 1_000_000)
+    interaction_event_id = "store-v3-high-level-interaction-idempotency"
+    interaction_first = store.append_interaction_record_v3(
+        interaction,
+        event_id=interaction_event_id,
+        actor_type="user",
+        actor_id="synthetic-test",
+        created_at=interaction["created_at"],
+    )
+    interaction_replay = store.append_interaction_record_v3(
+        interaction,
+        event_id=interaction_event_id,
+        actor_type="user",
+        actor_id="synthetic-test",
+        created_at=interaction["created_at"],
+    )
+    assert interaction_first.idempotent_replay is False
+    assert interaction_replay.idempotent_replay is True
+    assert interaction_replay.commit_sha == interaction_first.commit_sha
+    assert interaction_replay.event_sha256 == interaction_first.event_sha256
+    assert interaction_replay.object_sha256 == interaction_first.object_sha256
+    assert interaction_first.sequence == 2
+    assert port.commits == 2
+    assert len(port.snapshots) == 3
+
+    conflicting_interaction = sample_interaction(content="J" * 1_000_000)
+    with pytest.raises(IdempotencyConflict):
+        store.append_interaction_record_v3(
+            conflicting_interaction,
+            event_id=interaction_event_id,
+            actor_type="user",
+            actor_id="synthetic-test",
+            created_at=interaction["created_at"],
+        )
+    assert port.head == interaction_first.commit_sha
+    assert port.commits == 2
+    assert len(port.snapshots) == 3
+
+    final_snapshot = port.snapshots[interaction_first.commit_sha]
+    artifact_record = json.loads(final_snapshot[artifact_first.object_path])
+    interaction_record = json.loads(final_snapshot[interaction_first.object_path])
+    artifact_parts = artifact_record["payload"]["parts"]
+    interaction_parts = interaction_record["transcript_payload"]["parts"]
+
+    reader = MemoryReader(port)
+    assert reader.load_artifact_payload(
+        artifact_first.object_sha256,
+        commit_sha=interaction_first.commit_sha,
+    ) == artifact_bytes
+    assert reader.load_interaction_transcript(
+        interaction_first.object_sha256,
+        commit_sha=interaction_first.commit_sha,
+    ) == interaction["entries"]
+
+    from sfra_memory.event_ledger import audit_event_ledger_stream
+
+    audited = audit_event_ledger_stream(
+        port,
+        interaction_first.commit_sha,
+        page_size=1,
+        scan_orphan_event_records=True,
+        scan_orphan_payload_chunks=True,
+        scan_catalogue_objects=True,
+    )
+    expected_parts = len(artifact_parts) + len(interaction_parts)
+    assert audited.complete is True
+    assert audited.commit_sha == interaction_first.commit_sha
+    assert audited.event_count == audited.verified_event_count == 2
+    assert audited.event_record_file_count == 2
+    assert audited.orphan_event_record_count == 0
+    assert audited.payload_chunks_verified == expected_parts
+    assert audited.payload_chunk_file_count == expected_parts
+    assert audited.orphan_payload_chunk_file_count == 0
+    assert audited.catalogue_object_files_verified == 2
+    assert dict(audited.catalogue_object_family_counts or ()) == {
+        "knowledge_records": 0,
+        "interaction_records": 1,
+        "facet_assignments": 0,
+        "computation_artifacts": 1,
+    }
+
+
 @pytest.mark.parametrize(
     "total_bytes",
     [
