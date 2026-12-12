@@ -531,7 +531,20 @@ class MemoryStore:
                 event = self._json_object(raw, "candidate historical event")
                 if canonical_json_bytes(event) != raw:
                     raise MemoryStoreError("candidate historical event is not canonical")
-                if event.get("metadata", {}).get("record_kind") == "facet_assignment":
+                metadata = event.get("metadata")
+                target = event.get("target")
+                if not isinstance(metadata, Mapping):
+                    raise MemoryStoreError("candidate historical event metadata is malformed")
+                if not isinstance(target, Mapping):
+                    raise MemoryStoreError("candidate historical event target is malformed")
+                if (
+                    metadata.get("record_kind") == "facet_assignment"
+                    or event.get("event_type") in {
+                        "facet_assignment_proposed",
+                        "facet_assignment_reviewed",
+                    }
+                    or target.get("target_type") == "facet_assignment"
+                ):
                     found = True
             self._clear_event_pair_caches(event_pair)
             if found:
