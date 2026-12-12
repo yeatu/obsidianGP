@@ -1616,6 +1616,38 @@ def test_compact_interaction_projector_maps_deep_json_recursion_to_reader_error(
     assert observed == []
 
 
+def test_compact_interaction_projector_preserves_escape_state_across_chunk_boundary() -> None:
+    entry = {
+        "entry_id": "escaped-reader-entry",
+        "entry_type": "decision",
+        "content": "braces } ] [ and quote " + chr(34) + " then backslash " + chr(92),
+    }
+    encoded = canonical_json_bytes([entry])
+
+    # Split immediately after the backslash in a JSON backslash escape.
+    escaped_backslash = encoded.index(b"\\\\")
+    split_at = escaped_backslash + 1
+    assert encoded[split_at - 1 : split_at] == b"\\"
+    observed: list[dict] = []
+    projector = reader_module._JsonArrayObjectProjector(observed.append)
+    projector.feed(encoded[:split_at])
+    projector.feed(encoded[split_at:])
+    projector.finish()
+    assert observed == [entry]
+
+    # The quote escape is a distinct state transition: the backslash is the
+    # final byte of one chunk and the escaped quote is the first byte of next.
+    escaped_quote = encoded.index(bytes((92, 34)))
+    quote_split_at = escaped_quote + 1
+    assert encoded[quote_split_at - 1 : quote_split_at] == bytes((92,))
+    quote_observed: list[dict] = []
+    quote_projector = reader_module._JsonArrayObjectProjector(quote_observed.append)
+    quote_projector.feed(encoded[:quote_split_at])
+    quote_projector.feed(encoded[quote_split_at:])
+    quote_projector.finish()
+    assert quote_observed == [entry]
+
+
 def test_compact_interaction_projector_accepts_empty_and_incrementally_split_arrays() -> None:
     observed: list[dict] = []
     projector = reader_module._JsonArrayObjectProjector(observed.append)
@@ -2189,3 +2221,49 @@ def test_interaction_apis_reject_unsupported_states_before_snapshot(
             reader.list_interactions(states=invalid_states)
         else:
             reader.build_recent_context(states=invalid_states)
+
+
+@pytest.mark.parametrize(
+    ("argument_name", "invalid_value", "message"),
+    [
+        pytest.param("artifact_kind", "unsupported_kind", "artifact_kind is not a supported computation artifact kind", id="artifact-kind"),
+        pytest.param("source_commit_sha", "main", "source_commit_sha must be a lowercase 40-character Git SHA", id="source-commit-sha"),
+        pytest.param("snapshot_id", "sha256:" + "a" * 63, "snapshot_id must be sha256:<64 lowercase hex>", id="snapshot-id"),
+        pytest.param("node_content_hash", "sha256:" + "G" * 64, "node_content_hash must be sha256:<64 lowercase hex>", id="node-content-hash"),
+        pytest.param("interaction_ref", "sha256:invalid", "interaction_ref must be sha256:<64 lowercase hex>", id="interaction-ref"),
+        pytest.param("source_repository", "", "source_repository must be a non-empty trimmed string", id="source-repository"),
+        pytest.param("source_branch", " main ", "source_branch must be a non-empty trimmed string", id="source-branch"),
+        pytest.param("source_scope", 1, "source_scope must be a non-empty trimmed string", id="source-scope"),
+        pytest.param("producer_component", [], "producer_component must be a non-empty trimmed string", id="producer-component"),
+        pytest.param("producer_version", "v1 ", "producer_version must be a non-empty trimmed string", id="producer_version"),
+        pytest.param("node_id", "  ", "node_id must be a non-empty trimmed string", id="node-id"),
+        pytest.param("node_role", True, "node_role must be a non-empty trimmed string", id="node-role"),
+    ],
+)
+def test_query_artifacts_rejects_invalid_selectors_before_snapshot(
+    argument_name: str,
+    invalid_value: object,
+    message: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    reader = MemoryReader(_v2_port(count=1))
+
+    def unexpected_snapshot(*_args, **_kwargs):
+        pytest.fail("invalid artifact selectors must be rejected before snapshot reads")
+
+    monkeypatch.setattr(reader, "_snapshot", unexpected_snapshot)
+    with pytest.raises(ValueError, match=message):
+        reader.query_artifacts(**{argument_name: invalid_value})  # type: ignore[arg-type]
+
+
+def test_query_artifacts_rejects_descendants_without_facet_filter_before_snapshot(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    reader = MemoryReader(_v2_port(count=1))
+
+    def unexpected_snapshot(*_args, **_kwargs):
+        pytest.fail("descendant mode without facet filters must fail before snapshot reads")
+
+    monkeypatch.setattr(reader, "_snapshot", unexpected_snapshot)
+    with pytest.raises(ValueError, match="include_descendants requires at least one facet filter"):
+        reader.query_artifacts(include_descendants=True)

@@ -2327,6 +2327,65 @@ class MemoryReader:
             result.append({"object_sha256": digest, "record": record})
         return result
 
+    @staticmethod
+    def _validate_artifact_query_selectors(
+        *,
+        artifact_kind: str | None,
+        source_commit_sha: str | None,
+        source_repository: str | None,
+        source_branch: str | None,
+        source_scope: str | None,
+        snapshot_id: str | None,
+        producer_component: str | None,
+        producer_version: str | None,
+        node_id: str | None,
+        node_content_hash: str | None,
+        node_role: str | None,
+        interaction_ref: str | None,
+        required_facets: Sequence[Mapping[str, Any]],
+        exclude: Sequence[Mapping[str, Any]],
+        include_descendants: bool,
+    ) -> None:
+        if artifact_kind is not None and (
+            not isinstance(artifact_kind, str) or artifact_kind not in _ARTIFACT_KINDS
+        ):
+            raise ValueError("artifact_kind is not a supported computation artifact kind")
+        if source_commit_sha is not None and (
+            not isinstance(source_commit_sha, str)
+            or not _GIT_SHA_RE.fullmatch(source_commit_sha)
+        ):
+            raise ValueError("source_commit_sha must be a lowercase 40-character Git SHA")
+        if snapshot_id is not None and (
+            not isinstance(snapshot_id, str) or not _SHA256_RE.fullmatch(snapshot_id)
+        ):
+            raise ValueError("snapshot_id must be sha256:<64 lowercase hex>")
+        if node_content_hash is not None and (
+            not isinstance(node_content_hash, str) or not _SHA256_RE.fullmatch(node_content_hash)
+        ):
+            raise ValueError("node_content_hash must be sha256:<64 lowercase hex>")
+        if interaction_ref is not None and (
+            not isinstance(interaction_ref, str) or not _SHA256_RE.fullmatch(interaction_ref)
+        ):
+            raise ValueError("interaction_ref must be sha256:<64 lowercase hex>")
+
+        for value, name in (
+            (source_repository, "source_repository"),
+            (source_branch, "source_branch"),
+            (source_scope, "source_scope"),
+            (producer_component, "producer_component"),
+            (producer_version, "producer_version"),
+            (node_id, "node_id"),
+            (node_role, "node_role"),
+        ):
+            if value is not None and (
+                not isinstance(value, str) or not value or value != value.strip()
+            ):
+                raise ValueError(f"{name} must be a non-empty trimmed string")
+        if type(include_descendants) is not bool:
+            raise ValueError("include_descendants must be a boolean")
+        if include_descendants and not (required_facets or exclude):
+            raise ValueError("include_descendants requires at least one facet filter")
+
     def query_artifacts(
         self,
         *,
@@ -2359,6 +2418,23 @@ class MemoryReader:
             states,
             mode,
             include_descendants,
+        )
+        self._validate_artifact_query_selectors(
+            artifact_kind=artifact_kind,
+            source_commit_sha=source_commit_sha,
+            source_repository=source_repository,
+            source_branch=source_branch,
+            source_scope=source_scope,
+            snapshot_id=snapshot_id,
+            producer_component=producer_component,
+            producer_version=producer_version,
+            node_id=node_id,
+            node_content_hash=node_content_hash,
+            node_role=node_role,
+            interaction_ref=interaction_ref,
+            required_facets=required_facets,
+            exclude=exclude,
+            include_descendants=include_descendants,
         )
         head, catalogue = self._snapshot(commit_sha, allow_v2=True)
         return self._query_artifacts_from_snapshot(
