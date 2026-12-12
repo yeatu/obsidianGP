@@ -1956,6 +1956,23 @@ def test_v3_store_rejects_lineage_sidecar_not_anchored_to_exact_event_ledger_hea
     assert port.read_file(interaction.commit_sha, FACET_ASSIGNMENT_LINEAGE_HEAD_PATH) == current_sidecar
     assert port.read_file(stale_descendant, FACET_ASSIGNMENT_LINEAGE_HEAD_PATH) == stale_sidecar_bytes
 
+    # The independent public read-only Auditor must enforce the same exact
+    # EventLedger anchor, not merely the append path.
+    from sfra_memory.event_ledger import (
+        EventLedgerStreamAuditError,
+        audit_event_ledger_stream,
+    )
+
+    with pytest.raises(
+        EventLedgerStreamAuditError,
+        match="lineage HEAD/root validation failed",
+    ):
+        audit_event_ledger_stream(
+            port,
+            stale_descendant,
+            page_size=1,
+        )
+
     before_commits = port.commits
     before_snapshots = len(port.snapshots)
     with pytest.raises(MemoryStoreError, match="lineage sidecar failed exact-head validation"):
