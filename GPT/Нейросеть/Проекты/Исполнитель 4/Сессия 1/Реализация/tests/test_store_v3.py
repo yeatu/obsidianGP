@@ -2518,6 +2518,7 @@ def test_v3_reader_attaches_relation_facet_assignment_and_rejects_missing_relati
 
     port = _candidate_port()
     taxonomy_sha = _seed_v3_assignment_environment(port)
+    _install_candidate_knowledge_schema(port)
     snapshot = port.snapshots[port.head]
 
     # Reuse the synthetic artifact.kind facet for a relation-target regression.
