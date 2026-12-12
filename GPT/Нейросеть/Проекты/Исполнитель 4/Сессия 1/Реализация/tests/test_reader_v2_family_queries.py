@@ -27,7 +27,21 @@ FAMILIES = (
 )
 PAGE_SIZE = 128
 
+@pytest.mark.parametrize(
+    "payload",
+    [
+        pytest.param((chr(0x00A0) + "[]").encode("utf-8"), id="leading-unicode-whitespace"),
+        pytest.param(("[" + chr(0x00A0) + "{}]").encode("utf-8"), id="before-array-item"),
+        pytest.param(("[{}," + chr(0x00A0) + "{}]").encode("utf-8"), id="between-array-items"),
+        pytest.param(("[]" + chr(0x00A0)).encode("utf-8"), id="trailing-unicode-whitespace"),
+    ],
+)
+def test_compact_transcript_projector_rejects_non_json_whitespace(payload: bytes) -> None:
+    projector = reader_module._JsonArrayObjectProjector(lambda _entry: None)
 
+    with pytest.raises(MemoryReadError):
+        projector.feed(payload)
+        projector.finish()
 class ExactCommitFamilyPort:
     """Candidate-v2 synthetic port with exact-commit reads and no tree listing."""
 
@@ -372,6 +386,67 @@ FACET_FILTERS = [
     {"facet_id": "interaction.topic", "value": "interaction.topic.one"},
     {"facet_id": "artifact.topic", "value": "artifact.topic.one"},
 ]
+
+
+def test_candidate_v2_session_restore_and_recent_context_use_bounded_family_pages() -> None:
+    port = _v2_port(count=130)
+    reader = MemoryReader(port)
+    page_calls: list[tuple[str, str | None]] = []
+    original_read_page = reader.read_catalogue_page
+
+    def tracked_read_page(family: str, *, cursor=None, limit=128, commit_sha=None):
+        page_calls.append((family, cursor))
+        return original_read_page(
+            family,
+            cursor=cursor,
+            limit=limit,
+            commit_sha=commit_sha,
+        )
+
+    reader.read_catalogue_page = tracked_read_page
+    restored = reader.restore_session("synthetic-session", commit_sha=COMMIT)
+
+    assert restored["memory_commit_sha"] == COMMIT
+    assert restored["session_id"] == "synthetic-session"
+    assert len(restored["records"]) == 130
+    assert [item["sequence"] for item in restored["records"]] == list(range(130))
+    assert all(item["entries"] == [] for item in restored["records"])
+    interaction_pages = [
+        cursor for family, cursor in page_calls
+        if family == "interaction_records"
+    ]
+    assert len(interaction_pages) == 2
+    assert interaction_pages[0] is None
+    assert interaction_pages[1] is not None
+
+    recent = reader.build_recent_context(
+        limit=7,
+        include_transcripts=False,
+        states=None,
+        commit_sha=COMMIT,
+    )
+    assert recent["memory_commit_sha"] == COMMIT
+    assert [item["sequence"] for item in recent["sessions"]] == list(range(123, 130))
+    assert all(item["entries"] == [] for item in recent["sessions"])
+    interaction_pages = [
+        cursor for family, cursor in page_calls
+        if family == "interaction_records"
+    ]
+    assert len(interaction_pages) == 4
+    assert {family for family, _cursor in page_calls} == {"interaction_records"}
+    assert len({commit_sha for commit_sha, _path in port.calls}) == 1
+    assert {commit_sha for commit_sha, _path in port.calls} == {COMMIT}
+    assert not hasattr(port, "list_paths")
+
+    # The new high-level context APIs are page-backed; the legacy raw list API
+    # must remain V1-only and fail closed for a candidate-v2 snapshot.
+    from sfra_memory.reader import MemoryReadError
+
+    with pytest.raises(
+        MemoryReadError,
+        match="legacy full-list reads are disabled",
+    ):
+        reader.list_interactions(commit_sha=COMMIT)
 
 
 def test_candidate_v2_family_queries_page_all_search_families_on_one_exact_commit():
@@ -1148,7 +1223,7 @@ def test_candidate_v2_store_append_round_trips_into_reader_facet_query() -> None
     assert audited.audit_report["completion_status"] == "complete"
     assert audited.audit_report["snapshot"]["memory_commit_sha"] == appended_assignment.commit_sha
 
-def test_candidate_v2_store_interaction_transcript_round_trips_from_chunks() -> None:
+def test_candidate_v2_store_interaction_transcript_round_trips_from_chunks(monkeypatch) -> None:
     from sfra_memory.store import MemoryStore
     from test_store import (
         make_v2_fake_port,
@@ -1162,8 +1237,38 @@ def test_candidate_v2_store_interaction_transcript_round_trips_from_chunks() -> 
 
     # Cross the candidate Store's 240 KiB inline threshold so the writer must
     # externalize the transcript into immutable interaction chunk blobs.
-    record = sample_interaction(content="full transcript " + ("x" * 250_000))
+    # Place a four-byte UTF-8 character across the 240 KiB immutable chunk
+    # boundary so the compact projector must retain decoder state between parts.
+    record = sample_interaction(content="")
+    first_entry = dict(record["entries"][0])
+    first_entry["entry_id"] = "turn-large"
+    first_entry["entry_type"] = "message"
+    empty_first = canonical_json_bytes([first_entry])
+    content_prefix = empty_first.index(b'"content":"') + len(b'"content":"')
+    chunk_bytes = 240 * 1024
+    leading_x = chunk_bytes - content_prefix - 2
+    first_entry["content"] = ("x" * leading_x) + "💡" + ("y" * 5_000)
+    decision_content = "Preserve this compact decision."
+    decision_entry = {
+        **first_entry,
+        "entry_id": "decision-1",
+        "entry_type": "decision",
+        "content": decision_content,
+    }
+    tail_entry = {
+        **first_entry,
+        "entry_id": "turn-tail",
+        "entry_type": "message",
+        "content": "A final synthetic message.",
+    }
+    record["entries"] = [first_entry, decision_entry, tail_entry]
+    encoded_entries = canonical_json_bytes(record["entries"])
+    assert encoded_entries.index("💡".encode("utf-8")) == chunk_bytes - 2
     expected_entries = record["entries"]
+    expected_decisions = [{
+        "entry_id": "decision-1",
+        "content": decision_content,
+    }]
     appended = store.append_interaction_record_v2(
         record,
         event_id="reader-store-round-trip-large-interaction",
@@ -1185,7 +1290,332 @@ def test_candidate_v2_store_interaction_transcript_round_trips_from_chunks() -> 
     )
 
     assert restored == expected_entries
+
+    session = MemoryReader(port).restore_session(
+        record["session_id"],
+        commit_sha=appended.commit_sha,
+    )
+    assert session["memory_commit_sha"] == appended.commit_sha
+    assert len(session["records"]) == 1
+    assert session["records"][0]["entries"] == expected_entries
+    assert session["records"][0]["decisions"] == expected_decisions
+
+    recent = MemoryReader(port).build_recent_context(
+        limit=5,
+        include_transcripts=True,
+        states=None,
+        commit_sha=appended.commit_sha,
+    )
+    assert recent["memory_commit_sha"] == appended.commit_sha
+    assert len(recent["sessions"]) == 1
+    assert recent["sessions"][0]["session_id"] == record["session_id"]
+    assert recent["sessions"][0]["entries"] == expected_entries
+    assert recent["decisions"] == [{
+        "session_id": record["session_id"],
+        "interaction_ref": appended.object_sha256,
+        "entry_id": expected_decisions[0]["entry_id"],
+        "decision": expected_decisions[0]["content"],
+    }]
+
+    compact_reader = MemoryReader(port)
+
+    def unexpected_full_transcript_load(*_args, **_kwargs):
+        raise AssertionError("compact context must not materialize the complete transcript")
+
+    monkeypatch.setattr(
+        compact_reader,
+        "_load_interaction_entries",
+        unexpected_full_transcript_load,
+    )
+    compact_session = compact_reader.restore_session(
+        record["session_id"],
+        include_transcript=False,
+        commit_sha=appended.commit_sha,
+    )
+    assert compact_session["records"][0]["entries"] == []
+    assert compact_session["records"][0]["decisions"] == expected_decisions
+
+    compact_recent = compact_reader.build_recent_context(
+        limit=5,
+        include_transcripts=False,
+        states=None,
+        commit_sha=appended.commit_sha,
+    )
+    assert compact_recent["memory_commit_sha"] == appended.commit_sha
+    assert compact_recent["includes_transcripts"] is False
+    assert len(compact_recent["sessions"]) == 1
+    assert compact_recent["sessions"][0]["entries"] == []
+    assert compact_recent["decisions"] == recent["decisions"]
+
     assert all(
         len(snapshot[part["path"]]) == part["byte_size"]
         for part in manifest["parts"]
     )
+
+
+def test_v1_session_and_recent_context_keep_strict_facet_assignment_validation() -> None:
+    from test_reader import _facet_reader_port
+
+    port = _facet_reader_port()
+    catalogue = json.loads(port.files["memory/v1/catalogue/current.json"])
+    missing_digest = catalogue["facet_assignments"][0]
+    missing_path = (
+        "memory/v1/objects/sha256/"
+        f"{missing_digest.split(':', 1)[1]}.json"
+    )
+    del port.files[missing_path]
+
+    reader = MemoryReader(port)
+    with pytest.raises(
+        MemoryReadError,
+        match="referenced immutable memory object is missing",
+    ):
+        reader.restore_session("no-v1-session")
+
+    with pytest.raises(
+        MemoryReadError,
+        match="referenced immutable memory object is missing",
+    ):
+        reader.build_recent_context(states=None)
+
+
+
+@pytest.mark.parametrize("context_api", ["restore_session", "build_recent_context"])
+def test_candidate_v2_context_apis_reject_over_limit_interaction_family_before_page_reads(
+    context_api,
+    monkeypatch,
+):
+    # The existing contract caps interaction hydration at 1,000 records.
+    # A 1,001-record root must fail from its declared count before page traversal
+    # or immutable interaction-object hydration begins.
+    port = _v2_port(count=1001)
+    reader = MemoryReader(port)
+    page_calls: list[tuple[str, str | None]] = []
+
+    def tracked_read_page(family, *, cursor=None, limit=128, commit_sha=None):
+        page_calls.append((family, cursor))
+        raise AssertionError("over-limit context must fail before catalogue page reads")
+
+    monkeypatch.setattr(reader, "read_catalogue_page", tracked_read_page)
+
+    with pytest.raises(
+        MemoryReadError,
+        match="interaction_records exceeds its bounded object hydration limit",
+    ):
+        if context_api == "restore_session":
+            reader.restore_session("synthetic-session", commit_sha=COMMIT)
+        else:
+            reader.build_recent_context(
+                states=None,
+                commit_sha=COMMIT,
+            )
+
+    assert page_calls == []
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        b"{}",
+        b"[1]",
+        b'[{"entry_id":"one"},]',
+        b'[{"entry_id":"one"}]trailing',
+        b'[{"entry_id":"one"}',
+        b'[{"entry_id":}]',
+        b'["not an entry object"]',
+        bytes((91, 255, 93)),
+    ],
+)
+def test_compact_interaction_projector_rejects_malformed_json_arrays(payload: bytes) -> None:
+    projector = reader_module._JsonArrayObjectProjector(lambda _entry: None)
+    split_at = max(1, len(payload) // 2)
+
+    with pytest.raises(MemoryReadError):
+        projector.feed(payload[:split_at])
+        projector.feed(payload[split_at:])
+        projector.finish()
+
+
+def test_compact_interaction_projector_accepts_empty_and_incrementally_split_arrays() -> None:
+    observed: list[dict] = []
+    projector = reader_module._JsonArrayObjectProjector(observed.append)
+
+    payload = b' [ {"entry_id":"one"}, {"entry_id":"two","content":"ok"} ] ' + bytes((10,))
+    for byte in payload:
+        projector.feed(bytes((byte,)))
+    projector.finish()
+
+    assert observed == [
+        {"entry_id": "one"},
+        {"entry_id": "two", "content": "ok"},
+    ]
+
+    empty_observed: list[dict] = []
+    empty = reader_module._JsonArrayObjectProjector(empty_observed.append)
+    empty.feed(b"[]")
+    empty.finish()
+    assert empty_observed == []
+
+
+
+def test_candidate_v2_recent_context_selects_global_newest_across_sessions():
+    port = _v2_port(count=4)
+    reader = MemoryReader(port)
+    catalogue = json.loads(port.files[CATALOGUE_PATH])
+    digests = reader._catalogue_family_digests(
+        COMMIT,
+        catalogue,
+        "interaction_records",
+        maximum=1000,
+    )
+
+    # Append/index order and session-name order are both deliberately different
+    # from global recency. The final appended record is old; two earlier records
+    # from other sessions are the globally newest interactions.
+    fixture_changes = (
+        (0, "z-old-session", "2026-12-11T00:00:00Z"),
+        (1, "a-newest-session", "2026-12-14T00:00:00Z"),
+        (2, "b-middle-session", "2026-12-13T00:00:00Z"),
+    )
+    for index, session_id, created_at in fixture_changes:
+        old_digest = digests[index]
+        object_path = (
+            "memory/v1/objects/sha256/"
+            f"{old_digest.split(':', 1)[1]}.json"
+        )
+        record = json.loads(port.files[object_path])
+        record["session_id"] = session_id
+        record["created_at"] = created_at
+        record["interaction_id"] = logical_record_id(record, "interaction_id")
+        _replace_v2_family_object(
+            port,
+            "interaction_records",
+            old_digest,
+            canonical_json_bytes(record),
+        )
+
+    recent = MemoryReader(port).build_recent_context(
+        limit=2,
+        include_transcripts=False,
+        states=None,
+        commit_sha=COMMIT,
+    )
+
+    # The bounded window is global by creation time, not the lexical tail of
+    # session IDs; output remains chronological within that selected window.
+    assert [item["sequence"] for item in recent["sessions"]] == [2, 1]
+    assert [item["session_id"] for item in recent["sessions"]] == [
+        "b-middle-session",
+        "a-newest-session",
+    ]
+
+def test_candidate_v3_chunked_interaction_restores_session_and_compact_context(monkeypatch) -> None:
+    from sfra_memory.store import MemoryStore
+    from sfra_memory.payload_chunk_manifest import (
+        PayloadChunkManifestPart,
+        build_payload_chunk_manifest_v2,
+    )
+    from sfra_memory.payload_chunks import SHA256_PREFIX_2_V1, payload_chunk_path
+    from test_store import make_v2_fake_port, sample_interaction
+
+    port = make_v2_fake_port()
+    port.candidate_v3_write_enabled = True
+
+    # Keep one large non-decision entry ahead of a small decision. The UTF-8
+    # code point is deliberately split between immutable V3 payload chunks.
+    large_content = ("x" * 300_000) + "💡" + ("y" * 300_000)
+    record = sample_interaction(content=large_content)
+    record["session_id"] = "v3-reader-context-session"
+    record["entries"].append({
+        "entry_id": "decision-v3-1",
+        "entry_type": "decision",
+        "created_at": record["created_at"],
+        "speaker_id": "owner",
+        "content": "Keep the V3 decision in compact context.",
+        "content_format": "plain_text",
+    })
+    expected_entries = [dict(item) for item in record["entries"]]
+    transcript_bytes = canonical_json_bytes(expected_entries)
+    emoji_offset = transcript_bytes.index("💡".encode("utf-8"))
+    split_at = emoji_offset + 2
+    chunks = (
+        transcript_bytes[:split_at],
+        transcript_bytes[split_at:],
+    )
+    assert all(chunks)
+    assert all(len(chunk) < MAX_BLOB_BYTES for chunk in chunks)
+
+    parts = []
+    additional_objects = {}
+    for chunk in chunks:
+        digest = content_digest(chunk)
+        path = payload_chunk_path("interactions", digest, SHA256_PREFIX_2_V1)
+        parts.append(PayloadChunkManifestPart(
+            path=path,
+            sha256=digest,
+            byte_size=len(chunk),
+            path_scheme=SHA256_PREFIX_2_V1,
+        ))
+        additional_objects[path] = chunk
+    record["entries"] = []
+    record["transcript_payload"] = build_payload_chunk_manifest_v2(
+        namespace="interactions",
+        media_type="application/vnd.sfra.interaction-entries+json",
+        sha256=content_digest(transcript_bytes),
+        byte_size=len(transcript_bytes),
+        parts=parts,
+        expected_media_type="application/vnd.sfra.interaction-entries+json",
+    )
+
+    appended = MemoryStore(port).append_record_v3(
+        record,
+        record_kind="interaction_record",
+        event_id="v3-reader-context-round-trip",
+        actor_type="user",
+        actor_id="owner",
+        created_at=record["created_at"],
+        target_type="interaction",
+        additional_objects=additional_objects,
+    )
+
+    reader = MemoryReader(port)
+    restored = reader.restore_session(
+        "v3-reader-context-session",
+        include_transcript=True,
+        commit_sha=appended.commit_sha,
+    )
+    assert restored["memory_commit_sha"] == appended.commit_sha
+    assert len(restored["records"]) == 1
+    assert restored["records"][0]["interaction_id"] == appended.logical_id
+    assert restored["records"][0]["entries"] == expected_entries
+    assert restored["records"][0]["decisions"] == [{
+        "entry_id": "decision-v3-1",
+        "content": "Keep the V3 decision in compact context.",
+    }]
+
+    compact_reader = MemoryReader(port)
+
+    def unexpected_full_transcript_load(*_args, **_kwargs):
+        raise AssertionError("compact V3 context must not materialize the full transcript")
+
+    monkeypatch.setattr(
+        compact_reader,
+        "_load_interaction_entries",
+        unexpected_full_transcript_load,
+    )
+    recent = compact_reader.build_recent_context(
+        limit=1,
+        include_transcripts=False,
+        states=None,
+        commit_sha=appended.commit_sha,
+    )
+    assert recent["memory_commit_sha"] == appended.commit_sha
+    assert recent["includes_transcripts"] is False
+    assert len(recent["sessions"]) == 1
+    assert recent["sessions"][0]["session_id"] == "v3-reader-context-session"
+    assert recent["sessions"][0]["entries"] == []
+    assert recent["decisions"] == [{
+        "session_id": "v3-reader-context-session",
+        "interaction_ref": appended.object_sha256,
+        "entry_id": "decision-v3-1",
+        "decision": "Keep the V3 decision in compact context.",
+    }]
