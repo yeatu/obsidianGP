@@ -210,11 +210,20 @@ class PersistentBPlusTree:
                     raise CatalogueIndexError(
                         "bounded persisted index reads require read_file_streaming_with_budget()"
                     )
-                read_exact = lambda path: bounded_reader(
-                    self._read_commit_sha,
-                    path,
-                    tree_get_budget=tree_get_budget,
-                )
+                request_budget = getattr(self, "_read_api_request_budget", None)
+                if request_budget is None:
+                    read_exact = lambda path: bounded_reader(
+                        self._read_commit_sha,
+                        path,
+                        tree_get_budget=tree_get_budget,
+                    )
+                else:
+                    read_exact = lambda path: bounded_reader(
+                        self._read_commit_sha,
+                        path,
+                        tree_get_budget=tree_get_budget,
+                        request_budget=request_budget,
+                    )
             else:
                 streaming_reader = (
                     getattr(self._read_port, "read_file_streaming", None)
@@ -372,6 +381,7 @@ class PersistentBPlusTree:
         node_path_sharded: bool = False,
         read_path_streaming: bool = False,
         tree_get_budget: Any | None = None,
+        request_budget: Any | None = None,
     ) -> "PersistentBPlusTree":
         """Create a lazy mutation view over one immutable exact-commit root."""
         if not isinstance(commit_sha, str) or not GIT_SHA_RE.fullmatch(commit_sha):
@@ -411,6 +421,9 @@ class PersistentBPlusTree:
                 "bounded persisted index reads require read_file_streaming_with_budget()"
             )
         tree._read_tree_get_budget = tree_get_budget
+        if request_budget is not None and tree_get_budget is None:
+            raise CatalogueIndexError("API request budget requires a Tree GET budget")
+        tree._read_api_request_budget = request_budget
         tree.root = root
         # Verify only the root envelope now; inserts lazily load each path they touch.
         tree._load(root)
@@ -808,6 +821,7 @@ class CatalogueIndexPair:
         *,
         read_path_streaming: bool = False,
         tree_get_budget: Any | None = None,
+        request_budget: Any | None = None,
     ) -> "CatalogueIndexPair":
         """Open a lazy append view over a persisted immutable pair of roots."""
         if type(read_path_streaming) is not bool:
@@ -824,6 +838,7 @@ class CatalogueIndexPair:
             node_path_sharded=True,
             read_path_streaming=read_path_streaming,
             tree_get_budget=tree_get_budget,
+            request_budget=request_budget,
         )
         membership = PersistentBPlusTree.from_persisted_root(
             "membership",
@@ -836,6 +851,7 @@ class CatalogueIndexPair:
             node_path_sharded=True,
             read_path_streaming=read_path_streaming,
             tree_get_budget=tree_get_budget,
+            request_budget=request_budget,
         )
         return cls(ordered, membership)
 
