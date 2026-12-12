@@ -1670,11 +1670,6 @@ def test_v3_store_appends_assignment_proposal_review_and_refreshes_lineage_ancho
     assert replay.commit_sha == proposed.commit_sha
     assert replay.event_sha256 == proposed.event_sha256
     assert len(port.snapshots) == 2
-    # New proposal and idempotent replay must both reconcile the Auditor
-    # timeline identities, first from the current v1 draft and then from the
-    # exact replayed v2 review snapshot.
-    assert capacity_timeline_statuses == ["draft", "review"]
-
     interaction = store.append_record_v3(
         **_append_args(
             "store-v3-interaction-between-assignment-events",
@@ -2642,6 +2637,9 @@ def test_v3_store_proposes_taxonomy_atomically_and_audits_without_activation(mon
     assert replay.commit_sha == proposed.commit_sha
     assert replay.event_sha256 == proposed.event_sha256
     assert len(port.snapshots) == 2
+    # The first preflight validates the current v1 draft; idempotent replay
+    # validates the exact final v2 review state from the Auditor timeline.
+    assert capacity_timeline_statuses == ["draft", "review"]
 
     interaction = store.append_record_v3(
         **_append_args(
@@ -2894,7 +2892,9 @@ def test_v3_taxonomy_proposal_preflights_the_auditor_snapshot_ceiling_including_
     ("status", "version", "expected_count"),
     [
         ("draft", 1, 1),
+        ("review", 2, 2),
         ("active", 2, 3),
+        ("review", 500, 998),
         ("active", 500, 999),
     ],
 )
@@ -2913,7 +2913,7 @@ def test_v3_taxonomy_snapshot_count_matches_auditor_timeline(status, version, ex
     ("status", "version"),
     [
         ("draft", 2),
-        ("review", 2),
+        ("review", 1),
         ("active", 1),
         ("retired", 2),
         ("active", True),
@@ -3065,6 +3065,69 @@ def test_v3_taxonomy_preflight_bounds_expected_history_before_inventory_scan(mon
                 "version": 501,
                 "status": "active",
             },
+        )
+
+
+def test_v3_taxonomy_preflight_reconciles_review_v2_and_review_vN_identity_sets(monkeypatch) -> None:
+    from sfra_memory.event_ledger_v3_store import _preflight_taxonomy_snapshot_capacity
+
+    port = _candidate_port()
+    store = MemoryStore(port)
+    initial = "memory/v1/taxonomy/core-v1.json"
+    review_v2 = "memory/v1/taxonomy/sfra.core-v2-review-" + ("a" * 64) + ".json"
+    active_v2 = "memory/v1/taxonomy/sfra.core-v2-active-" + ("b" * 64) + ".json"
+    review_v3 = "memory/v1/taxonomy/sfra.core-v3-review-" + ("c" * 64) + ".json"
+
+    review_v2_paths = [initial, review_v2]
+    monkeypatch.setattr(
+        port,
+        "iter_paths",
+        lambda _commit_sha, _prefix: iter(review_v2_paths),
+    )
+    assert _preflight_taxonomy_snapshot_capacity(
+        store,
+        port.head,
+        current_taxonomy={
+            "taxonomy_id": "sfra.core",
+            "version": 2,
+            "status": "review",
+        },
+    ) == 2
+
+    review_v3_paths = [initial, review_v2, active_v2, review_v3]
+    monkeypatch.setattr(
+        port,
+        "iter_paths",
+        lambda _commit_sha, _prefix: iter(review_v3_paths),
+    )
+    review_v3 = {
+        "taxonomy_id": "sfra.core",
+        "version": 3,
+        "status": "review",
+    }
+    assert _preflight_taxonomy_snapshot_capacity(
+        store,
+        port.head,
+        current_taxonomy=review_v3,
+    ) == 4
+
+    # A same-count active-v3 substitution is not the final review-v3 state.
+    same_count_substitution = [initial, review_v2, active_v2, 
+        "memory/v1/taxonomy/sfra.core-v3-active-" + ("d" * 64) + ".json"
+    ]
+    monkeypatch.setattr(
+        port,
+        "iter_paths",
+        lambda _commit_sha, _prefix: iter(same_count_substitution),
+    )
+    with pytest.raises(
+        MemoryStoreError,
+        match="candidate taxonomy snapshot inventory does not match the exact Auditor timeline",
+    ):
+        _preflight_taxonomy_snapshot_capacity(
+            store,
+            port.head,
+            current_taxonomy=review_v3,
         )
 
 
