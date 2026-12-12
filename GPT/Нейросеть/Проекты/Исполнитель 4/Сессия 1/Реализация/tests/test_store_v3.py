@@ -913,8 +913,14 @@ def test_v3_store_decodes_a_large_transcript_entry_once_across_4k_chunks(
     [
         pytest.param(b"[1]", id="non-object-entry"),
         pytest.param(b'[{"z":1,"a":2}]', id="non-canonical-entry"),
-        pytest.param(b'[{"entry_type":"decision"},]', id="trailing-comma"),
-        pytest.param(b'[{"entry_type":"decision"}]trailing', id="trailing-data"),
+        pytest.param(
+            b'[{"content":"x","created_at":"2026-12-10T00:00:00Z","entry_id":"e","entry_type":"decision"},]',
+            id="trailing-comma",
+        ),
+        pytest.param(
+            b'[{"content":"x","created_at":"2026-12-10T00:00:00Z","entry_id":"e","entry_type":"decision"}]trailing',
+            id="trailing-data",
+        ),
         pytest.param(b'[{"entry_type":"decision"', id="incomplete-array"),
         pytest.param(b'[{"entry_type":"decision","content":"\xf0\x9f"}]', id="incomplete-utf8"),
         pytest.param(
