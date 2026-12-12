@@ -2116,3 +2116,57 @@ def test_facet_query_apis_reject_malformed_arguments_before_snapshot(
         call = lambda: reader.query_memory_records(**kwargs)  # type: ignore[arg-type]
     with pytest.raises(ValueError, match=message):
         call()
+
+
+@pytest.mark.parametrize(
+    "query_method",
+    ["knowledge", "interactions", "combined"],
+)
+@pytest.mark.parametrize(
+    ("argument_name", "invalid_filter"),
+    [
+        pytest.param("required_facets", {}, id="required-missing-facet-id"),
+        pytest.param("required_facets", {"facet_id": ""}, id="required-empty-facet-id"),
+        pytest.param("required_facets", {"facet_id": None}, id="required-non-string-facet-id"),
+        pytest.param("required_facets", {"facet_id": 1}, id="required-integer-facet-id"),
+        pytest.param("exclude", {}, id="exclude-missing-facet-id"),
+        pytest.param("exclude", {"facet_id": ""}, id="exclude-empty-facet-id"),
+        pytest.param("exclude", {"facet_id": None}, id="exclude-non-string-facet-id"),
+        pytest.param("exclude", {"facet_id": 1}, id="exclude-integer-facet-id"),
+    ],
+)
+def test_facet_query_apis_reject_malformed_facet_mapping_before_snapshot(
+    query_method: str,
+    argument_name: str,
+    invalid_filter: object,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    reader = MemoryReader(_v2_port(count=1))
+    kwargs: dict[str, object] = {
+        "required_facets": ({"facet_id": "knowledge.kind", "value": "knowledge.kind.note"},),
+        "exclude": (),
+        "families": ("knowledge",),
+    }
+    kwargs[argument_name] = (invalid_filter,)
+
+    def unexpected_snapshot(*_args, **_kwargs):
+        pytest.fail("facet mappings without a non-empty facet_id must be rejected before snapshot reads")
+
+    monkeypatch.setattr(reader, "_snapshot", unexpected_snapshot)
+    if query_method == "knowledge":
+        call = lambda: reader.query_knowledge_records(**{
+            key: value for key, value in kwargs.items() if key != "families"
+        })  # type: ignore[arg-type]
+    elif query_method == "interactions":
+        call = lambda: reader.query_interactions(**{
+            key: value for key, value in kwargs.items() if key != "families"
+        })  # type: ignore[arg-type]
+    else:
+        call = lambda: reader.query_memory_records(**kwargs)  # type: ignore[arg-type]
+
+    expected_label = argument_name
+    with pytest.raises(
+        ValueError,
+        match=rf"{expected_label} entries require a non-empty facet_id string",
+    ):
+        call()
