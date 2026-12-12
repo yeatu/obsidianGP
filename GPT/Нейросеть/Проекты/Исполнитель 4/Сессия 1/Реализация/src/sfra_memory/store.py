@@ -402,9 +402,20 @@ class MemoryStore:
         actor_id: str,
         event_created_at: str,
         next_sequence: int,
+        knowledge_index_pair: CatalogueIndexPair | None = None,
+        knowledge_record_count: int | None = None,
     ) -> bool:
         """Validate one candidate assignment through bounded sidecar point reads, never a v1 list scan."""
         try:
+            state = assignment.get("state")
+            if state == "superseded":
+                raise FacetValidationError(
+                    "candidate lineage does not yet support superseded assignment transitions"
+                )
+            if state == "proposed" and assignment.get("supersedes") is not None:
+                raise FacetValidationError(
+                    "proposed assignments cannot carry a predecessor edge"
+                )
             taxonomy = self._read_current_taxonomy(
                 head,
                 self._taxonomy_ref(catalogue),
@@ -414,6 +425,23 @@ class MemoryStore:
                 taxonomy,
                 existing_assignments=(),
             )
+            target = assignment.get("target")
+            if (
+                isinstance(target, Mapping)
+                and target.get("target_type") in {"entity", "relation"}
+            ):
+                if knowledge_index_pair is None or knowledge_record_count is None:
+                    raise MemorySchemaError(
+                        "candidate facet assignment knowledge target cannot be checked without its exact catalogue root"
+                    )
+                self._validate_candidate_entity_registry_append(
+                    head,
+                    knowledge_index_pair,
+                    knowledge_record_count,
+                    None,
+                    self._read_exact_candidate_file,
+                    expected_target=target,
+                )
             facet_id = assignment.get("facet_id")
             facet = next(
                 (item for item in taxonomy.get("facets", []) if item.get("facet_id") == facet_id),
@@ -1180,8 +1208,10 @@ class MemoryStore:
         head: str,
         index_pair: CatalogueIndexPair,
         existing_count: int,
-        incoming: Mapping[str, Any],
+        incoming: Mapping[str, Any] | None,
         read_exact,
+        *,
+        expected_target: Mapping[str, Any] | None = None,
     ) -> None:
         """Validate one candidate Entity/Relation write using bounded exact-commit pages.
 
@@ -1191,10 +1221,22 @@ class MemoryStore:
         append-ordered object references from its immutable B+ index rather
         than a materialized catalogue array.
         """
-        incoming_kind = incoming.get("record_kind")
-        if incoming_kind not in {"entity", "relation"}:
+        incoming_kind = incoming.get("record_kind") if incoming is not None else None
+        if (
+            incoming is not None
+            and incoming_kind not in {"entity", "relation"}
+            and expected_target is None
+        ):
             return
-        if type(existing_count) is not int or not 0 <= existing_count < 1000:
+        if (
+            type(existing_count) is not int
+            or existing_count < 0
+            or existing_count > 1000
+            or (
+                incoming_kind in {"entity", "relation"}
+                and existing_count >= 1000
+            )
+        ):
             raise MemorySchemaError(
                 "candidate entity registry exceeds the v1 knowledge-record bound"
             )
@@ -1299,6 +1341,32 @@ class MemoryStore:
 
         try:
             current = build_entity_registry(existing)
+        except EntityRegistryValidationError:
+            raise MemorySchemaError(
+                "candidate entity registry failed identity, revision or relation validation"
+            ) from None
+
+        if expected_target is not None:
+            target_type = expected_target.get("target_type")
+            target_id = expected_target.get("target_id")
+            if (
+                target_type not in {"entity", "relation"}
+                or not isinstance(target_id, str)
+                or not target_id
+            ):
+                raise MemorySchemaError(
+                    "candidate facet assignment knowledge target identity is malformed"
+                )
+            target_registry = current["entities"] if target_type == "entity" else current["relations"]
+            if target_id not in target_registry:
+                raise MemorySchemaError(
+                    f"candidate facet assignment {target_type} target is missing from the exact knowledge registry"
+                )
+
+        if incoming is None:
+            return
+
+        try:
             if incoming_kind == "entity":
                 validate_entity_record(incoming)
                 validate_entity_revision(existing, incoming)
@@ -2106,6 +2174,62 @@ class MemoryStore:
                     raise MemoryStoreError(
                         "candidate facet assignment cannot append without its lineage sidecar"
                     )
+
+                knowledge_index_pair = None
+                knowledge_record_count = None
+                assignment_target = supplied.get("target")
+                if (
+                    isinstance(assignment_target, Mapping)
+                    and assignment_target.get("target_type") in {"entity", "relation"}
+                ):
+                    knowledge_pointer = indexes.get("knowledge_records")
+                    if (
+                        not isinstance(knowledge_pointer, Mapping)
+                        or set(knowledge_pointer) != {"count", "path", "sha256"}
+                    ):
+                        raise MemoryStoreError(
+                            "candidate knowledge catalogue root pointer is malformed for facet target validation"
+                        )
+                    knowledge_record_count = knowledge_pointer.get("count")
+                    knowledge_root_sha = knowledge_pointer.get("sha256")
+                    knowledge_root_path = knowledge_pointer.get("path")
+                    if (
+                        type(knowledge_record_count) is not int
+                        or not 0 <= knowledge_record_count <= 1000
+                        or not isinstance(knowledge_root_sha, str)
+                        or not re.fullmatch(r"^sha256:[0-9a-f]{64}$", knowledge_root_sha)
+                        or knowledge_root_path != (
+                            f"{MEMORY_ROOT}catalogue/index-roots/knowledge_records/sha256/"
+                            f"{knowledge_root_sha.split(':', 1)[1]}.json"
+                        )
+                    ):
+                        raise MemoryStoreError(
+                            "candidate knowledge catalogue root pointer is invalid for facet target validation"
+                        )
+                    knowledge_root_bytes = read_exact(head, knowledge_root_path)
+                    if (
+                        not isinstance(knowledge_root_bytes, bytes)
+                        or content_digest(knowledge_root_bytes) != knowledge_root_sha
+                    ):
+                        raise MemoryStoreError(
+                            "candidate knowledge catalogue root is missing or corrupt for facet target validation"
+                        )
+                    try:
+                        knowledge_index_pair = CatalogueIndexPair.from_root_descriptor(
+                            self.port,
+                            head,
+                            knowledge_root_bytes,
+                            read_path_streaming=callable(getattr(self.port, "read_file_streaming", None)),
+                        )
+                    except CatalogueIndexError:
+                        raise MemoryStoreError(
+                            "candidate knowledge catalogue root failed exact path validation for facet target"
+                        ) from None
+                    if knowledge_index_pair.ordered.root.count != knowledge_record_count:
+                        raise MemoryStoreError(
+                            "candidate knowledge catalogue root count mismatch for facet target validation"
+                        )
+
                 facet_assignment_cardinality_one = self._validate_candidate_facet_assignment_append(
                     head,
                     catalogue,
@@ -2115,6 +2239,8 @@ class MemoryStore:
                     actor_id=actor_id,
                     event_created_at=created_at,
                     next_sequence=sequence,
+                    knowledge_index_pair=knowledge_index_pair,
+                    knowledge_record_count=knowledge_record_count,
                 )
             previous_event_sha = event_pair.ordered.get(event_pair.event_count - 1) if event_pair.event_count else None
             event = {
@@ -2368,7 +2494,7 @@ class MemoryStore:
         target_type: str,
         additional_objects: Mapping[str, bytes] | None = None,
     ) -> AppendResult:
-        """Append a record to the candidate EventLedger v3 atomically.
+        """Append an interaction or artifact to the candidate EventLedger v3 atomically.
 
         This explicit opt-in path is separate from the authoritative v1 Store
         and candidate v2 writer. Populated v2 EventLedger roots are never
