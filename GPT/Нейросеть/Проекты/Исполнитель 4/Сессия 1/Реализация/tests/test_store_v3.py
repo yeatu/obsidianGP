@@ -1875,11 +1875,11 @@ def test_v3_store_rejects_cardinality_conflict_and_second_review_successor() -> 
             **_v3_assignment_args(child, event_id, actor_type="user", actor_id="owner")
         )
 
-    confirmed = review_child("confirmed", review_time, "store-v3-first-review-successor")
-    assert confirmed.sequence == 2
+    rejected = review_child("rejected", review_time, "store-v3-first-review-successor")
+    assert rejected.sequence == 2
     with pytest.raises(MemorySchemaError, match="candidate facet assignment failed"):
         review_child("rejected", "2026-12-09T10:16:00Z", "store-v3-second-review-successor")
-    assert port.head == confirmed.commit_sha
+    assert port.head == rejected.commit_sha
     assert len(port.snapshots) == 3
 
 def test_v3_assignment_retry_reloads_lineage_after_competing_interaction_append() -> None:
