@@ -4766,25 +4766,54 @@ def test_v3_entity_registry_reader_hydrates_v3_entity_and_relation_assignments()
 
     # The synthetic fixture deliberately makes one controlled facet applicable
     # to all three tested target families. Only the target identity differs.
+    # Publish these fixture-only schema/catalogue edits as a new immutable
+    # descendant instead of mutating bytes behind an already-issued commit SHA.
+    fixture_base = port.head
     taxonomy_path = "memory/v1/taxonomy/core-v1.json"
-    taxonomy = json.loads(port.read_file(port.head, taxonomy_path))
+    original_taxonomy_bytes = port.read_file(fixture_base, taxonomy_path)
+    assert original_taxonomy_bytes is not None
+    taxonomy = json.loads(original_taxonomy_bytes)
     facet = next(item for item in taxonomy["facets"] if item.get("facet_id") == "artifact.kind")
     facet["applies_to"] = ["artifact", "entity", "relation"]
     taxonomy_bytes = canonical_json_bytes(taxonomy)
     taxonomy_sha = content_digest(taxonomy_bytes)
-    port.snapshots[port.head][taxonomy_path] = taxonomy_bytes
+
     catalogue_path = "memory/v1/catalogue/current.json"
-    catalogue = json.loads(port.read_file(port.head, catalogue_path))
+    original_catalogue_bytes = port.read_file(fixture_base, catalogue_path)
+    assert original_catalogue_bytes is not None
+    catalogue = json.loads(original_catalogue_bytes)
     catalogue["taxonomy"]["sha256"] = taxonomy_sha
     catalogue["taxonomy"]["status"] = "draft"
-    port.snapshots[port.head][catalogue_path] = canonical_json_bytes(catalogue)
 
     assignment_schema_path = "memory/v1/schemas/facet-assignment.schema.json"
-    assignment_schema = json.loads(port.read_file(port.head, assignment_schema_path))
+    original_assignment_schema_bytes = port.read_file(fixture_base, assignment_schema_path)
+    assert original_assignment_schema_bytes is not None
+    assignment_schema = json.loads(original_assignment_schema_bytes)
     assignment_schema["properties"]["target"]["properties"]["target_type"] = {
         "enum": ["artifact", "entity", "relation"]
     }
-    port.snapshots[port.head][assignment_schema_path] = canonical_json_bytes(assignment_schema)
+
+    fixture_commit = port.commit_files(
+        {
+            taxonomy_path: taxonomy_bytes,
+            catalogue_path: canonical_json_bytes(catalogue),
+            assignment_schema_path: canonical_json_bytes(assignment_schema),
+        },
+        expected_head=fixture_base,
+        message="synthetic descendant with Entity/Relation assignment fixture schema",
+        branch=BRANCH,
+    )
+    assert fixture_commit != fixture_base
+    assert port.read_file(fixture_base, taxonomy_path) == original_taxonomy_bytes
+    assert port.read_file(fixture_base, catalogue_path) == original_catalogue_bytes
+    assert port.read_file(fixture_base, assignment_schema_path) == original_assignment_schema_bytes
+    assert port.read_file(fixture_commit, taxonomy_path) == taxonomy_bytes
+    assert json.loads(port.read_file(fixture_commit, catalogue_path))["taxonomy"]["sha256"] == taxonomy_sha
+    assert json.loads(port.read_file(fixture_commit, assignment_schema_path))["properties"]["target"]["properties"]["target_type"]["enum"] == [
+        "artifact",
+        "entity",
+        "relation",
+    ]
 
     store = MemoryStore(port)
     entity_a = _candidate_entity_record(
