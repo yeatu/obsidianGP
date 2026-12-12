@@ -55,7 +55,7 @@ def test_compact_transcript_projector_decodes_large_entry_once_across_4k_chunks(
     decoded_lengths: list[int] = []
 
     def track_large_entry_decodes(decoder, value, idx=0):
-        if isinstance(value, str) and value.startswith('{"entry_id":"large-reader-entry"'):
+        if isinstance(value, str) and '"entry_id":"large-reader-entry"' in value:
             decoded_lengths.append(len(value))
         return original_raw_decode(decoder, value, idx)
 
