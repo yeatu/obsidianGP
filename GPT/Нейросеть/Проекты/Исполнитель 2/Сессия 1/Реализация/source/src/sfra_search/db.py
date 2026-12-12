@@ -767,7 +767,7 @@ class SFRAIndex:
                          JOIN nodes n ON n.node_id=v.node_id AND n.current_version_id=v.version_id AND n.state='active'
                          WHERE node_fts MATCH ?"""
             term_fts_sql = """SELECT v.version_id,v.node_id,v.source_path,v.parent_node_id,
-                                      v.heading_path_json,v.node_type
+                                      v.heading_path_json,v.node_type,v.raw_text
                               FROM node_fts JOIN node_versions v ON v.version_id=node_fts.rowid
                               JOIN nodes n ON n.node_id=v.node_id AND n.current_version_id=v.version_id AND n.state='active'
                               WHERE node_fts MATCH ?"""
@@ -846,10 +846,19 @@ class SFRAIndex:
                 if len(terms) < 2 or not fallback_rows:
                     return set()
 
+                query_anchor_terms = {
+                    match.group(1).casefold()
+                    for match in re.finditer(
+                        r"(?<!\\w)([A-ZА-ЯЁ][a-zа-яё]{2,})(?!\\w)",
+                        query,
+                    )
+                    if query[:match.start()].strip()
+                }
                 term_hits: dict[str, list[sqlite3.Row]] = {}
                 term_document_frequency: dict[str, int] = {}
                 term_exact_document_paths: dict[str, set[str]] = {}
                 term_exact_version_ids: dict[str, set[int]] = {}
+                term_exact_rows: dict[str, dict[int, sqlite3.Row]] = {}
                 for term in terms:
                     term_query = (
                         build_morph_fts_query(term, self.morphology)
@@ -867,6 +876,7 @@ class SFRAIndex:
                     exact_documents: set[str] = set()
                     morphology_documents: set[str] = set()
                     exact_version_ids: set[int] = set()
+                    exact_rows_by_id: dict[int, sqlite3.Row] = {}
                     for raw_term in term_sources[term]:
                         exact_rows = fetch_term_rows(build_fts_query(raw_term))
                         morphology_rows = fetch_term_rows(
@@ -874,10 +884,16 @@ class SFRAIndex:
                         )
                         exact_documents.update(row["source_path"] for row in exact_rows)
                         morphology_documents.update(row["source_path"] for row in morphology_rows)
-                        exact_version_ids.update(int(row["version_id"]) for row in exact_rows)
+                        for row in exact_rows:
+                            version_id = int(row["version_id"])
+                            exact_version_ids.add(version_id)
+                            if term.casefold() in query_anchor_terms:
+                                exact_rows_by_id[version_id] = row
                     term_document_frequency[term] = len(exact_documents | morphology_documents)
                     term_exact_document_paths[term] = exact_documents
                     term_exact_version_ids[term] = exact_version_ids
+                    if exact_rows_by_id:
+                        term_exact_rows[term] = exact_rows_by_id
 
                 def unique_identity_anchor_versions() -> set[int]:
                     """Keep a unique exact full-name anchor even when other query words hit elsewhere."""
@@ -910,32 +926,33 @@ class SFRAIndex:
                             or len(paths) * 100 > active_count * 5
                         ):
                             continue
-                        exact_versions = term_exact_version_ids.get(term, set())
-                        if not exact_versions:
+                        exact_rows = term_exact_rows.get(term, {})
+                        if not exact_rows:
                             continue
-                        for candidate in fallback_rows:
+                        best_span_score: tuple[int, int] | None = None
+                        best_span_ids: set[int] = set()
+                        for candidate in exact_rows.values():
                             version_id = int(candidate["version_id"])
-                            if (
-                                version_id not in exact_versions
-                                or candidate["source_path"] not in paths
-                            ):
+                            if candidate["source_path"] not in paths:
                                 continue
-                            source_fields = (
-                                candidate["raw_text"],
-                                candidate["title_original"],
-                                candidate["heading_original"],
-                                candidate["path_original"],
-                            )
+                            raw_text = candidate["raw_text"]
+                            if not isinstance(raw_text, str):
+                                continue
                             for anchor in anchors:
                                 name_pattern = re.compile(
-                                    rf"(?<!\w){re.escape(anchor)}\s+[A-ZА-ЯЁ][a-zа-яё]{{2,}}(?!\w)"
+                                    rf"(?<!\\w){re.escape(anchor)}\\s+[A-ZА-ЯЁ][a-zа-яё]{{2,}}(?!\\w)"
                                 )
-                                if any(
-                                    isinstance(value, str) and name_pattern.search(value)
-                                    for value in source_fields
-                                ):
-                                    allowed_ids.add(version_id)
-                                    break
+                                if not name_pattern.search(raw_text):
+                                    continue
+                                node_type = str(candidate["node_type"]).casefold()
+                                node_type_priority = 1 if node_type == "document" else 0
+                                span_score = (node_type_priority, len(raw_text.strip()))
+                                if best_span_score is None or span_score < best_span_score:
+                                    best_span_score = span_score
+                                    best_span_ids = {version_id}
+                                elif span_score == best_span_score:
+                                    best_span_ids.add(version_id)
+                        allowed_ids.update(best_span_ids)
                     return allowed_ids
 
                 if len(term_hits) < 2:

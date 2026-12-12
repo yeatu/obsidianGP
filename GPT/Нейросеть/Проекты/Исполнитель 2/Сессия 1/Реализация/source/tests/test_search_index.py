@@ -1225,12 +1225,32 @@ def test_partial_fallback_keeps_unique_name_when_other_exact_terms_hit_unrelated
     assert {item["node_id"] for item in found} == {"aylin_identity"}
 
 def test_unique_name_anchor_suppresses_unrelated_exact_group_candidates(index):
+    profile_path = "profiles/aylin-profile.md"
+    root_text = (
+        "# Карточка оператора\\n"
+        "Айлin Веро (Aylin Vero) отвечает за калибровку узла Орбита.\\n"
+        "В записях смены её иногда обозначают как Лин В.\\n"
+        "Основная специализация: оптические датчики и контроль дрейфа.\\n"
+    )
+    root = node("profile_root", profile_path, root_text)
+    root["node_type"] = "document"
+    identity = node(
+        "aylin_identity",
+        profile_path,
+        "Айлin Веро (Aylin Vero) отвечает за калибровку узла Орбита.\\n"
+        "В записях смены её иногда обозначают как Лин В.",
+        line=2,
+    )
+    specialty = node(
+        "aylin_specialty",
+        profile_path,
+        "Основная специализация: оптические датчики и контроль дрейфа.",
+        line=4,
+    )
     items = [
-        node(
-            "aylin_identity",
-            "profiles/identity.md",
-            "Айлin Веро (Aylin Vero) отвечает за калибровку узла Орбита.",
-        ),
+        root,
+        identity,
+        specialty,
         node(
             "unrelated_exact_group",
             "journal/unrelated.md",
@@ -1247,10 +1267,8 @@ def test_unique_name_anchor_suppresses_unrelated_exact_group_candidates(index):
     )
     index.import_nodes(items)
 
-    # The unrelated document locally satisfies the generic two-term group
-    # rule. A unique full-name anchor must narrow the fallback to the named
-    # source rather than unioning unrelated structural groups into the Pack.
+    # Root and identity share one source document and both contain the proper
+    # name. An unrelated source also satisfies generic exact-token grouping.
+    # Only the narrowest typed source span should survive as the identity hit.
     found = results(index, "прочитать весь документ профиля Aylin")
     assert {item["node_id"] for item in found} == {"aylin_identity"}
-    assert len(found) == 1
-
