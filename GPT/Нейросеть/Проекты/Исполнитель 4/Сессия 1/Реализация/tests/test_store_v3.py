@@ -1683,7 +1683,7 @@ def test_v3_writer_exhausts_retry_budget_without_partial_loser_commit() -> None:
         "computation_artifacts": 0,
     }
 
-def test_v3_writer_fast_forward_retry_preserves_both_chunked_payload_maps() -> None:
+def test_v3_high_level_interaction_writer_fast_forward_retry_preserves_chunked_payload_maps() -> None:
     from sfra_memory.reader import MemoryReader
 
     class CompetingChunkedV3AppendPort(FakeGitDataPort):
@@ -1697,23 +1697,16 @@ def test_v3_writer_fast_forward_retry_preserves_both_chunked_payload_maps() -> N
             self.commit_attempts += 1
             if self.inject_competing_append:
                 self.inject_competing_append = False
-                winning_record, winning_chunks = _chunked_interaction()
-                self.competing_result = MemoryStore(self).append_record_v3(
-                    **_append_args(
-                        "store-v3-chunked-concurrent-winner",
-                        winning_record,
-                        winning_chunks,
-                    )
+                winning_record = sample_interaction(
+                    content=("shared transcript prefix " + ("x" * 400_000) + ("w" * 600_000))
                 )
-                self.winning_entries = json.loads(
-                    b"".join(
-                        winning_chunks[part["path"]]
-                        for part in winning_record["transcript_payload"]["parts"]
-                    ).decode("utf-8")
-                )
-                self.winning_payload_paths = set(winning_chunks)
-                self.winning_manifest_part_count = len(
-                    winning_record["transcript_payload"]["parts"]
+                self.winning_entries = winning_record["entries"]
+                self.competing_result = MemoryStore(self).append_interaction_record_v3(
+                    winning_record,
+                    event_id="store-v3-high-level-chunked-concurrent-winner",
+                    actor_type="user",
+                    actor_id="synthetic-test",
+                    created_at=winning_record["created_at"],
                 )
             return super().commit_files(
                 updates,
@@ -1723,19 +1716,16 @@ def test_v3_writer_fast_forward_retry_preserves_both_chunked_payload_maps() -> N
             )
 
     port = _candidate_port(CompetingChunkedV3AppendPort())
-    losing_record, losing_chunks = _chunked_interaction(decision=True)
-    losing_entries = json.loads(
-        b"".join(
-            losing_chunks[part["path"]]
-            for part in losing_record["transcript_payload"]["parts"]
-        ).decode("utf-8")
+    losing_record = sample_interaction(
+        content=("shared transcript prefix " + ("x" * 400_000) + ("l" * 600_000))
     )
-    original = MemoryStore(port).append_record_v3(
-        **_append_args(
-            "store-v3-chunked-original-retries",
-            losing_record,
-            losing_chunks,
-        )
+    losing_entries = losing_record["entries"]
+    original = MemoryStore(port).append_interaction_record_v3(
+        losing_record,
+        event_id="store-v3-high-level-chunked-original-retries",
+        actor_type="user",
+        actor_id="synthetic-test",
+        created_at=losing_record["created_at"],
     )
 
     assert port.competing_result is not None
@@ -1748,8 +1738,18 @@ def test_v3_writer_fast_forward_retry_preserves_both_chunked_payload_maps() -> N
     assert original.commit_sha != port.competing_result.commit_sha
     assert port.force_used is False
 
-    # Both manifests must survive the reload/replan. Reader follows the final
-    # exact V3 map to distinct immutable descriptor/chunk objects for each event.
+    # Both high-level manifests survive reload/replan. The shared 400 KiB
+    # prefix produces one common immutable chunk across the two transcripts.
+    snapshot = port.snapshots[original.commit_sha]
+    winner_object = json.loads(port.read_file(original.commit_sha, port.competing_result.object_path))
+    original_object = json.loads(port.read_file(original.commit_sha, original.object_path))
+    winner_parts = winner_object["transcript_payload"]["parts"]
+    original_parts = original_object["transcript_payload"]["parts"]
+    winner_paths = {part["path"] for part in winner_parts}
+    original_paths = {part["path"] for part in original_parts}
+    assert len(winner_parts) == len(original_parts) == 3
+    assert len(winner_paths & original_paths) == 1
+
     reader = MemoryReader(port)
     restored_winner = reader.load_interaction_transcript(
         port.competing_result.object_sha256,
@@ -1762,15 +1762,14 @@ def test_v3_writer_fast_forward_retry_preserves_both_chunked_payload_maps() -> N
     assert restored_winner == port.winning_entries
     assert restored_original == losing_entries
 
-    snapshot = port.snapshots[original.commit_sha]
     head = json.loads(snapshot[EVENT_LEDGER_HEAD_PATH])
     assert head["event_count"] == 2
     assert head["previous_event_sha256"] == port.competing_result.event_sha256
-    winner_record = json.loads(snapshot[event_record_path(port.competing_result.event_sha256)])
-    original_record = json.loads(snapshot[event_record_path(original.event_sha256)])
-    assert winner_record["sequence"] == 1
-    assert original_record["sequence"] == 2
-    assert original_record["previous_event_sha256"] == port.competing_result.event_sha256
+    winner_event = json.loads(snapshot[event_record_path(port.competing_result.event_sha256)])
+    original_event = json.loads(snapshot[event_record_path(original.event_sha256)])
+    assert winner_event["sequence"] == 1
+    assert original_event["sequence"] == 2
+    assert original_event["previous_event_sha256"] == port.competing_result.event_sha256
 
     from sfra_memory.event_ledger import audit_event_ledger_stream
 
@@ -1782,19 +1781,14 @@ def test_v3_writer_fast_forward_retry_preserves_both_chunked_payload_maps() -> N
         scan_orphan_payload_chunks=True,
         scan_catalogue_objects=True,
     )
+    expected_payload_paths = winner_paths | original_paths
+    expected_manifest_part_count = len(winner_parts) + len(original_parts)
     assert audited.complete is True
     assert audited.event_count == audited.verified_event_count == 2
     assert audited.event_record_file_count == 2
     assert audited.orphan_event_record_count == 0
-    expected_payload_paths = set(losing_chunks) | port.winning_payload_paths
-    # Manifest occurrences are counted per record (four here), while the
-    # physical inventory and location map deduplicate the shared chunk.
-    expected_manifest_part_count = (
-        len(losing_record["transcript_payload"]["parts"])
-        + port.winning_manifest_part_count
-    )
-    assert audited.payload_chunks_verified == expected_manifest_part_count
-    assert audited.payload_chunk_file_count == len(expected_payload_paths)
+    assert audited.payload_chunks_verified == expected_manifest_part_count == 6
+    assert audited.payload_chunk_file_count == len(expected_payload_paths) == 5
     assert audited.orphan_payload_chunk_file_count == 0
     assert audited.audit_report is not None
     payload_counters = audited.audit_report["phase_counters"]["orphan_payload_chunks"]
