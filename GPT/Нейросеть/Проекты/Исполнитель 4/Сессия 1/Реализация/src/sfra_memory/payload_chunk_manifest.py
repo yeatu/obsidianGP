@@ -216,6 +216,7 @@ def verify_payload_chunk_manifest(
     manifest: PayloadChunkManifest,
     *,
     read_part: Callable[[PayloadChunkManifestPart], bytes | None],
+    on_verified_part: Callable[[PayloadChunkManifestPart, bytes], None] | None = None,
 ) -> PayloadChunkVerificationResult:
     """Verify every part and the aggregate digest without joining the payload.
 
@@ -227,6 +228,8 @@ def verify_payload_chunk_manifest(
         raise PayloadChunkManifestError("payload manifest must be parsed before content verification")
     if not callable(read_part):
         raise PayloadChunkManifestError("payload chunk reader callback is required")
+    if on_verified_part is not None and not callable(on_verified_part):
+        raise PayloadChunkManifestError("verified-part callback must be callable")
     if (
         type(manifest.version) is not int
         or manifest.version not in {1, 2}
@@ -317,6 +320,8 @@ def verify_payload_chunk_manifest(
         if observed_total > manifest.byte_size or observed_total > MAX_PAYLOAD_MANIFEST_BYTES:
             raise PayloadChunkManifestError("verified payload chunks exceed the aggregate manifest size")
         running_hash.update(chunk)
+        if on_verified_part is not None:
+            on_verified_part(part, chunk)
 
     aggregate_digest = "sha256:" + running_hash.hexdigest()
     if observed_total != manifest.byte_size or aggregate_digest != manifest.sha256:
