@@ -663,7 +663,7 @@ class EventLedgerIndexPair:
             raise EventLedgerIndexError("event sequence index does not match the streamed event")
         self._verify_event_mapping_roots(id_key, event_sha256, sequence)
 
-    def verify_event_from_ordered_page(
+    def _verify_event_from_ordered_page(
         self,
         event_id: str,
         event_sha256: str,
@@ -2828,7 +2828,7 @@ def audit_event_ledger_stream(
             if event.get("previous_event_sha256") != previous_event_sha:
                 raise EventLedgerStreamAuditError(f"event record {sequence} breaks the previous-event hash chain")
             try:
-                pair.verify_event_from_ordered_page(event["event_id"], event_sha, sequence)
+                pair._verify_event_from_ordered_page(event["event_id"], event_sha, sequence)
             except EventLedgerIndexError as exc:
                 raise EventLedgerStreamAuditError(
                     f"event record {sequence} index membership failed: {exc}"
