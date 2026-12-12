@@ -85,6 +85,40 @@ def validate_taxonomy(taxonomy: Mapping[str, Any]) -> None:
     )
 
 
+def validate_taxonomy_activation_preserves_review_snapshot(
+    review_snapshot: Mapping[str, Any],
+    active_snapshot: Mapping[str, Any],
+) -> None:
+    """Require activation to preserve every field of the exact reviewed snapshot.
+
+    Activation is a review decision, not a taxonomy edit. The active snapshot
+    must therefore be byte-semantically identical to the preceding review
+    snapshot after normalizing only the status and review-decision fields.
+    """
+    reviewed = _mapping(review_snapshot, "review taxonomy snapshot")
+    active = _mapping(active_snapshot, "active taxonomy snapshot")
+    if reviewed.get("status") != "review" or reviewed.get("review") is not None:
+        raise FacetValidationError(
+            "taxonomy activation predecessor is not an undecided review snapshot"
+        )
+    decision = _mapping(active.get("review"), "active taxonomy review decision")
+    if (
+        active.get("status") != "active"
+        or decision.get("outcome") != "approved"
+    ):
+        raise FacetValidationError(
+            "taxonomy activation does not contain an approved active review"
+        )
+
+    normalized_active = dict(active)
+    normalized_active["status"] = "review"
+    normalized_active["review"] = None
+    if normalized_active != dict(reviewed):
+        raise FacetValidationError(
+            "taxonomy activation changed the exact reviewed snapshot"
+        )
+
+
 def _assert_acyclic(parents: Mapping[str, Any], label: str) -> None:
     visiting: set[str] = set()
     visited: set[str] = set()
