@@ -1846,8 +1846,32 @@ def test_v3_store_refuses_missing_lineage_sidecar_after_assignment_history() -> 
     proposed = MemoryStore(port).append_record_v3(
         **_v3_assignment_args(proposal, "store-v3-missing-lineage-sidecar-seed")
     )
-    port.snapshots[proposed.commit_sha].pop(FACET_ASSIGNMENT_LINEAGE_HEAD_PATH)
+    original_sidecar = port.read_file(
+        proposed.commit_sha,
+        FACET_ASSIGNMENT_LINEAGE_HEAD_PATH,
+    )
+    assert original_sidecar is not None
+
+    # Model a damaged descendant snapshot through an immutable commit. Never
+    # delete bytes behind the already-issued proposal SHA.
+    sidecarless_commit = port.commit_files(
+        {},
+        expected_head=proposed.commit_sha,
+        message="synthetic descendant with missing assignment lineage sidecar",
+        remove_paths=(FACET_ASSIGNMENT_LINEAGE_HEAD_PATH,),
+    )
+    assert sidecarless_commit != proposed.commit_sha
+    assert port.read_file(
+        proposed.commit_sha,
+        FACET_ASSIGNMENT_LINEAGE_HEAD_PATH,
+    ) == original_sidecar
+    assert port.read_file(
+        sidecarless_commit,
+        FACET_ASSIGNMENT_LINEAGE_HEAD_PATH,
+    ) is None
+
     before_commits = port.commits
+    before_snapshots = len(port.snapshots)
     with pytest.raises(MemoryStoreError, match="required lineage sidecar"):
         MemoryStore(port).append_record_v3(
             **_append_args(
@@ -1855,9 +1879,9 @@ def test_v3_store_refuses_missing_lineage_sidecar_after_assignment_history() -> 
                 sample_interaction("do not silently ignore assignment history"),
             )
         )
-    assert port.head == proposed.commit_sha
+    assert port.head == sidecarless_commit
     assert port.commits == before_commits
-    assert len(port.snapshots) == 2
+    assert len(port.snapshots) == before_snapshots
 
 
 def test_v3_store_rejects_cardinality_conflict_and_second_review_successor() -> None:
