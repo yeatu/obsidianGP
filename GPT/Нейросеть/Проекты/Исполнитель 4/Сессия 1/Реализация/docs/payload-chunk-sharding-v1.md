@@ -320,3 +320,22 @@ This block supersedes earlier exact-head entries above where the listed PRs have
 - **#959 persisted B+ point-lookup allocation test:** HEAD `d5456c7785053a9cb2e44b8e7d0e741cd25087f2`; Producer **2 passed** (#49006961940), Foundation **in progress** (#49006961956). After cache clearing, it asserts one selected reference per internal level on a hit and root-only read/zero child refs on an out-of-range miss. This complements #953's builder/in-memory constructor-count regression.
 
 All PRs remain synthetic, Draft/open and unmerged pending exact-head checks, stack sequencing and owner acceptance. No production payloads, live source/Vault reads, migration, taxonomy activation, W1, deployment/permissions or Gateway work are included.
+
+
+
+## Final exact-head payload / Store / Reader checkpoint — 12 December 2026
+
+This is the newest authoritative status block; older pending entries above are historical.
+
+- **#919 composite candidate V3 Store snapshot:** exact HEAD `084a2308dc3141d99e40940539960ad8038d4c23`. Foundation **914 passed in 148.60s** (#49004014901); Producer **2 passed** (#49004014836). Entity, Relation, Interaction, Artifact and facet assignments reconcile through one synthetic immutable commit.
+- **#945 Knowledge idempotent replay Registry integrity:** HEAD `6c2a5221c75ae25f9de3f25a426e67fc853663a5`. Foundation **913 passed in 95.48s** (#49003149258); Producer **2 passed** (#49003149174).
+- **#954 typed assignment replay integrity:** HEAD `8fb1ee59d54fbebe2ef3f499a11ea71659126a3b`. Foundation **918 passed in 123.54s** (#49005382066); Producer **2 passed** (#49005382008). Exact current Registry and typed target are revalidated on replay.
+- **#952 preferred taxonomy replay/capacity candidate:** HEAD `2e52c73c4c46487aa93eb998db88be5dfb6aadd8`. Foundation **935 passed in 145.29s** (#49006438706); Producer **2 passed** (#49006438658). Exact review-v501/1,000-path replay is allowed; new proposal slot 1,001 is rejected before commit.
+- **#951 consolidated taxonomy/Entity Reader tests:** HEAD `4dda2f8b7979647e609fa1a30aa0773851f60d8d`. Foundation **932 passed in 146.47s** (#49003954492); Producer **2 passed** (#49003954507). Includes all tests from #942 and #943 plus two additional regressions.
+- **#953 B+ point lookup allocation reduction:** HEAD `b645f7f1eb73f6fa7870a85df516f2fa78a067c5`. Foundation **906 passed in 240.11s** (#49004925501); Producer **2 passed** (#49004925520).
+- **#938 canonical optimized 65k Auditor replay:** HEAD `12e339182376e2d1b0f565bde7e15aa10177b64c`. Foundation **907 passed in 803.97s** (#49005848196); Producer **2 passed** (#49005848063).
+- **#957 duplicate optimized 65k replay:** HEAD `06ac6037755e5a28f8327d2b745dae2a3fa8712b`. Foundation **907 passed in 537.61s** (#49005803876); Producer **2 passed** (#49005803873). Same test coverage as #938; #938 is preferred because it preserves the original 65k test branch history.
+- **#959 persisted B+ point lookup test:** HEAD `d5456c7785053a9cb2e44b8e7d0e741cd25087f2`. Foundation **907 passed in 131.06s** (#49006961956); Producer **2 passed** (#49006961940). It forces persisted node hydration and verifies hit/miss allocation/read behaviour after clearing caches.
+- **#884 documentation checkpoint:** HEAD `06e329bbdcc80ef1c82b95f1ef0eacb3efd8742a`. Foundation **827 passed in 73.78s** (#49007145488); Producer **2 passed** (#49007145473). Exactly two Markdown files.
+
+All candidates remain Draft/open and unmerged pending owner acceptance and stack sequencing. No production payloads, live source/Vault reads, migration, taxonomy activation, W1, deployment/permissions or Gateway work are included.
