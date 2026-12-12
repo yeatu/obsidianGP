@@ -823,6 +823,35 @@ def test_v3_store_accepts_utf8_codepoint_split_across_payload_chunks() -> None:
     assert len(port.snapshots) == 2
 
 
+def test_v3_high_level_interaction_rejects_deeply_nested_entries_before_commit() -> None:
+    port = _candidate_port()
+    original_head = port.head
+    interaction = sample_interaction(content="")
+    nested_value: dict[str, object] = {"leaf": "synthetic"}
+    for _ in range(10_000):
+        nested_value = {"value": nested_value}
+    interaction["entries"] = [{
+        "entry_type": "message",
+        "nested": nested_value,
+    }]
+
+    with pytest.raises(
+        MemoryStoreError,
+        match="interaction transcript cannot be canonically serialized within the configured bounds",
+    ):
+        MemoryStore(port).append_interaction_record_v3(
+            interaction,
+            event_id="store-v3-high-level-deep-nesting-before-commit",
+            actor_type="user",
+            actor_id="synthetic-test",
+            created_at=interaction["created_at"],
+        )
+
+    assert port.head == original_head
+    assert port.commits == 0
+    assert len(port.snapshots) == 1
+
+
 def test_v3_store_rejects_deeply_nested_chunked_transcript_before_commit() -> None:
     record = sample_interaction(content="")
     nesting_depth = 10_000
