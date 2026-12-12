@@ -878,7 +878,7 @@ def test_v3_artifact_store_reader_and_public_auditor_share_exact_commit() -> Non
         scan_catalogue_objects=True,
     )
     assert audited.complete is True
-    assert audited.commit_sha == appended.commit_sha
+    assert audited.commit_sha == appended_interaction.commit_sha
     total_payload_chunks = len(parts) + len(interaction_parts)
     assert audited.event_count == audited.verified_event_count == 2
     assert audited.event_record_file_count == 2
