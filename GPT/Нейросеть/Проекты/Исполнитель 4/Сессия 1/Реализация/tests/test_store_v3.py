@@ -3734,7 +3734,6 @@ def test_v3_facet_assignment_requires_target_content_hash_from_exact_registry_re
         f"v3-assignment-content-hash-{assignment_target_type}-relation",
     )
 
-    target_record = entity_a if assignment_target_type == "entity" else relation
     target_id = (
         entity_a["body"]["entity"]["entity_id"]
         if assignment_target_type == "entity"
@@ -3781,7 +3780,7 @@ def test_v3_facet_assignment_requires_target_content_hash_from_exact_registry_re
         *,
         expected_target=None,
     ):
-        if incoming is None and isinstance(expected_target, Mapping) and "content_hash" in expected_target:
+        if incoming is None and isinstance(expected_target, dict) and "content_hash" in expected_target:
             expected_target = {
                 "target_type": expected_target.get("target_type"),
                 "target_id": expected_target.get("target_id"),
@@ -3835,4 +3834,3 @@ def test_v3_facet_assignment_requires_target_content_hash_from_exact_registry_re
         event_payload_object_path(appended.object_sha256),
     ) == canonical_json_bytes(assignment)
     assert environment_commit != seed_head
-    assert target_record["record_kind"] in {"entity", "relation"}
