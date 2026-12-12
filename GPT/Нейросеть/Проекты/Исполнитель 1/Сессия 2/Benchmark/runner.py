@@ -17,11 +17,13 @@ import tempfile
 import uuid
 from typing import Any, Mapping, Sequence
 
-CORPUS_DIGEST = "sha256:915304e812906f64003d9aacb0dd4b7701f7fbcf4f24fdc3cda21d1108b13068"
-CORPUS_VERSION = "1.0.0"
-RUNNER_VERSION = "1.0.0"
+CORPUS_DIGEST = "sha256:ea0e82855aa6e540c90fa888fb5f3f91dcb5bc2d9001b0be3cac7107c805d916"
+CORPUS_VERSION = "1.0.1"
+RUNNER_VERSION = "1.0.1"
 REPO_ROOT = Path(__file__).resolve().parents[6]
 CORPUS_DIR = REPO_ROOT / "GPT/Нейросеть/Проекты/Аналитик 1/Сессия 4/Issue 41"
+CORPUS_FILE = CORPUS_DIR / "corpus.v1.0.1.json"
+CORPUS_SCHEMA_FILE = CORPUS_DIR / "gold-case.schema.json"
 E1_DIR = REPO_ROOT / "GPT/Нейросеть/Проекты/Исполнитель 1/Сессия 1/Реализация"
 E2_DIR = REPO_ROOT / "GPT/Нейросеть/Проекты/Исполнитель 2/Сессия 1/Реализация/source"
 B1_DIR = REPO_ROOT / "GPT/Нейросеть/Проекты/Исполнитель 3/Сессия 1/Реализация/Этап Б1"
@@ -1095,10 +1097,7 @@ def _render_markdown(report: Mapping[str, Any]) -> str:
 
 
 def run_benchmark(output_dir: Path) -> dict[str, Any]:
-    corpus, digest = validate_corpus(
-        CORPUS_DIR / "corpus.v1.json",
-        CORPUS_DIR / "gold-case.schema.json",
-    )
+    corpus, digest = validate_corpus(CORPUS_FILE, CORPUS_SCHEMA_FILE)
     node_map = {
         node["node_id"]: {**node, "source_path": document["source_path"]}
         for document in corpus["documents"]
