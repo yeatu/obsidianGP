@@ -419,6 +419,7 @@ def test_candidate_v2_session_restore_and_recent_context_use_bounded_family_page
         if family == "interaction_records"
     ]
     assert len(interaction_pages) == 4
+    assert {family for family, _cursor in page_calls} == {"interaction_records"}
     assert len({commit_sha for commit_sha, _path in port.calls}) == 1
     assert {commit_sha for commit_sha, _path in port.calls} == {COMMIT}
     assert not hasattr(port, "list_paths")
