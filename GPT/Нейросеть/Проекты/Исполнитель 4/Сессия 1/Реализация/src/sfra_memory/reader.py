@@ -1046,7 +1046,7 @@ class MemoryReader:
         # belongs to one knowledge target. Reject orphaned or ambiguous targets
         # instead of silently hiding them from search and review.
         knowledge_target_types = {
-            "document", "node", "passage", "entity", "claim", "fact",
+            "document", "node", "passage", "entity", "relation", "claim", "fact",
             "event", "decision", "plan", "question",
         }
         for assignment_digest, assignment in catalogue_assignments.items():
