@@ -139,12 +139,12 @@ def test_event_membership_after_ordered_page_skips_duplicate_ordered_lookup(monk
     monkeypatch.setattr(pair.ordered, "get", unexpected_ordered_lookup)
     monkeypatch.setattr(pair.event_ids, "get", track_id_lookup)
     monkeypatch.setattr(pair.event_digests, "get", track_digest_lookup)
-    assert pair.verify_event_from_ordered_page(event_id, digest, sequence) is None
+    assert pair._verify_event_from_ordered_page(event_id, digest, sequence) is None
     assert id_lookup_keys == [event_id_key(event_id)]
     assert digest_lookup_keys == [digest]
 
     with pytest.raises(EventLedgerIndexError, match="event-ID index"):
-        pair.verify_event_from_ordered_page("not-in-the-index", digest, sequence)
+        pair._verify_event_from_ordered_page("not-in-the-index", digest, sequence)
     assert id_lookup_keys == [event_id_key(event_id), event_id_key("not-in-the-index")]
 
 
