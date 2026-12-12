@@ -315,9 +315,10 @@ class _CanonicalInteractionEntriesProjector:
     are never materialized.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, entry_validator: Any) -> None:
         self._utf8 = codecs.getincrementaldecoder("utf-8")("strict")
         self._decoder = json.JSONDecoder()
+        self._entry_validator = entry_validator
         self._entry_parts: list[str] = []
         self._object_depth = 0
         self._array_depth = 0
@@ -481,6 +482,12 @@ class _CanonicalInteractionEntriesProjector:
                     raise _CanonicalInteractionEntriesError(
                         "transcript entry is not canonical JSON"
                     )
+                try:
+                    self._entry_validator.validate(item)
+                except ValidationError:
+                    raise _CanonicalInteractionEntriesError(
+                        "transcript entry does not match the exact Interaction schema"
+                    ) from None
                 if item.get("entry_type") == "decision":
                     self.has_decisions = True
                 self._entry_parts.clear()
@@ -499,6 +506,7 @@ def _prepare_payload(
     record_kind: str,
     supplied: Mapping[str, Any],
     additional_objects: Mapping[str, bytes] | None,
+    interaction_schema: Mapping[str, Any] | None = None,
 ) -> _PreparedPayload:
     from .store import MemoryStoreError
 
@@ -614,8 +622,30 @@ def _prepare_payload(
             "additional payload chunks must exactly match new or byte-identical reused manifest locations"
         )
 
+    entry_validator = None
+    if record_kind == "interaction_record":
+        try:
+            entry_schema = interaction_schema["properties"]["entries"]["items"]
+        except (KeyError, TypeError):
+            raise MemoryStoreError(
+                "exact Interaction schema does not define an entry-item schema"
+            ) from None
+        if not isinstance(entry_schema, Mapping):
+            raise MemoryStoreError(
+                "exact Interaction schema does not define a usable entry-item schema"
+            )
+        try:
+            entry_validator = Draft202012Validator(
+                entry_schema,
+                format_checker=FormatChecker(),
+            )
+        except SchemaError:
+            raise MemoryStoreError(
+                "exact Interaction entry-item schema is invalid"
+            ) from None
+
     transcript_projector = (
-        _CanonicalInteractionEntriesProjector()
+        _CanonicalInteractionEntriesProjector(entry_validator)
         if record_kind == "interaction_record"
         else None
     )
@@ -730,7 +760,7 @@ def append_record_v3(
 
     for _attempt in range(store.max_retries):
         head = store.port.branch_head(MEMORY_BRANCH)
-        store._schema_validate(head, schema_name, supplied)
+        record_schema = store._schema_validate(head, schema_name, supplied)
         catalogue_raw = _read_exact(store, head, _CATALOGUE_PATH)
         if not isinstance(catalogue_raw, bytes):
             raise MemoryStoreError("candidate v2 catalogue is missing")
@@ -764,6 +794,9 @@ def append_record_v3(
                 record_kind,
                 supplied,
                 additional_objects,
+                interaction_schema=(
+                    record_schema if record_kind == "interaction_record" else None
+                ),
             )
         except MemoryStoreError:
             raise
