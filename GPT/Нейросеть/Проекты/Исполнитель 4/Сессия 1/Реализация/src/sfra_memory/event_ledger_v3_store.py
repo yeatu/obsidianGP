@@ -180,7 +180,13 @@ def _empty_legacy_head(store: Any, head: str, catalogue: Mapping[str, Any]) -> N
         )
 
 
-def _load_v3_writer(store: Any, head: str, catalogue: Mapping[str, Any]) -> EventLedgerV3IndexWriter:
+def _load_v3_writer(
+    store: Any,
+    head: str,
+    catalogue: Mapping[str, Any],
+    *,
+    max_event_count: int | None = None,
+) -> EventLedgerV3IndexWriter:
     from .store import MemoryStoreError
 
     raw_head = _read_exact(store, head, EVENT_LEDGER_HEAD_PATH)
@@ -230,6 +236,15 @@ def _load_v3_writer(store: Any, head: str, catalogue: Mapping[str, Any]) -> Even
         )
     ):
         raise MemoryStoreError("candidate EventLedger HEAD is malformed or inconsistent")
+
+    if max_event_count is not None:
+        if type(max_event_count) is not int or max_event_count < 0:
+            raise ValueError("max_event_count must be a non-negative integer")
+        if event_count > max_event_count:
+            raise MemoryStoreError(
+                "candidate taxonomy EventLedger replay exceeds the public Auditor "
+                f"work-page limit of {max_event_count} EventRecords"
+            )
 
     root_bytes = _read_exact(store, head, ledger_head["root_path"])
     if not isinstance(root_bytes, bytes) or content_digest(root_bytes) != root_sha:
@@ -1620,7 +1635,12 @@ def propose_taxonomy_v3(
             if catalogue.get("format") != "sfra.memory.catalogue.v2":
                 raise MemoryStoreError("candidate v3 taxonomy proposals require a v2 catalogue")
 
-            writer = _load_v3_writer(store, head, catalogue)
+            writer = _load_v3_writer(
+                store,
+                head,
+                catalogue,
+                max_event_count=MAX_AUDIT_EVENT_WORK_PAGES_PER_INVOCATION,
+            )
             if writer.event_count != catalogue.get("generation"):
                 raise MemoryStoreError(
                     "candidate catalogue generation and v3 EventLedger count diverged"
