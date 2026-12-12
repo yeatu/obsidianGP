@@ -792,7 +792,7 @@ def append_record_v3(
 
     for _attempt in range(store.max_retries):
         head = store.port.branch_head(MEMORY_BRANCH)
-        store._schema_validate(
+        record_schema = store._schema_validate(
             head,
             schema_name,
             supplied,
@@ -897,6 +897,9 @@ def append_record_v3(
                     record_kind,
                     supplied,
                     additional_objects,
+                    interaction_schema=(
+                        record_schema if record_kind == "interaction_record" else None
+                    ),
                 )
             except MemoryStoreError:
                 raise
