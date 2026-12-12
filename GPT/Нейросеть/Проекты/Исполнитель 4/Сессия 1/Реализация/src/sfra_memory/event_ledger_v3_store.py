@@ -647,6 +647,7 @@ def append_record_v3(
     from .store import (
         AppendResult,
         IdempotencyConflict,
+        MemorySchemaError,
         MemoryStoreError,
     )
 
@@ -710,6 +711,18 @@ def append_record_v3(
             supplied,
             validate_facet_semantics=(record_kind != "facet_assignment"),
         )
+        if record_kind == "facet_assignment":
+            assignment_state = supplied.get("state")
+            if assignment_state == "superseded":
+                raise MemorySchemaError(
+                    "candidate v3 Store does not yet support superseded assignment records; "
+                    "the public Auditor only accepts explicit confirmed/rejected/disputed review successors"
+                )
+            if assignment_state == "proposed" and supplied.get("supersedes") is not None:
+                raise MemorySchemaError(
+                    "candidate v3 proposed assignments cannot carry a supersedes predecessor; "
+                    "predecessor edges are reserved for explicit confirmed/rejected/disputed review successors"
+                )
         catalogue_raw = _read_exact(store, head, _CATALOGUE_PATH)
         if not isinstance(catalogue_raw, bytes):
             raise MemoryStoreError("candidate v2 catalogue is missing")
@@ -887,6 +900,43 @@ def append_record_v3(
                     raise MemoryStoreError("idempotent v3 event is missing its catalogue membership entry")
             except CatalogueIndexError as exc:
                 raise MemoryStoreError(f"idempotent v3 catalogue index verification failed: {exc}") from exc
+            if (
+                record_kind == "knowledge_record"
+                and supplied.get("record_kind") in {"entity", "relation"}
+            ):
+                # An exact event/object replay is not sufficient when the
+                # current descendant's Entity Registry is damaged. Reconcile
+                # the typed stable target against this exact current catalogue
+                # before reporting the replay as successful.
+                knowledge_record_kind = supplied["record_kind"]
+                knowledge_body = supplied.get("body")
+                typed_record = (
+                    knowledge_body.get(knowledge_record_kind)
+                    if isinstance(knowledge_body, Mapping)
+                    else None
+                )
+                target_id_field = f"{knowledge_record_kind}_id"
+                target_id = (
+                    typed_record.get(target_id_field)
+                    if isinstance(typed_record, Mapping)
+                    else None
+                )
+                if not isinstance(target_id, str) or not target_id:
+                    raise MemoryStoreError(
+                        "idempotent knowledge record typed target identity is missing"
+                    )
+                store._validate_candidate_entity_registry_append(
+                    head,
+                    index_pair,
+                    old_pointer["count"],
+                    None,
+                    lambda exact_head, path: _read_exact(store, exact_head, path),
+                    expected_target={
+                        "target_type": knowledge_record_kind,
+                        "target_id": target_id,
+                    },
+                )
+
             return AppendResult(
                 branch=MEMORY_BRANCH,
                 commit_sha=head,
@@ -916,6 +966,25 @@ def append_record_v3(
         if record_kind == "facet_assignment":
             if lineage_index is None:
                 raise MemoryStoreError("candidate facet assignment cannot append without its lineage sidecar")
+            knowledge_index_pair = None
+            knowledge_record_count = None
+            assignment_target = supplied.get("target")
+            if (
+                isinstance(assignment_target, Mapping)
+                and assignment_target.get("target_type") in {"entity", "relation"}
+            ):
+                (
+                    knowledge_index_pair,
+                    knowledge_pointer,
+                    _knowledge_root_path,
+                    _knowledge_root_bytes,
+                ) = _catalogue_index(
+                    store,
+                    head,
+                    catalogue,
+                    "knowledge_records",
+                )
+                knowledge_record_count = knowledge_pointer["count"]
             facet_assignment_cardinality_one = store._validate_candidate_facet_assignment_append(
                 head,
                 catalogue,
@@ -925,6 +994,8 @@ def append_record_v3(
                 actor_id=actor_id,
                 event_created_at=created_at,
                 next_sequence=sequence,
+                knowledge_index_pair=knowledge_index_pair,
+                knowledge_record_count=knowledge_record_count,
             )
         try:
             previous_event_sha = writer.tail_event_sha256
@@ -1116,7 +1187,6 @@ def append_record_v3(
         )
 
     raise BranchConflict("memory branch changed during each bounded candidate v3 write attempt")
-
 
 
 def _preflight_taxonomy_snapshot_capacity(
@@ -1649,3 +1719,4 @@ def propose_taxonomy_v3(
     raise BranchConflict(
         "taxonomy proposal lost each bounded candidate V3 update attempt"
     )
+

@@ -817,8 +817,27 @@ class MemoryReader:
                 and target.get("target_id") == record.get("interaction_id")
             )
         target_id = target.get("target_id")
-        candidates = {record.get("record_id")}
         body = record.get("body")
+        if target.get("target_type") == "entity":
+            if record.get("record_kind") != "entity":
+                return False
+            entity = body.get("entity") if isinstance(body, Mapping) else None
+            return (
+                isinstance(entity, Mapping)
+                and isinstance(entity.get("entity_id"), str)
+                and target_id == entity["entity_id"]
+            )
+        if target.get("target_type") == "relation":
+            if record.get("record_kind") != "relation":
+                return False
+            relation = body.get("relation") if isinstance(body, Mapping) else None
+            return (
+                isinstance(relation, Mapping)
+                and isinstance(relation.get("relation_id"), str)
+                and target_id == relation["relation_id"]
+            )
+
+        candidates = {record.get("record_id")}
         if isinstance(body, Mapping):
             entity = body.get("entity")
             relation = body.get("relation")
@@ -1046,7 +1065,7 @@ class MemoryReader:
         # belongs to one knowledge target. Reject orphaned or ambiguous targets
         # instead of silently hiding them from search and review.
         knowledge_target_types = {
-            "document", "node", "passage", "entity", "claim", "fact",
+            "document", "node", "passage", "entity", "relation", "claim", "fact",
             "event", "decision", "plan", "question",
         }
         for assignment_digest, assignment in catalogue_assignments.items():
