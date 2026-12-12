@@ -5129,9 +5129,6 @@ def test_v3_facet_assignment_idempotent_replay_rejects_corrupt_current_knowledge
 
 
 @pytest.mark.parametrize("assignment_target_type", ["entity", "relation"])
-
-
-@pytest.mark.parametrize("assignment_target_type", ["entity", "relation"])
 def test_v3_facet_assignment_idempotent_replay_rejects_missing_typed_target_in_valid_registry(
     assignment_target_type: str,
     monkeypatch,
