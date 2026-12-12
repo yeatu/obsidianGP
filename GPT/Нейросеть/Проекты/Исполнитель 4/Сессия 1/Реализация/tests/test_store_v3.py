@@ -1396,3 +1396,55 @@ def test_v3_high_level_chunk_partition_is_unique_minimal_and_blob_bounded(total_
             previous_parts * target - previous_parts * (previous_parts - 1) // 2
         )
         assert total_bytes > previous_capacity
+
+def test_v3_high_level_payload_helpers_reject_total_size_over_limit_before_commit(monkeypatch) -> None:
+    from sfra_memory import store as store_module
+
+    port = _candidate_port()
+    store = MemoryStore(port)
+    before = port.head
+    monkeypatch.setattr(store_module, "_MAX_ARTIFACT_BYTES", 64)
+
+    oversized_interaction = sample_interaction(content="x" * 100)
+    with pytest.raises(
+        MemoryStoreError,
+        match="interaction transcript exceeds the configured total size limit",
+    ):
+        store.append_interaction_record_v3(
+            oversized_interaction,
+            event_id="store-v3-oversized-interaction-before-commit",
+            actor_type="user",
+            actor_id="synthetic-test",
+            created_at=oversized_interaction["created_at"],
+        )
+
+    artifact = {
+        "format": "sfra.computation-artifact.v1",
+        "schema_version": 1,
+        "artifact_kind": "other",
+        "created_at": "2026-12-12T12:00:00Z",
+        "source_binding": {
+            "repository": "yeatu/obsidianGP",
+            "branch": "main",
+            "commit_sha": "a" * 40,
+            "scope": "ГП/",
+        },
+        "producer": {"component": "synthetic-test", "version": "1", "schema_version": 1},
+        "payload": {"media_type": "application/octet-stream"},
+    }
+    with pytest.raises(
+        MemoryStoreError,
+        match="artifact payload exceeds the configured total size limit",
+    ):
+        store.append_artifact_payload_v3(
+            artifact,
+            b"x" * 65,
+            event_id="store-v3-oversized-artifact-before-commit",
+            actor_type="system",
+            actor_id="synthetic-test",
+            created_at=artifact["created_at"],
+        )
+
+    assert port.head == before
+    assert port.commits == 0
+    assert len(port.snapshots) == 1
