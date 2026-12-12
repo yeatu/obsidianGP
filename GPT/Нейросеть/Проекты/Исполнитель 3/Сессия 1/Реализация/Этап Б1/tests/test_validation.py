@@ -141,11 +141,13 @@ def test_literal_task_marker_ignores_html_comments_and_raw_html_code_or_quote_bl
     html_pre = "<pre>\n- [ ] code example\nTODO: code example\n</pre>"
     html_code = "<code>\n- [ ] code example\n</code>"
     html_quote = "<blockquote>\n- [ ] quoted task\n</blockquote>"
+    html_pre_commented_close = "<pre>\n<!-- </pre> -->\n- [ ] code hidden after commented close\n</pre>"
 
     assert not has_literal_task_marker(commented, markers)
     assert not has_literal_task_marker(html_pre, markers)
     assert not has_literal_task_marker(html_code, markers)
     assert not has_literal_task_marker(html_quote, markers)
+    assert not has_literal_task_marker(html_pre_commented_close, markers)
     assert has_literal_task_marker("<!-- note -->\n- [ ] real task", markers)
     assert has_literal_task_marker("- [ ] real task <!-- note -->", markers)
 
