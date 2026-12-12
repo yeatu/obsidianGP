@@ -32,11 +32,16 @@ _ALLOWED_FIELDS = frozenset({
     "entities",
     "facets",
     "zones",
+    "excluded_paths",
+    "literal_line_markers",
     "budget_tokens",
     "known",
     "focus",
 })
-_ARRAY_FIELDS = ("entities", "facets", "zones", "known", "focus")
+_ARRAY_FIELDS = (
+    "entities", "facets", "zones", "excluded_paths", "literal_line_markers",
+    "known", "focus",
+)
 _FOCUS_ARRAY_FIELDS = ("entities", "facets", "terms")
 _FOCUS_FIELDS = frozenset({"id", "label", *_FOCUS_ARRAY_FIELDS, "match_mode"})
 
@@ -319,6 +324,8 @@ def build_search_vault_handler(
         entities: list[NonEmptyString] | None = None,
         facets: list[NonEmptyString] | None = None,
         zones: list[NonEmptyString] | None = None,
+        excluded_paths: list[NonEmptyString] | None = None,
+        literal_line_markers: list[NonEmptyString] | None = None,
         budget_tokens: PositiveBudget = 3000,
         known: list[PublishedKnownVersionInput] | None = None,
         focus: list[PublishedFocusInput] | None = None,
@@ -337,6 +344,10 @@ def build_search_vault_handler(
             arguments["facets"] = facets
         if zones is not None:
             arguments["zones"] = zones
+        if excluded_paths is not None:
+            arguments["excluded_paths"] = excluded_paths
+        if literal_line_markers is not None:
+            arguments["literal_line_markers"] = literal_line_markers
         if known is not None:
             arguments["known"] = known
         if focus is not None:

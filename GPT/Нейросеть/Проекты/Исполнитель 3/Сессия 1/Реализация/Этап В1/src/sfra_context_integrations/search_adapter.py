@@ -14,6 +14,7 @@ from sfra_context_builder.models import (
     SearchRequest,
     SnapshotIdentity,
 )
+from sfra_context_builder.validation import has_literal_task_marker
 
 from .snapshot import PinnedSnapshot, SnapshotBindingError, require_pinned_snapshot
 from .cloud_snapshot_binding import (
@@ -231,6 +232,9 @@ class E2SearchAdapter:
         candidates: list[RetrievalCandidate] = []
         source_rejections = 0
         zone_filtered = 0
+        excluded_path_filtered = 0
+        literal_marker_filtered = 0
+        literal_marker_checked = 0
         zone_requested = bool(request.zones)
         allowed_zones = set(request.zones)
 
@@ -240,6 +244,9 @@ class E2SearchAdapter:
             expected_hash = _text(hit.get("content_hash"), f"results[{order}].content_hash")
             hit_path = _text(hit.get("source_path"), f"results[{order}].source_path")
             heading_path = _string_tuple(hit.get("heading_path"), f"results[{order}].heading_path")
+            if hit_path in request.excluded_paths:
+                excluded_path_filtered += 1
+                continue
             line_start = _positive_int(hit.get("line_start"), f"results[{order}].line_start")
             line_end = _non_negative_int(hit.get("line_end"), f"results[{order}].line_end")
             e2_raw_text = hit.get("raw_text")
@@ -374,6 +381,12 @@ class E2SearchAdapter:
                 ))
                 continue
 
+            if request.literal_line_markers:
+                literal_marker_checked += 1
+                if not has_literal_task_marker(raw_text, request.literal_line_markers):
+                    literal_marker_filtered += 1
+                    continue
+
             generation = node.get("index_generation")
             if isinstance(generation, bool) or not isinstance(generation, int) or generation < 0:
                 raise SearchAdapterError(
@@ -490,6 +503,25 @@ class E2SearchAdapter:
                 from_retrieval=True,
             ))
 
+        if request.excluded_paths:
+            diagnostics.append(_diagnostic(
+                "excluded_source_path_post_filter_applied",
+                "info",
+                "Exact source-path exclusions were applied before E1 source hydration.",
+                details={"excluded_path_count": len(request.excluded_paths), "filtered_hit_count": excluded_path_filtered},
+            ))
+        if request.literal_line_markers:
+            diagnostics.append(_diagnostic(
+                "literal_line_marker_post_filter_applied",
+                "info",
+                "Only exact standalone task-marker lines in hash-verified E1 source text were eligible.",
+                details={
+                    "markers": list(request.literal_line_markers),
+                    "checked_source_count": literal_marker_checked,
+                    "filtered_source_count": literal_marker_filtered,
+                },
+            ))
+
         if zone_requested:
             diagnostics.append(_diagnostic(
                 "zone_post_filter_applied",
@@ -503,7 +535,10 @@ class E2SearchAdapter:
 
         truncated = len(raw_hits) >= self._search_limit
         complete = status == "not_found_in_retrieval" or (status == "ok" and not truncated)
-        if truncated or zone_requested or source_rejections or unsupported_facets:
+        if (
+            truncated or zone_requested or source_rejections or unsupported_facets
+            or request.excluded_paths or request.literal_line_markers
+        ):
             complete = False
 
         self._verify_pinned_snapshot()

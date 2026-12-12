@@ -119,6 +119,8 @@ def test_worker_validates_then_calls_search_service_once_and_stores_safe_status(
     issue = issue_record(body_for(payload={
         "query": "Find a contract",
         "budget_tokens": 700,
+        "excluded_paths": ["blocked/source.md"],
+        "literal_line_markers": ["- [ ] ", "TODO:"],
         "known": [{"node_id": "node_x", "content_hash": CONTENT_HASH}],
         "focus": [{"id": "voice", "label": "Voice", "terms": ["style"]}],
     }))
@@ -133,6 +135,8 @@ def test_worker_validates_then_calls_search_service_once_and_stores_safe_status(
     assert mapping["result"]["diagnostic_codes"] == ["budget_limited", "retrieval_partial"]
     assert search.calls[0].query == "Find a contract"
     assert search.calls[0].budget_tokens == 700
+    assert search.calls[0].excluded_paths == ("blocked/source.md",)
+    assert search.calls[0].literal_line_markers == ("- [ ] ", "TODO:")
     assert search.calls[0].known[0].content_hash == CONTENT_HASH
     assert search.calls[0].focus[0].aspect_id == "voice"
     assert read_source.calls == []
