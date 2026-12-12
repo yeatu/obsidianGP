@@ -692,6 +692,90 @@ def test_v3_store_streams_large_chunked_interaction_without_full_json_materializ
     assert all(part.path in snapshot for part in parts)
     assert port.head == result.commit_sha
 
+def test_v3_store_decodes_a_large_transcript_entry_once_across_4k_chunks(
+    monkeypatch,
+) -> None:
+    from sfra_memory import event_ledger_v3_store as writer_module
+
+    port = _candidate_port()
+    record = sample_interaction(content="")
+    entry = dict(record["entries"][0])
+    entry["entry_type"] = "decision"
+    # Every 4 KiB segment carries a distinct prefix so the fixture creates
+    # unique content-addressed chunks rather than relying on deduplication.
+    entry["content"] = "".join(
+        f"{index:08x}" + ("x" * (4096 - 8))
+        for index in range(256)
+    )
+    transcript_bytes = canonical_json_bytes([entry])
+    chunk_size = 4 * 1024
+    chunks = tuple(
+        transcript_bytes[offset : offset + chunk_size]
+        for offset in range(0, len(transcript_bytes), chunk_size)
+    )
+    parts = []
+    additional = {}
+    chunk_digests = []
+    for chunk in chunks:
+        digest = content_digest(chunk)
+        chunk_digests.append(digest)
+        path = payload_chunk_path("interactions", digest, SHA256_PREFIX_2_V1)
+        parts.append(
+            PayloadChunkManifestPart(
+                path=path,
+                sha256=digest,
+                byte_size=len(chunk),
+                path_scheme=SHA256_PREFIX_2_V1,
+            )
+        )
+        additional[path] = chunk
+
+    assert len(transcript_bytes) > 1024 * 1024
+    assert len(chunks) >= 256
+    assert len(set(chunk_digests)) == len(chunks)
+
+    record["entries"] = []
+    record["transcript_payload"] = build_payload_chunk_manifest_v2(
+        namespace="interactions",
+        media_type="application/vnd.sfra.interaction-entries+json",
+        sha256=content_digest(transcript_bytes),
+        byte_size=len(transcript_bytes),
+        parts=parts,
+        expected_media_type="application/vnd.sfra.interaction-entries+json",
+    )
+
+    original_raw_decode = writer_module.json.JSONDecoder.raw_decode
+    large_entry_decode_lengths = []
+
+    def track_large_entry_decodes(decoder, value, idx=0):
+        if len(value) > 512 * 1024:
+            large_entry_decode_lengths.append(len(value))
+        return original_raw_decode(decoder, value, idx)
+
+    monkeypatch.setattr(
+        writer_module.json.JSONDecoder,
+        "raw_decode",
+        track_large_entry_decodes,
+    )
+    appended = MemoryStore(port).append_record_v3(
+        **_append_args(
+            "store-v3-decode-large-transcript-entry-once",
+            record,
+            additional,
+        )
+    )
+
+    # The scanner must frame the entry incrementally and call the JSON
+    # decoder once, after the closing brace arrives. Re-decoding the growing
+    # prefix for each chunk makes this count grow with the number of chunks.
+    assert large_entry_decode_lengths == [len(transcript_bytes) - 2]
+    event = json.loads(
+        port.read_file(appended.commit_sha, event_record_path(appended.event_sha256))
+    )
+    assert event["event_type"] == "decision_recorded"
+    assert port.head == appended.commit_sha
+
+
 @pytest.mark.parametrize(
     "transcript_bytes",
     [
