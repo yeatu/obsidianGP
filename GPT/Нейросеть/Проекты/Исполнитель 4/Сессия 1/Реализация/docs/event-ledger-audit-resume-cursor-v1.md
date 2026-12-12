@@ -231,3 +231,35 @@ This block supersedes the older #929/#945/#938 entries above.
 - **#922 parent taxonomy proposal:** current HEAD `d4020d33aad921026d13ea3f5e08b0372e402184`; the cap-before-set-expansion follow-up has no exact-head check-runs yet. #929 is now correctly based on this head and its combined child CI is green.
 
 These are separate exact-SHA branches; no Foundation result is transferred between #938 and #946. Keep implementation candidates Draft/unmerged pending exact-head CI, stack review and owner acceptance.
+
+
+## Current exact-head checkpoint — 12 December 2026 (latest)
+
+This checkpoint supersedes earlier snapshot-status entries above where the same PR has since advanced. SHA and CI are reported per exact candidate head; a result from a parent or earlier head is not transferred.
+
+### Auditor runtime and scale
+
+- #891 resumable terminal inventories: HEAD 71e672eb376045a2552714197671098d778268ce. Foundation 901 passed in 118.72s (#48900742299); Synthetic Producer Integration 2 passed (#48900742285). The five inventory phases remain replay-only and exact-snapshot-bound. Draft/unmerged.
+- #887 aggregate REST budget: HEAD 70f0670e19737fd2a3fa20d9d781b3f9959a3033. Foundation 850 passed in 107.91s (#48996975807); Producer Integration 2 passed (#48996975813). Budgets are per invocation; this is not a token-wide quota. Draft/unmerged.
+- #906 Foundation timeout support: HEAD ba4f585dcc63c85f31de9957776b26bc5189fc56. The only workflow delta is 5 to 15 minutes for the Foundation test job; triggers and contents: read permissions are unchanged. Foundation 902 passed in 220.29s (#48998401653); Producer Integration 2 passed (#48998401651). Open/non-Draft, unmerged.
+- #944 page-aware ordered membership: HEAD 4196b50f2c29b316c6eda405b10a10d5c82f02ed. Foundation 903 passed in 241.20s (#49001902810); Producer Integration 2 passed (#49001902805). The Auditor skips only the duplicate ordered-root lookup after obtaining the tuple from a validated page; Event-ID and digest mapping checks remain. Draft/unmerged.
+- #938 65,537-event public replay: current HEAD a4f10d4640acb96e28abed55c564580755559cac, based on #944. Page size 64; 65,537 events across 1,025 bounded public-Auditor pages; B+ leaf/fanout geometry 32/32. Producer Integration 2 passed (#49002988452); exact-head Foundation in progress (#49002988387). Do not claim a Foundation pass until this exact run completes.
+- #946 alternate page-aware 65k replay: HEAD d33c5f09067cb77563d6600c4609f79b369684c7, also based on #944. It retains the 4,097/65,537 event scale points and uses leaf/fanout geometry 32/256. Producer Integration 2 passed (#49002654262); exact-head Foundation in progress (#49002654174). This is a separate test candidate, not an additional runtime implementation.
+- Both 65k Foundation runs above were still in progress at this checkpoint. The earlier 15-minute cancellation at 47% belongs to an older #938 head and is not the result for either current SHA. Neither test claims network Tree GET accounting or a one-million-event full Auditor run.
+
+### V3 Store / Reader / lineage
+
+- #916 bounded facet-assignment lineage: HEAD 718044a56b50889f437c39343199efc93c6d4c36. Foundation 902 passed in 143.64s (#48975780947); Producer Integration 2 passed (#48975780940). Draft/unmerged.
+- #918 deep-transcript recursion guard: HEAD c3be112aeb8d77138603e6e6a42f924b69cdf48c. Foundation 903 passed in 107.05s (#48976443811); Producer Integration 2 passed (#48976443777). Draft/unmerged.
+- #910 bounded Reader session restore: HEAD 28b597ae0ad30363aea92fd3a6ced9c1ba299d8f. Foundation 886 passed in 93.63s (#49001192386); Producer Integration 2 passed (#49001192375). Compact and full transcript paths normalize deep JSON recursion to MemoryReadError. Draft/unmerged.
+- #945 idempotent Knowledge replay registry integrity: HEAD 6c2a5221c75ae25f9de3f25a426e67fc853663a5, based on #935. Foundation 913 passed in 95.48s (#49003149258); Producer Integration 2 passed (#49003149174). Replaying an Entity/Relation event validates the current exact-descendant Registry before returning idempotent success. Immutable-descendant corruption regressions fail without another commit/snapshot. Draft/unmerged.
+- #919 composite candidate V3 Store snapshot: HEAD 80abf30c3010cc2943d476a2b6f0b085ff37b758. Foundation 906 passed in 145.01s (#49001857563); Producer Integration 2 passed (#49001857536). The synthetic snapshot reconciles Entity, Relation, Interaction, Artifact and a draft assignment through Store, Reader and Auditor. Draft/unmerged.
+
+### Taxonomy proposal and integrity stack
+
+- #922 candidate taxonomy proposal Store: current HEAD bc29132d7ae2d51d85b652c3b63c2dd1815fa3ee. Foundation 921 passed in 96.71s (#49003400268); Producer Integration 2 passed (#49003400277). In addition to exact-parent/idempotency/retry behavior, the Store preflight checks the exact canonical version/status inventory, rejects same-count substitutions, and bounds the expected history before inventory enumeration. Draft/unmerged.
+- #929 EventRecord-backed taxonomy inventory: HEAD fe6d0686a7c4c77d75df6ef59efa6e33273fee51. Foundation 927 passed in 81.44s (#49003349540); Producer Integration 2 passed (#49003349503). It verifies exact EventRecord path/payload references, event chronology and catalogue-pointer consistency. The PR base now points at #922 HEAD bc29132..., but the child head still descends from the earlier #922 HEAD d4020d33...: compare reports the child 4 commits behind the new base. Treat the displayed green runs as tests on the child SHA before that base advance, not validation of a synchronized merge result. The child remains Draft pending stack synchronization and rerun.
+- #942 public taxonomy Store API history tests: HEAD 131d648b79dff47e60cf699c7733d22ec68bea, based on the earlier #929 head 9550f047.... Foundation 926 passed (#49000427198); Producer Integration 2 passed (#49000427199). Test-only; restack required after #929 synchronization.
+- #943 V3 Entity Registry Reader tests: HEAD fc547a00ab5da6e4d3966b1e05009158a52305b9, based on the earlier #929 head 9550f047.... Foundation 926 passed (#49001268062); Producer Integration 2 passed (#49001268029). Test-only; restack required after #929 synchronization.
+
+All V3, Reader and Auditor candidates remain Draft/open and unmerged pending stack reconciliation and owner acceptance. These results do not authorize production memory writes, source/Vault reads, migration, taxonomy approval/activation, W1, deployment or Gateway work.
