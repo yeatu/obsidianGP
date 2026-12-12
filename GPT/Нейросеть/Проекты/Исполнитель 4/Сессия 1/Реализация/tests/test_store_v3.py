@@ -2947,11 +2947,12 @@ def test_v3_taxonomy_snapshot_preflight_rejects_same_count_event_reference_subst
         created_at=proposal_time,
     )
 
-    # Replace the exact EventRecord-referenced review snapshot with a different,
-    # well-formed content-addressed snapshot. The physical taxonomy path count
-    # remains unchanged, so count-only preflight cannot detect this corruption.
-    snapshot = port.snapshots[proposed.commit_sha]
-    original_bytes = snapshot.pop(proposed.object_path)
+    # Preserve the issued proposal snapshot and create a distinct immutable
+    # descendant whose taxonomy path count is unchanged but whose content-
+    # addressed path is substituted. The EventRecord still references the
+    # original path/digest and must therefore fail exact-snapshot reconciliation.
+    original_snapshot = port.snapshots[proposed.commit_sha]
+    original_bytes = original_snapshot[proposed.object_path]
     replacement = json.loads(original_bytes)
     replacement["description"] = "Unreferenced same-count replacement."
     replacement_bytes = canonical_json_bytes(replacement)
@@ -2960,7 +2961,14 @@ def test_v3_taxonomy_snapshot_preflight_rejects_same_count_event_reference_subst
         "memory/v1/taxonomy/sfra.core-v2-review-"
         f"{replacement_digest}.json"
     )
-    snapshot[replacement_path] = replacement_bytes
+    substituted_sha = port.commit_files(
+        {replacement_path: replacement_bytes},
+        expected_head=proposed.commit_sha,
+        message="synthetic same-count taxonomy EventRecord path substitution",
+        branch=BRANCH,
+        remove_paths=(proposed.object_path,),
+    )
+    snapshot = port.snapshots[substituted_sha]
     observed_paths = {
         path
         for path in snapshot
@@ -2969,9 +2977,11 @@ def test_v3_taxonomy_snapshot_preflight_rejects_same_count_event_reference_subst
     assert len(observed_paths) == 2
     assert proposed.object_path not in observed_paths
     assert replacement_path in observed_paths
+    assert port.snapshots[proposed.commit_sha][proposed.object_path] == original_bytes
+    assert proposed.object_path in port.snapshots[proposed.commit_sha]
 
     catalogue = json.loads(snapshot["memory/v1/catalogue/current.json"])
-    writer = _load_v3_writer(store, proposed.commit_sha, catalogue)
+    writer = _load_v3_writer(store, substituted_sha, catalogue)
     commits_before_check = port.commits
     with pytest.raises(
         MemoryStoreError,
@@ -2979,9 +2989,9 @@ def test_v3_taxonomy_snapshot_preflight_rejects_same_count_event_reference_subst
     ):
         _preflight_taxonomy_snapshot_event_references(
             store,
-            proposed.commit_sha,
+            substituted_sha,
             writer,
         )
-    assert port.head == proposed.commit_sha
+    assert port.head == substituted_sha
     assert port.commits == commits_before_check
     assert len(observed_paths) == 2
