@@ -112,7 +112,13 @@ def validate_taxonomy_activation_preserves_review_snapshot(
 
     normalized_active = dict(active)
     normalized_active["status"] = "review"
-    normalized_active["review"] = None
+    if "review" in reviewed:
+        normalized_active["review"] = reviewed["review"]
+    else:
+        # Preserve the reviewed snapshot's exact optional-field shape. A
+        # legacy-valid review snapshot may omit `review` entirely; adding
+        # an explicit null during normalization would be a false mutation.
+        normalized_active.pop("review", None)
     if normalized_active != dict(reviewed):
         raise FacetValidationError(
             "taxonomy activation changed the exact reviewed snapshot"
