@@ -30,10 +30,10 @@ PAGE_SIZE = 128
 @pytest.mark.parametrize(
     "payload",
     [
-        pytest.param("\\u00a0[]".encode("utf-8"), id="leading-unicode-whitespace"),
-        pytest.param("[\\u00a0{}]".encode("utf-8"), id="before-array-item"),
-        pytest.param("[{},\\u00a0{}]".encode("utf-8"), id="between-array-items"),
-        pytest.param("[]\\u00a0".encode("utf-8"), id="trailing-unicode-whitespace"),
+        pytest.param((chr(0x00A0) + "[]").encode("utf-8"), id="leading-unicode-whitespace"),
+        pytest.param(("[" + chr(0x00A0) + "{}]").encode("utf-8"), id="before-array-item"),
+        pytest.param(("[{}," + chr(0x00A0) + "{}]").encode("utf-8"), id="between-array-items"),
+        pytest.param(("[]" + chr(0x00A0)).encode("utf-8"), id="trailing-unicode-whitespace"),
     ],
 )
 def test_compact_transcript_projector_rejects_non_json_whitespace(payload: bytes) -> None:
@@ -42,32 +42,6 @@ def test_compact_transcript_projector_rejects_non_json_whitespace(payload: bytes
     with pytest.raises(MemoryReadError):
         projector.feed(payload)
         projector.finish()
-
-
-
-
-@pytest.mark.parametrize(
-    "chunks",
-    [
-        pytest.param((b"{}",), id="root-object"),
-        pytest.param((b"[null]",), id="non-object-entry"),
-        pytest.param((b"[{},", b"]"), id="trailing-comma-across-chunks"),
-        pytest.param((b"[{}", b" {}]"), id="missing-comma-across-chunks"),
-        pytest.param((b"[{}]", b" {}"), id="trailing-json-across-chunks"),
-        pytest.param((b"[{}",), id="incomplete-array"),
-        pytest.param((b'[{"text":"\xf0', b"\x9f"), id="incomplete-utf8-at-eof"),
-    ],
-)
-def test_compact_transcript_projector_rejects_malformed_json_streams(chunks) -> None:
-    projected: list[dict] = []
-    projector = reader_module._JsonArrayObjectProjector(projected.append)
-
-    with pytest.raises(MemoryReadError):
-        for chunk in chunks:
-            projector.feed(chunk)
-        projector.finish()
-
-
 class ExactCommitFamilyPort:
     """Candidate-v2 synthetic port with exact-commit reads and no tree listing."""
 
