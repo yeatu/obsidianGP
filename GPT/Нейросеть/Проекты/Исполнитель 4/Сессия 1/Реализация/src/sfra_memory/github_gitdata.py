@@ -838,6 +838,14 @@ class GitHubGitDataPort:
             raise ValueError("tree_get_budget must be a GitTreeRequestBudget")
         if request_budget is not None and not isinstance(request_budget, GitHubGetRequestBudget):
             raise ValueError("request_budget must be a GitHubGetRequestBudget")
+        if request_budget is not None:
+            ancestor = tree_get_budget.parent
+            while ancestor is not None and ancestor is not request_budget:
+                ancestor = ancestor.parent
+            if ancestor is None:
+                raise ValueError(
+                    "tree and GitHub GET budgets must share the same parent chain"
+                )
         if request_budget is None:
             return self._read_file_streaming(
                 commit_sha,
