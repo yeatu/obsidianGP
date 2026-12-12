@@ -363,3 +363,18 @@ All implementation candidates remain Draft/open and unmerged, pending owner acce
 - **#884 docs:** current exact HEAD `6b8bc1b58d2ba393afbe6fdd4322496b1604236f`. Foundation **827 passed in 92.02s** (#49006534359); Synthetic Producer Integration **2 passed** (#49006534367). This checkpoint itself validates the two status documents.
 
 All implementation candidates remain Draft/open, unmerged and owner-gated. No production writes, source/Vault reads, migration, taxonomy approval/activation, W1, deployment/permission changes or Gateway work are included.
+
+
+
+## Latest exact-head checkpoint — persisted B+ and replay guards — 12 December 2026
+
+This block supersedes earlier status lines above for the listed PRs. Exact-head results only.
+
+- **#952 taxonomy replay/capacity guard:** HEAD `2e52c73c4c46487aa93eb998db88be5dfb6aadd8`, base #929 `dfefb66e158bef5e1e8042bbd9f3bcb6ebf7f0ae`. Foundation **935 passed in 145.29s** (#49006438706); Producer Integration **2 passed** (#49006438658). The current head includes the public physical-inventory regression at exactly 1,000 taxonomy paths, built through immutable descendants. New proposal rejection preserves HEAD, commit/snapshot counts and initial snapshot bytes; exact terminal review replay still uses `reserve_next_snapshot=False`.
+- **#957 combined 65k public replay on optimized B+:** HEAD `06ac6037755e5a28f8327d2b745dae2a3fa8712b`, parent #953 `b645f7f1eb73f6fa7870a85df516f2fa78a067c5`. Foundation **907 passed in 537.61s** (#49005803876); Producer **2 passed** (#49005803873). Both 4,097/65-page and 65,537/1,025-page cases are explicitly parameterized at page size 64 with leaf/fanout 32. The earlier setup error was the missing parameterization decorator; it is corrected on this current head.
+- **#938 canonical restacked 65k child:** HEAD `12e339182376e2d1b0f565bde7e15aa10177b64c`, same #953 parent. Producer **2 passed** (#49005848063); Foundation remains **in progress** (#49005848196). It carries the same 65k scale test as #957 and preserves the original 65k branch as its second parent. #957's green result is corroborating evidence for the same test/runtime parent, not an independent extra scale capability.
+- **#959 persisted B+ lookup allocation regression:** HEAD `d5456c7785053a9cb2e44b8e7d0e741cd25087f2`, base #953. Producer **2 passed** (#49006961940); Foundation remains **in progress** (#49006961956). After clearing persisted-tree caches, a hit at sequence 512 must materialize only one selected `NodeRef` per internal level; an out-of-range miss must read only the root and materialize no child refs. All persisted reads are pinned to one exact synthetic commit.
+- **#953 B+ runtime:** HEAD `b645f7f1eb73f6fa7870a85df516f2fa78a067c5`. Foundation **906 passed in 240.11s** (#49004925501); Producer **2 passed** (#49004925520). The lookup and persisted `_load()` paths validate child descriptors without allocating sibling refs or copying leaf-key arrays.
+- **#954 typed assignment replay:** HEAD `8fb1ee59d54fbebe2ef3f499a11ea71659126a3b`. Foundation **918 passed in 123.54s** (#49005382066); Producer **2 passed** (#49005382008). Entity/Relation assignment replay revalidates the current exact Registry and rejects corrupt or absent typed targets with no extra commit/snapshot.
+
+All implementation candidates remain Draft/open/unmerged pending owner acceptance and dependency sequencing. The 65k Foundation on #938 and both Foundation checks on #959 remain pending at this checkpoint. The #957 exact green result does not transfer to #938's distinct SHA. No production writes, source/Vault reads, migration, taxonomy approval/activation, W1, deployment/permissions or Gateway work are included.
