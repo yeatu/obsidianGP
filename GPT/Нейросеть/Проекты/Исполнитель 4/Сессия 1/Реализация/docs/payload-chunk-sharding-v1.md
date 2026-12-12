@@ -485,3 +485,31 @@ This section supersedes the earlier payload/Store concurrency entries above wher
 - Reader stack is Draft/owner-gated, with no production reads or migration.
 
 No production memory writes/migration, live Vault/source reads, taxonomy activation, W1 activation, permission/deployment changes or Gateway work.
+
+
+
+## Latest validated stack checkpoint — 12 December 2026
+
+Exact-head results only. All implementation PRs below remain Draft/open and unmerged.
+
+### EventLedger / assignment lineage
+
+- **#981 bounded lineage sidecar:** HEAD `896c211c2b006e1e678daf6bb539d764b489071b`, based on current payload Store #908 `d85764c7b3d6ada79130cc55f14cd189bf716b51`. Foundation **934 passed in 152.09s** (#49013916119); Synthetic Producer Integration **2 passed** (#49013916111). Unsupported `superseded` assignments and proposed assignments with predecessor edges are rejected before catalogue/lineage planning. Empty lineage has no synthetic sequence tail; the sidecar’s EventLedger count/root anchor is refreshed atomically on ordinary append.
+- **#984 historical EventRecord bootstrap cross-page guard:** HEAD `64b51e76f6e472466c305a7b9c799445467beb86`, child of #981. Foundation **946 passed in 152.16s** (#49017389708); Producer **2 passed** (#49017389760). A 129-record immutable fixture persists all B+ index nodes/root with EventRecords in one commit; bootstrap traverses pages `(0,128)` and `(128,128)`, detects the only facet-assignment marker at sequence 129, reads all 129 EventRecords through the actual streaming reader on one pinned SHA, and performs no additional commit.
+- **#963 public 65k Auditor replay on optimized B+:** HEAD `36ea005e8217220d7e2a94c987b82f7bad9fa331`, based on current B+ optimization #953 `1d9c89300987d174940d4af6af38d8ccc77c0125`. Foundation **909 passed in 534.67s** (#49008744270); Producer **2 passed** (#49008743710). Page size 64; 4,097 events/65 pages and 65,537 events/1,025 pages; leaf/fanout 32/32. This is the canonical scale child on the updated B+ parent.
+
+### V3 Store / taxonomy / Reader
+
+- **#952 explicit taxonomy replay capacity:** HEAD `4e8f24d304c3d7a65a97f6673e6c578bd8b1be95`, based on #929 `3499ac4ce1fe36304af6c4cf367668fea9f193c2`. Foundation **946 passed in 144.82s** (#49015749507); Producer **2 passed** (#49015749489). Explicit `reserve_next_snapshot` separates read-only review-state replay from new proposal writes; terminal review v501 at exactly 1,000 snapshots is valid for replay, while a new write requiring snapshot 1,001 fails before path enumeration.
+- **#993 consolidated taxonomy/Reader test child:** HEAD `bba0230e1de9fc5de69c674379a3c8f34eb0d45d`, based on #952. Foundation **952 passed in 146.04s** (#49017511982); Producer **2 passed** (#49017511914). The single test module contains 74 unique tests: all 68 tests on #952 plus six additional public Store/Reader regressions carried from #960/#982. It includes the full assignment Registry runtime from #929 and the replay reservation API from #952.
+- **#954 typed assignment replay target integrity:** HEAD `8fb1ee59d54fbebe2ef3f499a11ea71659126a3b`. Foundation **918 passed in 123.54s** (#49005382066); Producer **2 passed** (#49005382008). Entity/Relation assignment replay revalidates the current exact Registry, rejecting corrupt members or absent typed target IDs without another commit/snapshot.
+- **#988 public taxonomy physical-inventory ceiling:** HEAD `edbfde30c3deb25533348d8931921e284a645a75`. Foundation **952 passed in 110.15s** (#49016409956); Producer **2 passed** (#49016409959). Both helper and public Store regressions prove a physical 1,000-path taxonomy inventory blocks proposal before EventLedger/catalogue/sidecar mutation.
+- **#994 public Reader assignment-stream paging:** HEAD `e86f7882fb57280a408f0cb9bb6de6d257238040`, based on #986 `023fee698aa6c5a3f8c9a888fc9aff4f35bb125d`. Foundation **932 passed in 142.09s** (#49017311497); Producer **2 passed** (#49017311480). A 133-assignment fixture crosses the 128-entry page boundary; the unified query traverses exactly two pages, hydrates each unique assignment once and pins reads to one exact commit.
+- **#995 public facet-query preflight:** HEAD `f63060c95186ba4fae0c73cbd19135ebfbbcc351`, based on #986 `023fee...`. Foundation **1,002 passed in 81.08s** (#49017958709); Producer **2 passed** (#49017958776). All three public facet-query APIs validate limit, required/excluded filter shape, mode, state sequence/state enum and descendants flag before snapshot I/O. `states=None` is explicitly supported as no state filter by the facet engine.
+
+### B+ index
+
+- **#987 point-lookup key guards:** HEAD `816fe0c88e3937573ad3090c75f97e8ff6123ee1`. Foundation **913 passed in 185.65s** (#49016295158); Producer **2 passed** (#49016295129). Ordered keys require exact non-negative integers; mapping/membership keys require full SHA references before root I/O.
+- **#990 combined key/descriptor corruption matrix:** HEAD `6f8c3f8c14302d36340588eb8d937d3968c7d180`, based on #987. Foundation **930 passed in 136.08s** (#49016880967); Producer **2 passed** (#49016880935). Covers key-type rejection and 14 malformed ordered/mapping/membership child descriptors, failing after one pinned root read and before child NodeRef construction.
+
+All candidates remain synthetic-only and Draft/unmerged pending dependency sequence and owner acceptance. No production writes, source/Vault reads, migration, taxonomy approval/activation, W1, deployment or Gateway activity is included.
