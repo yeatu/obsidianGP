@@ -1,0 +1,1191 @@
+from __future__ import annotations
+
+import inspect
+
+from datetime import datetime, timedelta, timezone
+import json
+
+import pytest
+
+from sfra_memory import reader as reader_module
+from sfra_memory.canonical import canonical_json_bytes, content_digest, logical_record_id
+from sfra_memory.catalogue_index import INDEX_NODE_PATH_PREFIX, build_catalogue_indexes
+from sfra_memory.github_gitdata import MAX_BLOB_BYTES
+from sfra_memory.reader import MemoryReadError, MemoryReader
+
+
+BRANCH = "sfra-memory"
+COMMIT = "d" * 40
+SOURCE_COMMIT = "e" * 40
+CATALOGUE_PATH = "memory/v1/catalogue/current.json"
+TAXONOMY_PATH = "memory/v1/taxonomy/sfra.core-v2-review.json"
+FAMILIES = (
+    "knowledge_records",
+    "interaction_records",
+    "facet_assignments",
+    "computation_artifacts",
+)
+PAGE_SIZE = 128
+
+
+class ExactCommitFamilyPort:
+    """Candidate-v2 synthetic port with exact-commit reads and no tree listing."""
+
+    def __init__(self) -> None:
+        self.files: dict[str, bytes] = {}
+        self.calls: list[tuple[str, str]] = []
+
+    def branch_head(self, branch: str = BRANCH) -> str:
+        assert branch == BRANCH
+        return COMMIT
+
+    def read_file(self, commit_sha: str, path: str) -> bytes | None:
+        self.calls.append((commit_sha, path))
+        if commit_sha != COMMIT:
+            raise AssertionError("Reader escaped the requested immutable commit")
+        return self.files.get(path)
+
+    def read_file_streaming(self, commit_sha: str, path: str) -> bytes | None:
+        return self.read_file(commit_sha, path)
+
+
+def _created_at(sequence: int) -> str:
+    value = datetime(2026, 12, 12, tzinfo=timezone.utc) + timedelta(seconds=sequence)
+    return value.isoformat().replace("+00:00", "Z")
+
+
+def _taxonomy() -> dict:
+    return {
+        "format": "sfra.facet-taxonomy.v1",
+        "schema_version": 1,
+        "taxonomy_id": "sfra.core",
+        "version": 2,
+        "status": "review",
+        "facets": [
+            {
+                "facet_id": "knowledge.topic",
+                "parent_id": None,
+                "label": "Knowledge topic",
+                "definition": "Synthetic knowledge family facet.",
+                "kind": "classification",
+                "value_type": "controlled",
+                "values": [{"value_id": "knowledge.topic.one", "label": "One"}],
+                "applies_to": ["node"],
+                "cardinality": "many",
+            },
+            {
+                "facet_id": "interaction.topic",
+                "parent_id": None,
+                "label": "Interaction topic",
+                "definition": "Synthetic interaction family facet.",
+                "kind": "classification",
+                "value_type": "controlled",
+                "values": [{"value_id": "interaction.topic.one", "label": "One"}],
+                "applies_to": ["interaction"],
+                "cardinality": "many",
+            },
+            {
+                "facet_id": "artifact.topic",
+                "parent_id": None,
+                "label": "Artifact topic",
+                "definition": "Synthetic computation artifact family facet.",
+                "kind": "classification",
+                "value_type": "controlled",
+                "values": [{"value_id": "artifact.topic.one", "label": "One"}],
+                "applies_to": ["artifact"],
+                "cardinality": "many",
+            },
+        ],
+    }
+
+
+def _knowledge(sequence: int) -> dict:
+    marker = f"{sequence:064x}"
+    source = {
+        "repository": "yeatu/obsidianGP",
+        "branch": "main",
+        "commit_sha": SOURCE_COMMIT,
+        "scope": "synthetic-reader-v2/",
+        "path": f"synthetic-reader-v2/knowledge-{sequence}.md",
+        "document_hash": "sha256:" + marker,
+        "node_id": f"node-v2-{sequence}",
+        "content_hash": "sha256:" + marker,
+        "line_start": 1,
+        "line_end": 1,
+        "heading_path": ["Synthetic"],
+    }
+    record = {
+        "format": "sfra.knowledge-record.v1",
+        "schema_version": 1,
+        "record_kind": "knowledge_note",
+        "created_at": _created_at(sequence),
+        "source": source,
+        "body": {"label": f"Knowledge {sequence}", "content": "Synthetic fixture."},
+        "facet_assignments": [],
+        "provenance": [],
+        "supersedes": None,
+    }
+    record["record_id"] = logical_record_id(record, "record_id")
+    return record
+
+
+def _interaction(sequence: int) -> dict:
+    record = {
+        "format": "sfra.interaction-record.v1",
+        "schema_version": 1,
+        "session_id": "synthetic-session",
+        "sequence": sequence,
+        "capture_mode": "structured",
+        "created_at": _created_at(sequence),
+        "participants": [{"participant_id": "user", "role": "user"}],
+        "entries": [],
+        "state": "open",
+        "facet_assignments": [],
+    }
+    record["interaction_id"] = logical_record_id(record, "interaction_id")
+    return record
+
+
+def _artifact(sequence: int) -> dict:
+    marker = f"{sequence + 1000:064x}"
+    record = {
+        "format": "sfra.computation-artifact.v1",
+        "schema_version": 1,
+        "artifact_kind": "e2_search_index",
+        "created_at": _created_at(sequence),
+        "source_binding": {
+            "repository": "yeatu/obsidianGP",
+            "branch": "main",
+            "commit_sha": SOURCE_COMMIT,
+            "scope": "synthetic-reader-v2/",
+            "snapshot_id": "sha256:" + f"{sequence + 2000:064x}",
+        },
+        "producer": {"component": "E2", "version": "1.0.0"},
+        "payload": {
+            "media_type": "application/json",
+            "sha256": "sha256:" + marker,
+            "byte_size": 2,
+            "parts": [],
+        },
+        "node_refs": [],
+        "interaction_refs": [],
+    }
+    record["artifact_id"] = logical_record_id(record, "artifact_id")
+    return record
+
+
+def _assignment(
+    taxonomy: dict,
+    *,
+    target_type: str,
+    target_id: str,
+    facet_id: str,
+    value: str,
+    sequence: int,
+    content_hash: str | None = None,
+) -> dict:
+    target = {"target_type": target_type, "target_id": target_id}
+    if target_type in {"node", "artifact"}:
+        target["content_hash"] = content_hash
+        target["source_commit_sha"] = SOURCE_COMMIT
+    assignment = {
+        "format": "sfra.facet-assignment.v1",
+        "schema_version": 1,
+        "target": target,
+        "taxonomy": {
+            "taxonomy_id": taxonomy["taxonomy_id"],
+            "version": taxonomy["version"],
+            "taxonomy_sha256": content_digest(canonical_json_bytes(taxonomy)),
+        },
+        "facet_id": facet_id,
+        "value": value,
+        "state": "proposed",
+        "origin": "rule",
+        "confidence": 0.9,
+        "created_at": _created_at(sequence),
+        "valid_from": None,
+        "valid_until": None,
+        "supersedes": None,
+        "evidence": [{"evidence_type": "rule", "reference": "synthetic-v2-family-test"}],
+        "review": None,
+    }
+    assignment["assignment_id"] = logical_record_id(assignment, "assignment_id")
+    return assignment
+
+
+def _object(port: ExactCommitFamilyPort, value: dict) -> str:
+    raw = canonical_json_bytes(value)
+    digest = content_digest(raw)
+    port.files[
+        f"memory/v1/objects/sha256/{digest.split(':', 1)[1]}.json"
+    ] = raw
+    return digest
+
+
+def _v2_port(count: int = 130) -> ExactCommitFamilyPort:
+    port = ExactCommitFamilyPort()
+    taxonomy = _taxonomy()
+    taxonomy_raw = canonical_json_bytes(taxonomy)
+    taxonomy_digest = content_digest(taxonomy_raw)
+    port.files[TAXONOMY_PATH] = taxonomy_raw
+
+    knowledge_records = [_knowledge(index) for index in range(count)]
+    interaction_records = [_interaction(index) for index in range(count)]
+    artifact_records = [_artifact(index) for index in range(count)]
+
+    knowledge_digests = [_object(port, item) for item in knowledge_records]
+    interaction_digests = [_object(port, item) for item in interaction_records]
+    artifact_digests = [_object(port, item) for item in artifact_records]
+
+    last_knowledge = knowledge_records[-1]
+    last_interaction = interaction_records[-1]
+    last_artifact = artifact_records[-1]
+    assignments = [
+        _assignment(
+            taxonomy,
+            target_type="node",
+            target_id=last_knowledge["source"]["node_id"],
+            facet_id="knowledge.topic",
+            value="knowledge.topic.one",
+            sequence=count + 1,
+            content_hash=last_knowledge["source"]["content_hash"],
+        ),
+        _assignment(
+            taxonomy,
+            target_type="interaction",
+            target_id=last_interaction["interaction_id"],
+            facet_id="interaction.topic",
+            value="interaction.topic.one",
+            sequence=count + 2,
+        ),
+        _assignment(
+            taxonomy,
+            target_type="artifact",
+            target_id=last_artifact["artifact_id"],
+            facet_id="artifact.topic",
+            value="artifact.topic.one",
+            sequence=count + 3,
+            content_hash=last_artifact["payload"]["sha256"],
+        ),
+    ]
+    assignment_digests = [_object(port, item) for item in assignments]
+
+    family_values = {
+        "knowledge_records": knowledge_digests,
+        "interaction_records": interaction_digests,
+        "facet_assignments": assignment_digests,
+        "computation_artifacts": artifact_digests,
+    }
+    catalogue_indexes = {}
+    for family in FAMILIES:
+        ordered, membership, root_bytes = build_catalogue_indexes(family_values[family])
+        root_digest = content_digest(root_bytes)
+        root_path = (
+            f"memory/v1/catalogue/index-roots/{family}/sha256/"
+            f"{root_digest.split(':', 1)[1]}.json"
+        )
+        port.files[root_path] = root_bytes
+        catalogue_indexes[family] = {
+            "path": root_path,
+            "sha256": root_digest,
+            "count": len(family_values[family]),
+        }
+        for tree in (ordered, membership):
+            for node_digest, node_bytes in tree.nodes.items():
+                port.files[
+                    INDEX_NODE_PATH_PREFIX + node_digest.split(":", 1)[1] + ".json"
+                ] = node_bytes
+
+    port.files[CATALOGUE_PATH] = canonical_json_bytes({
+        "format": "sfra.memory.catalogue.v2",
+        "schema_version": 2,
+        "generation": count * 3 + len(assignments),
+        "branch": BRANCH,
+        "root": "memory/v1",
+        "taxonomy": {
+            "taxonomy_id": taxonomy["taxonomy_id"],
+            "version": taxonomy["version"],
+            "path": TAXONOMY_PATH,
+            "sha256": taxonomy_digest,
+            "status": taxonomy["status"],
+        },
+        "source_snapshots": [],
+        "catalogue_indexes": catalogue_indexes,
+        "event_head": None,
+        "updated_at": _created_at(count + 4),
+    })
+    return port
+
+
+
+def _replace_v2_family_object(
+    port: ExactCommitFamilyPort,
+    family: str,
+    old_digest: str,
+    raw: bytes,
+) -> str:
+    """Replace one synthetic family reference and rebuild its exact B+ roots."""
+    maxima = {
+        "knowledge_records": 1000,
+        "interaction_records": 1000,
+        "facet_assignments": 5000,
+        "computation_artifacts": 5000,
+    }
+    catalogue = __import__("json").loads(port.files[CATALOGUE_PATH])
+    reader = MemoryReader(port)
+    references = reader._catalogue_family_digests(
+        COMMIT,
+        catalogue,
+        family,
+        maximum=maxima[family],
+    )
+    assert old_digest in references
+    new_digest = content_digest(raw)
+    port.files[
+        f"memory/v1/objects/sha256/{new_digest.split(':', 1)[1]}.json"
+    ] = raw
+    references = [new_digest if item == old_digest else item for item in references]
+
+    ordered, membership, root_bytes = build_catalogue_indexes(references)
+    root_digest = content_digest(root_bytes)
+    root_path = (
+        f"memory/v1/catalogue/index-roots/{family}/sha256/"
+        f"{root_digest.split(':', 1)[1]}.json"
+    )
+    port.files[root_path] = root_bytes
+    for tree in (ordered, membership):
+        for node_digest, node_bytes in tree.nodes.items():
+            port.files[
+                INDEX_NODE_PATH_PREFIX + node_digest.split(":", 1)[1] + ".json"
+            ] = node_bytes
+    catalogue["catalogue_indexes"][family] = {
+        "path": root_path,
+        "sha256": root_digest,
+        "count": len(references),
+    }
+    port.files[CATALOGUE_PATH] = canonical_json_bytes(catalogue)
+    return new_digest
+
+
+FACET_FILTERS = [
+    {"facet_id": "knowledge.topic", "value": "knowledge.topic.one"},
+    {"facet_id": "interaction.topic", "value": "interaction.topic.one"},
+    {"facet_id": "artifact.topic", "value": "artifact.topic.one"},
+]
+
+
+def test_candidate_v2_family_queries_page_all_search_families_on_one_exact_commit():
+    port = _v2_port()
+    reader = MemoryReader(port)
+
+    knowledge = reader.query_knowledge_records(
+        [FACET_FILTERS[0]],
+        states=("proposed",),
+        limit=10,
+        commit_sha=COMMIT,
+    )
+    interactions = reader.query_interactions(
+        [FACET_FILTERS[1]],
+        states=("proposed",),
+        limit=10,
+        commit_sha=COMMIT,
+    )
+    artifacts = reader.query_artifacts(
+        required_facets=[FACET_FILTERS[2]],
+        states=("proposed",),
+        limit=10,
+        commit_sha=COMMIT,
+    )
+    combined = reader.query_memory_records(
+        FACET_FILTERS,
+        mode="any",
+        states=("proposed",),
+        families=("knowledge", "interactions", "artifacts"),
+        limit=10,
+        commit_sha=COMMIT,
+    )
+
+    assert knowledge["memory_commit_sha"] == COMMIT
+    assert knowledge["total_matches"] == 1
+    assert knowledge["results"][0]["record"]["record_id"]
+    assert interactions["total_matches"] == 1
+    assert interactions["results"][0]["record"]["interaction_id"]
+    assert artifacts[0]["record"]["artifact_id"]
+    assert len(combined["results"]) == 3
+    assert combined["total_matches"] == 3
+    assert {item["family"] for item in combined["results"]} == {
+        "knowledge", "interactions", "artifacts"
+    }
+    assert len(reader.list_facet_assignments(commit_sha=COMMIT)) == 3
+
+    # Each searchable family has 130 references, so every result above must
+    # cross the 128-entry public page boundary. All I/O stays at one commit.
+    assert len({commit_sha for commit_sha, _path in port.calls}) == 1
+    assert {commit_sha for commit_sha, _path in port.calls} == {COMMIT}
+    assert not hasattr(port, "list_paths")
+    assert any(path.startswith(INDEX_NODE_PATH_PREFIX) for _commit, path in port.calls)
+
+
+def test_candidate_v2_unfiltered_artifact_query_uses_newest_timestamp_window(monkeypatch) -> None:
+    port = _v2_port(count=130)
+    reader = MemoryReader(port)
+    catalogue = json.loads(port.files[CATALOGUE_PATH])
+    digests = reader._catalogue_family_digests(
+        COMMIT,
+        catalogue,
+        "computation_artifacts",
+        maximum=5000,
+    )
+
+    # Deliberately make the first appended object newest and the final appended
+    # object oldest. The unfiltered v2 query must select by timestamp, not B+
+    # append order, while keeping only its requested top window in the heap.
+    first_record = json.loads(
+        port.files[
+            f"memory/v1/objects/sha256/{digests[0].split(':', 1)[1]}.json"
+        ]
+    )
+    first_record["created_at"] = "2030-01-01T00:00:00Z"
+    first_record["artifact_id"] = logical_record_id(first_record, "artifact_id")
+    newest_digest = _replace_v2_family_object(
+        port,
+        "computation_artifacts",
+        digests[0],
+        canonical_json_bytes(first_record),
+    )
+
+    reader = MemoryReader(port)
+    catalogue = json.loads(port.files[CATALOGUE_PATH])
+    digests = reader._catalogue_family_digests(
+        COMMIT,
+        catalogue,
+        "computation_artifacts",
+        maximum=5000,
+    )
+    last_record = json.loads(
+        port.files[
+            f"memory/v1/objects/sha256/{digests[-1].split(':', 1)[1]}.json"
+        ]
+    )
+    last_record["created_at"] = "2020-01-01T00:00:00Z"
+    last_record["artifact_id"] = logical_record_id(last_record, "artifact_id")
+    oldest_digest = _replace_v2_family_object(
+        port,
+        "computation_artifacts",
+        digests[-1],
+        canonical_json_bytes(last_record),
+    )
+
+    reader = MemoryReader(port)
+    catalogue = json.loads(port.files[CATALOGUE_PATH])
+    current_digests = reader._catalogue_family_digests(
+        COMMIT,
+        catalogue,
+        "computation_artifacts",
+        maximum=5000,
+    )
+    all_candidates = [
+        {
+            "object_sha256": digest,
+            "record": reader._load_v2_catalogue_object(
+                COMMIT,
+                digest,
+                label="expected v2 artifact",
+            ),
+        }
+        for digest in current_digests
+    ]
+    expected = sorted(
+        all_candidates,
+        key=lambda item: (
+            reader_module._candidate_created_at(item["record"]),
+            item["object_sha256"],
+        ),
+        reverse=True,
+    )[:7]
+
+    page_calls: list[tuple[str, str | None]] = []
+    original_read_page = reader.read_catalogue_page
+
+    def tracked_read_page(family: str, *, cursor=None, limit=128, commit_sha=None):
+        page_calls.append((family, cursor))
+        return original_read_page(
+            family,
+            cursor=cursor,
+            limit=limit,
+            commit_sha=commit_sha,
+        )
+
+    reader.read_catalogue_page = tracked_read_page
+
+    # Observe the real heap operations used by the unfiltered query. Even with
+    # 130 exact-commit artifact references, retained candidate state must never
+    # grow beyond the requested seven-item window.
+    heap_sizes: list[int] = []
+    original_heappush = reader_module.heapq.heappush
+    original_heapreplace = reader_module.heapq.heapreplace
+
+    def tracked_heappush(heap, item):
+        original_heappush(heap, item)
+        heap_sizes.append(len(heap))
+
+    def tracked_heapreplace(heap, item):
+        original_heapreplace(heap, item)
+        heap_sizes.append(len(heap))
+
+    monkeypatch.setattr(reader_module.heapq, "heappush", tracked_heappush)
+    monkeypatch.setattr(reader_module.heapq, "heapreplace", tracked_heapreplace)
+    result = reader.query_artifacts(limit=7, commit_sha=COMMIT)
+
+    assert heap_sizes
+    assert max(heap_sizes) == 7
+    assert len(heap_sizes) > 7
+    assert [item["object_sha256"] for item in result] == [
+        item["object_sha256"] for item in expected
+    ]
+    assert result[0]["object_sha256"] == newest_digest
+    assert oldest_digest not in {item["object_sha256"] for item in result}
+    assert [family for family, _cursor in page_calls] == [
+        "computation_artifacts",
+        "computation_artifacts",
+    ]
+    assert len(result) == 7
+
+
+def test_candidate_v2_family_reader_fails_closed_on_corrupt_object_blob():
+    port = _v2_port(count=3)
+    # Read the final digest through the public page API, then corrupt only its
+    # immutable blob while keeping the exact catalogue and B+ index unchanged.
+    page = MemoryReader(port).read_catalogue_page(
+        "knowledge_records",
+        limit=128,
+        commit_sha=COMMIT,
+    )
+    digest = page["items"][-1]
+    object_path = f"memory/v1/objects/sha256/{digest.split(':', 1)[1]}.json"
+    port.files[object_path] += b" "
+
+    with pytest.raises(MemoryReadError, match="digest mismatch"):
+        MemoryReader(port).query_knowledge_records(
+            [FACET_FILTERS[0]],
+            states=("proposed",),
+            commit_sha=COMMIT,
+        )
+
+
+
+def test_v2_interaction_transcript_rejects_oversized_record_before_transcript_hydration(monkeypatch):
+    port = _v2_port(count=1)
+    reader = MemoryReader(port)
+    catalogue = __import__("json").loads(port.files[CATALOGUE_PATH])
+    old_digest = reader._catalogue_family_digests(
+        COMMIT,
+        catalogue,
+        "interaction_records",
+        maximum=1000,
+    )[0]
+    object_path = f"memory/v1/objects/sha256/{old_digest.split(':', 1)[1]}.json"
+    record = __import__("json").loads(port.files[object_path])
+    record["test_padding"] = "x" * (MAX_BLOB_BYTES + 1)
+    new_digest = _replace_v2_family_object(
+        port,
+        "interaction_records",
+        old_digest,
+        canonical_json_bytes(record),
+    )
+
+    reader = MemoryReader(port)
+    transcript_hydrations: list[str] = []
+    monkeypatch.setattr(
+        reader,
+        "_load_interaction_entries",
+        lambda head, value: transcript_hydrations.append(head),
+    )
+    with pytest.raises(MemoryReadError, match="oversized"):
+        reader.load_interaction_transcript(new_digest, commit_sha=COMMIT)
+
+    assert transcript_hydrations == []
+    assert not any(path.startswith("memory/v1/interactions/chunks/") for _sha, path in port.calls)
+
+
+def test_v2_interaction_transcript_rejects_noncanonical_record_before_transcript_hydration(monkeypatch):
+    port = _v2_port(count=1)
+    reader = MemoryReader(port)
+    catalogue = __import__("json").loads(port.files[CATALOGUE_PATH])
+    old_digest = reader._catalogue_family_digests(
+        COMMIT,
+        catalogue,
+        "interaction_records",
+        maximum=1000,
+    )[0]
+    object_path = f"memory/v1/objects/sha256/{old_digest.split(':', 1)[1]}.json"
+    record_bytes = port.files[object_path]
+    new_digest = _replace_v2_family_object(
+        port,
+        "interaction_records",
+        old_digest,
+        b" " + record_bytes,
+    )
+
+    reader = MemoryReader(port)
+    transcript_hydrations: list[str] = []
+    monkeypatch.setattr(
+        reader,
+        "_load_interaction_entries",
+        lambda head, value: transcript_hydrations.append(head),
+    )
+    with pytest.raises(MemoryReadError, match="not canonical JSON"):
+        reader.load_interaction_transcript(new_digest, commit_sha=COMMIT)
+
+    assert transcript_hydrations == []
+    assert not any(path.startswith("memory/v1/interactions/chunks/") for _sha, path in port.calls)
+
+
+def test_v2_interaction_transcript_rejects_unsupported_schema_before_transcript_hydration(monkeypatch):
+    port = _v2_port(count=1)
+    reader = MemoryReader(port)
+    catalogue = __import__("json").loads(port.files[CATALOGUE_PATH])
+    old_digest = reader._catalogue_family_digests(
+        COMMIT,
+        catalogue,
+        "interaction_records",
+        maximum=1000,
+    )[0]
+    object_path = f"memory/v1/objects/sha256/{old_digest.split(':', 1)[1]}.json"
+    record = __import__("json").loads(port.files[object_path])
+    record["schema_version"] = 2
+    new_digest = _replace_v2_family_object(
+        port,
+        "interaction_records",
+        old_digest,
+        canonical_json_bytes(record),
+    )
+
+    reader = MemoryReader(port)
+    transcript_hydrations: list[str] = []
+    monkeypatch.setattr(
+        reader,
+        "_load_interaction_entries",
+        lambda head, value: transcript_hydrations.append(head),
+    )
+    with pytest.raises(MemoryReadError, match="unsupported schema version"):
+        reader.load_interaction_transcript(new_digest, commit_sha=COMMIT)
+
+    assert transcript_hydrations == []
+
+
+def test_v2_artifact_payload_rejects_oversized_record_before_payload_hydration(monkeypatch):
+    port = _v2_port(count=1)
+    reader = MemoryReader(port)
+    catalogue = __import__("json").loads(port.files[CATALOGUE_PATH])
+    old_digest = reader._catalogue_family_digests(
+        COMMIT,
+        catalogue,
+        "computation_artifacts",
+        maximum=5000,
+    )[0]
+    object_path = f"memory/v1/objects/sha256/{old_digest.split(':', 1)[1]}.json"
+    record = __import__("json").loads(port.files[object_path])
+    record["test_padding"] = "x" * (MAX_BLOB_BYTES + 1)
+    new_digest = _replace_v2_family_object(
+        port,
+        "computation_artifacts",
+        old_digest,
+        canonical_json_bytes(record),
+    )
+
+    reader = MemoryReader(port)
+    payload_hydrations: list[str] = []
+    monkeypatch.setattr(
+        reader,
+        "_read_payload_manifest_bytes",
+        lambda *args, **kwargs: payload_hydrations.append("called"),
+    )
+    with pytest.raises(MemoryReadError, match="oversized"):
+        reader.load_artifact_payload(new_digest, commit_sha=COMMIT)
+
+    assert payload_hydrations == []
+    assert not any(path.startswith("memory/v1/artifacts/chunks/") for _sha, path in port.calls)
+
+
+def test_v2_artifact_payload_rejects_noncanonical_record_before_payload_hydration(monkeypatch):
+    port = _v2_port(count=1)
+    reader = MemoryReader(port)
+    catalogue = __import__("json").loads(port.files[CATALOGUE_PATH])
+    old_digest = reader._catalogue_family_digests(
+        COMMIT,
+        catalogue,
+        "computation_artifacts",
+        maximum=5000,
+    )[0]
+    object_path = f"memory/v1/objects/sha256/{old_digest.split(':', 1)[1]}.json"
+    record_bytes = port.files[object_path]
+    new_digest = _replace_v2_family_object(
+        port,
+        "computation_artifacts",
+        old_digest,
+        b" " + record_bytes,
+    )
+
+    reader = MemoryReader(port)
+    payload_hydrations: list[str] = []
+    monkeypatch.setattr(
+        reader,
+        "_read_payload_manifest_bytes",
+        lambda *args, **kwargs: payload_hydrations.append("called"),
+    )
+    with pytest.raises(MemoryReadError, match="not canonical JSON"):
+        reader.load_artifact_payload(new_digest, commit_sha=COMMIT)
+
+    assert payload_hydrations == []
+    assert not any(path.startswith("memory/v1/artifacts/chunks/") for _sha, path in port.calls)
+
+
+def test_v2_artifact_payload_rejects_unsupported_schema_before_payload_hydration(monkeypatch):
+    port = _v2_port(count=1)
+    reader = MemoryReader(port)
+    catalogue = __import__("json").loads(port.files[CATALOGUE_PATH])
+    old_digest = reader._catalogue_family_digests(
+        COMMIT,
+        catalogue,
+        "computation_artifacts",
+        maximum=5000,
+    )[0]
+    object_path = f"memory/v1/objects/sha256/{old_digest.split(':', 1)[1]}.json"
+    record = __import__("json").loads(port.files[object_path])
+    record["schema_version"] = 2
+    new_digest = _replace_v2_family_object(
+        port,
+        "computation_artifacts",
+        old_digest,
+        canonical_json_bytes(record),
+    )
+
+    reader = MemoryReader(port)
+    payload_hydrations: list[str] = []
+    monkeypatch.setattr(
+        reader,
+        "_read_payload_manifest_bytes",
+        lambda *args, **kwargs: payload_hydrations.append("called"),
+    )
+    with pytest.raises(MemoryReadError, match="schema or logical identity"):
+        reader.load_artifact_payload(new_digest, commit_sha=COMMIT)
+
+    assert payload_hydrations == []
+
+@pytest.mark.parametrize("family_query", ("knowledge", "interactions", "artifacts"))
+def test_candidate_v2_family_query_pages_facet_assignments_once(
+    monkeypatch,
+    family_query: str,
+) -> None:
+    port = _v2_port(count=3)
+    reader = MemoryReader(port)
+    original_read_page = reader.read_catalogue_page
+    assignment_page_calls: list[tuple[str | None, int]] = []
+
+    def track_page(family, *, cursor=None, limit=128, commit_sha=None):
+        if family == "facet_assignments":
+            assignment_page_calls.append((cursor, limit))
+        return original_read_page(
+            family,
+            cursor=cursor,
+            limit=limit,
+            commit_sha=commit_sha,
+        )
+
+    monkeypatch.setattr(reader, "read_catalogue_page", track_page)
+
+    if family_query == "knowledge":
+        reader.query_knowledge_records(
+            [FACET_FILTERS[0]],
+            states=("proposed",),
+            limit=10,
+            commit_sha=COMMIT,
+        )
+    elif family_query == "interactions":
+        reader.query_interactions(
+            [FACET_FILTERS[1]],
+            states=("proposed",),
+            limit=10,
+            commit_sha=COMMIT,
+        )
+    else:
+        reader.query_artifacts(
+            required_facets=[FACET_FILTERS[2]],
+            states=("proposed",),
+            limit=10,
+            commit_sha=COMMIT,
+        )
+
+    # Each query first obtains the validated assignment digest sequence, then
+    # hydrates those objects from that sequence. It must not page the same B+
+    # family a second time inside the assignment validator.
+    assert assignment_page_calls == [(None, 128)]
+
+def test_v2_interaction_transcript_rejects_wrong_logical_identity_before_transcript_hydration(monkeypatch):
+    port = _v2_port(count=1)
+    reader = MemoryReader(port)
+    catalogue = __import__("json").loads(port.files[CATALOGUE_PATH])
+    old_digest = reader._catalogue_family_digests(
+        COMMIT,
+        catalogue,
+        "interaction_records",
+        maximum=1000,
+    )[0]
+    object_path = f"memory/v1/objects/sha256/{old_digest.split(':', 1)[1]}.json"
+    record = __import__("json").loads(port.files[object_path])
+    record["interaction_id"] = "sha256:" + "f" * 64
+    new_digest = _replace_v2_family_object(
+        port,
+        "interaction_records",
+        old_digest,
+        canonical_json_bytes(record),
+    )
+
+    reader = MemoryReader(port)
+    transcript_hydrations: list[str] = []
+    monkeypatch.setattr(
+        reader,
+        "_load_interaction_entries",
+        lambda head, value: transcript_hydrations.append(head),
+    )
+    with pytest.raises(MemoryReadError, match="record identity is invalid"):
+        reader.load_interaction_transcript(new_digest, commit_sha=COMMIT)
+
+    assert transcript_hydrations == []
+
+
+def test_v2_artifact_payload_rejects_wrong_logical_identity_before_payload_hydration(monkeypatch):
+    port = _v2_port(count=1)
+    reader = MemoryReader(port)
+    catalogue = __import__("json").loads(port.files[CATALOGUE_PATH])
+    old_digest = reader._catalogue_family_digests(
+        COMMIT,
+        catalogue,
+        "computation_artifacts",
+        maximum=5000,
+    )[0]
+    object_path = f"memory/v1/objects/sha256/{old_digest.split(':', 1)[1]}.json"
+    record = __import__("json").loads(port.files[object_path])
+    record["artifact_id"] = "sha256:" + "f" * 64
+    new_digest = _replace_v2_family_object(
+        port,
+        "computation_artifacts",
+        old_digest,
+        canonical_json_bytes(record),
+    )
+
+    reader = MemoryReader(port)
+    payload_hydrations: list[str] = []
+    monkeypatch.setattr(
+        reader,
+        "_read_payload_manifest_bytes",
+        lambda *args, **kwargs: payload_hydrations.append("called"),
+    )
+    with pytest.raises(MemoryReadError, match="schema or logical identity"):
+        reader.load_artifact_payload(new_digest, commit_sha=COMMIT)
+
+    assert payload_hydrations == []
+
+
+@pytest.mark.parametrize(
+    "method_name",
+    ("query_knowledge_records", "query_interactions", "query_artifacts"),
+)
+def test_public_query_apis_reject_untrusted_assignment_context(method_name: str) -> None:
+    method = getattr(MemoryReader, method_name)
+    with pytest.raises(TypeError, match="unexpected keyword"):
+        method(None, _candidate_v2_assignment_items=[])
+
+
+def test_candidate_v2_combined_query_reuses_one_validated_assignment_stream(monkeypatch):
+    port = _v2_port(count=3)
+    reader = MemoryReader(port)
+    original_read_page = reader.read_catalogue_page
+    original_load_object = reader._load_v2_catalogue_object
+    original_load_taxonomy = reader._load_current_taxonomy
+    assignment_page_calls: list[tuple[str | None, int]] = []
+    assignment_object_reads: list[str] = []
+    taxonomy_loads: list[str] = []
+
+    def track_page(family, *, cursor=None, limit=128, commit_sha=None):
+        if family == "facet_assignments":
+            assignment_page_calls.append((cursor, limit))
+        return original_read_page(
+            family,
+            cursor=cursor,
+            limit=limit,
+            commit_sha=commit_sha,
+        )
+
+    def track_object(commit_sha, object_sha256, *, label):
+        if label == "v2 facet assignment object":
+            assignment_object_reads.append(object_sha256)
+        return original_load_object(commit_sha, object_sha256, label=label)
+
+    def track_taxonomy(head, catalogue):
+        taxonomy_loads.append(head)
+        return original_load_taxonomy(head, catalogue)
+
+    monkeypatch.setattr(reader, "read_catalogue_page", track_page)
+    monkeypatch.setattr(reader, "_load_v2_catalogue_object", track_object)
+    monkeypatch.setattr(reader, "_load_current_taxonomy", track_taxonomy)
+
+    result = reader.query_memory_records(
+        [FACET_FILTERS[0]],
+        states=("proposed",),
+        families=("knowledge", "interactions", "artifacts"),
+        limit=10,
+        commit_sha=COMMIT,
+    )
+
+    # The combined query pages and hydrates the shared assignment stream once,
+    # then reuses those validated objects for every selected family.
+    assert assignment_page_calls == [(None, PAGE_SIZE)]
+    assert len(assignment_object_reads) == 3
+    assert len(set(assignment_object_reads)) == 3
+    # The taxonomy object is pinned once and shared across all three families.
+    assert taxonomy_loads == [COMMIT]
+    assert result["memory_commit_sha"] == COMMIT
+
+@pytest.mark.parametrize(
+    "public_query",
+    (
+        "query_knowledge_records",
+        "query_interactions",
+        "query_artifacts",
+    ),
+)
+def test_public_candidate_v2_queries_do_not_accept_prevalidated_assignment_context(
+    public_query: str,
+) -> None:
+    reader = MemoryReader(_v2_port(count=1))
+    parameters = inspect.signature(getattr(reader, public_query)).parameters
+
+    # A prevalidated stream may only flow through the private snapshot helpers
+    # called by query_memory_records(). Public callers must derive and validate
+    # assignment pages from their own pinned exact snapshot.
+    assert "_candidate_v2_assignment_items" not in parameters
+
+def test_candidate_v2_assignment_rejects_empty_target_type_before_taxonomy(monkeypatch):
+    port = _v2_port(count=1)
+    reader = MemoryReader(port)
+    catalogue = json.loads(port.files[CATALOGUE_PATH])
+    assignment_digests = reader._catalogue_family_digests(
+        COMMIT,
+        catalogue,
+        "facet_assignments",
+        maximum=5000,
+    )
+    old_digest = assignment_digests[0]
+    old_path = f"memory/v1/objects/sha256/{old_digest.split(':', 1)[1]}.json"
+    assignment = json.loads(port.files[old_path])
+    assignment["target"]["target_type"] = ""
+    assignment.pop("assignment_id")
+    assignment["assignment_id"] = logical_record_id(assignment, "assignment_id")
+    _replace_v2_family_object(
+        port,
+        "facet_assignments",
+        old_digest,
+        canonical_json_bytes(assignment),
+    )
+
+    # The malformed target must be rejected by the shape guard before the
+    # taxonomy applicability validator is invoked.
+    monkeypatch.setattr(
+        reader_module,
+        "validate_facet_assignment",
+        lambda *args, **kwargs: pytest.fail(
+            "empty target_type must fail before taxonomy validation"
+        ),
+    )
+    with pytest.raises(MemoryReadError, match="target identity is malformed"):
+        MemoryReader(port).query_knowledge_records(
+            [FACET_FILTERS[0]],
+            states=("proposed",),
+            limit=10,
+            commit_sha=COMMIT,
+        )
+
+
+
+def test_candidate_v2_store_append_round_trips_into_reader_facet_query() -> None:
+    from sfra_memory.event_ledger import audit_event_ledger_stream
+    from sfra_memory.store import MemoryStore
+    from test_store import (
+        make_candidate_assignment,
+        make_v2_fake_port,
+        seed_candidate_assignment_environment,
+    )
+
+    # The Store starts from an empty synthetic v2 catalogue and writes every
+    # immutable object, B+ root/node, EventLedger update and assignment lineage
+    # commit. The Reader then consumes only the resulting exact commit.
+    port = make_v2_fake_port()
+    seed_candidate_assignment_environment(port)
+
+    # The Auditor replays assignments from the canonical initial sfra.core v1
+    # draft. Keep the synthetic Reader fixture on that same exact taxonomy
+    # snapshot instead of leaving the test helper's active review state in place.
+    snapshot = port.snapshots[port.head]
+    taxonomy_path = "memory/v1/taxonomy/core-v1.json"
+    taxonomy = json.loads(snapshot[taxonomy_path])
+    taxonomy["status"] = "draft"
+    taxonomy["review"] = None
+    taxonomy_raw = canonical_json_bytes(taxonomy)
+    taxonomy_sha = content_digest(taxonomy_raw)
+    snapshot[taxonomy_path] = taxonomy_raw
+    catalogue = json.loads(snapshot[CATALOGUE_PATH])
+    catalogue["taxonomy"]["sha256"] = taxonomy_sha
+    catalogue["taxonomy"]["status"] = "draft"
+    snapshot[CATALOGUE_PATH] = canonical_json_bytes(catalogue)
+
+    store = MemoryStore(port)
+
+    source_commit = "a" * 40
+    artifact = {
+        "format": "sfra.computation-artifact.v1",
+        "schema_version": 1,
+        "artifact_kind": "b1_context_pack",
+        "created_at": "2026-12-09T12:00:00Z",
+        "source_binding": {
+            "repository": "yeatu/obsidianGP",
+            "branch": "main",
+            "commit_sha": source_commit,
+            "scope": "ГП/",
+        },
+        "producer": {"component": "B1", "version": "1.0", "schema_version": 1},
+        "payload": {"media_type": "application/octet-stream"},
+    }
+    expected_payload = (
+        b"synthetic candidate-v2 artifact payload "
+        + (b"x" * (480 * 1024 + 17))
+    )
+    appended_artifact = store.append_artifact_payload_v2(
+        artifact,
+        expected_payload,
+        event_id="reader-store-round-trip-artifact",
+        actor_type="system",
+        actor_id="synthetic-test",
+        created_at=artifact["created_at"],
+    )
+    persisted_artifact = json.loads(
+        port.snapshots[appended_artifact.commit_sha][appended_artifact.object_path]
+    )
+    assert len(persisted_artifact["payload"]["parts"]) == 2
+
+    assignment = make_candidate_assignment(
+        created_at="2026-12-09T12:01:00Z",
+    )
+    assignment["target"].update({
+        "target_id": appended_artifact.logical_id,
+        "content_hash": persisted_artifact["payload"]["sha256"],
+        "source_commit_sha": source_commit,
+    })
+    assignment["taxonomy"]["taxonomy_sha256"] = taxonomy_sha
+    assignment["assignment_id"] = logical_record_id(assignment, "assignment_id")
+    appended_assignment = store.append_record_v2(
+        assignment,
+        record_kind="facet_assignment",
+        event_id="reader-store-round-trip-assignment",
+        actor_type="assistant",
+        actor_id="synthetic-test",
+        created_at=assignment["created_at"],
+        target_type="facet_assignment",
+    )
+
+    reader = MemoryReader(port)
+    result = reader.query_memory_records(
+        [{"facet_id": "artifact.kind", "value": "artifact.kind.one"}],
+        states=("proposed",),
+        families=("artifacts",),
+        limit=10,
+        commit_sha=appended_assignment.commit_sha,
+    )
+
+    assert result["memory_commit_sha"] == appended_assignment.commit_sha
+    assert result["family_match_counts"] == {"artifacts": 1}
+    assert result["total_matches"] == 1
+    assert result["candidate_window_full"] is False
+    assert len(result["results"]) == 1
+    selected = result["results"][0]
+    assert selected["family"] == "artifacts"
+    assert selected["object_sha256"] == appended_artifact.object_sha256
+    assert selected["record"]["artifact_id"] == appended_artifact.logical_id
+    assert selected["facet_assignments"] == [assignment]
+    restored_payload = reader.load_artifact_payload(
+        appended_artifact.object_sha256,
+        commit_sha=appended_assignment.commit_sha,
+    )
+    assert restored_payload == expected_payload
+
+    # Re-run the public exact-commit Auditor over the same Store snapshot that
+    # the Reader queried. This closes the synthetic Store -> Query -> Auditor
+    # path without relying on the fake port's moving branch head.
+    audited = audit_event_ledger_stream(
+        port,
+        appended_assignment.commit_sha,
+        page_size=1,
+        scan_orphan_event_records=True,
+        scan_orphan_payload_chunks=True,
+        scan_orphan_taxonomy_snapshots=True,
+        scan_orphan_facet_assignment_references=True,
+        scan_catalogue_objects=True,
+    )
+    assert audited.complete is True
+    assert audited.commit_sha == appended_assignment.commit_sha
+    assert audited.event_count == audited.verified_event_count == 2
+    assert audited.event_record_file_count == 2
+    assert audited.orphan_event_record_count == 0
+    assert audited.payload_chunk_file_count == 2
+    assert audited.orphan_payload_chunk_file_count == 0
+    assert audited.taxonomy_snapshot_file_count == 1
+    assert audited.orphan_taxonomy_snapshot_count == 0
+    assert audited.facet_assignment_reference_file_count == 1
+    assert audited.orphan_facet_assignment_reference_count == 0
+    assert audited.catalogue_object_files_verified == 2
+    assert audited.audit_report is not None
+    assert audited.audit_report["completion_status"] == "complete"
+    assert audited.audit_report["snapshot"]["memory_commit_sha"] == appended_assignment.commit_sha
+
+def test_candidate_v2_store_interaction_transcript_round_trips_from_chunks() -> None:
+    from sfra_memory.store import MemoryStore
+    from test_store import (
+        make_v2_fake_port,
+        sample_interaction,
+        seed_candidate_assignment_environment,
+    )
+
+    port = make_v2_fake_port()
+    seed_candidate_assignment_environment(port)
+    store = MemoryStore(port)
+
+    # Cross the candidate Store's 240 KiB inline threshold so the writer must
+    # externalize the transcript into immutable interaction chunk blobs.
+    record = sample_interaction(content="full transcript " + ("x" * 250_000))
+    expected_entries = record["entries"]
+    appended = store.append_interaction_record_v2(
+        record,
+        event_id="reader-store-round-trip-large-interaction",
+        actor_type="user",
+        actor_id="synthetic-test",
+        created_at=record["created_at"],
+    )
+
+    snapshot = port.snapshots[appended.commit_sha]
+    persisted = json.loads(snapshot[appended.object_path])
+    manifest = persisted["transcript_payload"]
+    assert persisted["entries"] == []
+    assert manifest["parts"]
+    assert all(part["path"] in snapshot for part in manifest["parts"])
+
+    restored = MemoryReader(port).load_interaction_transcript(
+        appended.object_sha256,
+        commit_sha=appended.commit_sha,
+    )
+
+    assert restored == expected_entries
+    assert all(
+        len(snapshot[part["path"]]) == part["byte_size"]
+        for part in manifest["parts"]
+    )
