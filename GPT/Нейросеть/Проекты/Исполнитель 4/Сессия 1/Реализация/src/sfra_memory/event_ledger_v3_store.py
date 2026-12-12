@@ -626,11 +626,15 @@ def append_record_v3(
     target_type: str,
     additional_objects: Mapping[str, bytes] | None = None,
 ):
-    """Append one interaction or artifact to a candidate v3 EventLedger atomically.
+    """Append one supported record to a candidate v3 EventLedger atomically.
 
-    A single expected-head commit contains the object, event, payload chunks,
-    immutable location descriptors, v3 four-root index, EventLedger HEAD and
-    updated catalogue. The current v1 path and v2 writer are not modified.
+    Knowledge, Interaction, Computation Artifact and facet-assignment records
+    share the four-family catalogue. Entity/Relation knowledge writes reuse the
+    bounded exact-commit Entity Registry validator. A single expected-head
+    commit contains the object, EventRecord, applicable payload chunks,
+    immutable location descriptors, catalogue index, EventLedger HEAD and
+    assignment-lineage sidecar anchor. The current v1 and v2 writers are not
+    modified.
     """
     from .store import (
         AppendResult,
