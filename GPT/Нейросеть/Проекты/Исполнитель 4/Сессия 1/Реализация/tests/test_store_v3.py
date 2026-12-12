@@ -2564,10 +2564,10 @@ def test_v3_public_auditor_rejects_orphan_entity_facet_target(monkeypatch) -> No
         taxonomy_sha,
         created_at="2026-12-09T12:04:00Z",
     )
-    assignment["target"] = {
+    assignment["target"].update({
         "target_type": "entity",
         "target_id": "ent:" + "f" * 64,
-    }
+    })
     assignment["assignment_id"] = logical_record_id(assignment, "assignment_id")
 
     # Simulate a legacy/corrupted immutable snapshot written before the Store
