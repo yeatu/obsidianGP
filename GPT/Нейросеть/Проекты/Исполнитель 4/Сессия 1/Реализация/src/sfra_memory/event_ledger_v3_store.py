@@ -900,7 +900,7 @@ def append_record_v3(
                 index_pair,
                 old_pointer["count"],
                 supplied,
-                lambda path: _read_exact(store, head, path),
+                lambda exact_head, path: _read_exact(store, exact_head, path),
             )
 
         sequence = writer.event_count + 1
