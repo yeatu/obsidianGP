@@ -46,18 +46,16 @@ def test_entity_and_relation_membership_probes_use_indexes(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    ("record_kind", "validator_name", "stable_key", "record_id"),
+    ("record_kind", "validator_name"),
     [
-        ("entity", "validate_entity_record", "entity_id", "ent:invalid"),
-        ("relation", "validate_relation_record", "relation_id", "rel:invalid"),
+        ("entity", "validate_entity_record"),
+        ("relation", "validate_relation_record"),
     ],
 )
 def test_invalid_registry_record_is_not_added_to_membership_index(
     monkeypatch,
     record_kind,
     validator_name,
-    stable_key,
-    record_id,
 ):
     def reject(_record):
         raise EntityRegistryValidationError("synthetic invalid record")
