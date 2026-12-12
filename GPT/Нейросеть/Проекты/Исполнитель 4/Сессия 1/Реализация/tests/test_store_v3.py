@@ -2779,22 +2779,33 @@ def test_v3_taxonomy_proposal_preflights_the_auditor_snapshot_ceiling_including_
     prefix = "memory/v1/taxonomy/"
 
     def add_synthetic_taxonomy_path(index: int) -> None:
+        version = (index // 2) + 2
+        status = "review" if index % 2 == 0 else "active"
         raw = canonical_json_bytes({
             "format": "sfra.facet-taxonomy.v1",
             "schema_version": 1,
-            "taxonomy_id": f"synthetic-{index}",
-            "version": 1,
-            "status": "review",
+            "taxonomy_id": "sfra.core",
+            "version": version,
+            "status": status,
         })
         digest = content_digest(raw).split(":", 1)[1]
-        path = f"{prefix}synthetic-{index}-v1-review-{digest}.json"
+        path = f"{prefix}sfra.core-v{version}-{status}-{digest}.json"
         snapshot[path] = raw
 
     # The canonical core-v1 snapshot is item one. A further 998 paths make
     # the exact existing inventory 999, which still permits one new proposal.
     for index in range(998):
         add_synthetic_taxonomy_path(index)
-    assert _preflight_taxonomy_snapshot_capacity(store, port.head) == 999
+    current_taxonomy = {
+        "taxonomy_id": "sfra.core",
+        "version": 500,
+        "status": "active",
+    }
+    assert _preflight_taxonomy_snapshot_capacity(
+        store,
+        port.head,
+        current_taxonomy,
+    ) == 999
 
     # One more existing file reaches the hard Auditor ceiling. A new
     # proposal must fail before EventLedger, catalogue or sidecar mutation.
@@ -2873,6 +2884,57 @@ def test_v3_taxonomy_snapshot_count_rejects_non_auditable_timeline(status, versi
             "status": status,
             "version": version,
         })
+
+
+def test_v3_taxonomy_inventory_rejects_same_count_version_status_substitution() -> None:
+    from sfra_memory.event_ledger_v3_store import _preflight_taxonomy_snapshot_capacity
+
+    port = _candidate_port()
+    _seed_v3_assignment_environment(port)
+    store = MemoryStore(port)
+    snapshot = port.snapshots[port.head]
+
+    def add_taxonomy_path(version: int, status: str) -> None:
+        raw = canonical_json_bytes({
+            "synthetic": True,
+            "taxonomy_id": "sfra.core",
+            "version": version,
+            "status": status,
+        })
+        digest = content_digest(raw).split(":", 1)[1]
+        path = (
+            f"memory/v1/taxonomy/sfra.core-v{version}-{status}-{digest}.json"
+        )
+        snapshot[path] = raw
+
+    # Active v2 has exactly three expected entries: core-v1, v2-review and
+    # v2-active. Replace v2-review with a canonical but out-of-timeline v3-active
+    # path while preserving the physical inventory count.
+    add_taxonomy_path(2, "active")
+    add_taxonomy_path(3, "active")
+    current_taxonomy = {
+        "taxonomy_id": "sfra.core",
+        "version": 2,
+        "status": "active",
+    }
+    observed_paths = tuple(
+        port.iter_paths(port.head, "memory/v1/taxonomy/")
+    )
+    assert len(observed_paths) == 3
+    assert "memory/v1/taxonomy/core-v1.json" in observed_paths
+
+    with pytest.raises(
+        MemoryStoreError,
+        match="candidate taxonomy snapshot inventory does not match the exact Auditor timeline",
+    ):
+        _preflight_taxonomy_snapshot_capacity(
+            store,
+            port.head,
+            current_taxonomy,
+        )
+
+    assert port.commits == 0
+    assert len(port.snapshots) == 1
 
 
 def test_v3_taxonomy_proposal_rejects_inventory_that_does_not_match_timeline() -> None:
