@@ -239,6 +239,8 @@ def test_published_v1_and_v2_path_schemas_match_canonical_parser_boundary():
 def test_published_v1_and_v2_task_marker_schemas_match_exact_allowlist():
     from pathlib import Path
 
+    from sfra_issue_core.parser import SUPPORTED_LITERAL_TASK_MARKERS
+
     expected = [
         "- [ ] ",
         "- [x] ",
@@ -250,6 +252,7 @@ def test_published_v1_and_v2_task_marker_schemas_match_exact_allowlist():
         "TODO —",
         "FIXME —",
     ]
+    assert list(SUPPORTED_LITERAL_TASK_MARKERS) == expected
     contract_root = Path(__file__).resolve().parents[1] / "Контракты"
     for version in ("v1", "v2"):
         schema = json.loads(

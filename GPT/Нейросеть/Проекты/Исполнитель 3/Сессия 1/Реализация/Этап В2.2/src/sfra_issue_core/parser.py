@@ -22,7 +22,7 @@ MAX_EXCLUDED_SOURCE_PATHS = 100
 MAX_EXCLUDED_SOURCE_PATH_LENGTH = 1024
 SUPPORTED_LITERAL_TASK_MARKERS = (
     "- [ ] ", "- [x] ", "- [X] ",
-    "* [ ] ", "* [x] ", "* [X] ",
+    "* [ ] ", "* [x] ",
     "TODO:", "FIXME:", "TODO —", "FIXME —",
 )
 
