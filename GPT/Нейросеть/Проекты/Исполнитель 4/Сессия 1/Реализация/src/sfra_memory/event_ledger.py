@@ -139,6 +139,7 @@ _EVENT_TARGET_TYPES_BY_RECORD_KIND = {
 EVENT_LEDGER_HEAD_PATH = "memory/v1/ledger/v2/HEAD.json"
 EVENT_OBJECT_PATH_PREFIX = "memory/v1/ledger/v2/event-objects/sha256/"
 MAX_EVENT_PAYLOAD_BYTES = 20 * 1024 * 1024
+MAX_EVENT_LEDGER_AUDIT_API_GETS = 800
 _AUDIT_CURSOR_FORMAT = "sfra.memory.audit-cursor.v1"
 _AUDIT_CURSOR_PREFIX = _AUDIT_CURSOR_FORMAT + ":"
 _AUDIT_CURSOR_REPOSITORY = "yeatu/obsidianGP"
@@ -1211,6 +1212,7 @@ class EventLedgerStreamAuditResult:
     inventory_items_scanned: int = 0
     resume_phase: str | None = None
     verified_phase_items: int | None = None
+    api_get_attempts: int = 0
 
 
 class EventLedgerStreamAuditError(EventLedgerIndexError):
@@ -1813,6 +1815,7 @@ def audit_event_ledger_stream(
         read_exact_file_legacy = getattr(port, "read_file", None)
 
     from .github_gitdata import (
+        GitHubGetRequestBudget,
         GitHubGitDataPort,
         GitTreeRequestBudget,
         MAX_PAYLOAD_CHUNK_NAMESPACE_TREE_GETS,
@@ -1820,18 +1823,26 @@ def audit_event_ledger_stream(
         MAX_V3_PAYLOAD_AUDIT_TREE_GETS,
     )
 
-    # Start the invocation-wide payload Tree GET budget before the first
-    # exact-commit HEAD read. Network-backed v2 and all v3 payload reads share
-    # this ceiling with their fixed namespace/descriptor child budgets.
-    bootstrap_tree_get_budget = GitTreeRequestBudget(
-        MAX_V3_PAYLOAD_AUDIT_TREE_GETS,
-        purpose="EventLedger payload audit",
-    )
     budgeted_exact_read = getattr(port, "read_file_streaming_with_budget", None)
     network_backed = (
         isinstance(port, GitHubGitDataPort)
         or getattr(port, "network_backed", False) is True
         or getattr(port, "is_network_backed", False) is True
+    )
+    api_request_budget = (
+        GitHubGetRequestBudget(
+            MAX_EVENT_LEDGER_AUDIT_API_GETS,
+            purpose="EventLedger aggregate API GETs",
+        )
+        if network_backed
+        else None
+    )
+    # Every Tree GET charges this invocation-wide API parent; blob, commit and
+    # other non-Tree GETs are charged directly by the same budgeted port.
+    bootstrap_tree_get_budget = GitTreeRequestBudget(
+        MAX_V3_PAYLOAD_AUDIT_TREE_GETS,
+        purpose="EventLedger payload audit",
+        parent=api_request_budget,
     )
     if network_backed and not callable(budgeted_exact_read):
         # Refuse before HEAD/root path resolution: even bootstrap reads can
@@ -1899,6 +1910,49 @@ def audit_event_ledger_stream(
                 "network-backed payload inventory requires iter_file_entries() "
                 "and read_blob_entry() together"
             )
+
+    if api_request_budget is not None:
+        class _InvocationBudgetedAuditPort:
+            """Inject one invocation API budget into every GitData read surface."""
+
+            network_backed = True
+
+            def __init__(self, delegate, request_budget) -> None:
+                self._delegate = delegate
+                self._request_budget = request_budget
+
+            def __getattr__(self, name):
+                return getattr(self._delegate, name)
+
+            def _with_request_budget(self, kwargs):
+                supplied = kwargs.get("request_budget")
+                if supplied is not None and supplied is not self._request_budget:
+                    raise EventLedgerStreamAuditError(
+                        "EventLedger read escaped its invocation-wide GitHub GET budget"
+                    )
+                kwargs["request_budget"] = self._request_budget
+                return kwargs
+
+            def read_file_streaming_with_budget(self, *args, **kwargs):
+                return self._delegate.read_file_streaming_with_budget(
+                    *args,
+                    **self._with_request_budget(kwargs),
+                )
+
+            def iter_file_entries(self, *args, **kwargs):
+                return self._delegate.iter_file_entries(
+                    *args,
+                    **self._with_request_budget(kwargs),
+                )
+
+            def read_blob_entry(self, *args, **kwargs):
+                return self._delegate.read_blob_entry(
+                    *args,
+                    **self._with_request_budget(kwargs),
+                )
+
+        port = _InvocationBudgetedAuditPort(port, api_request_budget)
+        budgeted_exact_read = getattr(port, "read_file_streaming_with_budget", None)
 
     def read_bootstrap_file(pinned_commit: str, path: str) -> bytes | None:
         if callable(budgeted_exact_read):
@@ -3212,6 +3266,7 @@ def audit_event_ledger_stream(
                     f"canonical EventLedger resume cursor cannot be emitted: {exc}"
                 ) from exc
             return EventLedgerStreamAuditResult(
+                api_get_attempts=(0 if api_request_budget is None else api_request_budget.used),
                 commit_sha=commit_sha,
                 root_sha256=head["root_sha256"],
                 event_count=event_count,
@@ -3555,6 +3610,7 @@ def audit_event_ledger_stream(
                             phase_position=taxonomy_snapshot_file_count,
                         ).encode()
                         return EventLedgerStreamAuditResult(
+                            api_get_attempts=(0 if api_request_budget is None else api_request_budget.used),
                             commit_sha=commit_sha,
                             root_sha256=head["root_sha256"],
                             event_count=event_count,
@@ -3814,6 +3870,7 @@ def audit_event_ledger_stream(
                             phase_position=facet_assignment_reference_file_count,
                         ).encode()
                         return EventLedgerStreamAuditResult(
+                            api_get_attempts=(0 if api_request_budget is None else api_request_budget.used),
                             commit_sha=commit_sha,
                             root_sha256=head["root_sha256"],
                             event_count=event_count,
@@ -3963,6 +4020,7 @@ def audit_event_ledger_stream(
                             phase_position=event_record_file_count,
                         ).encode()
                         return EventLedgerStreamAuditResult(
+                            api_get_attempts=(0 if api_request_budget is None else api_request_budget.used),
                             commit_sha=commit_sha,
                             root_sha256=head["root_sha256"],
                             event_count=event_count,
@@ -4051,6 +4109,7 @@ def audit_event_ledger_stream(
             phase_position=verified_items,
         ).encode()
         return EventLedgerStreamAuditResult(
+            api_get_attempts=(0 if api_request_budget is None else api_request_budget.used),
             commit_sha=commit_sha,
             root_sha256=head["root_sha256"],
             event_count=event_count,
@@ -4440,6 +4499,7 @@ def audit_event_ledger_stream(
                 ),
                 network_backed=network_backed,
                 tree_get_budget=payload_tree_get_budget or bootstrap_tree_get_budget,
+                request_budget=api_request_budget,
             )
             if not catalogue_object_summary.complete:
                 if (
@@ -4458,6 +4518,7 @@ def audit_event_ledger_stream(
                     phase_position=catalogue_object_summary.next_position,
                 ).encode()
                 return EventLedgerStreamAuditResult(
+                    api_get_attempts=(0 if api_request_budget is None else api_request_budget.used),
                     commit_sha=commit_sha,
                     root_sha256=head["root_sha256"],
                     event_count=event_count,
@@ -4563,6 +4624,8 @@ def audit_event_ledger_stream(
     audit_report = build_report(audit_profile.required_phases, phase_counts)
 
     return EventLedgerStreamAuditResult(
+
+        api_get_attempts=(0 if api_request_budget is None else api_request_budget.used),
         commit_sha=commit_sha,
         root_sha256=head["root_sha256"],
         event_count=event_count,
