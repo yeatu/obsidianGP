@@ -76,6 +76,7 @@ def build_dependency_groups(
     snapshot: SnapshotIdentity | None,
     verify_resolved_hash: Callable[[RetrievalCandidate], bool],
     diagnostics: list[dict[str, object]],
+    allow_resolved_candidate: Callable[[RetrievalCandidate], bool] | None = None,
 ) -> tuple[list[DependencyGroup], list[RetrievalCandidate], int]:
     """Resolve missing IDs in the same pinned snapshot and build undirected atomic groups."""
     by_id = {candidate.node_id: candidate for candidate in candidates}
@@ -151,6 +152,16 @@ def build_dependency_groups(
                         "message": f"Resolver вернул неверный ID или Content Hash для {missing_id}.",
                         "node_ids": [missing_id],
                         "details": {"returned_node_id": resolved.node_id},
+                    })
+                    continue
+                if allow_resolved_candidate is not None and not allow_resolved_candidate(resolved):
+                    rejected_resolved += 1
+                    diagnostics.append({
+                        "code": "dependency_candidate_filtered_by_request",
+                        "severity": "warning",
+                        "message": f"Обязательная зависимость {missing_id} не прошла ограничения исходного запроса.",
+                        "node_ids": [missing_id],
+                        "details": {"included": False, "deferred": True},
                     })
                     continue
                 by_id[missing_id] = resolved

@@ -18,6 +18,14 @@ from .models import (
 HASH_RE = re.compile(r"^sha256:[0-9a-fA-F]{64}$")
 NODE_HASH_RE = re.compile(r"^sha256:[0-9a-fA-F]{64}$")
 
+MAX_EXCLUDED_SOURCE_PATHS = 100
+MAX_EXCLUDED_SOURCE_PATH_LENGTH = 1024
+SUPPORTED_LITERAL_TASK_MARKERS = (
+    "- [ ] ", "- [x] ", "- [X] ",
+    "* [ ] ", "* [x] ",
+    "TODO:", "FIXME:", "TODO —", "FIXME —",
+)
+
 
 class ContractValidationError(ValueError):
     """Raised when an operation payload violates its published contract."""
@@ -71,11 +79,163 @@ def _hash(value: Any, name: str, *, nullable: bool = False) -> str | None:
     return value.lower()
 
 
+def _relative_path_tuple(value: Any, name: str) -> tuple[str, ...]:
+    paths = _string_tuple(value, name)
+    if len(paths) > MAX_EXCLUDED_SOURCE_PATHS or len(set(paths)) != len(paths):
+        raise ContractValidationError(f"{name} exceeds its bound or contains duplicates")
+    for index, path in enumerate(paths):
+        parts = path.split("/")
+        if (
+            len(path) > MAX_EXCLUDED_SOURCE_PATH_LENGTH
+            or path != path.strip()
+            or path.startswith("/")
+            or chr(92) in path
+            or any(part in {"", ".", ".."} for part in parts)
+            or any(ord(char) < 32 for char in path)
+        ):
+            raise ContractValidationError(
+                f"{name}[{index}] must be a canonical relative POSIX source path"
+            )
+    return paths
+
+
+def has_literal_task_marker(raw_text: str, markers: Sequence[str]) -> bool:
+    """Match standalone task-marker lines, never prose, quotes or code samples."""
+    if not isinstance(raw_text, str) or not markers:
+        return False
+    fence_char: str | None = None
+    fence_length = 0
+    html_comment = False
+    html_code_tag: str | None = None
+    for line in re.split(r"\r\n|\r|\n", raw_text):
+        if html_code_tag is not None:
+            closing_line = line
+            if html_code_tag in {"pre", "code", "blockquote"}:
+                # These HTML containers can contain real HTML comments. A
+                # closing-tag spelling inside such a comment is not a container
+                # terminator and must not expose later example task markers.
+                visible_parts: list[str] = []
+                cursor = 0
+                in_container_comment = html_comment
+                while cursor < len(line):
+                    if in_container_comment:
+                        comment_end = line.find("-->", cursor)
+                        if comment_end < 0:
+                            break
+                        cursor = comment_end + 3
+                        in_container_comment = False
+                        continue
+                    comment_start = line.find("<!--", cursor)
+                    if comment_start < 0:
+                        visible_parts.append(line[cursor:])
+                        break
+                    visible_parts.append(line[cursor:comment_start])
+                    comment_end = line.find("-->", comment_start + 4)
+                    if comment_end < 0:
+                        in_container_comment = True
+                        break
+                    cursor = comment_end + 3
+                html_comment = in_container_comment
+                closing_line = "".join(visible_parts)
+            if re.search(fr"</{html_code_tag}\s*>", closing_line, flags=re.IGNORECASE):
+                html_code_tag = None
+            continue
+
+        # A multiline HTML comment is opaque to Markdown. Consume it before
+        # looking for fences, otherwise a fence-like example inside the comment
+        # can leave the matcher stuck in code mode after the comment closes.
+        if html_comment:
+            comment_end = line.find("-->")
+            if comment_end < 0:
+                continue
+            html_comment = False
+            # This source line began inside a comment, so text after the close
+            # is not a standalone Markdown task-marker line.
+            continue
+
+        fence_match = re.match(r"^ {0,3}(\x60{3,}|~{3,})", line)
+        if fence_char is not None:
+            if fence_match:
+                fence = fence_match.group(1)
+                indent = len(line) - len(line.lstrip(" "))
+                remainder = line[indent + len(fence):]
+                if fence[0] == fence_char and len(fence) >= fence_length and not remainder.strip():
+                    fence_char = None
+                    fence_length = 0
+            continue
+        if fence_match:
+            fence = fence_match.group(1)
+            fence_char, fence_length = fence[0], len(fence)
+            continue
+
+        # HTML comments can contain examples that look exactly like task lines.
+        # Strip comments while preserving visible text on either side.
+        visible_parts: list[str] = []
+        cursor = 0
+        comment_hides_line = False
+        while cursor < len(line):
+            comment_start = line.find("<!--", cursor)
+            if comment_start < 0:
+                visible_parts.append(line[cursor:])
+                break
+            prefix = line[cursor:comment_start]
+            visible_parts.append(prefix)
+            if not "".join(visible_parts).strip():
+                comment_hides_line = True
+            comment_end = line.find("-->", comment_start + 4)
+            if comment_end < 0:
+                html_comment = True
+                break
+            cursor = comment_end + 3
+        if comment_hides_line:
+            continue
+        line = "".join(visible_parts)
+
+        # Raw HTML code/quote containers are not active Markdown task lists.
+        html_tag_match = re.match(
+            r"^ {0,3}<(pre|code|script|style|textarea|blockquote)\b[^>]*>",
+            line,
+            flags=re.IGNORECASE,
+        )
+        if html_tag_match:
+            tag = html_tag_match.group(1)
+            if not re.search(fr"</{tag}\s*>", line, flags=re.IGNORECASE):
+                html_code_tag = tag.lower()
+            continue
+
+        indent = len(line) - len(line.lstrip(" "))
+        if indent > 3:
+            continue
+        candidate_line = line[indent:]
+        if candidate_line.startswith(">"):
+            continue
+        for marker in markers:
+            prefix = candidate_line[:len(marker)]
+            if marker.startswith(("TODO:", "FIXME:", "TODO —", "FIXME —")):
+                if prefix.casefold() != marker.casefold():
+                    continue
+            elif not candidate_line.startswith(marker):
+                continue
+            if candidate_line[len(marker):].strip():
+                return True
+    return False
+
+
+def candidate_filter_reason(source_path: str, raw_text: str, request: SearchRequest) -> str | None:
+    if source_path in request.excluded_paths:
+        return "excluded_source_path"
+    if request.literal_line_markers and not has_literal_task_marker(
+        raw_text, request.literal_line_markers
+    ):
+        return "literal_task_marker_not_found"
+    return None
+
+
 def parse_search_request(value: Mapping[str, Any]) -> SearchRequest:
     obj = _mapping(value, "SearchRequest")
     allowed = {
         "query", "task", "entities", "facets", "budget_tokens",
-        "known", "zones", "focus",
+        "known", "zones", "focus", "excluded_paths", "literal_line_markers",
     }
     extra = set(obj) - allowed
     if extra:
@@ -140,6 +300,17 @@ def parse_search_request(value: Mapping[str, Any]) -> SearchRequest:
         focus_ids.add(aspect.aspect_id)
         focus.append(aspect)
 
+    excluded_paths = _relative_path_tuple(
+        obj.get("excluded_paths", ()), "excluded_paths"
+    )
+    markers = _string_tuple(obj.get("literal_line_markers", ()), "literal_line_markers")
+    if (
+        len(markers) > len(SUPPORTED_LITERAL_TASK_MARKERS)
+        or len(set(markers)) != len(markers)
+        or any(marker not in SUPPORTED_LITERAL_TASK_MARKERS for marker in markers)
+    ):
+        raise ContractValidationError("literal_line_markers contains an unsupported or duplicate marker")
+
     return SearchRequest(
         query=query,
         task=task,
@@ -149,6 +320,8 @@ def parse_search_request(value: Mapping[str, Any]) -> SearchRequest:
         zones=_string_tuple(obj.get("zones", ()), "zones"),
         known=tuple(known),
         focus=tuple(focus),
+        excluded_paths=excluded_paths,
+        literal_line_markers=markers,
     )
 
 
