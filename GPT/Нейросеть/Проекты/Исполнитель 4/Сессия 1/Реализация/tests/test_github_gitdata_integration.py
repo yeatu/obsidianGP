@@ -387,6 +387,51 @@ def test_gitdata_retries_transient_504_for_read_requests(monkeypatch):
     assert attempts["count"] == 2
 
 
+
+def test_gitdata_does_not_retry_rate_limited_429_get_and_charges_one_budget_slot(monkeypatch):
+    import sfra_memory.github_gitdata as module
+
+    fake = FakeGitHubApi()
+    attempts = {"count": 0}
+    sleeps = []
+
+    def rate_limited_then_success(request, timeout):
+        attempts["count"] += 1
+        if attempts["count"] == 1:
+            raise HTTPError(
+                request.full_url,
+                429,
+                "secondary rate limit",
+                hdrs=None,
+                fp=io.BytesIO(b""),
+            )
+        return fake.urlopen(request, timeout)
+
+    monkeypatch.setattr(module, "urlopen", rate_limited_then_success)
+    monkeypatch.setattr(module.time, "sleep", lambda seconds: sleeps.append(seconds))
+    port = GitHubGitDataPort(
+        "yeatu/obsidianGP",
+        "test-token",
+        api_url="https://api.github.com",
+        timeout=1.0,
+    )
+    budget = module.GitHubGetRequestBudget(limit=5)
+
+    with pytest.raises(GitDataError, match="HTTP 429"):
+        port._request(
+            "GET",
+            f"/repos/yeatu/obsidianGP/git/commits/{fake.branch_head}",
+            request_budget=budget,
+        )
+
+    # GitHub instructs clients to stop/back off after secondary-limit 429s;
+    # a retry a few hundred milliseconds later can worsen the rate limit.
+    assert attempts["count"] == 1
+    assert budget.used == 1
+    assert sleeps == []
+
+
+
 def test_gitdata_does_not_retry_transient_failures_for_write_requests(monkeypatch):
     import sfra_memory.github_gitdata as module
 
