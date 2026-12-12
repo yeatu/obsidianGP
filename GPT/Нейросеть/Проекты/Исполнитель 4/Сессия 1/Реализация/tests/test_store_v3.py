@@ -1415,7 +1415,7 @@ def test_v3_writer_fast_forward_retry_preserves_both_chunked_payload_maps() -> N
     assert audited.orphan_event_record_count == 0
     expected_payload_paths = set(losing_chunks) | port.winning_payload_paths
     # Manifest occurrences are counted per record (four here), while the
-    # physical inventory and location map deduplicate the shared second chunk.
+    # physical inventory and location map deduplicate the shared chunk.
     expected_manifest_part_count = (
         len(losing_record["transcript_payload"]["parts"])
         + port.winning_manifest_part_count
