@@ -100,11 +100,13 @@ def _relative_path_tuple(value: Any, name: str) -> tuple[str, ...]:
 
 
 def has_literal_task_marker(raw_text: str, markers: Sequence[str]) -> bool:
-    """Match standalone task-marker lines, never prose, quotes or fenced code."""
+    """Match standalone task-marker lines, never prose, quotes or code samples."""
     if not isinstance(raw_text, str) or not markers:
         return False
     fence_char: str | None = None
     fence_length = 0
+    html_comment = False
+    html_code_tag: str | None = None
     for line in re.split(r"\r\n|\r|\n", raw_text):
         fence_match = re.match(r"^ {0,3}(\x60{3,}|~{3,})", line)
         if fence_char is not None:
@@ -120,6 +122,47 @@ def has_literal_task_marker(raw_text: str, markers: Sequence[str]) -> bool:
             fence = fence_match.group(1)
             fence_char, fence_length = fence[0], len(fence)
             continue
+
+        # HTML comments can contain examples that look exactly like task lines.
+        # Strip comments while preserving visible text on either side, including
+        # comments that span multiple source lines.
+        visible_parts: list[str] = []
+        cursor = 0
+        if html_comment:
+            comment_end = line.find("-->")
+            if comment_end < 0:
+                continue
+            cursor = comment_end + 3
+            html_comment = False
+        while cursor < len(line):
+            comment_start = line.find("<!--", cursor)
+            if comment_start < 0:
+                visible_parts.append(line[cursor:])
+                break
+            visible_parts.append(line[cursor:comment_start])
+            comment_end = line.find("-->", comment_start + 4)
+            if comment_end < 0:
+                html_comment = True
+                break
+            cursor = comment_end + 3
+        line = "".join(visible_parts)
+
+        # Raw HTML code/quote containers are not active Markdown task lists.
+        if html_code_tag is not None:
+            if re.search(fr"</{html_code_tag}\s*>", line, flags=re.IGNORECASE):
+                html_code_tag = None
+            continue
+        html_tag_match = re.match(
+            r"^ {0,3}<(pre|code|script|style|textarea|blockquote)\b[^>]*>",
+            line,
+            flags=re.IGNORECASE,
+        )
+        if html_tag_match:
+            tag = html_tag_match.group(1)
+            if not re.search(fr"</{tag}\s*>", line, flags=re.IGNORECASE):
+                html_code_tag = tag.lower()
+            continue
+
         indent = len(line) - len(line.lstrip(" "))
         if indent > 3:
             continue
