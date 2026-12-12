@@ -1410,9 +1410,8 @@ def test_v2_writer_exhausts_retry_budget_without_partial_loser_commit():
         "session-27-retry-exhaustion-winner-1",
         "session-27-retry-exhaustion-winner-2",
     ]
-    assert [result.commit_sha for result in port.competitor_results] == [
-        result.commit_sha for result in port.competitor_results
-    ]
+    assert port.competitor_results[0].commit_sha != port.competitor_results[1].commit_sha
+    assert port.competitor_results[-1].commit_sha == port.head
     assert port.original_commit_attempts == 2
     assert port.competitor_commit_attempts == 2
     assert port.races_remaining == 0
@@ -1432,7 +1431,9 @@ def test_v2_writer_exhausts_retry_budget_without_partial_loser_commit():
         "session-27-retry-exhaustion-winner-2",
     ]
     assert [event["sequence"] for event in persisted_events] == [1, 2]
-    assert persisted_events[1]["previous_event_sha256"] == self_event_sha(persisted_events[0])
+    assert persisted_events[1]["previous_event_sha256"] == content_digest(
+        canonical_json_bytes(persisted_events[0])
+    )
 
     persisted_catalogue = json.loads(snapshot[CATALOGUE])
     assert persisted_catalogue["generation"] == 2
@@ -1458,10 +1459,6 @@ def test_v2_writer_exhausts_retry_budget_without_partial_loser_commit():
         "facet_assignments": 0,
         "computation_artifacts": 0,
     }
-
-
-def self_event_sha(event: dict) -> str:
-    return content_digest(canonical_json_bytes(event))
 
 
 def test_v2_writer_concurrent_same_idempotency_key_becomes_exact_replay():
