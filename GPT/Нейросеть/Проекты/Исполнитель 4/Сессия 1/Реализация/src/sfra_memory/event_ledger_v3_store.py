@@ -1833,6 +1833,43 @@ def propose_taxonomy_v3(
                     raise MemoryStoreError(
                         "idempotent v3 taxonomy proposal points to a missing or inconsistent snapshot"
                     )
+                # A replay on a descendant must not bless a damaged historical
+                # taxonomy timeline merely because this proposal's own snapshot
+                # and EventRecord remain intact. Re-run the bounded exact-commit
+                # replay and bind the final state to the current catalogue pointer.
+                (
+                    referenced_snapshot_paths,
+                    replayed_taxonomy,
+                    replayed_taxonomy_path,
+                    replayed_taxonomy_digest,
+                ) = _preflight_taxonomy_snapshot_event_references(
+                    store,
+                    head,
+                    writer,
+                )
+                current_ref = store._taxonomy_ref(catalogue)
+                current_taxonomy_bytes = _read_exact(
+                    store,
+                    head,
+                    current_ref["path"],
+                )
+                if (
+                    not isinstance(current_taxonomy_bytes, bytes)
+                    or content_digest(current_taxonomy_bytes) != replayed_taxonomy_digest
+                    or replayed_taxonomy.get("taxonomy_id") != current_ref.get("taxonomy_id")
+                    or replayed_taxonomy.get("version") != current_ref.get("version")
+                    or replayed_taxonomy.get("status") != current_ref.get("status")
+                    or replayed_taxonomy_path != current_ref.get("path")
+                    or replayed_taxonomy_digest != current_ref.get("sha256")
+                ):
+                    raise MemoryStoreError(
+                        "candidate catalogue taxonomy pointer does not match the final exact EventRecord replay state"
+                    )
+                _preflight_taxonomy_snapshot_capacity(
+                    store,
+                    head,
+                    expected_paths=referenced_snapshot_paths,
+                )
                 return AppendResult(
                     branch=MEMORY_BRANCH,
                     commit_sha=head,
