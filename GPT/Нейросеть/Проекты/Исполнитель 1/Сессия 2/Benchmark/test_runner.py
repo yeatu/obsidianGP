@@ -9,15 +9,42 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import runner
 
 
-def test_canonical_corpus_passes_draft_2020_12_preflight():
+def test_candidate_corpus_v1_0_1_passes_draft_2020_12_preflight():
     corpus, digest = runner.validate_corpus(
-        runner.CORPUS_DIR / "corpus.v1.json",
-        runner.CORPUS_DIR / "gold-case.schema.json",
+        runner.CORPUS_FILE,
+        runner.CORPUS_SCHEMA_FILE,
     )
     assert digest == runner.CORPUS_DIGEST
-    assert corpus["version"] == "1.0.0"
+    assert corpus["version"] == "1.0.1"
     assert len(corpus["cases"]) == 42
     assert sum(len(document["nodes"]) for document in corpus["documents"]) == 69
+
+
+def test_accepted_corpus_v1_0_0_remains_immutable_and_gold_labels_are_unchanged():
+    legacy_path = runner.CORPUS_DIR / "corpus.v1.json"
+    legacy_raw = legacy_path.read_bytes()
+    assert runner.sha256_bytes(legacy_raw) == (
+        "sha256:915304e812906f64003d9aacb0dd4b7701f7fbcf4f24fdc3cda21d1108b13068"
+    )
+    legacy = json.loads(legacy_raw.decode("utf-8"))
+    candidate = json.loads(runner.CORPUS_FILE.read_text(encoding="utf-8"))
+
+    assert legacy["version"] == "1.0.0"
+    assert candidate["version"] == "1.0.1"
+    old_case = next(item for item in legacy["cases"] if item["id"] == "gq-030-document-scope")
+    new_case = next(item for item in candidate["cases"] if item["id"] == "gq-030-document-scope")
+    assert old_case["query"] == "прочитать весь документ профиля Aylin"
+    assert new_case["query"] == "Aylin Vero"
+    for key in (
+        "category",
+        "retrieval",
+        "context_pack",
+        "source_assertions",
+        "scenario_controls",
+        "rationale",
+        "expected_read_source",
+    ):
+        assert new_case[key] == old_case[key]
 
 
 def test_sha256_uses_exact_utf8_bytes():
