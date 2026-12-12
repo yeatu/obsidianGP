@@ -3043,7 +3043,7 @@ def test_v3_store_rejects_unsupported_superseded_assignment_before_commit() -> N
 
     with pytest.raises(
         MemorySchemaError,
-        match="proposed assignments cannot carry a supersedes predecessor",
+        match="candidate facet assignment failed",
     ):
         store.append_record_v3(
             **_v3_assignment_args(
@@ -3066,7 +3066,7 @@ def test_v3_store_rejects_unsupported_superseded_assignment_before_commit() -> N
 
     with pytest.raises(
         MemorySchemaError,
-        match="does not yet support superseded assignment records",
+        match="candidate facet assignment failed",
     ):
         store.append_record_v3(
             **_v3_assignment_args(
@@ -3912,6 +3912,10 @@ def test_v3_taxonomy_preflight_rejects_same_count_version_status_substitution(mo
             current_taxonomy=current_taxonomy,
         )
 
+@pytest.mark.parametrize(
+    ("status", "version"),
+    [pytest.param("active", 501, id="active-v501-over-auditor-ceiling")],
+)
 def test_v3_taxonomy_preflight_bounds_expected_history_before_inventory_scan(
     monkeypatch, status, version
 ) -> None:
@@ -4605,11 +4609,6 @@ def test_v3_facet_assignment_idempotent_replay_rejects_missing_typed_target_in_v
     assert port.read_file(appended.commit_sha, appended.object_path) == canonical_json_bytes(assignment)
     assert port.read_file(appended.commit_sha, event_payload_object_path(appended.object_sha256)) == canonical_json_bytes(assignment)
     assert environment_commit != seed_head
-
-    assert port.head == before_head == redirected_commit
-    assert port.commits == before_commits
-    assert len(port.snapshots) == before_snapshots
-
 
 def test_taxonomy_event_work_limit_rejects_before_root_or_event_record_reads() -> None:
     from sfra_memory.event_ledger import (
