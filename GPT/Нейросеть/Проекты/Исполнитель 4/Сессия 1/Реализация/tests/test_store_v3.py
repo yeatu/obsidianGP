@@ -905,10 +905,7 @@ def test_v3_store_normalizes_writer_adapter_errors(monkeypatch, failure_point):
 
 
 def test_v3_artifact_store_reader_and_public_auditor_share_exact_commit() -> None:
-    from sfra_memory.event_ledger import (
-        EventLedgerStreamAuditError,
-        audit_event_ledger_stream,
-    )
+    from sfra_memory.event_ledger import audit_event_ledger_stream
     from sfra_memory.reader import MemoryReader
 
     port = _candidate_port()
@@ -2517,6 +2514,10 @@ def test_v3_entity_revision_fast_forward_race_rejects_stale_competing_successor(
 
 
 def test_v3_reader_attaches_relation_facet_assignment_and_rejects_missing_relation_target(monkeypatch) -> None:
+    from sfra_memory.event_ledger import (
+        EventLedgerStreamAuditError,
+        audit_event_ledger_stream,
+    )
     from sfra_memory.reader import MemoryReadError, MemoryReader
 
     port = _candidate_port()
