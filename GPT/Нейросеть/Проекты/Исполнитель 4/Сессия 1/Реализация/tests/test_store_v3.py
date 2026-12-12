@@ -3307,3 +3307,170 @@ def test_v3_full_candidate_snapshot_reconciles_all_four_catalogue_families() -> 
         "facet_assignments": 1,
         "computation_artifacts": 1,
     }
+
+
+@pytest.mark.parametrize("assignment_target_type", ["entity", "relation"])
+def test_v3_facet_assignment_idempotent_replay_rejects_corrupt_current_knowledge_target(assignment_target_type: str) -> None:
+    port = _candidate_port()
+    taxonomy_sha = _seed_v3_assignment_environment(port)
+    _install_candidate_knowledge_schema(port)
+
+    # Make the synthetic facet applicable to Entity and Relation targets and
+    # expand only the candidate assignment schema's typed target enum.
+    taxonomy_path = "memory/v1/taxonomy/core-v1.json"
+    catalogue_path = "memory/v1/catalogue/current.json"
+    assignment_schema_path = "memory/v1/schemas/facet-assignment.schema.json"
+    seed_head = port.head
+    taxonomy = json.loads(port.read_file(seed_head, taxonomy_path))
+    facet = next(item for item in taxonomy["facets"] if item.get("facet_id") == "artifact.kind")
+    facet["applies_to"] = ["artifact", "entity", "relation"]
+    taxonomy_bytes = canonical_json_bytes(taxonomy)
+    taxonomy_sha = content_digest(taxonomy_bytes)
+
+    catalogue = json.loads(port.read_file(seed_head, catalogue_path))
+    catalogue["taxonomy"]["sha256"] = taxonomy_sha
+    catalogue["taxonomy"]["status"] = "draft"
+    assignment_schema = json.loads(port.read_file(seed_head, assignment_schema_path))
+    assignment_schema["properties"]["target"]["properties"]["target_type"] = {
+        "enum": ["artifact", "entity", "relation"]
+    }
+    environment_commit = port.commit_files(
+        {
+            taxonomy_path: taxonomy_bytes,
+            catalogue_path: canonical_json_bytes(catalogue),
+            assignment_schema_path: canonical_json_bytes(assignment_schema),
+        },
+        expected_head=seed_head,
+        message="synthetic Entity/Relation assignment replay environment",
+        branch=BRANCH,
+    )
+
+    store = MemoryStore(port)
+    entity_a = _candidate_entity_record(
+        "sfra",
+        "person",
+        f"fixture/person/v3-assignment-replay-a-{assignment_target_type}",
+        "Synthetic assignment replay Entity A",
+    )
+    entity_b = _candidate_entity_record(
+        "sfra",
+        "person",
+        f"fixture/person/v3-assignment-replay-b-{assignment_target_type}",
+        "Synthetic assignment replay Entity B",
+    )
+
+    def append_knowledge(record, event_id):
+        return store.append_record_v3(
+            record,
+            record_kind="knowledge_record",
+            event_id=event_id,
+            actor_type="system",
+            actor_id="synthetic-assignment-replay-test",
+            created_at=record["created_at"],
+            target_type=record["record_kind"],
+        )
+
+    first = append_knowledge(
+        entity_a,
+        f"v3-assignment-replay-{assignment_target_type}-entity-a",
+    )
+    second = append_knowledge(
+        entity_b,
+        f"v3-assignment-replay-{assignment_target_type}-entity-b",
+    )
+    relation = _candidate_relation_record(
+        "supports",
+        entity_a["body"]["entity"]["entity_id"],
+        entity_b["body"]["entity"]["entity_id"],
+        {"scope": f"synthetic-assignment-replay-{assignment_target_type}"},
+    )
+    relation["created_at"] = "2026-12-12T19:40:00Z"
+    relation["record_id"] = logical_record_id(relation, "record_id")
+    relation_result = append_knowledge(
+        relation,
+        f"v3-assignment-replay-{assignment_target_type}-relation",
+    )
+
+    if assignment_target_type == "entity":
+        target_id = entity_a["body"]["entity"]["entity_id"]
+        target_record = entity_a
+    else:
+        target_id = relation["body"]["relation"]["relation_id"]
+        target_record = relation
+
+    assignment = _v3_assignment_with_taxonomy(
+        taxonomy_sha,
+        created_at="2026-12-12T19:41:00Z",
+    )
+    assignment["target"].update({
+        "target_type": assignment_target_type,
+        "target_id": target_id,
+        "content_hash": content_digest(canonical_json_bytes(target_record)),
+    })
+    assignment["assignment_id"] = logical_record_id(assignment, "assignment_id")
+    assignment_event_id = f"v3-assignment-replay-{assignment_target_type}-event"
+    assignment_args = _v3_assignment_args(
+        assignment,
+        assignment_event_id,
+        actor_type="assistant",
+        actor_id="synthetic-model",
+    )
+    appended_assignment = store.append_record_v3(**assignment_args)
+    assert appended_assignment.sequence == 4
+    assert appended_assignment.idempotent_replay is False
+    assert port.read_file(
+        appended_assignment.commit_sha,
+        appended_assignment.object_path,
+    ) == canonical_json_bytes(assignment)
+
+    # Corrupt a different Entity Registry member on a new immutable descendant.
+    # The assignment, its EventRecord, payload object and lineage sidecar stay
+    # intact. For a Relation target the damaged Entity is an endpoint; for an
+    # Entity target it is an unrelated Registry member.
+    corrupt_entity = canonical_json_bytes({
+        "format": "sfra.knowledge-record.v1",
+        "record_kind": "entity",
+        "record_id": second.logical_id,
+        "body": {"entity": {
+            "entity_id": entity_b["body"]["entity"]["entity_id"],
+        }},
+    })
+    corrupted_commit = port.commit_files(
+        {second.object_path: corrupt_entity},
+        expected_head=appended_assignment.commit_sha,
+        message="synthetic descendant with corrupt assignment knowledge target Registry",
+        branch=BRANCH,
+    )
+    assert corrupted_commit != appended_assignment.commit_sha
+    assert port.read_file(
+        corrupted_commit,
+        appended_assignment.object_path,
+    ) == canonical_json_bytes(assignment)
+    assert port.read_file(
+        corrupted_commit,
+        event_payload_object_path(appended_assignment.object_sha256),
+    ) == canonical_json_bytes(assignment)
+    assert port.read_file(
+        appended_assignment.commit_sha,
+        second.object_path,
+    ) == canonical_json_bytes(entity_b)
+    assert port.read_file(corrupted_commit, second.object_path) == corrupt_entity
+
+    before_commits = port.commits
+    before_snapshots = len(port.snapshots)
+    with pytest.raises(
+        MemorySchemaError,
+        match="candidate knowledge catalogue references a missing or corrupt object",
+    ):
+        store.append_record_v3(**assignment_args)
+
+    assert port.head == corrupted_commit
+    assert port.commits == before_commits
+    assert len(port.snapshots) == before_snapshots
+    assert first.sequence == 1
+    assert second.sequence == 2
+    assert relation_result.sequence == 3
+    assert appended_assignment.sequence == 4
+    assert environment_commit != seed_head
+
+
