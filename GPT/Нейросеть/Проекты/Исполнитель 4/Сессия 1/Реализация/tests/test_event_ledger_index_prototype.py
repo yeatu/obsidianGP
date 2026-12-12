@@ -6973,6 +6973,13 @@ def test_v2_store_chunked_transcript_auditor_inventory_and_reader_share_exact_co
     assert restored_entries == expected_entries
 
 
+@pytest.mark.parametrize(
+    ("event_count", "expected_pages"),
+    [
+        pytest.param(4_097, 65, id="cross-4096-root-boundary"),
+        pytest.param(65_537, 1_025, id="cross-65536-event-2048-leaf-boundary"),
+    ],
+)
 def test_public_streaming_auditor_replays_large_event_ledgers_across_bounded_pages(
     event_count: int,
     expected_pages: int,
