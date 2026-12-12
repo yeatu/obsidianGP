@@ -460,3 +460,28 @@ All checks above use synthetic exact-commit readers. No production/source/Vault 
 - **#884 docs validation:** current docs HEAD before this status refresh `e6dbb21af715bda7fd138574fb9b2d96461aa317`; Foundation **827 passed in 92.23s** (#49012551481); Producer **2 passed** (#49012551490). The new docs commit below requires its own exact-head checks.
 
 All listed checks use synthetic exact-commit readers/writers. No production memory writes, live Vault/source reads, migration, taxonomy activation, W1, workflow/permission/deployment changes or Gateway work are included.
+
+## Current exact-head payload Store / Reader / lineage checkpoint — 12 December 2026, 19:15 UTC
+
+This section supersedes the earlier payload/Store concurrency entries above where the same branches have since advanced. Exact-head results are not transferred between parent/child SHAs.
+
+### Payload Store parent and V2/V3 concurrency
+
+- **#908 high-level payload Store parent:** exact HEAD `d85764c7b3d6ada79130cc55f14cd189bf716b51`; Foundation **906 passed** (#49010803981), Synthetic Producer Integration **2 passed** (#49010803980). It adds bounded V3 Interaction/Artifact payload append and preserves the one-pass chunked transcript projector.
+- **Former concurrency sibling #980 is CLOSED unmerged.** Its eight V2 and eight V3 deterministic competing-writer regressions have been transferred into canonical child #981. No unique concurrency test was removed; one weak conflict-only V2 fixture was replaced by a real competing writer commit at the ordinary expected-head boundary.
+- The concurrency cases are deterministic synchronous expected-head interleavings, not multithreaded stress tests.
+
+### V3 assignment lineage and bootstrap
+
+- **#981 canonical lineage + V2/V3 concurrency stack:** exact HEAD `896c211c2b006e1e678daf6bb539d764b489071b`, parent #908 exact HEAD `d85764c7b3d6ada79130cc55f14cd189bf716b51`. Foundation **934 passed in 152.09s** (#49013916119), Producer Integration **2 passed** (#49013916111). It carries 52 unique V2 and 51 unique V3 Store test functions, bounded lineage sidecar anchoring, one-time empty-lineage bootstrap, exact EventLedger count/root checks, stale-anchor rejection, typed assignment replay and unsupported-predecessor guards.
+- **#984 historical EventRecord bootstrap hardening:** exact HEAD `34d72cedc4b72bc229aa6ff3fa780272cd34d3fa`, parent #981 `896c211c2b006e1e678daf6bb539d764b489071b`. Foundation **938 passed in 128.08s** (#49014133935), Producer Integration **2 passed** (#49014133876). The bootstrap scanner uses the strict EventRecord envelope validator, checks embedded sequence against ordered position, and detects assignment history from either metadata.record_kind or assignment-specific event_type. Four immutable-descendant cases prove fail-closed behavior without mutating issued commits.
+- Unsupported V2/V3 assignment shapes remain rejected: `state="superseded"` and `state="proposed"` with non-null `supersedes`. No lineage sidecar mutation or commit is allowed on rejection.
+
+### Candidate Reader chain
+
+- **#973 compact transcript one-pass Reader:** exact HEAD `8c3c8267a4b1897fa60bbd130bfe0fbb432169e8`; Foundation **892 passed** (#49011057612), Producer **2 passed** (#49011057511).
+- **#979 canonical transcript byte contract:** exact HEAD `ae8287ff8b236a15e234af74c56e7d41d57e7a61`, parent #973. Foundation **899 passed in 114.59s** (#49012345637), Producer **2 passed** (#49012345706). Full and compact readers require byte equality with canonical JSON after digest/manifest verification; duplicate keys, alternate key order/spacing, outer-array whitespace and non-finite numbers fail closed.
+- **#969 bounded sessions + shared assignment stream:** exact HEAD `7e2b95938c1761c6a24f0b1a80227c23ec776af6`, based on #979. Foundation **900 passed in 119.35s** (#49012490479), Producer **2 passed** (#49012490471). A unified Knowledge/Interaction/Artifact query traverses 133 assignments over two pages once total and hydrates each unique assignment once, with exact commit pinning.
+- Reader stack is Draft/owner-gated, with no production reads or migration.
+
+No production memory writes/migration, live Vault/source reads, taxonomy activation, W1 activation, permission/deployment changes or Gateway work.
