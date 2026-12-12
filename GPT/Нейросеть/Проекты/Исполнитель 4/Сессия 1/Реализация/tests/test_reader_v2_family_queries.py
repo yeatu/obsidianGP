@@ -2393,3 +2393,26 @@ def test_list_entity_relations_rejects_malformed_filters_before_snapshot(
     monkeypatch.setattr(reader, "_entity_registry_snapshot", unexpected_registry_snapshot)
     with pytest.raises(ValueError, match=message):
         reader.list_entity_relations(**{argument_name: invalid_value})  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize(
+    "invalid_entity_id",
+    [
+        pytest.param("ent:", id="empty-id"),
+        pytest.param("ent:" + "a" * 63, id="short-id"),
+        pytest.param("ent:" + "A" * 64, id="uppercase-hex"),
+        pytest.param("ent:" + "a" * 64 + "x", id="trailing-data"),
+    ],
+)
+def test_resolve_entity_rejects_malformed_stable_ids_before_registry_snapshot(
+    invalid_entity_id: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    reader = MemoryReader(_v2_port(count=1))
+
+    def unexpected_registry_snapshot(*_args, **_kwargs):
+        pytest.fail("malformed stable entity IDs must be rejected before registry reads")
+
+    monkeypatch.setattr(reader, "_entity_registry_snapshot", unexpected_registry_snapshot)
+    with pytest.raises(ValueError, match="entity identifier must be an exact stable entity ID"):
+        reader.resolve_entity(invalid_entity_id)
