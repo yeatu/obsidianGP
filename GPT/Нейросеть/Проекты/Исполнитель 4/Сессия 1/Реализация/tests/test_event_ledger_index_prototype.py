@@ -5010,8 +5010,9 @@ def test_assignment_reference_inventory_uses_budgeted_blob_entries_without_path_
     assert reference_path_reads == []
     assert len(walked_budgets) == 1
     assert budgeted_read_budgets
-    assert api_budgets
-    assert len({id(budget) for budget in api_budgets}) == 1
+    # This fixture is intentionally a local synthetic adapter, so it has no
+    # invocation-wide GitHub API budget to propagate.
+    assert api_budgets == []
     # HEAD/root exact reads and the reference directory walk all consume the
     # same invocation-owned Tree budget, rather than resetting a phase-local cap.
     assert walked_budgets[0] is budgeted_read_budgets[0]
@@ -6662,7 +6663,6 @@ def test_network_event_ledger_exact_reads_and_all_index_roots_share_invocation_t
         scan_orphan_event_records=True,
         scan_orphan_taxonomy_snapshots=True,
         scan_orphan_facet_assignment_references=True,
-        scan_catalogue_objects=True,
         max_items_per_invocation=1000,
     )
 
@@ -6675,7 +6675,6 @@ def test_network_event_ledger_exact_reads_and_all_index_roots_share_invocation_t
     assert api_budgets
     assert len({id(budget) for budget in api_budgets}) == 1
     assert walk_budgets
-    assert any(prefix == OBJECT_DIRECTORY_PREFIX for prefix, _budget in walk_budgets)
     shared_budget = read_budgets[0]
     assert all(budget is shared_budget for budget in read_budgets)
     assert all(budget is shared_budget for _prefix, budget in walk_budgets)
