@@ -365,6 +365,31 @@ def test_manifest_verifier_streams_mixed_parts_and_checks_every_digest_once() ->
     assert reads == [part.path for part in parsed.parts]
 
 
+def test_manifest_verifier_notifies_only_after_each_part_digest_is_verified() -> None:
+    raw, content_by_path = _payload_manifest_with_bytes([
+        ("interactions", FLAT_SHA256_V1, b"chunk-a"),
+        ("interactions", SHA256_PREFIX_2_V1, b"chunk-b"),
+    ])
+    parsed = parse_payload_chunk_manifest(raw, namespace="interactions")
+    observed: list[tuple[str, bytes]] = []
+
+    def read_part(part: PayloadChunkManifestPart) -> bytes | None:
+        if part == parsed.parts[0]:
+            return content_by_path[part.path]
+        return b"tamper!"  # Same length as chunk-b, but the SHA-256 is wrong.
+
+    with pytest.raises(PayloadChunkManifestError, match="missing, corrupt"):
+        verify_payload_chunk_manifest(
+            parsed,
+            read_part=read_part,
+            on_verified_part=lambda part, chunk: observed.append((part.path, chunk)),
+        )
+
+    assert observed == [(parsed.parts[0].path, b"chunk-a")]
+
+
+
+
 def test_manifest_verifier_rejects_missing_and_corrupt_parts() -> None:
     raw, content_by_path = _payload_manifest_with_bytes([
         ("artifacts", SHA256_PREFIX_2_V1, b"binary artifact"),
