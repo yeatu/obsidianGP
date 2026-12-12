@@ -29,7 +29,6 @@ class _RevisionRef:
     record_id: str
     supersedes: str | None
     position: int
-    object_sha256: str | None
 
 
 @dataclass(frozen=True)
@@ -56,6 +55,8 @@ class EntityRegistryStreamAudit:
         self._relations: list[_RelationRef] = []
         self._entity_ids: set[str] = set()
         self._relation_ids: set[str] = set()
+        self._entity_revision_digests: set[tuple[str, str]] = set()
+        self._relation_revision_digests: set[tuple[str, str]] = set()
         self._validated = False
 
     @property
@@ -102,10 +103,11 @@ class EntityRegistryStreamAudit:
                     record_id=str(record["record_id"]),
                     supersedes=record.get("supersedes"),
                     position=len(self._entities),
-                    object_sha256=object_sha256,
                 )
             )
             self._entity_ids.add(entity_id)
+            if object_sha256 is not None:
+                self._entity_revision_digests.add((entity_id, object_sha256))
         elif record.get("record_kind") == "relation":
             if len(self._relations) >= _MAX_RELATIONS:
                 raise EntityRegistryStreamAuditError(
@@ -126,10 +128,11 @@ class EntityRegistryStreamAudit:
                     source_entity_id=str(descriptor["source_entity_id"]),
                     target_entity_id=str(descriptor["target_entity_id"]),
                     position=len(self._relations),
-                    object_sha256=object_sha256,
                 )
             )
             self._relation_ids.add(relation_id)
+            if object_sha256 is not None:
+                self._relation_revision_digests.add((relation_id, object_sha256))
 
     def contains_target(self, target_type: str, target_id: str) -> bool:
         """Check whether a typed stable target ID has appeared earlier in the event stream."""
@@ -156,17 +159,9 @@ class EntityRegistryStreamAudit:
         ):
             return False
         if target_type == "entity":
-            return any(
-                revision.stable_id == target_id
-                and revision.object_sha256 == content_hash
-                for revision in self._entities
-            )
+            return (target_id, content_hash) in self._entity_revision_digests
         if target_type == "relation":
-            return any(
-                revision.stable_id == target_id
-                and revision.object_sha256 == content_hash
-                for revision in self._relations
-            )
+            return (target_id, content_hash) in self._relation_revision_digests
         return False
 
     @staticmethod
