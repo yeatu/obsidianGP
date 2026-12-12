@@ -642,9 +642,18 @@ def test_gitdata_requires_tree_and_api_budgets_to_share_parent_chain(monkeypatch
     assert len(fake.calls) == 1
 
 
-@pytest.mark.parametrize("operation", ["prefix_iterator", "exact_path"])
+@pytest.mark.parametrize(
+    ("operation", "nested_tree_scope"),
+    [
+        ("prefix_iterator", False),
+        ("prefix_iterator", True),
+        ("exact_path", False),
+        ("exact_path", True),
+    ],
+)
 def test_gitdata_rejects_nested_tree_budget_without_api_budget_before_http(
     operation,
+    nested_tree_scope,
     monkeypatch,
 ):
     import sfra_memory.github_gitdata as module
@@ -658,10 +667,21 @@ def test_gitdata_rejects_nested_tree_budget_without_api_budget_before_http(
         timeout=1.0,
     )
     api_budget = module.GitHubGetRequestBudget(limit=5)
-    tree_budget = module.GitTreeRequestBudget(
-        limit=5,
-        parent=api_budget,
-    )
+    invocation_tree_budget = None
+    if nested_tree_scope:
+        invocation_tree_budget = module.GitTreeRequestBudget(
+            limit=10,
+            parent=api_budget,
+        )
+        tree_budget = invocation_tree_budget.child(
+            limit=5,
+            purpose="nested directory inventory",
+        )
+    else:
+        tree_budget = module.GitTreeRequestBudget(
+            limit=5,
+            parent=api_budget,
+        )
 
     with pytest.raises(
         ValueError,
@@ -686,6 +706,8 @@ def test_gitdata_rejects_nested_tree_budget_without_api_budget_before_http(
     # the invocation budget: reject the incomplete pair before any request.
     assert api_budget.used == 0
     assert tree_budget.used == 0
+    if invocation_tree_budget is not None:
+        assert invocation_tree_budget.used == 0
     assert fake.calls == []
 
 
