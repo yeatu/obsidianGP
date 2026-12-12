@@ -983,6 +983,49 @@ def test_v3_interaction_store_reader_auditor_share_exact_commit() -> None:
         "computation_artifacts": 0,
     }
 
+def test_v3_candidate_payload_partitioner_is_minimal_across_every_part_transition() -> None:
+    from sfra_memory.store import (
+        _ARTIFACT_CHUNK_BYTES,
+        _MAX_ARTIFACT_BYTES,
+        _candidate_v3_chunk_lengths,
+    )
+
+    target = _ARTIFACT_CHUNK_BYTES - 1024
+
+    def capacity(part_count: int) -> int:
+        return part_count * target - (part_count * (part_count - 1) // 2)
+
+    checked_transitions = 0
+    for expected_parts in range(1, 44):
+        first_size = 1 if expected_parts == 1 else capacity(expected_parts - 1) + 1
+        last_size = min(_MAX_ARTIFACT_BYTES, capacity(expected_parts))
+        if first_size > last_size:
+            continue
+
+        for total_bytes in {first_size, last_size}:
+            lengths = _candidate_v3_chunk_lengths(total_bytes)
+            assert len(lengths) == expected_parts
+            assert tuple(sorted(lengths)) == lengths
+            assert len(set(lengths)) == expected_parts
+            assert sum(lengths) == total_bytes
+            assert all(1 <= length <= target for length in lengths)
+            checked_transitions += 1
+
+    assert checked_transitions >= 80
+    assert len(_candidate_v3_chunk_lengths(_MAX_ARTIFACT_BYTES)) == 43
+
+
+@pytest.mark.parametrize(
+    "total_bytes",
+    [True, 0, -1, 1.5, "1", None],
+)
+def test_v3_candidate_payload_partitioner_rejects_invalid_total_sizes(total_bytes) -> None:
+    from sfra_memory.store import MemoryStoreError, _candidate_v3_chunk_lengths
+
+    with pytest.raises(MemoryStoreError, match="configured total limit"):
+        _candidate_v3_chunk_lengths(total_bytes)
+
+
 def test_v3_high_level_interaction_rejects_non_object_entry_before_commit() -> None:
     port = _candidate_port()
     before = port.head
