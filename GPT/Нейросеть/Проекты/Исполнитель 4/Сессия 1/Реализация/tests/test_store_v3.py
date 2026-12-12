@@ -3978,6 +3978,23 @@ def test_v3_facet_assignment_requires_target_content_hash_from_exact_registry_re
     assert port.commits == before_replay_commits
     assert len(port.snapshots) == before_replay_snapshots
     assert port.read_file(appended.commit_sha, appended.object_path) == canonical_json_bytes(assignment)
+
+    # The independent public Auditor must reject the same historical object
+    # even when an older/bypassed writer managed to persist the Assignment.
+    from sfra_memory.event_ledger import (
+        EventLedgerStreamAuditError,
+        audit_event_ledger_stream,
+    )
+
+    with pytest.raises(
+        EventLedgerStreamAuditError,
+        match=rf"facet assignment {assignment_target_type} target content hash does not match a prior Entity Registry revision",
+    ):
+        audit_event_ledger_stream(
+            port,
+            appended.commit_sha,
+            page_size=1,
+        )
     assert port.read_file(
         appended.commit_sha,
         event_payload_object_path(appended.object_sha256),
