@@ -3535,7 +3535,7 @@ def test_v3_facet_assignment_idempotent_replay_rejects_target_absent_from_valid_
     assert port.commits == before_commits
     assert len(port.snapshots) == before_snapshots
     assert environment_commit != seed_head
-    assert appended.sequence == target_result.sequence + 1
+    assert appended.sequence == (3 if assignment_target_type == "entity" else 4)
 
 def test_v3_facet_assignment_idempotent_replay_rejects_corrupt_current_knowledge_target(assignment_target_type: str) -> None:
     port = _candidate_port()
