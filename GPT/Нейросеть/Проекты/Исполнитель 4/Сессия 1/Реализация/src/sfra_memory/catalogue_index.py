@@ -304,56 +304,73 @@ class PersistentBPlusTree:
                 minimum, maximum = (0, 0) if self.kind == "ordered" else ("", "")
                 if ref.count != 0:
                     raise CatalogueIndexError("empty index leaf has a nonzero parent count")
-            actual = NodeRef(ref.sha256, minimum, maximum, len(entries))
+            total = len(entries)
         else:
             children_json = value["children"]
             if not isinstance(children_json, list) or not 2 <= len(children_json) <= self.fanout:
                 raise CatalogueIndexError("index internal node fanout is invalid")
-            children: list[NodeRef] = []
+
+            # Validate child descriptors without materializing a NodeRef for
+            # every sibling. Point lookups inspect only the selected descriptor
+            # after this envelope/range/count validation has succeeded.
+            first_minimum: int | str | None = None
+            previous_maximum: int | str | None = None
+            last_maximum: int | str | None = None
             total = 0
             for item in children_json:
                 if not isinstance(item, dict) or set(item) != {"count", "max", "min", "sha256"}:
                     raise CatalogueIndexError("index child descriptor is malformed")
-                child = NodeRef(item["sha256"], item["min"], item["max"], item["count"])
+                child_sha = item["sha256"]
+                child_minimum = item["min"]
+                child_maximum = item["max"]
+                child_count = item["count"]
                 if (
-                    not isinstance(child.sha256, str)
-                    or not SHA256_REF_RE.fullmatch(child.sha256)
-                    or type(child.count) is not int
-                    or child.count < 1
+                    not isinstance(child_sha, str)
+                    or not SHA256_REF_RE.fullmatch(child_sha)
+                    or type(child_count) is not int
+                    or child_count < 1
                 ):
                     raise CatalogueIndexError("index child identity/count is invalid")
                 if self.kind == "ordered":
                     if (
-                        type(child.minimum) is not int
-                        or type(child.maximum) is not int
-                        or child.minimum < 0
-                        or child.maximum < child.minimum
-                        or child.count != child.maximum - child.minimum + 1
+                        type(child_minimum) is not int
+                        or type(child_maximum) is not int
+                        or child_minimum < 0
+                        or child_maximum < child_minimum
+                        or child_count != child_maximum - child_minimum + 1
                     ):
                         raise CatalogueIndexError(
                             "ordered child count/range descriptor is invalid or non-contiguous"
                         )
                 else:
                     if (
-                        not isinstance(child.minimum, str)
-                        or not isinstance(child.maximum, str)
-                        or not SHA256_REF_RE.fullmatch(child.minimum)
-                        or not SHA256_REF_RE.fullmatch(child.maximum)
-                        or child.minimum > child.maximum
+                        not isinstance(child_minimum, str)
+                        or not isinstance(child_maximum, str)
+                        or not SHA256_REF_RE.fullmatch(child_minimum)
+                        or not SHA256_REF_RE.fullmatch(child_maximum)
+                        or child_minimum > child_maximum
                     ):
                         raise CatalogueIndexError(f"{self.kind} child range descriptor is invalid")
-                if children:
-                    previous_child = children[-1]
+                if previous_maximum is not None:
                     if self.kind == "ordered":
-                        if previous_child.maximum + 1 != child.minimum:
+                        if previous_maximum + 1 != child_minimum:
                             raise CatalogueIndexError("ordered child ranges are not contiguous")
-                    elif previous_child.maximum >= child.minimum:
+                    elif previous_maximum >= child_minimum:
                         raise CatalogueIndexError("membership child ranges overlap")
-                children.append(child)
-                total += child.count
-            actual = NodeRef(ref.sha256, children[0].minimum, children[-1].maximum, total)
+                if first_minimum is None:
+                    first_minimum = child_minimum
+                previous_maximum = child_maximum
+                last_maximum = child_maximum
+                total += child_count
+            if first_minimum is None or last_maximum is None:
+                raise CatalogueIndexError("index internal node has no child range")
+            minimum, maximum = first_minimum, last_maximum
 
-        if actual != ref:
+        if (
+            ref.minimum != minimum
+            or ref.maximum != maximum
+            or ref.count != total
+        ):
             raise CatalogueIndexError("index node descriptor count/range mismatch")
         self.refs[ref.sha256] = ref
         return value
