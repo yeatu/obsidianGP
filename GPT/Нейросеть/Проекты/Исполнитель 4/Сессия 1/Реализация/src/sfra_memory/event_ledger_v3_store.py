@@ -627,6 +627,7 @@ def append_record_v3(
     from .store import (
         AppendResult,
         IdempotencyConflict,
+        MemorySchemaError,
         MemoryStoreError,
     )
 
