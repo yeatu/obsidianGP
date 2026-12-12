@@ -3750,16 +3750,27 @@ def test_v3_facet_assignment_accepts_hash_of_prior_immutable_entity_revision() -
         "content_hash": original_hash,
     })
     assignment["assignment_id"] = logical_record_id(assignment, "assignment_id")
-    appended = store.append_record_v3(
-        **_v3_assignment_args(
-            assignment,
-            "v3-assignment-prior-revision-historical-hash",
-        )
+    assignment_args = _v3_assignment_args(
+        assignment,
+        "v3-assignment-prior-revision-historical-hash",
     )
+    appended = store.append_record_v3(**assignment_args)
 
     assert appended.sequence == 4
     assert appended.idempotent_replay is False
     assert appended.commit_sha == port.head
+
+    # The same historical content hash remains valid on exact idempotent
+    # replay; replay must not silently narrow the target to the latest revision.
+    before_replay_commits = port.commits
+    before_replay_snapshots = len(port.snapshots)
+    replayed = store.append_record_v3(**assignment_args)
+    assert replayed.idempotent_replay is True
+    assert replayed.commit_sha == appended.commit_sha
+    assert replayed.event_sha256 == appended.event_sha256
+    assert replayed.object_sha256 == appended.object_sha256
+    assert port.commits == before_replay_commits
+    assert len(port.snapshots) == before_replay_snapshots
     assert port.read_file(appended.commit_sha, original.object_path) == canonical_json_bytes(entity_a)
     assert port.read_file(appended.commit_sha, latest.object_path) == canonical_json_bytes(latest_entity_a)
     assert port.read_file(appended.commit_sha, appended.object_path) == canonical_json_bytes(assignment)
