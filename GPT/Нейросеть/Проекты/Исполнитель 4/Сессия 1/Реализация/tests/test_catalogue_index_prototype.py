@@ -876,7 +876,6 @@ def test_bplus_item_iterator_can_clear_each_node_without_changing_default_cache_
         pytest.param("ordered", True, "ordered index keys", id="ordered-bool-is-not-int-sequence"),
         pytest.param("ordered", "1", "ordered index keys", id="ordered-string-is-not-int-sequence"),
         pytest.param("ordered", -1, "ordered index keys", id="ordered-negative-sequence"),
-        pytest.param("ordered", -1, "ordered index keys", id="ordered-negative-sequence"),
         pytest.param("ordered", 1.5, "ordered index keys", id="ordered-float-is-not-int-sequence"),
         pytest.param("mapping", 1, "full sha256", id="mapping-rejects-integer-key"),
         pytest.param("mapping", None, "full sha256", id="mapping-rejects-none-key"),
