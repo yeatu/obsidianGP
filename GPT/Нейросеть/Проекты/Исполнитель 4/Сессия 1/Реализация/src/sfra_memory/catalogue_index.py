@@ -501,6 +501,14 @@ class PersistentBPlusTree:
         return self.root.sha256 != before
 
     def get(self, key: int | str) -> str | None:
+        if self.kind == "ordered":
+            if type(key) is not int or key < 0:
+                raise CatalogueIndexError(
+                    "ordered index keys must be non-negative integer sequences"
+                )
+        else:
+            _validate_ref(key)
+
         ref = self.root
         while True:
             node = self._load(ref)
