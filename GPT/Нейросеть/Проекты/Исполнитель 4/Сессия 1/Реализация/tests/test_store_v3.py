@@ -3759,6 +3759,7 @@ def test_v3_taxonomy_proposal_rejects_unreferenced_inventory_at_snapshot_ceiling
     assert port.head == before_head
     assert port.commits == before_commits
     assert len(port.snapshots) == before_snapshots
+    assert port.read_file(before_head, "memory/v1/taxonomy/core-v1.json") == initial_raw
 
 
 
