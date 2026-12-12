@@ -55,6 +55,49 @@ def test_duplicate_digest_membership_is_rejected_before_tree_construction() -> N
         build_catalogue_indexes([digest, digest])
 
 
+@pytest.mark.parametrize("fanout", [3, 16, 256])
+def test_mapping_point_lookup_materializes_only_selected_child_refs(
+    fanout: int,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sfra_memory.catalogue_index as catalogue_index
+
+    keys = sorted(digest_for(number) for number in range(513))
+    entries = [
+        (key, digest_for(10_000 + position))
+        for position, key in enumerate(keys)
+    ]
+    tree = PersistentBPlusTree.bulk_load(
+        "mapping",
+        entries,
+        leaf_capacity=8,
+        fanout=fanout,
+    )
+    expected_height = tree.height
+    assert expected_height >= 1
+
+    original_node_ref = catalogue_index.NodeRef
+    constructed_refs: list[str] = []
+
+    def track_node_ref(sha256, minimum, maximum, count):
+        constructed_refs.append(sha256)
+        return original_node_ref(sha256, minimum, maximum, count)
+
+    monkeypatch.setattr(catalogue_index, "NodeRef", track_node_ref)
+
+    # These probes cross leaf and internal fanout boundaries. Each descent
+    # should materialize only the selected child at each level, not every
+    # sibling descriptor in the current internal node.
+    for position in (0, 7, 8, 255, 512):
+        key, expected_value = entries[position]
+        before = len(constructed_refs)
+        assert tree.get(key) == expected_value
+        assert len(constructed_refs) - before == expected_height
+
+    assert tree.get("sha256:" + "0" * 64) is None
+    assert tree.get("sha256:" + "f" * 64) is None
+
+
 def test_membership_and_order_trees_preserve_distinct_semantics() -> None:
     values = [digest_for(i) for i in range(513)]
     ordered, membership, _ = build_catalogue_indexes(values)
