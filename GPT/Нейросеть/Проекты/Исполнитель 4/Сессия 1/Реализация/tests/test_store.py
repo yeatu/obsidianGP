@@ -2300,6 +2300,230 @@ def test_v2_entity_idempotent_replay_returns_existing_commit_without_rescanning_
     assert len(port.snapshots) == 2
 
 
+def test_v2_high_level_chunked_interaction_race_rejects_loser_and_replays_winner():
+    winning_record = sample_interaction("winning transcript " + ("W" * 600_000))
+    losing_record = sample_interaction("losing transcript " + ("L" * 600_000))
+    event_id = "session-v2-high-level-chunked-race"
+
+    class CompetingHighLevelInteractionPort(FakeGitDataPort):
+        def __init__(self):
+            super().__init__()
+            self.inject_competing_append = True
+            self.competing_result = None
+            self.commit_attempts = 0
+
+        def commit_files(self, updates, *, expected_head, message, branch=BRANCH):
+            self.commit_attempts += 1
+            if self.inject_competing_append:
+                self.inject_competing_append = False
+                self.competing_result = MemoryStore(self).append_interaction_record_v2(
+                    winning_record,
+                    event_id=event_id,
+                    actor_type="user",
+                    actor_id="synthetic-test",
+                    created_at=winning_record["created_at"],
+                )
+            return super().commit_files(
+                updates,
+                expected_head=expected_head,
+                message=message,
+                branch=branch,
+            )
+
+    port = make_v2_fake_port(CompetingHighLevelInteractionPort())
+    store = MemoryStore(port)
+    with pytest.raises(IdempotencyConflict):
+        store.append_interaction_record_v2(
+            losing_record,
+            event_id=event_id,
+            actor_type="user",
+            actor_id="synthetic-test",
+            created_at=losing_record["created_at"],
+        )
+
+    assert port.competing_result is not None
+    assert port.competing_result.sequence == 1
+    assert port.head == port.competing_result.commit_sha
+    assert port.commit_attempts == 2  # competitor commit and stale writer attempt
+    assert port.commits == 1
+    assert len(port.snapshots) == 2
+    assert port.force_used is False
+
+    replay = store.append_interaction_record_v2(
+        winning_record,
+        event_id=event_id,
+        actor_type="user",
+        actor_id="synthetic-test",
+        created_at=winning_record["created_at"],
+    )
+    assert replay.idempotent_replay is True
+    assert replay.commit_sha == port.competing_result.commit_sha
+    assert replay.event_sha256 == port.competing_result.event_sha256
+    assert replay.object_sha256 == port.competing_result.object_sha256
+    assert port.commits == 1
+    assert len(port.snapshots) == 2
+
+    snapshot = port.snapshots[replay.commit_sha]
+    persisted = json.loads(snapshot[replay.object_path])
+    manifest = persisted["transcript_payload"]
+    assert persisted["entries"] == []
+    assert all(part["path"] in snapshot for part in manifest["parts"])
+    assert MemoryReader(port).load_interaction_transcript(
+        replay.object_sha256,
+        commit_sha=replay.commit_sha,
+    ) == winning_record["entries"]
+
+    report = audit_event_ledger_stream(
+        port,
+        replay.commit_sha,
+        page_size=1,
+        scan_orphan_event_records=True,
+        scan_orphan_payload_chunks=True,
+        scan_catalogue_objects=True,
+    )
+    assert report.complete is True
+    assert report.commit_sha == replay.commit_sha
+    assert report.event_count == report.verified_event_count == 1
+    assert report.event_record_file_count == 1
+    assert report.orphan_event_record_count == 0
+    assert report.payload_chunks_verified == len(manifest["parts"])
+    assert report.payload_chunk_file_count == len({part["path"] for part in manifest["parts"]})
+    assert report.orphan_payload_chunk_file_count == 0
+    assert report.catalogue_object_files_verified == 1
+    assert dict(report.catalogue_object_family_counts or ()) == {
+        "knowledge_records": 0,
+        "interaction_records": 1,
+        "facet_assignments": 0,
+        "computation_artifacts": 0,
+    }
+
+
+def test_v2_high_level_chunked_artifact_race_conflicts_without_loser_chunks():
+    artifact = {
+        "format": "sfra.computation-artifact.v1",
+        "schema_version": 1,
+        "artifact_kind": "b1_context_pack",
+        "created_at": "2026-12-12T12:00:00Z",
+        "source_binding": {
+            "repository": "yeatu/obsidianGP",
+            "branch": "main",
+            "commit_sha": "a" * 40,
+            "scope": "ГП/",
+        },
+        "producer": {"component": "B1", "version": "1.0", "schema_version": 1},
+        "payload": {"media_type": "application/octet-stream"},
+    }
+    winning_payload = b"W" * 900_000
+    losing_payload = b"L" * 900_000
+    event_id = "artifact-v2-high-level-chunked-race"
+
+    class CompetingHighLevelArtifactPort(FakeGitDataPort):
+        def __init__(self):
+            super().__init__()
+            self.inject_competing_append = True
+            self.competing_result = None
+            self.commit_attempts = 0
+
+        def commit_files(self, updates, *, expected_head, message, branch=BRANCH):
+            self.commit_attempts += 1
+            if self.inject_competing_append:
+                self.inject_competing_append = False
+                self.competing_result = MemoryStore(self).append_artifact_payload_v2(
+                    artifact,
+                    winning_payload,
+                    event_id=event_id,
+                    actor_type="system",
+                    actor_id="synthetic-test",
+                    created_at=artifact["created_at"],
+                )
+            return super().commit_files(
+                updates,
+                expected_head=expected_head,
+                message=message,
+                branch=branch,
+            )
+
+    port = make_v2_fake_port(CompetingHighLevelArtifactPort())
+    store = MemoryStore(port)
+    with pytest.raises(IdempotencyConflict):
+        store.append_artifact_payload_v2(
+            artifact,
+            losing_payload,
+            event_id=event_id,
+            actor_type="system",
+            actor_id="synthetic-test",
+            created_at=artifact["created_at"],
+        )
+
+    assert port.competing_result is not None
+    assert port.competing_result.sequence == 1
+    assert port.head == port.competing_result.commit_sha
+    assert port.commit_attempts == 2
+    assert port.commits == 1
+    assert len(port.snapshots) == 2
+    assert port.force_used is False
+
+    replay = store.append_artifact_payload_v2(
+        artifact,
+        winning_payload,
+        event_id=event_id,
+        actor_type="system",
+        actor_id="synthetic-test",
+        created_at=artifact["created_at"],
+    )
+    assert replay.idempotent_replay is True
+    assert replay.commit_sha == port.competing_result.commit_sha
+    assert replay.event_sha256 == port.competing_result.event_sha256
+    assert replay.object_sha256 == port.competing_result.object_sha256
+    assert port.commits == 1
+    assert len(port.snapshots) == 2
+
+    snapshot = port.snapshots[replay.commit_sha]
+    persisted = json.loads(snapshot[replay.object_path])
+    manifest = persisted["payload"]
+    assert all(part["path"] in snapshot for part in manifest["parts"])
+    assert MemoryReader(port).load_artifact_payload(
+        replay.object_sha256,
+        commit_sha=replay.commit_sha,
+    ) == winning_payload
+
+    losing_only_paths = set()
+    offset = 0
+    for part in manifest["parts"]:
+        chunk = losing_payload[offset : offset + part["byte_size"]]
+        digest = content_digest(chunk).split(":", 1)[1]
+        losing_only_paths.add(f"memory/v1/artifacts/chunks/{digest}.bin")
+        offset += part["byte_size"]
+    winning_paths = {part["path"] for part in manifest["parts"]}
+    assert losing_only_paths.isdisjoint(winning_paths)
+    assert all(path not in snapshot for path in losing_only_paths)
+
+    report = audit_event_ledger_stream(
+        port,
+        replay.commit_sha,
+        page_size=1,
+        scan_orphan_event_records=True,
+        scan_orphan_payload_chunks=True,
+        scan_catalogue_objects=True,
+    )
+    assert report.complete is True
+    assert report.commit_sha == replay.commit_sha
+    assert report.event_count == report.verified_event_count == 1
+    assert report.event_record_file_count == 1
+    assert report.orphan_event_record_count == 0
+    assert report.payload_chunks_verified == len(manifest["parts"])
+    assert report.payload_chunk_file_count == len(winning_paths)
+    assert report.orphan_payload_chunk_file_count == 0
+    assert report.catalogue_object_files_verified == 1
+    assert dict(report.catalogue_object_family_counts or ()) == {
+        "knowledge_records": 0,
+        "interaction_records": 0,
+        "facet_assignments": 0,
+        "computation_artifacts": 1,
+    }
+
+
+
 def test_v2_writer_does_not_mutate_branch_when_catalogue_schema_is_invalid():
     port = make_v2_fake_port()
     head = port.branch_head(BRANCH)
