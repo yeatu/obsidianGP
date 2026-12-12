@@ -135,3 +135,12 @@ Exact-head CI:
 - Synthetic Producer Integration: **2 passed in 0.81s**, [#48996306412](https://github.com/yeatu/obsidianGP/actions/runs/48996306412).
 
 **#934 and #937 are closed unmerged** as duplicate Reader children. #935 is the sole canonical combined Reader/lifecycle child. It remains Draft pending review and owner acceptance; no merge or production rollout.
+
+
+## Exact-head update — historical audit and immutable snapshot regression evidence (12 December 2026)
+
+- **#887 historical B+ aggregate REST GET budget:** [Draft PR #887](https://github.com/yeatu/obsidianGP/pull/887), exact HEAD `70f0670e19737fd2a3fa20d9d781b3f9959a3033`. The 800-request default and 4,096 Tree GET ceiling are per invocation; the linked Tree/API budgets are validated before network I/O. Malformed/private 403/429 headers and response bodies are not echoed in errors; confirmed rate-limit responses are not fast-retried. Foundation **850 passed in 107.91s** (#48996975807); Synthetic Producer Integration **2 passed in 1.05s** (#48996975813). Draft/unmerged.
+- **#938 EventLedger replay scale:** [Draft PR #938](https://github.com/yeatu/obsidianGP/pull/938), exact HEAD `53e3fb565cdf983a07acd10990258b00f12903f4`. Public Auditor regression covers 4,097 events/65 pages and 65,537 events/1,025 pages. Synthetic Producer Integration **2 passed** (#48996936133). Foundation run #48996936147 was cancelled twice while `pytest` was still running because this branch still uses a five-minute Foundation timeout; there is no assertion failure or passing test count to report. Separate PR #906 proposes a 15-minute timeout and remains open/unmerged. Keep Draft pending a complete exact-head Foundation result. This local fake-adapter test does not simulate network Tree GET accounting and does not establish one-million-event full-Auditor scale.
+- **#940 immutable fake-commit tests:** [Draft PR #940](https://github.com/yeatu/obsidianGP/pull/940), exact HEAD `7b0960ab2dc7fe92c9ccc7d2159a52e971396567`, child of #916. V2 idempotent replay with a missing schema, V2 corrupt-tail detection, V3 missing-sidecar rejection and legacy sidecar bootstrap now use immutable descendants; parent snapshots remain unchanged. Foundation **902 passed in 123.25s** (#48997626539); Synthetic Producer Integration **2 passed in 0.73s** (#48997626517). Test-only; Draft/unmerged.
+
+No production data, live Vault/source reads, migration, taxonomy activation, W1, permissions or deployment changes are part of these candidates.
