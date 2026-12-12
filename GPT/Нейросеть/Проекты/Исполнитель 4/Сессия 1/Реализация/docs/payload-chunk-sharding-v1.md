@@ -213,3 +213,23 @@ All implementation candidates remain Draft/open and unmerged. No production writ
 - **#922 taxonomy proposal parent:** HEAD `d4020d33aad921026d13ea3f5e08b0372e402184` has no exact-head checks yet. #929 is now based on it and has current combined CI green.
 
 The #938 and #946 Foundation results are pending and must not be conflated: they exercise different B+ geometry on separate exact heads. No merge, taxonomy activation or production action.
+
+
+## Current exact-head checkpoint — 12 December 2026 (latest)
+
+This checkpoint supersedes earlier snapshot-status entries above where the same PR has since advanced. Exact-head test results are not transferred from prior SHAs or from an unsynchronized child/base pair.
+
+### Current payload and Store candidates
+
+- #916 bounded V3 assignment-lineage sidecar: HEAD 718044a56b50889f437c39343199efc93c6d4c36. Foundation 902 passed in 143.64s (#48975780947); Synthetic Producer Integration 2 passed (#48975780940). Draft/unmerged.
+- #918 transcript recursion handling: HEAD c3be112aeb8d77138603e6e6a42f924b69cdf48c. Foundation 903 passed in 107.05s (#48976443811); Producer Integration 2 passed (#48976443777). Draft/unmerged.
+- #919 composite V3 payload/record snapshot: HEAD 80abf30c3010cc2943d476a2b6f0b085ff37b758. Foundation 906 passed in 145.01s (#49001857563); Producer Integration 2 passed (#49001857536). The exact synthetic commit round-trips chunked Interaction and Artifact payloads plus Knowledge Entity/Relation and facet assignment references through Store, Reader and Auditor.
+- #945 idempotent Knowledge replay validation: HEAD 6c2a5221c75ae25f9de3f25a426e67fc853663a5, based on combined assignment/Reader candidate #935. Foundation 913 passed in 95.48s (#49003149258); Producer Integration 2 passed (#49003149174). Before returning replay success, Store validates the current exact-descendant Entity Registry, including immutable object integrity and Relation endpoints. Corrupt descendants fail without a new commit or snapshot. Draft/unmerged.
+
+### Taxonomy and Reader integration dependencies
+
+- #922 taxonomy proposal Store: current HEAD bc29132d7ae2d51d85b652c3b63c2dd1815fa3ee; Foundation 921 passed in 96.71s (#49003400268); Producer Integration 2 passed (#49003400277). Exact taxonomy inventory version/status identities, same-count substitution rejection and pre-expansion history ceiling guards are present. Draft/unmerged.
+- #929 taxonomy EventRecord reconciliation: HEAD fe6d0686a7c4c77d75df6ef59efa6e33273fee51; Foundation 927 passed in 81.44s (#49003349540); Producer Integration 2 passed (#49003349503). Although the PR base was retargeted to the #922 branch, its head is still four commits behind #922's latest HEAD. These runs precede synchronized stack validation. Draft/unmerged; restack and rerun before integration.
+- #942 (public taxonomy Store history tests) and #943 (V3 Entity Registry Reader tests) remain test-only children of the older #929 head 9550f047.... Their recorded exact-head checks were green, but they must be restacked after #929 is synchronized.
+
+All candidates remain Draft and unmerged. No production payloads, live source/Vault data, migration, taxonomy activation, W1, deployment, permissions or Gateway work is included.
