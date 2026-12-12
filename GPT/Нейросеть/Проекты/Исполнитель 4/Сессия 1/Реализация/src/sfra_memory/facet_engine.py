@@ -281,7 +281,7 @@ def filter_candidates_by_facets(
     *,
     mode: str = "all",
     exclude: Sequence[Mapping[str, Any]] = (),
-    states: Sequence[str] = ("confirmed",),
+    states: Sequence[str] | None = ("confirmed",),
     taxonomy: Mapping[str, Any] | None = None,
     include_descendants: bool = False,
 ) -> list[Mapping[str, Any]]:
