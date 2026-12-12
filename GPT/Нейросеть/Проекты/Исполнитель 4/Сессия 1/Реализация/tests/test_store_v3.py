@@ -2659,7 +2659,10 @@ def test_v3_full_candidate_snapshot_reconciles_all_four_catalogue_families() -> 
     assert registry["memory_commit_sha"] == final_commit
     assert registry["entity_count"] == 2
     assert registry["relation_count"] == 1
-    assert {item["record_id"] for item in registry["relations"]} == {
+    relation_list = reader.list_entity_relations(commit_sha=final_commit)
+    assert relation_list["memory_commit_sha"] == final_commit
+    assert relation_list["match_count"] == 1
+    assert {item["record_id"] for item in relation_list["relations"]} == {
         relation_result.logical_id,
     }
 
