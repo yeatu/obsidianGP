@@ -410,6 +410,7 @@ def audit_event_ledger_v3_payload_locations(
         *,
         maximum_bytes: int,
         label: str,
+        request_budget: GitHubGetRequestBudget | None = None,
     ) -> bytes:
         nonlocal blob_entry_read_count
         blob_entry_read_count += 1
@@ -419,6 +420,7 @@ def audit_event_ledger_v3_payload_locations(
             declared_size,
             maximum_bytes=maximum_bytes,
             label=label,
+            request_budget=request_budget,
         )
 
     try:
