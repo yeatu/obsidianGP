@@ -788,3 +788,75 @@ def test_v3_writer_retries_after_a_competing_v3_append_wins_fast_forward_race() 
         "facet_assignments": 0,
         "computation_artifacts": 0,
     }
+
+
+
+def test_v3_writer_rejects_competing_reuse_of_event_id_with_different_payload() -> None:
+    from sfra_memory.store import IdempotencyConflict
+
+    class CompetingSameEventIdPort(FakeGitDataPort):
+        def __init__(self):
+            super().__init__()
+            self.inject_competing_append = True
+            self.competing_result = None
+            self.commit_attempts = 0
+
+        def commit_files(self, updates, *, expected_head, message, branch=BRANCH):
+            self.commit_attempts += 1
+            if self.inject_competing_append:
+                self.inject_competing_append = False
+                self.competing_result = MemoryStore(self).append_record_v3(
+                    **_append_args(
+                        "store-v3-concurrent-same-event-id",
+                        sample_interaction("competing writer owns this event ID"),
+                    )
+                )
+            return super().commit_files(
+                updates,
+                expected_head=expected_head,
+                message=message,
+                branch=branch,
+            )
+
+    port = _candidate_port(CompetingSameEventIdPort())
+    with pytest.raises(IdempotencyConflict):
+        MemoryStore(port).append_record_v3(
+            **_append_args(
+                "store-v3-concurrent-same-event-id",
+                sample_interaction("stale writer attempted different content"),
+            )
+        )
+
+    assert port.competing_result is not None
+    assert port.competing_result.sequence == 1
+    assert port.head == port.competing_result.commit_sha
+    assert port.commit_attempts == 2  # winner commit and stale original attempt
+    assert port.commits == 1
+    assert len(port.snapshots) == 2
+    assert port.force_used is False
+
+    snapshot = port.snapshots[port.head]
+    head = json.loads(snapshot[EVENT_LEDGER_HEAD_PATH])
+    assert head["event_count"] == 1
+    assert head["event_id_key"] == event_id_key("store-v3-concurrent-same-event-id")
+
+    from sfra_memory.event_ledger import audit_event_ledger_stream
+
+    audited = audit_event_ledger_stream(
+        port,
+        port.head,
+        page_size=1,
+        scan_orphan_event_records=True,
+        scan_catalogue_objects=True,
+    )
+    assert audited.complete is True
+    assert audited.event_count == audited.verified_event_count == 1
+    assert audited.event_record_file_count == 1
+    assert audited.orphan_event_record_count == 0
+    assert audited.catalogue_object_files_verified == 1
+    assert dict(audited.catalogue_object_family_counts or ()) == {
+        "knowledge_records": 0,
+        "interaction_records": 1,
+        "facet_assignments": 0,
+        "computation_artifacts": 0,
+    }
