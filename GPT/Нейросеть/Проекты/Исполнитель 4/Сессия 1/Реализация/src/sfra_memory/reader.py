@@ -126,13 +126,24 @@ def _sort_candidates_newest(candidates: Sequence[dict[str, Any]]) -> list[dict[s
 
 
 class _JsonArrayObjectProjector:
-    """Project JSON array objects incrementally while retaining only one object."""
+    """Project JSON array objects incrementally while retaining only one object.
+
+    A lexical scanner carries UTF-8, nesting and string-escape state across
+    chunks. It finds each complete object before invoking JSONDecoder, so a
+    large unfinished entry is never reparsed as its prefix grows.
+    """
+
+    _JSON_WHITESPACE = " \t\r\n"
 
     def __init__(self, on_object: Any) -> None:
         self._utf8 = codecs.getincrementaldecoder("utf-8")("strict")
         self._json = json.JSONDecoder()
         self._on_object = on_object
-        self._buffer = ""
+        self._entry_parts: list[str] = []
+        self._object_depth = 0
+        self._array_depth = 0
+        self._in_string = False
+        self._escaped = False
         self._started = False
         self._ended = False
         self._expect_value = True
@@ -145,88 +156,157 @@ class _JsonArrayObjectProjector:
             text = self._utf8.decode(chunk, final=False)
         except UnicodeDecodeError:
             raise MemoryReadError("interaction transcript payload is not valid UTF-8 JSON") from None
-        self._consume(text, final=False)
+        self._consume(text)
 
     def finish(self) -> None:
         try:
             tail = self._utf8.decode(b"", final=True)
         except UnicodeDecodeError:
             raise MemoryReadError("interaction transcript payload is not valid UTF-8 JSON") from None
-        self._consume(tail, final=True)
-        if not self._started or not self._ended:
+        self._consume(tail)
+        if (
+            not self._started
+            or not self._ended
+            or self._entry_parts
+            or self._object_depth
+            or self._array_depth
+            or self._in_string
+            or self._escaped
+        ):
             raise MemoryReadError("interaction transcript payload is not a complete JSON array")
 
-    def _consume(self, text: str, *, final: bool) -> None:
-        self._buffer += text
-        while True:
+    def _consume(self, text: str) -> None:
+        index = 0
+        while index < len(text):
+            character = text[index]
+
             if self._ended:
-                if self._buffer.strip(" \t\r\n"):
-                    raise MemoryReadError("interaction transcript payload has trailing JSON data")
-                self._buffer = ""
-                return
+                raise MemoryReadError("interaction transcript payload has trailing JSON data")
 
-            self._buffer = self._buffer.lstrip(" \t\r\n")
             if not self._started:
-                if not self._buffer:
-                    if final:
-                        raise MemoryReadError("interaction transcript payload is not a JSON array")
-                    return
-                if self._buffer[0] != "[":
-                    raise MemoryReadError("interaction transcript payload is not a JSON array")
-                self._buffer = self._buffer[1:]
+                if character != "[":
+                    raise MemoryReadError("interaction transcript payload is not a canonical JSON array")
                 self._started = True
+                index += 1
                 continue
 
-            if not self._buffer:
-                if final:
-                    raise MemoryReadError("interaction transcript payload is not a complete JSON array")
-                return
+            if self._entry_parts:
+                # Scan only the new text from this chunk. Depth and string
+                # state survive chunk boundaries; JSON decoding happens once,
+                # only after the current object is structurally complete.
+                segment_start = index
+                while index < len(text):
+                    character = text[index]
+                    if self._in_string:
+                        if self._escaped:
+                            self._escaped = False
+                        elif character == "\\":
+                            self._escaped = True
+                        elif character == '"':
+                            self._in_string = False
+                    else:
+                        if character == '"':
+                            self._in_string = True
+                        elif character == "{":
+                            self._object_depth += 1
+                        elif character == "}":
+                            self._object_depth -= 1
+                            if self._object_depth < 0:
+                                raise MemoryReadError(
+                                    "interaction transcript object structure is malformed"
+                                )
+                        elif character == "[":
+                            self._array_depth += 1
+                        elif character == "]":
+                            self._array_depth -= 1
+                            if self._array_depth < 0:
+                                raise MemoryReadError(
+                                    "interaction transcript object array structure is malformed"
+                                )
+                    index += 1
+                    if (
+                        self._object_depth == 0
+                        and self._array_depth == 0
+                        and not self._in_string
+                    ):
+                        break
 
-            if self._expect_value:
-                if self._buffer[0] == "]":
-                    if self._after_comma:
-                        raise MemoryReadError("interaction transcript payload has a trailing array comma")
-                    self._buffer = self._buffer[1:]
-                    self._ended = True
-                    continue
-                try:
-                    item, end = self._json.raw_decode(self._buffer)
-                except RecursionError:
-                    raise MemoryReadError(
-                        "interaction transcript payload exceeds the supported JSON nesting depth"
-                    ) from None
-                except json.JSONDecodeError:
-                    if final:
+                self._entry_parts.append(text[segment_start:index])
+                if (
+                    self._object_depth == 0
+                    and self._array_depth == 0
+                    and not self._in_string
+                ):
+                    raw_entry = "".join(self._entry_parts)
+                    try:
+                        item, end = self._json.raw_decode(raw_entry)
+                    except RecursionError:
                         raise MemoryReadError(
-                            "interaction transcript payload is not valid UTF-8 JSON"
+                            "interaction transcript payload exceeds the supported JSON nesting depth"
                         ) from None
-                    return
-                except ValueError:
-                    # CPython exposes the integer-string conversion limit as a
-                    # plain ValueError rather than JSONDecodeError.
-                    raise MemoryReadError(
-                        "interaction transcript payload contains a JSON scalar beyond parser bounds"
-                    ) from None
-                if not isinstance(item, dict):
-                    raise MemoryReadError(
-                        "interaction transcript payload must contain entry objects"
-                    )
-                self._on_object(item)
-                self._buffer = self._buffer[end:]
-                self._expect_value = False
-                self._after_comma = False
+                    except ValueError:
+                        # CPython exposes the integer-string conversion limit
+                        # as a plain ValueError as well as JSON decoding errors.
+                        raise MemoryReadError(
+                            "interaction transcript payload contains invalid JSON or a scalar beyond parser bounds"
+                        ) from None
+                    if end != len(raw_entry):
+                        raise MemoryReadError(
+                            "interaction transcript entry contains trailing JSON data"
+                        )
+                    if not isinstance(item, dict):
+                        raise MemoryReadError(
+                            "interaction transcript payload must contain entry objects"
+                        )
+                    try:
+                        canonical_entry = canonical_json_bytes(item)
+                        observed_entry = raw_entry.encode("utf-8", errors="strict")
+                    except (RecursionError, ValueError):
+                        raise MemoryReadError(
+                            "interaction transcript payload is not canonical JSON entries"
+                        ) from None
+                    if observed_entry != canonical_entry:
+                        raise MemoryReadError(
+                            "interaction transcript payload is not canonical JSON entries"
+                        )
+                    self._on_object(item)
+                    self._entry_parts.clear()
+                    self._object_depth = 0
+                    self._array_depth = 0
+                    self._in_string = False
+                    self._escaped = False
+                    self._expect_value = False
+                    self._after_comma = False
                 continue
 
-            if self._buffer[0] == ",":
-                self._buffer = self._buffer[1:]
-                self._expect_value = True
-                self._after_comma = True
-                continue
-            if self._buffer[0] == "]":
-                self._buffer = self._buffer[1:]
+            if not self._expect_value:
+                if character == ",":
+                    self._expect_value = True
+                    self._after_comma = True
+                    index += 1
+                    continue
+                if character == "]":
+                    self._ended = True
+                    index += 1
+                    continue
+                raise MemoryReadError("interaction transcript payload has invalid array separators")
+
+            if character == "]":
+                if self._after_comma:
+                    raise MemoryReadError("interaction transcript payload has a trailing array comma")
                 self._ended = True
+                index += 1
                 continue
-            raise MemoryReadError("interaction transcript payload has invalid array separators")
+            if character != "{":
+                raise MemoryReadError(
+                    "interaction transcript payload must contain entry objects"
+                )
+            self._entry_parts.append("{")
+            self._object_depth = 1
+            self._array_depth = 0
+            self._in_string = False
+            self._escaped = False
+            index += 1
 
 
 class MemoryReader:
@@ -1916,6 +1996,16 @@ class MemoryReader:
             raise MemoryReadError("interaction transcript payload is not valid UTF-8 JSON") from None
         if not isinstance(decoded, list) or any(not isinstance(item, dict) for item in decoded):
             raise MemoryReadError("interaction transcript payload must be an array of entry objects")
+        try:
+            canonical = canonical_json_bytes(decoded)
+        except (RecursionError, ValueError):
+            raise MemoryReadError(
+                "interaction transcript payload is not canonical JSON entries"
+            ) from None
+        if canonical != combined:
+            raise MemoryReadError(
+                "interaction transcript payload is not canonical JSON entries"
+            )
         return decoded
 
 

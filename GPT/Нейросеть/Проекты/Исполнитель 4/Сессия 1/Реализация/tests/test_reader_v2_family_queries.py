@@ -42,6 +42,42 @@ def test_compact_transcript_projector_rejects_non_json_whitespace(payload: bytes
     with pytest.raises(MemoryReadError):
         projector.feed(payload)
         projector.finish()
+def test_compact_transcript_projector_decodes_large_entry_once_across_4k_chunks(
+    monkeypatch,
+) -> None:
+    entry = {
+        "entry_id": "large-reader-entry",
+        "entry_type": "message",
+        "content": "x" * (1024 * 1024),
+    }
+    payload = canonical_json_bytes([entry])
+    original_raw_decode = reader_module.json.JSONDecoder.raw_decode
+    decoded_lengths: list[int] = []
+
+    def track_large_entry_decodes(decoder, value, idx=0):
+        if isinstance(value, str) and "large-reader-entry" in value:
+            # Match the unique payload value rather than one exact key/colon
+            # serialization. The canonical JSON spelling may evolve without
+            # changing the invariant: only the completed large entry is decoded.
+            decoded_lengths.append(len(value))
+        return original_raw_decode(decoder, value, idx)
+
+    monkeypatch.setattr(
+        reader_module.json.JSONDecoder,
+        "raw_decode",
+        track_large_entry_decodes,
+    )
+    restored: list[dict] = []
+    projector = reader_module._JsonArrayObjectProjector(restored.append)
+    chunk_size = 4 * 1024
+    for offset in range(0, len(payload), chunk_size):
+        projector.feed(payload[offset : offset + chunk_size])
+    projector.finish()
+
+    assert restored == [entry]
+    assert decoded_lengths == [len(payload) - 2]
+
+
 class ExactCommitFamilyPort:
     """Candidate-v2 synthetic port with exact-commit reads and no tree listing."""
 
@@ -1436,6 +1472,85 @@ def test_compact_interaction_projector_rejects_malformed_json_arrays(payload: by
         projector.finish()
 
 
+@pytest.mark.parametrize(
+    "transcript",
+    [
+        pytest.param(
+            b'[{"content":"visible","content":"shadow","entry_id":"one","entry_type":"decision"}]',
+            id="duplicate-object-key",
+        ),
+        pytest.param(
+            b'[{"entry_type":"decision","entry_id":"one","content":"visible"}]',
+            id="noncanonical-key-order",
+        ),
+        pytest.param(
+            b'[{"content": "visible","entry_id":"one","entry_type":"decision"}]',
+            id="object-whitespace",
+        ),
+        pytest.param(
+            b' [{"content":"visible","entry_id":"one","entry_type":"decision"}]',
+            id="leading-array-whitespace",
+        ),
+        pytest.param(
+            b'[ {"content":"visible","entry_id":"one","entry_type":"decision"}]',
+            id="array-entry-whitespace",
+        ),
+        pytest.param(
+            b'[{"content":"visible","entry_id":"one","entry_type":"decision"}] ',
+            id="trailing-array-whitespace",
+        ),
+        pytest.param(
+            b'[{"content":"x","entry_id":"one","entry_type":"decision","score":NaN}]',
+            id="non-finite-number",
+        ),
+    ],
+)
+def test_chunked_reader_loaders_reject_noncanonical_transcript_bytes(
+    transcript: bytes,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    full_reader = MemoryReader(_v2_port(count=1))
+    monkeypatch.setattr(
+        full_reader,
+        "_read_payload_manifest_bytes",
+        lambda *_args, **_kwargs: transcript,
+    )
+    with pytest.raises(MemoryReadError, match="canonical JSON entries"):
+        full_reader._load_interaction_entries(
+            COMMIT,
+            {"entries": [], "transcript_payload": {}},
+        )
+
+    compact_reader = MemoryReader(_v2_port(count=1))
+
+    def feed_verified_chunk(
+        _head,
+        _manifest,
+        *,
+        namespace,
+        expected_media_type,
+        on_chunk,
+    ):
+        assert namespace == "interactions"
+        assert expected_media_type == "application/vnd.sfra.interaction-entries+json"
+        on_chunk(transcript)
+
+    monkeypatch.setattr(
+        compact_reader,
+        "_verify_payload_manifest_chunks",
+        feed_verified_chunk,
+    )
+    # The compact projector may reject non-canonical bytes at the earliest
+    # structural boundary (array whitespace/separators) or at entry canonical
+    # comparison (duplicate keys/order/NaN). The contract is fail-closed, not
+    # one exact diagnostic string for every malformed encoding.
+    with pytest.raises(MemoryReadError):
+        compact_reader._load_interaction_decisions(
+            COMMIT,
+            {"entries": [], "transcript_payload": {}},
+        )
+
+
 def test_full_interaction_loader_maps_deep_json_recursion_to_reader_error(monkeypatch) -> None:
     depth = 10_000
     transcript = (
@@ -1505,7 +1620,7 @@ def test_compact_interaction_projector_accepts_empty_and_incrementally_split_arr
     observed: list[dict] = []
     projector = reader_module._JsonArrayObjectProjector(observed.append)
 
-    payload = b' [ {"entry_id":"one"}, {"entry_id":"two","content":"ok"} ] ' + bytes((10,))
+    payload = b'[{"entry_id":"one"},{"content":"ok","entry_id":"two"}]'
     for byte in payload:
         projector.feed(bytes((byte,)))
     projector.finish()

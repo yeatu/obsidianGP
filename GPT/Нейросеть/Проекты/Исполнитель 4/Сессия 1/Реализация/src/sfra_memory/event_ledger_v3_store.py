@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass
+import codecs
 import json
 import re
 from importlib.resources import files as resource_files
@@ -300,6 +301,197 @@ def _catalogue_index(
     return pair, dict(pointer), root_path, root_bytes
 
 
+class _CanonicalInteractionEntriesError(ValueError):
+    """A chunked interaction transcript is not a canonical JSON object array."""
+
+
+class _CanonicalInteractionEntriesProjector:
+    """Validate a canonical JSON object array incrementally across payload chunks.
+
+    The parser retains only fragments of the current entry plus the current
+    chunk. A small lexical scanner finds each object's closing brace without
+    reparsing an incomplete prefix; the JSON decoder is called once per
+    completed entry. The complete transcript and a list of entry dictionaries
+    are never materialized.
+    """
+
+    def __init__(self) -> None:
+        self._utf8 = codecs.getincrementaldecoder("utf-8")("strict")
+        self._decoder = json.JSONDecoder()
+        self._entry_parts: list[str] = []
+        self._object_depth = 0
+        self._array_depth = 0
+        self._in_string = False
+        self._escaped = False
+        self._started = False
+        self._ended = False
+        self._expect_value = True
+        self._after_comma = False
+        self.has_decisions = False
+
+    def feed(self, chunk: bytes) -> None:
+        if not isinstance(chunk, bytes):
+            raise _CanonicalInteractionEntriesError("transcript chunk is not bytes")
+        try:
+            text = self._utf8.decode(chunk, final=False)
+        except UnicodeDecodeError:
+            raise _CanonicalInteractionEntriesError("transcript is not valid UTF-8") from None
+        self._consume(text)
+
+    def finish(self) -> None:
+        try:
+            tail = self._utf8.decode(b"", final=True)
+        except UnicodeDecodeError:
+            raise _CanonicalInteractionEntriesError("transcript is not valid UTF-8") from None
+        self._consume(tail)
+        if (
+            not self._started
+            or not self._ended
+            or self._entry_parts
+            or self._object_depth
+            or self._array_depth
+            or self._in_string
+            or self._escaped
+        ):
+            raise _CanonicalInteractionEntriesError("transcript is not a complete canonical JSON array")
+
+    def _consume(self, text: str) -> None:
+        index = 0
+        while index < len(text):
+            if self._ended:
+                raise _CanonicalInteractionEntriesError("transcript has trailing JSON data")
+
+            if not self._started:
+                if text[index] != "[":
+                    raise _CanonicalInteractionEntriesError("transcript is not a JSON array")
+                self._started = True
+                index += 1
+                continue
+
+            if not self._expect_value:
+                separator = text[index]
+                if separator == ",":
+                    self._expect_value = True
+                    self._after_comma = True
+                    index += 1
+                    continue
+                if separator == "]":
+                    self._ended = True
+                    index += 1
+                    continue
+                raise _CanonicalInteractionEntriesError(
+                    "transcript array contains non-canonical separators or whitespace"
+                )
+
+            if not self._entry_parts:
+                first = text[index]
+                if first == "]":
+                    if self._after_comma:
+                        raise _CanonicalInteractionEntriesError("transcript array has a trailing comma")
+                    self._ended = True
+                    index += 1
+                    continue
+                if first != "{":
+                    raise _CanonicalInteractionEntriesError(
+                        "transcript array entries must be JSON objects"
+                    )
+                self._entry_parts.append("{")
+                self._object_depth = 1
+                self._array_depth = 0
+                self._in_string = False
+                self._escaped = False
+                index += 1
+                continue
+
+            # Scan only the new text from this chunk. Structural depth and
+            # string-escape state survive chunk boundaries, so an incomplete
+            # megabyte entry is never reparsed when the next chunk arrives.
+            segment_start = index
+            while index < len(text):
+                character = text[index]
+                if self._in_string:
+                    if self._escaped:
+                        self._escaped = False
+                    elif character == "\\":
+                        self._escaped = True
+                    elif character == '"':
+                        self._in_string = False
+                else:
+                    if character == '"':
+                        self._in_string = True
+                    elif character == "{":
+                        self._object_depth += 1
+                    elif character == "}":
+                        self._object_depth -= 1
+                        if self._object_depth < 0:
+                            raise _CanonicalInteractionEntriesError(
+                                "transcript object structure is malformed"
+                            )
+                    elif character == "[":
+                        self._array_depth += 1
+                    elif character == "]":
+                        self._array_depth -= 1
+                        if self._array_depth < 0:
+                            raise _CanonicalInteractionEntriesError(
+                                "transcript array structure is malformed"
+                            )
+                index += 1
+                if (
+                    self._object_depth == 0
+                    and self._array_depth == 0
+                    and not self._in_string
+                ):
+                    break
+
+            self._entry_parts.append(text[segment_start:index])
+            if (
+                self._object_depth == 0
+                and self._array_depth == 0
+                and not self._in_string
+            ):
+                raw_entry = "".join(self._entry_parts)
+                try:
+                    item, end = self._decoder.raw_decode(raw_entry)
+                except RecursionError:
+                    raise _CanonicalInteractionEntriesError(
+                        "transcript JSON nesting exceeds the parser depth limit"
+                    ) from None
+                except ValueError:
+                    # Includes JSONDecodeError and CPython's integer-string
+                    # conversion limit. Both fail closed at the Store boundary.
+                    raise _CanonicalInteractionEntriesError(
+                        "transcript contains invalid JSON or a scalar exceeds parser bounds"
+                    ) from None
+                if end != len(raw_entry):
+                    raise _CanonicalInteractionEntriesError(
+                        "transcript entry contains trailing JSON data"
+                    )
+                if not isinstance(item, dict):
+                    raise _CanonicalInteractionEntriesError(
+                        "transcript array entries must be JSON objects"
+                    )
+                try:
+                    canonical_entry = canonical_json_bytes(item)
+                    observed_entry = raw_entry.encode("utf-8", errors="strict")
+                except (RecursionError, TypeError, ValueError, UnicodeError):
+                    raise _CanonicalInteractionEntriesError(
+                        "transcript entry is not canonical JSON or exceeds the parser depth limit"
+                    ) from None
+                if observed_entry != canonical_entry:
+                    raise _CanonicalInteractionEntriesError(
+                        "transcript entry is not canonical JSON"
+                    )
+                if item.get("entry_type") == "decision":
+                    self.has_decisions = True
+                self._entry_parts.clear()
+                self._object_depth = 0
+                self._array_depth = 0
+                self._in_string = False
+                self._escaped = False
+                self._expect_value = False
+                self._after_comma = False
+
+
 def _prepare_payload(
     store: Any,
     head: str,
@@ -350,7 +542,6 @@ def _prepare_payload(
     except PayloadChunkManifestError as exc:
         raise MemoryStoreError(f"candidate v3 payload manifest is invalid: {exc}") from None
 
-    chunk_cache: dict[str, bytes] = {}
     descriptor_updates: dict[str, bytes] = {}
     expected_new_paths: set[str] = set()
     expected_reused_paths: set[str] = set()
@@ -382,12 +573,7 @@ def _prepare_payload(
                 raise MemoryStoreError(
                     "payload manifest location conflicts with the immutable EventLedger v3 location"
                 )
-            chunk = _read_exact(store, head, part.path)
             if part.path in extras:
-                if not isinstance(chunk, bytes) or extras[part.path] != chunk:
-                    raise MemoryStoreError(
-                        "additional payload bytes conflict with the immutable indexed chunk"
-                    )
                 expected_reused_paths.add(part.path)
         else:
             if part.path_scheme != SHA256_PREFIX_2_V1:
@@ -395,8 +581,7 @@ def _prepare_payload(
                     "new v3 payload chunks must use sha256-prefix-2-v1; flat paths are reusable only when already indexed"
                 )
             expected_new_paths.add(part.path)
-            chunk = extras.get(part.path)
-            if chunk is None:
+            if part.path not in extras:
                 raise MemoryStoreError("new v3 payload chunk is missing from additional_objects")
             if _read_exact(store, head, part.path) is not None:
                 raise MemoryStoreError("unindexed physical payload chunk already exists at the candidate commit")
@@ -416,9 +601,6 @@ def _prepare_payload(
                 raise MemoryStoreError("candidate v3 location descriptor path collision")
             existing_descriptor_sha = descriptor.sha256
 
-        if not isinstance(chunk, bytes):
-            raise MemoryStoreError("payload chunk is missing at the exact candidate commit")
-        chunk_cache[part.path] = chunk
         location_refs.append(
             PayloadChunkLocationRef(
                 namespace=namespace,
@@ -432,28 +614,44 @@ def _prepare_payload(
             "additional payload chunks must exactly match new or byte-identical reused manifest locations"
         )
 
+    transcript_projector = (
+        _CanonicalInteractionEntriesProjector()
+        if record_kind == "interaction_record"
+        else None
+    )
+
+    def read_manifest_part(part: Any) -> bytes | None:
+        if part.path in expected_new_paths:
+            chunk = extras.get(part.path)
+        else:
+            chunk = _read_exact(store, head, part.path)
+            if part.path in extras and extras[part.path] != chunk:
+                raise MemoryStoreError(
+                    "additional payload bytes conflict with the immutable indexed chunk"
+                )
+        if transcript_projector is not None and isinstance(chunk, bytes):
+            transcript_projector.feed(chunk)
+        return chunk
+
     try:
         verify_payload_chunk_manifest(
             parsed,
-            read_part=lambda part: chunk_cache.get(part.path),
+            read_part=read_manifest_part,
         )
+        if transcript_projector is not None:
+            transcript_projector.finish()
     except PayloadChunkManifestError as exc:
         raise MemoryStoreError(f"candidate v3 payload chunk verification failed: {exc}") from None
+    except _CanonicalInteractionEntriesError:
+        raise MemoryStoreError(
+            "chunked interaction transcript is not canonical JSON entries"
+        ) from None
 
-    has_decisions = False
-    if record_kind == "interaction_record":
-        transcript_bytes = b"".join(chunk_cache[part.path] for part in parsed.parts)
-        try:
-            entries = json.loads(transcript_bytes.decode("utf-8", errors="strict"))
-        except (UnicodeDecodeError, json.JSONDecodeError):
-            raise MemoryStoreError("chunked interaction transcript is not valid UTF-8 JSON") from None
-        if (
-            not isinstance(entries, list)
-            or any(not isinstance(item, dict) for item in entries)
-            or canonical_json_bytes(entries) != transcript_bytes
-        ):
-            raise MemoryStoreError("chunked interaction transcript is not canonical JSON entries")
-        has_decisions = any(item.get("entry_type") == "decision" for item in entries)
+    has_decisions = (
+        transcript_projector.has_decisions
+        if transcript_projector is not None
+        else False
+    )
 
     return _PreparedPayload(
         namespace=namespace,
