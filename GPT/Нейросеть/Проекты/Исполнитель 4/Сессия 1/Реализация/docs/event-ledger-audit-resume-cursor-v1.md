@@ -482,3 +482,44 @@ This checkpoint supersedes earlier pending entries for the same candidates. Exac
 - #952 review-state taxonomy replay guard: HEAD `9919a720a79c687eed5cf6675f317ca11f4a3394`, based on synchronized #929 `dfefb66...`. Explicit `reserve_next_snapshot` separates read-only review replay from new proposal slot reservation; exact review-v501/1,000 snapshot history passes replay but cannot be extended. Foundation 933 passed in 123.06s (#49005114313); Producer 2 passed (#49005114296). Preferred over status-derived duplicate branches #956/#958.
 
 All candidates remain Draft/open and unmerged pending stack sequencing and owner acceptance. No production writes, source/Vault reads, migration, taxonomy activation, W1, deployment or Gateway work.
+
+## Current canonical checkpoint — 12 December 2026, 18:47 UTC
+
+This block supersedes the earlier candidate status entries above wherever the same PR has advanced or a child has been consolidated. Exact-head results are not transferred across commits.
+
+### EventLedger / Auditor / B+ index
+
+- **#891 resumable terminal inventories:** exact HEAD `71e672eb376045a2552714197671098d778268ce`. Foundation **901 passed in 118.72s** (#48900742299); Producer Integration **2 passed** (#48900742285). Five replay/resume inventory phases. Its one-million-reference synthetic B+ inventory is not a one-million-event public Auditor replay.
+- **#887 invocation-wide GitHub REST GET budget:** exact HEAD `70f0670e19737fd2a3fa20d9d781b3f9959a3033`. Foundation **850 passed in 107.91s** (#48996975807); Producer **2 passed** (#48996975813). Aggregate GET/retry budget is separate from #891 inventory completeness/resume.
+- **#963 canonical 65k public Auditor replay:** exact HEAD `36ea005e8217220d7e2a94c987b82f7bad9fa331`, based on current B+ parent #953 exact HEAD `1d9c89300987d174940d4af6af38d8ccc77c0125`. Foundation **909 passed in 534.67s** (#49008744270); Producer **2 passed** (#49008743710). One parameterized public-Auditor regression covers 4,097 events/65 pages and 65,537 events/1,025 pages at page size 64, leaf/fanout 32/32. Exact SHA pinning, EventRecord and predecessor-hash checks, mapping-root checks, first/final record reads, and terminal zero-orphan EventRecord census are retained. The test keeps a single immutable fixture snapshot plus O(1) read-summary state rather than a second full read map.
+- **#938:** CLOSED unmerged as superseded by #963. The same 65k boundaries remain in #963's single parameterized regression.
+- **#953 canonical B+ lookup allocation reduction:** exact HEAD `1d9c89300987d174940d4af6af38d8ccc77c0125`. Foundation **908 passed in 211.12s** (#49008174232); Producer **2 passed** (#49008174135). Child descriptor validation and aggregate checks use primitive fields; point lookups binary-search in place and materialize only selected NodeRefs. Tests cover in-memory mapping lookup at fanouts 3/16/256 and cold persisted ordered, mapping and membership hit/miss paths with exact pinned reads.
+- **#965 persisted B+ fail-closed descriptor regression:** exact HEAD `83fe45615b45ae21de5f8808d3adad3a365403b4`, based on #953. Foundation **922 passed in 219.67s** (#49010000698); Producer **2 passed** (#49010000654). Fourteen malformed child descriptor variants across ordered (6), mapping (6) and membership (2) trees fail on one exact root read with zero NodeRef constructions. Test-only child; no runtime change.
+- **Duplicate cleanup:** #955/#959 were closed as superseded by #953. #957/#938 were duplicate scale-test alternatives; #963 is now canonical. No unique required coverage was removed.
+
+### V3 taxonomy / Store / Reader
+
+- **#952 taxonomy replay/capacity guard:** exact HEAD `2e52c73c4c46487aa93eb998db88be5dfb6aadd8`. Foundation **935 passed in 145.29s** (#49006438706); Producer **2 passed** (#49006438658). Explicit reserve/no-reserve semantics allow exact review-v501 replay at the 1,000-path boundary and reject a new write requiring path 1,001 before commit.
+- **#960 combined taxonomy + Entity Registry Reader:** exact HEAD `85e6278835cb343db63739ba831a6c2efcf02449`. Foundation **939 passed in 144.22s** (#49007110201); Producer **2 passed** (#49007110245). Sixty-four unique tests: all taxonomy replay/capacity cases plus four public Store/Reader regressions for same-count substitution, missing EventRecord payload, Entity/Relation registry reads and typed assignment hydration. Canonical stack #929 → #952 → #960.
+- **#954 typed assignment idempotent replay:** exact HEAD `8fb1ee59d54fbebe2ef3f499a11ea71659126a3b`. Foundation **918 passed in 123.54s** (#49005382066); Producer **2 passed** (#49005382008).
+- **#961 immutable fake-commit fixtures:** exact HEAD `70874f53ee60829a8b02cb171800fcc1d87c83c3`. Foundation **918 passed in 140.57s** (#49007150342); Producer **2 passed** (#49007150377).
+- **#908 current payload Store/Reader/Auditor parent:** exact HEAD `d85764c7b3d6ada79130cc55f14cd189bf716b51`. Foundation **906 passed in 148.15s** (#49010803981); Producer **2 passed** (#49010803980). This head includes the high-level V2/V3 Interaction canonicalization guard and four no-write error regressions for deeply nested entries, NaN and unsupported Python objects; the incremental chunk projector and large-entry-once decode regression remain.
+- **#976 canonical combined V2/V3 concurrency test child:** exact HEAD `f1690574ea8ac12c4d2159fde7304ab9a43d925f`, based directly on #908 `d85764c7b3d6ada79130cc55f14cd189bf716b51`. Foundation **921 passed in 112.28s** (#49011285256); Producer **2 passed** (#49011285284). It changes exactly two test modules. V2 has 51 test functions including eight deterministic competing-writer/replay/conflict cases; V3 has 43 test functions including eight corresponding V3 race cases. The tests use synchronous injected expected-head competitors, verify winning identities/sequence/predecessor chain, absent loser-only objects/chunks, exact commit/snapshot counts and Reader/Auditor zero-orphan reconciliation. These are deterministic races, not multithreaded stress tests.
+- **Closed unmerged duplicate/superseded candidates:** #975 (same tree SHA as #976), #970/#967 (V2/V3 concurrency scenarios preserved by #976), #907 (V2 race scenarios preserved by #976), #966 (runtime fix and boundary tests now in #908 parent), #968/#909 (older V3 race paths), #971 (older V2 race child). No unique required coverage was removed.
+
+### Candidate-v2 Reader
+
+- **#903 unified facet query:** exact HEAD `60e3b817e3b518ee7006f12689f15ff66f6116fe`; Foundation and Producer Integration succeeded on that head.
+- **#910 bounded session/context Reader:** exact HEAD `3fa0a678187faa0c97455c6269212324ecb3def3`. Foundation **889 passed in 141.86s** (#49008846089); Producer **2 passed** (#49008846095). Bounded family paging, global newest timestamp window, timezone normalization and deterministic ties, strict V1 assignment validation, compact incremental transcript projection and deep JSON/integer error normalization.
+- **#969 combined bounded session + shared assignment stream:** exact HEAD `2be9e8ad8678abd9c7ad3378401d9e98a3fd38d0`, parent #910. Foundation **890 passed in 107.02s** (#49009665748); Producer **2 passed** (#49009665660). A unified Knowledge/Interaction/Artifact query traverses 133 assignments over two pages once total and hydrates each once, all at the same exact commit. #962 closed as superseded.
+
+### SearchVault / Attempt 12
+
+- **#911 explicit literal task filters:** current exact HEAD `a8c39fd10eaaa51eb1247089967cfbff17dc74de`, based on main `c1022160ee1df4f11c7a167aff1c6891d7be05d0`.
+- B1 [#49009243918]: **73 passed**.
+- Synthetic W1 round-trip [#49009243878]: **73 / 292 / 120 / 191 passed**.
+- Synthetic gold benchmark [#49009243958]: **42/42 in each of two independent attempts, 0 gate failures**; six Context Pack status diagnostics remain visible and explicit SourceRead status mismatches are 0.
+- MCP handler [#49009244181], bootstrap [#49009243937], CLI safety [#49009243932], V2.1 [#49009244006], V2.2 [#49009243909], E3 C1 [#49009243934], read_source preparation [#49009243926] and Producer Integration [#49009243884]: success.
+- Real-materials pilot [#49009243975]: **SKIPPED** by the authorization guard. Issue #660 remains **NOT ACCEPTED**: no live Vault/source content or real Issue search was used. #914/gq-030 remains an independent E2 retrieval/fixture-contract diagnostic under the controlling C3 disposition; accepted corpus v1.0.0 remains immutable and candidate v1.0.1 is not accepted.
+
+All implementation and test candidates remain Draft/open or closed-unmerged pending owner acceptance and dependency sequencing. Synthetic evidence is not production acceptance. No production memory writes/migration, live Vault/source reads, taxonomy activation, W1 activation, deployment/permission changes or Gateway work are authorized or performed.
