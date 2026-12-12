@@ -20,6 +20,7 @@ from .auditor import MemoryAuditError, MemoryAuditor
 from .audit_contract import MAX_AUDIT_ITEMS_PER_INVOCATION
 from .event_ledger import EventLedgerStreamAuditError, audit_event_ledger_stream
 from .historical_index_audit import (
+    DEFAULT_HISTORICAL_INDEX_AUDIT_API_GETS,
     HistoricalIndexAuditError,
     audit_historical_index_nodes,
 )
@@ -102,6 +103,12 @@ def _parser() -> argparse.ArgumentParser:
         "--commit-sha",
         required=True,
         help="full exact commit SHA; branch-head lookup is never used",
+    )
+    historical_audit.add_argument(
+        "--max-api-gets",
+        type=int,
+        default=DEFAULT_HISTORICAL_INDEX_AUDIT_API_GETS,
+        help="maximum GitHub REST GET attempts for this audit (default: 800; hard maximum: 4096)",
     )
 
     preview = commands.add_parser(
@@ -1429,7 +1436,11 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "audit-historical-index":
         try:
             port = GitHubGitDataPort(args.repository, token)
-            report = audit_historical_index_nodes(port, args.commit_sha)
+            report = audit_historical_index_nodes(
+                port,
+                args.commit_sha,
+                max_api_gets=args.max_api_gets,
+            )
         except (HistoricalIndexAuditError, GitDataError, OSError, ValueError) as exc:
             detail = str(exc) if isinstance(
                 exc, (HistoricalIndexAuditError, GitDataError, ValueError)
