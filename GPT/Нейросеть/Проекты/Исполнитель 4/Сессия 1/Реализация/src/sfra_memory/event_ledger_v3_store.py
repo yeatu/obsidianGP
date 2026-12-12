@@ -1403,7 +1403,10 @@ def _taxonomy_snapshot_paths_from_event_ledger(
         or current_taxonomy_ref.get("taxonomy_id") != timeline_taxonomy.get("taxonomy_id")
         or current_taxonomy_ref.get("version") != timeline_taxonomy.get("version")
         or current_taxonomy_ref.get("status") != timeline_taxonomy.get("status")
-        or current_taxonomy_ref.get("sha256") != timeline_taxonomy_digest
+        or (
+            current_taxonomy_ref.get("sha256") is not None
+            and current_taxonomy_ref.get("sha256") != timeline_taxonomy_digest
+        )
     ):
         raise MemoryStoreError(
             "candidate catalogue taxonomy pointer does not match the final exact EventLedger timeline"
