@@ -1047,3 +1047,109 @@ def test_v3_writer_exhausts_retry_budget_without_partial_loser_commit() -> None:
         "facet_assignments": 0,
         "computation_artifacts": 0,
     }
+
+def test_v3_writer_fast_forward_retry_preserves_both_chunked_payload_maps() -> None:
+    from sfra_memory.reader import MemoryReader
+
+    class CompetingChunkedV3AppendPort(FakeGitDataPort):
+        def __init__(self):
+            super().__init__()
+            self.inject_competing_append = True
+            self.competing_result = None
+            self.commit_attempts = 0
+
+        def commit_files(self, updates, *, expected_head, message, branch=BRANCH):
+            self.commit_attempts += 1
+            if self.inject_competing_append:
+                self.inject_competing_append = False
+                winning_record, winning_chunks = _chunked_interaction()
+                self.competing_result = MemoryStore(self).append_record_v3(
+                    **_append_args(
+                        "store-v3-chunked-concurrent-winner",
+                        winning_record,
+                        winning_chunks,
+                    )
+                )
+                self.winning_entries = json.loads(
+                    b"".join(
+                        winning_chunks[part["path"]]
+                        for part in winning_record["transcript_payload"]["parts"]
+                    ).decode("utf-8")
+                )
+            return super().commit_files(
+                updates,
+                expected_head=expected_head,
+                message=message,
+                branch=branch,
+            )
+
+    port = _candidate_port(CompetingChunkedV3AppendPort())
+    losing_record, losing_chunks = _chunked_interaction(decision=True)
+    losing_entries = json.loads(
+        b"".join(
+            losing_chunks[part["path"]]
+            for part in losing_record["transcript_payload"]["parts"]
+        ).decode("utf-8")
+    )
+    original = MemoryStore(port).append_record_v3(
+        **_append_args(
+            "store-v3-chunked-original-retries",
+            losing_record,
+            losing_chunks,
+        )
+    )
+
+    assert port.competing_result is not None
+    assert port.competing_result.sequence == 1
+    assert original.sequence == 2
+    assert port.commit_attempts == 3  # winner, stale attempt, successful retry
+    assert port.commits == 2
+    assert len(port.snapshots) == 3
+    assert original.commit_sha == port.head
+    assert original.commit_sha != port.competing_result.commit_sha
+    assert port.force_used is False
+
+    # Both manifests must survive the reload/replan. Reader follows the final
+    # exact V3 map to distinct immutable descriptor/chunk objects for each event.
+    reader = MemoryReader(port)
+    restored_winner = reader.load_interaction_transcript(
+        port.competing_result.object_sha256,
+        commit_sha=original.commit_sha,
+    )
+    restored_original = reader.load_interaction_transcript(
+        original.object_sha256,
+        commit_sha=original.commit_sha,
+    )
+    assert restored_winner == port.winning_entries
+    assert restored_original == losing_entries
+
+    snapshot = port.snapshots[original.commit_sha]
+    head = json.loads(snapshot[EVENT_LEDGER_HEAD_PATH])
+    assert head["event_count"] == 2
+    assert head["previous_event_sha256"] == port.competing_result.event_sha256
+    winner_record = json.loads(snapshot[event_record_path(port.competing_result.event_sha256)])
+    original_record = json.loads(snapshot[event_record_path(original.event_sha256)])
+    assert winner_record["sequence"] == 1
+    assert original_record["sequence"] == 2
+    assert original_record["previous_event_sha256"] == port.competing_result.event_sha256
+
+    from sfra_memory.event_ledger import audit_event_ledger_stream
+
+    audited = audit_event_ledger_stream(
+        port,
+        original.commit_sha,
+        page_size=1,
+        scan_orphan_event_records=True,
+        scan_catalogue_objects=True,
+    )
+    assert audited.complete is True
+    assert audited.event_count == audited.verified_event_count == 2
+    assert audited.event_record_file_count == 2
+    assert audited.orphan_event_record_count == 0
+    assert audited.catalogue_object_files_verified == 2
+    assert dict(audited.catalogue_object_family_counts or ()) == {
+        "knowledge_records": 0,
+        "interaction_records": 2,
+        "facet_assignments": 0,
+        "computation_artifacts": 0,
+    }
