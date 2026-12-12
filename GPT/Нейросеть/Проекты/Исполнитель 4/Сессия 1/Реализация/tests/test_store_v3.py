@@ -2234,9 +2234,13 @@ def test_v3_store_appends_assignment_proposal_review_and_refreshes_lineage_ancho
         },
     })
     review["assignment_id"] = logical_record_id(review, "assignment_id")
-    reviewed = store.append_record_v3(
-        **_v3_assignment_args(review, "store-v3-facet-review", actor_type="user", actor_id="owner")
+    review_args = _v3_assignment_args(
+        review,
+        "store-v3-facet-review",
+        actor_type="user",
+        actor_id="owner",
     )
+    reviewed = store.append_record_v3(**review_args)
     final_snapshot = port.snapshots[reviewed.commit_sha]
     final_event = json.loads(final_snapshot[event_record_path(reviewed.event_sha256)])
     final_sidecar = json.loads(final_snapshot[FACET_ASSIGNMENT_LINEAGE_HEAD_PATH])
@@ -2253,6 +2257,15 @@ def test_v3_store_appends_assignment_proposal_review_and_refreshes_lineage_ancho
     assert successor is not None
     assert successor.assignment_sha256 == reviewed.object_sha256
     assert successor.sequence == 3
+
+    before_review_replay_commits = port.commits
+    before_review_replay_snapshots = len(port.snapshots)
+    review_replay = store.append_record_v3(**review_args)
+    assert review_replay.idempotent_replay is True
+    assert review_replay.commit_sha == reviewed.commit_sha
+    assert review_replay.sequence == reviewed.sequence
+    assert port.commits == before_review_replay_commits
+    assert len(port.snapshots) == before_review_replay_snapshots
 
     page = MemoryReader(port).read_catalogue_page(
         "facet_assignments",
@@ -3843,3 +3856,114 @@ def test_v3_full_candidate_snapshot_reconciles_all_four_catalogue_families() -> 
         "facet_assignments": 1,
         "computation_artifacts": 1,
     }
+
+
+def test_v3_assignment_idempotent_replay_revalidates_current_entity_registry() -> None:
+    port = _candidate_port()
+    taxonomy_sha = _seed_v3_assignment_environment(port)
+    _install_candidate_knowledge_schema(port)
+
+    snapshot = port.snapshots[port.head]
+    taxonomy_path = "memory/v1/taxonomy/core-v1.json"
+    taxonomy = json.loads(snapshot[taxonomy_path])
+    facet = next(item for item in taxonomy["facets"] if item.get("facet_id") == "artifact.kind")
+    facet["applies_to"] = sorted(set(facet["applies_to"]) | {"entity"})
+    taxonomy_bytes = canonical_json_bytes(taxonomy)
+    taxonomy_sha = content_digest(taxonomy_bytes)
+    snapshot[taxonomy_path] = taxonomy_bytes
+    catalogue_path = "memory/v1/catalogue/current.json"
+    catalogue = json.loads(snapshot[catalogue_path])
+    catalogue["taxonomy"]["sha256"] = taxonomy_sha
+    snapshot[catalogue_path] = canonical_json_bytes(catalogue)
+
+    assignment_schema_path = "memory/v1/schemas/facet-assignment.schema.json"
+    assignment_schema = json.loads(snapshot[assignment_schema_path])
+    assignment_schema["properties"]["target"]["properties"]["target_type"] = {
+        "enum": ["artifact", "entity"]
+    }
+    snapshot[assignment_schema_path] = canonical_json_bytes(assignment_schema)
+
+    store = MemoryStore(port)
+    entity = _candidate_entity_record(
+        "sfra",
+        "person",
+        "fixture/v3-assignment-replay-target",
+        "Synthetic assignment replay target",
+    )
+    unrelated_entity = _candidate_entity_record(
+        "sfra",
+        "person",
+        "fixture/v3-assignment-replay-unrelated",
+        "Synthetic unrelated registry member",
+    )
+
+    def append_entity(record, event_id):
+        return store.append_record_v3(
+            record,
+            record_kind="knowledge_record",
+            event_id=event_id,
+            actor_type="system",
+            actor_id="synthetic-assignment-replay-test",
+            created_at=record["created_at"],
+            target_type="entity",
+        )
+
+    target_result = append_entity(entity, "v3-assignment-replay-target")
+    unrelated_result = append_entity(unrelated_entity, "v3-assignment-replay-unrelated")
+
+    assignment = _v3_assignment_with_taxonomy(
+        taxonomy_sha,
+        created_at="2026-12-09T10:20:00Z",
+    )
+    assignment["target"].update({
+        "target_type": "entity",
+        "target_id": entity["body"]["entity"]["entity_id"],
+    })
+    assignment["assignment_id"] = logical_record_id(assignment, "assignment_id")
+    assignment_args = _v3_assignment_args(
+        assignment,
+        "v3-assignment-replay-target-event",
+    )
+    appended = store.append_record_v3(**assignment_args)
+    assert appended.sequence == 3
+
+    # Corrupt an unrelated Registry member in an immutable descendant while
+    # keeping the assignment EventRecord, assignment object, lineage roots and
+    # EventLedger roots untouched. Exact idempotent replay must still validate
+    # the complete current Entity Registry and reject this damaged snapshot.
+    corrupted_member = canonical_json_bytes({
+        "format": "sfra.knowledge-record.v1",
+        "record_kind": "entity",
+        "record_id": unrelated_result.logical_id,
+        "body": {"entity": {
+            "entity_id": unrelated_entity["body"]["entity"]["entity_id"],
+        }},
+    })
+    corrupted_commit = port.commit_files(
+        {unrelated_result.object_path: corrupted_member},
+        expected_head=appended.commit_sha,
+        message="synthetic descendant with corrupt unrelated Entity Registry member",
+        branch=BRANCH,
+    )
+    assert port.read_file(corrupted_commit, appended.object_path) == canonical_json_bytes(assignment)
+    assert port.read_file(
+        corrupted_commit,
+        event_record_path(appended.event_sha256),
+    ) == port.read_file(
+        appended.commit_sha,
+        event_record_path(appended.event_sha256),
+    )
+
+    before_commits = port.commits
+    before_snapshots = len(port.snapshots)
+    with pytest.raises(
+        MemorySchemaError,
+        match="candidate knowledge catalogue references a missing or corrupt object",
+    ):
+        store.append_record_v3(**assignment_args)
+
+    assert port.head == corrupted_commit
+    assert port.commits == before_commits
+    assert len(port.snapshots) == before_snapshots
+    assert target_result.sequence == 1
+    assert unrelated_result.sequence == 2

@@ -965,11 +965,12 @@ def append_record_v3(
             except EventLedgerV3WriterError as exc:
                 raise MemoryStoreError(f"idempotent v3 EventLedger validation failed: {exc}") from None
 
+            assignment_lineage_reference = None
             if record_kind == "facet_assignment":
                 if lineage_index is None:
                     raise MemoryStoreError("idempotent facet-assignment event has no lineage sidecar")
                 try:
-                    lineage_index.verify_assignment_event(
+                    assignment_lineage_reference = lineage_index.verify_assignment_event(
                         sequence=prior_event["sequence"],
                         event_sha256=prior_event_sha,
                         assignment_sha256=object_sha,
@@ -1025,6 +1026,46 @@ def append_record_v3(
                         "target_type": knowledge_record_kind,
                         "target_id": target_id,
                     },
+                )
+
+            if record_kind == "facet_assignment":
+                if lineage_index is None or assignment_lineage_reference is None:
+                    raise MemoryStoreError("idempotent facet-assignment replay has no verified lineage reference")
+                knowledge_index_pair = None
+                knowledge_record_count = None
+                assignment_target = supplied.get("target")
+                if (
+                    isinstance(assignment_target, Mapping)
+                    and assignment_target.get("target_type") in {"entity", "relation"}
+                ):
+                    (
+                        knowledge_index_pair,
+                        knowledge_pointer,
+                        _knowledge_root_path,
+                        _knowledge_root_bytes,
+                    ) = _catalogue_index(
+                        store,
+                        head,
+                        catalogue,
+                        "knowledge_records",
+                    )
+                    knowledge_record_count = knowledge_pointer["count"]
+                store._validate_candidate_facet_assignment_append(
+                    head,
+                    catalogue,
+                    lineage_index,
+                    supplied,
+                    actor_type=actor_type,
+                    actor_id=actor_id,
+                    event_created_at=created_at,
+                    next_sequence=assignment_lineage_reference.sequence,
+                    knowledge_index_pair=knowledge_index_pair,
+                    knowledge_record_count=knowledge_record_count,
+                    replay_reference=(
+                        assignment_lineage_reference.sequence,
+                        assignment_lineage_reference.event_sha256,
+                        assignment_lineage_reference.assignment_sha256,
+                    ),
                 )
 
             return AppendResult(
