@@ -1196,3 +1196,31 @@ def test_partial_fallback_does_not_promote_unique_title_case_word_without_full_n
     found = results(index, "прочитать весь документ профиля Aylin")
     assert "aylin_identity" not in {item["node_id"] for item in found}
 
+def test_partial_fallback_keeps_unique_name_when_other_exact_terms_hit_unrelated_documents(index):
+    items = [
+        node(
+            "aylin_identity",
+            "profiles/identity.md",
+            "Айлin Веро (Aylin Vero) отвечает за калибровку узла Орбита.",
+        ),
+        node("exact_read", "queries/read.md", "прочитать"),
+        node("exact_whole", "queries/whole.md", "весь"),
+        node("exact_document", "queries/document.md", "документ"),
+        node("exact_profile", "queries/profile.md", "профиля"),
+    ]
+    items.extend(
+        node(
+            f"generic_{i}",
+            f"synthetic/generic/{i}.md",
+            "Прочитали все документы профили участников.",
+        )
+        for i in range(27)
+    )
+    index.import_nodes(items)
+
+    # Exact hits for other query words exist, but in unrelated documents.
+    # The OR fallback must still retain the one exact Aylin source whose
+    # indexed text independently contains the complete two-word name.
+    found = results(index, "прочитать весь документ профиля Aylin")
+    assert {item["node_id"] for item in found} == {"aylin_identity"}
+

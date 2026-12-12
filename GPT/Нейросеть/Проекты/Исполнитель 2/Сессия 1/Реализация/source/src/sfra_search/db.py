@@ -847,6 +847,8 @@ class SFRAIndex:
 
                 term_hits: dict[str, list[sqlite3.Row]] = {}
                 term_document_frequency: dict[str, int] = {}
+                term_exact_document_paths: dict[str, set[str]] = {}
+                term_exact_version_ids: dict[str, set[int]] = {}
                 for term in terms:
                     term_query = (
                         build_morph_fts_query(term, self.morphology)
@@ -871,8 +873,74 @@ class SFRAIndex:
                         exact_documents.update(row["source_path"] for row in exact_rows)
                         morphology_documents.update(row["source_path"] for row in morphology_rows)
                     term_document_frequency[term] = len(exact_documents | morphology_documents)
+                    term_exact_document_paths[term] = exact_documents
+                    term_exact_version_ids[term] = {
+                        int(row["version_id"]) for row in exact_rows
+                    }
+
+                def unique_identity_anchor_versions() -> set[int]:
+                    """Keep a unique exact full-name anchor even when other query words hit elsewhere."""
+                    if channel != "exact" or not fallback_rows:
+                        return set()
+                    active_count = int(
+                        conn.execute(
+                            "SELECT COUNT(*) FROM documents WHERE state='active'"
+                        ).fetchone()[0]
+                    )
+                    if active_count == 0:
+                        return set()
+                    query_anchors: dict[str, list[str]] = {}
+                    for match in re.finditer(
+                        r"(?<!\\w)([A-ZА-ЯЁ][a-zа-яё]{2,})(?!\\w)",
+                        query,
+                    ):
+                        if query[:match.start()].strip():
+                            query_anchors.setdefault(match.group(1).casefold(), []).append(
+                                match.group(1)
+                            )
+                    allowed_ids: set[int] = set()
+                    for term, anchors in query_anchors.items():
+                        # Identity anchors are exact surface matches, not morphology-only
+                        # hits. A unique source document is required even if other query
+                        # terms have exact hits in unrelated documents.
+                        paths = term_exact_document_paths.get(term, set())
+                        if (
+                            len(paths) != 1
+                            or len(paths) * 100 > active_count * 5
+                        ):
+                            continue
+                        exact_versions = term_exact_version_ids.get(term, set())
+                        if not exact_versions:
+                            continue
+                        for candidate in fallback_rows:
+                            version_id = int(candidate["version_id"])
+                            if (
+                                version_id not in exact_versions
+                                or candidate["source_path"] not in paths
+                            ):
+                                continue
+                            source_fields = (
+                                candidate["raw_text"],
+                                candidate["title_original"],
+                                candidate["heading_original"],
+                                candidate["path_original"],
+                            )
+                            for anchor in anchors:
+                                name_pattern = re.compile(
+                                    rf"(?<!\\w){re.escape(anchor)}\\s+[A-ZА-ЯЁ][a-zа-яё]{{2,}}(?!\\w)"
+                                )
+                                if any(
+                                    isinstance(value, str) and name_pattern.search(value)
+                                    for value in source_fields
+                                ):
+                                    allowed_ids.add(version_id)
+                                    break
+                    return allowed_ids
 
                 if len(term_hits) < 2:
+                    identity_versions = unique_identity_anchor_versions()
+                    if identity_versions:
+                        return identity_versions
                     # Preserve legacy exact partial search only when exactly one
                     # original query token has hits across exact AND morphology.
                     # The same token's two channels remain one logical query term.
@@ -907,49 +975,6 @@ class SFRAIndex:
                         int(hit["version_id"]) for hit in next(iter(term_hits.values()))
                     }
 
-                    # Keep a narrow identity path for a unique capitalized name
-                    # fragment that appears inside a full two-word proper name in
-                    # the source itself. This is intentionally separate from the
-                    # generic 2% rare-token rule: it requires one matching document
-                    # and caps the corpus share at 5%, so 1/32 is eligible while
-                    # 1/11 and two matches in 2/50 are not.
-                    unique_name_hits: set[int] = set()
-                    if (
-                        only_term_frequency == 1
-                        and only_term_frequency * 100 <= active_document_count * 5
-                    ):
-                        query_name_anchors = [
-                            match.group(1)
-                            for match in re.finditer(
-                                r"(?<!\w)([A-ZА-ЯЁ][a-zа-яё]{2,})(?!\w)",
-                                query,
-                            )
-                            if query[:match.start()].strip()
-                        ]
-                        for anchor in query_name_anchors:
-                            if anchor.casefold() != only_term:
-                                continue
-                            name_pattern = re.compile(
-                                rf"(?<!\w){re.escape(anchor)}\s+[A-ZА-ЯЁ][a-zа-яё]{{2,}}(?!\w)"
-                            )
-                            for candidate in fallback_rows:
-                                version_id = int(candidate["version_id"])
-                                if version_id not in only_term_hits:
-                                    continue
-                                source_fields = (
-                                    candidate["raw_text"],
-                                    candidate["title_original"],
-                                    candidate["heading_original"],
-                                    candidate["path_original"],
-                                )
-                                if any(
-                                    isinstance(value, str) and name_pattern.search(value)
-                                    for value in source_fields
-                                ):
-                                    unique_name_hits.add(version_id)
-
-                    if unique_name_hits:
-                        return unique_name_hits
                     if not (legacy_single_term or rare_exact_anchor):
                         return set()
                     return {
@@ -990,7 +1015,7 @@ class SFRAIndex:
                         and left_heading == right_heading
                     )
 
-                allowed: set[int] = set()
+                allowed: set[int] = unique_identity_anchor_versions()
                 for candidate in fallback_rows:
                     candidate_id = int(candidate["version_id"])
                     own_terms = {
