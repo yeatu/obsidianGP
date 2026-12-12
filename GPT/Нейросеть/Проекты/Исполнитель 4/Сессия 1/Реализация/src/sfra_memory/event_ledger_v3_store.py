@@ -1,9 +1,10 @@
 """Candidate-only atomic Store append integration for EventLedger v3.
 
-This module deliberately supports only interaction and computation-artifact
-records. It leaves the existing v1 Store and candidate v2 writer unchanged.
-A populated v2 EventLedger is read-only to this writer: no implicit migration
-or reinterpretation is attempted.
+This module supports Interaction, Computation Artifact and facet-assignment
+records on explicitly enabled synthetic adapters. Assignment records update a
+bounded companion lineage sidecar in the same immutable commit. The existing
+v1 Store and candidate v2 writer remain unchanged; a populated v2 EventLedger
+is read-only to this writer, with no implicit migration or reinterpretation.
 """
 from __future__ import annotations
 
@@ -50,7 +51,15 @@ from .github_gitdata import (
     MEMORY_BRANCH,
     MEMORY_ROOT,
 )
-from .facet_assignment_lineage import FACET_ASSIGNMENT_LINEAGE_HEAD_PATH
+from .facet_assignment_lineage import (
+    FACET_ASSIGNMENT_LINEAGE_HEAD_PATH,
+    FacetAssignmentLineageError,
+    FacetAssignmentLineageIndex,
+    build_facet_assignment_lineage_head,
+    cardinality_group_key_for_assignment,
+    facet_assignment_lineage_node_path,
+    facet_assignment_lineage_root_path,
+)
 from .payload_chunks import SHA256_PREFIX_2_V1
 
 _SHA256_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
@@ -78,6 +87,14 @@ _KIND_METADATA = {
         "computation_artifact_added",
         "artifact",
         "artifacts",
+    ),
+    "facet_assignment": (
+        "assignment_id",
+        "facet-assignment.schema.json",
+        "facet_assignments",
+        "facet_assignment_proposed",
+        "facet_assignment",
+        None,
     ),
 }
 _CATALOGUE_PATH = f"{MEMORY_ROOT}catalogue/current.json"
@@ -622,8 +639,8 @@ def append_record_v3(
             "the explicit synthetic candidate capability; the configured real GitHub adapter "
             "targets the authoritative sfra-memory branch"
         )
-    if record_kind not in {"interaction_record", "computation_artifact"}:
-        raise ValueError("candidate v3 Store supports interaction_record and computation_artifact only")
+    if record_kind not in {"interaction_record", "computation_artifact", "facet_assignment"}:
+        raise ValueError("candidate v3 Store supports interaction_record, computation_artifact and facet_assignment only")
     if not isinstance(event_id, str) or not _EVENT_ID_RE.fullmatch(event_id):
         raise ValueError("event_id must be a stable 1-128 character idempotency key")
     if (
@@ -657,7 +674,12 @@ def append_record_v3(
 
     for _attempt in range(store.max_retries):
         head = store.port.branch_head(MEMORY_BRANCH)
-        store._schema_validate(head, schema_name, supplied)
+        store._schema_validate(
+            head,
+            schema_name,
+            supplied,
+            validate_facet_semantics=(record_kind != "facet_assignment"),
+        )
         catalogue_raw = _read_exact(store, head, _CATALOGUE_PATH)
         if not isinstance(catalogue_raw, bytes):
             raise MemoryStoreError("candidate v2 catalogue is missing")
@@ -674,35 +696,94 @@ def append_record_v3(
         ):
             raise MemoryStoreError("candidate v3 writer requires an exact canonical v2 catalogue")
         _validate_catalogue(catalogue)
-        if _read_exact(store, head, FACET_ASSIGNMENT_LINEAGE_HEAD_PATH) is not None:
-            raise MemoryStoreError(
-                "candidate v3 Store slice does not yet update the facet-assignment lineage sidecar"
-            )
 
         writer = _load_v3_writer(store, head, catalogue)
         if writer.event_count != catalogue["generation"]:
             raise MemoryStoreError("candidate catalogue generation and v3 EventLedger count diverged")
 
+        family_indexes = catalogue.get("catalogue_indexes")
+        if not isinstance(family_indexes, Mapping) or set(family_indexes) != _FAMILY_NAMES:
+            raise MemoryStoreError("candidate v3 catalogue family roots are missing or malformed")
+        assignment_pointer = family_indexes.get("facet_assignments")
+        if (
+            not isinstance(assignment_pointer, Mapping)
+            or type(assignment_pointer.get("count")) is not int
+            or assignment_pointer["count"] < 0
+        ):
+            raise MemoryStoreError("candidate v3 facet-assignment catalogue pointer is malformed")
+
         try:
-            payload = _prepare_payload(
-                store,
+            lineage_index = store._load_candidate_facet_assignment_lineage(
                 head,
-                writer,
-                record_kind,
-                supplied,
-                additional_objects,
+                writer._pair,
+                incoming_record_kind=record_kind,
             )
         except MemoryStoreError:
             raise
-        except (PayloadChunkManifestError, PayloadChunkLocationObjectError) as exc:
-            raise MemoryStoreError(f"candidate v3 payload preparation failed: {exc}") from None
+        if lineage_index is None:
+            if assignment_pointer["count"] != 0:
+                raise MemoryStoreError(
+                    "candidate facet-assignment catalogue entries exist without their required lineage sidecar"
+                )
+            if (
+                writer.event_count
+                and store._candidate_event_history_has_facet_assignments(head, writer._pair)
+            ):
+                raise MemoryStoreError(
+                    "candidate assignment EventLedger history exists without its required lineage sidecar"
+                )
+            # Establish the empty sidecar atomically on the first ordinary V3
+            # append too. Otherwise every later Interaction/Artifact append
+            # would rescan the complete EventRecord history while the sidecar
+            # remains absent, producing cumulative O(N^2) preflight reads.
+            try:
+                lineage_index = FacetAssignmentLineageIndex.create_empty(commit_sha=head)
+            except FacetAssignmentLineageError as exc:
+                raise MemoryStoreError(
+                    f"candidate facet-assignment lineage bootstrap failed: {exc}"
+                ) from None
+        elif lineage_index.assignment_id_count != assignment_pointer["count"]:
+            raise MemoryStoreError(
+                "candidate facet-assignment lineage ID count disagrees with the catalogue family count"
+            )
 
-        event_type = (
-            "decision_recorded"
-            if record_kind == "interaction_record"
-            and (bool(supplied.get("decisions")) or payload.has_decisions)
-            else default_event_type
-        )
+        if record_kind == "facet_assignment":
+            if additional_objects:
+                raise MemoryStoreError("facet assignments cannot add payload chunk objects")
+            payload = _PreparedPayload(
+                namespace="assignments",
+                manifest=None,
+                location_refs=(),
+                updates={},
+            )
+        else:
+            try:
+                payload = _prepare_payload(
+                    store,
+                    head,
+                    writer,
+                    record_kind,
+                    supplied,
+                    additional_objects,
+                )
+            except MemoryStoreError:
+                raise
+            except (PayloadChunkManifestError, PayloadChunkLocationObjectError) as exc:
+                raise MemoryStoreError(f"candidate v3 payload preparation failed: {exc}") from None
+
+        if record_kind == "facet_assignment":
+            event_type = (
+                "facet_assignment_proposed"
+                if supplied.get("state") == "proposed"
+                else "facet_assignment_reviewed"
+            )
+        else:
+            event_type = (
+                "decision_recorded"
+                if record_kind == "interaction_record"
+                and (bool(supplied.get("decisions")) or payload.has_decisions)
+                else default_event_type
+            )
 
         index_pair, old_pointer, _old_root_path, old_root_bytes = _catalogue_index(
             store,
@@ -749,6 +830,21 @@ def append_record_v3(
             except EventLedgerV3WriterError as exc:
                 raise MemoryStoreError(f"idempotent v3 EventLedger validation failed: {exc}") from None
 
+            if record_kind == "facet_assignment":
+                if lineage_index is None:
+                    raise MemoryStoreError("idempotent facet-assignment event has no lineage sidecar")
+                try:
+                    lineage_index.verify_assignment_event(
+                        sequence=prior_event["sequence"],
+                        event_sha256=prior_event_sha,
+                        assignment_sha256=object_sha,
+                        assignment_id=computed_id,
+                    )
+                except FacetAssignmentLineageError as exc:
+                    raise MemoryStoreError(
+                        f"idempotent v3 facet-assignment lineage validation failed: {exc}"
+                    ) from None
+
             if (
                 _read_exact(store, head, object_path) != object_bytes
                 or _read_exact(store, head, event_payload_object_path(object_sha)) != object_bytes
@@ -772,6 +868,20 @@ def append_record_v3(
             )
 
         sequence = writer.event_count + 1
+        facet_assignment_cardinality_one = None
+        if record_kind == "facet_assignment":
+            if lineage_index is None:
+                raise MemoryStoreError("candidate facet assignment cannot append without its lineage sidecar")
+            facet_assignment_cardinality_one = store._validate_candidate_facet_assignment_append(
+                head,
+                catalogue,
+                lineage_index,
+                supplied,
+                actor_type=actor_type,
+                actor_id=actor_id,
+                event_created_at=created_at,
+                next_sequence=sequence,
+            )
         try:
             previous_event_sha = writer.tail_event_sha256
         except EventLedgerV3WriterError as exc:
@@ -800,6 +910,29 @@ def append_record_v3(
                 raise MemoryStoreError("new v3 event unexpectedly resolved as an idempotent replay")
         except EventLedgerV3WriterError as exc:
             raise MemoryStoreError(f"candidate v3 EventLedger append planning failed: {exc}") from None
+
+        if record_kind == "facet_assignment":
+            try:
+                predecessor_id = supplied.get("supersedes")
+                cardinality_group_key = cardinality_group_key_for_assignment(
+                    supplied,
+                    cardinality_one=bool(facet_assignment_cardinality_one),
+                )
+                if not lineage_index.append_assignment_event(
+                    sequence=sequence,
+                    event_sha256=event_sha,
+                    assignment_sha256=object_sha,
+                    assignment_id=computed_id,
+                    predecessor_assignment_id=predecessor_id,
+                    cardinality_group_key=cardinality_group_key,
+                ):
+                    raise MemoryStoreError(
+                        "new v3 facet-assignment event unexpectedly resolved as an exact lineage replay"
+                    )
+            except FacetAssignmentLineageError as exc:
+                raise MemoryStoreError(
+                    f"candidate v3 facet-assignment lineage append failed: {exc}"
+                ) from None
 
         try:
             index_changed = index_pair.append(object_sha)
@@ -861,6 +994,27 @@ def append_record_v3(
         updates[EVENT_LEDGER_HEAD_PATH] = canonical_json_bytes(event_head)
         updates[_CATALOGUE_PATH] = canonical_json_bytes(catalogue)
 
+        if lineage_index is not None:
+            try:
+                lineage_root_bytes = lineage_index.root_descriptor()
+                lineage_root_sha = content_digest(lineage_root_bytes)
+                lineage_root_path = facet_assignment_lineage_root_path(lineage_root_sha)
+                updates[lineage_root_path] = lineage_root_bytes
+                updates.update({
+                    facet_assignment_lineage_node_path(digest): raw
+                    for digest, raw in lineage_index.created_nodes.items()
+                })
+                updates.update(lineage_index.reference_blobs)
+                updates[FACET_ASSIGNMENT_LINEAGE_HEAD_PATH] = build_facet_assignment_lineage_head(
+                    event_count=sequence,
+                    event_ledger_root_sha256=root_sha,
+                    lineage_root_bytes=lineage_root_bytes,
+                )
+            except FacetAssignmentLineageError as exc:
+                raise MemoryStoreError(
+                    f"candidate v3 facet-assignment lineage commit planning failed: {exc}"
+                ) from None
+
         if index_changed:
             updates[new_catalogue_root_path] = new_catalogue_root
             for node_path, node_bytes in index_pair.created_node_paths.items():
@@ -871,7 +1025,11 @@ def append_record_v3(
                     continue
                 updates[node_path] = node_bytes
 
-        mutable_paths = {EVENT_LEDGER_HEAD_PATH, _CATALOGUE_PATH}
+        mutable_paths = {
+            EVENT_LEDGER_HEAD_PATH,
+            _CATALOGUE_PATH,
+            FACET_ASSIGNMENT_LINEAGE_HEAD_PATH,
+        }
         for update_path, update_bytes in tuple(updates.items()):
             if (
                 not isinstance(update_path, str)
