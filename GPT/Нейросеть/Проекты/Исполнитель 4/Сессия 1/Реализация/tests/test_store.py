@@ -2090,9 +2090,19 @@ def test_v2_writer_detects_a_corrupt_current_event_tail_before_append():
         created_at="2026-12-09T12:00:00Z",
         target_type="interaction",
     )
-    current_head = json.loads(port.snapshots[port.head][EVENT_LEDGER_HEAD_PATH])
+    current_head = json.loads(port.read_file(first.commit_sha, EVENT_LEDGER_HEAD_PATH))
     tail_path = event_record_path(current_head["event_sha256"])
-    port.snapshots[port.head][tail_path] += b" "
+    original_tail = port.read_file(first.commit_sha, tail_path)
+    assert original_tail is not None
+    corrupt_descendant = port.commit_files(
+        {tail_path: original_tail + b" "},
+        expected_head=first.commit_sha,
+        message="synthetic descendant with corrupt EventRecord tail",
+        branch=BRANCH,
+    )
+    assert corrupt_descendant != first.commit_sha
+    assert port.read_file(first.commit_sha, tail_path) == original_tail
+    assert port.read_file(corrupt_descendant, tail_path) == original_tail + b" "
     with pytest.raises(MemoryStoreError, match="missing or corrupt tail event"):
         store.append_record_v2(
             sample_interaction("next turn"),
@@ -2103,8 +2113,9 @@ def test_v2_writer_detects_a_corrupt_current_event_tail_before_append():
             created_at="2026-12-09T12:01:00Z",
             target_type="interaction",
         )
-    assert port.head == first.commit_sha
-    assert len(port.snapshots) == 2
+    assert port.head == corrupt_descendant
+    assert port.commits == 2
+    assert len(port.snapshots) == 3
 
 
 
