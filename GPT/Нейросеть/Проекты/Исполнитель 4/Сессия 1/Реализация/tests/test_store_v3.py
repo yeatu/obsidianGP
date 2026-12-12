@@ -1686,14 +1686,14 @@ def test_v3_store_appends_assignment_proposal_review_and_refreshes_lineage_ancho
     review_time = "2026-12-09T10:15:00Z"
     review = dict(proposal)
     review.update({
-        "state": "confirmed",
+        "state": "rejected",
         "origin": "reviewer",
         "created_at": review_time,
         "supersedes": proposal["assignment_id"],
         "review": {
             "reviewer": "owner",
             "reviewed_at": review_time,
-            "outcome": "confirmed",
+            "outcome": "rejected",
         },
     })
     review["assignment_id"] = logical_record_id(review, "assignment_id")
@@ -1746,6 +1746,57 @@ def test_v3_store_appends_assignment_proposal_review_and_refreshes_lineage_ancho
         "facet_assignments": 2,
         "computation_artifacts": 0,
     }
+
+
+def test_v3_store_bootstraps_empty_lineage_sidecar_for_ordinary_appends() -> None:
+    port = _candidate_port()
+    store = MemoryStore(port)
+    history_scans: list[int] = []
+    original_scan = store._candidate_event_history_has_facet_assignments
+
+    def track_history_scan(head, event_pair):
+        history_scans.append(event_pair.event_count)
+        return original_scan(head, event_pair)
+
+    store._candidate_event_history_has_facet_assignments = track_history_scan
+
+    first = store.append_record_v3(
+        **_append_args(
+            "store-v3-empty-lineage-bootstrap-first",
+            sample_interaction("first ordinary V3 event establishes empty lineage"),
+        )
+    )
+    first_snapshot = port.snapshots[first.commit_sha]
+    assert FACET_ASSIGNMENT_LINEAGE_HEAD_PATH in first_snapshot
+    first_sidecar = json.loads(first_snapshot[FACET_ASSIGNMENT_LINEAGE_HEAD_PATH])
+    first_event_head = json.loads(first_snapshot[EVENT_LEDGER_HEAD_PATH])
+    assert first_sidecar["event_count"] == 1
+    assert first_sidecar["assignment_event_count"] == 0
+    assert first_sidecar["event_ledger_root_sha256"] == first_event_head["root_sha256"]
+    empty_lineage_root_sha = first_sidecar["lineage_root_sha256"]
+    assert history_scans == []
+
+    second = store.append_record_v3(
+        **_append_args(
+            "store-v3-empty-lineage-bootstrap-second",
+            sample_interaction("second ordinary V3 event reuses the empty lineage"),
+        )
+    )
+    second_snapshot = port.snapshots[second.commit_sha]
+    second_sidecar = json.loads(second_snapshot[FACET_ASSIGNMENT_LINEAGE_HEAD_PATH])
+    second_event_head = json.loads(second_snapshot[EVENT_LEDGER_HEAD_PATH])
+    assert second.sequence == 2
+    assert second_sidecar["event_count"] == 2
+    assert second_sidecar["assignment_event_count"] == 0
+    assert second_sidecar["lineage_root_sha256"] == empty_lineage_root_sha
+    assert second_sidecar["event_ledger_root_sha256"] == second_event_head["root_sha256"]
+    assert second_sidecar["event_ledger_root_sha256"] != first_sidecar["event_ledger_root_sha256"]
+    # The first append bootstrapped an empty sidecar; the second did not replay
+    # the existing EventRecord prefix to prove the sidecar's absence.
+    assert history_scans == []
+    assert port.commits == 2
+    assert len(port.snapshots) == 3
+    assert port.force_used is False
 
 
 def test_v3_store_refuses_missing_lineage_sidecar_after_assignment_history() -> None:
