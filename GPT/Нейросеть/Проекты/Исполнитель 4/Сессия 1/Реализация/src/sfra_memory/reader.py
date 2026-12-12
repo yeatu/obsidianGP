@@ -160,12 +160,12 @@ class _JsonArrayObjectProjector:
         self._buffer += text
         while True:
             if self._ended:
-                if self._buffer.strip():
+                if self._buffer.strip(" \t\r\n"):
                     raise MemoryReadError("interaction transcript payload has trailing JSON data")
                 self._buffer = ""
                 return
 
-            self._buffer = self._buffer.lstrip()
+            self._buffer = self._buffer.lstrip(" \t\r\n")
             if not self._started:
                 if not self._buffer:
                     if final:

@@ -27,6 +27,24 @@ FAMILIES = (
 )
 PAGE_SIZE = 128
 
+@pytest.mark.parametrize(
+    "payload",
+    [
+        pytest.param("\\u00a0[]".encode("utf-8"), id="leading-unicode-whitespace"),
+        pytest.param("[\\u00a0{}]".encode("utf-8"), id="before-array-item"),
+        pytest.param("[{},\\u00a0{}]".encode("utf-8"), id="between-array-items"),
+        pytest.param("[]\\u00a0".encode("utf-8"), id="trailing-unicode-whitespace"),
+    ],
+)
+def test_compact_transcript_projector_rejects_non_json_whitespace(payload: bytes) -> None:
+    projector = reader_module._JsonArrayObjectProjector(lambda _entry: None)
+
+    with pytest.raises(MemoryReadError):
+        projector.feed(payload)
+        projector.finish()
+
+
+
 
 class ExactCommitFamilyPort:
     """Candidate-v2 synthetic port with exact-commit reads and no tree listing."""
