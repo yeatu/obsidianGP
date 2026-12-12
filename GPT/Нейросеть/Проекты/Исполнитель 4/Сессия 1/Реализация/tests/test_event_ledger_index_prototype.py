@@ -124,10 +124,10 @@ def test_event_membership_after_ordered_page_skips_duplicate_ordered_lookup(monk
         pytest.fail("ordered membership was already established by the page traversal")
 
     monkeypatch.setattr(pair.ordered, "get", unexpected_ordered_lookup)
-    assert pair.verify_event_from_ordered_page(event_id, digest, sequence) is None
+    assert pair._verify_event_from_ordered_page(event_id, digest, sequence) is None
 
     with pytest.raises(EventLedgerIndexError, match="event-ID index"):
-        pair.verify_event_from_ordered_page("not-in-the-index", digest, sequence)
+        pair._verify_event_from_ordered_page("not-in-the-index", digest, sequence)
 
 
 def test_event_id_is_domain_separated_and_stable() -> None:
