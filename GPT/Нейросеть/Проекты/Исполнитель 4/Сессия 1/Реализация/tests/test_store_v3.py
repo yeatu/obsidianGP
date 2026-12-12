@@ -1813,6 +1813,31 @@ def test_v3_store_bootstraps_empty_lineage_sidecar_once_for_legacy_ordinary_hist
     assert len(port.snapshots) == 4
     assert port.force_used is False
 
+    from sfra_memory.event_ledger import audit_event_ledger_stream
+
+    audited = audit_event_ledger_stream(
+        port,
+        second.commit_sha,
+        page_size=1,
+        scan_orphan_event_records=True,
+        scan_orphan_facet_assignment_references=True,
+        scan_catalogue_objects=True,
+    )
+    assert audited.complete is True
+    assert audited.commit_sha == second.commit_sha
+    assert audited.event_count == audited.verified_event_count == 3
+    assert audited.facet_assignment_events_verified == 0
+    assert audited.facet_assignment_reference_file_count == 0
+    assert audited.orphan_facet_assignment_reference_count == 0
+    assert audited.orphan_event_record_count == 0
+    assert audited.catalogue_object_files_verified == 3
+    assert dict(audited.catalogue_object_family_counts or ()) == {
+        "knowledge_records": 0,
+        "interaction_records": 3,
+        "facet_assignments": 0,
+        "computation_artifacts": 0,
+    }
+
 
 def test_v3_store_refuses_missing_lineage_sidecar_after_assignment_history() -> None:
     port = _candidate_port()
@@ -1947,7 +1972,7 @@ def test_v3_assignment_retry_reloads_lineage_after_competing_interaction_append(
     assert reviewed.sequence == 3
     assert reviewed.commit_sha == port.head
     assert reviewed.commit_sha != race["competing_result"].commit_sha
-    assert race["commit_attempts"] == 2
+    assert race["commit_attempts"] == 3  # stale review, nested competitor append, successful retry
     assert port.commits == 3
     assert port.force_used is False
 
