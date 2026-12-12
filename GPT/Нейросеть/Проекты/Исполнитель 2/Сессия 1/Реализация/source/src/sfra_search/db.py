@@ -849,7 +849,7 @@ class SFRAIndex:
                 query_anchor_terms = {
                     match.group(1).casefold()
                     for match in re.finditer(
-                        r"(?<!\\w)([A-ZА-ЯЁ][a-zа-яё]{2,})(?!\\w)",
+                        r"(?<!\w)([A-ZА-ЯЁ][a-zа-яё]{2,})(?!\w)",
                         query,
                     )
                     if query[:match.start()].strip()
@@ -940,7 +940,7 @@ class SFRAIndex:
                                 continue
                             for anchor in anchors:
                                 name_pattern = re.compile(
-                                    rf"(?<!\\w){re.escape(anchor)}\\s+[A-ZА-ЯЁ][a-zа-яё]{{2,}}(?!\\w)"
+                                    rf"(?<!\w){re.escape(anchor)}\s+[A-ZА-ЯЁ][a-zа-яё]{{2,}}(?!\w)"
                                 )
                                 if not name_pattern.search(raw_text):
                                     continue
