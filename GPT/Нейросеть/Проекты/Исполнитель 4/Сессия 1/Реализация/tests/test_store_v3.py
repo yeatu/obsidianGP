@@ -1793,3 +1793,60 @@ def test_v3_high_level_payload_helpers_reject_total_size_over_limit_before_commi
     assert port.head == before
     assert port.commits == 0
     assert len(port.snapshots) == 1
+
+
+def test_v3_high_level_interaction_rejects_deeply_nested_entries_before_commit() -> None:
+    port = _candidate_port()
+    original_head = port.head
+    interaction = sample_interaction(content="")
+    nested_value: dict[str, object] = {"leaf": "synthetic"}
+    for _ in range(10_000):
+        nested_value = {"value": nested_value}
+    interaction["entries"] = [{
+        "entry_type": "message",
+        "nested": nested_value,
+    }]
+
+    with pytest.raises(
+        MemoryStoreError,
+        match="interaction transcript cannot be canonically serialized within the configured bounds",
+    ):
+        MemoryStore(port).append_interaction_record_v3(
+            interaction,
+            event_id="store-v3-high-level-deep-nesting-before-commit",
+            actor_type="user",
+            actor_id="synthetic-test",
+            created_at=interaction["created_at"],
+        )
+
+    assert port.head == original_head
+    assert port.commits == 0
+    assert len(port.snapshots) == 1
+
+
+def test_v3_high_level_interaction_normalizes_canonicalization_value_errors_before_commit(
+    entry_value: object,
+) -> None:
+    port = _candidate_port()
+    original_head = port.head
+    interaction = sample_interaction(content="")
+    interaction["entries"] = [{
+        "entry_type": "message",
+        "value": entry_value,
+    }]
+
+    with pytest.raises(
+        MemoryStoreError,
+        match="interaction transcript cannot be canonically serialized within the configured bounds",
+    ):
+        MemoryStore(port).append_interaction_record_v3(
+            interaction,
+            event_id="store-v3-high-level-canonicalization-value-error-before-commit",
+            actor_type="user",
+            actor_id="synthetic-test",
+            created_at=interaction["created_at"],
+        )
+
+    assert port.head == original_head
+    assert port.commits == 0
+    assert len(port.snapshots) == 1
