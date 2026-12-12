@@ -1435,6 +1435,32 @@ def test_compact_interaction_projector_rejects_malformed_json_arrays(payload: by
         projector.finish()
 
 
+def test_full_interaction_loader_maps_deep_json_recursion_to_reader_error(monkeypatch) -> None:
+    depth = 10_000
+    transcript = (
+        b'[{"entry_type":"message","nested":'
+        + (b'{"x":' * depth)
+        + b"0"
+        + (b"}" * depth)
+        + b"}]"
+    )
+    reader = MemoryReader(_v2_port(count=1))
+    monkeypatch.setattr(
+        reader,
+        "_read_payload_manifest_bytes",
+        lambda *_args, **_kwargs: transcript,
+    )
+
+    with pytest.raises(
+        MemoryReadError,
+        match="interaction transcript payload is not valid UTF-8 JSON",
+    ):
+        reader._load_interaction_entries(
+            COMMIT,
+            {"entries": [], "transcript_payload": {}},
+        )
+
+
 def test_compact_interaction_projector_maps_deep_json_recursion_to_reader_error() -> None:
     depth = 10_000
     transcript = (
