@@ -111,3 +111,25 @@ def test_literal_task_marker_matches_only_standalone_nonempty_task_lines():
     fenced = chr(96) * 3 + "md\n- [ ] code example\n" + chr(96) * 3
     assert not has_literal_task_marker(fenced, markers)
     assert not has_literal_task_marker("- [ ] ", markers)
+
+@pytest.mark.parametrize(
+    "separator",
+    ["\\u2028", "\\u2029", "\\x85", "\\x0b", "\\x0c"],
+)
+def test_literal_task_marker_does_not_treat_unicode_separators_as_markdown_line_ends(separator):
+    from sfra_context_builder.validation import has_literal_task_marker
+
+    markers = ("- [ ] ", "TODO:", "FIXME:")
+    raw_text = "ordinary paragraph" + separator + "- [ ] not a separate Markdown line"
+    assert not has_literal_task_marker(raw_text, markers)
+
+
+@pytest.mark.parametrize("line_ending", ["\\n", "\\r", "\\r\\n"])
+def test_literal_task_marker_recognizes_markdown_line_endings(line_ending):
+    from sfra_context_builder.validation import has_literal_task_marker
+
+    assert has_literal_task_marker(
+        "ordinary paragraph" + line_ending + "- [ ] an actual task line",
+        ("- [ ] ",),
+    )
+
