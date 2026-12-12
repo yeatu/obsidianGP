@@ -1849,7 +1849,10 @@ class MemoryReader:
             head,
             catalogue,
             session_id=session_id,
-            include_facet_assignments=False,
+            # Preserve strict v1 validation; v2 context projections do not expose facets.
+            include_facet_assignments=(
+                catalogue.get("format") != "sfra.memory.catalogue.v2"
+            ),
         )
         if not found:
             raise MemoryReadError("requested session does not exist in durable memory")
@@ -1906,7 +1909,10 @@ class MemoryReader:
             catalogue,
             states=states,
             limit=limit,
-            include_facet_assignments=False,
+            # Preserve strict v1 validation; v2 context projections do not expose facets.
+            include_facet_assignments=(
+                catalogue.get("format") != "sfra.memory.catalogue.v2"
+            ),
         )
         sessions: list[dict[str, Any]] = []
         decisions: list[dict[str, Any]] = []
