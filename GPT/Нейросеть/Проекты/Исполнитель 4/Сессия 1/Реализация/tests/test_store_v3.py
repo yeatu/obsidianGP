@@ -621,6 +621,40 @@ def test_v3_store_rejects_new_flat_chunk_paths():
     assert len(port.snapshots) == 1
 
 
+def test_v3_store_streams_large_chunked_interaction_without_full_json_materialization(monkeypatch) -> None:
+    from sfra_memory import event_ledger_v3_store as writer_module
+
+    port = _candidate_port()
+    record, chunks = _chunked_interaction(
+        decision=True,
+        content="large synthetic transcript " + ("x" * 1_000_000),
+    )
+    manifest_parts = record["transcript_payload"]["parts"]
+    assert len(manifest_parts) == 2
+    assert sum(len(chunk) for chunk in chunks.values()) > 1_000_000
+    original_loads = writer_module.json.loads
+
+    def guarded_loads(value, *args, **kwargs):
+        if isinstance(value, (bytes, bytearray, str)) and len(value) > 64 * 1024:
+            raise AssertionError("V3 Store must not materialize the full interaction transcript for classification")
+        return original_loads(value, *args, **kwargs)
+
+    monkeypatch.setattr(writer_module.json, "loads", guarded_loads)
+    result = MemoryStore(port).append_record_v3(
+        **_append_args(
+            "store-v3-large-streamed-decision-transcript",
+            record,
+            chunks,
+        )
+    )
+
+    snapshot = port.snapshots[result.commit_sha]
+    event = original_loads(snapshot[event_record_path(result.event_sha256)])
+    assert event["event_type"] == "decision_recorded"
+    assert all(part["path"] in snapshot for part in manifest_parts)
+    assert port.head == result.commit_sha
+
+
 def test_v3_store_classifies_chunked_decision_transcript_as_decision_event():
     port = _candidate_port()
     record, chunks = _chunked_interaction(decision=True)
