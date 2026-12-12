@@ -1105,12 +1105,14 @@ def test_public_auditor_rejects_v3_manifest_location_mismatch_before_chunk_read(
         root_bytes: bytes,
         *,
         tree_get_budget=None,
+        request_budget=None,
     ):
         pair, payload_index = original_open(
             port_arg,
             commit_sha,
             root_bytes,
             tree_get_budget=tree_get_budget,
+            request_budget=request_budget,
         )
         original_resolve = payload_index.resolve
 
@@ -1119,11 +1121,13 @@ def test_public_auditor_rejects_v3_manifest_location_mismatch_before_chunk_read(
             digest: str,
             *,
             tree_get_budget=None,
+            request_budget=None,
         ):
             location = original_resolve(
                 namespace,
                 digest,
                 tree_get_budget=tree_get_budget,
+                request_budget=request_budget,
             )
             if location is None or digest != part["sha256"]:
                 return location
