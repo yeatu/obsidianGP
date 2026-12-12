@@ -1171,6 +1171,29 @@ def _preflight_taxonomy_snapshot_capacity(store: Any, commit_sha: str) -> int:
     return snapshot_count
 
 
+def _current_taxonomy_snapshot_count_for_auditor(
+    current_taxonomy: Mapping[str, Any],
+) -> int:
+    """Derive the number of snapshots in the only writable Auditor timelines.
+
+    The canonical v1 draft contributes one initial snapshot. Each later
+    version contributes one review proposal and one activation snapshot, so
+    active version N has 2N-1 snapshots. Review/retired states are not writable
+    parents for a new proposal.
+    """
+    version = current_taxonomy.get("version")
+    status = current_taxonomy.get("status")
+    if type(version) is not int or version < 1:
+        raise ValueError("current taxonomy version is invalid")
+    if status == "draft" and version == 1:
+        return 1
+    if status == "active" and version >= 2:
+        return (2 * version) - 1
+    raise ValueError(
+        "current taxonomy state does not describe an auditable proposal timeline"
+    )
+
+
 def propose_taxonomy_v3(
     store: Any,
     taxonomy: Mapping[str, Any],
@@ -1402,7 +1425,26 @@ def propose_taxonomy_v3(
                     "current taxonomy snapshot digest does not match the candidate catalogue"
                 )
 
-            _preflight_taxonomy_snapshot_capacity(store, head)
+            try:
+                expected_snapshot_count = _current_taxonomy_snapshot_count_for_auditor(
+                    current_taxonomy
+                )
+            except ValueError as exc:
+                raise MemoryStoreError(
+                    f"candidate taxonomy history cannot be reconciled by the public Auditor: {exc}"
+                ) from None
+            observed_snapshot_count = _preflight_taxonomy_snapshot_capacity(
+                store,
+                head,
+            )
+            if observed_snapshot_count != expected_snapshot_count:
+                raise MemoryStoreError(
+                    "candidate taxonomy snapshot inventory does not match the exact Auditor timeline"
+                )
+            if expected_snapshot_count >= MAX_TAXONOMY_SNAPSHOTS:
+                raise MemoryStoreError(
+                    "candidate taxonomy snapshot history has reached the public Auditor limit"
+                )
 
             sequence = writer.event_count + 1
             previous_event_sha = writer.tail_event_sha256
