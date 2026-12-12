@@ -1488,13 +1488,16 @@ def _preflight_taxonomy_snapshot_capacity(
     *,
     expected_paths: set[str] | None = None,
     current_taxonomy: Mapping[str, Any] | None = None,
+    reserve_next_snapshot: bool = True,
 ) -> int:
     """Reconcile the exact taxonomy inventory with EventRecord references and Auditor bounds.
 
     The canonical core-v1 snapshot is part of the 1,000-item history limit.
     When supplied, expected_paths binds every physical snapshot to the paths
     resolved from the exact EventLedger EventRecords. current_taxonomy checks
-    that the path identities also form the only writable Auditor timeline.
+    that the path identities form a valid final Auditor timeline, including a
+    review-state proposal during idempotent replay. reserve_next_snapshot is
+    true for a new proposal and false when validating an already-committed replay.
     """
     from .store import MemoryStoreError
 
@@ -1520,9 +1523,10 @@ def _preflight_taxonomy_snapshot_capacity(
             raise MemoryStoreError(
                 f"candidate taxonomy history cannot be reconciled by the public Auditor: {exc}"
             ) from None
-        # The proposal itself adds one more review snapshot. Reject at the
-        # existing-history boundary before enumerating the physical prefix.
-        if expected_count >= MAX_TAXONOMY_SNAPSHOTS:
+        # A new proposal needs one free slot; replay validation does not.
+        if expected_count > MAX_TAXONOMY_SNAPSHOTS or (
+            reserve_next_snapshot and expected_count >= MAX_TAXONOMY_SNAPSHOTS
+        ):
             raise MemoryStoreError(
                 "candidate taxonomy history has reached the 1,000 snapshot Auditor limit"
             )
@@ -1531,10 +1535,16 @@ def _preflight_taxonomy_snapshot_capacity(
             raise MemoryStoreError(
                 "candidate taxonomy snapshot inventory does not match the exact Auditor timeline"
             )
+        version = current_taxonomy["version"]
+        status = current_taxonomy.get("status")
         expected_identities = {("sfra.core", 1, "draft")}
-        for version in range(2, current_taxonomy["version"] + 1):
+        for historical_version in range(2, version):
+            expected_identities.add((taxonomy_id, historical_version, "review"))
+            expected_identities.add((taxonomy_id, historical_version, "active"))
+        if status in {"review", "active"}:
             expected_identities.add((taxonomy_id, version, "review"))
-            expected_identities.add((taxonomy_id, version, "active"))
+            if status == "active":
+                expected_identities.add((taxonomy_id, version, "active"))
         if len(expected_identities) != expected_count:
             raise MemoryStoreError(
                 "candidate taxonomy snapshot inventory does not match the exact Auditor timeline"
@@ -1592,7 +1602,9 @@ def _preflight_taxonomy_snapshot_capacity(
             )
         observed_identities.add(identity)
 
-        if snapshot_count >= MAX_TAXONOMY_SNAPSHOTS:
+        if snapshot_count > MAX_TAXONOMY_SNAPSHOTS or (
+            reserve_next_snapshot and snapshot_count >= MAX_TAXONOMY_SNAPSHOTS
+        ):
             raise MemoryStoreError(
                 "candidate taxonomy history has reached the 1,000 snapshot Auditor limit"
             )
@@ -1616,12 +1628,14 @@ def _preflight_taxonomy_snapshot_capacity(
 def _current_taxonomy_snapshot_count_for_auditor(
     current_taxonomy: Mapping[str, Any],
 ) -> int:
-    """Derive the number of snapshots in the only writable Auditor timelines.
+    """Derive the physical snapshot count for an auditable final timeline.
 
-    The canonical v1 draft contributes one initial snapshot. Each later
-    version contributes one review proposal and one activation snapshot, so
-    active version N has 2N-1 snapshots. Review/retired states are not writable
-    parents for a new proposal.
+    The canonical v1 draft contributes one initial snapshot. Each completed
+    version contributes a review proposal and an activation snapshot. A
+    current review-state proposal contributes only its review snapshot; a
+    current active version contributes both snapshots. Review states are valid
+    for read-only replay validation, but remain invalid writable parents for a
+    new proposal (that restriction is enforced by the Store write path).
     """
     version = current_taxonomy.get("version")
     status = current_taxonomy.get("status")
@@ -1629,6 +1643,8 @@ def _current_taxonomy_snapshot_count_for_auditor(
         raise ValueError("current taxonomy version is invalid")
     if status == "draft" and version == 1:
         return 1
+    if status == "review" and version >= 2:
+        return (2 * version) - 2
     if status == "active" and version >= 2:
         return (2 * version) - 1
     raise ValueError(
@@ -1869,6 +1885,8 @@ def propose_taxonomy_v3(
                     store,
                     head,
                     expected_paths=referenced_snapshot_paths,
+                    current_taxonomy=replayed_taxonomy,
+                    reserve_next_snapshot=False,
                 )
                 return AppendResult(
                     branch=MEMORY_BRANCH,
