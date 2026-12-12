@@ -109,7 +109,35 @@ def has_literal_task_marker(raw_text: str, markers: Sequence[str]) -> bool:
     html_code_tag: str | None = None
     for line in re.split(r"\r\n|\r|\n", raw_text):
         if html_code_tag is not None:
-            if re.search(fr"</{html_code_tag}\s*>", line, flags=re.IGNORECASE):
+            closing_line = line
+            if html_code_tag in {"pre", "code", "blockquote"}:
+                # These HTML containers can contain real HTML comments. A
+                # closing-tag spelling inside such a comment is not a container
+                # terminator and must not expose later example task markers.
+                visible_parts: list[str] = []
+                cursor = 0
+                in_container_comment = html_comment
+                while cursor < len(line):
+                    if in_container_comment:
+                        comment_end = line.find("-->", cursor)
+                        if comment_end < 0:
+                            break
+                        cursor = comment_end + 3
+                        in_container_comment = False
+                        continue
+                    comment_start = line.find("<!--", cursor)
+                    if comment_start < 0:
+                        visible_parts.append(line[cursor:])
+                        break
+                    visible_parts.append(line[cursor:comment_start])
+                    comment_end = line.find("-->", comment_start + 4)
+                    if comment_end < 0:
+                        in_container_comment = True
+                        break
+                    cursor = comment_end + 3
+                html_comment = in_container_comment
+                closing_line = "".join(visible_parts)
+            if re.search(fr"</{html_code_tag}\s*>", closing_line, flags=re.IGNORECASE):
                 html_code_tag = None
             continue
 
