@@ -195,8 +195,6 @@ class _JsonArrayObjectProjector:
                 raise MemoryReadError("interaction transcript payload has invalid array separators")
 
             if not self._entry_parts:
-                while index < len(text) and text[index] in " \t\r\n":
-                    index += 1
                 if index >= len(text):
                     return
                 first = text[index]
