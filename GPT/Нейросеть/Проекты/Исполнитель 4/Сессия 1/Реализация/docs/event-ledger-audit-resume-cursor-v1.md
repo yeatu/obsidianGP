@@ -523,3 +523,25 @@ This block supersedes the earlier candidate status entries above wherever the sa
 - Real-materials pilot [#49009243975]: **SKIPPED** by the authorization guard. Issue #660 remains **NOT ACCEPTED**: no live Vault/source content or real Issue search was used. #914/gq-030 remains an independent E2 retrieval/fixture-contract diagnostic under the controlling C3 disposition; accepted corpus v1.0.0 remains immutable and candidate v1.0.1 is not accepted.
 
 All implementation and test candidates remain Draft/open or closed-unmerged pending owner acceptance and dependency sequencing. Synthetic evidence is not production acceptance. No production memory writes/migration, live Vault/source reads, taxonomy activation, W1 activation, deployment/permission changes or Gateway work are authorized or performed.
+
+
+
+## Current exact-head scale / performance / concurrency checkpoint — 12 December 2026
+
+This section supersedes earlier pending entries for the same candidates. Each result is bound to the exact SHA listed.
+
+### EventLedger and B+ path
+
+- **#953 persisted B+ selected-child lookup:** HEAD `1d9c89300987d174940d4af6af38d8ccc77c0125`; Foundation **908 passed in 211.12s** (#49008174232), Producer **2 passed** (#49008174135). Persisted node descriptors are checked with primitive SHA/min/max/count values; no sibling NodeRefs are allocated, and each point lookup materializes only the selected child per level. Cold-cache persisted ordered/mapping/membership hit and miss coverage is included.
+- **#965 malformed B+ descriptor negative cases:** HEAD `607b20c191e1066e0f4d44fddcf3b5356521905a`, based on #953. Seven corrupt root forms fail during root-only validation with one exact read and zero NodeRef constructions. Foundation **915 passed in 165.13s** (#49008945847), Producer **2 passed** (#49008945749).
+- **#963 canonical current-parent public Auditor scale:** HEAD `36ea005e8217220d7e2a94c987b82f7bad9fa331`, based on #953. One parameterized run covers 4,097 EventRecords / 65 pages and 65,537 / 1,025 pages at page size 64 with leaf/fanout 32/32. The 65,537 case crosses the 65,536-event / 2,048-leaf boundary. Foundation **909 passed in 534.67s** (#49008744270); Producer **2 passed** (#49008743710). Exact commit pinning, EventRecord identity, sequence/predecessor chain, both mapping roots and terminal zero-orphan EventRecord census remain checked.
+- The 65,537-event test is a synthetic immutable in-memory public-Auditor replay, not Git Tree network GET accounting, process-RSS benchmarking or a one-million-event Auditor result. #891's one-million-reference B+ traversal is separate evidence.
+
+### Current V3 payload and deterministic concurrency stack
+
+- **#908 V3 high-level Interaction/Artifact payload writer:** HEAD `d85764c7b3d6ada79130cc55f14cd189bf716b51`, base #903 `60e3b817e3b518ee7006f12689f15ff66f6116fe`. Four-file candidate delta includes V3 chunked payload writer, shared V2/V3 high-level Interaction serialization bounds, and their tests. The V3 transcript projector frames JSON across UTF-8/escape/depth boundaries and decodes each completed >1 MiB entry once, even when split across at least 256 × 4 KiB chunks. V2 and V3 high-level Interaction methods normalize RecursionError/ValueError to MemoryStoreError before any commit planning. Foundation **906 passed in 148.15s** (#49010803981); Producer **2 passed** (#49010803980). Candidate-only fake-port; no real GitHub write.
+- **#975 canonical combined V2/V3 concurrency child:** HEAD `5317ff6d38c85cdd6e5ff8f9019b9409424b943a`, directly based on #908 `d85764c7...`. The two-file test delta contains 51 V2 and 43 V3 functions: all 49 V2 functions from #971 and all 40 V3 race functions from #974 are retained, plus two V2 and three V3 high-level serialization/streaming regressions. Both writers cover expected-head competitor/retry and predecessor linking, exact same-key replay, conflicting payload, bounded retry exhaustion, chunked winner-only paths, cross-family retry, Reader restoration and public Auditor zero-orphan reconciliation. Foundation **921 passed in 124.06s** (#49011049058); Producer **2 passed** (#49011049096). Deterministic synchronous expected-head injection only, not threaded stress.
+- **#976** is a byte-for-byte identical test-file rerun of #975. Foundation **921 passed in 112.28s** (#49011285256); Producer **2 passed** (#49011285284). #975 is the simpler canonical child directly based on #908; #967/#970 form a redundant intermediate stack with the same final coverage.
+- #977 is not a passing candidate: its Foundation run #49011235563 fails at pytest collection because an `overrides` parametrization decorator is attached to a no-argument V2 chunked race test. Producer #49011235572 passes. #975 is the clean alternative.
+
+All candidate implementation and test branches remain Draft/open and unmerged, pending owner acceptance and dependency sequencing. No production memory writes/migration, Vault/source reads, taxonomy activation, W1, deployment/permission changes or Gateway work are included.
