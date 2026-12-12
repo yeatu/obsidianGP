@@ -4062,6 +4062,76 @@ def test_v3_taxonomy_idempotent_replay_reconciles_review_timeline(monkeypatch) -
     assert observed_timeline_calls == [("draft", True), ("review", False)]
 
 
+def test_v3_taxonomy_preflight_reconciles_review_v2_and_review_vN_identity_sets(monkeypatch) -> None:
+    from sfra_memory.event_ledger_v3_store import _preflight_taxonomy_snapshot_capacity
+
+    port = _candidate_port()
+    store = MemoryStore(port)
+    initial = "memory/v1/taxonomy/core-v1.json"
+    review_v2 = "memory/v1/taxonomy/sfra.core-v2-review-" + ("a" * 64) + ".json"
+    active_v2 = "memory/v1/taxonomy/sfra.core-v2-active-" + ("b" * 64) + ".json"
+    review_v3 = "memory/v1/taxonomy/sfra.core-v3-review-" + ("c" * 64) + ".json"
+
+    review_v2_paths = [initial, review_v2]
+    monkeypatch.setattr(
+        port,
+        "iter_paths",
+        lambda _commit_sha, _prefix: iter(review_v2_paths),
+    )
+    assert _preflight_taxonomy_snapshot_capacity(
+        store,
+        port.head,
+        current_taxonomy={
+            "taxonomy_id": "sfra.core",
+            "version": 2,
+            "status": "review",
+        },
+        reserve_next_snapshot=False,
+    ) == 2
+
+    review_v3_paths = [initial, review_v2, active_v2, review_v3]
+    monkeypatch.setattr(
+        port,
+        "iter_paths",
+        lambda _commit_sha, _prefix: iter(review_v3_paths),
+    )
+    review_v3 = {
+        "taxonomy_id": "sfra.core",
+        "version": 3,
+        "status": "review",
+    }
+    assert _preflight_taxonomy_snapshot_capacity(
+        store,
+        port.head,
+        current_taxonomy=review_v3,
+        reserve_next_snapshot=False,
+    ) == 4
+
+    # A same-count active-v3 substitution is not the final review-v3 state.
+    same_count_substitution = [
+        initial,
+        review_v2,
+        active_v2,
+        "memory/v1/taxonomy/sfra.core-v3-active-" + ("d" * 64) + ".json",
+    ]
+    monkeypatch.setattr(
+        port,
+        "iter_paths",
+        lambda _commit_sha, _prefix: iter(same_count_substitution),
+    )
+    with pytest.raises(
+        MemoryStoreError,
+        match="candidate taxonomy snapshot inventory does not match the exact Auditor timeline",
+    ):
+        _preflight_taxonomy_snapshot_capacity(
+            store,
+            port.head,
+            current_taxonomy=review_v3,
+        )
+
+
+
+
 def test_v3_taxonomy_review_replay_at_auditor_ceiling_does_not_reserve_next_snapshot(
     monkeypatch,
 ) -> None:
