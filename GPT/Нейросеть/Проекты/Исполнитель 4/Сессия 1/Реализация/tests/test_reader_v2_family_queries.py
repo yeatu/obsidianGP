@@ -42,6 +42,39 @@ def test_compact_transcript_projector_rejects_non_json_whitespace(payload: bytes
     with pytest.raises(MemoryReadError):
         projector.feed(payload)
         projector.finish()
+def test_compact_transcript_projector_decodes_large_entry_once_across_4k_chunks(
+    monkeypatch,
+) -> None:
+    entry = {
+        "entry_id": "large-reader-entry",
+        "entry_type": "message",
+        "content": "x" * (1024 * 1024),
+    }
+    payload = canonical_json_bytes([entry])
+    original_raw_decode = reader_module.json.JSONDecoder.raw_decode
+    decoded_lengths: list[int] = []
+
+    def track_large_entry_decodes(decoder, value, idx=0):
+        if isinstance(value, str) and value.startswith('{"entry_id":"large-reader-entry"'):
+            decoded_lengths.append(len(value))
+        return original_raw_decode(decoder, value, idx)
+
+    monkeypatch.setattr(
+        reader_module.json.JSONDecoder,
+        "raw_decode",
+        track_large_entry_decodes,
+    )
+    restored: list[dict] = []
+    projector = reader_module._JsonArrayObjectProjector(restored.append)
+    chunk_size = 4 * 1024
+    for offset in range(0, len(payload), chunk_size):
+        projector.feed(payload[offset : offset + chunk_size])
+    projector.finish()
+
+    assert restored == [entry]
+    assert decoded_lengths == [len(payload) - 2]
+
+
 class ExactCommitFamilyPort:
     """Candidate-v2 synthetic port with exact-commit reads and no tree listing."""
 
