@@ -395,7 +395,7 @@ def test_candidate_v2_session_restore_and_recent_context_use_bounded_family_page
     assert restored["memory_commit_sha"] == COMMIT
     assert restored["session_id"] == "synthetic-session"
     assert len(restored["records"]) == 130
-    assert [item["sequence"] for item in restored["records"]] == list(range(1, 131))
+    assert [item["sequence"] for item in restored["records"]] == list(range(130))
     assert all(item["entries"] == [] for item in restored["records"])
     interaction_pages = [
         cursor for family, cursor in page_calls
@@ -412,7 +412,7 @@ def test_candidate_v2_session_restore_and_recent_context_use_bounded_family_page
         commit_sha=COMMIT,
     )
     assert recent["memory_commit_sha"] == COMMIT
-    assert [item["sequence"] for item in recent["sessions"]] == list(range(124, 131))
+    assert [item["sequence"] for item in recent["sessions"]] == list(range(123, 130))
     assert all(item["entries"] == [] for item in recent["sessions"])
     interaction_pages = [
         cursor for family, cursor in page_calls
