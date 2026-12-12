@@ -2058,16 +2058,25 @@ class MemoryReader:
     ) -> dict[str, Any]:
         """Build a compact context block from recent durable interaction records."""
         head, catalogue = self._snapshot(commit_sha, allow_v2=True)
+        if type(limit) is not int or not 1 <= limit <= _MAX_INTERACTION_RECORDS:
+            raise ValueError("limit must be between 1 and 1000")
         records = self._list_interactions_from_snapshot(
             head,
             catalogue,
             states=states,
-            limit=limit,
-            # Preserve strict v1 validation; v2 context projections do not expose facets.
+            # The shared session loader orders by session ID for restoration.
+            # Recent context needs a global time window across all sessions.
             include_facet_assignments=(
                 catalogue.get("format") != "sfra.memory.catalogue.v2"
             ),
         )
+        records.sort(
+            key=lambda item: (
+                _candidate_created_at(item["record"]),
+                item["object_sha256"],
+            )
+        )
+        records = records[-limit:]
         sessions: list[dict[str, Any]] = []
         decisions: list[dict[str, Any]] = []
         open_questions: list[dict[str, Any]] = []
