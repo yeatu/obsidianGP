@@ -2927,6 +2927,7 @@ def test_v3_taxonomy_proposal_preflights_the_auditor_snapshot_ceiling_including_
         ("active", 2, 3),
         ("review", 500, 998),
         ("active", 500, 999),
+        ("review", 501, 1000),
     ],
 )
 def test_v3_taxonomy_snapshot_count_matches_auditor_timeline(status, version, expected_count) -> None:
@@ -3074,7 +3075,16 @@ def test_v3_taxonomy_preflight_rejects_same_count_version_status_substitution(mo
             current_taxonomy=current_taxonomy,
         )
 
-def test_v3_taxonomy_preflight_bounds_expected_history_before_inventory_scan(monkeypatch) -> None:
+@pytest.mark.parametrize(
+    ("status", "version"),
+    [
+        ("active", 501),  # 1,001 existing snapshots; a new proposal cannot fit.
+        ("review", 502),  # 1,002 snapshots; even read-only replay is over the cap.
+    ],
+)
+def test_v3_taxonomy_preflight_bounds_expected_history_before_inventory_scan(
+    monkeypatch, status, version
+) -> None:
     from sfra_memory.event_ledger_v3_store import _preflight_taxonomy_snapshot_capacity
 
     port = _candidate_port()
@@ -3093,10 +3103,46 @@ def test_v3_taxonomy_preflight_bounds_expected_history_before_inventory_scan(mon
             port.head,
             current_taxonomy={
                 "taxonomy_id": "sfra.core",
-                "version": 501,
-                "status": "active",
+                "version": version,
+                "status": status,
             },
         )
+
+
+def test_v3_taxonomy_preflight_accepts_exact_1000_snapshot_terminal_review_history(
+    monkeypatch,
+) -> None:
+    from sfra_memory.event_ledger_v3_store import _preflight_taxonomy_snapshot_capacity
+
+    port = _candidate_port()
+    store = MemoryStore(port)
+    paths = ["memory/v1/taxonomy/core-v1.json"]
+    for version in range(2, 501):
+        paths.append(
+            f"memory/v1/taxonomy/sfra.core-v{version}-review-{version:064x}.json"
+        )
+        paths.append(
+            f"memory/v1/taxonomy/sfra.core-v{version}-active-{version + 1000:064x}.json"
+        )
+    paths.append(
+        "memory/v1/taxonomy/sfra.core-v501-review-" + ("f" * 64) + ".json"
+    )
+    assert len(paths) == 1000
+
+    monkeypatch.setattr(
+        port,
+        "iter_paths",
+        lambda _commit_sha, _prefix: iter(paths),
+    )
+    assert _preflight_taxonomy_snapshot_capacity(
+        store,
+        port.head,
+        current_taxonomy={
+            "taxonomy_id": "sfra.core",
+            "version": 501,
+            "status": "review",
+        },
+    ) == 1000
 
 
 def test_v3_taxonomy_preflight_reconciles_review_v2_and_review_vN_identity_sets(monkeypatch) -> None:
@@ -3163,6 +3209,42 @@ def test_v3_taxonomy_preflight_reconciles_review_v2_and_review_vN_identity_sets(
             port.head,
             current_taxonomy=review_v3,
         )
+
+
+def test_v3_taxonomy_preflight_accepts_exact_1000_snapshot_terminal_review_history(
+    monkeypatch,
+) -> None:
+    from sfra_memory.event_ledger_v3_store import _preflight_taxonomy_snapshot_capacity
+
+    port = _candidate_port()
+    store = MemoryStore(port)
+    paths = ["memory/v1/taxonomy/core-v1.json"]
+    for version in range(2, 501):
+        paths.append(
+            f"memory/v1/taxonomy/sfra.core-v{version}-review-{version:064x}.json"
+        )
+        paths.append(
+            f"memory/v1/taxonomy/sfra.core-v{version}-active-{version + 1000:064x}.json"
+        )
+    paths.append(
+        "memory/v1/taxonomy/sfra.core-v501-review-" + ("f" * 64) + ".json"
+    )
+    assert len(paths) == 1000
+
+    monkeypatch.setattr(
+        port,
+        "iter_paths",
+        lambda _commit_sha, _prefix: iter(paths),
+    )
+    assert _preflight_taxonomy_snapshot_capacity(
+        store,
+        port.head,
+        current_taxonomy={
+            "taxonomy_id": "sfra.core",
+            "version": 501,
+            "status": "review",
+        },
+    ) == 1000
 
 
 def test_v3_taxonomy_snapshot_preflight_rejects_same_count_event_reference_substitution() -> None:
