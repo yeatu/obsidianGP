@@ -12,6 +12,7 @@ from typing import Any, Mapping, Protocol
 from jsonschema import Draft202012Validator, FormatChecker, SchemaError, ValidationError
 
 from .canonical import canonical_json_bytes, content_digest, logical_record_id
+from .audit_contract import MAX_AUDIT_ITEMS_PER_INVOCATION
 from .catalogue_index import (
     CatalogueIndexError,
     CatalogueIndexPair,
@@ -30,6 +31,7 @@ from .event_ledger import (
     event_ledger_root_path,
     payload_chunk_key,
     prepare_event_ledger_commit,
+    _validated_event_record,
 )
 from .facet_assignment_lineage import (
     FACET_ASSIGNMENT_LINEAGE_HEAD_PATH,
@@ -277,9 +279,19 @@ class MemoryStore:
         head: str,
         event_pair: EventLedgerIndexPair,
     ) -> bool:
-        """Search a pre-sidecar candidate ledger pagewise before first assignment bootstrap."""
+        """Validate a bounded legacy EventLedger prefix and detect any assignment marker."""
+        event_count = event_pair.event_count
+        if type(event_count) is not int or event_count < 0:
+            raise MemoryStoreError("candidate historical EventRecord count is invalid")
+        if event_count > MAX_AUDIT_ITEMS_PER_INVOCATION:
+            raise MemoryStoreError(
+                "candidate lineage bootstrap exceeds the "
+                f"{MAX_AUDIT_ITEMS_PER_INVOCATION:,}-item EventRecord work limit"
+            )
+
         page_size = 128
-        for start in range(0, event_pair.event_count, page_size):
+        previous_event_sha256: str | None = None
+        for start in range(0, event_count, page_size):
             found = False
             for sequence, digest in event_pair.page(start, page_size):
                 raw = self._read_exact_candidate_file(head, event_record_path(digest))
@@ -290,10 +302,36 @@ class MemoryStore:
                     raise MemoryStoreError(
                         f"candidate event history record {sequence} is missing or corrupt"
                     )
-                event = self._json_object(raw, "candidate historical event")
-                if canonical_json_bytes(event) != raw:
-                    raise MemoryStoreError("candidate historical event is not canonical")
-                if event.get("metadata", {}).get("record_kind") == "facet_assignment":
+                try:
+                    event = _validated_event_record(raw)
+                except EventLedgerIndexError as exc:
+                    raise MemoryStoreError(
+                        f"candidate historical event record {sequence} is invalid: {exc}"
+                    ) from None
+                if event["sequence"] != sequence:
+                    raise MemoryStoreError(
+                        f"candidate historical event record {sequence} disagrees with its ordered index position"
+                    )
+                try:
+                    event_pair.verify_event(event["event_id"], digest, sequence)
+                except EventLedgerIndexError as exc:
+                    raise MemoryStoreError(
+                        f"candidate historical event record {sequence} does not match all EventLedger indexes: {exc}"
+                    ) from None
+                if event["previous_event_sha256"] != previous_event_sha256:
+                    raise MemoryStoreError(
+                        f"candidate historical event record {sequence} breaks the previous-event hash chain"
+                    )
+                previous_event_sha256 = digest
+
+                metadata_kind = event["metadata"].get("record_kind")
+                event_type = event["event_type"]
+                target_type = event["target"]["target_type"]
+                if (
+                    metadata_kind == "facet_assignment"
+                    or event_type in {"facet_assignment_proposed", "facet_assignment_reviewed"}
+                    or target_type == "facet_assignment"
+                ):
                     found = True
             self._clear_event_pair_caches(event_pair)
             if found:
