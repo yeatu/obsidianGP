@@ -1423,6 +1423,7 @@ def test_candidate_v2_context_apis_reject_over_limit_interaction_family_before_p
         b'[{"entry_id":}]',
         b'["not an entry object"]',
         bytes((91, 255, 93)),
+        pytest.param(b'[{"value":' + b"9" * 5000 + b'}]', id="integer-conversion-limit"),
     ],
 )
 def test_compact_interaction_projector_rejects_malformed_json_arrays(payload: bytes) -> None:
@@ -1444,6 +1445,25 @@ def test_full_interaction_loader_maps_deep_json_recursion_to_reader_error(monkey
         + (b"}" * depth)
         + b"}]"
     )
+    reader = MemoryReader(_v2_port(count=1))
+    monkeypatch.setattr(
+        reader,
+        "_read_payload_manifest_bytes",
+        lambda *_args, **_kwargs: transcript,
+    )
+
+    with pytest.raises(
+        MemoryReadError,
+        match="interaction transcript payload is not valid UTF-8 JSON",
+    ):
+        reader._load_interaction_entries(
+            COMMIT,
+            {"entries": [], "transcript_payload": {}},
+        )
+
+
+def test_full_interaction_loader_maps_integer_conversion_limit_to_reader_error(monkeypatch) -> None:
+    transcript = b'[{"entry_type":"message","value":' + b"9" * 5000 + b"}]"
     reader = MemoryReader(_v2_port(count=1))
     monkeypatch.setattr(
         reader,
