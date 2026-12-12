@@ -2164,3 +2164,22 @@ def test_facet_query_states_none_means_no_assignment_state_filter() -> None:
         states=None,
     ) == [candidate]
 
+
+def test_public_facet_queries_preserve_none_as_unfiltered_assignment_states() -> None:
+    reader = MemoryReader(_v2_port(count=2))
+
+    knowledge = reader.query_knowledge_records(states=None, limit=1)
+    assert knowledge["assignment_states"] is None
+
+    interactions = reader.query_interactions(states=None, limit=1)
+    assert interactions["assignment_states"] is None
+
+    combined = reader.query_memory_records(
+        required_facets=({"facet_id": "knowledge.topic", "value": "knowledge.topic.one"},),
+        families=("knowledge",),
+        states=None,
+        limit=1,
+    )
+    assert combined["assignment_states"] is None
+    assert combined["family_match_counts"]["knowledge"] == 1
+
