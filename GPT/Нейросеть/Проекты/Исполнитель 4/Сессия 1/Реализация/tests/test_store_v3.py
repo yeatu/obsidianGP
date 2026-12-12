@@ -3726,3 +3726,156 @@ def test_public_auditor_and_candidate_preflight_reject_changed_taxonomy_at_activ
     assert port.read_file(proposed.commit_sha, proposed.object_path) == canonical_json_bytes(
         proposal
     )
+
+
+def test_v3_entity_registry_reader_hydrates_v3_entity_and_relation_assignments() -> None:
+    from sfra_memory.reader import MemoryReader
+
+    port = _candidate_port()
+    taxonomy_sha = _seed_v3_assignment_environment(port)
+    _install_candidate_knowledge_schema(port)
+
+    # The synthetic fixture deliberately makes one controlled facet applicable
+    # to all three tested target families. Only the target identity differs.
+    taxonomy_path = "memory/v1/taxonomy/core-v1.json"
+    taxonomy = json.loads(port.read_file(port.head, taxonomy_path))
+    facet = next(item for item in taxonomy["facets"] if item.get("facet_id") == "artifact.kind")
+    facet["applies_to"] = ["artifact", "entity", "relation"]
+    taxonomy_bytes = canonical_json_bytes(taxonomy)
+    taxonomy_sha = content_digest(taxonomy_bytes)
+    port.snapshots[port.head][taxonomy_path] = taxonomy_bytes
+    catalogue_path = "memory/v1/catalogue/current.json"
+    catalogue = json.loads(port.read_file(port.head, catalogue_path))
+    catalogue["taxonomy"]["sha256"] = taxonomy_sha
+    catalogue["taxonomy"]["status"] = "draft"
+    port.snapshots[port.head][catalogue_path] = canonical_json_bytes(catalogue)
+
+    assignment_schema_path = "memory/v1/schemas/facet-assignment.schema.json"
+    assignment_schema = json.loads(port.read_file(port.head, assignment_schema_path))
+    assignment_schema["properties"]["target"]["properties"]["target_type"] = {
+        "enum": ["artifact", "entity", "relation"]
+    }
+    port.snapshots[port.head][assignment_schema_path] = canonical_json_bytes(assignment_schema)
+
+    store = MemoryStore(port)
+    entity_a = _candidate_entity_record(
+        "sfra",
+        "person",
+        "fixture/person/v3-registry-assignment-a",
+        "Synthetic assignment target A",
+    )
+    entity_b = _candidate_entity_record(
+        "sfra",
+        "person",
+        "fixture/person/v3-registry-assignment-b",
+        "Synthetic assignment target B",
+    )
+
+    def append_knowledge(record, event_id):
+        return store.append_record_v3(
+            record,
+            record_kind="knowledge_record",
+            event_id=event_id,
+            actor_type="system",
+            actor_id="synthetic-v3-registry-assignment-test",
+            created_at=record["created_at"],
+            target_type=record["record_kind"],
+        )
+
+    first = append_knowledge(entity_a, "store-v3-registry-assignment-entity-a")
+    second = append_knowledge(entity_b, "store-v3-registry-assignment-entity-b")
+    relation = _candidate_relation_record(
+        "supports",
+        entity_a["body"]["entity"]["entity_id"],
+        entity_b["body"]["entity"]["entity_id"],
+        {"scope": "synthetic-v3-registry-assignment"},
+    )
+    relation["created_at"] = "2026-12-12T19:00:00Z"
+    relation["record_id"] = logical_record_id(relation, "record_id")
+    appended_relation = append_knowledge(
+        relation,
+        "store-v3-registry-assignment-relation",
+    )
+
+    entity_assignment = _v3_assignment_with_taxonomy(
+        taxonomy_sha,
+        created_at="2026-12-12T19:01:00Z",
+    )
+    entity_assignment["target"].update({
+        "target_type": "entity",
+        "target_id": entity_a["body"]["entity"]["entity_id"],
+        "content_hash": content_digest(canonical_json_bytes(entity_a)),
+    })
+    entity_assignment["assignment_id"] = logical_record_id(
+        entity_assignment,
+        "assignment_id",
+    )
+    appended_entity_assignment = store.append_record_v3(
+        **_v3_assignment_args(
+            entity_assignment,
+            "store-v3-registry-assignment-entity",
+        )
+    )
+
+    relation_assignment = _v3_assignment_with_taxonomy(
+        taxonomy_sha,
+        created_at="2026-12-12T19:02:00Z",
+    )
+    relation_assignment["target"].update({
+        "target_type": "relation",
+        "target_id": relation["body"]["relation"]["relation_id"],
+        "content_hash": content_digest(canonical_json_bytes(relation)),
+    })
+    relation_assignment["assignment_id"] = logical_record_id(
+        relation_assignment,
+        "assignment_id",
+    )
+    appended_relation_assignment = store.append_record_v3(
+        **_v3_assignment_args(
+            relation_assignment,
+            "store-v3-registry-assignment-relation",
+        )
+    )
+
+    reader = MemoryReader(port)
+    registry = reader.list_entity_registry(
+        commit_sha=appended_relation_assignment.commit_sha,
+    )
+    assert registry["memory_commit_sha"] == appended_relation_assignment.commit_sha
+    assert registry["entity_count"] == 2
+    assert registry["relation_count"] == 1
+    selected_entity = next(
+        item
+        for item in registry["entities"]
+        if item["entity_id"] == entity_a["body"]["entity"]["entity_id"]
+    )
+    assert selected_entity["facet_assignments"] == [entity_assignment]
+
+    relation_results = reader.list_entity_relations(
+        entity_a["body"]["entity"]["entity_id"],
+        direction="outgoing",
+        commit_sha=appended_relation_assignment.commit_sha,
+    )
+    assert relation_results["memory_commit_sha"] == appended_relation_assignment.commit_sha
+    assert relation_results["match_count"] == 1
+    selected_relation = relation_results["relations"][0]
+    assert selected_relation["relation_id"] == relation["body"]["relation"]["relation_id"]
+    assert selected_relation["facet_assignments"] == [relation_assignment]
+
+    # The commit before either assignment exposes neither assignment.
+    pre_assignment_registry = reader.list_entity_registry(
+        commit_sha=appended_relation.commit_sha,
+    )
+    assert pre_assignment_registry["memory_commit_sha"] == appended_relation.commit_sha
+    assert all(not item["facet_assignments"] for item in pre_assignment_registry["entities"])
+    pre_assignment_relations = reader.list_entity_relations(
+        entity_a["body"]["entity"]["entity_id"],
+        direction="outgoing",
+        commit_sha=appended_relation.commit_sha,
+    )
+    assert pre_assignment_relations["relations"][0]["facet_assignments"] == []
+    assert appended_entity_assignment.sequence == appended_relation.sequence + 1
+    assert appended_relation_assignment.sequence == appended_entity_assignment.sequence + 1
+    assert first.sequence == 1
+    assert second.sequence == 2
+
