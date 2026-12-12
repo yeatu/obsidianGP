@@ -195,6 +195,17 @@ class GitHubGitDataPort:
     ) -> dict[str, Any]:
         if request_budget is not None and not isinstance(request_budget, GitHubGetRequestBudget):
             raise GitDataError("request budget was not a GitHubGetRequestBudget")
+        if tree_get_budget is not None and request_budget is not None:
+            # A Tree request consumes its parent chain. If the separately
+            # supplied invocation budget is not in that chain, silently
+            # accepting both arguments would leave the API ceiling unused.
+            ancestor = tree_get_budget.parent
+            while ancestor is not None and ancestor is not request_budget:
+                ancestor = ancestor.parent
+            if ancestor is None:
+                raise GitDataError(
+                    "tree and GitHub GET budgets must share the same parent chain"
+                )
         body = None if payload is None else json.dumps(payload, separators=(",", ":")).encode("utf-8")
         attempts = _MAX_GET_ATTEMPTS if method == "GET" else 1
         raw: bytes | None = None
