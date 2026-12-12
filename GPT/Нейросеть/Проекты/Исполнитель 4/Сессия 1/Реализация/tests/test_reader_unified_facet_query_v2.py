@@ -261,11 +261,21 @@ def _artifact_record():
     return record
 
 
-def _mixed_v2_port():
+def _mixed_v2_port(extra_interaction_assignments=0):
     taxonomy = _taxonomy()
     knowledge = _knowledge_record()
     interaction = _interaction_record()
     artifact = _artifact_record()
+    if type(extra_interaction_assignments) is not int or extra_interaction_assignments < 0:
+        raise ValueError("extra interaction assignments must be a non-negative integer")
+    if extra_interaction_assignments:
+        # Keep the query's selected retrieval value unique while adding enough
+        # valid, non-matching assignments to cross the 128-entry root page.
+        taxonomy["facets"][1]["values"].append({
+            "value_id": "interaction.kind.background",
+            "label": "Background",
+        })
+
     assignments = [
         _assignment(
             taxonomy,
@@ -299,10 +309,26 @@ def _mixed_v2_port():
             "artifact.kind.context",
         ),
     ]
+    interactions = [interaction]
+    for index in range(extra_interaction_assignments):
+        background = _interaction_record(
+            marker=f"background-{index}",
+            created_at=f"2026-12-12T00:{(index // 60) % 60:02d}:{index % 60:02d}Z",
+            sequence=index + 2,
+        )
+        interactions.append(background)
+        assignments.append(
+            _assignment(
+                taxonomy,
+                {"target_type": "interaction", "target_id": background["interaction_id"]},
+                "interaction.kind",
+                "interaction.kind.background",
+            )
+        )
     port = CandidateV2Port(
         {
             "knowledge_records": [knowledge],
-            "interaction_records": [interaction],
+            "interaction_records": interactions,
             "computation_artifacts": [artifact],
         },
         assignments,
@@ -343,7 +369,7 @@ def test_candidate_v2_unified_query_reads_all_three_families_through_exact_pages
 
 
 def test_candidate_v2_unified_query_reuses_one_validated_assignment_stream(monkeypatch):
-    port, _taxonomy_value, assignments = _mixed_v2_port()
+    port, _taxonomy_value, assignments = _mixed_v2_port(extra_interaction_assignments=130)
     reader = MemoryReader(port)
     expected_assignment_digests = {
         content_digest(canonical_json_bytes(assignment))
@@ -412,7 +438,14 @@ def test_candidate_v2_unified_query_reuses_one_validated_assignment_stream(monke
         for family, cursor, commit_sha in page_calls
         if family == "facet_assignments"
     ]
-    assert assignment_page_calls == [(None, HEAD)]
+    # 133 unique assignments require two 128-entry pages, but the
+    # unified query must traverse those pages once in total, not once per
+    # selected record family.
+    assert len(assignment_page_calls) == 2
+    assert assignment_page_calls[0] == (None, HEAD)
+    assert assignment_page_calls[1][0] is not None
+    assert all(commit_sha == HEAD for _cursor, commit_sha in assignment_page_calls)
+    assert len(expected_assignment_digests) == 133
     assert len(assignment_loads) == len(expected_assignment_digests)
     assert {digest for _head, digest, _label in assignment_loads} == (
         expected_assignment_digests
