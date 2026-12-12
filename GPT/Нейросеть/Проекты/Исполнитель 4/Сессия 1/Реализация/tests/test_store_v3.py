@@ -2915,3 +2915,73 @@ def test_v3_taxonomy_proposal_rejects_inventory_that_does_not_match_timeline() -
     assert port.head == before_head
     assert port.commits == 0
     assert len(port.snapshots) == 1
+
+
+def test_v3_taxonomy_snapshot_preflight_rejects_same_count_event_reference_substitution() -> None:
+    from sfra_memory.event_ledger_v3_store import (
+        _preflight_taxonomy_snapshot_event_references,
+    )
+
+    port = _candidate_port()
+    initial_taxonomy_sha = _seed_v3_assignment_environment(port)
+    store = MemoryStore(port)
+    proposal_time = "2026-12-12T16:40:00Z"
+    proposal = json.loads(port.snapshots[port.head]["memory/v1/taxonomy/core-v1.json"])
+    proposal.update({
+        "version": 2,
+        "status": "review",
+        "created_at": proposal_time,
+        "parent_taxonomy": {
+            "taxonomy_id": "sfra.core",
+            "version": 1,
+            "sha256": initial_taxonomy_sha,
+        },
+        "description": "Synthetic taxonomy proposal for same-count path substitution.",
+        "review": None,
+    })
+    proposed = store.propose_taxonomy_v3(
+        proposal,
+        event_id="store-v3-taxonomy-same-count-substitution",
+        actor_type="user",
+        actor_id="synthetic-reviewer",
+        created_at=proposal_time,
+    )
+
+    # Replace the exact EventRecord-referenced review snapshot with a different,
+    # well-formed content-addressed snapshot. The physical taxonomy path count
+    # remains unchanged, so count-only preflight cannot detect this corruption.
+    snapshot = port.snapshots[proposed.commit_sha]
+    original_bytes = snapshot.pop(proposed.object_path)
+    replacement = json.loads(original_bytes)
+    replacement["description"] = "Unreferenced same-count replacement."
+    replacement_bytes = canonical_json_bytes(replacement)
+    replacement_digest = content_digest(replacement_bytes).split(":", 1)[1]
+    replacement_path = (
+        "memory/v1/taxonomy/sfra.core-v2-review-"
+        f"{replacement_digest}.json"
+    )
+    snapshot[replacement_path] = replacement_bytes
+    observed_paths = {
+        path
+        for path in snapshot
+        if path.startswith("memory/v1/taxonomy/")
+    }
+    assert len(observed_paths) == 2
+    assert proposed.object_path not in observed_paths
+    assert replacement_path in observed_paths
+
+    catalogue = json.loads(snapshot["memory/v1/catalogue/current.json"])
+    writer = _load_v3_writer(store, proposed.commit_sha, catalogue)
+    commits_before_check = port.commits
+    with pytest.raises(
+        MemoryStoreError,
+        match="EventRecord-referenced taxonomy snapshot is missing",
+    ):
+        _preflight_taxonomy_snapshot_event_references(
+            store,
+            proposed.commit_sha,
+            writer,
+        )
+    assert port.head == proposed.commit_sha
+    assert port.commits == commits_before_check
+    assert len(observed_paths) == 2
