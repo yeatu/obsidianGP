@@ -1520,9 +1520,14 @@ def _preflight_taxonomy_snapshot_capacity(
             raise MemoryStoreError(
                 f"candidate taxonomy history cannot be reconciled by the public Auditor: {exc}"
             ) from None
-        # The proposal itself adds one more review snapshot. Reject at the
-        # existing-history boundary before enumerating the physical prefix.
-        if expected_count >= MAX_TAXONOMY_SNAPSHOTS:
+        taxonomy_status = current_taxonomy.get("status")
+        # A new proposal from a writable draft/active parent adds another
+        # review snapshot. Idempotent replay instead checks the terminal review
+        # state, where 1,000 existing snapshots are still a valid exact history.
+        if expected_count > MAX_TAXONOMY_SNAPSHOTS or (
+            taxonomy_status != "review"
+            and expected_count >= MAX_TAXONOMY_SNAPSHOTS
+        ):
             raise MemoryStoreError(
                 "candidate taxonomy history has reached the 1,000 snapshot Auditor limit"
             )
@@ -1603,9 +1608,9 @@ def _preflight_taxonomy_snapshot_capacity(
             )
         observed_identities.add(identity)
 
-        if snapshot_count >= MAX_TAXONOMY_SNAPSHOTS:
+        if snapshot_count > MAX_TAXONOMY_SNAPSHOTS:
             raise MemoryStoreError(
-                "candidate taxonomy history has reached the 1,000 snapshot Auditor limit"
+                "candidate taxonomy history exceeds the 1,000 snapshot Auditor limit"
             )
 
     if not initial_snapshot_seen:
