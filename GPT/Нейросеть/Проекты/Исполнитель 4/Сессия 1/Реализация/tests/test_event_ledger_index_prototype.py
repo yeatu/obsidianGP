@@ -69,6 +69,20 @@ from sfra_memory.event_ledger import (
 )
 
 
+def assert_tree_api_budget_pair(
+    tree_get_budget: GitTreeRequestBudget,
+    request_budget: GitHubGetRequestBudget | None,
+) -> None:
+    """Network-like fixtures reject a Tree budget whose API ancestor was dropped."""
+    ancestor = tree_get_budget.parent
+    while ancestor is not None and not isinstance(ancestor, GitHubGetRequestBudget):
+        ancestor = ancestor.parent
+    if ancestor is None:
+        assert request_budget is None
+    else:
+        assert request_budget is ancestor
+
+
 def event_sha(number: int) -> str:
     return f"sha256:{number:064x}"
 
@@ -3907,6 +3921,7 @@ def test_streaming_audit_uses_exact_commit_blob_entries_for_chunk_inventory() ->
         def read_file_streaming_with_budget(
             self, commit_sha, path, *, tree_get_budget, request_budget=None
         ):
+            assert_tree_api_budget_pair(tree_get_budget, request_budget)
             self.exact_read_tree_budgets.append(tree_get_budget)
             self.exact_read_calls.append((commit_sha, path, tree_get_budget))
             if request_budget is not None:
@@ -3921,6 +3936,7 @@ def test_streaming_audit_uses_exact_commit_blob_entries_for_chunk_inventory() ->
             self, commit_sha, prefix, *, tree_get_budget=None, request_budget=None
         ):
             self.blob_entry_scans.append((commit_sha, prefix))
+            assert_tree_api_budget_pair(tree_get_budget, request_budget)
             self.blob_entry_tree_budgets.append((prefix, tree_get_budget))
             if request_budget is not None:
                 self.api_walk_budgets.append(request_budget)
@@ -4103,6 +4119,7 @@ def test_v2_payload_replay_and_physical_walk_share_one_namespace_tree_budget(
         def read_file_streaming_with_budget(
             self, commit_sha, path, *, tree_get_budget, request_budget=None
         ):
+            assert_tree_api_budget_pair(tree_get_budget, request_budget)
             self.exact_budget_reads.append((commit_sha, path, tree_get_budget))
             if request_budget is not None:
                 request_budget.consume()
@@ -4113,6 +4130,7 @@ def test_v2_payload_replay_and_physical_walk_share_one_namespace_tree_budget(
         def iter_file_entries(
             self, commit_sha, prefix, *, tree_get_budget, request_budget=None
         ):
+            assert_tree_api_budget_pair(tree_get_budget, request_budget)
             self.walk_parent_budgets.append((prefix, tree_get_budget))
             if request_budget is not None:
                 request_budget.consume()
@@ -4904,6 +4922,7 @@ def test_assignment_reference_inventory_uses_budgeted_blob_entries_without_path_
         tree_get_budget: GitTreeRequestBudget,
         request_budget: GitHubGetRequestBudget | None = None,
     ) -> bytes | None:
+        assert_tree_api_budget_pair(tree_get_budget, request_budget)
         budgeted_read_budgets.append(tree_get_budget)
         if request_budget is not None:
             api_budgets.append(request_budget)
@@ -4926,6 +4945,7 @@ def test_assignment_reference_inventory_uses_budgeted_blob_entries_without_path_
         assert commit_sha == exact_commit
         assert prefix == FACET_ASSIGNMENT_LINEAGE_REF_PATH_PREFIX
         inventory_started = True
+        assert_tree_api_budget_pair(tree_get_budget, request_budget)
         walked_budgets.append(tree_get_budget)
         if request_budget is not None:
             api_budgets.append(request_budget)
@@ -5194,6 +5214,7 @@ def test_network_terminal_path_inventories_share_invocation_tree_budget() -> Non
         request_budget: GitHubGetRequestBudget | None = None,
     ) -> bytes | None:
         assert commit_sha == exact_commit
+        assert_tree_api_budget_pair(tree_get_budget, request_budget)
         read_budgets.append(tree_get_budget)
         if request_budget is not None:
             api_budgets.append(request_budget)
@@ -5210,6 +5231,7 @@ def test_network_terminal_path_inventories_share_invocation_tree_budget() -> Non
         request_budget: GitHubGetRequestBudget | None = None,
     ):
         assert commit_sha == exact_commit
+        assert_tree_api_budget_pair(tree_get_budget, request_budget)
         walk_budgets.append((prefix, tree_get_budget))
         if request_budget is not None:
             api_budgets.append(request_budget)
@@ -6571,6 +6593,7 @@ def test_network_event_ledger_exact_reads_and_all_index_roots_share_invocation_t
         request_budget: GitHubGetRequestBudget | None = None,
     ) -> bytes | None:
         assert commit_sha == exact_commit
+        assert_tree_api_budget_pair(tree_get_budget, request_budget)
         read_budgets.append(tree_get_budget)
         exact_read_paths.append(path)
         if request_budget is not None:
@@ -6594,6 +6617,7 @@ def test_network_event_ledger_exact_reads_and_all_index_roots_share_invocation_t
         request_budget: GitHubGetRequestBudget | None = None,
     ):
         assert commit_sha == exact_commit
+        assert_tree_api_budget_pair(tree_get_budget, request_budget)
         if request_budget is not None:
             api_budgets.append(request_budget)
             request_budget.consume()
