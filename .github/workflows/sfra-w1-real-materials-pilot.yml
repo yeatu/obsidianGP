@@ -13,45 +13,191 @@ on:
       - "GPT/Нейросеть/Проекты/Исполнитель 3/Сессия 1/Реализация/Этап В2.2/**"
       - "GPT/Нейросеть/Проекты/Исполнитель 3/Сессия 1/Реализация/Этап W1/**"
 
+  workflow_dispatch:
+    inputs:
+      source_sha:
+        description: "Exact 40-character commit SHA of yeatu/obsidianGP containing the ГП/ source snapshot"
+        required: true
+        type: string
+      confirm_read_only:
+        description: "Confirm this run only reads ГП/ and performs no remote Issue/comment writes"
+        required: true
+        type: boolean
+
 permissions: {}
 
 jobs:
   real-materials-pilot:
-    # One-shot owner authorization was granted only for PR #505. Keep this
-    # explicit allowlist so ordinary E1/E2/B1/W1 PRs cannot re-read the Vault.
+    # PR #505 retains its historical one-shot path. A manual run is only
+    # permitted from main after an explicit read-only confirmation.
     if: >-
-      github.event.pull_request.number == 505 &&
       github.repository == 'yeatu/obsidianGP' &&
-      github.event.pull_request.base.ref == 'main' &&
-      github.event.pull_request.head.repo.full_name == 'yeatu/obsidianGP'
+      (
+        (
+          github.event_name == 'pull_request' &&
+          github.event.pull_request.number == 505 &&
+          github.event.pull_request.base.ref == 'main' &&
+          github.event.pull_request.head.repo.full_name == 'yeatu/obsidianGP'
+        ) ||
+        (
+          github.event_name == 'workflow_dispatch' &&
+          github.ref == 'refs/heads/main' &&
+          inputs.confirm_read_only == true
+        )
+      )
     runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions:
       contents: read
     steps:
-      - name: Check out the pilot harness
+      - name: Validate exact manual-dispatch inputs
+        if: github.event_name == 'workflow_dispatch'
+        shell: bash
+        env:
+          SOURCE_SHA: ${{ inputs.source_sha }}
+          CODE_SHA: ${{ github.sha }}
+          DISPATCH_REF: ${{ github.ref }}
+          REPOSITORY: ${{ github.repository }}
+          CONFIRM_READ_ONLY: ${{ inputs.confirm_read_only }}
+        run: |
+          set -euo pipefail
+          test "$REPOSITORY" = "yeatu/obsidianGP"
+          test "$DISPATCH_REF" = "refs/heads/main"
+          test "$CONFIRM_READ_ONLY" = "true"
+          python - <<'PY'
+          import os
+          import re
+
+          for label in ("SOURCE_SHA", "CODE_SHA"):
+              value = os.environ.get(label, "")
+              if re.fullmatch(r"[0-9a-f]{40}", value) is None:
+                  raise SystemExit(label + " must be a full lowercase 40-character commit SHA")
+          print("READ_ONLY_DISPATCH_INPUTS=VALID")
+          PY
+
+      - name: Check out only the pilot harness and accepted SFRA runtime paths
         uses: actions/checkout@v4
         with:
-          ref: ${{ github.event.pull_request.head.sha }}
+          ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
+          # The code and source live in the same repository. Never let the
+          # harness checkout fetch the full tree (which includes ГП/).
+          sparse-checkout: |
+            .github/workflows
+            SFRA_TEST/real-materials-pilot
+            GPT/Нейросеть/Проекты/Исполнитель 1/Сессия 1/Реализация
+            GPT/Нейросеть/Проекты/Исполнитель 2/Сессия 1/Реализация/source
+            GPT/Нейросеть/Проекты/Исполнитель 3/Сессия 1/Реализация/Этап Б1
+            GPT/Нейросеть/Проекты/Исполнитель 3/Сессия 1/Реализация/Этап В1
+            GPT/Нейросеть/Проекты/Исполнитель 3/Сессия 1/Реализация/Этап В2.2
+            GPT/Нейросеть/Проекты/Исполнитель 3/Сессия 1/Реализация/Этап W1
+          sparse-checkout-cone-mode: true
 
-      - name: Check out canonical source at the exact PR base SHA
+      - name: Verify the pinned code checkout before manual source checkout
+        if: github.event_name == 'workflow_dispatch'
+        shell: bash
+        env:
+          CODE_SHA: ${{ github.sha }}
+          REPOSITORY: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          test "$REPOSITORY" = "yeatu/obsidianGP"
+          test "$(git rev-parse HEAD)" = "$CODE_SHA"
+          code_origin="$(git remote get-url origin)"
+          test "$code_origin" = "https://github.com/yeatu/obsidianGP" -o "$code_origin" = "https://github.com/yeatu/obsidianGP.git"
+          test ! -e "ГП"
+          test ! -e "sfra-state"
+          code_sparse_paths="$(git sparse-checkout list)"
+          grep -Fxq "GPT/Нейросеть/Проекты/Исполнитель 2/Сессия 1/Реализация/source" <<< "$code_sparse_paths"
+          echo "PINNED_CODE_CHECKOUT=VERIFIED"
+
+      - name: Set up Python before manual source checkout
+        if: github.event_name == 'workflow_dispatch'
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install accepted SFRA runtime packages before manual source checkout
+        if: github.event_name == 'workflow_dispatch'
+        shell: bash
+        run: |
+          set -euo pipefail
+          E1_DIR="GPT/Нейросеть/Проекты/Исполнитель 1/Сессия 1/Реализация"
+          B1_DIR="GPT/Нейросеть/Проекты/Исполнитель 3/Сессия 1/Реализация/Этап Б1"
+          E3_DIR="GPT/Нейросеть/Проекты/Исполнитель 3/Сессия 1/Реализация/Этап В1"
+          E2_DIR="GPT/Нейросеть/Проекты/Исполнитель 2/Сессия 1/Реализация/source"
+          V2_2_DIR="GPT/Нейросеть/Проекты/Исполнитель 3/Сессия 1/Реализация/Этап В2.2"
+          W1_DIR="GPT/Нейросеть/Проекты/Исполнитель 3/Сессия 1/Реализация/Этап W1"
+          python -m pip install --upgrade pip
+          python -m pip install -e "$E1_DIR"
+          python -m pip install -r "$E1_DIR/requirements-dev.txt"
+          python -m pip install -e "$B1_DIR"
+          python -m pip install -e "$E3_DIR[test]"
+          python -m pip install -e "$E2_DIR[dev]"
+          python -m pip install -e "$V2_2_DIR[test]"
+          python -m pip install -e "$W1_DIR[test]"
+
+      - name: Verify the accepted gq-030 E2 fix before reading real materials
+        if: github.event_name == 'workflow_dispatch'
+        shell: bash
+        run: |
+          set -euo pipefail
+          E2_TESTS="GPT/Нейросеть/Проекты/Исполнитель 2/Сессия 1/Реализация/source/tests/test_search_index.py"
+          python -m pytest -q "$E2_TESTS" -k "partial_fallback_keeps_unique_full_name_anchor_in_32_document_index or partial_fallback_rejects_exact_name_above_rare_anchor_threshold or partial_fallback_does_not_promote_unique_title_case_word_without_full_name or unique_name_anchor_suppresses_unrelated_exact_group_candidates or unique_name_anchor_prefers_focused_identity_section_over_document_root"
+
+      - name: Check out canonical source at the exact source SHA
         uses: actions/checkout@v4
         with:
           repository: yeatu/obsidianGP
-          ref: ${{ github.event.pull_request.base.sha }}
+          ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || inputs.source_sha }}
           path: source-checkout
           persist-credentials: false
           sparse-checkout: |
             ГП/
           sparse-checkout-cone-mode: true
 
-      - name: Set up Python
+      - name: Verify pinned code and source checkouts
+        shell: bash
+        env:
+          SFRA_SOURCE_SHA: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || inputs.source_sha }}
+          SFRA_CODE_SHA: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$SFRA_CODE_SHA"
+          code_origin="$(git remote get-url origin)"
+          test "$code_origin" = "https://github.com/yeatu/obsidianGP" -o "$code_origin" = "https://github.com/yeatu/obsidianGP.git"
+          test ! -e "ГП"
+          test ! -e "sfra-state"
+          code_sparse_paths="$(git sparse-checkout list)"
+          for expected in \
+            ".github/workflows" \
+            "SFRA_TEST/real-materials-pilot" \
+            "GPT/Нейросеть/Проекты/Исполнитель 1/Сессия 1/Реализация" \
+            "GPT/Нейросеть/Проекты/Исполнитель 2/Сессия 1/Реализация/source" \
+            "GPT/Нейросеть/Проекты/Исполнитель 3/Сессия 1/Реализация/Этап Б1" \
+            "GPT/Нейросеть/Проекты/Исполнитель 3/Сессия 1/Реализация/Этап В1" \
+            "GPT/Нейросеть/Проекты/Исполнитель 3/Сессия 1/Реализация/Этап В2.2" \
+            "GPT/Нейросеть/Проекты/Исполнитель 3/Сессия 1/Реализация/Этап W1"; do
+            grep -Fxq "$expected" <<< "$code_sparse_paths"
+          done
+          test "$(git -C source-checkout rev-parse HEAD)" = "$SFRA_SOURCE_SHA"
+          source_origin="$(git -C source-checkout remote get-url origin)"
+          test "$source_origin" = "https://github.com/yeatu/obsidianGP" -o "$source_origin" = "https://github.com/yeatu/obsidianGP.git"
+          test -d "source-checkout/ГП"
+          test ! -L "source-checkout/ГП"
+          test ! -e "source-checkout/sfra-state"
+          git -C source-checkout sparse-checkout list | grep -Fxq "ГП"
+          test -z "$(git -C source-checkout status --porcelain --untracked-files=all)"
+          echo "PINNED_READ_ONLY_CHECKOUTS=PASSED"
+
+      - name: Set up Python for the historical PR pilot
+        if: github.event_name == 'pull_request'
         uses: actions/setup-python@v5
         with:
           python-version: "3.11"
 
-      - name: Install accepted SFRA runtime packages
+      - name: Install accepted SFRA runtime packages for the historical PR pilot
+        if: github.event_name == 'pull_request'
         shell: bash
         run: |
           set -euo pipefail
@@ -99,11 +245,45 @@ jobs:
 
       - name: Run real-materials pilot
         env:
-          SFRA_SOURCE_SHA: ${{ github.event.pull_request.base.sha }}
-          SFRA_CODE_SHA: ${{ github.event.pull_request.head.sha }}
+          SFRA_SOURCE_SHA: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || inputs.source_sha }}
+          SFRA_CODE_SHA: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
           SFRA_RUN_ID: ${{ github.run_id }}
         run: |
           set -euo pipefail
           python "SFRA_TEST/real-materials-pilot/run.py" \
             --source-git-root "source-checkout" \
             --source-root "source-checkout/ГП"
+  harness-tests:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - name: Check out only the pilot harness and workflow contract
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+          sparse-checkout: |
+            .github
+            SFRA_TEST/real-materials-pilot
+          sparse-checkout-cone-mode: true
+      - name: Verify the harness checkout excludes real materials
+        shell: bash
+        run: |
+          set -euo pipefail
+          test ! -e "ГП"
+          test ! -e "sfra-state"
+          sparse_paths="$(git sparse-checkout list)"
+          grep -Fxq ".github" <<< "$sparse_paths"
+          grep -Fxq "SFRA_TEST/real-materials-pilot" <<< "$sparse_paths"
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install pytest
+        run: python -m pip install pytest
+      - name: Test pilot input and in-memory projector guards
+        run: python -m pytest "SFRA_TEST/real-materials-pilot/test_run.py" -q
+
