@@ -1195,6 +1195,10 @@ def _preflight_taxonomy_snapshot_capacity(
                 "candidate taxonomy inventory returned a path outside its exact prefix"
             )
         snapshot_count += 1
+        if snapshot_count >= MAX_TAXONOMY_SNAPSHOTS:
+            raise MemoryStoreError(
+                "candidate taxonomy history has reached the 1,000 snapshot Auditor limit"
+            )
         if path == TAXONOMY_INITIAL_PATH:
             initial_snapshot_seen = True
         else:
@@ -1215,10 +1219,6 @@ def _preflight_taxonomy_snapshot_capacity(
                     "candidate taxonomy snapshot inventory does not match the exact Auditor timeline"
                 )
             observed_version_status.add(key)
-        if snapshot_count >= MAX_TAXONOMY_SNAPSHOTS:
-            raise MemoryStoreError(
-                "candidate taxonomy history has reached the 1,000 snapshot Auditor limit"
-            )
 
     if not initial_snapshot_seen:
         raise MemoryStoreError(
