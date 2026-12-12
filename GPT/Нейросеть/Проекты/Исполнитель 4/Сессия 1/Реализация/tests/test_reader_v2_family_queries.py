@@ -424,6 +424,16 @@ def test_candidate_v2_session_restore_and_recent_context_use_bounded_family_page
     assert {commit_sha for commit_sha, _path in port.calls} == {COMMIT}
     assert not hasattr(port, "list_paths")
 
+    # The new high-level context APIs are page-backed; the legacy raw list API
+    # must remain V1-only and fail closed for a candidate-v2 snapshot.
+    from sfra_memory.reader import MemoryReadError
+
+    with pytest.raises(
+        MemoryReadError,
+        match="legacy full-list reads are disabled",
+    ):
+        reader.list_interactions(commit_sha=COMMIT)
+
 
 def test_candidate_v2_family_queries_page_all_search_families_on_one_exact_commit():
     port = _v2_port()
