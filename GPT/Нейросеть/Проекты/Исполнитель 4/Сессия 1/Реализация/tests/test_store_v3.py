@@ -172,6 +172,28 @@ def test_v3_streaming_canonical_encoder_matches_canonical_json_bytes():
     assert b"".join(store_module._iter_canonical_json_bytes(value)) == expected
 
 
+def test_v3_streaming_encoder_enforces_ceiling_after_json_escape_expansion():
+    from sfra_memory import store as store_module
+
+    maximum_bytes = 5000
+    # The raw code-point lower bound fits, but JSON newline escaping expands
+    # each input character to two output bytes and crosses the aggregate cap.
+    transcript = ["\n" * 3000]
+    emitted_bytes = 0
+
+    with pytest.raises(
+        MemoryStoreError,
+        match="interaction transcript exceeds the configured total size limit",
+    ):
+        for fragment in store_module._iter_canonical_json_bytes(
+            transcript,
+            maximum_bytes=maximum_bytes,
+        ):
+            emitted_bytes += len(fragment)
+
+    assert 0 < emitted_bytes <= maximum_bytes
+
+
 def test_v3_high_level_interaction_rejects_single_oversized_string_before_nfc_scan(monkeypatch):
     from sfra_memory import store as store_module
 
