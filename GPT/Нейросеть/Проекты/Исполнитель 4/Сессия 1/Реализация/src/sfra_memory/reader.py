@@ -894,6 +894,7 @@ class MemoryReader:
         catalogue: Mapping[str, Any],
         *,
         limit: int | None = None,
+        include_facet_assignments: bool = True,
         candidate_v2_assignment_items: Sequence[tuple[str, dict[str, Any]]] | None = None,
         taxonomy: Mapping[str, Any] | None = None,
     ) -> list[dict[str, Any]]:
@@ -1627,7 +1628,14 @@ class MemoryReader:
             records.append(item)
             records_by_id[interaction_id] = item
 
-        if candidate_v2_assignment_items is not None:
+        if not include_facet_assignments:
+            if candidate_v2_assignment_items is not None:
+                raise MemoryReadError(
+                    "candidate-v2 assignment context cannot be supplied when facets are excluded"
+                )
+            assignment_digests = []
+            candidate_v2_assignments = {}
+        elif candidate_v2_assignment_items is not None:
             if not candidate_v2:
                 raise MemoryReadError("candidate-v2 assignment context was supplied for a v1 snapshot")
             assignment_digests = [digest for digest, _assignment in candidate_v2_assignment_items]
@@ -1841,6 +1849,7 @@ class MemoryReader:
             head,
             catalogue,
             session_id=session_id,
+            include_facet_assignments=False,
         )
         if not found:
             raise MemoryReadError("requested session does not exist in durable memory")
@@ -1897,6 +1906,7 @@ class MemoryReader:
             catalogue,
             states=states,
             limit=limit,
+            include_facet_assignments=False,
         )
         sessions: list[dict[str, Any]] = []
         decisions: list[dict[str, Any]] = []
