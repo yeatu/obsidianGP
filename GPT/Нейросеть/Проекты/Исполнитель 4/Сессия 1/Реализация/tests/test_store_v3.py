@@ -2457,6 +2457,90 @@ def test_v3_knowledge_idempotent_replay_rejects_corrupt_current_entity_registry(
     assert appended.sequence == 3
 
 
+def test_v3_entity_idempotent_replay_rejects_corrupt_unrelated_registry_member() -> None:
+    port = _candidate_port()
+    _install_candidate_knowledge_schema(port)
+    store = MemoryStore(port)
+
+    entity_a = _candidate_entity_record(
+        "sfra",
+        "person",
+        "fixture/person/v3-idempotent-registry-entity-a",
+        "Synthetic replayed Entity",
+    )
+    entity_b = _candidate_entity_record(
+        "sfra",
+        "person",
+        "fixture/person/v3-idempotent-registry-entity-b",
+        "Synthetic unrelated Registry member",
+    )
+
+    def append_entity(record, event_id):
+        return store.append_record_v3(
+            record,
+            record_kind="knowledge_record",
+            event_id=event_id,
+            actor_type="system",
+            actor_id="synthetic-idempotent-entity-registry-test",
+            created_at=record["created_at"],
+            target_type="entity",
+        )
+
+    event_id = "v3-idempotent-registry-entity-replay"
+    replayed_entity = append_entity(entity_a, event_id)
+    unrelated_entity = append_entity(
+        entity_b,
+        "v3-idempotent-registry-unrelated-entity",
+    )
+
+    original_replayed_bytes = port.read_file(
+        unrelated_entity.commit_sha,
+        replayed_entity.object_path,
+    )
+    original_unrelated_bytes = port.read_file(
+        unrelated_entity.commit_sha,
+        unrelated_entity.object_path,
+    )
+    assert original_replayed_bytes == canonical_json_bytes(entity_a)
+    assert original_unrelated_bytes == canonical_json_bytes(entity_b)
+
+    # Corrupt a different Registry member in a new immutable descendant.
+    # The replayed Entity's own EventRecord/object remain valid, so only the
+    # current whole-registry validation can reject this idempotent replay.
+    corrupted_unrelated_bytes = canonical_json_bytes({
+        "format": "sfra.knowledge-record.v1",
+        "record_kind": "entity",
+        "record_id": unrelated_entity.logical_id,
+        "body": {"entity": {
+            "entity_id": entity_b["body"]["entity"]["entity_id"],
+        }},
+    })
+    corrupted_commit = port.commit_files(
+        {unrelated_entity.object_path: corrupted_unrelated_bytes},
+        expected_head=unrelated_entity.commit_sha,
+        message="synthetic descendant with corrupt unrelated Entity Registry member",
+        branch=BRANCH,
+    )
+    assert corrupted_commit != unrelated_entity.commit_sha
+    assert port.read_file(corrupted_commit, replayed_entity.object_path) == original_replayed_bytes
+    assert port.read_file(corrupted_commit, unrelated_entity.object_path) == corrupted_unrelated_bytes
+    assert port.read_file(unrelated_entity.commit_sha, unrelated_entity.object_path) == original_unrelated_bytes
+
+    before_commits = port.commits
+    before_snapshots = len(port.snapshots)
+    with pytest.raises(
+        MemorySchemaError,
+        match="candidate knowledge catalogue references a missing or corrupt object",
+    ):
+        append_entity(entity_a, event_id)
+
+    assert port.head == corrupted_commit
+    assert port.commits == before_commits
+    assert len(port.snapshots) == before_snapshots
+    assert replayed_entity.sequence == 1
+    assert unrelated_entity.sequence == 2
+
+
 def test_v3_entity_revision_fast_forward_race_rejects_stale_competing_successor() -> None:
     from sfra_memory.event_ledger import audit_event_ledger_stream
     from sfra_memory.reader import MemoryReader
