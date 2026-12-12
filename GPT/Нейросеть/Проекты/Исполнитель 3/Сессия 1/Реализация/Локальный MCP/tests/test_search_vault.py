@@ -316,8 +316,12 @@ def test_build_search_vault_handler_exposes_the_contract_signature():
     assert published["properties"]["query"]["minLength"] == 1
     assert published["properties"]["task"]["anyOf"][0]["minLength"] == 1
     assert published["properties"]["budget_tokens"]["minimum"] == 1
-    assert published["properties"]["excluded_paths"]["items"]["minLength"] == 1
-    assert published["properties"]["literal_line_markers"]["items"]["minLength"] == 1
+    for field in ("excluded_paths", "literal_line_markers"):
+        array_schema = next(
+            item for item in published["properties"][field]["anyOf"]
+            if item.get("type") == "array"
+        )
+        assert array_schema["items"]["minLength"] == 1
     known = published["$defs"]["KnownVersionInput"]
     assert known["additionalProperties"] is False
     assert known["properties"]["node_id"]["minLength"] == 1
