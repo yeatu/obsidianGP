@@ -757,7 +757,7 @@ def test_v3_store_streams_valid_utf8_codepoint_across_payload_chunk_boundary() -
     )
 
     assert restored == entries
-    assert restored[0]["content"] == "prefix-Ж-suffix"
+    assert restored[0]["content"] == "prefix-😀-suffix"
     assert port.head == appended.commit_sha
 
 
