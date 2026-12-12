@@ -896,6 +896,43 @@ def append_record_v3(
                     raise MemoryStoreError("idempotent v3 event is missing its catalogue membership entry")
             except CatalogueIndexError as exc:
                 raise MemoryStoreError(f"idempotent v3 catalogue index verification failed: {exc}") from exc
+            if (
+                record_kind == "knowledge_record"
+                and supplied.get("record_kind") in {"entity", "relation"}
+            ):
+                # An exact event/object replay is not sufficient when the
+                # current descendant's Entity Registry is damaged. Reconcile
+                # the typed stable target against this exact current catalogue
+                # before reporting the replay as successful.
+                knowledge_record_kind = supplied["record_kind"]
+                knowledge_body = supplied.get("body")
+                typed_record = (
+                    knowledge_body.get(knowledge_record_kind)
+                    if isinstance(knowledge_body, Mapping)
+                    else None
+                )
+                target_id_field = f"{knowledge_record_kind}_id"
+                target_id = (
+                    typed_record.get(target_id_field)
+                    if isinstance(typed_record, Mapping)
+                    else None
+                )
+                if not isinstance(target_id, str) or not target_id:
+                    raise MemoryStoreError(
+                        "idempotent knowledge record typed target identity is missing"
+                    )
+                store._validate_candidate_entity_registry_append(
+                    head,
+                    index_pair,
+                    old_pointer["count"],
+                    None,
+                    lambda exact_head, path: _read_exact(store, exact_head, path),
+                    expected_target={
+                        "target_type": knowledge_record_kind,
+                        "target_id": target_id,
+                    },
+                )
+
             return AppendResult(
                 branch=MEMORY_BRANCH,
                 commit_sha=head,
