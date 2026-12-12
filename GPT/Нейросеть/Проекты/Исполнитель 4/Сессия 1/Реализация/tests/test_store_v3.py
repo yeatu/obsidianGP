@@ -2641,6 +2641,37 @@ def test_v3_store_proposes_taxonomy_atomically_and_audits_without_activation(mon
     # validates the exact final v2 review state from the Auditor timeline.
     assert capacity_timeline_statuses == ["draft", "review"]
 
+    # Review snapshots are valid read-only replay endpoints, never writable
+    # parents for another proposal before an explicit activation transition.
+    next_proposal = dict(proposal)
+    next_proposal.update({
+        "version": 3,
+        "created_at": "2026-12-12T16:05:00Z",
+        "parent_taxonomy": {
+            "taxonomy_id": "sfra.core",
+            "version": 2,
+            "sha256": proposed.object_sha256,
+        },
+        "description": "A proposal may not extend a review-state parent.",
+    })
+    before_head = port.head
+    before_commits = port.commits
+    before_snapshots = len(port.snapshots)
+    with pytest.raises(
+        MemoryStoreError,
+        match="taxonomy proposal must extend the exact current taxonomy snapshot by one version",
+    ):
+        store.propose_taxonomy_v3(
+            next_proposal,
+            event_id="store-v3-taxonomy-review-parent-must-not-be-writable",
+            actor_type="user",
+            actor_id="synthetic-reviewer",
+            created_at=next_proposal["created_at"],
+        )
+    assert port.head == before_head
+    assert port.commits == before_commits
+    assert len(port.snapshots) == before_snapshots
+
     interaction = store.append_record_v3(
         **_append_args(
             "store-v3-interaction-after-taxonomy-proposal",
@@ -3112,8 +3143,11 @@ def test_v3_taxonomy_preflight_reconciles_review_v2_and_review_vN_identity_sets(
     ) == 4
 
     # A same-count active-v3 substitution is not the final review-v3 state.
-    same_count_substitution = [initial, review_v2, active_v2, 
-        "memory/v1/taxonomy/sfra.core-v3-active-" + ("d" * 64) + ".json"
+    same_count_substitution = [
+        initial,
+        review_v2,
+        active_v2,
+        "memory/v1/taxonomy/sfra.core-v3-active-" + ("d" * 64) + ".json",
     ]
     monkeypatch.setattr(
         port,
