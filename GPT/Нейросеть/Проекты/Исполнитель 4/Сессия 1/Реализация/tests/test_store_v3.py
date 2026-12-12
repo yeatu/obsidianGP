@@ -1339,6 +1339,9 @@ def test_v3_writer_fast_forward_retry_preserves_both_chunked_payload_maps() -> N
                     ).decode("utf-8")
                 )
                 self.winning_payload_paths = set(winning_chunks)
+                self.winning_manifest_part_count = len(
+                    winning_record["transcript_payload"]["parts"]
+                )
             return super().commit_files(
                 updates,
                 expected_head=expected_head,
@@ -1411,7 +1414,13 @@ def test_v3_writer_fast_forward_retry_preserves_both_chunked_payload_maps() -> N
     assert audited.event_record_file_count == 2
     assert audited.orphan_event_record_count == 0
     expected_payload_paths = set(losing_chunks) | port.winning_payload_paths
-    assert audited.payload_chunks_verified == len(expected_payload_paths)
+    # Manifest occurrences are counted per record (four here), while the
+    # physical inventory and location map deduplicate the shared second chunk.
+    expected_manifest_part_count = (
+        len(losing_record["transcript_payload"]["parts"])
+        + port.winning_manifest_part_count
+    )
+    assert audited.payload_chunks_verified == expected_manifest_part_count
     assert audited.payload_chunk_file_count == len(expected_payload_paths)
     assert audited.orphan_payload_chunk_file_count == 0
     assert audited.audit_report is not None
