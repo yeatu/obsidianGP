@@ -49,6 +49,7 @@ from .github_gitdata import (
     MAX_BLOB_BYTES,
     MAX_PENDING_TREE_NODES,
     MEMORY_ROOT,
+    GitHubGetRequestBudget,
     GitHubGitDataPort,
     GitTreeRequestBudget,
 )
@@ -61,6 +62,7 @@ CATALOGUE_NODE_PREFIXES = tuple(dict.fromkeys((
 EVENT_NODE_PREFIXES = (EVENT_LEDGER_NODE_PATH_PREFIX,)
 LINEAGE_NODE_PREFIXES = (FACET_ASSIGNMENT_LINEAGE_NODE_PATH_PREFIX,)
 MAX_HISTORICAL_INDEX_AUDIT_TREE_GETS = 4_096
+MAX_HISTORICAL_INDEX_AUDIT_API_GETS = 4_096
 CATALOGUE_ROOT_PREFIXES = tuple(
     (
         f"{MEMORY_ROOT}catalogue/index-roots/{family}/sha256/",
@@ -95,6 +97,7 @@ class HistoricalIndexAuditResult:
     node_total_bytes: int
     namespace_node_counts: tuple[tuple[str, int], ...]
     tree_get_attempts: int
+    api_get_attempts: int
 
 
 def _strict_json_object(raw: bytes, label: str) -> dict[str, Any]:
@@ -156,6 +159,7 @@ def _iter_exact_files(
     *,
     label: str,
     tree_get_budget: GitTreeRequestBudget,
+    request_budget: GitHubGetRequestBudget,
     network_backed: bool,
 ) -> Iterator[tuple[str, bytes]]:
     entry_iterator = getattr(port, "iter_file_entries", None)
@@ -169,11 +173,20 @@ def _iter_exact_files(
 
     if has_iterator:
         try:
-            for entry in entry_iterator(
-                commit_sha,
-                prefix,
-                tree_get_budget=tree_get_budget,
-            ):
+            if network_backed:
+                entries = entry_iterator(
+                    commit_sha,
+                    prefix,
+                    tree_get_budget=tree_get_budget,
+                    request_budget=request_budget,
+                )
+            else:
+                entries = entry_iterator(
+                    commit_sha,
+                    prefix,
+                    tree_get_budget=tree_get_budget,
+                )
+            for entry in entries:
                 path = getattr(entry, "path", None)
                 entry_commit = getattr(entry, "commit_sha", None)
                 blob_sha = getattr(entry, "blob_sha", None)
@@ -196,7 +209,10 @@ def _iter_exact_files(
                     raise HistoricalIndexAuditError(
                         f"{label} iterator returned an invalid or differently pinned entry"
                     )
-                raw = blob_reader(entry)
+                raw = (
+                    blob_reader(entry, request_budget=request_budget)
+                    if network_backed else blob_reader(entry)
+                )
                 if (
                     not isinstance(raw, bytes)
                     or not raw
@@ -227,11 +243,19 @@ def _iter_exact_files(
         )
     budgeted_reader = getattr(port, "read_file_streaming_with_budget", None)
     if callable(budgeted_reader):
-        reader = lambda commit, path: budgeted_reader(
-            commit,
-            path,
-            tree_get_budget=tree_get_budget,
-        )
+        if network_backed:
+            reader = lambda commit, path: budgeted_reader(
+                commit,
+                path,
+                tree_get_budget=tree_get_budget,
+                request_budget=request_budget,
+            )
+        else:
+            reader = lambda commit, path: budgeted_reader(
+                commit,
+                path,
+                tree_get_budget=tree_get_budget,
+            )
     else:
         reader = getattr(port, "read_file_streaming", None)
         if not callable(reader):
@@ -526,11 +550,19 @@ def _read_exact(
     path: str,
     *,
     tree_get_budget: GitTreeRequestBudget,
+    request_budget: GitHubGetRequestBudget,
     network_backed: bool,
 ) -> bytes | None:
     budgeted_reader = getattr(port, "read_file_streaming_with_budget", None)
     try:
         if callable(budgeted_reader):
+            if network_backed:
+                return budgeted_reader(
+                    commit_sha,
+                    path,
+                    tree_get_budget=tree_get_budget,
+                    request_budget=request_budget,
+                )
             return budgeted_reader(
                 commit_sha,
                 path,
@@ -561,6 +593,7 @@ def _verify_current_root_anchors(
     connection: sqlite3.Connection,
     *,
     tree_get_budget: GitTreeRequestBudget,
+    request_budget: GitHubGetRequestBudget,
     network_backed: bool,
 ) -> None:
     catalogue_raw = _read_exact(
@@ -568,6 +601,7 @@ def _verify_current_root_anchors(
         commit_sha,
         CATALOGUE_V2_PATH,
         tree_get_budget=tree_get_budget,
+        request_budget=request_budget,
         network_backed=network_backed,
     )
     if catalogue_raw is not None:
@@ -622,6 +656,7 @@ def _verify_current_root_anchors(
         commit_sha,
         EVENT_LEDGER_HEAD_PATH,
         tree_get_budget=tree_get_budget,
+        request_budget=request_budget,
         network_backed=network_backed,
     )
     if event_head_raw is None:
@@ -664,6 +699,7 @@ def _verify_current_root_anchors(
         commit_sha,
         FACET_ASSIGNMENT_LINEAGE_HEAD_PATH,
         tree_get_budget=tree_get_budget,
+        request_budget=request_budget,
         network_backed=network_backed,
     )
     if lineage_head_raw is not None:
@@ -713,6 +749,7 @@ def audit_historical_index_nodes(
     max_pending_nodes: int = MAX_PENDING_TREE_NODES,
     max_reachable_nodes: int = 4_000_000,
     max_tree_gets: int = MAX_HISTORICAL_INDEX_AUDIT_TREE_GETS,
+    max_api_gets: int = MAX_HISTORICAL_INDEX_AUDIT_API_GETS,
 ) -> HistoricalIndexAuditResult:
     """Validate retained roots and prove node reachability at one exact commit.
 
@@ -729,6 +766,13 @@ def audit_historical_index_nodes(
     ):
         raise HistoricalIndexAuditError(
             "historical Tree GET limit is outside its configured bound"
+        )
+    if (
+        type(max_api_gets) is not int
+        or not 1 <= max_api_gets <= MAX_HISTORICAL_INDEX_AUDIT_API_GETS
+    ):
+        raise HistoricalIndexAuditError(
+            "historical GitHub GET limit is outside its configured bound"
         )
 
     network_backed = isinstance(port, GitHubGitDataPort) or any(
@@ -750,9 +794,14 @@ def audit_historical_index_nodes(
             "read_blob_entry() and read_file_streaming_with_budget()"
         )
 
+    api_get_budget = GitHubGetRequestBudget(
+        max_api_gets,
+        purpose="historical B+ reachability audit",
+    )
     tree_get_budget = GitTreeRequestBudget(
         max_tree_gets,
-        purpose="historical B+ reachability audit",
+        purpose="historical B+ reachability Tree GETs",
+        parent=api_get_budget,
     )
 
     for value, label, maximum in (
@@ -848,6 +897,7 @@ def audit_historical_index_nodes(
                             prefix,
                             label=f"{namespace} node inventory",
                             tree_get_budget=tree_get_budget,
+                            request_budget=api_get_budget,
                             network_backed=network_backed,
                         ):
                             digest = _digest_from_path(
@@ -920,6 +970,7 @@ def audit_historical_index_nodes(
                             prefix,
                             label=f"{category} root inventory",
                             tree_get_budget=tree_get_budget,
+                            request_budget=api_get_budget,
                             network_backed=network_backed,
                         ):
                             if sum(root_counts.values()) >= max_root_descriptors:
@@ -1012,6 +1063,7 @@ def audit_historical_index_nodes(
                     commit_sha,
                     connection,
                     tree_get_budget=tree_get_budget,
+                    request_budget=api_get_budget,
                     network_backed=network_backed,
                 )
 
@@ -1067,4 +1119,5 @@ def audit_historical_index_nodes(
         node_total_bytes=node_total_bytes,
         namespace_node_counts=tuple(sorted(namespace_counts.items())),
         tree_get_attempts=tree_get_budget.used,
+        api_get_attempts=api_get_budget.used,
     )

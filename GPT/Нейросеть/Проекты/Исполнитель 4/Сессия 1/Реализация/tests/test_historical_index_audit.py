@@ -424,6 +424,8 @@ def test_historical_audit_enforces_aggregate_node_blob_byte_budget():
         {"max_pending_nodes": True},
         {"max_reachable_nodes": 0},
         {"max_tree_gets": 0},
+        {"max_api_gets": 0},
+        {"max_api_gets": 4097},
     ],
 )
 def test_historical_audit_rejects_invalid_resource_bounds(limits):
@@ -530,26 +532,41 @@ def test_historical_audit_uses_real_gitdata_blob_entries_without_global_tree_ind
     )
 
     tree_budgets = []
+    api_budgets = []
     original_iter_entries = port.iter_file_entries
+    original_read_blob = port.read_blob_entry
     original_read_budgeted = port.read_file_streaming_with_budget
 
-    def tracked_iter_entries(commit_sha, prefix, *, tree_get_budget=None):
+    def tracked_iter_entries(
+        commit_sha, prefix, *, tree_get_budget=None, request_budget=None
+    ):
         tree_budgets.append(tree_get_budget)
+        api_budgets.append(request_budget)
         yield from original_iter_entries(
             commit_sha,
             prefix,
             tree_get_budget=tree_get_budget,
+            request_budget=request_budget,
         )
 
-    def tracked_read_budgeted(commit_sha, path, *, tree_get_budget):
+    def tracked_read_blob(entry, *, request_budget=None):
+        api_budgets.append(request_budget)
+        return original_read_blob(entry, request_budget=request_budget)
+
+    def tracked_read_budgeted(
+        commit_sha, path, *, tree_get_budget, request_budget=None
+    ):
         tree_budgets.append(tree_get_budget)
+        api_budgets.append(request_budget)
         return original_read_budgeted(
             commit_sha,
             path,
             tree_get_budget=tree_get_budget,
+            request_budget=request_budget,
         )
 
     port.iter_file_entries = tracked_iter_entries
+    port.read_blob_entry = tracked_read_blob
     port.read_file_streaming_with_budget = tracked_read_budgeted
     call_start = len(fake.calls)
 
@@ -562,22 +579,64 @@ def test_historical_audit_uses_real_gitdata_blob_entries_without_global_tree_ind
     assert tree_budgets
     assert all(budget is tree_budgets[0] for budget in tree_budgets)
     assert report.tree_get_attempts == tree_budgets[0].used
+    assert api_budgets and all(budget is api_budgets[0] for budget in api_budgets)
+    assert report.api_get_attempts == api_budgets[0].used
 
-    tree_calls = [
+    git_get_calls = [
         call for call in fake.calls[call_start:]
-        if call[0] == "GET" and "/git/trees/" in call[1]
+        if call[0] == "GET" and "/git/" in call[1]
     ]
-    blob_calls = [
-        call for call in fake.calls[call_start:]
-        if call[0] == "GET" and "/git/blobs/" in call[1]
-    ]
+    tree_calls = [call for call in git_get_calls if "/git/trees/" in call[1]]
+    blob_calls = [call for call in git_get_calls if "/git/blobs/" in call[1]]
     assert tree_calls
     assert all(query != "recursive=1" for _method, _route, query, *_rest in tree_calls)
     assert len(tree_calls) <= 128
     assert report.tree_get_attempts == len(tree_calls)
+    # The invocation-wide counter includes commit metadata and every blob GET.
+    assert report.api_get_attempts == len(git_get_calls)
+    assert report.api_get_attempts > report.tree_get_attempts
     # Physical nodes and retained root descriptors are each read once by the
     # adapter's direct blob-entry path; a few exact HEAD pointer reads follow.
     assert len(blob_calls) >= report.node_file_count + report.root_descriptor_count
+
+
+def test_historical_audit_enforces_one_shared_total_github_get_cap(monkeypatch) -> None:
+    from test_github_gitdata_integration import FakeGitHubApi, make_port
+
+    fixture = populated_fixture()
+    fake = FakeGitHubApi()
+    port = make_port(monkeypatch, fake)
+    exact_commit = port.commit_files(
+        fixture.files,
+        expected_head=port.branch_head(),
+        message="Synthetic historical B+ total GitHub GET budget exhaustion",
+    )
+    port._tree_cache.clear()
+    port._tree_entry_cache.clear()
+    port._tree_entry_cache_bytes = 0
+    port._commit_tree_cache.clear()
+    monkeypatch.setattr(
+        port,
+        "_tree_index",
+        lambda _sha: pytest.fail("historical B+ audit must not build a recursive tree index"),
+    )
+    call_start = len(fake.calls)
+
+    with pytest.raises(HistoricalIndexAuditError, match="exact Git blob-entry traversal failed"):
+        audit_historical_index_nodes(
+            port,
+            exact_commit,
+            max_api_gets=2,
+        )
+
+    git_get_calls = [
+        call for call in fake.calls[call_start:]
+        if call[0] == "GET" and "/git/" in call[1]
+    ]
+    assert len(git_get_calls) == 2
+    assert sum("/git/commits/" in call[1] for call in git_get_calls) == 1
+    assert sum("/git/trees/" in call[1] for call in git_get_calls) == 1
+    assert not any("/git/blobs/" in call[1] for call in git_get_calls)
 
 
 def test_historical_audit_enforces_one_shared_tree_get_cap(monkeypatch) -> None:
@@ -622,7 +681,9 @@ def test_historical_audit_normalizes_tree_budget_exhaustion_during_root_anchor_r
     port.network_backed = True
     anchor_reads: list[str] = []
 
-    def iter_file_entries(commit_sha: str, prefix: str, *, tree_get_budget):
+    def iter_file_entries(
+        commit_sha: str, prefix: str, *, tree_get_budget, request_budget=None
+    ):
         assert commit_sha == PINNED_COMMIT
         for path in sorted(port.files):
             if path.startswith(prefix):
@@ -634,7 +695,7 @@ def test_historical_audit_normalizes_tree_budget_exhaustion_during_root_anchor_r
                     size=len(raw),
                 )
 
-    def read_blob_entry(entry) -> bytes:
+    def read_blob_entry(entry, *, request_budget=None) -> bytes:
         return port.files[entry.path]
 
     def read_file_streaming_with_budget(
@@ -642,6 +703,7 @@ def test_historical_audit_normalizes_tree_budget_exhaustion_during_root_anchor_r
         path: str,
         *,
         tree_get_budget,
+        request_budget=None,
     ) -> bytes | None:
         anchor_reads.append(path)
         tree_get_budget.consume()
