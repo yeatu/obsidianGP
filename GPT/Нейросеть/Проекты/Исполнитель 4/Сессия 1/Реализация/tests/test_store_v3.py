@@ -2381,6 +2381,82 @@ def test_v3_store_appends_knowledge_entities_and_relations_with_exact_registry_v
     assert len(port.snapshots) == 5
 
 
+def test_v3_knowledge_idempotent_replay_rejects_corrupt_current_entity_registry() -> None:
+    port = _candidate_port()
+    _install_candidate_knowledge_schema(port)
+    store = MemoryStore(port)
+
+    entity_a = _candidate_entity_record(
+        "sfra",
+        "person",
+        "fixture/person/v3-idempotent-registry-a",
+        "Synthetic idempotency endpoint A",
+    )
+    entity_b = _candidate_entity_record(
+        "sfra",
+        "person",
+        "fixture/person/v3-idempotent-registry-b",
+        "Synthetic idempotency endpoint B",
+    )
+
+    def append_knowledge(record, event_id, target_type):
+        return store.append_record_v3(
+            record,
+            record_kind="knowledge_record",
+            event_id=event_id,
+            actor_type="system",
+            actor_id="synthetic-idempotency-registry-test",
+            created_at=record["created_at"],
+            target_type=target_type,
+        )
+
+    first = append_knowledge(entity_a, "v3-idempotent-registry-entity-a", "entity")
+    second = append_knowledge(entity_b, "v3-idempotent-registry-entity-b", "entity")
+    relation = _candidate_relation_record(
+        "supports",
+        entity_a["body"]["entity"]["entity_id"],
+        entity_b["body"]["entity"]["entity_id"],
+        {"scope": "synthetic-idempotent-registry"},
+    )
+    relation["created_at"] = "2026-12-12T19:10:00Z"
+    relation["record_id"] = logical_record_id(relation, "record_id")
+    event_id = "v3-idempotent-registry-relation"
+    appended = append_knowledge(relation, event_id, "relation")
+
+    original_endpoint = port.read_file(appended.commit_sha, second.object_path)
+    assert original_endpoint == canonical_json_bytes(entity_b)
+    corrupted_endpoint = canonical_json_bytes({
+        "format": "sfra.knowledge-record.v1",
+        "record_kind": "entity",
+        "record_id": second.logical_id,
+        "body": {"entity": {"entity_id": entity_b["body"]["entity"]["entity_id"]}},
+    })
+    corrupted_commit = port.commit_files(
+        {second.object_path: corrupted_endpoint},
+        expected_head=appended.commit_sha,
+        message="synthetic descendant with corrupt Entity endpoint object",
+        branch=BRANCH,
+    )
+    assert corrupted_commit != appended.commit_sha
+    assert port.read_file(appended.commit_sha, second.object_path) == original_endpoint
+    assert port.read_file(corrupted_commit, second.object_path) == corrupted_endpoint
+
+    before_commits = port.commits
+    before_snapshots = len(port.snapshots)
+    with pytest.raises(
+        MemorySchemaError,
+        match="candidate knowledge catalogue references a missing or corrupt object",
+    ):
+        append_knowledge(relation, event_id, "relation")
+
+    assert port.head == corrupted_commit
+    assert port.commits == before_commits
+    assert len(port.snapshots) == before_snapshots
+    assert first.sequence == 1
+    assert second.sequence == 2
+    assert appended.sequence == 3
+
+
 def test_v3_entity_revision_fast_forward_race_rejects_stale_competing_successor() -> None:
     from sfra_memory.event_ledger import audit_event_ledger_stream
     from sfra_memory.reader import MemoryReader
