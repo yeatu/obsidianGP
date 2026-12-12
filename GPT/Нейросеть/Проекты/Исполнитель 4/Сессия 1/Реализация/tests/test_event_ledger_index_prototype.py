@@ -6973,9 +6973,18 @@ def test_v2_store_chunked_transcript_auditor_inventory_and_reader_share_exact_co
     assert restored_entries == expected_entries
 
 
-def test_public_streaming_auditor_replays_4097_events_across_bounded_pages() -> None:
-    """Exercise the public exact-commit Auditor beyond 4,096 indexed events."""
-    event_count = 4_097
+@pytest.mark.parametrize(
+    ("event_count", "expected_pages"),
+    [
+        pytest.param(4_097, 65, id="cross-4096-root-boundary"),
+        pytest.param(65_537, 1_025, id="cross-65536-events-2048-leaf-boundary"),
+    ],
+)
+def test_public_streaming_auditor_replays_large_event_ledgers_across_bounded_pages(
+    event_count: int,
+    expected_pages: int,
+) -> None:
+    """Replay 4,097/65,537 events through 65/1,025 public-Auditor pages."""
     page_size = 64
     port, _empty_root = make_empty_atomic_ledger_port()
     # This is a local in-memory adapter, not a GitHub network client. Its
@@ -7006,8 +7015,11 @@ def test_public_streaming_auditor_replays_4097_events_across_bounded_pages() -> 
 
     pair, _draft_root = build_event_ledger_indexes(
         event_entries,
-        leaf_capacity=128,
-        fanout=32,
+        leaf_capacity=32,
+        # Keep leaves aligned to the 64-event Auditor page, while using a
+        # wider internal fanout so each page revisits fewer decoded ancestors
+        # during random event-ID and event-digest membership lookups.
+        fanout=256,
     )
     root_bytes = pair.root_descriptor()
     root_sha = content_digest(root_bytes)
@@ -7026,13 +7038,44 @@ def test_public_streaming_auditor_replays_4097_events_across_bounded_pages() -> 
         "sequence": event_count,
     })
 
+    first_event_path = event_record_path(event_entries[0][1])
+    last_event_path = event_record_path(event_entries[-1][1])
     exact_commit = port.commit_files(
         updates,
         expected_head=port.head,
-        message="synthetic 4,097-event EventLedger fixture",
+        message=f"synthetic {event_count:,}-event EventLedger fixture",
         branch=MEMORY_BRANCH,
     )
-    port.read_calls.clear()
+
+    # Keep the immutable snapshot as the only full fixture representation.
+    # The fake's commit log stores a second copy of the update map, and the
+    # builder's temporary lists/trees are not part of the Auditor workload.
+    port.commits.clear()
+    del event_entries, updates, pair, _draft_root
+
+    read_summary = {
+        "count": 0,
+        "all_exact_commit": True,
+        "first_event": False,
+        "last_event": False,
+    }
+
+    def observe_exact_read(pinned_commit: str, read_path: str) -> bytes | None:
+        read_summary["count"] += 1
+        read_summary["all_exact_commit"] = (
+            read_summary["all_exact_commit"] and pinned_commit == exact_commit
+        )
+        read_summary["first_event"] = (
+            read_summary["first_event"] or read_path == first_event_path
+        )
+        read_summary["last_event"] = (
+            read_summary["last_event"] or read_path == last_event_path
+        )
+        return port.snapshots.get(pinned_commit, {}).get(read_path)
+
+    # Record only the properties under test instead of retaining one Python
+    # tuple per exact read across the complete 65k-event replay.
+    port.read_file = observe_exact_read
     port.path_scan_calls.clear()
 
     report = audit_event_ledger_stream(
@@ -7042,8 +7085,7 @@ def test_public_streaming_auditor_replays_4097_events_across_bounded_pages() -> 
         scan_orphan_event_records=True,
     )
 
-    expected_pages = (event_count + page_size - 1) // page_size
-    assert expected_pages == 65
+    assert expected_pages == (event_count + page_size - 1) // page_size
     assert report.complete is True
     assert report.commit_sha == exact_commit
     assert report.event_count == event_count
@@ -7056,8 +7098,7 @@ def test_public_streaming_auditor_replays_4097_events_across_bounded_pages() -> 
     # The complete event and physical EventRecord census stays pinned to one
     # immutable snapshot; no partial page or unrelated commit can contribute.
     assert port.path_scan_calls == [(exact_commit, EVENT_RECORD_PATH_PREFIX)]
-    assert port.read_calls
-    assert {commit_sha for commit_sha, _path in port.read_calls} == {exact_commit}
-    read_paths = {path for _commit_sha, path in port.read_calls}
-    assert event_record_path(event_entries[0][1]) in read_paths
-    assert event_record_path(event_entries[-1][1]) in read_paths
+    assert read_summary["count"] > 0
+    assert read_summary["all_exact_commit"] is True
+    assert read_summary["first_event"] is True
+    assert read_summary["last_event"] is True
