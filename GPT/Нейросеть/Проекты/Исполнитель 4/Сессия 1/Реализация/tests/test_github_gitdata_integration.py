@@ -2043,3 +2043,98 @@ def test_gitdata_rate_limit_diagnostics_never_echo_unvalidated_headers(
     assert attempts["count"] == 1
     assert budget.used == 1
     assert sleeps == []
+
+
+def test_gitdata_retrying_tree_get_charges_api_and_tree_budgets_for_each_attempt(monkeypatch):
+    import sfra_memory.github_gitdata as module
+
+    fake = FakeGitHubApi()
+    attempts = {"count": 0}
+
+    def flaky_urlopen(request, timeout):
+        attempts["count"] += 1
+        if attempts["count"] == 1:
+            raise HTTPError(
+                request.full_url,
+                504,
+                "gateway timeout",
+                hdrs=None,
+                fp=io.BytesIO(b""),
+            )
+        return fake.urlopen(request, timeout)
+
+    monkeypatch.setattr(module, "urlopen", flaky_urlopen)
+    monkeypatch.setattr(module.time, "sleep", lambda _seconds: None)
+    port = GitHubGitDataPort(
+        "yeatu/obsidianGP",
+        "test-token",
+        api_url="https://api.github.com",
+        timeout=1.0,
+    )
+    api_budget = module.GitHubGetRequestBudget(limit=5)
+    tree_budget = module.GitTreeRequestBudget(
+        limit=5,
+        parent=api_budget,
+    )
+
+    response = port._request(
+        "GET",
+        f"/repos/yeatu/obsidianGP/git/trees/{fake.initial_tree}",
+        tree_get_budget=tree_budget,
+        request_budget=api_budget,
+    )
+
+    assert response["tree"] == []
+    assert attempts["count"] == 2
+    assert len(fake.calls) == 1
+    assert api_budget.used == 2
+    assert tree_budget.used == 2
+
+
+def test_gitdata_tree_retry_stops_before_request_when_aggregate_budget_is_exhausted(monkeypatch):
+    import sfra_memory.github_gitdata as module
+
+    fake = FakeGitHubApi()
+    attempts = {"count": 0}
+
+    def unavailable_once(request, timeout):
+        attempts["count"] += 1
+        raise HTTPError(
+            request.full_url,
+            504,
+            "gateway timeout",
+            hdrs=None,
+            fp=io.BytesIO(b""),
+        )
+
+    monkeypatch.setattr(module, "urlopen", unavailable_once)
+    monkeypatch.setattr(module.time, "sleep", lambda _seconds: None)
+    port = GitHubGitDataPort(
+        "yeatu/obsidianGP",
+        "test-token",
+        api_url="https://api.github.com",
+        timeout=1.0,
+    )
+    api_budget = module.GitHubGetRequestBudget(limit=1)
+    tree_budget = module.GitTreeRequestBudget(
+        limit=5,
+        parent=api_budget,
+    )
+
+    with pytest.raises(
+        GitDataError,
+        match=r"GitHub REST API exceeded its 1-request GitHub GET budget",
+    ):
+        port._request(
+            "GET",
+            f"/repos/yeatu/obsidianGP/git/trees/{fake.initial_tree}",
+            tree_get_budget=tree_budget,
+            request_budget=api_budget,
+        )
+
+    # The first 504 consumes the only aggregate slot. The retry is rejected
+    # before constructing or sending a second HTTP request.
+    assert attempts["count"] == 1
+    assert fake.calls == []
+    assert api_budget.used == 1
+    assert tree_budget.used == 1

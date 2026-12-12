@@ -1105,12 +1105,14 @@ def test_public_auditor_rejects_v3_manifest_location_mismatch_before_chunk_read(
         root_bytes: bytes,
         *,
         tree_get_budget=None,
+        request_budget=None,
     ):
         pair, payload_index = original_open(
             port_arg,
             commit_sha,
             root_bytes,
             tree_get_budget=tree_get_budget,
+            request_budget=request_budget,
         )
         original_resolve = payload_index.resolve
 
@@ -1905,3 +1907,323 @@ def test_public_catalogue_object_inventory_preflights_replay_plus_full_indexed_c
     assert phase_invocations == [(0, 2), (2, 1)]
     assert len(physical_scans) == 2
 
+
+def test_public_event_ledger_audit_threads_one_api_budget_through_exact_reads() -> None:
+    from sfra_memory.event_ledger import audit_event_ledger_stream
+    from sfra_memory.github_gitdata import GitHubGetRequestBudget
+    from test_event_ledger_index_prototype import (
+        append_synthetic_event,
+        make_empty_atomic_ledger_port,
+    )
+
+    base_port, _root = make_empty_atomic_ledger_port()
+    exact_head, _event_bytes = append_synthetic_event(base_port, 1)
+
+    class BudgetedNetworkPort:
+        network_backed = True
+
+        def __init__(self, inner):
+            self.inner = inner
+            self.request_budgets = []
+            self.tree_budgets = []
+
+        def __getattr__(self, name):
+            return getattr(self.inner, name)
+
+        def read_file_streaming_with_budget(
+            self,
+            commit_sha,
+            path,
+            *,
+            tree_get_budget,
+            request_budget,
+        ):
+            assert isinstance(request_budget, GitHubGetRequestBudget)
+            self.request_budgets.append(request_budget)
+            self.tree_budgets.append(tree_get_budget)
+            # Simulate one Tree lookup and one direct blob GET. The Tree budget
+            # charges its API parent; the explicit budget charges the blob GET.
+            tree_get_budget.consume()
+            request_budget.consume()
+            return self.inner.read_file(commit_sha, path)
+
+    def has_api_ancestor(tree_budget, api_budget):
+        parent = tree_budget.parent
+        while parent is not None and parent is not api_budget:
+            parent = parent.parent
+        return parent is api_budget
+
+    port = BudgetedNetworkPort(base_port)
+    report = audit_event_ledger_stream(port, exact_head, page_size=1, max_api_gets=128)
+
+    assert report.complete is True
+    assert port.request_budgets
+    assert report.api_get_attempts == port.request_budgets[0].used
+    assert all(budget is port.request_budgets[0] for budget in port.request_budgets)
+    assert all(
+        has_api_ancestor(tree_budget, port.request_budgets[0])
+        for tree_budget in port.tree_budgets
+    )
+    assert report.tree_get_attempts == len(port.tree_budgets)
+
+
+def test_public_event_ledger_audit_fails_closed_at_aggregate_api_budget() -> None:
+    from sfra_memory.event_ledger import audit_event_ledger_stream
+    from test_event_ledger_index_prototype import make_empty_atomic_ledger_port
+
+    base_port, _root = make_empty_atomic_ledger_port()
+
+    class BudgetedNetworkPort:
+        network_backed = True
+
+        def __init__(self, inner):
+            self.inner = inner
+            self.budget = None
+            self.calls = 0
+
+        def __getattr__(self, name):
+            return getattr(self.inner, name)
+
+        def read_file_streaming_with_budget(
+            self,
+            commit_sha,
+            path,
+            *,
+            tree_get_budget,
+            request_budget,
+        ):
+            self.budget = request_budget
+            self.calls += 1
+            tree_get_budget.consume()
+            request_budget.consume()
+            return self.inner.read_file(commit_sha, path)
+
+    port = BudgetedNetworkPort(base_port)
+    with pytest.raises(EventLedgerStreamAuditError, match="GitHub GET budget"):
+        audit_event_ledger_stream(port, base_port.head, max_api_gets=1)
+
+    assert port.calls == 1
+    assert port.budget is not None
+    assert port.budget.used == 1
+
+
+
+
+def test_public_v2_payload_inventory_charges_blob_get_to_shared_api_budget() -> None:
+    from sfra_memory.event_ledger import audit_event_ledger_stream
+    from sfra_memory.github_gitdata import GitHubGetRequestBudget
+    from test_event_ledger_index_prototype import (
+        append_synthetic_event,
+        make_empty_atomic_ledger_port,
+    )
+
+    base_port, _root = make_empty_atomic_ledger_port()
+    exact_head, _event_bytes = append_synthetic_event(base_port, 1)
+    raw_chunk = b"synthetic orphan payload"
+    digest = content_digest(raw_chunk)
+    path = payload_chunk_path("interactions", digest, FLAT_SHA256_V1)
+    entry = SimpleNamespace(commit_sha=exact_head, path=path, size=len(raw_chunk))
+
+    class BudgetedNetworkPort:
+        network_backed = True
+
+        def __init__(self, inner):
+            self.inner = inner
+            self.request_budgets = []
+            self.iterator_budgets = []
+            self.blob_budget = None
+            self.blob_reads = 0
+
+        def __getattr__(self, name):
+            return getattr(self.inner, name)
+
+        def read_file_streaming_with_budget(
+            self,
+            commit_sha,
+            file_path,
+            *,
+            tree_get_budget,
+            request_budget,
+        ):
+            self.request_budgets.append(request_budget)
+            tree_get_budget.consume()
+            request_budget.consume()
+            return self.inner.read_file(commit_sha, file_path)
+
+        def iter_file_entries(
+            self,
+            commit_sha,
+            prefix,
+            *,
+            tree_get_budget,
+            request_budget,
+        ):
+            assert isinstance(request_budget, GitHubGetRequestBudget)
+            self.iterator_budgets.append(request_budget)
+            tree_get_budget.consume()
+            if prefix == "memory/v1/interactions/chunks/":
+                return iter([entry])
+            return iter([])
+
+        def read_blob_entry(self, blob_entry, *, request_budget):
+            assert isinstance(request_budget, GitHubGetRequestBudget)
+            self.blob_reads += 1
+            self.blob_budget = request_budget
+            request_budget.consume()
+            return raw_chunk
+
+    port = BudgetedNetworkPort(base_port)
+    with pytest.raises(EventLedgerStreamAuditError, match="unindexed orphan"):
+        audit_event_ledger_stream(
+            port,
+            exact_head,
+            scan_orphan_payload_chunks=True,
+            max_api_gets=128,
+        )
+
+    assert port.blob_reads == 1
+    assert port.request_budgets
+    shared_budget = port.request_budgets[0]
+    assert isinstance(shared_budget, GitHubGetRequestBudget)
+    assert all(budget is shared_budget for budget in port.request_budgets)
+    assert port.iterator_budgets
+    assert all(budget is shared_budget for budget in port.iterator_budgets)
+    assert port.blob_budget is shared_budget
+    assert shared_budget.used > 0
+
+@pytest.mark.parametrize("invalid_limit", [0, 4097, True, 1.5])
+def test_public_event_ledger_audit_rejects_invalid_api_get_ceiling_before_reads(
+    invalid_limit,
+) -> None:
+    from sfra_memory.event_ledger import audit_event_ledger_stream
+    from test_event_ledger_index_prototype import make_empty_atomic_ledger_port
+
+    base_port, _root = make_empty_atomic_ledger_port()
+    exact_head = base_port.head
+
+    class NetworkBackedPort:
+        network_backed = True
+
+        def __init__(self, inner):
+            self.inner = inner
+            self.budgeted_reads = 0
+
+        def __getattr__(self, name):
+            return getattr(self.inner, name)
+
+        def read_file_streaming_with_budget(
+            self,
+            commit_sha,
+            file_path,
+            *,
+            tree_get_budget,
+            request_budget,
+        ):
+            self.budgeted_reads += 1
+            raise AssertionError("invalid API GET ceiling must fail before network reads")
+
+    port = NetworkBackedPort(base_port)
+    with pytest.raises(EventLedgerStreamAuditError, match="max_api_gets"):
+        audit_event_ledger_stream(
+            port,
+            exact_head,
+            max_api_gets=invalid_limit,
+        )
+
+    assert port.budgeted_reads == 0
+
+
+
+
+def test_public_v3_audit_threads_one_api_budget_through_map_descriptors_and_blob_inventory() -> None:
+    from sfra_memory.event_ledger import audit_event_ledger_stream
+    from sfra_memory.github_gitdata import GitHubGetRequestBudget
+
+    inner, _record, _chunks, appended = _append_public_v3_chunked_interaction()
+
+    class BudgetedNetworkPort:
+        network_backed = True
+
+        def __init__(self, wrapped):
+            self.wrapped = wrapped
+            self.request_budgets = []
+            self.tree_budgets = []
+            self.exact_paths = []
+            self.inventory_prefixes = []
+            self.blob_paths = []
+
+        def __getattr__(self, name):
+            return getattr(self.wrapped, name)
+
+        def read_file_streaming_with_budget(
+            self,
+            commit_sha,
+            path,
+            *,
+            tree_get_budget,
+            request_budget,
+        ):
+            assert isinstance(request_budget, GitHubGetRequestBudget)
+            self.request_budgets.append(request_budget)
+            self.tree_budgets.append(tree_get_budget)
+            self.exact_paths.append(path)
+            # One Tree GET resolves the exact path and one blob GET hydrates it.
+            tree_get_budget.consume()
+            request_budget.consume()
+            return self.wrapped.read_file_streaming(commit_sha, path)
+
+        def iter_file_entries(
+            self,
+            commit_sha,
+            prefix,
+            *,
+            tree_get_budget,
+            request_budget,
+        ):
+            assert isinstance(request_budget, GitHubGetRequestBudget)
+            self.request_budgets.append(request_budget)
+            self.tree_budgets.append(tree_get_budget)
+            self.inventory_prefixes.append(prefix)
+            tree_get_budget.consume()
+            return self.wrapped.iter_file_entries(commit_sha, prefix)
+
+        def read_blob_entry(self, entry, *, request_budget):
+            assert isinstance(request_budget, GitHubGetRequestBudget)
+            self.request_budgets.append(request_budget)
+            self.blob_paths.append(entry.path)
+            request_budget.consume()
+            return self.wrapped.read_blob_entry(entry)
+
+    port = BudgetedNetworkPort(inner)
+    report = audit_event_ledger_stream(
+        port,
+        appended.commit_sha,
+        page_size=1,
+        scan_orphan_payload_chunks=True,
+        max_api_gets=256,
+    )
+
+    assert report.complete is True
+    assert report.payload_location_inventory_summary is not None
+    assert report.payload_location_inventory_summary["location_reference_count"] > 0
+    assert port.request_budgets
+    shared_budget = port.request_budgets[0]
+    assert all(budget is shared_budget for budget in port.request_budgets)
+    assert shared_budget.used == report.api_get_attempts
+    assert report.tree_get_attempts == len(port.tree_budgets)
+    assert any("index-nodes" in path for path in port.exact_paths)
+    assert any("payload-chunk-locations" in path for path in port.exact_paths)
+    assert any("payload-chunk-locations/sha256/" in prefix for prefix in port.inventory_prefixes)
+    assert any(prefix.endswith("/chunks/") for prefix in port.inventory_prefixes)
+    assert port.blob_paths
+    assert all(
+        _has_ancestor_budget(tree_budget, shared_budget)
+        for tree_budget in port.tree_budgets
+    )
+
+
+def _has_ancestor_budget(tree_budget, api_budget):
+    parent = tree_budget.parent
+    while parent is not None and parent is not api_budget:
+        parent = parent.parent
+    return parent is api_budget

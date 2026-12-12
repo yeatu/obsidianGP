@@ -3900,13 +3900,19 @@ def test_streaming_audit_uses_exact_commit_blob_entries_for_chunk_inventory() ->
             self.exact_read_tree_budgets = []
             self.exact_read_calls = []
 
-        def read_file_streaming_with_budget(self, commit_sha, path, *, tree_get_budget):
+        def read_file_streaming_with_budget(
+            self, commit_sha, path, *, tree_get_budget, request_budget=None
+        ):
             self.exact_read_tree_budgets.append(tree_get_budget)
             self.exact_read_calls.append((commit_sha, path, tree_get_budget))
             tree_get_budget.consume()
+            if request_budget is not None:
+                request_budget.consume()
             return self.read_file(commit_sha, path)
 
-        def iter_file_entries(self, commit_sha, prefix, *, tree_get_budget=None):
+        def iter_file_entries(
+            self, commit_sha, prefix, *, tree_get_budget=None, request_budget=None
+        ):
             self.blob_entry_scans.append((commit_sha, prefix))
             self.blob_entry_tree_budgets.append((prefix, tree_get_budget))
             if prefix.startswith(("memory/v1/interactions/chunks/", "memory/v1/artifacts/chunks/")):
@@ -3928,7 +3934,9 @@ def test_streaming_audit_uses_exact_commit_blob_entries_for_chunk_inventory() ->
                         blob_sha="a" * 40,
                     )
 
-        def read_blob_entry(self, entry):
+        def read_blob_entry(self, entry, *, request_budget=None):
+            if request_budget is not None:
+                request_budget.consume()
             if entry.commit_sha not in self.snapshots:
                 raise ValueError("blob entry commit is not available")
             content = self.snapshots[entry.commit_sha].get(entry.path)
@@ -4081,12 +4089,18 @@ def test_v2_payload_replay_and_physical_walk_share_one_namespace_tree_budget(
             self.blocked_prefix = None
             self.blob_reads = []
 
-        def read_file_streaming_with_budget(self, commit_sha, path, *, tree_get_budget):
+        def read_file_streaming_with_budget(
+            self, commit_sha, path, *, tree_get_budget, request_budget=None
+        ):
             self.exact_budget_reads.append((commit_sha, path, tree_get_budget))
             tree_get_budget.consume()
+            if request_budget is not None:
+                request_budget.consume()
             return self.read_file(commit_sha, path)
 
-        def iter_file_entries(self, commit_sha, prefix, *, tree_get_budget):
+        def iter_file_entries(
+            self, commit_sha, prefix, *, tree_get_budget, request_budget=None
+        ):
             self.walk_parent_budgets.append((prefix, tree_get_budget))
             if prefix.startswith((
                 "memory/v1/interactions/chunks/",
@@ -4115,7 +4129,9 @@ def test_v2_payload_replay_and_physical_walk_share_one_namespace_tree_budget(
                         blob_sha="a" * 40,
                     )
 
-        def read_blob_entry(self, entry):
+        def read_blob_entry(self, entry, *, request_budget=None):
+            if request_budget is not None:
+                request_budget.consume()
             raw = self.snapshots[entry.commit_sha].get(entry.path)
             if raw is None or len(raw) != entry.size:
                 raise ValueError("immutable blob entry is missing or changed")
@@ -5141,10 +5157,13 @@ def test_network_terminal_path_inventories_share_invocation_tree_budget() -> Non
         path: str,
         *,
         tree_get_budget: GitTreeRequestBudget,
+        request_budget=None,
     ) -> bytes | None:
         assert commit_sha == exact_commit
         read_budgets.append(tree_get_budget)
         tree_get_budget.consume()
+        if request_budget is not None:
+            request_budget.consume()
         return original_read_file(commit_sha, path)
 
     def iter_file_entries(
@@ -5152,6 +5171,7 @@ def test_network_terminal_path_inventories_share_invocation_tree_budget() -> Non
         prefix: str,
         *,
         tree_get_budget: GitTreeRequestBudget,
+        request_budget=None,
     ):
         assert commit_sha == exact_commit
         walk_budgets.append((prefix, tree_get_budget))
@@ -5166,8 +5186,10 @@ def test_network_terminal_path_inventories_share_invocation_tree_budget() -> Non
                     size=len(snapshot[entry_path]),
                 )
 
-    def read_blob_entry(entry):
+    def read_blob_entry(entry, *, request_budget=None):
         assert entry.commit_sha == exact_commit
+        if request_budget is not None:
+            request_budget.consume()
         raw = snapshot.get(entry.path)
         assert raw is not None and len(raw) == entry.size
         return raw
@@ -6499,11 +6521,14 @@ def test_network_event_ledger_exact_reads_and_all_index_roots_share_invocation_t
         path: str,
         *,
         tree_get_budget: GitTreeRequestBudget,
+        request_budget=None,
     ) -> bytes | None:
         assert commit_sha == exact_commit
         read_budgets.append(tree_get_budget)
         exact_read_paths.append(path)
         tree_get_budget.consume()
+        if request_budget is not None:
+            request_budget.consume()
         return original_read_file(commit_sha, path)
 
     def unbudgeted_read(commit_sha: str, path: str) -> bytes | None:
@@ -6517,6 +6542,7 @@ def test_network_event_ledger_exact_reads_and_all_index_roots_share_invocation_t
         prefix: str,
         *,
         tree_get_budget: GitTreeRequestBudget,
+        request_budget=None,
     ):
         assert commit_sha == exact_commit
         walk_budgets.append((prefix, tree_get_budget))
@@ -6530,8 +6556,10 @@ def test_network_event_ledger_exact_reads_and_all_index_roots_share_invocation_t
                     blob_sha="a" * 40,
                 )
 
-    def read_blob_entry(entry) -> bytes:
+    def read_blob_entry(entry, *, request_budget=None) -> bytes:
         assert entry.commit_sha == exact_commit
+        if request_budget is not None:
+            request_budget.consume()
         blob_entry_reads.append(entry.path)
         raw = snapshot.get(entry.path)
         assert raw is not None

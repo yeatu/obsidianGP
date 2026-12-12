@@ -7,7 +7,10 @@ import pytest
 
 from sfra_memory import cli
 from sfra_memory.audit_contract import MAX_AUDIT_ITEMS_PER_INVOCATION
-from sfra_memory.event_ledger import EventLedgerStreamAuditError
+from sfra_memory.event_ledger import (
+    DEFAULT_EVENT_LEDGER_AUDIT_API_GETS,
+    EventLedgerStreamAuditError,
+)
 
 
 PINNED_SHA = "a" * 40
@@ -80,6 +83,7 @@ def test_candidate_event_audit_cli_uses_exact_commit_and_forwards_scan_flags(mon
         "--repository", "yeatu/obsidianGP",
         "--commit-sha", PINNED_SHA,
         "--page-size", "32",
+        "--max-api-gets", "73",
         "--scan-orphan-event-records",
         "--scan-orphan-payload-chunks",
         "--scan-orphan-taxonomy-snapshots",
@@ -94,6 +98,7 @@ def test_candidate_event_audit_cli_uses_exact_commit_and_forwards_scan_flags(mon
     assert report["event_count"] == 3
     assert calls[0]["commit_sha"] == PINNED_SHA
     assert calls[0]["page_size"] == 32
+    assert calls[0]["max_api_gets"] == 73
     assert calls[0]["scan_orphan_event_records"] is True
     assert calls[0]["scan_orphan_payload_chunks"] is True
     assert calls[0]["scan_orphan_taxonomy_snapshots"] is True
@@ -178,6 +183,17 @@ def test_candidate_event_audit_cli_forwards_resume_cursor_and_work_budgets(monke
     assert calls[0]["max_work_pages"] == 5
     assert calls[0]["max_items_per_invocation"] == 123
     assert calls[0]["scan_catalogue_objects"] is True
+
+
+def test_candidate_event_audit_cli_uses_default_api_get_ceiling(monkeypatch, capsys):
+    calls = install(monkeypatch)
+    assert cli.main([
+        "audit-event-ledger",
+        "--repository", "yeatu/obsidianGP",
+        "--commit-sha", PINNED_SHA,
+    ]) == 0
+    assert calls[0]["max_api_gets"] == DEFAULT_EVENT_LEDGER_AUDIT_API_GETS
+    assert capsys.readouterr().err == ""
 
 
 def test_candidate_event_audit_cli_reports_integrity_failures_without_traceback(
@@ -285,4 +301,6 @@ def test_candidate_event_audit_cli_help_reports_configured_inventory_default(cap
     assert exit_info.value.code == 0
     output = capsys.readouterr()
     assert f"default: {MAX_AUDIT_ITEMS_PER_INVOCATION}" in output.out
+    assert f"default: {DEFAULT_EVENT_LEDGER_AUDIT_API_GETS}" in output.out
+    assert "maximum: 4096" in output.out
     assert "default: 100000" not in output.out
