@@ -293,3 +293,26 @@ This section supersedes earlier pending entries for #938, #952, #953, #919 and t
 - **#946 — open duplicate child, not selected as canonical:** fanout-256 exact HEAD `d33c5f09067cb77563d6600c4609f79b369684c7`, Producer **2 passed** (#49002654262), Foundation **CANCELLED** at the 15-minute timeout while pytest was at 47%, with no assertion failure (#49002654174). #938/fanout32 remains the canonical replay candidate. #946 is left open for owner/maintainer disposition; it was not closed or merged here.
 
 All candidate PRs remain in their current review states, Draft/open where not explicitly marked closed, and unmerged. No production writes, source/Vault reads, migration, taxonomy activation, W1, deployment/permission changes or Gateway work are part of these candidates.
+
+
+
+## Exact-head consolidation checkpoint — 12 December 2026 (latest)
+
+This block supersedes earlier pending/older status entries above for these candidates. A result belongs only to its listed exact head.
+
+### EventLedger scale and B+ lookup
+
+- **#938 validated 65k public replay:** exact HEAD `a4f10d4640acb96e28abed55c564580755559cac`, based on #944. Foundation **904 passed in 822.09s (13m42s)** (#49002988387); Synthetic Producer Integration **2 passed** (#49002988452). Page size 64; 65,537 events across 1,025 public-Auditor pages; leaf capacity/fanout 32/32. This is a synthetic immutable in-memory replay, not network Tree GET accounting or a million-event Auditor claim.
+- **#946 alternate fanout-256 replay:** HEAD `d33c5f09067cb77563d6600c4609f79b369684c7`. Producer **2 passed** (#49002654262); Foundation #49002654174 was cancelled at the 15-minute timeout while pytest ran, with no assertion failure. It is not a validated alternative.
+- **#953 B+ point-lookup allocation reduction:** exact HEAD `b645f7f1eb73f6fa7870a85df516f2fa78a067c5`, based on #947 `12862db93b65e0fd9823274e3c56a48636bc1991`. Foundation **906 passed in 240.11s** (#49004925501); Producer **2 passed** (#49004925520). Internal B+ node validation checks primitive child descriptors without allocating sibling NodeRefs or an aggregate NodeRef; point lookup materializes only the selected child at each level. Constructor-count regression covers fanout 3/16/256.
+- **#957 65k replay on optimized B+:** exact HEAD `06ac6037755e5a28f8327d2b745dae2a3fa8712b`, based on #953. The test explicitly parameterizes both 4,097/65-page and 65,537/1,025-page cases. Producer **2 passed** (#49005803873); Foundation #49005803876 is **in progress** after the parameterization correction. No Foundation result is claimed yet.
+- **#955 sibling-descriptor follow-up:** its one-file delta reworks the same primitive-field `_load()` validation already included and validated in #953. It adds no new runtime behavior or test; exact-head checks have not been established. Treat #953 as the integrated candidate and #955 as a redundant branch pending owner stack decision.
+
+### V3 Store / taxonomy replay
+
+- **#952 canonical review-state replay guard:** exact HEAD `9919a720a79c687eed5cf6675f317ca11f4a3394`, based on synchronized #929 `dfefb66e158bef5e1e8042bbd9f3bcb6ebf7f0ae`. Foundation **933 passed in 123.06s** (#49005114313); Producer **2 passed** (#49005114296). The explicit `reserve_next_snapshot` parameter distinguishes read-only idempotent replay from a new proposal: review v501 with exactly 1,000 snapshots is valid for replay; a new write requiring snapshot 1,001 fails before path enumeration. Tests also cover same-count review-v2/v3 identity substitution and the public proposal→replay path.
+- **#956/#958 alternative taxonomy timeline branches:** #956 HEAD `aada386915872ee0db6d78cc2d0d128aef08b28a` passed Foundation **934 in 90.37s** (#49005381065) and Producer **2** (#49005381062); #958 HEAD `44457d7e48cffb4c625794c42f096abaf0f753bf` passed Foundation **934 in 110.06s** (#49005617895) and Producer **2** (#49005617863). Both implement the same terminal-review capacity distinction but infer reservation from taxonomy status. #952 is the preferred integration candidate because its API makes reservation explicit and its public replay tests assert the replay/write call modes. These alternatives remain Draft.
+- **#950 superseded failing candidate:** HEAD `e09f3f027d02385d77a3ea68cb6abe5cdbc0c74a`; Foundation **1 failed, 933 passed** (#49004778418) because its ceiling fixture used unrelated synthetic taxonomy IDs and failed identity reconciliation before reaching the capacity assertion. Producer **2 passed** (#49004778475). #952 is the corrected consolidated candidate.
+- **#954 typed assignment replay validation:** exact HEAD `8fb1ee59d54fbebe2ef3f499a11ea71659126a3b`, based on current #919 `084a2308dc3141d99e40940539960ad8038d4c23`. Foundation **918 passed in 123.54s** (#49005382066); Producer **2 passed** (#49005382008). Entity/Relation assignment idempotent replay revalidates the current exact Knowledge Registry; regressions cover corrupt Registry members/endpoints and absent typed target IDs, with no extra commit/snapshot.
+
+All implementation and test candidates remain Draft/open and unmerged pending owner acceptance and dependency sequencing. No production writes, source/Vault reads, migration, taxonomy approval/activation, W1, deployment/permission changes or Gateway work are included.
