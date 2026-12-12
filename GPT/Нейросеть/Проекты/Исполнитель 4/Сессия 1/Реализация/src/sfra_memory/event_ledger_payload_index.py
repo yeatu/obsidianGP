@@ -128,12 +128,14 @@ class EventLedgerPayloadChunkIndex:
         payload_chunks: PersistentBPlusTree,
         *,
         tree_get_budget: Any | None = None,
+        request_budget: Any | None = None,
     ) -> None:
         self._port = port
         self.commit_sha = commit_sha
         self.schema_version = schema_version
         self._payload_chunks = payload_chunks
         self._tree_get_budget = None
+        self._request_budget = request_budget
         if tree_get_budget is not None:
             self.bind_tree_get_budget(tree_get_budget)
 
@@ -145,6 +147,7 @@ class EventLedgerPayloadChunkIndex:
         root_bytes: bytes,
         *,
         tree_get_budget: Any | None = None,
+        request_budget: Any | None = None,
     ) -> "EventLedgerPayloadChunkIndex":
         """Open only the payload-chunk root at one exact commit.
 
@@ -163,6 +166,7 @@ class EventLedgerPayloadChunkIndex:
                     commit_sha,
                     root_bytes,
                     tree_get_budget=tree_get_budget,
+                    request_budget=request_budget,
                 )
                 return cls(
                     port,
@@ -170,6 +174,7 @@ class EventLedgerPayloadChunkIndex:
                     2,
                     pair.payload_chunks,
                     tree_get_budget=tree_get_budget,
+                    request_budget=request_budget,
                 )
 
             root = json.loads(root_bytes.decode("utf-8", errors="strict"))
@@ -193,6 +198,7 @@ class EventLedgerPayloadChunkIndex:
                 node_path_sharded=True,
                 read_path_streaming=True,
                 tree_get_budget=tree_get_budget,
+                request_budget=request_budget,
             )
             return cls(
                 port,
@@ -200,6 +206,7 @@ class EventLedgerPayloadChunkIndex:
                 3,
                 tree,
                 tree_get_budget=tree_get_budget,
+                request_budget=request_budget,
             )
         except (
             CatalogueIndexError,
@@ -317,11 +324,19 @@ class EventLedgerPayloadChunkIndex:
                     "bounded v3 descriptor reads require read_file_streaming_with_budget()"
                 )
             try:
-                raw = bounded_read(
-                    self.commit_sha,
-                    descriptor_path,
-                    tree_get_budget=active_budget,
-                )
+                if self._request_budget is None:
+                    raw = bounded_read(
+                        self.commit_sha,
+                        descriptor_path,
+                        tree_get_budget=active_budget,
+                    )
+                else:
+                    raw = bounded_read(
+                        self.commit_sha,
+                        descriptor_path,
+                        tree_get_budget=active_budget,
+                        request_budget=self._request_budget,
+                    )
             except GitDataError as exc:
                 raise EventLedgerPayloadIndexError(
                     f"payload location descriptor read exceeded its Tree GET budget: {exc}"
