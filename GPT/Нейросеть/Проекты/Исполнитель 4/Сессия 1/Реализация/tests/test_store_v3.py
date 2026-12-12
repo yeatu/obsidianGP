@@ -810,7 +810,8 @@ def test_v3_artifact_store_reader_and_public_auditor_share_exact_commit() -> Non
         "payload": manifest,
     }
 
-    appended = MemoryStore(port).append_record_v3(
+    store = MemoryStore(port)
+    appended = store.append_record_v3(
         record,
         record_kind="computation_artifact",
         event_id="store-v3-artifact-reader-auditor-round-trip",
@@ -834,20 +835,43 @@ def test_v3_artifact_store_reader_and_public_auditor_share_exact_commit() -> Non
         for part, chunk in zip(persisted_parts, chunks, strict=True)
     )
 
-    # Reader must resolve all v3 locations through the payload map at the same
-    # immutable commit and expose bytes only after part and aggregate checks.
-    restored = MemoryReader(port).load_artifact_payload(
+    # Append an InteractionRecord through the same V3 Store after the artifact.
+    # Both families now share one exact EventLedger root and payload-location map.
+    interaction_record, interaction_chunks = _chunked_interaction()
+    interaction_parts = interaction_record["transcript_payload"]["parts"]
+    appended_interaction = store.append_record_v3(
+        **_append_args(
+            "store-v3-mixed-family-reader-auditor-interaction",
+            interaction_record,
+            interaction_chunks,
+        )
+    )
+    assert appended_interaction.sequence == 2
+    assert appended_interaction.commit_sha != appended.commit_sha
+
+    # Reader must resolve both v3 namespaces through the same final exact
+    # snapshot and expose bytes only after part and aggregate checks.
+    reader = MemoryReader(port)
+    restored = reader.load_artifact_payload(
         appended.object_sha256,
-        commit_sha=appended.commit_sha,
+        commit_sha=appended_interaction.commit_sha,
     )
     assert restored == payload_bytes
     assert content_digest(restored) == persisted["payload"]["sha256"]
+    restored_entries = reader.load_interaction_transcript(
+        appended_interaction.object_sha256,
+        commit_sha=appended_interaction.commit_sha,
+    )
+    expected_entries = json.loads(
+        b"".join(interaction_chunks[part["path"]] for part in interaction_parts).decode("utf-8")
+    )
+    assert restored_entries == expected_entries
 
-    # Public Auditor independently reconciles EventRecord, descriptor and
-    # physical chunk inventories, plus catalogue membership, at that commit.
+    # Public Auditor independently reconciles both EventRecords, both payload
+    # namespaces, all immutable location descriptors, and catalogue membership.
     audited = audit_event_ledger_stream(
         port,
-        appended.commit_sha,
+        appended_interaction.commit_sha,
         page_size=1,
         scan_orphan_event_records=True,
         scan_orphan_payload_chunks=True,
@@ -855,20 +879,25 @@ def test_v3_artifact_store_reader_and_public_auditor_share_exact_commit() -> Non
     )
     assert audited.complete is True
     assert audited.commit_sha == appended.commit_sha
-    assert audited.event_count == audited.verified_event_count == 1
-    assert audited.event_record_file_count == 1
+    total_payload_chunks = len(parts) + len(interaction_parts)
+    assert audited.event_count == audited.verified_event_count == 2
+    assert audited.event_record_file_count == 2
     assert audited.orphan_event_record_count == 0
-    assert audited.payload_chunks_verified == 3
-    assert audited.payload_chunk_file_count == 3
+    assert audited.payload_chunks_verified == total_payload_chunks
+    assert audited.payload_chunk_file_count == total_payload_chunks
     assert audited.orphan_payload_chunk_file_count == 0
     assert audited.audit_report is not None
     payload_counters = audited.audit_report["phase_counters"]["orphan_payload_chunks"]
-    assert payload_counters["location_reference_count"] == 3
-    assert payload_counters["location_descriptor_file_count"] == 3
-    assert payload_counters["payload_chunk_file_count"] == 3
-    assert audited.catalogue_object_files_verified == 1
-    assert audited.catalogue_object_family_counts is not None
-    assert dict(audited.catalogue_object_family_counts)["computation_artifacts"] == 1
+    assert payload_counters["location_reference_count"] == total_payload_chunks
+    assert payload_counters["location_descriptor_file_count"] == total_payload_chunks
+    assert payload_counters["payload_chunk_file_count"] == total_payload_chunks
+    assert audited.catalogue_object_files_verified == 2
+    assert dict(audited.catalogue_object_family_counts or ()) == {
+        "knowledge_records": 0,
+        "interaction_records": 1,
+        "facet_assignments": 0,
+        "computation_artifacts": 1,
+    }
 
 
 
