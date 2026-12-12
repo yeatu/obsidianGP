@@ -1895,3 +1895,46 @@ def test_candidate_v3_chunked_interaction_restores_session_and_compact_context(m
         "entry_id": "decision-v3-1",
         "decision": "Keep the V3 decision in compact context.",
     }]
+
+
+@pytest.mark.parametrize(
+    "invalid_flag",
+    [None, 0, 1, "false", [], {}],
+    ids=["none", "zero", "one", "string-false", "list", "mapping"],
+)
+def test_restore_session_rejects_non_boolean_transcript_flag_before_snapshot(
+    invalid_flag: object,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    reader = MemoryReader(_v2_port(count=1))
+
+    def unexpected_snapshot(*_args, **_kwargs):
+        pytest.fail("invalid transcript flag must be rejected before snapshot reads")
+
+    monkeypatch.setattr(reader, "_snapshot", unexpected_snapshot)
+    with pytest.raises(ValueError, match="include_transcript must be a boolean"):
+        reader.restore_session(
+            "synthetic-session",
+            include_transcript=invalid_flag,  # type: ignore[arg-type]
+        )
+
+
+@pytest.mark.parametrize(
+    "invalid_flag",
+    [None, 0, 1, "false", [], {}],
+    ids=["none", "zero", "one", "string-false", "list", "mapping"],
+)
+def test_build_recent_context_rejects_non_boolean_transcript_flag_before_snapshot(
+    invalid_flag: object,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    reader = MemoryReader(_v2_port(count=1))
+
+    def unexpected_snapshot(*_args, **_kwargs):
+        pytest.fail("invalid transcript flag must be rejected before snapshot reads")
+
+    monkeypatch.setattr(reader, "_snapshot", unexpected_snapshot)
+    with pytest.raises(ValueError, match="include_transcripts must be a boolean"):
+        reader.build_recent_context(
+            include_transcripts=invalid_flag,  # type: ignore[arg-type]
+        )
