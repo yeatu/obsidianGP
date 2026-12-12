@@ -2846,3 +2846,48 @@ def test_v3_store_rejects_unsupported_superseded_assignment_before_commit() -> N
     assert port.head == before_head == proposed.commit_sha
     assert port.commits == before_commits == 1
     assert len(port.snapshots) == before_snapshots == 2
+
+
+def test_reader_entity_and_relation_assignments_require_the_typed_logical_id() -> None:
+    from sfra_memory.reader import MemoryReader
+
+    entity_record = {
+        "format": "sfra.knowledge-record.v1",
+        "record_kind": "entity",
+        "record_id": "sha256:" + "a" * 64,
+        "body": {"entity": {"entity_id": "ent:" + "b" * 64}},
+    }
+    relation_record = {
+        "format": "sfra.knowledge-record.v1",
+        "record_kind": "relation",
+        "record_id": "sha256:" + "c" * 64,
+        "body": {"relation": {"relation_id": "rel:" + "d" * 64}},
+    }
+
+    def assignment(target_type: str, target_id: str) -> dict:
+        return {"target": {"target_type": target_type, "target_id": target_id}}
+
+    assert MemoryReader._assignment_targets_record(
+        assignment("entity", entity_record["body"]["entity"]["entity_id"]),
+        entity_record,
+    )
+    assert not MemoryReader._assignment_targets_record(
+        assignment("entity", entity_record["record_id"]),
+        entity_record,
+    )
+    assert MemoryReader._assignment_targets_record(
+        assignment("relation", relation_record["body"]["relation"]["relation_id"]),
+        relation_record,
+    )
+    assert not MemoryReader._assignment_targets_record(
+        assignment("relation", relation_record["record_id"]),
+        relation_record,
+    )
+    assert not MemoryReader._assignment_targets_record(
+        assignment("relation", entity_record["body"]["entity"]["entity_id"]),
+        entity_record,
+    )
+    assert not MemoryReader._assignment_targets_record(
+        assignment("entity", relation_record["body"]["relation"]["relation_id"]),
+        relation_record,
+    )
