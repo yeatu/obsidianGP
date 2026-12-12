@@ -2827,10 +2827,13 @@ def audit_event_ledger_stream(
                         # optional field. New Store writes require it; the Auditor
                         # verifies every non-null hash while retaining read
                         # compatibility for already persisted legacy assignments.
-                        if target_content_hash is not None and not entity_registry_audit.contains_target_revision(
-                            assignment_target_type,
-                            assignment_target_id,
-                            target_content_hash,
+                        if (
+                            target_content_hash is not None
+                            and not entity_registry_audit.contains_target_revision(
+                                assignment_target_type,
+                                assignment_target_id,
+                                target_content_hash,
+                            )
                         ):
                             raise EventLedgerStreamAuditError(
                                 f"facet assignment {assignment_target_type} target content hash does not match a prior Entity Registry revision"

@@ -1381,6 +1381,8 @@ class MemoryStore:
                 raise MemorySchemaError(
                     f"candidate facet assignment {target_type} target is missing from the exact knowledge registry"
                 )
+            # New Store writes must pin typed assignments to an immutable Registry revision.
+            # The versioned v1 schema remains permissive only for legacy reads.
             target_content_hash = expected_target.get("content_hash")
             if (
                 not isinstance(target_content_hash, str)

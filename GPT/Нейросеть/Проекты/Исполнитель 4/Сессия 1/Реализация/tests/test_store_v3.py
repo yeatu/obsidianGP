@@ -3939,9 +3939,15 @@ def test_v3_facet_assignment_requires_target_content_hash_from_exact_registry_re
         expected_target=None,
     ):
         if incoming is None and isinstance(expected_target, dict):
+            # Simulate a pre-change writer: the stored assignment omits/changes
+            # its target hash, while the old writer still checked the typed ID.
             expected_target = {
-                "target_type": expected_target.get("target_type"),
-                "target_id": expected_target.get("target_id"),
+                **expected_target,
+                "content_hash": (
+                    entity_result_a.object_sha256
+                    if assignment_target_type == "entity"
+                    else relation_result.object_sha256
+                ),
             }
         return original_registry_validator(
             head,
@@ -3988,8 +3994,9 @@ def test_v3_facet_assignment_requires_target_content_hash_from_exact_registry_re
     assert len(port.snapshots) == before_replay_snapshots
     assert port.read_file(appended.commit_sha, appended.object_path) == canonical_json_bytes(assignment)
 
-    # The independent public Auditor must reject the same historical object
-    # even when an older/bypassed writer managed to persist the Assignment.
+    # The Auditor rejects a mismatched non-null digest. Missing/null digests
+    # remain readable as legacy v1 records, while the current Store rejects
+    # them for all new writes.
     from sfra_memory.event_ledger import (
         EventLedgerStreamAuditError,
         audit_event_ledger_stream,
