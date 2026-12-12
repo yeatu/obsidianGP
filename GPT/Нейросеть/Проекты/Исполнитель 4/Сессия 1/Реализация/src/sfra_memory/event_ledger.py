@@ -484,6 +484,7 @@ class EventLedgerIndexPair:
             node_path_sharded=True,
             read_path_streaming=True,
             tree_get_budget=tree_get_budget,
+            request_budget=request_budget,
         )
         event_digests = PersistentBPlusTree.from_persisted_root(
             "mapping",
@@ -496,6 +497,7 @@ class EventLedgerIndexPair:
             node_path_sharded=True,
             read_path_streaming=True,
             tree_get_budget=tree_get_budget,
+            request_budget=request_budget,
         )
         payload_chunks = PersistentBPlusTree.from_persisted_root(
             "mapping",
@@ -508,6 +510,7 @@ class EventLedgerIndexPair:
             node_path_sharded=True,
             read_path_streaming=True,
             tree_get_budget=tree_get_budget,
+            request_budget=request_budget,
         )
         return cls(
             ordered,
