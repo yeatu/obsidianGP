@@ -1901,7 +1901,7 @@ def test_v3_store_refuses_missing_lineage_sidecar_after_assignment_history() -> 
     assert len(port.snapshots) == before_snapshots
 
 
-@pytest.mark.parametrize("stale_field", ["event_count", "event_ledger_root_sha256", "assignment_event_count"])
+@pytest.mark.parametrize("stale_field", ["event_count", "event_ledger_root_sha256", "assignment_event_count", "lineage_root_content"])
 def test_v3_store_rejects_lineage_sidecar_not_anchored_to_exact_event_ledger_head(
     stale_field: str,
 ) -> None:
@@ -1952,14 +1952,26 @@ def test_v3_store_rejects_lineage_sidecar_not_anchored_to_exact_event_ledger_hea
             "sha256:" + ("0" * 64 if expected_root != "sha256:" + ("0" * 64) else "1" * 64)
         )
     stale_sidecar_bytes = canonical_json_bytes(stale_sidecar)
+    descendant_updates = {FACET_ASSIGNMENT_LINEAGE_HEAD_PATH: stale_sidecar_bytes}
+    if stale_field == "lineage_root_content":
+        # Keep the sidecar itself unchanged and replace only the immutable root
+        # blob at its canonical path, proving the SHA-256 content binding.
+        lineage_root_path = current_sidecar_object["lineage_root_path"]
+        original_root_bytes = port.read_file(interaction.commit_sha, lineage_root_path)
+        assert isinstance(original_root_bytes, bytes)
+        stale_sidecar_bytes = current_sidecar
+        descendant_updates = {lineage_root_path: original_root_bytes + b" "}
     stale_descendant = port.commit_files(
-        {FACET_ASSIGNMENT_LINEAGE_HEAD_PATH: stale_sidecar_bytes},
+        descendant_updates,
         expected_head=interaction.commit_sha,
         message=f"synthetic descendant with stale lineage {stale_field}",
     )
     assert stale_descendant != interaction.commit_sha
     assert port.read_file(interaction.commit_sha, FACET_ASSIGNMENT_LINEAGE_HEAD_PATH) == current_sidecar
     assert port.read_file(stale_descendant, FACET_ASSIGNMENT_LINEAGE_HEAD_PATH) == stale_sidecar_bytes
+    if stale_field == "lineage_root_content":
+        assert port.read_file(interaction.commit_sha, lineage_root_path) == original_root_bytes
+        assert port.read_file(stale_descendant, lineage_root_path) == original_root_bytes + b" "
 
     # The independent public read-only Auditor must enforce the same exact
     # EventLedger anchor, not merely the append path.
