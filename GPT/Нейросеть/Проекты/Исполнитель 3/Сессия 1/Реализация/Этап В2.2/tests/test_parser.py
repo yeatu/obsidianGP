@@ -173,3 +173,92 @@ def test_parser_normalizes_deep_json_recursion_error_under_body_limit() -> None:
 
     assert error.value.code == "invalid_json"
 
+
+
+def test_parser_accepts_and_preserves_structured_search_filters():
+    parsed = IssueRequestParser().parse(issue_record(body_for(payload={
+        "query": "literal task scan",
+        "excluded_paths": ["ГП/tasks/current.md", "ГП/tasks/backlog.md"],
+        "literal_line_markers": ["- [ ] ", "- [x] ", "* [x] ", "TODO:"],
+    })))
+    assert parsed.payload["excluded_paths"] == [
+        "ГП/tasks/current.md", "ГП/tasks/backlog.md"
+    ]
+    assert parsed.payload["literal_line_markers"] == [
+        "- [ ] ", "- [x] ", "* [x] ", "TODO:"
+    ]
+
+
+@pytest.mark.parametrize(
+    "path",
+    ["/absolute.md", "../outside.md", "a/../outside.md", "a//b.md", "a" + chr(92) + "b.md", "./relative.md", "a/", " leading.md", "trailing.md ", "\tleading.md"],
+)
+def test_parser_rejects_noncanonical_excluded_paths(path):
+    with pytest.raises(IssueRequestError) as error:
+        IssueRequestParser().parse(issue_record(body_for(payload={
+            "query": "x", "excluded_paths": [path]
+        })))
+    assert error.value.code == "invalid_field"
+
+
+@pytest.mark.parametrize(
+    "markers",
+    [["TODO"], ["- [ ]"], ["TODO:", "TODO:"], ["semantic-only"], ["* [X] "]],
+)
+def test_parser_rejects_unsupported_or_duplicate_literal_markers(markers):
+    with pytest.raises(IssueRequestError) as error:
+        IssueRequestParser().parse(issue_record(body_for(payload={
+            "query": "x", "literal_line_markers": markers
+        })))
+    assert error.value.code == "invalid_field"
+
+
+def test_published_v1_and_v2_path_schemas_match_canonical_parser_boundary():
+    from pathlib import Path
+    import re
+
+    contract_root = Path(__file__).resolve().parents[1] / "Контракты"
+    invalid_paths = ("a/", " leading.md", "trailing.md ", "\tleading.md")
+    patterns = []
+    valid_paths = ("ГП/tasks/current.md", "folder name/task list.md")
+
+    for version in ("v1", "v2"):
+        schema = json.loads(
+            (contract_root / f"sfra-issue-request-{version}.schema.json").read_text(
+                encoding="utf-8"
+            )
+        )
+        pattern = schema["$defs"]["excludedSourcePath"]["pattern"]
+        patterns.append(pattern)
+        for path_value in valid_paths:
+            assert re.fullmatch(pattern, path_value), (version, path_value)
+        for path_value in invalid_paths:
+            assert not re.fullmatch(pattern, path_value), (version, path_value)
+    assert patterns[0] == patterns[1]
+
+def test_published_v1_and_v2_task_marker_schemas_match_exact_allowlist():
+    from pathlib import Path
+
+    from sfra_issue_core.parser import SUPPORTED_LITERAL_TASK_MARKERS
+
+    expected = [
+        "- [ ] ",
+        "- [x] ",
+        "- [X] ",
+        "* [ ] ",
+        "* [x] ",
+        "TODO:",
+        "FIXME:",
+        "TODO —",
+        "FIXME —",
+    ]
+    assert list(SUPPORTED_LITERAL_TASK_MARKERS) == expected
+    contract_root = Path(__file__).resolve().parents[1] / "Контракты"
+    for version in ("v1", "v2"):
+        schema = json.loads(
+            (contract_root / f"sfra-issue-request-{version}.schema.json").read_text(
+                encoding="utf-8"
+            )
+        )
+        assert schema["$defs"]["taskMarker"]["enum"] == expected
+

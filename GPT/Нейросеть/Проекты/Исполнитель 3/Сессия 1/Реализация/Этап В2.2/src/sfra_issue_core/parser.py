@@ -18,6 +18,14 @@ EXPECTED_REPOSITORY = "yeatu/obsidianGP"
 TITLE_PREFIX = "[SFRA]"
 DEFAULT_AUTHOR_ALLOWLIST = ("yeatu",)
 
+MAX_EXCLUDED_SOURCE_PATHS = 100
+MAX_EXCLUDED_SOURCE_PATH_LENGTH = 1024
+SUPPORTED_LITERAL_TASK_MARKERS = (
+    "- [ ] ", "- [x] ", "- [X] ",
+    "* [ ] ", "* [x] ",
+    "TODO:", "FIXME:", "TODO —", "FIXME —",
+)
+
 _CONTENT_HASH_RE = re.compile(r"^sha256:[0-9a-fA-F]{64}$")
 _UUID4_RE = re.compile(
     r"^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
@@ -83,6 +91,35 @@ def _positive_int(value: object, path: str) -> int:
     if isinstance(value, bool) or not isinstance(value, int) or value < 1:
         raise IssueRequestError("invalid_field", f"{path} must be an integer >= 1")
     return value
+
+
+def _excluded_paths(value: object) -> list[str]:
+    paths = _string_array(value, "payload.excluded_paths")
+    if len(paths) > MAX_EXCLUDED_SOURCE_PATHS or len(set(paths)) != len(paths):
+        raise IssueRequestError("invalid_field", "payload.excluded_paths exceeds its bound or contains duplicates")
+    for index, path in enumerate(paths):
+        parts = path.split("/")
+        if (
+            len(path) > MAX_EXCLUDED_SOURCE_PATH_LENGTH
+            or path != path.strip()
+            or path.startswith("/")
+            or chr(92) in path
+            or any(part in {"", ".", ".."} for part in parts)
+            or any(ord(char) < 32 for char in path)
+        ):
+            raise IssueRequestError("invalid_field", f"payload.excluded_paths[{index}] must be a canonical relative POSIX path")
+    return paths
+
+
+def _literal_line_markers(value: object) -> list[str]:
+    markers = _string_array(value, "payload.literal_line_markers")
+    if (
+        len(markers) > len(SUPPORTED_LITERAL_TASK_MARKERS)
+        or len(set(markers)) != len(markers)
+        or any(marker not in SUPPORTED_LITERAL_TASK_MARKERS for marker in markers)
+    ):
+        raise IssueRequestError("invalid_field", "payload.literal_line_markers contains unsupported or duplicate markers")
+    return markers
 
 
 @dataclass(frozen=True, slots=True)
@@ -269,7 +306,7 @@ class IssueRequestParser:
                 required={"query"},
                 allowed={
                     "query", "task", "entities", "facets", "budget_tokens",
-                    "known", "zones", "focus",
+                    "known", "zones", "focus", "excluded_paths", "literal_line_markers",
                 },
                 path="payload",
             )
@@ -281,6 +318,12 @@ class IssueRequestParser:
             for field in ("entities", "facets", "zones"):
                 if field in payload:
                     normalized[field] = _string_array(payload[field], f"payload.{field}")
+            if "excluded_paths" in payload:
+                normalized["excluded_paths"] = _excluded_paths(payload["excluded_paths"])
+            if "literal_line_markers" in payload:
+                normalized["literal_line_markers"] = _literal_line_markers(
+                    payload["literal_line_markers"]
+                )
             if "budget_tokens" in payload:
                 normalized["budget_tokens"] = _positive_int(
                     payload["budget_tokens"], "payload.budget_tokens"

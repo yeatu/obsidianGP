@@ -123,3 +123,39 @@ def test_parser_rejects_v2_with_both_identity_fields_missing():
     # Exact legacy v1 shape relabelled as v2 remains unsupported, preserving
     # the existing v1 regression test while rejecting the missing v2 identity.
     assert error.value.code == "unsupported_protocol"
+
+
+def test_parser_accepts_structured_search_filters_in_v2_payload():
+    parsed = IssueRequestParser().parse(issue_record(json.dumps(
+        v2_envelope(payload={
+            "query": "literal task scan",
+            "excluded_paths": ["ГП/tasks/current.md"],
+            "literal_line_markers": ["- [ ] ", "FIXME —"],
+        }),
+        separators=(",", ":"),
+    )))
+    assert parsed.snapshot_schema_version == 2
+    assert parsed.payload["excluded_paths"] == ["ГП/tasks/current.md"]
+    assert parsed.payload["literal_line_markers"] == ["- [ ] ", "FIXME —"]
+
+
+
+def test_parser_v2_rejects_unallowlisted_uppercase_bullet_marker():
+    with pytest.raises(IssueRequestError) as error:
+        IssueRequestParser().parse(issue_record(json.dumps(
+            v2_envelope(payload={
+                "query": "x",
+                "literal_line_markers": ["* [X] "],
+            }),
+            separators=(",", ":"),
+        )))
+    assert error.value.code == "invalid_field"
+
+
+def test_parser_rejects_noncanonical_excluded_path_in_v2_payload():
+    with pytest.raises(IssueRequestError) as error:
+        IssueRequestParser().parse(issue_record(json.dumps(
+            v2_envelope(payload={"query": "x", "excluded_paths": ["../outside.md"]}),
+            separators=(",", ":"),
+        )))
+    assert error.value.code == "invalid_field"

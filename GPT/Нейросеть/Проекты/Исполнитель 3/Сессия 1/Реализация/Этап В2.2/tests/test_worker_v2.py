@@ -91,7 +91,11 @@ class FakeReadSourceApplication:
 
 def v2_body(operation="search_vault", snapshot_id=SNAPSHOT_A):
     payload = (
-        {"query": "synthetic query"}
+        {
+            "query": "synthetic query",
+            "excluded_paths": ["blocked/source.md"],
+            "literal_line_markers": ["- [ ] ", "TODO:"],
+        }
         if operation == "search_vault"
         else {
             "node_id": "node_x",
@@ -158,6 +162,8 @@ def test_v2_search_consumes_exact_bound_handle_and_emits_status_v3(factory_handl
         "source_reader_error",
     ]
     assert search.calls and read_source.calls == []
+    assert search.calls[0].excluded_paths == ("blocked/source.md",)
+    assert search.calls[0].literal_line_markers == ("- [ ] ", "TODO:")
     assert store.get_status(15) is status
 
 

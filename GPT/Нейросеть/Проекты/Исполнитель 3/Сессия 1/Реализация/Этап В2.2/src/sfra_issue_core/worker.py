@@ -266,6 +266,8 @@ class IssueWorkerCore:
                 entities=tuple(payload.get("entities", ())),
                 facets=tuple(payload.get("facets", ())),
                 zones=tuple(payload.get("zones", ())),
+                excluded_paths=tuple(payload.get("excluded_paths", ())),
+                literal_line_markers=tuple(payload.get("literal_line_markers", ())),
                 known=known,
                 focus=tuple(focus),
             )
