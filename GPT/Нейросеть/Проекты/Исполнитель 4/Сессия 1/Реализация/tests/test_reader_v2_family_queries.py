@@ -1616,6 +1616,38 @@ def test_compact_interaction_projector_maps_deep_json_recursion_to_reader_error(
     assert observed == []
 
 
+def test_compact_interaction_projector_preserves_escape_state_across_chunk_boundary() -> None:
+    entry = {
+        "entry_id": "escaped-reader-entry",
+        "entry_type": "decision",
+        "content": "braces } ] [ and quote " + chr(34) + " then backslash " + chr(92),
+    }
+    encoded = canonical_json_bytes([entry])
+
+    # Split immediately after the backslash in a JSON backslash escape.
+    escaped_backslash = encoded.index(b"\\\\")
+    split_at = escaped_backslash + 1
+    assert encoded[split_at - 1 : split_at] == b"\\"
+    observed: list[dict] = []
+    projector = reader_module._JsonArrayObjectProjector(observed.append)
+    projector.feed(encoded[:split_at])
+    projector.feed(encoded[split_at:])
+    projector.finish()
+    assert observed == [entry]
+
+    # The quote escape is a distinct state transition: the backslash is the
+    # final byte of one chunk and the escaped quote is the first byte of next.
+    escaped_quote = encoded.index(bytes((92, 34)))
+    quote_split_at = escaped_quote + 1
+    assert encoded[quote_split_at - 1 : quote_split_at] == bytes((92,))
+    quote_observed: list[dict] = []
+    quote_projector = reader_module._JsonArrayObjectProjector(quote_observed.append)
+    quote_projector.feed(encoded[:quote_split_at])
+    quote_projector.feed(encoded[quote_split_at:])
+    quote_projector.finish()
+    assert quote_observed == [entry]
+
+
 def test_compact_interaction_projector_accepts_empty_and_incrementally_split_arrays() -> None:
     observed: list[dict] = []
     projector = reader_module._JsonArrayObjectProjector(observed.append)
