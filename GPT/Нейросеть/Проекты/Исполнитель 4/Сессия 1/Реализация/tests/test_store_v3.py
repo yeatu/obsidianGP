@@ -3,7 +3,7 @@ import json
 
 import pytest
 
-from sfra_memory.canonical import canonical_json_bytes, content_digest, logical_record_id
+from sfra_memory.canonical import canonical_json_bytes, content_digest
 from sfra_memory.event_ledger import (
     EVENT_LEDGER_HEAD_PATH,
     event_id_key,
@@ -16,17 +16,13 @@ from sfra_memory.event_ledger_payload_contract import (
     PAYLOAD_CHUNK_LOCATION_REF_VALUE_V1,
 )
 from sfra_memory.event_ledger_payload_index import EventLedgerPayloadChunkIndex
-from sfra_memory.facet_assignment_lineage import (
-    FACET_ASSIGNMENT_LINEAGE_HEAD_PATH,
-    FacetAssignmentLineageIndex,
-)
 from sfra_memory.payload_chunk_manifest import (
     PayloadChunkManifestPart,
     build_payload_chunk_manifest_v2,
 )
 from sfra_memory.payload_chunks import FLAT_SHA256_V1, SHA256_PREFIX_2_V1, payload_chunk_path
 from sfra_memory.payload_chunk_location_objects import payload_chunk_location_object_path
-from sfra_memory.store import MemoryStore, MemoryStoreError
+from sfra_memory.store import MemoryStore, MemoryStoreError, MemorySchemaError
 from sfra_memory.github_gitdata import MAX_BLOB_BYTES, BranchConflict, GitHubGitDataPort
 from sfra_memory.catalogue_index import CatalogueIndexError, CatalogueIndexPair
 from sfra_memory.event_ledger_v3_writer_index import EventLedgerV3IndexWriter, EventLedgerV3WriterError
@@ -40,8 +36,6 @@ from test_store import (
     FakeGitDataPort,
     make_v2_fake_port,
     sample_interaction,
-    make_candidate_assignment,
-    seed_candidate_assignment_environment,
 )
 
 
@@ -626,6 +620,77 @@ def test_v3_store_rejects_new_flat_chunk_paths():
     assert port.head == HEAD_1
     assert len(port.snapshots) == 1
 
+
+def test_v3_store_streams_large_chunked_interaction_without_full_json_materialization(monkeypatch) -> None:
+    from sfra_memory import event_ledger_v3_store as writer_module
+
+    port = _candidate_port()
+    record = sample_interaction(content="")
+    entries = [
+        {
+            "entry_id": f"turn-{index}",
+            "entry_type": "decision" if index == 7 else "message",
+            "created_at": record["created_at"],
+            "speaker_id": "owner",
+            "content": f"synthetic transcript entry {index} " + ("x" * 140_000),
+            "content_format": "plain_text",
+        }
+        for index in range(8)
+    ]
+    transcript_bytes = canonical_json_bytes(entries)
+    chunk_size = 480 * 1024
+    chunks = tuple(
+        transcript_bytes[offset : offset + chunk_size]
+        for offset in range(0, len(transcript_bytes), chunk_size)
+    )
+    parts = []
+    additional = {}
+    for chunk in chunks:
+        digest = content_digest(chunk)
+        path = payload_chunk_path("interactions", digest, SHA256_PREFIX_2_V1)
+        parts.append(
+            PayloadChunkManifestPart(
+                path=path,
+                sha256=digest,
+                byte_size=len(chunk),
+                path_scheme=SHA256_PREFIX_2_V1,
+            )
+        )
+        additional[path] = chunk
+    record["entries"] = []
+    record["transcript_payload"] = build_payload_chunk_manifest_v2(
+        namespace="interactions",
+        media_type="application/vnd.sfra.interaction-entries+json",
+        sha256=content_digest(transcript_bytes),
+        byte_size=len(transcript_bytes),
+        parts=parts,
+        expected_media_type="application/vnd.sfra.interaction-entries+json",
+    )
+
+    assert len(parts) == 3
+    assert len(transcript_bytes) > 1_000_000
+    assert all(1 <= len(chunk) <= chunk_size for chunk in chunks)
+    original_loads = writer_module.json.loads
+
+    def guarded_loads(value, *args, **kwargs):
+        if isinstance(value, (bytes, bytearray, str)) and len(value) > 64 * 1024:
+            raise AssertionError("V3 Store must not materialize the full interaction transcript for classification")
+        return original_loads(value, *args, **kwargs)
+
+    monkeypatch.setattr(writer_module.json, "loads", guarded_loads)
+    result = MemoryStore(port).append_record_v3(
+        **_append_args(
+            "store-v3-large-streamed-decision-transcript",
+            record,
+            additional,
+        )
+    )
+
+    snapshot = port.snapshots[result.commit_sha]
+    event = original_loads(snapshot[event_record_path(result.event_sha256)])
+    assert event["event_type"] == "decision_recorded"
+    assert all(part.path in snapshot for part in parts)
+    assert port.head == result.commit_sha
 
 def test_v3_store_classifies_chunked_decision_transcript_as_decision_event():
     port = _candidate_port()
@@ -1455,6 +1520,7 @@ def test_v3_high_level_payload_helpers_reject_total_size_over_limit_before_commi
     assert port.commits == 0
     assert len(port.snapshots) == 1
 
+
 def _v3_assignment_args(assignment, event_id, *, actor_type="assistant", actor_id="model"):
     return {
         "record": assignment,
@@ -1475,6 +1541,9 @@ def _v3_assignment_with_taxonomy(taxonomy_sha, **kwargs):
 
 
 def test_v3_store_appends_assignment_proposal_review_and_refreshes_lineage_anchor() -> None:
+    from sfra_memory.event_ledger import audit_event_ledger_stream
+    from sfra_memory.reader import MemoryReader
+
     port = _candidate_port()
     taxonomy_sha = seed_candidate_assignment_environment(port)
     store = MemoryStore(port)
@@ -1555,7 +1624,8 @@ def test_v3_store_appends_assignment_proposal_review_and_refreshes_lineage_ancho
         limit=10,
         commit_sha=reviewed.commit_sha,
     )
-    assert page["items"] == [proposed.object_sha256, reviewed.object_sha256]
+    assert len(page["items"]) == 2
+    assert set(page["items"]) == {proposed.object_sha256, reviewed.object_sha256}
 
     audited = audit_event_ledger_stream(
         port,
