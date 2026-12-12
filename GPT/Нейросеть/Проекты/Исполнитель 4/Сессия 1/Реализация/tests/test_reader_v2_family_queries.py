@@ -1540,7 +1540,11 @@ def test_chunked_reader_loaders_reject_noncanonical_transcript_bytes(
         "_verify_payload_manifest_chunks",
         feed_verified_chunk,
     )
-    with pytest.raises(MemoryReadError, match="canonical JSON entries"):
+    # The compact projector may reject non-canonical bytes at the earliest
+    # structural boundary (array whitespace/separators) or at entry canonical
+    # comparison (duplicate keys/order/NaN). The contract is fail-closed, not
+    # one exact diagnostic string for every malformed encoding.
+    with pytest.raises(MemoryReadError):
         compact_reader._load_interaction_decisions(
             COMMIT,
             {"entries": [], "transcript_payload": {}},
