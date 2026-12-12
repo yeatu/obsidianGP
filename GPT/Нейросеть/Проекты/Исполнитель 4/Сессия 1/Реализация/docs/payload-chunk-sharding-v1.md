@@ -122,3 +122,16 @@ All candidates remain Draft pending owner acceptance. Nothing was merged or prom
 
 
 - **#937 Reader duplicate — closed unmerged:** its reader.py and test_store_v3.py blobs are byte-identical to the corresponding two-file delta in #935 (reader.py blob `ae63aacee666813917af646291c976b9fd4d119c`; test blob `52b3bfe5f6d1cf61e6dc261b7263ebf4b6182b7a`). The canonical combined candidate is #935 on top of #933; #937 adds no unique implementation or regression coverage and was closed without merge. #935 exact-head Foundation **911 passed** (#48995693593), Producer Integration **2 passed** (#48995693550), and an independent non-approval review found no blocker.
+
+
+## Reader record-kind binding follow-up — exact combined HEAD (12 December 2026)
+
+Canonical chain: **#923 → #927 → #933 → #935**.
+
+[#935](https://github.com/yeatu/obsidianGP/pull/935) exact HEAD `c5664946c0dbf2ca769256df5bff2f79afa6d009`, based on #933 `5f7e3e7e0a97c05678d411831be107920b25423a`, now requires both typed stable ID and matching `record_kind` for Entity/Relation assignment targets. Entity must match only an Entity record's `entity_id`; Relation must match only a Relation record's `relation_id`. The two additional negative cases reject an otherwise correctly shaped ID embedded in the wrong record kind. Knowledge `record_id` and cross-type IDs remain rejected.
+
+Exact-head CI:
+- Foundation: **911 passed in 76.84s**, [#48996306413](https://github.com/yeatu/obsidianGP/actions/runs/48996306413).
+- Synthetic Producer Integration: **2 passed in 0.81s**, [#48996306412](https://github.com/yeatu/obsidianGP/actions/runs/48996306412).
+
+**#934 and #937 are closed unmerged** as duplicate Reader children. #935 is the sole canonical combined Reader/lifecycle child. It remains Draft pending review and owner acceptance; no merge or production rollout.
