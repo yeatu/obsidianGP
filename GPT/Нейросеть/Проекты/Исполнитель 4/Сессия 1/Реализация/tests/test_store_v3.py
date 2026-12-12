@@ -703,20 +703,21 @@ def test_v3_store_streams_valid_utf8_codepoint_across_payload_chunk_boundary() -
             "entry_type": "message",
             "created_at": record["created_at"],
             "speaker_id": "owner",
-            "content": "prefix-Ж-suffix",
+            "content": "prefix-😀-suffix",
             "content_format": "plain_text",
         }
     ]
     transcript_bytes = canonical_json_bytes(entries)
-    codepoint = "Ж".encode("utf-8")
+    codepoint = "😀".encode("utf-8")
+    assert len(codepoint) == 4
     codepoint_start = transcript_bytes.index(codepoint)
-    split_at = codepoint_start + 1
-    assert transcript_bytes[split_at - 1 : split_at + 1] == codepoint
+    split_at = codepoint_start + 2
+    assert transcript_bytes[split_at - 2 : split_at + 2] == codepoint
 
     chunks = (transcript_bytes[:split_at], transcript_bytes[split_at:])
     assert len(chunks) == 2
-    assert chunks[0][-1:] == codepoint[:1]
-    assert chunks[1][:1] == codepoint[1:]
+    assert chunks[0][-2:] == codepoint[:2]
+    assert chunks[1][:2] == codepoint[2:]
 
     parts = []
     additional = {}
