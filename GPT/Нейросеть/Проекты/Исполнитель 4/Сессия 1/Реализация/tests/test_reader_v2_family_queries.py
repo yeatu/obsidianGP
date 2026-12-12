@@ -2298,3 +2298,60 @@ def test_explicit_invalid_commit_sha_never_falls_back_to_branch_head_before_read
 
     assert branch_head_calls == []
     assert port.calls == []
+
+
+
+@pytest.mark.parametrize(
+    "invalid_limit",
+    [True, False, 0, 1001, "10"],
+    ids=["true-is-not-int", "false-is-not-int", "zero", "above-maximum", "string"],
+)
+def test_list_knowledge_records_rejects_invalid_limit_before_snapshot(
+    invalid_limit: object,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    reader = MemoryReader(_v2_port(count=1))
+
+    def unexpected_snapshot(*_args, **_kwargs):
+        pytest.fail("invalid knowledge-list limit must be rejected before snapshot reads")
+
+    monkeypatch.setattr(reader, "_snapshot", unexpected_snapshot)
+    with pytest.raises(ValueError, match="limit must be between 1 and 1000"):
+        reader.list_knowledge_records(limit=invalid_limit)  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize(
+    "reader_method,invalid_digest",
+    [
+        pytest.param("load_interaction_transcript", "", id="interaction-empty"),
+        pytest.param("load_interaction_transcript", None, id="interaction-none"),
+        pytest.param("load_interaction_transcript", COMMIT, id="interaction-raw-git-sha"),
+        pytest.param("load_interaction_transcript", "sha256:" + "A" * 64, id="interaction-uppercase"),
+        pytest.param("load_interaction_transcript", [], id="interaction-list"),
+        pytest.param("load_artifact_payload", "", id="artifact-empty"),
+        pytest.param("load_artifact_payload", None, id="artifact-none"),
+        pytest.param("load_artifact_payload", COMMIT, id="artifact-raw-git-sha"),
+        pytest.param("load_artifact_payload", "sha256:" + "a" * 63, id="artifact-short"),
+        pytest.param("load_artifact_payload", {}, id="artifact-mapping"),
+    ],
+)
+def test_single_object_reader_rejects_invalid_digest_before_snapshot(
+    reader_method: str,
+    invalid_digest: object,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    reader = MemoryReader(_v2_port(count=1))
+
+    def unexpected_snapshot(*_args, **_kwargs):
+        pytest.fail("invalid object digest must be rejected before snapshot reads")
+
+    monkeypatch.setattr(reader, "_snapshot", unexpected_snapshot)
+    with pytest.raises(MemoryReadError, match="object reference is not an exact SHA-256 identity"):
+        if reader_method == "load_interaction_transcript":
+            reader.load_interaction_transcript(
+                invalid_digest,  # type: ignore[arg-type]
+            )
+        else:
+            reader.load_artifact_payload(
+                invalid_digest,  # type: ignore[arg-type]
+            )
