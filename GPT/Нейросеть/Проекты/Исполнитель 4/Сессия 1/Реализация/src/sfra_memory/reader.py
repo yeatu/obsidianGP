@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import heapq
 import json
 import re
+from datetime import datetime, timezone
 from functools import lru_cache
 from importlib.resources import files
 from collections.abc import Mapping, Sequence
@@ -83,6 +85,43 @@ def _validate_catalogue_v2(catalogue: Mapping[str, Any]) -> None:
     except ValidationError:
         # Catalogue fields are metadata, but keep the error projection stable and terse.
         raise MemoryReadError("v2 catalogue failed strict schema validation") from None
+
+
+def _candidate_created_at(record: Mapping[str, Any]) -> tuple[bool, datetime]:
+    """Return an absolute UTC creation-time key; legacy records without one sort last."""
+    value = record.get("created_at")
+    if not isinstance(value, str):
+        return False, datetime.min.replace(tzinfo=timezone.utc)
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        if parsed.tzinfo is None or parsed.utcoffset() is None:
+            raise MemoryReadError("record created_at must include a timezone")
+        normalized = parsed.astimezone(timezone.utc)
+    except MemoryReadError:
+        raise
+    except (OverflowError, ValueError):
+        raise MemoryReadError(
+            "record created_at is not a representable timezone-aware ISO 8601 timestamp"
+        ) from None
+    return True, normalized
+
+
+def _sort_candidates_newest(candidates: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Return record candidates in the same deterministic newest-first order used by combined search.
+
+    Catalogue append order and interaction session order are not necessarily
+    global creation-time order (for example, imported or delayed records).
+    Combined search takes a bounded window from each family before merging, so
+    each family must select its window using the same key as the final merge.
+    """
+    return sorted(
+        candidates,
+        key=lambda item: (
+            _candidate_created_at(item["record"]),
+            item["object_sha256"],
+        ),
+        reverse=True,
+    )
 
 
 class MemoryReader:
@@ -1225,6 +1264,7 @@ class MemoryReader:
             taxonomy=taxonomy,
             include_descendants=include_descendants,
         )
+        selected = _sort_candidates_newest(selected)
         return {
             "format": "sfra.knowledge-query-result.v1",
             "memory_branch": MEMORY_BRANCH,
@@ -1342,6 +1382,7 @@ class MemoryReader:
             taxonomy=taxonomy,
             include_descendants=include_descendants,
         )
+        selected = _sort_candidates_newest(selected)
         return {
             "format": "sfra.interaction-query-result.v1",
             "memory_branch": MEMORY_BRANCH,
@@ -1665,6 +1706,7 @@ class MemoryReader:
         artifacts_by_id: dict[str, dict[str, Any]] = {}
         ordered: list[dict[str, Any]] = []
         candidates: list[dict[str, Any]] = []
+        newest_heap: list[tuple[tuple[bool, datetime], str, dict[str, Any]]] = []
         for digest in reversed(digests):
             record = self._load_object(head, digest)
             if record.get("format") != "sfra.computation-artifact.v1":
@@ -1674,7 +1716,7 @@ class MemoryReader:
                 raise MemoryReadError("computation artifact logical identity is invalid")
             if logical_record_id(record, "artifact_id") != artifact_id:
                 raise MemoryReadError("computation artifact logical identity does not match its content")
-            if artifact_id in artifacts_by_id:
+            if has_facet_filter and artifact_id in artifacts_by_id:
                 raise MemoryReadError("multiple computation artifacts share one logical identity")
 
             kind = record.get("artifact_kind")
@@ -1716,15 +1758,18 @@ class MemoryReader:
             artifact = {"object_sha256": digest, "record": record}
             if not has_facet_filter:
                 if matches_base_filters(record, node_refs, interaction_refs):
-                    candidates.append(artifact)
-                    if len(candidates) >= limit:
-                        break
+                    heap_item = (_candidate_created_at(record), digest, artifact)
+                    if len(newest_heap) < limit:
+                        heapq.heappush(newest_heap, heap_item)
+                    elif heap_item[:2] > newest_heap[0][:2]:
+                        heapq.heapreplace(newest_heap, heap_item)
                 continue
             artifacts_by_id[artifact_id] = artifact
             ordered.append(artifact)
 
         if not has_facet_filter:
-            return candidates
+            newest_heap.sort(key=lambda item: (item[0], item[1]), reverse=True)
+            return [item[2] for item in newest_heap]
 
         assignments_by_artifact: dict[str, list[dict[str, Any]]] = {}
         taxonomy = None
@@ -1789,7 +1834,7 @@ class MemoryReader:
             except (FacetValidationError, ValueError):
                 raise MemoryReadError("computation artifact facet query is invalid") from None
 
-        return candidates[:limit]
+        return _sort_candidates_newest(candidates)[:limit]
     def query_memory_records(
         self,
         required_facets: tuple[Mapping[str, Any], ...] | list[Mapping[str, Any]] = (),
@@ -1901,7 +1946,7 @@ class MemoryReader:
         ]
         merged.sort(
             key=lambda item: (
-                item["record"].get("created_at", ""),
+                _candidate_created_at(item["record"]),
                 item.get("object_sha256", ""),
                 item["family"],
             ),
