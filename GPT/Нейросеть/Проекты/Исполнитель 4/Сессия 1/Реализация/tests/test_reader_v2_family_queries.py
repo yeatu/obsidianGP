@@ -1293,3 +1293,30 @@ def test_candidate_v2_store_interaction_transcript_round_trips_from_chunks() -> 
         len(snapshot[part["path"]]) == part["byte_size"]
         for part in manifest["parts"]
     )
+
+
+def test_v1_session_and_recent_context_keep_strict_facet_assignment_validation() -> None:
+    from test_reader import _facet_reader_port
+
+    port = _facet_reader_port()
+    catalogue = json.loads(port.files["memory/v1/catalogue/current.json"])
+    missing_digest = catalogue["facet_assignments"][0]
+    missing_path = (
+        "memory/v1/objects/sha256/"
+        f"{missing_digest.split(':', 1)[1]}.json"
+    )
+    del port.files[missing_path]
+
+    reader = MemoryReader(port)
+    with pytest.raises(
+        MemoryReadError,
+        match="referenced immutable memory object is missing",
+    ):
+        reader.restore_session("no-v1-session")
+
+    with pytest.raises(
+        MemoryReadError,
+        match="referenced immutable memory object is missing",
+    ):
+        reader.build_recent_context(states=None)
+
