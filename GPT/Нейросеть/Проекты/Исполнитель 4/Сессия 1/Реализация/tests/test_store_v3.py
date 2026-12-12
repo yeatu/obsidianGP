@@ -240,6 +240,46 @@ def test_v3_high_level_interaction_rejects_single_oversized_string_before_nfc_sc
     assert len(port.snapshots) == 1
 
 
+def test_v3_high_level_interaction_rejects_same_size_mutation_between_streaming_passes():
+    class MutatingEntry(dict):
+        def __init__(self, value):
+            super().__init__(value)
+            self.content_reads = 0
+
+        def __getitem__(self, key):
+            value = dict.__getitem__(self, key)
+            if key == "content":
+                self.content_reads += 1
+                if self.content_reads > 1:
+                    # Same encoded byte length, different transcript bytes.
+                    return "y" * len(value)
+            return value
+
+    port = _candidate_port()
+    original_head = port.head
+    interaction = sample_interaction(content="")
+    entry = dict(interaction["entries"][0])
+    entry["content"] = "x" * 300_000
+    interaction["entries"] = [MutatingEntry(entry)]
+
+    with pytest.raises(
+        MemoryStoreError,
+        match="interaction transcript changed while bounded chunks were being built",
+    ):
+        MemoryStore(port).append_interaction_record_v3(
+            interaction,
+            event_id="store-v3-transcript-mutation-between-passes",
+            actor_type="user",
+            actor_id="synthetic-test",
+            created_at=interaction["created_at"],
+        )
+
+    assert interaction["entries"][0].content_reads == 2
+    assert port.head == original_head
+    assert port.commits == 0
+    assert len(port.snapshots) == 1
+
+
 def test_v3_high_level_interaction_preflights_single_field_before_nfc_scan(monkeypatch):
     from sfra_memory import store as store_module
 
