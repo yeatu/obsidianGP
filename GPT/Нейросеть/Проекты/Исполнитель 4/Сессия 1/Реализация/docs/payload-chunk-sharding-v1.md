@@ -233,3 +233,15 @@ This checkpoint supersedes earlier snapshot-status entries above where the same 
 - #942 (public taxonomy Store history tests) and #943 (V3 Entity Registry Reader tests) remain test-only children of the older #929 head 9550f047.... Their recorded exact-head checks were green, but they must be restacked after #929 is synchronized.
 
 All candidates remain Draft and unmerged. No production payloads, live source/Vault data, migration, taxonomy activation, W1, deployment, permissions or Gateway work is included.
+
+
+## Latest 65k replay and B+ point-lookup status — 12 December 2026
+
+- **#938 successful 65,537-event public Auditor replay:** [Draft PR #938](https://github.com/yeatu/obsidianGP/pull/938), HEAD `a4f10d4640acb96e28abed55c564580755559cac`, based on #944. Foundation **904 passed in 822.09s** (#49002988387); Producer Integration **2 passed** (#49002988452). At page size 64, this validates 65,537 events/1,025 pages, EventRecord and canonical payload bytes, all mapping roots, hash-chain continuity, exact commit pinning and zero orphan EventRecords. Fixture uses leaf capacity/fanout 32/32.
+- **#946 fanout-256 alternative:** [Draft PR #946](https://github.com/yeatu/obsidianGP/pull/946), HEAD `d33c5f09067cb77563d6600c4609f79b369684c7`; Producer Integration **2 passed** (#49002654262). Foundation #49002654174 was cancelled at the 15-minute job ceiling while pytest remained at 47%, without assertion failure. It is not a passing 65k result.
+- **#953 allocation-free B+ point lookup:** [Draft PR #953](https://github.com/yeatu/obsidianGP/pull/953), HEAD `f9a395ddac631d7c157e6b8a22ded6c223d5a5a3`, based on #947 HEAD `12862db93b65e0fd9823274e3c56a48636bc1991`. It avoids constructing every sibling NodeRef and a maxima array per point lookup, and avoids a temporary leaf-key list. Producer Integration **in progress** (#49004425655); Foundation **in progress** (#49004425740). Test-only allocation assertion covers fanout 3/16/256.
+- **#947 private page-aware membership helper:** HEAD `12862db93b65e0fd9823274e3c56a48636bc1991`; Foundation **903 passed in 184.85s** (#49003270022), Producer **2 passed** (#49003270075). The Auditor skips only the ordered lookup already satisfied by the page; ID/digest mapping checks and ordinary full verifier remain.
+- **#922/#929 taxonomy chain:** #922 HEAD `bc29132d7ae2d51d85b652c3b63c2dd1815fa3ee` passed **921+2** (#49003400268/#49003400277); child #929 HEAD `dfefb66e158bef5e1e8042bbd9f3bcb6ebf7f0ae` based on that head passed **928+2** (#49003844182/#49003844210). Both remain Draft.
+- **#884 docs baseline:** previous HEAD `bb73c446828c256014c34c60d351012042a79ef4` passed Foundation **827 in 140.33s** (#49003903006) and Producer **2 in 1.20s** (#49003903021); this docs update requires its own exact-head checks.
+
+No one-million-event public-Auditor claim is made. #891's one-million-reference B+ traversal remains separate evidence. All candidates remain Draft/open and unmerged; no production write, migration, taxonomy activation, W1, live source/Vault reads or Gateway work.
