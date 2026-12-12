@@ -108,6 +108,11 @@ def has_literal_task_marker(raw_text: str, markers: Sequence[str]) -> bool:
     html_comment = False
     html_code_tag: str | None = None
     for line in re.split(r"\r\n|\r|\n", raw_text):
+        if html_code_tag is not None:
+            if re.search(fr"</{html_code_tag}\s*>", line, flags=re.IGNORECASE):
+                html_code_tag = None
+            continue
+
         fence_match = re.match(r"^ {0,3}(\x60{3,}|~{3,})", line)
         if fence_char is not None:
             if fence_match:
@@ -148,10 +153,6 @@ def has_literal_task_marker(raw_text: str, markers: Sequence[str]) -> bool:
         line = "".join(visible_parts)
 
         # Raw HTML code/quote containers are not active Markdown task lists.
-        if html_code_tag is not None:
-            if re.search(fr"</{html_code_tag}\s*>", line, flags=re.IGNORECASE):
-                html_code_tag = None
-            continue
         html_tag_match = re.match(
             r"^ {0,3}<(pre|code|script|style|textarea|blockquote)\b[^>]*>",
             line,
