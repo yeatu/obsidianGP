@@ -245,3 +245,28 @@ All candidates remain Draft and unmerged. No production payloads, live source/Va
 - **#884 docs baseline:** previous HEAD `bb73c446828c256014c34c60d351012042a79ef4` passed Foundation **827 in 140.33s** (#49003903006) and Producer **2 in 1.20s** (#49003903021); this docs update requires its own exact-head checks.
 
 No one-million-event public-Auditor claim is made. #891's one-million-reference B+ traversal remains separate evidence. All candidates remain Draft/open and unmerged; no production write, migration, taxonomy activation, W1, live source/Vault reads or Gateway work.
+
+
+
+## Exact-head Store / Reader / taxonomy checkpoint — 12 December 2026 (latest)
+
+This block supersedes older status entries above for the same candidates. Results apply only to the exact SHA listed.
+
+### Store / Reader integrity
+
+- **#919 composite candidate V3 snapshot:** current exact HEAD `084a2308dc3141d99e40940539960ad8038d4c23`, base #945 `6c2a5221c75ae25f9de3f25a426e67fc853663a5`. It validates Entity, Relation, Interaction, Artifact and facet assignments through Store, Reader and Auditor on one synthetic immutable commit. Refresh the Foundation/Producer result from the live PR before treating this SHA as newly verified; the earlier exact-head pass on `80abf30c...` does not transfer.
+- **#945 Knowledge replay Registry integrity:** HEAD `6c2a5221c75ae25f9de3f25a426e67fc853663a5`. Foundation **913 passed in 95.48s** (#49003149258); Producer **2 passed** (#49003149174). Idempotent Entity/Relation replay validates the whole current exact-descendant Registry, including immutable object bytes, revisions and Relation endpoints.
+- **#954 typed assignment replay integrity:** HEAD `8fb1ee59d54fbebe2ef3f499a11ea71659126a3b`, based on #919 HEAD `084a2308dc3141d99e40940539960ad8038d4c23`. Foundation **918 passed in 123.54s** (#49005382066); Producer **2 passed** (#49005382008). Entity and Relation assignment replay rejects both corrupt current Registry objects and assignments whose typed target ID is absent, without another commit/snapshot.
+- **#953 B+ allocation path:** HEAD `b645f7f1eb73f6fa7870a85df516f2fa78a067c5`; Foundation **906 passed in 240.11s** (#49004925501); Producer **2 passed** (#49004925520). Persisted internal node validation retains all descriptor/range/order checks without allocating sibling NodeRefs; lookups materialize only the selected child.
+- **#957 optimized 65k Auditor child:** HEAD `06ac6037755e5a28f8327d2b745dae2a3fa8712b`, based on #953. Both scale points are explicitly parameterized after a missing-decorator fix. Producer **2 passed** (#49005803873); Foundation **in progress** (#49005803876). Await exact-head Foundation before calling the optimized 65k replay validated.
+- **#938 previous validated scale candidate:** HEAD `a4f10d4640acb96e28abed55c564580755559cac`; Foundation **904 passed in 822.09s** (#49002988387); Producer **2 passed** (#49002988452). This pass is before #953's B+ allocation changes and is not transferred to #957.
+
+### Taxonomy proposal/replay
+
+- **#922 candidate taxonomy proposal:** HEAD `bc29132d7ae2d51d85b652c3b63c2dd1815fa3ee`; Foundation **921 passed in 96.71s** (#49003400268); Producer **2 passed** (#49003400277). Exact canonical version/status inventory, same-count substitution rejection and pre-expansion capacity guard are present.
+- **#929 EventRecord-backed taxonomy history:** HEAD `dfefb66e158bef5e1e8042bbd9f3bcb6ebf7f0ae`, synchronized on #922. Foundation **928 passed in 108.73s** (#49003844182); Producer **2 passed** (#49003844210). It reconciles exact EventRecord snapshot/payload refs, chronological timeline and catalogue pointer.
+- **#952 preferred review-state idempotent replay fix:** HEAD `9919a720a79c687eed5cf6675f317ca11f4a3394`; Foundation **933 passed in 123.06s** (#49005114313); Producer **2 passed** (#49005114296). Explicit reserve-slot mode keeps terminal review v501 readable at the exact 1,000-snapshot ceiling while denying another proposal that needs slot 1,001. Same-count version/status substitutions are rejected.
+- **#956/#958 alternative replay variants:** both exact-head Foundation and Producer checks passed (#956: 934 passed in 90.37s, #49005381065; Producer #49005381062; #958: 934 passed in 110.06s, #49005617895; Producer #49005617863). These use status-derived reservation behavior and overlap #952. #952 is preferred for integration because the reservation contract is explicit and public replay call behavior is asserted.
+- **#950 failed alternative:** Foundation 1 failed/933 passed (#49004778418) because a capacity fixture used unrelated synthetic taxonomy IDs and failed the earlier identity-set check. #952 is the corrected candidate.
+
+All V3/Reader candidates remain Draft/open and unmerged. No production write, live payload, source/Vault read, migration, taxonomy activation, W1, permission/deployment change or Gateway work is included.
