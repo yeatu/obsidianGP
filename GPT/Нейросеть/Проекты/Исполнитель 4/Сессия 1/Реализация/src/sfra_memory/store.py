@@ -106,6 +106,12 @@ def _iter_canonical_json_bytes(value: Any) -> Iterator[bytes]:
     """Yield canonical JSON bytes in bounded fragments without joining the document."""
 
     def encode_string(text: str) -> Iterator[bytes]:
+        # UTF-8 output is never shorter than the number of Unicode code points.
+        # Reject a single impossible field before the full NFC scan.
+        if len(text) > _MAX_ARTIFACT_BYTES:
+            raise MemoryStoreError(
+                "interaction transcript exceeds the configured total size limit"
+            )
         if not unicodedata.is_normalized("NFC", text):
             raise CanonicalizationError("string must use Unicode NFC normalization")
         yield b'"'
