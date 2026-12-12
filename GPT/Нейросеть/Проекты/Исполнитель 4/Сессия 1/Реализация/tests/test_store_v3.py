@@ -3876,6 +3876,30 @@ def test_v3_entity_registry_reader_hydrates_v3_entity_and_relation_assignments()
     assert pre_assignment_relations["relations"][0]["facet_assignments"] == []
     assert appended_entity_assignment.sequence == appended_relation.sequence + 1
     assert appended_relation_assignment.sequence == appended_entity_assignment.sequence + 1
+    from sfra_memory.event_ledger import audit_event_ledger_stream
+
+    audited = audit_event_ledger_stream(
+        port,
+        appended_relation_assignment.commit_sha,
+        page_size=1,
+        scan_orphan_event_records=True,
+        scan_orphan_facet_assignment_references=True,
+        scan_catalogue_objects=True,
+    )
+    assert audited.complete is True
+    assert audited.commit_sha == appended_relation_assignment.commit_sha
+    assert audited.event_count == audited.verified_event_count == 5
+    assert audited.facet_assignment_events_verified == 2
+    assert audited.facet_assignment_reference_file_count == 2
+    assert audited.orphan_facet_assignment_reference_count == 0
+    assert audited.orphan_event_record_count == 0
+    assert audited.catalogue_object_files_verified == 5
+    assert dict(audited.catalogue_object_family_counts or ()) == {
+        "knowledge_records": 3,
+        "interaction_records": 0,
+        "facet_assignments": 2,
+        "computation_artifacts": 0,
+    }
     assert first.sequence == 1
     assert second.sequence == 2
 
