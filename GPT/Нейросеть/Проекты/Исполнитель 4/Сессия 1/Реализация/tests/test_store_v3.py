@@ -1584,3 +1584,785 @@ def test_v3_high_level_payload_helpers_reject_total_size_over_limit_before_commi
     assert port.head == before
     assert port.commits == 0
     assert len(port.snapshots) == 1
+
+
+def test_v3_writer_retries_after_a_competing_v3_append_wins_fast_forward_race() -> None:
+    class CompetingV3AppendPort(FakeGitDataPort):
+        def __init__(self):
+            super().__init__()
+            self.inject_competing_append = True
+            self.competing_result = None
+            self.commit_attempts = 0
+
+        def commit_files(self, updates, *, expected_head, message, branch=BRANCH):
+            self.commit_attempts += 1
+            if self.inject_competing_append:
+                self.inject_competing_append = False
+                # A second v3 Store commits a real interaction while the
+                # original writer is inside its expected-head commit attempt.
+                self.competing_result = MemoryStore(self).append_record_v3(
+                    **_append_args(
+                        "store-v3-concurrent-winner",
+                        sample_interaction("competing v3 writer committed first"),
+                    )
+                )
+            # The original caller now reaches the ordinary exact-head guard
+            # with its stale expected_head and receives BranchConflict.
+            return super().commit_files(
+                updates,
+                expected_head=expected_head,
+                message=message,
+                branch=branch,
+            )
+
+    port = _candidate_port(CompetingV3AppendPort())
+    original = MemoryStore(port).append_record_v3(
+        **_append_args(
+            "store-v3-original-writer-retries",
+            sample_interaction("original v3 writer retries on the new head"),
+        )
+    )
+
+    assert port.competing_result is not None
+    assert port.competing_result.sequence == 1
+    assert original.sequence == 2
+    assert original.commit_sha == port.head
+    assert original.commit_sha != port.competing_result.commit_sha
+    assert port.commit_attempts == 3  # winner, stale attempt, successful retry
+    assert port.commits == 2
+    assert len(port.snapshots) == 3
+    assert port.force_used is False
+
+    final_snapshot = port.snapshots[original.commit_sha]
+    final_head = json.loads(final_snapshot[EVENT_LEDGER_HEAD_PATH])
+    assert final_head["event_count"] == 2
+    assert final_head["sequence"] == 2
+    assert final_head["previous_event_sha256"] == port.competing_result.event_sha256
+    assert json.loads(
+        final_snapshot[event_record_path(original.event_sha256)]
+    )["previous_event_sha256"] == port.competing_result.event_sha256
+
+    from sfra_memory.event_ledger import audit_event_ledger_stream
+
+    audited = audit_event_ledger_stream(
+        port,
+        original.commit_sha,
+        page_size=1,
+        scan_orphan_event_records=True,
+        scan_catalogue_objects=True,
+    )
+    assert audited.complete is True
+    assert audited.commit_sha == original.commit_sha
+    assert audited.event_count == audited.verified_event_count == 2
+    assert audited.event_record_file_count == 2
+    assert audited.orphan_event_record_count == 0
+    assert audited.catalogue_object_files_verified == 2
+    assert dict(audited.catalogue_object_family_counts or ()) == {
+        "knowledge_records": 0,
+        "interaction_records": 2,
+        "facet_assignments": 0,
+        "computation_artifacts": 0,
+    }
+
+
+def test_v3_writer_rejects_competing_reuse_of_event_id_with_different_payload() -> None:
+    from sfra_memory.store import IdempotencyConflict
+
+    class CompetingSameEventIdPort(FakeGitDataPort):
+        def __init__(self):
+            super().__init__()
+            self.inject_competing_append = True
+            self.competing_result = None
+            self.commit_attempts = 0
+
+        def commit_files(self, updates, *, expected_head, message, branch=BRANCH):
+            self.commit_attempts += 1
+            if self.inject_competing_append:
+                self.inject_competing_append = False
+                self.competing_result = MemoryStore(self).append_record_v3(
+                    **_append_args(
+                        "store-v3-concurrent-same-event-id",
+                        sample_interaction("competing writer owns this event ID"),
+                    )
+                )
+            return super().commit_files(
+                updates,
+                expected_head=expected_head,
+                message=message,
+                branch=branch,
+            )
+
+    port = _candidate_port(CompetingSameEventIdPort())
+    with pytest.raises(IdempotencyConflict):
+        MemoryStore(port).append_record_v3(
+            **_append_args(
+                "store-v3-concurrent-same-event-id",
+                sample_interaction("stale writer attempted different content"),
+            )
+        )
+
+    assert port.competing_result is not None
+    assert port.competing_result.sequence == 1
+    assert port.head == port.competing_result.commit_sha
+    assert port.commit_attempts == 2  # winner commit and stale original attempt
+    assert port.commits == 1
+    assert len(port.snapshots) == 2
+    assert port.force_used is False
+
+    snapshot = port.snapshots[port.head]
+    head = json.loads(snapshot[EVENT_LEDGER_HEAD_PATH])
+    assert head["event_count"] == 1
+    assert head["event_id_key"] == event_id_key("store-v3-concurrent-same-event-id")
+
+    from sfra_memory.event_ledger import audit_event_ledger_stream
+
+    audited = audit_event_ledger_stream(
+        port,
+        port.head,
+        page_size=1,
+        scan_orphan_event_records=True,
+        scan_catalogue_objects=True,
+    )
+    assert audited.complete is True
+    assert audited.event_count == audited.verified_event_count == 1
+    assert audited.event_record_file_count == 1
+    assert audited.orphan_event_record_count == 0
+    assert audited.catalogue_object_files_verified == 1
+    assert dict(audited.catalogue_object_family_counts or ()) == {
+        "knowledge_records": 0,
+        "interaction_records": 1,
+        "facet_assignments": 0,
+        "computation_artifacts": 0,
+    }
+
+
+def test_v3_writer_concurrent_same_idempotency_key_becomes_exact_replay() -> None:
+    event_id = "store-v3-concurrent-same-event"
+    record = sample_interaction("identical competing v3 interaction payload")
+
+    class ConcurrentSameV3EventPort(FakeGitDataPort):
+        def __init__(self):
+            super().__init__()
+            self.inject_competing_append = True
+            self.competing_result = None
+            self.commit_attempts = 0
+
+        def commit_files(self, updates, *, expected_head, message, branch=BRANCH):
+            self.commit_attempts += 1
+            if self.inject_competing_append:
+                self.inject_competing_append = False
+                self.competing_result = MemoryStore(self).append_record_v3(
+                    **_append_args(event_id, record)
+                )
+            return super().commit_files(
+                updates,
+                expected_head=expected_head,
+                message=message,
+                branch=branch,
+            )
+
+    port = _candidate_port(ConcurrentSameV3EventPort())
+    replay = MemoryStore(port).append_record_v3(**_append_args(event_id, record))
+
+    assert port.competing_result is not None
+    assert port.competing_result.idempotent_replay is False
+    assert port.competing_result.sequence == 1
+    assert replay.idempotent_replay is True
+    assert replay.sequence == port.competing_result.sequence
+    assert replay.commit_sha == port.competing_result.commit_sha == port.head
+    assert replay.event_sha256 == port.competing_result.event_sha256
+    assert replay.object_sha256 == port.competing_result.object_sha256
+    assert port.commit_attempts == 2  # winner and stale attempt; replay commits nothing
+    assert port.commits == 1
+    assert len(port.snapshots) == 2
+    assert port.force_used is False
+
+    from sfra_memory.event_ledger import audit_event_ledger_stream
+
+    audited = audit_event_ledger_stream(
+        port,
+        replay.commit_sha,
+        page_size=1,
+        scan_orphan_event_records=True,
+        scan_catalogue_objects=True,
+    )
+    assert audited.complete is True
+    assert audited.event_count == audited.verified_event_count == 1
+    assert audited.event_record_file_count == 1
+    assert audited.orphan_event_record_count == 0
+    assert audited.catalogue_object_files_verified == 1
+    assert dict(audited.catalogue_object_family_counts or ()) == {
+        "knowledge_records": 0,
+        "interaction_records": 1,
+        "facet_assignments": 0,
+        "computation_artifacts": 0,
+    }
+
+
+def test_v3_writer_concurrent_chunked_same_idempotency_key_becomes_exact_replay() -> None:
+    from sfra_memory.reader import MemoryReader
+
+    event_id = "store-v3-concurrent-chunked-same-event"
+    record, chunks = _chunked_interaction(
+        content="identical chunked v3 replay payload " + ("R" * 1_500),
+    )
+    manifest_parts = record["transcript_payload"]["parts"]
+    expected_entries = json.loads(
+        b"".join(chunks[part["path"]] for part in manifest_parts).decode("utf-8")
+    )
+
+    class ConcurrentSameChunkedV3EventPort(FakeGitDataPort):
+        def __init__(self):
+            super().__init__()
+            self.inject_competing_append = True
+            self.competing_result = None
+            self.commit_attempts = 0
+
+        def commit_files(self, updates, *, expected_head, message, branch=BRANCH):
+            self.commit_attempts += 1
+            if self.inject_competing_append:
+                self.inject_competing_append = False
+                self.competing_result = MemoryStore(self).append_record_v3(
+                    **_append_args(event_id, record, chunks)
+                )
+            return super().commit_files(
+                updates,
+                expected_head=expected_head,
+                message=message,
+                branch=branch,
+            )
+
+    port = _candidate_port(ConcurrentSameChunkedV3EventPort())
+    replay = MemoryStore(port).append_record_v3(
+        **_append_args(event_id, record, chunks)
+    )
+
+    assert port.competing_result is not None
+    assert port.competing_result.idempotent_replay is False
+    assert port.competing_result.sequence == 1
+    assert replay.idempotent_replay is True
+    assert replay.sequence == port.competing_result.sequence
+    assert replay.commit_sha == port.competing_result.commit_sha == port.head
+    assert replay.event_sha256 == port.competing_result.event_sha256
+    assert replay.object_sha256 == port.competing_result.object_sha256
+    assert port.commit_attempts == 2  # winner and stale attempt; replay commits nothing
+    assert port.commits == 1
+    assert len(port.snapshots) == 2
+    assert port.force_used is False
+
+    snapshot = port.snapshots[replay.commit_sha]
+    assert all(part["path"] in snapshot for part in manifest_parts)
+    restored = MemoryReader(port).load_interaction_transcript(
+        replay.object_sha256,
+        commit_sha=replay.commit_sha,
+    )
+    assert restored == expected_entries
+
+    from sfra_memory.event_ledger import audit_event_ledger_stream
+
+    audited = audit_event_ledger_stream(
+        port,
+        replay.commit_sha,
+        page_size=1,
+        scan_orphan_event_records=True,
+        scan_orphan_payload_chunks=True,
+        scan_catalogue_objects=True,
+    )
+    assert audited.complete is True
+    assert audited.commit_sha == replay.commit_sha
+    assert audited.event_count == audited.verified_event_count == 1
+    assert audited.event_record_file_count == 1
+    assert audited.orphan_event_record_count == 0
+    assert audited.payload_chunks_verified == len(manifest_parts)
+    assert audited.payload_chunk_file_count == len(chunks)
+    assert audited.orphan_payload_chunk_file_count == 0
+    assert audited.audit_report is not None
+    payload_counters = audited.audit_report["phase_counters"]["orphan_payload_chunks"]
+    assert payload_counters["location_reference_count"] == len(chunks)
+    assert payload_counters["location_descriptor_file_count"] == len(chunks)
+    assert payload_counters["payload_chunk_file_count"] == len(chunks)
+    assert audited.catalogue_object_files_verified == 1
+    assert dict(audited.catalogue_object_family_counts or ()) == {
+        "knowledge_records": 0,
+        "interaction_records": 1,
+        "facet_assignments": 0,
+        "computation_artifacts": 0,
+    }
+
+
+def test_v3_writer_rejects_concurrent_chunked_same_idempotency_key_with_different_payload() -> None:
+    from sfra_memory.reader import MemoryReader
+    from sfra_memory.store import IdempotencyConflict
+
+    event_id = "store-v3-concurrent-chunked-conflicting-event"
+    winning_record, winning_chunks = _chunked_interaction(
+        content="winning chunked v3 payload " + ("W" * 1_700),
+    )
+    losing_record, losing_chunks = _chunked_interaction(
+        content="losing chunked v3 payload " + ("L" * 2_100),
+    )
+    winning_parts = winning_record["transcript_payload"]["parts"]
+    losing_parts = losing_record["transcript_payload"]["parts"]
+    expected_entries = json.loads(
+        b"".join(winning_chunks[part["path"]] for part in winning_parts).decode("utf-8")
+    )
+    losing_only_paths = set(losing_chunks) - set(winning_chunks)
+    assert losing_only_paths
+
+    class ConcurrentConflictingChunkedV3EventPort(FakeGitDataPort):
+        def __init__(self):
+            super().__init__()
+            self.inject_competing_append = True
+            self.competing_result = None
+            self.commit_attempts = 0
+
+        def commit_files(self, updates, *, expected_head, message, branch=BRANCH):
+            self.commit_attempts += 1
+            if self.inject_competing_append:
+                self.inject_competing_append = False
+                self.competing_result = MemoryStore(self).append_record_v3(
+                    **_append_args(event_id, winning_record, winning_chunks)
+                )
+            return super().commit_files(
+                updates,
+                expected_head=expected_head,
+                message=message,
+                branch=branch,
+            )
+
+    port = _candidate_port(ConcurrentConflictingChunkedV3EventPort())
+    with pytest.raises(IdempotencyConflict):
+        MemoryStore(port).append_record_v3(
+            **_append_args(event_id, losing_record, losing_chunks)
+        )
+
+    assert port.competing_result is not None
+    assert port.competing_result.idempotent_replay is False
+    assert port.competing_result.sequence == 1
+    assert port.head == port.competing_result.commit_sha
+    assert port.commit_attempts == 2  # winner commit and stale original attempt
+    assert port.commits == 1
+    assert len(port.snapshots) == 2
+    assert port.force_used is False
+
+    snapshot = port.snapshots[port.head]
+    assert all(part["path"] in snapshot for part in winning_parts)
+    assert all(path not in snapshot for path in losing_only_paths)
+    restored = MemoryReader(port).load_interaction_transcript(
+        port.competing_result.object_sha256,
+        commit_sha=port.head,
+    )
+    assert restored == expected_entries
+
+    from sfra_memory.event_ledger import audit_event_ledger_stream
+
+    audited = audit_event_ledger_stream(
+        port,
+        port.head,
+        page_size=1,
+        scan_orphan_event_records=True,
+        scan_orphan_payload_chunks=True,
+        scan_catalogue_objects=True,
+    )
+    assert audited.complete is True
+    assert audited.commit_sha == port.head
+    assert audited.event_count == audited.verified_event_count == 1
+    assert audited.event_record_file_count == 1
+    assert audited.orphan_event_record_count == 0
+    assert audited.payload_chunks_verified == len(winning_parts)
+    assert audited.payload_chunk_file_count == len(winning_chunks)
+    assert audited.orphan_payload_chunk_file_count == 0
+    assert audited.audit_report is not None
+    payload_counters = audited.audit_report["phase_counters"]["orphan_payload_chunks"]
+    assert payload_counters["location_reference_count"] == len(winning_chunks)
+    assert payload_counters["location_descriptor_file_count"] == len(winning_chunks)
+    assert payload_counters["payload_chunk_file_count"] == len(winning_chunks)
+    assert audited.catalogue_object_files_verified == 1
+    assert dict(audited.catalogue_object_family_counts or ()) == {
+        "knowledge_records": 0,
+        "interaction_records": 1,
+        "facet_assignments": 0,
+        "computation_artifacts": 0,
+    }
+
+
+def test_v3_writer_exhausts_retry_budget_without_partial_loser_commit() -> None:
+    class ContinuouslyCompetingV3AppendPort(FakeGitDataPort):
+        def __init__(self):
+            super().__init__()
+            self.races_remaining = 2
+            self.in_competitor_commit = False
+            self.competitor_results = []
+            self.original_commit_attempts = 0
+            self.competitor_commit_attempts = 0
+
+        def commit_files(self, updates, *, expected_head, message, branch=BRANCH):
+            if self.in_competitor_commit:
+                self.competitor_commit_attempts += 1
+                return super().commit_files(
+                    updates,
+                    expected_head=expected_head,
+                    message=message,
+                    branch=branch,
+                )
+
+            self.original_commit_attempts += 1
+            if self.races_remaining:
+                winner_number = len(self.competitor_results) + 1
+                self.races_remaining -= 1
+                self.in_competitor_commit = True
+                try:
+                    winner = MemoryStore(self).append_record_v3(
+                        **_append_args(
+                            f"store-v3-retry-exhaustion-winner-{winner_number}",
+                            sample_interaction(
+                                f"concurrent v3 writer {winner_number} wins this retry"
+                            ),
+                        )
+                    )
+                    self.competitor_results.append(winner)
+                finally:
+                    self.in_competitor_commit = False
+
+            # Each competitor has advanced the real branch HEAD. The original
+            # v3 writer now reaches the normal exact-head guard with a stale SHA.
+            return super().commit_files(
+                updates,
+                expected_head=expected_head,
+                message=message,
+                branch=branch,
+            )
+
+    port = _candidate_port(ContinuouslyCompetingV3AppendPort())
+    losing_event_id = "store-v3-retry-exhaustion-loser"
+
+    with pytest.raises(
+        BranchConflict,
+        match="memory branch changed during each bounded candidate v3 write attempt",
+    ):
+        MemoryStore(port, max_retries=2).append_record_v3(
+            **_append_args(
+                losing_event_id,
+                sample_interaction("v3 writer must not partially persist this record"),
+            )
+        )
+
+    assert [result.sequence for result in port.competitor_results] == [1, 2]
+    assert [result.event_id for result in port.competitor_results] == [
+        "store-v3-retry-exhaustion-winner-1",
+        "store-v3-retry-exhaustion-winner-2",
+    ]
+    assert port.competitor_results[0].commit_sha != port.competitor_results[1].commit_sha
+    assert port.competitor_results[-1].commit_sha == port.head
+    assert port.original_commit_attempts == 2
+    assert port.competitor_commit_attempts == 2
+    assert port.races_remaining == 0
+    assert port.commits == 2
+    assert len(port.snapshots) == 3
+    assert port.force_used is False
+
+    snapshot = port.snapshots[port.head]
+    head = json.loads(snapshot[EVENT_LEDGER_HEAD_PATH])
+    assert head["event_count"] == 2
+    assert head["sequence"] == 2
+    assert head["event_sha256"] == port.competitor_results[-1].event_sha256
+    assert head["previous_event_sha256"] == port.competitor_results[0].event_sha256
+
+    persisted_events = [
+        json.loads(snapshot[event_record_path(result.event_sha256)])
+        for result in port.competitor_results
+    ]
+    assert [event["event_id"] for event in persisted_events] == [
+        result.event_id for result in port.competitor_results
+    ]
+    assert [event["sequence"] for event in persisted_events] == [1, 2]
+    assert persisted_events[1]["previous_event_sha256"] == content_digest(
+        canonical_json_bytes(persisted_events[0])
+    )
+    assert losing_event_id not in {event["event_id"] for event in persisted_events}
+
+    persisted_catalogue = json.loads(snapshot["memory/v1/catalogue/current.json"])
+    assert persisted_catalogue["generation"] == 2
+    assert persisted_catalogue["event_head"]["sequence"] == 2
+    assert persisted_catalogue["event_head"]["event_id"] == persisted_events[1]["event_id"]
+
+    from sfra_memory.event_ledger import audit_event_ledger_stream
+
+    audited = audit_event_ledger_stream(
+        port,
+        port.head,
+        page_size=1,
+        scan_orphan_event_records=True,
+        scan_catalogue_objects=True,
+    )
+    assert audited.complete is True
+    assert audited.commit_sha == port.head
+    assert audited.event_count == audited.verified_event_count == 2
+    assert audited.event_record_file_count == 2
+    assert audited.orphan_event_record_count == 0
+    assert audited.orphan_payload_chunk_file_count is None
+    assert audited.catalogue_object_files_verified == 2
+    assert dict(audited.catalogue_object_family_counts or ()) == {
+        "knowledge_records": 0,
+        "interaction_records": 2,
+        "facet_assignments": 0,
+        "computation_artifacts": 0,
+    }
+
+
+def test_v3_high_level_interaction_writer_fast_forward_retry_preserves_chunked_payload_maps() -> None:
+    from sfra_memory.reader import MemoryReader
+
+    class CompetingChunkedV3AppendPort(FakeGitDataPort):
+        def __init__(self):
+            super().__init__()
+            self.inject_competing_append = True
+            self.competing_result = None
+            self.commit_attempts = 0
+
+        def commit_files(self, updates, *, expected_head, message, branch=BRANCH):
+            self.commit_attempts += 1
+            if self.inject_competing_append:
+                self.inject_competing_append = False
+                winning_record = sample_interaction(
+                    content=("shared transcript prefix " + ("x" * 400_000) + ("w" * 600_000))
+                )
+                self.winning_entries = winning_record["entries"]
+                self.competing_result = MemoryStore(self).append_interaction_record_v3(
+                    winning_record,
+                    event_id="store-v3-high-level-chunked-concurrent-winner",
+                    actor_type="user",
+                    actor_id="synthetic-test",
+                    created_at=winning_record["created_at"],
+                )
+            return super().commit_files(
+                updates,
+                expected_head=expected_head,
+                message=message,
+                branch=branch,
+            )
+
+    port = _candidate_port(CompetingChunkedV3AppendPort())
+    losing_record = sample_interaction(
+        content=("shared transcript prefix " + ("x" * 400_000) + ("l" * 600_000))
+    )
+    losing_entries = losing_record["entries"]
+    original = MemoryStore(port).append_interaction_record_v3(
+        losing_record,
+        event_id="store-v3-high-level-chunked-original-retries",
+        actor_type="user",
+        actor_id="synthetic-test",
+        created_at=losing_record["created_at"],
+    )
+
+    assert port.competing_result is not None
+    assert port.competing_result.sequence == 1
+    assert original.sequence == 2
+    assert port.commit_attempts == 3  # winner, stale attempt, successful retry
+    assert port.commits == 2
+    assert len(port.snapshots) == 3
+    assert original.commit_sha == port.head
+    assert original.commit_sha != port.competing_result.commit_sha
+    assert port.force_used is False
+
+    # Both high-level manifests survive reload/replan. The shared 400 KiB
+    # prefix produces one common immutable chunk across the two transcripts.
+    snapshot = port.snapshots[original.commit_sha]
+    winner_object = json.loads(port.read_file(original.commit_sha, port.competing_result.object_path))
+    original_object = json.loads(port.read_file(original.commit_sha, original.object_path))
+    winner_parts = winner_object["transcript_payload"]["parts"]
+    original_parts = original_object["transcript_payload"]["parts"]
+    winner_paths = {part["path"] for part in winner_parts}
+    original_paths = {part["path"] for part in original_parts}
+    assert len(winner_parts) == len(original_parts) == 3
+    assert len(winner_paths & original_paths) == 1
+
+    reader = MemoryReader(port)
+    restored_winner = reader.load_interaction_transcript(
+        port.competing_result.object_sha256,
+        commit_sha=original.commit_sha,
+    )
+    restored_original = reader.load_interaction_transcript(
+        original.object_sha256,
+        commit_sha=original.commit_sha,
+    )
+    assert restored_winner == port.winning_entries
+    assert restored_original == losing_entries
+
+    head = json.loads(snapshot[EVENT_LEDGER_HEAD_PATH])
+    assert head["event_count"] == 2
+    assert head["previous_event_sha256"] == port.competing_result.event_sha256
+    winner_event = json.loads(snapshot[event_record_path(port.competing_result.event_sha256)])
+    original_event = json.loads(snapshot[event_record_path(original.event_sha256)])
+    assert winner_event["sequence"] == 1
+    assert original_event["sequence"] == 2
+    assert original_event["previous_event_sha256"] == port.competing_result.event_sha256
+
+    from sfra_memory.event_ledger import audit_event_ledger_stream
+
+    audited = audit_event_ledger_stream(
+        port,
+        original.commit_sha,
+        page_size=1,
+        scan_orphan_event_records=True,
+        scan_orphan_payload_chunks=True,
+        scan_catalogue_objects=True,
+    )
+    expected_payload_paths = winner_paths | original_paths
+    expected_manifest_part_count = len(winner_parts) + len(original_parts)
+    assert audited.complete is True
+    assert audited.event_count == audited.verified_event_count == 2
+    assert audited.event_record_file_count == 2
+    assert audited.orphan_event_record_count == 0
+    assert audited.payload_chunks_verified == expected_manifest_part_count == 6
+    assert audited.payload_chunk_file_count == len(expected_payload_paths) == 5
+    assert audited.orphan_payload_chunk_file_count == 0
+    assert audited.audit_report is not None
+    payload_counters = audited.audit_report["phase_counters"]["orphan_payload_chunks"]
+    assert payload_counters["location_reference_count"] == len(expected_payload_paths)
+    assert payload_counters["location_descriptor_file_count"] == len(expected_payload_paths)
+    assert payload_counters["payload_chunk_file_count"] == len(expected_payload_paths)
+    assert audited.catalogue_object_files_verified == 2
+    assert dict(audited.catalogue_object_family_counts or ()) == {
+        "knowledge_records": 0,
+        "interaction_records": 2,
+        "facet_assignments": 0,
+        "computation_artifacts": 0,
+    }
+
+
+def test_v3_high_level_artifact_writer_fast_forward_retry_preserves_payload_maps() -> None:
+    from sfra_memory.reader import MemoryReader
+
+    created_at = "2026-12-12T12:00:00Z"
+
+    def artifact_record(source_commit: str) -> dict:
+        return {
+            "format": "sfra.computation-artifact.v1",
+            "schema_version": 1,
+            "artifact_kind": "b1_context_pack",
+            "created_at": created_at,
+            "source_binding": {
+                "repository": "yeatu/obsidianGP",
+                "branch": "main",
+                "commit_sha": source_commit,
+                "scope": "ГП/",
+            },
+            "producer": {"component": "B1", "version": "1.0", "schema_version": 1},
+            "payload": {"media_type": "application/octet-stream"},
+        }
+
+    winning_record = artifact_record("b" * 40)
+    winning_payload = b"W" * 1_000_000
+    original_record = artifact_record("a" * 40)
+    original_payload = b"L" * 1_000_000
+
+    class CompetingHighLevelArtifactPort(FakeGitDataPort):
+        def __init__(self):
+            super().__init__()
+            self.inject_competing_append = True
+            self.competing_result = None
+            self.commit_attempts = 0
+
+        def commit_files(self, updates, *, expected_head, message, branch=BRANCH):
+            self.commit_attempts += 1
+            if self.inject_competing_append:
+                self.inject_competing_append = False
+                self.competing_result = MemoryStore(self).append_artifact_payload_v3(
+                    winning_record,
+                    winning_payload,
+                    event_id="store-v3-high-level-artifact-concurrent-winner",
+                    actor_type="system",
+                    actor_id="synthetic-test",
+                    created_at=created_at,
+                )
+            return super().commit_files(
+                updates,
+                expected_head=expected_head,
+                message=message,
+                branch=branch,
+            )
+
+    port = _candidate_port(CompetingHighLevelArtifactPort())
+    original = MemoryStore(port).append_artifact_payload_v3(
+        original_record,
+        original_payload,
+        event_id="store-v3-high-level-artifact-original-retries",
+        actor_type="system",
+        actor_id="synthetic-test",
+        created_at=created_at,
+    )
+
+    assert port.competing_result is not None
+    assert port.competing_result.sequence == 1
+    assert original.sequence == 2
+    assert port.commit_attempts == 3  # winner, stale original attempt, retry
+    assert port.commits == 2
+    assert len(port.snapshots) == 3
+    assert original.commit_sha == port.head
+    assert original.commit_sha != port.competing_result.commit_sha
+    assert port.force_used is False
+
+    snapshot = port.snapshots[original.commit_sha]
+    winner_object = json.loads(snapshot[port.competing_result.object_path])
+    original_object = json.loads(snapshot[original.object_path])
+    winner_parts = winner_object["payload"]["parts"]
+    original_parts = original_object["payload"]["parts"]
+    winner_paths = {part["path"] for part in winner_parts}
+    original_paths = {part["path"] for part in original_parts}
+    assert len(winner_parts) == len(original_parts) == 3
+    assert winner_paths.isdisjoint(original_paths)
+    assert all(path in snapshot for path in winner_paths | original_paths)
+
+    reader = MemoryReader(port)
+    assert reader.load_artifact_payload(
+        port.competing_result.object_sha256,
+        commit_sha=original.commit_sha,
+    ) == winning_payload
+    assert reader.load_artifact_payload(
+        original.object_sha256,
+        commit_sha=original.commit_sha,
+    ) == original_payload
+
+    event_head = json.loads(snapshot[EVENT_LEDGER_HEAD_PATH])
+    assert event_head["event_count"] == 2
+    assert event_head["sequence"] == 2
+    assert event_head["previous_event_sha256"] == port.competing_result.event_sha256
+    winner_event = json.loads(snapshot[event_record_path(port.competing_result.event_sha256)])
+    original_event = json.loads(snapshot[event_record_path(original.event_sha256)])
+    assert winner_event["sequence"] == 1
+    assert original_event["sequence"] == 2
+    assert original_event["previous_event_sha256"] == port.competing_result.event_sha256
+
+    from sfra_memory.event_ledger import audit_event_ledger_stream
+
+    audited = audit_event_ledger_stream(
+        port,
+        original.commit_sha,
+        page_size=1,
+        scan_orphan_event_records=True,
+        scan_orphan_payload_chunks=True,
+        scan_catalogue_objects=True,
+    )
+    expected_payload_paths = winner_paths | original_paths
+    expected_manifest_parts = len(winner_parts) + len(original_parts)
+    assert audited.complete is True
+    assert audited.commit_sha == original.commit_sha
+    assert audited.event_count == audited.verified_event_count == 2
+    assert audited.event_record_file_count == 2
+    assert audited.orphan_event_record_count == 0
+    assert audited.payload_chunks_verified == expected_manifest_parts == 6
+    assert audited.payload_chunk_file_count == len(expected_payload_paths) == 6
+    assert audited.orphan_payload_chunk_file_count == 0
+    assert audited.audit_report is not None
+    payload_counters = audited.audit_report["phase_counters"]["orphan_payload_chunks"]
+    assert payload_counters["location_reference_count"] == len(expected_payload_paths)
+    assert payload_counters["location_descriptor_file_count"] == len(expected_payload_paths)
+    assert payload_counters["payload_chunk_file_count"] == len(expected_payload_paths)
+    assert audited.catalogue_object_files_verified == 2
+    assert dict(audited.catalogue_object_family_counts or ()) == {
+        "knowledge_records": 0,
+        "interaction_records": 0,
+        "facet_assignments": 0,
+        "computation_artifacts": 2,
+    }
