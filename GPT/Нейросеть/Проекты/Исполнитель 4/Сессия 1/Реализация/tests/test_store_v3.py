@@ -1901,7 +1901,7 @@ def test_v3_store_refuses_missing_lineage_sidecar_after_assignment_history() -> 
     assert len(port.snapshots) == before_snapshots
 
 
-@pytest.mark.parametrize("stale_field", ["event_count", "event_ledger_root_sha256"])
+@pytest.mark.parametrize("stale_field", ["event_count", "event_ledger_root_sha256", "assignment_event_count"])
 def test_v3_store_rejects_lineage_sidecar_not_anchored_to_exact_event_ledger_head(
     stale_field: str,
 ) -> None:
@@ -1941,6 +1941,11 @@ def test_v3_store_rejects_lineage_sidecar_not_anchored_to_exact_event_ledger_hea
     stale_sidecar = dict(current_sidecar_object)
     if stale_field == "event_count":
         stale_sidecar["event_count"] = 1
+    elif stale_field == "assignment_event_count":
+        assert stale_sidecar["assignment_event_count"] == 1
+        # This remains schema-valid and within the EventLedger count (2), but
+        # disagrees with the immutable lineage B+ root's actual count (1).
+        stale_sidecar["assignment_event_count"] = 2
     else:
         expected_root = stale_sidecar["event_ledger_root_sha256"]
         stale_sidecar["event_ledger_root_sha256"] = (
