@@ -2755,12 +2755,46 @@ def test_v3_full_candidate_snapshot_reconciles_all_four_catalogue_families() -> 
     }
 
 
-def test_v3_store_proposes_taxonomy_atomically_and_audits_without_activation() -> None:
+def test_v3_store_proposes_taxonomy_atomically_and_audits_without_activation(monkeypatch) -> None:
     from sfra_memory.event_ledger import audit_event_ledger_stream
+    from sfra_memory import event_ledger_v3_store as event_ledger_v3_store_module
 
     port = _candidate_port()
     initial_taxonomy_sha = _seed_v3_assignment_environment(port)
     store = MemoryStore(port)
+
+    capacity_timeline_statuses = []
+    original_capacity_preflight = (
+        event_ledger_v3_store_module._preflight_taxonomy_snapshot_capacity
+    )
+
+    def observe_capacity_timeline(
+        candidate_store,
+        commit_sha,
+        *,
+        expected_paths=None,
+        current_taxonomy=None,
+        reserve_next_snapshot=True,
+    ):
+        if expected_paths is not None:
+            capacity_timeline_statuses.append((
+                None if current_taxonomy is None else current_taxonomy.get("status"),
+                reserve_next_snapshot,
+            ))
+        return original_capacity_preflight(
+            candidate_store,
+            commit_sha,
+            expected_paths=expected_paths,
+            current_taxonomy=current_taxonomy,
+            reserve_next_snapshot=reserve_next_snapshot,
+        )
+
+    monkeypatch.setattr(
+        event_ledger_v3_store_module,
+        "_preflight_taxonomy_snapshot_capacity",
+        observe_capacity_timeline,
+    )
+
     proposal_time = "2026-12-12T16:00:00Z"
 
     proposal = json.loads(
@@ -2849,6 +2883,40 @@ def test_v3_store_proposes_taxonomy_atomically_and_audits_without_activation() -
     assert replay.commit_sha == proposed.commit_sha
     assert replay.event_sha256 == proposed.event_sha256
     assert len(port.snapshots) == 2
+    # The first preflight validates the current v1 draft; idempotent replay
+    # validates the exact final v2 review state from the Auditor timeline.
+    assert capacity_timeline_statuses == [("draft", True), ("review", False)]
+
+    # Review snapshots are valid read-only replay endpoints, never writable
+    # parents for another proposal before an explicit activation transition.
+    next_proposal = dict(proposal)
+    next_proposal.update({
+        "version": 3,
+        "created_at": "2026-12-12T16:05:00Z",
+        "parent_taxonomy": {
+            "taxonomy_id": "sfra.core",
+            "version": 2,
+            "sha256": proposed.object_sha256,
+        },
+        "description": "A proposal may not extend a review-state parent.",
+    })
+    before_head = port.head
+    before_commits = port.commits
+    before_snapshots = len(port.snapshots)
+    with pytest.raises(
+        MemoryStoreError,
+        match="taxonomy proposal must extend the exact current taxonomy snapshot by one version",
+    ):
+        store.propose_taxonomy_v3(
+            next_proposal,
+            event_id="store-v3-taxonomy-review-parent-must-not-be-writable",
+            actor_type="user",
+            actor_id="synthetic-reviewer",
+            created_at=next_proposal["created_at"],
+        )
+    assert port.head == before_head
+    assert port.commits == before_commits
+    assert len(port.snapshots) == before_snapshots
 
     interaction = store.append_record_v3(
         **_append_args(
