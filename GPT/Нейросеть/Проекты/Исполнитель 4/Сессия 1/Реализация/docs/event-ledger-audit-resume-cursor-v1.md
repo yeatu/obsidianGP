@@ -140,3 +140,13 @@ The canonical Store → Auditor → Reader candidate chain remains **#923 → #9
 - **#940 immutable fake snapshot regressions:** [Draft PR #940](https://github.com/yeatu/obsidianGP/pull/940), exact HEAD `7b0960ab2dc7fe92c9ccc7d2159a52e971396567`, child of #916. V2 missing-schema idempotent replay, V2 corrupt EventRecord tail, V3 missing-lineage rejection and V3 legacy empty-sidecar bootstrap now use immutable descendant commits rather than mutating bytes behind an issued SHA. Foundation **902 passed in 123.25s** (#48997626539); Synthetic Producer Integration **2 passed in 0.73s** (#48997626517). Test-only; Draft/unmerged.
 
 These are synthetic candidate checks. They do not authorize production memory writes, source/Vault reads, migration, taxonomy activation or W1 changes.
+
+
+## Public Auditor scale candidate — timeout stack correction (12 December 2026)
+
+The earlier note that #938 still used the five-minute Foundation limit is superseded by the new stack below.
+
+- **#906 CI support:** [PR #906](https://github.com/yeatu/obsidianGP/pull/906), exact HEAD `ba4f585dcc63c85f31de9957776b26bc5189fc56`, based on #913 HEAD `231b6a7df98824ad9a0092ea978e38bbdae9e8df`. The only delta is Foundation `timeout-minutes: 5 → 15`; workflow triggers and `contents: read` permissions are unchanged. Producer Integration **2 passed** (#48998401651); exact-head Foundation **in progress** (#48998401653). Open/non-Draft, not merged.
+- **#938 65,537-event public replay:** [Draft PR #938](https://github.com/yeatu/obsidianGP/pull/938), exact HEAD `3957fac0358d2ebd086a36ec401f506817053d05`, based on #906 HEAD `ba4f585dcc63c85f31de9957776b26bc5189fc56`. Its diff against that base is exactly `tests/test_event_ledger_index_prototype.py`; the workflow at this commit inherits the 15-minute limit. Producer Integration **2 passed** (#48998461732); exact-head Foundation **in progress** (#48998461749). The previous cancelled runs belong to the older five-minute base and are not failures of this new stack.
+
+The 65,537-event case remains a synthetic local-adapter public-Auditor replay (1,025 pages at page size 64); it is not a network Tree GET simulation or a one-million-event full-Auditor claim. Keep both PRs open pending exact-head Foundation and owner acceptance.
