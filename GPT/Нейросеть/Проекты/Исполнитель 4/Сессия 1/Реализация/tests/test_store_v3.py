@@ -23,7 +23,7 @@ from sfra_memory.payload_chunk_manifest import (
 from sfra_memory.payload_chunks import FLAT_SHA256_V1, SHA256_PREFIX_2_V1, payload_chunk_path
 from sfra_memory.payload_chunk_location_objects import payload_chunk_location_object_path
 from sfra_memory.store import MemoryStore, MemoryStoreError
-from sfra_memory.github_gitdata import BranchConflict, GitHubGitDataPort
+from sfra_memory.github_gitdata import MAX_BLOB_BYTES, BranchConflict, GitHubGitDataPort
 from sfra_memory.catalogue_index import CatalogueIndexError, CatalogueIndexPair
 from sfra_memory.event_ledger_v3_writer_index import EventLedgerV3IndexWriter, EventLedgerV3WriterError
 from sfra_memory.event_ledger_v3_store import _load_v3_writer
@@ -83,8 +83,12 @@ def _candidate_port(port=None):
     return candidate
 
 
-def _chunked_interaction(*, decision=False, path_scheme=SHA256_PREFIX_2_V1):
-    record = sample_interaction()
+def _chunked_interaction(*, decision=False, path_scheme=SHA256_PREFIX_2_V1, content=None):
+    record = (
+        sample_interaction()
+        if content is None
+        else sample_interaction(content=content)
+    )
     if decision:
         record["entries"][0]["entry_type"] = "decision"
     entries_bytes = canonical_json_bytes(record["entries"])
@@ -872,8 +876,13 @@ def test_v3_interaction_store_reader_auditor_share_exact_commit() -> None:
     from sfra_memory.reader import MemoryReader
 
     port = _candidate_port()
-    record, chunks = _chunked_interaction()
+    record, chunks = _chunked_interaction(
+        content="synthetic v3 transcript " + ("x" * 1_000_000),
+    )
     manifest_parts = record["transcript_payload"]["parts"]
+    assert len(manifest_parts) == 2
+    assert all(len(chunk) <= MAX_BLOB_BYTES for chunk in chunks.values())
+    assert sum(len(chunk) for chunk in chunks.values()) > 1_000_000
     expected_entries = json.loads(
         b"".join(chunks[part["path"]] for part in manifest_parts).decode("utf-8")
     )
