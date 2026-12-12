@@ -392,6 +392,57 @@ FACET_FILTERS = [
 ]
 
 
+def test_candidate_v2_recent_context_selects_global_newest_across_sessions() -> None:
+    port = _v2_port(count=6)
+    initial_reader = MemoryReader(port)
+    catalogue = json.loads(port.files[CATALOGUE_PATH])
+    original_digests = initial_reader._catalogue_family_digests(
+        COMMIT,
+        catalogue,
+        "interaction_records",
+        maximum=1000,
+    )
+    chronology = {
+        0: ("z-session", 2),
+        1: ("a-session", 1),
+        2: ("z-session", 5),
+        3: ("a-session", 4),
+        4: ("z-session", 8),
+        5: ("a-session", 7),
+    }
+    for digest in original_digests:
+        raw = port.files[
+            f"memory/v1/objects/sha256/{digest.split(':', 1)[1]}.json"
+        ]
+        record = json.loads(raw)
+        session_id, timestamp = chronology[record["sequence"]]
+        record["session_id"] = session_id
+        record["created_at"] = _created_at(timestamp)
+        record["interaction_id"] = logical_record_id(record, "interaction_id")
+        _replace_v2_family_object(
+            port,
+            "interaction_records",
+            digest,
+            canonical_json_bytes(record),
+        )
+
+    recent = MemoryReader(port).build_recent_context(
+        limit=3,
+        include_transcripts=False,
+        states=None,
+        commit_sha=COMMIT,
+    )
+
+    assert [
+        (item["session_id"], item["sequence"])
+        for item in recent["sessions"]
+    ] == [
+        ("z-session", 2),
+        ("a-session", 5),
+        ("z-session", 4),
+    ]
+
+
 def test_candidate_v2_session_restore_and_recent_context_use_bounded_family_pages() -> None:
     port = _v2_port(count=130)
     reader = MemoryReader(port)
