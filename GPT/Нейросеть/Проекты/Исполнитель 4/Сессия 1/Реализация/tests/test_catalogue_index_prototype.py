@@ -142,11 +142,15 @@ def test_persisted_point_lookup_does_not_allocate_aggregate_node_refs(
     assert port.calls
     assert {commit for commit, _path in port.calls} == {commit_sha}
 
-    # Miss behavior and exact pinned reads are unchanged.
+    # A persisted miss beyond the root range loads only the root and
+    # returns without materializing any child or aggregate NodeRef.
+    lazy.nodes.clear()
+    lazy.refs.clear()
     port.calls.clear()
     before = len(constructed_refs)
     assert lazy.get(10_000) is None
-    assert len(constructed_refs) - before <= expected_height
+    assert len(constructed_refs) - before == 0
+    assert port.calls
     assert {commit for commit, _path in port.calls} == {commit_sha}
 
 
