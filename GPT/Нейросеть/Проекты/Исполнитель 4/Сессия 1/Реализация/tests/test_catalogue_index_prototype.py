@@ -623,6 +623,25 @@ def test_pinned_reader_cursor_round_trip_and_exact_commit_rejection() -> None:
     assert len(port.calls) == calls_before
 
 
+@pytest.mark.parametrize(
+    ("kind", "corruption", "message"),
+    [
+        pytest.param("ordered", "child_sha", "child identity/count is invalid", id="ordered-child-sha"),
+        pytest.param("mapping", "child_count_bool", "child identity/count is invalid", id="mapping-bool-count"),
+        pytest.param("ordered", "ordered_min_type", "ordered child count/range descriptor", id="ordered-min-type"),
+        pytest.param("ordered", "ordered_count_mismatch", "ordered child count/range descriptor", id="ordered-count-mismatch"),
+        pytest.param("ordered", "ordered_gap", "ordered child ranges are not contiguous", id="ordered-gap"),
+        pytest.param("ordered", "ordered_max_before_min", "ordered child count/range descriptor", id="ordered-max-before-min"),
+        pytest.param("mapping", "child_count_zero", "child identity/count is invalid", id="mapping-zero-count"),
+        pytest.param("mapping", "mapping_min_invalid", "child range descriptor is invalid", id="mapping-invalid-min"),
+        pytest.param("membership", "membership_max_invalid", "child range descriptor is invalid", id="membership-invalid-max"),
+        pytest.param("mapping", "extra_field", "index child descriptor is malformed", id="mapping-extra-field"),
+        pytest.param("ordered", "one_child", "index internal node fanout is invalid", id="ordered-single-child"),
+        pytest.param("mapping", "fanout_overflow", "index internal node fanout is invalid", id="mapping-fanout-overflow"),
+        pytest.param("mapping", "overlap", "child ranges overlap", id="mapping-overlap"),
+        pytest.param("membership", "overlap", "child ranges overlap", id="membership-overlap"),
+    ],
+)
 def test_persisted_point_lookup_rejects_malformed_child_descriptors_before_child_refs(
     kind: str,
     corruption: str,
