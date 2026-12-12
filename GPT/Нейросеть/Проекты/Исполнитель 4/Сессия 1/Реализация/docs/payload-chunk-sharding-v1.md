@@ -164,3 +164,10 @@ The old cancelled five-minute attempts are historical evidence on the previous #
 - **#941 stale sidecar/root anchor:** [Draft PR #941](https://github.com/yeatu/obsidianGP/pull/941), exact HEAD `500cc09835c72483f6955a80059405394389e4ed`, based on #940. It independently stales the EventLedger count, EventLedger root digest, in-range assignment count versus the B+ root, or the lineage-root blob bytes at the canonical content-addressed path while keeping the sidecar unchanged. Public Auditor and Store reject without an extra commit. Foundation **906 passed in 84.35s** (#49000072311); Producer Integration **2 passed in 1.08s** (#49000072257). Test-only; Draft/unmerged.
 
 The 65,537-event test remains synthetic local-adapter public replay, not network Tree GET accounting or a one-million-event full Auditor result. Keep implementation candidates Draft pending normal review and owner acceptance.
+
+
+## Public taxonomy Store API integrity follow-up — 12 December 2026
+
+- **#942:** [Draft PR #942](https://github.com/yeatu/obsidianGP/pull/942), exact HEAD `131d648b79dff47e60cf699c7733d3c22ec68bea`, child of taxonomy integrity #929. The public V3 proposal API rejects two same-count historical substitutions created only in immutable descendants: a missing EventRecord-referenced review snapshot replaced by an unrelated content-addressed file, and a missing EventRecord payload-object copy while the canonical taxonomy snapshot remains. Foundation **926 passed** (#49000427198); Producer Integration **2 passed** (#49000427199). Test-only; Draft/unmerged.
+
+This extends #929's direct preflight tests through the public Store entry point. No activation API, production memory or migration changes.
