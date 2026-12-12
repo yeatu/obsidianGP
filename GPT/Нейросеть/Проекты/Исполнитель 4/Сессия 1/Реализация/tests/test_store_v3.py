@@ -2565,7 +2565,6 @@ def test_v3_assignment_retry_reloads_lineage_after_competing_interaction_append(
                 **_append_args(
                     "store-v3-lineage-race-interaction",
                     sample_interaction("competing interaction refreshes the lineage anchor"),
-                    created_at="2026-12-09T10:10:00Z",
                 )
             )
         return original_commit_files(

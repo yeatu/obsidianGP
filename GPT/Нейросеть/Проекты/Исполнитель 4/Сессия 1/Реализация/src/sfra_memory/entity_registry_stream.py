@@ -61,6 +61,14 @@ class EntityRegistryStreamAudit:
     def relation_revision_count(self) -> int:
         return len(self._relations)
 
+    def contains_entity(self, entity_id: str) -> bool:
+        """Return whether this stable Entity ID appeared earlier in the streamed Knowledge history."""
+        return any(entry.stable_id == entity_id for entry in self._entities)
+
+    def contains_relation(self, relation_id: str) -> bool:
+        """Return whether this stable Relation ID appeared earlier in the streamed Knowledge history."""
+        return any(entry.stable_id == relation_id for entry in self._relations)
+
     def add_knowledge_record(self, record: Mapping[str, Any]) -> None:
         """Validate and retain only registry metadata from one Knowledge record."""
         if self._validated:

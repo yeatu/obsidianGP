@@ -897,7 +897,7 @@ def append_record_v3(
                     record_kind,
                     supplied,
                     additional_objects,
-                    interaction_schema=(
+                    record_schema_validator=(
                         record_schema if record_kind == "interaction_record" else None
                     ),
                 )
