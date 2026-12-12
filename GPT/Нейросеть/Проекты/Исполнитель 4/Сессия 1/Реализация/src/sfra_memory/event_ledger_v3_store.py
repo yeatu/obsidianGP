@@ -1869,6 +1869,7 @@ def propose_taxonomy_v3(
                     store,
                     head,
                     expected_paths=referenced_snapshot_paths,
+                    current_taxonomy=replayed_taxonomy,
                 )
                 return AppendResult(
                     branch=MEMORY_BRANCH,
