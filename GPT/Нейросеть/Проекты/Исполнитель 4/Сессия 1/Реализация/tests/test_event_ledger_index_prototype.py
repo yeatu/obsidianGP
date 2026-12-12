@@ -624,6 +624,7 @@ class AtomicEventLedgerPort:
         path: str,
         *,
         tree_get_budget,
+        request_budget=None,
     ) -> bytes | None:
         if commit_sha not in self.snapshots:
             raise ValueError("unknown immutable commit")
@@ -3906,7 +3907,7 @@ def test_streaming_audit_uses_exact_commit_blob_entries_for_chunk_inventory() ->
             tree_get_budget.consume()
             return self.read_file(commit_sha, path)
 
-        def iter_file_entries(self, commit_sha, prefix, *, tree_get_budget=None):
+        def iter_file_entries(self, commit_sha, prefix, *, tree_get_budget=None, request_budget=None):
             self.blob_entry_scans.append((commit_sha, prefix))
             self.blob_entry_tree_budgets.append((prefix, tree_get_budget))
             if prefix.startswith(("memory/v1/interactions/chunks/", "memory/v1/artifacts/chunks/")):
@@ -3928,7 +3929,7 @@ def test_streaming_audit_uses_exact_commit_blob_entries_for_chunk_inventory() ->
                         blob_sha="a" * 40,
                     )
 
-        def read_blob_entry(self, entry):
+        def read_blob_entry(self, entry, *, request_budget=None):
             if entry.commit_sha not in self.snapshots:
                 raise ValueError("blob entry commit is not available")
             content = self.snapshots[entry.commit_sha].get(entry.path)
@@ -4086,7 +4087,7 @@ def test_v2_payload_replay_and_physical_walk_share_one_namespace_tree_budget(
             tree_get_budget.consume()
             return self.read_file(commit_sha, path)
 
-        def iter_file_entries(self, commit_sha, prefix, *, tree_get_budget):
+        def iter_file_entries(self, commit_sha, prefix, *, tree_get_budget, request_budget=None):
             self.walk_parent_budgets.append((prefix, tree_get_budget))
             if prefix.startswith((
                 "memory/v1/interactions/chunks/",
@@ -4115,7 +4116,7 @@ def test_v2_payload_replay_and_physical_walk_share_one_namespace_tree_budget(
                         blob_sha="a" * 40,
                     )
 
-        def read_blob_entry(self, entry):
+        def read_blob_entry(self, entry, *, request_budget=None):
             raw = self.snapshots[entry.commit_sha].get(entry.path)
             if raw is None or len(raw) != entry.size:
                 raise ValueError("immutable blob entry is missing or changed")
@@ -4871,6 +4872,7 @@ def test_assignment_reference_inventory_uses_budgeted_blob_entries_without_path_
         path: str,
         *,
         tree_get_budget: GitTreeRequestBudget,
+        request_budget=None,
     ) -> bytes | None:
         budgeted_read_budgets.append(tree_get_budget)
         return original_budgeted_read(
@@ -4884,6 +4886,7 @@ def test_assignment_reference_inventory_uses_budgeted_blob_entries_without_path_
         prefix: str,
         *,
         tree_get_budget: GitTreeRequestBudget,
+        request_budget=None,
     ):
         nonlocal inventory_started
         assert commit_sha == exact_commit
@@ -4903,7 +4906,7 @@ def test_assignment_reference_inventory_uses_budgeted_blob_entries_without_path_
                     blob_sha="a" * 40,
                 )
 
-    def read_blob_entry(entry) -> bytes:
+    def read_blob_entry(entry, *, request_budget=None) -> bytes:
         assert entry.commit_sha == exact_commit
         blob_entry_reads.append(entry.path)
         raw = snapshot.get(entry.path)
@@ -4977,6 +4980,7 @@ def test_assignment_reference_inventory_rejects_partial_blob_entry_capability_be
         prefix: str,
         *,
         tree_get_budget: GitTreeRequestBudget,
+        request_budget=None,
     ):
         iterator_calls.append(prefix)
         raise AssertionError("partial blob-entry capability must fail before iteration")
@@ -5025,6 +5029,7 @@ def test_assignment_reference_inventory_rejects_network_path_only_adapter_before
         path: str,
         *,
         tree_get_budget: GitTreeRequestBudget,
+        request_budget=None,
     ) -> bytes | None:
         tree_get_budget.consume()
         return original_read_file(commit_sha, path)
@@ -5078,6 +5083,7 @@ def test_network_terminal_inventory_rejects_incomplete_blob_entry_capability_bef
         path: str,
         *,
         tree_get_budget: GitTreeRequestBudget,
+        request_budget=None,
     ) -> bytes | None:
         raise AssertionError(
             "incomplete network blob-entry capability must fail before bootstrap reads"
@@ -5093,6 +5099,7 @@ def test_network_terminal_inventory_rejects_incomplete_blob_entry_capability_bef
         prefix: str,
         *,
         tree_get_budget: GitTreeRequestBudget,
+        request_budget=None,
     ):
         iterator_calls.append(prefix)
         raise AssertionError("half-advertised blob-entry capability must fail before iteration")
@@ -5141,6 +5148,7 @@ def test_network_terminal_path_inventories_share_invocation_tree_budget() -> Non
         path: str,
         *,
         tree_get_budget: GitTreeRequestBudget,
+        request_budget=None,
     ) -> bytes | None:
         assert commit_sha == exact_commit
         read_budgets.append(tree_get_budget)
@@ -5152,6 +5160,7 @@ def test_network_terminal_path_inventories_share_invocation_tree_budget() -> Non
         prefix: str,
         *,
         tree_get_budget: GitTreeRequestBudget,
+        request_budget=None,
     ):
         assert commit_sha == exact_commit
         walk_budgets.append((prefix, tree_get_budget))
@@ -6216,6 +6225,7 @@ def test_network_catalogue_object_inventory_rejects_path_only_adapter_before_rea
         path: str,
         *,
         tree_get_budget: GitTreeRequestBudget,
+        request_budget=None,
     ) -> bytes | None:
         raise AssertionError("network catalogue preflight must fail before exact reads")
 
@@ -6499,6 +6509,7 @@ def test_network_event_ledger_exact_reads_and_all_index_roots_share_invocation_t
         path: str,
         *,
         tree_get_budget: GitTreeRequestBudget,
+        request_budget=None,
     ) -> bytes | None:
         assert commit_sha == exact_commit
         read_budgets.append(tree_get_budget)
@@ -6517,6 +6528,7 @@ def test_network_event_ledger_exact_reads_and_all_index_roots_share_invocation_t
         prefix: str,
         *,
         tree_get_budget: GitTreeRequestBudget,
+        request_budget=None,
     ):
         assert commit_sha == exact_commit
         walk_budgets.append((prefix, tree_get_budget))
@@ -6530,7 +6542,7 @@ def test_network_event_ledger_exact_reads_and_all_index_roots_share_invocation_t
                     blob_sha="a" * 40,
                 )
 
-    def read_blob_entry(entry) -> bytes:
+    def read_blob_entry(entry, *, request_budget=None) -> bytes:
         assert entry.commit_sha == exact_commit
         blob_entry_reads.append(entry.path)
         raw = snapshot.get(entry.path)
