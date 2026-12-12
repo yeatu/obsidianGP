@@ -3347,3 +3347,223 @@ def test_taxonomy_activation_preserves_every_reviewed_definition_and_value() -> 
                 reviewed,
                 tampered,
             )
+
+
+def _append_synthetic_taxonomy_activation(
+    store: MemoryStore,
+    taxonomy: dict,
+    *,
+    event_id: str,
+    reviewer: str,
+    reviewed_at: str,
+) -> str:
+    from sfra_memory.event_ledger import (
+        event_id_key,
+        event_ledger_root_path,
+        event_payload_object_path,
+        event_record_path,
+    )
+    from sfra_memory.facet_assignment_lineage import (
+        build_facet_assignment_lineage_head,
+        facet_assignment_lineage_node_path,
+        facet_assignment_lineage_root_path,
+    )
+    from sfra_memory.event_ledger_v3_store import (
+        _CATALOGUE_PATH,
+        _load_v3_writer,
+    )
+
+    port = store.port
+    head = port.branch_head(BRANCH)
+    catalogue = json.loads(port.read_file(head, _CATALOGUE_PATH))
+    writer = _load_v3_writer(store, head, catalogue)
+    lineage = store._load_candidate_facet_assignment_lineage(
+        head,
+        writer._pair,
+        incoming_record_kind="facet_assignment",
+    )
+    assert lineage is not None
+
+    taxonomy_bytes = canonical_json_bytes(taxonomy)
+    taxonomy_digest = content_digest(taxonomy_bytes)
+    taxonomy_path = (
+        "memory/v1/taxonomy/"
+        f"{taxonomy['taxonomy_id']}-v{taxonomy['version']}-active-"
+        f"{taxonomy_digest.split(':', 1)[1]}.json"
+    )
+    sequence = writer.event_count + 1
+    previous_event_sha = writer.tail_event_sha256
+    event_metadata = {
+        "taxonomy_id": taxonomy["taxonomy_id"],
+        "version": taxonomy["version"],
+        "status": "active",
+        "taxonomy_path": taxonomy_path,
+        "reviewer": reviewer,
+        "reviewed_at": reviewed_at,
+    }
+    event = {
+        "format": "sfra.memory.event.v1",
+        "schema_version": 1,
+        "event_id": event_id,
+        "sequence": sequence,
+        "event_type": "facet_taxonomy_activated",
+        "created_at": reviewed_at,
+        "actor": {"actor_type": "user", "actor_id": reviewer},
+        "target": {
+            "target_type": "facet_taxonomy",
+            "target_id": f"{taxonomy['taxonomy_id']}@v{taxonomy['version']}",
+        },
+        "payload_sha256": taxonomy_digest,
+        "previous_event_sha256": previous_event_sha,
+        "metadata": event_metadata,
+    }
+    event_bytes = canonical_json_bytes(event)
+    event_sha = content_digest(event_bytes)
+    assert writer.append_event(event_id, event_sha) is True
+    root_bytes = writer.root_descriptor()
+    root_sha = content_digest(root_bytes)
+    root_path = event_ledger_root_path(root_sha)
+    event_head = {
+        "event_count": sequence,
+        "event_id_key": event_id_key(event_id),
+        "event_sha256": event_sha,
+        "format": "sfra.memory.event-ledger-head.v2",
+        "previous_event_sha256": previous_event_sha,
+        "root_path": root_path,
+        "root_sha256": root_sha,
+        "schema_version": 2,
+        "sequence": sequence,
+    }
+
+    next_catalogue = dict(catalogue)
+    next_catalogue["taxonomy"] = {
+        "taxonomy_id": taxonomy["taxonomy_id"],
+        "version": taxonomy["version"],
+        "path": taxonomy_path,
+        "sha256": taxonomy_digest,
+        "status": "active",
+    }
+    next_catalogue["generation"] = sequence
+    next_catalogue["event_head"] = {
+        "sequence": sequence,
+        "event_id": event_id,
+        "event_sha256": event_sha,
+    }
+    next_catalogue["updated_at"] = reviewed_at
+
+    lineage_root_bytes = lineage.root_descriptor()
+    lineage_root_sha = content_digest(lineage_root_bytes)
+    lineage_root_path = facet_assignment_lineage_root_path(lineage_root_sha)
+    updates = dict(writer.pending_updates())
+    updates.update({
+        event_record_path(event_sha): event_bytes,
+        event_payload_object_path(taxonomy_digest): taxonomy_bytes,
+        taxonomy_path: taxonomy_bytes,
+        "memory/v1/catalogue/current.json": canonical_json_bytes(next_catalogue),
+        EVENT_LEDGER_HEAD_PATH: canonical_json_bytes(event_head),
+        lineage_root_path: lineage_root_bytes,
+    })
+    updates.update({
+        facet_assignment_lineage_node_path(digest): raw
+        for digest, raw in lineage.created_nodes.items()
+    })
+    updates.update(lineage.reference_blobs)
+    updates[FACET_ASSIGNMENT_LINEAGE_HEAD_PATH] = (
+        build_facet_assignment_lineage_head(
+            event_count=sequence,
+            event_ledger_root_sha256=root_sha,
+            lineage_root_bytes=lineage_root_bytes,
+        )
+    )
+    return port.commit_files(
+        updates,
+        expected_head=head,
+        message=f"synthetic taxonomy activation {taxonomy['taxonomy_id']} v{taxonomy['version']}",
+        branch=BRANCH,
+    )
+
+
+def test_public_auditor_and_candidate_preflight_reject_changed_taxonomy_at_activation() -> None:
+    from sfra_memory.event_ledger import (
+        EventLedgerStreamAuditError,
+        audit_event_ledger_stream,
+    )
+    from sfra_memory.event_ledger_v3_store import (
+        _load_v3_writer,
+        _preflight_taxonomy_snapshot_event_references,
+    )
+
+    port = _candidate_port()
+    initial_taxonomy_sha = _seed_v3_assignment_environment(port)
+    store = MemoryStore(port)
+    proposal_time = "2026-12-12T18:20:00Z"
+    proposal = json.loads(
+        port.read_file(port.head, "memory/v1/taxonomy/core-v1.json")
+    )
+    proposal.update({
+        "version": 2,
+        "status": "review",
+        "created_at": proposal_time,
+        "parent_taxonomy": {
+            "taxonomy_id": "sfra.core",
+            "version": 1,
+            "sha256": initial_taxonomy_sha,
+        },
+        "description": "Review-approved taxonomy before activation.",
+        "review": None,
+    })
+    proposed = store.propose_taxonomy_v3(
+        proposal,
+        event_id="taxonomy-activation-exact-review-proposal",
+        actor_type="user",
+        actor_id="synthetic-reviewer",
+        created_at=proposal_time,
+    )
+
+    active = json.loads(json.dumps(proposal))
+    active["status"] = "active"
+    active["review"] = {
+        "reviewer": "synthetic-reviewer",
+        "reviewed_at": "2026-12-12T18:25:00Z",
+        "outcome": "approved",
+    }
+    # This activation event is well-formed and content-addressed, but the
+    # taxonomy definition was changed after the review snapshot was approved.
+    active["facets"][0]["definition"] = "Unreviewed replacement definition."
+    activated_sha = _append_synthetic_taxonomy_activation(
+        store,
+        active,
+        event_id="taxonomy-activation-changed-review-content",
+        reviewer="synthetic-reviewer",
+        reviewed_at="2026-12-12T18:25:00Z",
+    )
+
+    with pytest.raises(
+        EventLedgerStreamAuditError,
+        match="taxonomy activation changed the exact reviewed snapshot",
+    ):
+        audit_event_ledger_stream(
+            port,
+            activated_sha,
+            page_size=1,
+            scan_orphan_taxonomy_snapshots=True,
+        )
+
+    catalogue = json.loads(
+        port.read_file(activated_sha, "memory/v1/catalogue/current.json")
+    )
+    writer = _load_v3_writer(store, activated_sha, catalogue)
+    with pytest.raises(
+        MemoryStoreError,
+        match="activated taxonomy snapshot changed the exact reviewed taxonomy",
+    ):
+        _preflight_taxonomy_snapshot_event_references(
+            store,
+            activated_sha,
+            writer,
+        )
+
+    assert port.head == activated_sha
+    assert port.read_file(proposed.commit_sha, proposed.object_path) == canonical_json_bytes(
+        proposal
+    )
