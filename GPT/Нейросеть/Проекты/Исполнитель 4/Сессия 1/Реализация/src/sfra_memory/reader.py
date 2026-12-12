@@ -1775,6 +1775,11 @@ class MemoryReader:
                 raise ValueError(f"{label} must be a sequence of facet mappings")
             if any(not isinstance(item, Mapping) for item in filters):
                 raise ValueError(f"{label} must contain only facet mappings")
+            if any(
+                not isinstance(item.get("facet_id"), str) or not item.get("facet_id")
+                for item in filters
+            ):
+                raise ValueError(f"{label} entries require a non-empty facet_id string")
         if not isinstance(mode, str) or mode not in {"all", "any"}:
             raise ValueError("mode must be 'all' or 'any'")
         if type(include_descendants) is not bool:
