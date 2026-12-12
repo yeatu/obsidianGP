@@ -105,7 +105,7 @@ def has_literal_task_marker(raw_text: str, markers: Sequence[str]) -> bool:
         return False
     fence_char: str | None = None
     fence_length = 0
-    for line in raw_text.splitlines():
+    for line in re.split(r"\r\n|\r|\n", raw_text):
         fence_match = re.match(r"^ {0,3}(\x60{3,}|~{3,})", line)
         if fence_char is not None:
             if fence_match:
