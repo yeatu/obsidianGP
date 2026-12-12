@@ -308,14 +308,21 @@ class _CanonicalInteractionEntriesError(ValueError):
 class _CanonicalInteractionEntriesProjector:
     """Validate a canonical JSON object array incrementally across payload chunks.
 
-    The parser retains only the current entry plus the current chunk. It never
-    joins the complete transcript or builds a list of all entry dictionaries.
+    The parser retains only fragments of the current entry plus the current
+    chunk. A small lexical scanner finds each object's closing brace without
+    reparsing an incomplete prefix; the JSON decoder is called once per
+    completed entry. The complete transcript and a list of entry dictionaries
+    are never materialized.
     """
 
     def __init__(self) -> None:
         self._utf8 = codecs.getincrementaldecoder("utf-8")("strict")
         self._decoder = json.JSONDecoder()
-        self._buffer = ""
+        self._entry_parts: list[str] = []
+        self._object_depth = 0
+        self._array_depth = 0
+        self._in_string = False
+        self._escaped = False
         self._started = False
         self._ended = False
         self._expect_value = True
@@ -329,72 +336,140 @@ class _CanonicalInteractionEntriesProjector:
             text = self._utf8.decode(chunk, final=False)
         except UnicodeDecodeError:
             raise _CanonicalInteractionEntriesError("transcript is not valid UTF-8") from None
-        self._consume(text, final=False)
+        self._consume(text)
 
     def finish(self) -> None:
         try:
             tail = self._utf8.decode(b"", final=True)
         except UnicodeDecodeError:
             raise _CanonicalInteractionEntriesError("transcript is not valid UTF-8") from None
-        self._consume(tail, final=True)
-        if not self._started or not self._ended or self._buffer:
+        self._consume(tail)
+        if (
+            not self._started
+            or not self._ended
+            or self._entry_parts
+            or self._object_depth
+            or self._array_depth
+            or self._in_string
+            or self._escaped
+        ):
             raise _CanonicalInteractionEntriesError("transcript is not a complete canonical JSON array")
 
-    def _consume(self, text: str, *, final: bool) -> None:
-        self._buffer += text
-        while True:
+    def _consume(self, text: str) -> None:
+        index = 0
+        while index < len(text):
             if self._ended:
-                if self._buffer:
-                    raise _CanonicalInteractionEntriesError("transcript has trailing JSON data")
-                return
+                raise _CanonicalInteractionEntriesError("transcript has trailing JSON data")
 
             if not self._started:
-                if not self._buffer:
-                    if final:
-                        raise _CanonicalInteractionEntriesError("transcript is not a JSON array")
-                    return
-                if self._buffer[0] != "[":
+                if text[index] != "[":
                     raise _CanonicalInteractionEntriesError("transcript is not a JSON array")
-                self._buffer = self._buffer[1:]
                 self._started = True
+                index += 1
                 continue
 
-            if self._expect_value:
-                if not self._buffer:
-                    if final:
-                        raise _CanonicalInteractionEntriesError("transcript array is incomplete")
-                    return
-                if self._buffer[0] == "]":
+            if not self._expect_value:
+                separator = text[index]
+                if separator == ",":
+                    self._expect_value = True
+                    self._after_comma = True
+                    index += 1
+                    continue
+                if separator == "]":
+                    self._ended = True
+                    index += 1
+                    continue
+                raise _CanonicalInteractionEntriesError(
+                    "transcript array contains non-canonical separators or whitespace"
+                )
+
+            if not self._entry_parts:
+                first = text[index]
+                if first == "]":
                     if self._after_comma:
                         raise _CanonicalInteractionEntriesError("transcript array has a trailing comma")
-                    self._buffer = self._buffer[1:]
                     self._ended = True
+                    index += 1
                     continue
+                if first != "{":
+                    raise _CanonicalInteractionEntriesError(
+                        "transcript array entries must be JSON objects"
+                    )
+                self._entry_parts.append("{")
+                self._object_depth = 1
+                self._array_depth = 0
+                self._in_string = False
+                self._escaped = False
+                index += 1
+                continue
+
+            # Scan only the new text from this chunk. Structural depth and
+            # string-escape state survive chunk boundaries, so an incomplete
+            # megabyte entry is never reparsed when the next chunk arrives.
+            segment_start = index
+            while index < len(text):
+                character = text[index]
+                if self._in_string:
+                    if self._escaped:
+                        self._escaped = False
+                    elif character == "\\\\":
+                        self._escaped = True
+                    elif character == '"':
+                        self._in_string = False
+                else:
+                    if character == '"':
+                        self._in_string = True
+                    elif character == "{":
+                        self._object_depth += 1
+                    elif character == "}":
+                        self._object_depth -= 1
+                        if self._object_depth < 0:
+                            raise _CanonicalInteractionEntriesError(
+                                "transcript object structure is malformed"
+                            )
+                    elif character == "[":
+                        self._array_depth += 1
+                    elif character == "]":
+                        self._array_depth -= 1
+                        if self._array_depth < 0:
+                            raise _CanonicalInteractionEntriesError(
+                                "transcript array structure is malformed"
+                            )
+                index += 1
+                if (
+                    self._object_depth == 0
+                    and self._array_depth == 0
+                    and not self._in_string
+                ):
+                    break
+
+            self._entry_parts.append(text[segment_start:index])
+            if (
+                self._object_depth == 0
+                and self._array_depth == 0
+                and not self._in_string
+            ):
+                raw_entry = "".join(self._entry_parts)
                 try:
-                    item, end = self._decoder.raw_decode(self._buffer)
+                    item, end = self._decoder.raw_decode(raw_entry)
                 except RecursionError:
                     raise _CanonicalInteractionEntriesError(
                         "transcript JSON nesting exceeds the parser depth limit"
                     ) from None
-                except json.JSONDecodeError:
-                    if final:
-                        raise _CanonicalInteractionEntriesError(
-                            "transcript contains invalid or incomplete JSON"
-                        ) from None
-                    return
                 except ValueError:
-                    # CPython's integer-string conversion limit is raised as a
-                    # plain ValueError by json.loads/raw_decode, not a
-                    # JSONDecodeError. Normalize it at the same fail-closed
-                    # Store boundary as other malformed transcript scalars.
+                    # Includes JSONDecodeError and CPython's integer-string
+                    # conversion limit. Both fail closed at the Store boundary.
                     raise _CanonicalInteractionEntriesError(
-                        "transcript JSON scalar exceeds parser bounds"
+                        "transcript contains invalid JSON or a scalar exceeds parser bounds"
                     ) from None
+                if end != len(raw_entry):
+                    raise _CanonicalInteractionEntriesError(
+                        "transcript entry contains trailing JSON data"
+                    )
                 if not isinstance(item, dict):
                     raise _CanonicalInteractionEntriesError(
                         "transcript array entries must be JSON objects"
                     )
-                raw_entry = self._buffer[:end]
                 try:
                     canonical_entry = canonical_json_bytes(item)
                     observed_entry = raw_entry.encode("utf-8", errors="strict")
@@ -408,27 +483,13 @@ class _CanonicalInteractionEntriesProjector:
                     )
                 if item.get("entry_type") == "decision":
                     self.has_decisions = True
-                self._buffer = self._buffer[end:]
+                self._entry_parts.clear()
+                self._object_depth = 0
+                self._array_depth = 0
+                self._in_string = False
+                self._escaped = False
                 self._expect_value = False
                 self._after_comma = False
-                continue
-
-            if not self._buffer:
-                if final:
-                    raise _CanonicalInteractionEntriesError("transcript array is incomplete")
-                return
-            if self._buffer[0] == ",":
-                self._buffer = self._buffer[1:]
-                self._expect_value = True
-                self._after_comma = True
-                continue
-            if self._buffer[0] == "]":
-                self._buffer = self._buffer[1:]
-                self._ended = True
-                continue
-            raise _CanonicalInteractionEntriesError(
-                "transcript array contains non-canonical separators or whitespace"
-            )
 
 
 def _prepare_payload(
