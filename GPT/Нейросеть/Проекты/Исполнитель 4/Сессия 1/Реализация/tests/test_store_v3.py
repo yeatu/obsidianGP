@@ -851,7 +851,7 @@ def test_v3_store_accepts_utf8_codepoint_split_across_payload_chunks() -> None:
     record = sample_interaction(content="")
     entries = [dict(record["entries"][0])]
     entries[0]["entry_type"] = "decision"
-    entries[0]["content"] = "prefix-😀-suffix"
+    entries[0]["content"] = 'prefix-😀-escaped "quote", backslash \\ and braces } ] [ -suffix'
     transcript_bytes = canonical_json_bytes(entries)
     emoji_bytes = "😀".encode("utf-8")
     emoji_start = transcript_bytes.index(emoji_bytes)
