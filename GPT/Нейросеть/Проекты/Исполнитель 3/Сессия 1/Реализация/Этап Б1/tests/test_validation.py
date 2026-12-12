@@ -149,3 +149,9 @@ def test_literal_task_marker_ignores_html_comments_and_raw_html_code_or_quote_bl
     assert has_literal_task_marker("<!-- note -->\n- [ ] real task", markers)
     assert has_literal_task_marker("- [ ] real task <!-- note -->", markers)
 
+    # A fence-like example inside a comment must not open a Markdown fence
+    # that then hides a real task after the comment closes.
+    commented_fence = "<!--\n" + chr(96) * 3 + "markdown\n- [ ] comment example\n-->\n- [ ] real task"
+    assert has_literal_task_marker(commented_fence, markers)
+    assert not has_literal_task_marker("<!-- note --> - [ ] not a standalone line", markers)
+
