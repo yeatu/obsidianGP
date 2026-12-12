@@ -3714,16 +3714,6 @@ def test_v3_taxonomy_preflight_bounds_expected_history_before_inventory_scan(mon
         ("active", 500, 999),
     ],
 )
-
-
-@pytest.mark.parametrize(
-    ("status", "version", "expected_count"),
-    [
-        ("draft", 1, 1),
-        ("active", 2, 3),
-        ("active", 500, 999),
-    ],
-)
 def test_v3_taxonomy_snapshot_count_matches_auditor_timeline(status, version, expected_count) -> None:
     from sfra_memory.event_ledger_v3_store import (
         _current_taxonomy_snapshot_count_for_auditor,
@@ -3733,19 +3723,6 @@ def test_v3_taxonomy_snapshot_count_matches_auditor_timeline(status, version, ex
         "status": status,
         "version": version,
     }) == expected_count
-
-
-@pytest.mark.parametrize(
-    ("status", "version"),
-    [
-        ("draft", 2),
-        ("review", 2),
-        ("active", 1),
-        ("retired", 2),
-        ("active", True),
-        ("active", 0),
-    ],
-)
 
 
 @pytest.mark.parametrize(
