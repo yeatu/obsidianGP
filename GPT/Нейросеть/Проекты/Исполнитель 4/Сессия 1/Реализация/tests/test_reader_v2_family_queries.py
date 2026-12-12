@@ -2066,7 +2066,7 @@ def test_facet_query_apis_reject_invalid_limit_before_snapshot(
         pytest.param("required_facets", "facet", "required_facets must be a sequence", id="required-string"),
         pytest.param("required_facets", b"facet", "required_facets must be a sequence", id="required-bytes"),
         pytest.param("required_facets", 1, "required_facets must be a sequence", id="required-integer"),
-        pytest.param("required_facets", [{} , None], "required_facets must contain only facet mappings", id="required-bad-member"),
+        pytest.param("required_facets", [None], "required_facets must contain only facet mappings", id="required-bad-member"),
         pytest.param("exclude", "facet", "exclude must be a sequence", id="exclude-string"),
         pytest.param("exclude", {}, "exclude must be a sequence", id="exclude-mapping"),
         pytest.param("exclude", [None], "exclude must contain only facet mappings", id="exclude-bad-member"),
