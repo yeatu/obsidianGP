@@ -1224,3 +1224,32 @@ def test_partial_fallback_keeps_unique_name_when_other_exact_terms_hit_unrelated
     found = results(index, "прочитать весь документ профиля Aylin")
     assert {item["node_id"] for item in found} == {"aylin_identity"}
 
+def test_unique_name_anchor_suppresses_unrelated_exact_group_candidates(index):
+    items = [
+        node(
+            "aylin_identity",
+            "profiles/identity.md",
+            "Айлin Веро (Aylin Vero) отвечает за калибровку узла Орбита.",
+        ),
+        node(
+            "unrelated_exact_group",
+            "journal/unrelated.md",
+            "Прочитать документ о другой теме.",
+        ),
+    ]
+    items.extend(
+        node(
+            f"generic_{i}",
+            f"synthetic/generic/{i}.md",
+            "Прочитали все документы профили участников.",
+        )
+        for i in range(30)
+    )
+    index.import_nodes(items)
+
+    # The unrelated document locally satisfies the generic two-term group
+    # rule. A unique full-name anchor must narrow the fallback to the named
+    # source rather than unioning unrelated structural groups into the Pack.
+    found = results(index, "прочитать весь документ профиля Aylin")
+    assert {item["node_id"] for item in found} == {"aylin_identity"}
+

@@ -1015,7 +1015,14 @@ class SFRAIndex:
                         and left_heading == right_heading
                     )
 
-                allowed: set[int] = unique_identity_anchor_versions()
+                identity_versions = unique_identity_anchor_versions()
+                if identity_versions:
+                    # An exact, unique full-name anchor is more selective than
+                    # unrelated query-token groups. Do not mix those groups into
+                    # a candidate set that the accepted name anchor has narrowed.
+                    return identity_versions
+
+                allowed: set[int] = set()
                 for candidate in fallback_rows:
                     candidate_id = int(candidate["version_id"])
                     own_terms = {
