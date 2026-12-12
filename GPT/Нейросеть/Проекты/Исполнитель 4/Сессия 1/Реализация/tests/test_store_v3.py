@@ -233,14 +233,20 @@ def test_v3_writer_penultimate_digest_is_none_for_one_event_and_indexed_for_two(
     assert second_writer.penultimate_event_sha256 == first.event_sha256
 
 
-def _append_args(event_id, record, additional_objects=None):
+def _append_args(
+    event_id,
+    record,
+    additional_objects=None,
+    *,
+    created_at="2026-12-11T12:00:00Z",
+):
     return {
         "record": record,
         "record_kind": "interaction_record",
         "event_id": event_id,
         "actor_type": "user",
         "actor_id": "synthetic-owner",
-        "created_at": "2026-12-11T12:00:00Z",
+        "created_at": created_at,
         "target_type": "interaction",
         "additional_objects": additional_objects,
     }
