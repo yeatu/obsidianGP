@@ -1896,14 +1896,14 @@ def test_v3_assignment_retry_reloads_lineage_after_competing_interaction_append(
     review_time = "2026-12-09T10:15:00Z"
     review = dict(proposal)
     review.update({
-        "state": "confirmed",
+        "state": "rejected",
         "origin": "reviewer",
         "created_at": review_time,
         "supersedes": proposal["assignment_id"],
         "review": {
             "reviewer": "owner",
             "reviewed_at": review_time,
-            "outcome": "confirmed",
+            "outcome": "rejected",
         },
     })
     review["assignment_id"] = logical_record_id(review, "assignment_id")
