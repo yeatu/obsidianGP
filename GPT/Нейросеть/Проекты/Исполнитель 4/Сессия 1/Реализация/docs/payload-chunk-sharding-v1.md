@@ -525,3 +525,13 @@ All candidates remain synthetic-only and Draft/unmerged pending dependency seque
 - **#997 is the preferred complete candidate over #995.** #995 passed on its own earlier SHA, but covered only three APIs and included a `states=None` facet-engine semantic change outside the public query signature contract. No PR was merged or closed.
 
 All candidates remain Draft/open pending owner acceptance and dependency sequencing. No production writes, source/Vault reads, migration, taxonomy approval/activation, W1, deployment or Gateway activity.
+
+
+
+## Superseding exact-head correction — lineage bootstrap and Reader preflight, 12 December 2026
+
+- **#984** current exact HEAD `f073c52088d12a358096ca8e5bf525025d610525`, based on #981 `896c211c2b006e1e678daf6bb539d764b489071b`. Foundation **948 passed in 151.55s** (#49018559872); Synthetic Producer Integration **2 passed** (#49018559889). The current bootstrap validates strict historical EventRecord envelopes, ordered sequence position, Event-ID and event-digest roots, predecessor hash-chain continuity and all three assignment markers. It enforces the 100,000-item bootstrap work cap before EventRecord reads, normalizes corrupt B+ child errors to MemoryStoreError, and proves two-page scanning across the 128-entry boundary with 129 exact streaming reads on one immutable commit. This supersedes the earlier #984 SHA `64b51e...` result (946 + 2).
+- **#997** current exact HEAD `5bff749497f7f779edd504d3f9ae55c300a499e1`, based on #986 `023fee698aa6c5a3f8c9a888fc9aff4f35bb125d`. Foundation **1,058 passed in 104.66s** (#49018623330); Synthetic Producer Integration **2 passed** (#49018623277). The shared fail-fast preflight covers Knowledge, Interaction, Computation Artifact and unified query APIs. It validates limits, filter containers/members, non-empty facet IDs, mode, descendant flag and assignment states before snapshot I/O. This is the preferred complete query preflight over the narrower #995 branch.
+- **#884 docs-only exact head** `7ab5d2c995dda8bb80125785919a88a0e4533ae0`, base main `c1022160ee1df4f11c7a167aff1c6891d7be05d0`: Foundation **827 passed in 92.40s** (#49018922764); Producer Integration **2 passed** (#49018922772). Exactly these two Markdown documents remain changed.
+
+All implementation candidates remain Draft/open and unmerged pending owner acceptance and dependency sequencing. No production writes, source/Vault reads, migration, taxonomy approval/activation, W1, deployment or Gateway activity.
