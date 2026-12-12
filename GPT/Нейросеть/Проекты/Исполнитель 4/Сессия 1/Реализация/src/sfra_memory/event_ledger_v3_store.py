@@ -1139,6 +1139,20 @@ def _preflight_taxonomy_snapshot_event_references(
         raise MemoryStoreError(
             "candidate taxonomy EventLedger writer is not pinned to the exact commit"
         )
+    try:
+        # Keep the mutable append writer's lazy caches untouched. This
+        # independent exact-commit reader can clear its node caches while
+        # streaming the event history, after which the original writer can
+        # safely append the proposal using its own untouched index view.
+        read_only_writer = EventLedgerV3IndexWriter.from_root_descriptor(
+            store.port,
+            commit_sha,
+            writer.root_descriptor(),
+        )
+    except EventLedgerV3WriterError as exc:
+        raise MemoryStoreError(
+            f"candidate taxonomy EventLedger read-only traversal could not open its exact root: {exc}"
+        ) from None
 
     initial_bytes = _read_exact(store, commit_sha, TAXONOMY_INITIAL_PATH)
     if (
@@ -1171,7 +1185,7 @@ def _preflight_taxonomy_snapshot_event_references(
     previous_event_sha: str | None = None
     expected_sequence = 1
     try:
-        ordered_events = writer._pair.ordered.iter_items(
+        ordered_events = read_only_writer._pair.ordered.iter_items(
             clear_cache_after_node=True
         )
         for ordered_index, event_sha in ordered_events:
@@ -1200,7 +1214,7 @@ def _preflight_taxonomy_snapshot_event_references(
                 )
             event = _validated_event_record(event_bytes)
             try:
-                writer.verify_event(
+                read_only_writer.verify_event(
                     event["event_id"],
                     event_sha,
                     expected_sequence,
@@ -1211,9 +1225,9 @@ def _preflight_taxonomy_snapshot_event_references(
                 ) from None
             finally:
                 for tree in (
-                    writer._pair.ordered,
-                    writer._pair.event_ids,
-                    writer._pair.event_digests,
+                    read_only_writer._pair.ordered,
+                    read_only_writer._pair.event_ids,
+                    read_only_writer._pair.event_digests,
                 ):
                     tree.nodes.clear()
                     tree.refs.clear()
@@ -1381,8 +1395,8 @@ def _preflight_taxonomy_snapshot_event_references(
         ) from None
 
     if (
-        expected_sequence != writer.event_count + 1
-        or previous_event_sha != writer.tail_event_sha256
+        expected_sequence != read_only_writer.event_count + 1
+        or previous_event_sha != read_only_writer.tail_event_sha256
     ):
         raise MemoryStoreError(
             "candidate taxonomy EventLedger traversal did not reconcile with its exact indexed tail"
