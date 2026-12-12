@@ -2995,3 +2995,104 @@ def test_v3_taxonomy_snapshot_preflight_rejects_same_count_event_reference_subst
     assert port.head == substituted_sha
     assert port.commits == commits_before_check
     assert len(observed_paths) == 2
+
+
+def test_v3_taxonomy_replay_rejects_catalogue_pointer_redirect_to_same_version_snapshot() -> None:
+    from sfra_memory.event_ledger_v3_store import (
+        _preflight_taxonomy_snapshot_event_references,
+    )
+
+    port = _candidate_port()
+    initial_taxonomy_sha = _seed_v3_assignment_environment(port)
+    store = MemoryStore(port)
+    proposal_time = "2026-12-12T16:50:00Z"
+    proposal = json.loads(
+        port.read_file(port.head, "memory/v1/taxonomy/core-v1.json")
+    )
+    proposal.update({
+        "version": 2,
+        "status": "review",
+        "created_at": proposal_time,
+        "parent_taxonomy": {
+            "taxonomy_id": "sfra.core",
+            "version": 1,
+            "sha256": initial_taxonomy_sha,
+        },
+        "description": "Synthetic v2 proposal for catalogue replay binding.",
+        "review": None,
+    })
+    proposed = store.propose_taxonomy_v3(
+        proposal,
+        event_id="taxonomy-catalogue-replay-proposal",
+        actor_type="user",
+        actor_id="synthetic-reviewer",
+        created_at=proposal_time,
+    )
+
+    # Keep the EventRecord-referenced proposal snapshot intact. Add a second,
+    # individually valid snapshot with the same taxonomy identity/version/status,
+    # then redirect only the current catalogue pointer to that unreferenced path.
+    original_snapshot = port.snapshots[proposed.commit_sha]
+    original_proposal_bytes = original_snapshot[proposed.object_path]
+    replacement = dict(proposal)
+    replacement["description"] = (
+        "Different but schema-valid snapshot with the same taxonomy ID, version and status."
+    )
+    replacement_bytes = canonical_json_bytes(replacement)
+    replacement_sha = content_digest(replacement_bytes)
+    replacement_path = (
+        "memory/v1/taxonomy/sfra.core-v2-review-"
+        f"{replacement_sha.split(':', 1)[1]}.json"
+    )
+    assert replacement_path != proposed.object_path
+
+    redirected_catalogue = json.loads(
+        original_snapshot["memory/v1/catalogue/current.json"]
+    )
+    redirected_catalogue["taxonomy"] = {
+        "taxonomy_id": "sfra.core",
+        "version": 2,
+        "path": replacement_path,
+        "sha256": replacement_sha,
+        "status": "review",
+    }
+    redirected_sha = port.commit_files(
+        {
+            replacement_path: replacement_bytes,
+            event_payload_object_path(replacement_sha): replacement_bytes,
+            "memory/v1/catalogue/current.json": canonical_json_bytes(redirected_catalogue),
+        },
+        expected_head=proposed.commit_sha,
+        message="synthetic redirect of current taxonomy catalogue pointer",
+        branch=BRANCH,
+    )
+
+    original = port.snapshots[proposed.commit_sha]
+    redirected = port.snapshots[redirected_sha]
+    assert original[proposed.object_path] == original_proposal_bytes
+    assert proposed.object_path in original
+    assert redirected[proposed.object_path] == original_proposal_bytes
+    assert redirected[replacement_path] == replacement_bytes
+    assert len([
+        path for path in redirected
+        if path.startswith("memory/v1/taxonomy/")
+    ]) == 3
+
+    writer = _load_v3_writer(store, redirected_sha, redirected_catalogue)
+    before_head = port.head
+    before_commits = port.commits
+    before_snapshots = len(port.snapshots)
+    with pytest.raises(
+        MemoryStoreError,
+        match="catalogue pointer does not match final EventRecord replay",
+    ):
+        _preflight_taxonomy_snapshot_event_references(
+            store,
+            redirected_sha,
+            writer,
+        )
+
+    assert port.head == before_head == redirected_sha
+    assert port.commits == before_commits
+    assert len(port.snapshots) == before_snapshots
+    assert port.snapshots[proposed.commit_sha][proposed.object_path] == original_proposal_bytes
