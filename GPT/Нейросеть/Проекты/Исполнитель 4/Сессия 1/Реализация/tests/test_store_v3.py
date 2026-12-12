@@ -3280,3 +3280,70 @@ def test_taxonomy_event_work_limit_rejects_before_root_or_event_record_reads() -
     assert port.head == oversized_head
     assert port.commits == before_commits
     assert len(port.snapshots) == before_snapshots
+
+
+def test_taxonomy_activation_preserves_every_reviewed_definition_and_value() -> None:
+    from sfra_memory.facet_engine import (
+        FacetValidationError,
+        validate_taxonomy_activation_preserves_review_snapshot,
+    )
+
+    reviewed = {
+        "format": "sfra.facet-taxonomy.v1",
+        "schema_version": 1,
+        "taxonomy_id": "sfra.core",
+        "version": 7,
+        "status": "review",
+        "created_at": "2026-12-12T18:00:00Z",
+        "parent_taxonomy": {
+            "taxonomy_id": "sfra.core",
+            "version": 6,
+            "sha256": "sha256:" + "a" * 64,
+        },
+        "description": "Reviewed taxonomy proposal.",
+        "review": None,
+        "facets": [{
+            "facet_id": "project.area",
+            "parent_id": None,
+            "label": "Project area",
+            "definition": "The project area associated with a source node.",
+            "kind": "classification",
+            "value_type": "controlled",
+            "values": [{
+                "value_id": "project.area.core",
+                "label": "Core",
+                "parent_value_id": None,
+            }],
+            "applies_to": ["document", "node"],
+            "cardinality": "many",
+        }],
+    }
+    active = json.loads(json.dumps(reviewed))
+    active["status"] = "active"
+    active["review"] = {
+        "reviewer": "synthetic-owner",
+        "reviewed_at": "2026-12-12T18:05:00Z",
+        "outcome": "approved",
+    }
+
+    # Approval is allowed to change only the status and review-decision fields.
+    validate_taxonomy_activation_preserves_review_snapshot(reviewed, active)
+
+    mutations = (
+        lambda item: item.update({"description": "Unreviewed replacement."}),
+        lambda item: item["facets"][0].update({"definition": "Changed after review."}),
+        lambda item: item["facets"][0]["values"][0].update({"label": "Changed value."}),
+        lambda item: item["facets"][0].update({"applies_to": ["artifact"]}),
+        lambda item: item["parent_taxonomy"].update({"sha256": "sha256:" + "b" * 64}),
+    )
+    for mutate in mutations:
+        tampered = json.loads(json.dumps(active))
+        mutate(tampered)
+        with pytest.raises(
+            FacetValidationError,
+            match="taxonomy activation changed the exact reviewed snapshot",
+        ):
+            validate_taxonomy_activation_preserves_review_snapshot(
+                reviewed,
+                tampered,
+            )
