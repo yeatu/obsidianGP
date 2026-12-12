@@ -2143,7 +2143,10 @@ class MemoryReader:
         obtained from a bounded candidate-v2 catalogue page. It does not enable
         the legacy unbounded list/restore APIs for v2 catalogues.
         """
-        if not isinstance(interaction_sha256, str) or not _SHA256_RE.fullmatch(interaction_sha256):
+        if (
+            not isinstance(interaction_sha256, str)
+            or not _SHA256_RE.fullmatch(interaction_sha256)
+        ):
             raise MemoryReadError("object reference is not an exact SHA-256 identity")
         head, catalogue = self._snapshot(commit_sha, allow_v2=True)
         candidate_v2 = catalogue.get("format") == "sfra.memory.catalogue.v2"
@@ -2947,7 +2950,10 @@ class MemoryReader:
         commit_sha: str | None = None,
     ) -> bytes:
         """Read and verify every chunk of one exact computation artifact."""
-        if not isinstance(artifact_sha256, str) or not _SHA256_RE.fullmatch(artifact_sha256):
+        if (
+            not isinstance(artifact_sha256, str)
+            or not _SHA256_RE.fullmatch(artifact_sha256)
+        ):
             raise MemoryReadError("object reference is not an exact SHA-256 identity")
         head, catalogue = self._snapshot(commit_sha, allow_v2=True)
         candidate_v2 = catalogue.get("format") == "sfra.memory.catalogue.v2"

@@ -2313,5 +2313,8 @@ def test_payload_readers_reject_invalid_object_digest_before_snapshot(
 
     monkeypatch.setattr(reader, "_snapshot", unexpected_snapshot)
     method = getattr(reader, reader_method)
-    with pytest.raises(MemoryReadError, match="object reference is not an exact SHA-256 identity"):
-        method(invalid_digest)  # type: ignore[arg-type]
+    with pytest.raises(
+        MemoryReadError,
+        match="object reference is not an exact SHA-256 identity",
+    ):
+        method(**{argument_name: invalid_digest})  # type: ignore[arg-type]
