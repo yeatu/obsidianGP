@@ -760,6 +760,7 @@ class SFRAIndex:
         conn = self._connect()
         try:
             candidates: dict[int, dict[str, Any]] = {}
+            identity_anchor_selected = [False]
 
             fts_sql = """SELECT v.*, bm25(node_fts,8.0,2.0,6.0,1.0,6.0,4.0,1.0) AS bm25_rank
                          FROM node_fts JOIN node_versions v ON v.version_id=node_fts.rowid
@@ -940,7 +941,8 @@ class SFRAIndex:
                 if len(term_hits) < 2:
                     identity_versions = unique_identity_anchor_versions()
                     if identity_versions:
-                        return identity_versions
+                        identity_anchor_selected[0] = True
+                    return identity_versions
                     # Preserve legacy exact partial search only when exactly one
                     # original query token has hits across exact AND morphology.
                     # The same token's two channels remain one logical query term.
@@ -1020,6 +1022,7 @@ class SFRAIndex:
                     # An exact, unique full-name anchor is more selective than
                     # unrelated query-token groups. Do not mix those groups into
                     # a candidate set that the accepted name anchor has narrowed.
+                    identity_anchor_selected[0] = True
                     return identity_versions
 
                 allowed: set[int] = set()
@@ -1084,7 +1087,7 @@ class SFRAIndex:
             exact_q = build_fts_query(query)
             morph_q = build_morph_fts_query(query, self.morphology)
             with_or_fallback(exact_q, "fts_exact_tokens", 4, "exact")
-            if morph_q and morph_q != exact_q:
+            if morph_q and morph_q != exact_q and not identity_anchor_selected[0]:
                 with_or_fallback(morph_q, "fts_morphology", 5, "morphology")
 
             # Numeric lookup uses exact canonical equality, not FTS token or substring matching.

@@ -1252,4 +1252,5 @@ def test_unique_name_anchor_suppresses_unrelated_exact_group_candidates(index):
     # source rather than unioning unrelated structural groups into the Pack.
     found = results(index, "прочитать весь документ профиля Aylin")
     assert {item["node_id"] for item in found} == {"aylin_identity"}
+    assert len(found) == 1
 
