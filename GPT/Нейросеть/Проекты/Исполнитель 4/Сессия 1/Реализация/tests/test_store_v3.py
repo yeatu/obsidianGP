@@ -692,6 +692,71 @@ def test_v3_store_streams_large_chunked_interaction_without_full_json_materializ
     assert all(part.path in snapshot for part in parts)
     assert port.head == result.commit_sha
 
+@pytest.mark.parametrize(
+    "transcript_bytes",
+    [
+        pytest.param(b"[1]", id="non-object-entry"),
+        pytest.param(b'[{"z":1,"a":2}]', id="non-canonical-entry"),
+        pytest.param(b'[{"entry_type":"decision"},]', id="trailing-comma"),
+        pytest.param(b'[{"entry_type":"decision"}]trailing', id="trailing-data"),
+        pytest.param(b'[{"entry_type":"decision"', id="incomplete-array"),
+        pytest.param(b'[{"entry_type":"decision","content":"\xf0\x9f"}]', id="incomplete-utf8"),
+    ],
+)
+def test_v3_store_rejects_malformed_chunked_interaction_stream_before_commit(transcript_bytes: bytes) -> None:
+    record = sample_interaction(content="")
+    midpoint = len(transcript_bytes) // 2
+    chunks = tuple(
+        chunk
+        for chunk in (transcript_bytes[:midpoint], transcript_bytes[midpoint:])
+        if chunk
+    )
+    parts = []
+    additional = {}
+    for chunk in chunks:
+        digest = content_digest(chunk)
+        part_path = payload_chunk_path("interactions", digest, SHA256_PREFIX_2_V1)
+        parts.append(
+            PayloadChunkManifestPart(
+                path=part_path,
+                sha256=digest,
+                byte_size=len(chunk),
+                path_scheme=SHA256_PREFIX_2_V1,
+            )
+        )
+        additional[part_path] = chunk
+
+    record["entries"] = []
+    record["transcript_payload"] = build_payload_chunk_manifest_v2(
+        namespace="interactions",
+        media_type="application/vnd.sfra.interaction-entries+json",
+        sha256=content_digest(transcript_bytes),
+        byte_size=len(transcript_bytes),
+        parts=parts,
+        expected_media_type="application/vnd.sfra.interaction-entries+json",
+    )
+
+    port = _candidate_port()
+    original_head = port.head
+    with pytest.raises(
+        MemoryStoreError,
+        match="chunked interaction transcript is not canonical JSON entries",
+    ):
+        MemoryStore(port).append_record_v3(
+            **_append_args(
+                "store-v3-malformed-stream-" + content_digest(transcript_bytes).split(":", 1)[1][:12],
+                record,
+                additional,
+            )
+        )
+
+    # Parsing and manifest verification must fail before any immutable write.
+    assert port.head == original_head
+    assert port.commits == 0
+    assert len(port.snapshots) == 1
+    assert len(port.snapshots[original_head]) > 0
+
+
 def test_v3_store_classifies_chunked_decision_transcript_as_decision_event():
     port = _candidate_port()
     record, chunks = _chunked_interaction(decision=True)
