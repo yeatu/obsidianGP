@@ -625,13 +625,51 @@ def test_v3_store_streams_large_chunked_interaction_without_full_json_materializ
     from sfra_memory import event_ledger_v3_store as writer_module
 
     port = _candidate_port()
-    record, chunks = _chunked_interaction(
-        decision=True,
-        content="large synthetic transcript " + ("x" * 1_000_000),
+    record = sample_interaction(content="")
+    entries = [
+        {
+            "entry_id": f"turn-{index}",
+            "entry_type": "decision" if index == 7 else "message",
+            "created_at": record["created_at"],
+            "speaker_id": "owner",
+            "content": f"synthetic transcript entry {index} " + ("x" * 140_000),
+            "content_format": "plain_text",
+        }
+        for index in range(8)
+    ]
+    transcript_bytes = canonical_json_bytes(entries)
+    chunk_size = 480 * 1024
+    chunks = tuple(
+        transcript_bytes[offset : offset + chunk_size]
+        for offset in range(0, len(transcript_bytes), chunk_size)
     )
-    manifest_parts = record["transcript_payload"]["parts"]
-    assert len(manifest_parts) == 2
-    assert sum(len(chunk) for chunk in chunks.values()) > 1_000_000
+    parts = []
+    additional = {}
+    for chunk in chunks:
+        digest = content_digest(chunk)
+        path = payload_chunk_path("interactions", digest, SHA256_PREFIX_2_V1)
+        parts.append(
+            PayloadChunkManifestPart(
+                path=path,
+                sha256=digest,
+                byte_size=len(chunk),
+                path_scheme=SHA256_PREFIX_2_V1,
+            )
+        )
+        additional[path] = chunk
+    record["entries"] = []
+    record["transcript_payload"] = build_payload_chunk_manifest_v2(
+        namespace="interactions",
+        media_type="application/vnd.sfra.interaction-entries+json",
+        sha256=content_digest(transcript_bytes),
+        byte_size=len(transcript_bytes),
+        parts=parts,
+        expected_media_type="application/vnd.sfra.interaction-entries+json",
+    )
+
+    assert len(parts) == 3
+    assert len(transcript_bytes) > 1_000_000
+    assert all(1 <= len(chunk) <= chunk_size for chunk in chunks)
     original_loads = writer_module.json.loads
 
     def guarded_loads(value, *args, **kwargs):
@@ -644,16 +682,15 @@ def test_v3_store_streams_large_chunked_interaction_without_full_json_materializ
         **_append_args(
             "store-v3-large-streamed-decision-transcript",
             record,
-            chunks,
+            additional,
         )
     )
 
     snapshot = port.snapshots[result.commit_sha]
     event = original_loads(snapshot[event_record_path(result.event_sha256)])
     assert event["event_type"] == "decision_recorded"
-    assert all(part["path"] in snapshot for part in manifest_parts)
+    assert all(part.path in snapshot for part in parts)
     assert port.head == result.commit_sha
-
 
 def test_v3_store_classifies_chunked_decision_transcript_as_decision_event():
     port = _candidate_port()
