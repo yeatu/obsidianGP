@@ -1501,6 +1501,66 @@ def test_compact_interaction_projector_maps_deep_json_recursion_to_reader_error(
     assert observed == []
 
 
+def test_compact_interaction_projector_decodes_a_large_entry_only_once_across_chunks(monkeypatch) -> None:
+    content = "".join(
+        f"{index:08x}" + ("x" * (4096 - 8))
+        for index in range(256)
+    )
+    content += " delimiters } ] [ and a quote " + chr(34) + " and a backslash " + chr(92)
+    entry = {
+        "entry_id": "large-reader-entry",
+        "entry_type": "decision",
+        "content": content,
+    }
+    encoded = canonical_json_bytes([entry])
+    chunks = tuple(
+        encoded[offset : offset + (4 * 1024)]
+        for offset in range(0, len(encoded), 4 * 1024)
+    )
+    assert len(encoded) > 1024 * 1024
+    assert len(chunks) >= 256
+
+    original_raw_decode = reader_module.json.JSONDecoder.raw_decode
+    large_decode_lengths: list[int] = []
+
+    def tracked_raw_decode(decoder, value, idx=0):
+        if len(value) > 512 * 1024:
+            large_decode_lengths.append(len(value))
+        return original_raw_decode(decoder, value, idx)
+
+    monkeypatch.setattr(
+        reader_module.json.JSONDecoder,
+        "raw_decode",
+        tracked_raw_decode,
+    )
+    observed: list[dict] = []
+    projector = reader_module._JsonArrayObjectProjector(observed.append)
+    for chunk in chunks:
+        projector.feed(chunk)
+    projector.finish()
+
+    assert observed == [entry]
+    assert large_decode_lengths == [len(encoded) - 2]
+
+
+def test_compact_interaction_projector_preserves_escape_state_across_chunk_boundary() -> None:
+    entry = {
+        "entry_id": "escaped-reader-entry",
+        "entry_type": "decision",
+        "content": "braces } ] [ and quote " + chr(34) + " then backslash " + chr(92),
+    }
+    encoded = canonical_json_bytes([entry])
+    escaped_backslash = encoded.index(b"\\\\")
+    split_at = escaped_backslash + 1
+    assert encoded[split_at - 1 : split_at] == b"\\"
+    observed: list[dict] = []
+    projector = reader_module._JsonArrayObjectProjector(observed.append)
+    projector.feed(encoded[:split_at])
+    projector.feed(encoded[split_at:])
+    projector.finish()
+    assert observed == [entry]
+
+
 def test_compact_interaction_projector_accepts_empty_and_incrementally_split_arrays() -> None:
     observed: list[dict] = []
     projector = reader_module._JsonArrayObjectProjector(observed.append)
