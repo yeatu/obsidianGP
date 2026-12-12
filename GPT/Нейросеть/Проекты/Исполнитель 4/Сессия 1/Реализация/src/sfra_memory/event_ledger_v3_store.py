@@ -412,7 +412,7 @@ class _CanonicalInteractionEntriesProjector:
                 if self._in_string:
                     if self._escaped:
                         self._escaped = False
-                    elif character == "\\\\":
+                    elif character == "\\":
                         self._escaped = True
                     elif character == '"':
                         self._in_string = False
