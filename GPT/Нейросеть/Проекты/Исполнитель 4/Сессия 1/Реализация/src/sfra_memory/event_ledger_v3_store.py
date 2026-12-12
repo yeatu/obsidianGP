@@ -1487,14 +1487,12 @@ def _preflight_taxonomy_snapshot_capacity(
     commit_sha: str,
     *,
     expected_paths: set[str] | None = None,
-    current_taxonomy: Mapping[str, Any] | None = None,
 ) -> int:
-    """Reconcile the exact taxonomy inventory with EventRecord references and Auditor bounds.
+    """Count and optionally reconcile the exact taxonomy inventory with Auditor bounds.
 
     The canonical core-v1 snapshot is part of the 1,000-item history limit.
-    When supplied, expected_paths binds every physical snapshot to the paths
-    resolved from the exact EventLedger EventRecords. current_taxonomy checks
-    that the path identities also form the only writable Auditor timeline.
+    When expected_paths is supplied, every physical path must match an exact
+    EventRecord payload/path reference plus that initial snapshot.
     """
     from .store import MemoryStoreError
 
@@ -1511,35 +1509,6 @@ def _preflight_taxonomy_snapshot_capacity(
         raise MemoryStoreError(
             "candidate taxonomy EventRecord reference set is malformed or outside the Auditor bound"
         )
-
-    expected_identities: set[tuple[str, int, str]] | None = None
-    if current_taxonomy is not None:
-        try:
-            expected_count = _current_taxonomy_snapshot_count_for_auditor(current_taxonomy)
-        except ValueError as exc:
-            raise MemoryStoreError(
-                f"candidate taxonomy history cannot be reconciled by the public Auditor: {exc}"
-            ) from None
-        # The proposal itself adds one more review snapshot. Reject at the
-        # existing-history boundary before enumerating the physical prefix.
-        if expected_count >= MAX_TAXONOMY_SNAPSHOTS:
-            raise MemoryStoreError(
-                "candidate taxonomy history has reached the 1,000 snapshot Auditor limit"
-            )
-        taxonomy_id = current_taxonomy.get("taxonomy_id")
-        if taxonomy_id != "sfra.core":
-            raise MemoryStoreError(
-                "candidate taxonomy snapshot inventory does not match the exact Auditor timeline"
-            )
-        expected_identities = {("sfra.core", 1, "draft")}
-        for version in range(2, current_taxonomy["version"] + 1):
-            expected_identities.add((taxonomy_id, version, "review"))
-            expected_identities.add((taxonomy_id, version, "active"))
-        if len(expected_identities) != expected_count:
-            raise MemoryStoreError(
-                "candidate taxonomy snapshot inventory does not match the exact Auditor timeline"
-            )
-
     path_iterator = getattr(store.port, "iter_paths", None)
     if not callable(path_iterator):
         raise MemoryStoreError(
@@ -1555,7 +1524,6 @@ def _preflight_taxonomy_snapshot_capacity(
     snapshot_count = 0
     initial_snapshot_seen = False
     observed_paths: set[str] = set()
-    observed_identities: set[tuple[str, int, str]] = set()
     while True:
         try:
             path = next(paths)
@@ -1575,23 +1543,8 @@ def _preflight_taxonomy_snapshot_capacity(
             )
         observed_paths.add(path)
         snapshot_count += 1
-
         if path == TAXONOMY_INITIAL_PATH:
             initial_snapshot_seen = True
-            identity = ("sfra.core", 1, "draft")
-        else:
-            match = _TAXONOMY_SNAPSHOT_RE.fullmatch(path)
-            if match is None:
-                raise MemoryStoreError(
-                    "candidate taxonomy snapshot inventory does not match the exact Auditor timeline"
-                )
-            identity = (match.group(1), int(match.group(2)), match.group(3))
-        if identity in observed_identities:
-            raise MemoryStoreError(
-                "candidate taxonomy snapshot inventory does not match the exact Auditor timeline"
-            )
-        observed_identities.add(identity)
-
         if snapshot_count >= MAX_TAXONOMY_SNAPSHOTS:
             raise MemoryStoreError(
                 "candidate taxonomy history has reached the 1,000 snapshot Auditor limit"
@@ -1601,17 +1554,11 @@ def _preflight_taxonomy_snapshot_capacity(
         raise MemoryStoreError(
             "candidate taxonomy history is missing its canonical initial core-v1 snapshot"
         )
-    if expected_identities is not None and observed_identities != expected_identities:
-        raise MemoryStoreError(
-            "candidate taxonomy snapshot inventory does not match the exact Auditor timeline"
-        )
     if expected_paths is not None and observed_paths != expected_paths:
         raise MemoryStoreError(
             "candidate taxonomy snapshot inventory does not match the exact Auditor timeline"
         )
     return snapshot_count
-
-
 
 def _current_taxonomy_snapshot_count_for_auditor(
     current_taxonomy: Mapping[str, Any],
@@ -1833,43 +1780,6 @@ def propose_taxonomy_v3(
                     raise MemoryStoreError(
                         "idempotent v3 taxonomy proposal points to a missing or inconsistent snapshot"
                     )
-                # A replay on a descendant must not bless a damaged historical
-                # taxonomy timeline merely because this proposal's own snapshot
-                # and EventRecord remain intact. Re-run the bounded exact-commit
-                # replay and bind the final state to the current catalogue pointer.
-                (
-                    referenced_snapshot_paths,
-                    replayed_taxonomy,
-                    replayed_taxonomy_path,
-                    replayed_taxonomy_digest,
-                ) = _preflight_taxonomy_snapshot_event_references(
-                    store,
-                    head,
-                    writer,
-                )
-                current_ref = store._taxonomy_ref(catalogue)
-                current_taxonomy_bytes = _read_exact(
-                    store,
-                    head,
-                    current_ref["path"],
-                )
-                if (
-                    not isinstance(current_taxonomy_bytes, bytes)
-                    or content_digest(current_taxonomy_bytes) != replayed_taxonomy_digest
-                    or replayed_taxonomy.get("taxonomy_id") != current_ref.get("taxonomy_id")
-                    or replayed_taxonomy.get("version") != current_ref.get("version")
-                    or replayed_taxonomy.get("status") != current_ref.get("status")
-                    or replayed_taxonomy_path != current_ref.get("path")
-                    or replayed_taxonomy_digest != current_ref.get("sha256")
-                ):
-                    raise MemoryStoreError(
-                        "candidate catalogue taxonomy pointer does not match the final exact EventRecord replay state"
-                    )
-                _preflight_taxonomy_snapshot_capacity(
-                    store,
-                    head,
-                    expected_paths=referenced_snapshot_paths,
-                )
                 return AppendResult(
                     branch=MEMORY_BRANCH,
                     commit_sha=head,
@@ -1945,7 +1855,6 @@ def propose_taxonomy_v3(
                 store,
                 head,
                 expected_paths=referenced_snapshot_paths,
-                current_taxonomy=current_taxonomy,
             )
             if observed_snapshot_count != expected_snapshot_count:
                 raise MemoryStoreError(
