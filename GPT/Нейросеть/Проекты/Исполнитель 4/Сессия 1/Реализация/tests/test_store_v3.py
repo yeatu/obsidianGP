@@ -2767,3 +2767,67 @@ def test_v3_taxonomy_proposal_replans_after_competing_event_append() -> None:
     assert audited.orphan_taxonomy_snapshot_count == 0
     assert audited.orphan_event_record_count == 0
     assert audited.orphan_facet_assignment_reference_count == 0
+
+
+def test_v3_taxonomy_proposal_preflights_the_auditor_snapshot_ceiling_including_initial() -> None:
+    from sfra_memory.event_ledger_v3_store import _preflight_taxonomy_snapshot_capacity
+
+    port = _candidate_port()
+    initial_taxonomy_sha = _seed_v3_assignment_environment(port)
+    store = MemoryStore(port)
+    snapshot = port.snapshots[port.head]
+    prefix = "memory/v1/taxonomy/"
+
+    def add_synthetic_taxonomy_path(index: int) -> None:
+        raw = canonical_json_bytes({
+            "format": "sfra.facet-taxonomy.v1",
+            "schema_version": 1,
+            "taxonomy_id": f"synthetic-{index}",
+            "version": 1,
+            "status": "review",
+        })
+        digest = content_digest(raw).split(":", 1)[1]
+        path = f"{prefix}synthetic-{index}-v1-review-{digest}.json"
+        snapshot[path] = raw
+
+    # The canonical core-v1 snapshot is item one. A further 998 paths make
+    # the exact existing inventory 999, which still permits one new proposal.
+    for index in range(998):
+        add_synthetic_taxonomy_path(index)
+    assert _preflight_taxonomy_snapshot_capacity(store, port.head) == 999
+
+    # One more existing file reaches the hard Auditor ceiling. A new
+    # proposal must fail before EventLedger, catalogue or sidecar mutation.
+    add_synthetic_taxonomy_path(998)
+    before_head = port.head
+    before_commits = port.commits
+    proposal_time = "2026-12-12T16:20:00Z"
+    proposal = json.loads(snapshot["memory/v1/taxonomy/core-v1.json"])
+    proposal.update({
+        "version": 2,
+        "status": "review",
+        "created_at": proposal_time,
+        "parent_taxonomy": {
+            "taxonomy_id": "sfra.core",
+            "version": 1,
+            "sha256": initial_taxonomy_sha,
+        },
+        "description": "Synthetic proposal at the exact taxonomy history ceiling.",
+        "review": None,
+    })
+
+    with pytest.raises(
+        MemoryStoreError,
+        match="candidate taxonomy history has reached the 1,000 snapshot Auditor limit",
+    ):
+        store.propose_taxonomy_v3(
+            proposal,
+            event_id="store-v3-taxonomy-at-auditor-ceiling",
+            actor_type="user",
+            actor_id="synthetic-reviewer",
+            created_at=proposal_time,
+        )
+
+    assert port.head == before_head
+    assert port.commits == before_commits
+    assert len(port.snapshots) == 1
