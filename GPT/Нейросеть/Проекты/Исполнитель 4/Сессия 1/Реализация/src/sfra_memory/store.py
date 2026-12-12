@@ -4,9 +4,11 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime
+import hashlib
 from importlib.resources import files as resource_files
 import json
 import re
+import unicodedata
 from typing import Any, Mapping, Protocol
 
 from jsonschema import Draft202012Validator, FormatChecker, SchemaError, ValidationError
@@ -182,6 +184,194 @@ def _build_candidate_v3_payload_manifest(
     return manifest, additional_objects
 
 
+_CANONICAL_JSON_STRING_CHUNK_CHARS = 2048
+
+
+def _iter_canonical_json_byte_fragments(value: Any, markers: set[int] | None = None):
+    """Yield the exact canonical JSON UTF-8 bytes in bounded fragments.
+
+    The output matches canonical_json_bytes(): NFC strings, sorted string keys,
+    UTF-8 without ASCII escaping, finite numbers only and compact separators.
+    String escaping is delegated to the standard-library JSON encoder one
+    small slice at a time, so one oversized transcript field cannot allocate
+    one equally oversized encoded string before the aggregate limit is checked.
+    """
+    if markers is None:
+        markers = set()
+
+    if value is None:
+        yield b"null"
+        return
+    if value is True:
+        yield b"true"
+        return
+    if value is False:
+        yield b"false"
+        return
+
+    if isinstance(value, str):
+        if not unicodedata.is_normalized("NFC", value):
+            raise ValueError("canonical JSON strings must use Unicode NFC normalization")
+        if any(unicodedata.category(character) == "Cs" for character in value):
+            raise UnicodeError("canonical JSON strings cannot contain unpaired surrogates")
+        yield b'"'
+        for offset in range(0, len(value), _CANONICAL_JSON_STRING_CHUNK_CHARS):
+            piece = value[offset : offset + _CANONICAL_JSON_STRING_CHUNK_CHARS]
+            escaped = json.encoder.encode_basestring(piece)
+            yield escaped[1:-1].encode("utf-8", errors="strict")
+        yield b'"'
+        return
+
+    if isinstance(value, dict):
+        marker = id(value)
+        if marker in markers:
+            raise ValueError("Circular reference detected")
+        markers.add(marker)
+        try:
+            keys = list(value.keys())
+            if any(not isinstance(key, str) for key in keys):
+                raise TypeError("canonical JSON object keys must be strings")
+            keys.sort()
+            yield b"{"
+            for index, key in enumerate(keys):
+                if index:
+                    yield b","
+                yield from _iter_canonical_json_byte_fragments(key, markers)
+                yield b":"
+                yield from _iter_canonical_json_byte_fragments(value[key], markers)
+            yield b"}"
+        finally:
+            markers.remove(marker)
+        return
+
+    if isinstance(value, (list, tuple)):
+        marker = id(value)
+        if marker in markers:
+            raise ValueError("Circular reference detected")
+        markers.add(marker)
+        try:
+            yield b"["
+            for index, item in enumerate(value):
+                if index:
+                    yield b","
+                yield from _iter_canonical_json_byte_fragments(item, markers)
+            yield b"]"
+        finally:
+            markers.remove(marker)
+        return
+
+    # Keep scalar formatting and unsupported-type behavior aligned with
+    # canonical_json_bytes() rather than introducing a second number encoder.
+    encoded = json.dumps(
+        value,
+        ensure_ascii=False,
+        allow_nan=False,
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+    yield encoded.encode("utf-8", errors="strict")
+
+
+def _measure_canonical_json_byte_size(value: Any, *, maximum_bytes: int) -> int:
+    """Count canonical JSON bytes and stop as soon as the hard limit is crossed."""
+    observed = 0
+    for fragment in _iter_canonical_json_byte_fragments(value):
+        observed += len(fragment)
+        if observed > maximum_bytes:
+            raise MemoryStoreError(
+                "interaction transcript exceeds the configured total size limit"
+            )
+    return observed
+
+
+def _build_candidate_v3_interaction_transcript(
+    entries: list[dict[str, Any]],
+) -> tuple[bytes | None, dict[str, Any] | None, dict[str, bytes]]:
+    """Serialize Interaction entries with bounded memory and deterministic chunks."""
+    total_size = _measure_canonical_json_byte_size(
+        entries,
+        maximum_bytes=_MAX_ARTIFACT_BYTES,
+    )
+
+    if total_size <= _MAX_INLINE_INTERACTION_BYTES:
+        raw = b"".join(_iter_canonical_json_byte_fragments(entries))
+        if len(raw) != total_size:
+            raise MemoryStoreError("canonical interaction transcript size changed during serialization")
+        return raw, None, {}
+
+    chunk_lengths = _candidate_v3_chunk_lengths(total_size)
+    fragments = iter(_iter_canonical_json_byte_fragments(entries))
+    pending = b""
+    pending_offset = 0
+    aggregate_hash = hashlib.sha256()
+    parts: list[PayloadChunkManifestPart] = []
+    additional_objects: dict[str, bytes] = {}
+
+    for chunk_length in chunk_lengths:
+        buffer = bytearray()
+        while len(buffer) < chunk_length:
+            if pending_offset >= len(pending):
+                try:
+                    pending = next(fragments)
+                except StopIteration:
+                    raise MemoryStoreError(
+                        "canonical interaction transcript ended before its measured size"
+                    ) from None
+                pending_offset = 0
+            amount = min(chunk_length - len(buffer), len(pending) - pending_offset)
+            buffer.extend(pending[pending_offset : pending_offset + amount])
+            pending_offset += amount
+
+        chunk = bytes(buffer)
+        chunk_sha256 = content_digest(chunk)
+        try:
+            chunk_path = payload_chunk_path(
+                "interactions",
+                chunk_sha256,
+                SHA256_PREFIX_2_V1,
+            )
+        except PayloadChunkPathError as exc:
+            raise MemoryStoreError(
+                f"candidate v3 interaction chunk path is invalid: {exc}"
+            ) from None
+        if chunk_path in additional_objects:
+            raise MemoryStoreError("candidate v3 interaction transcript contains a duplicate chunk path")
+        additional_objects[chunk_path] = chunk
+        parts.append(
+            PayloadChunkManifestPart(
+                path=chunk_path,
+                sha256=chunk_sha256,
+                byte_size=len(chunk),
+                path_scheme=SHA256_PREFIX_2_V1,
+            )
+        )
+        aggregate_hash.update(chunk)
+
+    if pending_offset < len(pending):
+        raise MemoryStoreError("canonical interaction transcript exceeds its measured size")
+    try:
+        next(fragments)
+    except StopIteration:
+        pass
+    else:
+        raise MemoryStoreError("canonical interaction transcript exceeds its measured size")
+
+    try:
+        manifest = build_payload_chunk_manifest_v2(
+            namespace="interactions",
+            media_type="application/vnd.sfra.interaction-entries+json",
+            sha256="sha256:" + aggregate_hash.hexdigest(),
+            byte_size=total_size,
+            parts=parts,
+            expected_media_type="application/vnd.sfra.interaction-entries+json",
+        )
+    except PayloadChunkManifestError as exc:
+        raise MemoryStoreError(
+            f"candidate v3 interaction manifest construction failed: {exc}"
+        ) from None
+    return None, manifest, additional_objects
+
+
 class GitDataPort(Protocol):
     def branch_head(self, branch: str = MEMORY_BRANCH) -> str: ...
     def read_file(self, commit_sha: str, path: str) -> bytes | None: ...
@@ -235,7 +425,7 @@ class MemoryStore:
         record: dict[str, Any],
         *,
         validate_facet_semantics: bool = True,
-    ) -> None:
+    ) -> dict[str, Any]:
         path = f"{MEMORY_ROOT}schemas/{schema_name}"
         streaming_reader = getattr(self.port, "read_file_streaming", None)
         raw_schema = (
@@ -254,6 +444,7 @@ class MemoryStore:
             raise MemorySchemaError(f"record failed validation against {schema_name}: {type(exc).__name__}") from None
         if schema_name == "facet-assignment.schema.json" and validate_facet_semantics:
             self._validate_facet_assignment(head, record)
+        return schema
 
     def _read_exact_candidate_file(self, head: str, path: str) -> bytes | None:
         streaming_reader = getattr(self.port, "read_file_streaming", None)
@@ -2388,22 +2579,17 @@ class MemoryStore:
             raise ValueError("high-level interaction V3 append accepts inline entries, not a prebuilt manifest")
 
         try:
-            entries_bytes = canonical_json_bytes(entries)
-        except (RecursionError, ValueError):
+            entries_bytes, manifest, additional_objects = _build_candidate_v3_interaction_transcript(
+                entries
+            )
+        except MemoryStoreError:
+            raise
+        except (RecursionError, TypeError, ValueError, UnicodeError):
             raise MemoryStoreError(
                 "interaction transcript cannot be canonically serialized within the configured bounds"
             ) from None
-        if len(entries_bytes) > _MAX_ARTIFACT_BYTES:
-            raise MemoryStoreError("interaction transcript exceeds the configured total size limit")
 
-        additional_objects: dict[str, bytes] = {}
-        if len(entries_bytes) > _MAX_INLINE_INTERACTION_BYTES:
-            manifest, additional_objects = _build_candidate_v3_payload_manifest(
-                entries_bytes,
-                namespace="interactions",
-                media_type="application/vnd.sfra.interaction-entries+json",
-                expected_media_type="application/vnd.sfra.interaction-entries+json",
-            )
+        if manifest is not None:
             interaction["entries"] = []
             interaction["transcript_payload"] = manifest
 
