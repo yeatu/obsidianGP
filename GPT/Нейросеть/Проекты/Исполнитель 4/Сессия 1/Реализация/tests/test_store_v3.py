@@ -2020,3 +2020,104 @@ def test_v3_assignment_retry_reloads_lineage_after_competing_interaction_append(
         "computation_artifacts": 0,
     }
 
+def test_v3_store_assignment_is_visible_to_public_reader_facet_query_at_exact_commit() -> None:
+    from sfra_memory.event_ledger import audit_event_ledger_stream
+    from sfra_memory.reader import MemoryReader
+
+    port = _candidate_port()
+    taxonomy_sha = _seed_v3_assignment_environment(port)
+    store = MemoryStore(port)
+    source_commit = "a" * 40
+    artifact_created_at = "2026-12-12T12:05:00Z"
+    artifact = {
+        "format": "sfra.computation-artifact.v1",
+        "schema_version": 1,
+        "artifact_kind": "b1_context_pack",
+        "created_at": artifact_created_at,
+        "source_binding": {
+            "repository": "yeatu/obsidianGP",
+            "branch": "main",
+            "commit_sha": source_commit,
+            "scope": "ГП/",
+        },
+        "producer": {"component": "B1", "version": "1.0", "schema_version": 1},
+        "payload": {"media_type": "application/octet-stream"},
+    }
+    artifact_payload = b"synthetic V3 artifact for facet query" + (b"x" * 32_000)
+    appended_artifact = store.append_artifact_payload_v3(
+        artifact,
+        artifact_payload,
+        event_id="store-v3-reader-facet-query-artifact",
+        actor_type="system",
+        actor_id="synthetic-test",
+        created_at=artifact_created_at,
+    )
+    persisted_artifact = json.loads(
+        port.snapshots[appended_artifact.commit_sha][appended_artifact.object_path]
+    )
+
+    assignment = _v3_assignment_with_taxonomy(
+        taxonomy_sha,
+        created_at="2026-12-12T12:06:00Z",
+    )
+    assignment["target"].update({
+        "target_id": appended_artifact.logical_id,
+        "content_hash": persisted_artifact["payload"]["sha256"],
+        "source_commit_sha": source_commit,
+    })
+    assignment["assignment_id"] = logical_record_id(assignment, "assignment_id")
+    appended_assignment = store.append_record_v3(
+        **_v3_assignment_args(
+            assignment,
+            "store-v3-reader-facet-query-assignment",
+        )
+    )
+
+    reader = MemoryReader(port)
+    result = reader.query_memory_records(
+        [{"facet_id": "artifact.kind", "value": "artifact.kind.one"}],
+        states=("proposed",),
+        families=("artifacts",),
+        limit=10,
+        commit_sha=appended_assignment.commit_sha,
+    )
+    assert result["memory_commit_sha"] == appended_assignment.commit_sha
+    assert result["family_match_counts"] == {"artifacts": 1}
+    assert result["total_matches"] == 1
+    assert result["candidate_window_full"] is False
+    assert len(result["results"]) == 1
+    selected = result["results"][0]
+    assert selected["family"] == "artifacts"
+    assert selected["object_sha256"] == appended_artifact.object_sha256
+    assert selected["record"]["artifact_id"] == appended_artifact.logical_id
+    assert selected["facet_assignments"] == [assignment]
+    assert reader.load_artifact_payload(
+        appended_artifact.object_sha256,
+        commit_sha=appended_assignment.commit_sha,
+    ) == artifact_payload
+
+    audited = audit_event_ledger_stream(
+        port,
+        appended_assignment.commit_sha,
+        page_size=1,
+        scan_orphan_event_records=True,
+        scan_orphan_payload_chunks=True,
+        scan_orphan_facet_assignment_references=True,
+        scan_catalogue_objects=True,
+    )
+    assert audited.complete is True
+    assert audited.commit_sha == appended_assignment.commit_sha
+    assert audited.event_count == audited.verified_event_count == 2
+    assert audited.event_record_file_count == 2
+    assert audited.payload_chunk_file_count == 1
+    assert audited.orphan_payload_chunk_file_count == 0
+    assert audited.facet_assignment_events_verified == 1
+    assert audited.facet_assignment_reference_file_count == 1
+    assert audited.orphan_facet_assignment_reference_count == 0
+    assert audited.catalogue_object_files_verified == 2
+    assert dict(audited.catalogue_object_family_counts or ()) == {
+        "knowledge_records": 0,
+        "interaction_records": 0,
+        "facet_assignments": 1,
+        "computation_artifacts": 1,
+    }
