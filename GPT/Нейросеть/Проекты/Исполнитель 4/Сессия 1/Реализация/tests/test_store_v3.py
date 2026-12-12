@@ -2511,3 +2511,145 @@ def test_v3_entity_revision_fast_forward_race_rejects_stale_competing_successor(
         "facet_assignments": 0,
         "computation_artifacts": 0,
     }
+
+
+def test_v3_reader_attaches_relation_facet_assignment_and_rejects_missing_relation_target() -> None:
+    from sfra_memory.reader import MemoryReadError, MemoryReader
+
+    port = _candidate_port()
+    taxonomy_sha = _seed_v3_assignment_environment(port)
+    snapshot = port.snapshots[port.head]
+
+    # Reuse the synthetic artifact.kind facet for a relation-target regression.
+    taxonomy_path = "memory/v1/taxonomy/core-v1.json"
+    taxonomy = json.loads(snapshot[taxonomy_path])
+    facet = next(item for item in taxonomy["facets"] if item.get("facet_id") == "artifact.kind")
+    facet["applies_to"] = sorted(set(facet["applies_to"]) | {"relation"})
+    taxonomy_bytes = canonical_json_bytes(taxonomy)
+    taxonomy_sha = content_digest(taxonomy_bytes)
+    snapshot[taxonomy_path] = taxonomy_bytes
+    catalogue_path = "memory/v1/catalogue/current.json"
+    catalogue = json.loads(snapshot[catalogue_path])
+    catalogue["taxonomy"]["sha256"] = taxonomy_sha
+    snapshot[catalogue_path] = canonical_json_bytes(catalogue)
+
+    # The default test schema is artifact-only. Permit relation while retaining
+    # every other target-field requirement from the same exact synthetic schema.
+    assignment_schema_path = "memory/v1/schemas/facet-assignment.schema.json"
+    assignment_schema = json.loads(snapshot[assignment_schema_path])
+    assignment_schema["properties"]["target"]["properties"]["target_type"] = {
+        "enum": ["artifact", "relation"]
+    }
+    snapshot[assignment_schema_path] = canonical_json_bytes(assignment_schema)
+
+    store = MemoryStore(port)
+    entity_a = _candidate_entity_record(
+        "sfra",
+        "person",
+        "fixture/person/relation-facet-a",
+        "Synthetic relation facet A",
+    )
+    entity_b = _candidate_entity_record(
+        "sfra",
+        "person",
+        "fixture/person/relation-facet-b",
+        "Synthetic relation facet B",
+    )
+    first = store.append_record_v3(
+        entity_a,
+        record_kind="knowledge_record",
+        event_id="store-v3-relation-facet-entity-a",
+        actor_type="system",
+        actor_id="synthetic-v3-test",
+        created_at=entity_a["created_at"],
+        target_type="entity",
+    )
+    second = store.append_record_v3(
+        entity_b,
+        record_kind="knowledge_record",
+        event_id="store-v3-relation-facet-entity-b",
+        actor_type="system",
+        actor_id="synthetic-v3-test",
+        created_at=entity_b["created_at"],
+        target_type="entity",
+    )
+    relation = _candidate_relation_record(
+        "supports",
+        entity_a["body"]["entity"]["entity_id"],
+        entity_b["body"]["entity"]["entity_id"],
+        {"scope": "synthetic-relation-facet"},
+    )
+    relation["created_at"] = "2026-12-09T12:01:00Z"
+    relation["record_id"] = logical_record_id(relation, "record_id")
+    appended_relation = store.append_record_v3(
+        relation,
+        record_kind="knowledge_record",
+        event_id="store-v3-relation-facet-relation",
+        actor_type="system",
+        actor_id="synthetic-v3-test",
+        created_at=relation["created_at"],
+        target_type="relation",
+    )
+
+    assignment = _v3_assignment_with_taxonomy(
+        taxonomy_sha,
+        created_at="2026-12-09T12:02:00Z",
+    )
+    assignment["target"].update({
+        "target_type": "relation",
+        "target_id": relation["body"]["relation"]["relation_id"],
+    })
+    assignment["assignment_id"] = logical_record_id(assignment, "assignment_id")
+    appended_assignment = store.append_record_v3(
+        **_v3_assignment_args(
+            assignment,
+            "store-v3-relation-facet-assignment",
+        )
+    )
+
+    reader = MemoryReader(port)
+    selected = reader.query_knowledge_records(
+        [{"facet_id": "artifact.kind", "value": "artifact.kind.one"}],
+        states=("proposed",),
+        limit=10,
+        commit_sha=appended_assignment.commit_sha,
+    )
+    assert selected["memory_commit_sha"] == appended_assignment.commit_sha
+    assert selected["total_matches"] == 1
+    assert selected["results"][0]["record"]["record_id"] == appended_relation.logical_id
+    assert selected["results"][0]["facet_assignments"] == [assignment]
+
+    missing_relation = _candidate_relation_record(
+        "supports",
+        entity_a["body"]["entity"]["entity_id"],
+        "ent:" + "f" * 64,
+        {"scope": "synthetic-missing-relation"},
+    )
+    orphan = dict(assignment)
+    orphan["target"] = dict(assignment["target"])
+    orphan["target"]["target_id"] = missing_relation["body"]["relation"]["relation_id"]
+    orphan["created_at"] = "2026-12-09T12:03:00Z"
+    orphan["assignment_id"] = logical_record_id(orphan, "assignment_id")
+    orphan_result = store.append_record_v3(
+        **_v3_assignment_args(
+            orphan,
+            "store-v3-orphan-relation-facet-assignment",
+        )
+    )
+
+    with pytest.raises(
+        MemoryReadError,
+        match="knowledge facet assignment points to a missing knowledge record",
+    ):
+        MemoryReader(port).query_knowledge_records(
+            [{"facet_id": "artifact.kind", "value": "artifact.kind.one"}],
+            states=("proposed",),
+            limit=10,
+            commit_sha=orphan_result.commit_sha,
+        )
+
+    assert orphan_result.sequence == appended_assignment.sequence + 1
+    assert port.head == orphan_result.commit_sha
+    assert first.sequence == 1
+    assert second.sequence == 2
+    assert appended_relation.sequence == 3
