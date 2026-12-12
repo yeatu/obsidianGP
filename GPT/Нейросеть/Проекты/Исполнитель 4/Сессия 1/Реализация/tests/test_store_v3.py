@@ -148,32 +148,32 @@ def _chunked_interaction_from_entries(entries):
 def test_v3_streaming_canonical_encoder_matches_canonical_json_bytes():
     from sfra_memory import store as store_module
 
+    class MisleadingString(str):
+        def __iter__(self):
+            yield from "not-the-underlying-string"
+
+    class MisleadingInt(int):
+        def __str__(self):
+            return "999999"
+
     value = [
         {
-            "content": 'quotes " slash \\\\ controls \\b\\f\\n\\r\\t and emoji 😀',
+            "content": 'quotes " slash \\ controls ' + "\b\f\n\r\t" + " and emoji 😀",
             "created_at": "2026-12-10T00:00:00Z",
             "entry_id": "streaming-canonical-entry",
             "entry_type": "message",
             "nested": [True, False, None, -0.0, 1.25, {"z": "last", "a": "first"}],
             "unicode": "café",
+            "int_subclass": MisleadingInt(17),
+            "str_subclass": MisleadingString("canonical"),
         }
     ]
-    assert b"".join(store_module._iter_canonical_json_bytes(value)) == canonical_json_bytes(value)
+    expected = canonical_json_bytes(value)
+    assert b"".join(store_module._iter_canonical_json_bytes(value)) == expected
 
 
-def test_v3_high_level_interaction_stops_serializing_at_total_limit(monkeypatch):
+def test_v3_high_level_interaction_rejects_single_oversized_string_before_nfc_scan(monkeypatch):
     from sfra_memory import store as store_module
-
-    class TrackingString(str):
-        def __new__(cls, value):
-            result = super().__new__(cls, value)
-            result.consumed_characters = 0
-            return result
-
-        def __iter__(self):
-            for index in range(len(self)):
-                self.consumed_characters += 1
-                yield str.__getitem__(self, index)
 
     monkeypatch.setattr(store_module, "_MAX_ARTIFACT_BYTES", 8192)
     monkeypatch.setattr(store_module, "_MAX_INLINE_INTERACTION_BYTES", 4096)
@@ -182,8 +182,17 @@ def test_v3_high_level_interaction_stops_serializing_at_total_limit(monkeypatch)
     port = _candidate_port()
     original_head = port.head
     interaction = sample_interaction(content="")
-    tracked = TrackingString("x" * 100_000)
-    interaction["entries"][0]["content"] = tracked
+    oversized = "x" * 100_000
+    interaction["entries"][0]["content"] = oversized
+    normalized_values = []
+    original_is_normalized = store_module.unicodedata.is_normalized
+
+    def observe_normalization(form, value):
+        if value is oversized:
+            normalized_values.append(value)
+        return original_is_normalized(form, value)
+
+    monkeypatch.setattr(store_module.unicodedata, "is_normalized", observe_normalization)
 
     with pytest.raises(MemoryStoreError, match="interaction transcript exceeds the configured total size limit"):
         MemoryStore(port).append_interaction_record_v3(
@@ -194,25 +203,14 @@ def test_v3_high_level_interaction_stops_serializing_at_total_limit(monkeypatch)
             created_at=interaction["created_at"],
         )
 
-    assert tracked.consumed_characters == 0
+    assert normalized_values == []
     assert port.head == original_head
     assert port.commits == 0
     assert len(port.snapshots) == 1
 
 
-def test_v3_high_level_interaction_stops_midway_when_combined_fields_exceed_limit(monkeypatch):
+def test_v3_high_level_interaction_stops_emitting_when_combined_fields_exceed_limit(monkeypatch):
     from sfra_memory import store as store_module
-
-    class TrackingString(str):
-        def __new__(cls, value):
-            result = super().__new__(cls, value)
-            result.consumed_characters = 0
-            return result
-
-        def __iter__(self):
-            for index in range(len(self)):
-                self.consumed_characters += 1
-                yield str.__getitem__(self, index)
 
     monkeypatch.setattr(store_module, "_MAX_ARTIFACT_BYTES", 8192)
     monkeypatch.setattr(store_module, "_MAX_INLINE_INTERACTION_BYTES", 4096)
@@ -221,13 +219,27 @@ def test_v3_high_level_interaction_stops_midway_when_combined_fields_exceed_limi
     port = _candidate_port()
     original_head = port.head
     interaction = sample_interaction(content="")
-    first = TrackingString("a" * 6000)
-    second = TrackingString("b" * 6000)
-    interaction["entries"][0]["content"] = first
+    interaction["entries"][0]["content"] = "a" * 6000
     second_entry = dict(interaction["entries"][0])
     second_entry["entry_id"] = "turn-2"
-    second_entry["content"] = second
+    second_entry["content"] = "b" * 6000
     interaction["entries"].append(second_entry)
+    full_transcript_size = len(canonical_json_bytes(interaction["entries"]))
+    assert full_transcript_size > store_module._MAX_ARTIFACT_BYTES
+
+    emitted_lengths = []
+    original_encoder = store_module._iter_canonical_json_bytes
+
+    def observe_emitted_fragments(value):
+        for fragment in original_encoder(value):
+            emitted_lengths.append(len(fragment))
+            yield fragment
+
+    monkeypatch.setattr(
+        store_module,
+        "_iter_canonical_json_bytes",
+        observe_emitted_fragments,
+    )
 
     with pytest.raises(MemoryStoreError, match="interaction transcript exceeds the configured total size limit"):
         MemoryStore(port).append_interaction_record_v3(
@@ -238,8 +250,8 @@ def test_v3_high_level_interaction_stops_midway_when_combined_fields_exceed_limi
             created_at=interaction["created_at"],
         )
 
-    assert first.consumed_characters == len(first)
-    assert 0 < second.consumed_characters < len(second)
+    emitted_bytes = sum(emitted_lengths)
+    assert 0 < emitted_bytes < full_transcript_size
     assert port.head == original_head
     assert port.commits == 0
     assert len(port.snapshots) == 1
