@@ -1773,8 +1773,12 @@ class MemoryReader:
         ):
             if isinstance(filters, (str, bytes)) or not isinstance(filters, Sequence):
                 raise ValueError(f"{label} must be a sequence of facet mappings")
-            if any(not isinstance(item, Mapping) for item in filters):
-                raise ValueError(f"{label} must contain only facet mappings")
+            for item in filters:
+                if not isinstance(item, Mapping):
+                    raise ValueError(f"{label} must contain only facet mappings")
+                facet_id = item.get("facet_id")
+                if not isinstance(facet_id, str) or not facet_id:
+                    raise ValueError(f"{label} entries require a non-empty facet_id")
             if any(
                 not isinstance(item.get("facet_id"), str) or not item.get("facet_id")
                 for item in filters
@@ -2325,6 +2329,15 @@ class MemoryReader:
         commit_sha: str | None = None,
     ) -> list[dict[str, Any]]:
         """Find computation artifacts at one exact snapshot."""
+        if type(limit) is not int or not 1 <= limit <= 500:
+            raise ValueError("limit must be an integer between 1 and 500")
+        self._validate_facet_query_inputs(
+            required_facets,
+            exclude,
+            states,
+            mode,
+            include_descendants,
+        )
         head, catalogue = self._snapshot(commit_sha, allow_v2=True)
         return self._query_artifacts_from_snapshot(
             head,
