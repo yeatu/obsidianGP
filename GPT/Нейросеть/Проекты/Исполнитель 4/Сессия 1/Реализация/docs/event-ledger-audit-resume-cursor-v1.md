@@ -118,3 +118,16 @@ Current chain: **#923 → #927 → #933 → #935**. All four remain Draft/open; 
 
 
 - **#937 Reader duplicate — closed unmerged:** its reader.py and test_store_v3.py blobs are byte-identical to the corresponding two-file delta in #935 (reader.py blob `ae63aacee666813917af646291c976b9fd4d119c`; test blob `52b3bfe5f6d1cf61e6dc261b7263ebf4b6182b7a`). The canonical combined candidate is #935 on top of #933; #937 adds no unique implementation or regression coverage and was closed without merge. #935 exact-head Foundation **911 passed** (#48995693593), Producer Integration **2 passed** (#48995693550), and an independent non-approval review found no blocker.
+
+
+## Typed Reader identity follow-up — exact combined HEAD (12 December 2026)
+
+The canonical Store → Auditor → Reader candidate chain remains **#923 → #927 → #933 → #935**.
+
+- [#935](https://github.com/yeatu/obsidianGP/pull/935) exact HEAD `c5664946c0dbf2ca769256df5bff2f79afa6d009`, base #933 `5f7e3e7e0a97c05678d411831be107920b25423a`.
+- In addition to exact typed IDs, Reader now requires the matching Knowledge `record_kind`: Entity targets only match records with `record_kind="entity"` and `body.entity.entity_id`; Relation targets only match `record_kind="relation"` and `body.relation.relation_id`. It rejects Knowledge `record_id`, cross-type IDs and correctly shaped IDs attached to the wrong record kind. Generic source-target matching remains on its separate path.
+- Exact-head Foundation: **911 passed in 76.84s** ([#48996306413](https://github.com/yeatu/obsidianGP/actions/runs/48996306413)).
+- Exact-head Synthetic Producer Integration: **2 passed in 0.81s** ([#48996306412](https://github.com/yeatu/obsidianGP/actions/runs/48996306412)).
+- **#934 and #937 are both closed unmerged** as duplicate Reader children; #935 is the canonical combined child carrying both #933's Store lifecycle guard and the Reader typed-target rule.
+
+#935 remains Draft pending independent review and owner acceptance. No PR was merged or promoted to production.
