@@ -2300,7 +2300,6 @@ def test_explicit_invalid_commit_sha_never_falls_back_to_branch_head_before_read
     assert port.calls == []
 
 
-
 @pytest.mark.parametrize(
     "invalid_limit",
     [True, False, 0, 1001, "10"],
