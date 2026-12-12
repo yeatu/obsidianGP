@@ -9,6 +9,8 @@ import json
 import re
 import secrets
 import time
+from datetime import timezone
+from email.utils import parsedate_to_datetime
 from collections import OrderedDict
 from dataclasses import dataclass, field
 from typing import Any, Iterator, Mapping
@@ -37,7 +39,44 @@ PAYLOAD_LOCATION_DESCRIPTOR_DIRECTORY = (
 MAX_CACHEABLE_DIRECT_TREE_RESPONSE_BYTES = 512 * 1024
 MAX_CACHED_TREE_ENTRY_BYTES = 4 * 1024 * 1024
 _MAX_GET_ATTEMPTS = 3
-_RETRYABLE_GET_STATUS = frozenset({429, 500, 502, 503, 504})
+_RETRYABLE_GET_STATUS = frozenset({500, 502, 503, 504})
+
+
+def _rate_limit_backoff_guidance(error: HTTPError) -> str:
+    """Expose only validated Retry-After/reset hints from a rate-limit response."""
+    headers = error.headers
+    hints: list[str] = []
+    if headers is not None:
+        retry_after = headers.get("Retry-After")
+        if isinstance(retry_after, str):
+            value = retry_after.strip()
+            if re.fullmatch(r"[0-9]{1,9}", value):
+                hints.append(f"Retry-After={value}s")
+            else:
+                try:
+                    parsed = parsedate_to_datetime(value)
+                    if parsed.tzinfo is not None:
+                        utc_value = (
+                            parsed.astimezone(timezone.utc)
+                            .isoformat(timespec="seconds")
+                            .replace("+00:00", "Z")
+                        )
+                        hints.append(f"Retry-After={utc_value}")
+                except (TypeError, ValueError, IndexError, OverflowError):
+                    pass
+
+        reset = headers.get("X-RateLimit-Reset")
+        if isinstance(reset, str):
+            value = reset.strip()
+            if re.fullmatch(r"[0-9]{1,12}", value):
+                hints.append(f"X-RateLimit-Reset={value}")
+
+    if hints:
+        return "; do not retry immediately; " + "; ".join(hints)
+    return (
+        "; do not retry immediately; inspect Retry-After or "
+        "X-RateLimit-Reset before another attempt"
+    )
 
 
 class GitDataError(RuntimeError):
@@ -49,17 +88,47 @@ class BranchConflict(GitDataError):
 
 
 @dataclass(slots=True)
+class GitHubGetRequestBudget:
+    """Shared ceiling over all outbound GitHub REST GET attempts."""
+
+    limit: int
+    used: int = 0
+    purpose: str = "GitHub REST API"
+    parent: "GitHubGetRequestBudget | None" = field(default=None, repr=False, compare=False)
+
+    def __post_init__(self) -> None:
+        if type(self.limit) is not int or self.limit < 1:
+            raise ValueError("GitHub GET request budget limit must be a positive integer")
+        if type(self.used) is not int or not 0 <= self.used <= self.limit:
+            raise ValueError("GitHub GET request budget usage is invalid")
+        if not isinstance(self.purpose, str) or not self.purpose.strip():
+            raise ValueError("GitHub GET request budget purpose must be non-empty")
+        if self.parent is not None and not isinstance(self.parent, GitHubGetRequestBudget):
+            raise ValueError("GitHub GET request budget parent must be another API budget")
+
+    def consume(self) -> None:
+        if self.used >= self.limit:
+            raise GitDataError(
+                f"{self.purpose} exceeded its {self.limit}-request GitHub GET budget"
+            )
+        if self.parent is not None:
+            self.parent.consume()
+        self.used += 1
+
+
+@dataclass(slots=True)
 class GitTreeRequestBudget:
     """Shared ceiling over actual non-recursive Git tree GET attempts.
 
     The counter is consumed in the outbound request retry loop, before each
-    network attempt. Cache hits and Git blob-content GETs do not consume it.
+    network attempt. When nested, each Tree GET also consumes its parent API
+    budget.
     """
 
     limit: int
     used: int = 0
     purpose: str = "payload inventory"
-    parent: "GitTreeRequestBudget | None" = field(default=None, repr=False, compare=False)
+    parent: "GitTreeRequestBudget | GitHubGetRequestBudget | None" = field(default=None, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         if type(self.limit) is not int or self.limit < 1:
@@ -68,8 +137,10 @@ class GitTreeRequestBudget:
             raise ValueError("Git tree request budget usage is invalid")
         if not isinstance(self.purpose, str) or not self.purpose.strip():
             raise ValueError("Git tree request budget purpose must be non-empty")
-        if self.parent is not None and not isinstance(self.parent, GitTreeRequestBudget):
-            raise ValueError("Git tree request budget parent must be another budget")
+        if self.parent is not None and not isinstance(
+            self.parent, (GitTreeRequestBudget, GitHubGetRequestBudget)
+        ):
+            raise ValueError("Git tree request budget parent must be another request budget")
 
     def child(self, limit: int, *, purpose: str) -> "GitTreeRequestBudget":
         """Create a per-walk ceiling that also consumes this invocation budget."""
@@ -159,7 +230,21 @@ class GitHubGitDataPort:
         payload: Mapping[str, Any] | None = None,
         *,
         tree_get_budget: _TreeGetBudget | None = None,
+        request_budget: GitHubGetRequestBudget | None = None,
     ) -> dict[str, Any]:
+        if request_budget is not None and not isinstance(request_budget, GitHubGetRequestBudget):
+            raise GitDataError("request budget was not a GitHubGetRequestBudget")
+        if tree_get_budget is not None and request_budget is not None:
+            # A Tree request consumes its parent chain. If the separately
+            # supplied invocation budget is not in that chain, silently
+            # accepting both arguments would leave the API ceiling unused.
+            ancestor = tree_get_budget.parent
+            while ancestor is not None and ancestor is not request_budget:
+                ancestor = ancestor.parent
+            if ancestor is None:
+                raise GitDataError(
+                    "tree and GitHub GET budgets must share the same parent chain"
+                )
         body = None if payload is None else json.dumps(payload, separators=(",", ":")).encode("utf-8")
         attempts = _MAX_GET_ATTEMPTS if method == "GET" else 1
         raw: bytes | None = None
@@ -167,9 +252,13 @@ class GitHubGitDataPort:
             if tree_get_budget is not None:
                 if method != "GET" or "/git/trees/" not in route:
                     raise GitDataError("tree GET budget was attached to a non-tree request")
-                # Count network attempts, including bounded retries, before issuing
-                # the request so the over-budget call is never sent to GitHub.
+                # Tree requests consume their local ceiling and parent API budget.
                 tree_get_budget.consume()
+            elif request_budget is not None:
+                if method != "GET":
+                    raise GitDataError("GitHub GET budget was attached to a non-GET request")
+                # Consume before every outbound attempt, including retries.
+                request_budget.consume()
             request = Request(
                 self.api_url + route,
                 data=body,
@@ -198,7 +287,19 @@ class GitHubGitDataPort:
                 ):
                     time.sleep(0.2 * (2 ** attempt))
                     continue
-                raise GitDataError(f"GitHub Git-data request failed with HTTP {exc.code}") from None
+                message = f"GitHub Git-data request failed with HTTP {exc.code}"
+                rate_limit_headers = exc.headers
+                rate_limited = exc.code == 429 or (
+                    exc.code == 403
+                    and rate_limit_headers is not None
+                    and (
+                        rate_limit_headers.get("X-RateLimit-Remaining") == "0"
+                        or rate_limit_headers.get("Retry-After") is not None
+                    )
+                )
+                if rate_limited:
+                    message += _rate_limit_backoff_guidance(exc)
+                raise GitDataError(message) from None
             except (URLError, TimeoutError, OSError):
                 if method == "GET" and attempt + 1 < attempts:
                     time.sleep(0.2 * (2 ** attempt))
@@ -233,14 +334,29 @@ class GitHubGitDataPort:
             raise GitDataError("GitHub returned an invalid memory branch head")
         return sha
 
-    def _commit_tree_sha(self, commit_sha: str) -> str:
+    def _commit_tree_sha(
+        self,
+        commit_sha: str,
+        *,
+        request_budget: GitHubGetRequestBudget | None = None,
+    ) -> str:
+        if request_budget is not None and not isinstance(request_budget, GitHubGetRequestBudget):
+            raise ValueError("request_budget must be a GitHubGetRequestBudget")
         if not isinstance(commit_sha, str) or not _SHA_RE.fullmatch(commit_sha):
             raise ValueError("commit_sha must be a full Git SHA")
         cached = self._commit_tree_cache.get(commit_sha)
         if cached is not None:
             self._commit_tree_cache.move_to_end(commit_sha)
             return cached
-        value = self._request("GET", f"{self._repo_api}/git/commits/{commit_sha}")
+        value = (
+            self._request("GET", f"{self._repo_api}/git/commits/{commit_sha}")
+            if request_budget is None
+            else self._request(
+                "GET",
+                f"{self._repo_api}/git/commits/{commit_sha}",
+                request_budget=request_budget,
+            )
+        )
         tree_sha = value.get("tree", {}).get("sha")
         if not isinstance(tree_sha, str) or not _SHA_RE.fullmatch(tree_sha):
             raise GitDataError("GitHub commit has no valid tree identity")
@@ -414,6 +530,7 @@ class GitHubGitDataPort:
         prefix: str = MEMORY_ROOT,
         *,
         tree_get_budget: GitTreeRequestBudget | None = None,
+        request_budget: GitHubGetRequestBudget | None = None,
     ) -> Iterator[GitBlobEntry]:
         """Yield path and immutable blob identity below a safe exact-commit prefix.
 
@@ -447,6 +564,20 @@ class GitHubGitDataPort:
         )
         if tree_get_budget is not None and not isinstance(tree_get_budget, GitTreeRequestBudget):
             raise ValueError("tree_get_budget must be a GitTreeRequestBudget")
+        if request_budget is not None and not isinstance(request_budget, GitHubGetRequestBudget):
+            raise ValueError("request_budget must be a GitHubGetRequestBudget")
+        if request_budget is not None:
+            if tree_get_budget is None:
+                raise ValueError(
+                    "request_budget requires tree_get_budget for exact prefix traversal"
+                )
+            ancestor = tree_get_budget.parent
+            while ancestor is not None and ancestor is not request_budget:
+                ancestor = ancestor.parent
+            if ancestor is None:
+                raise ValueError(
+                    "tree and GitHub GET budgets must share the same parent chain"
+                )
         if is_payload_chunk_namespace:
             local_budget_limit = MAX_PAYLOAD_CHUNK_NAMESPACE_TREE_GETS
             local_budget_purpose = f"{prefix_parts[2]} payload chunk namespace inventory"
@@ -476,7 +607,11 @@ class GitHubGitDataPort:
                 tree_get_budget=tree_get_budget,
             )
 
-        tree_sha = self._commit_tree_sha(commit_sha)
+        tree_sha = (
+            self._commit_tree_sha(commit_sha)
+            if request_budget is None
+            else self._commit_tree_sha(commit_sha, request_budget=request_budget)
+        )
 
         # Resolve the requested prefix one directory at a time, pruning every
         # unrelated repository subtree before the full walk begins.
@@ -542,13 +677,20 @@ class GitHubGitDataPort:
         for entry in self.iter_file_entries(commit_sha, prefix):
             yield entry.path
 
-    def read_blob_entry(self, entry: GitBlobEntry) -> bytes:
+    def read_blob_entry(
+        self,
+        entry: GitBlobEntry,
+        *,
+        request_budget: GitHubGetRequestBudget | None = None,
+    ) -> bytes:
         """Fetch a blob discovered by iter_file_entries without walking its path again.
 
         The entry's blob SHA is the immutable Git object identity obtained from
         the exact commit tree. The returned bytes are checked against that Git
         object SHA and, when present, the tree entry's declared size.
         """
+        if request_budget is not None and not isinstance(request_budget, GitHubGetRequestBudget):
+            raise ValueError("request_budget must be a GitHubGetRequestBudget")
         if not isinstance(entry, GitBlobEntry):
             raise TypeError("entry must be a GitBlobEntry returned by iter_file_entries")
         if not isinstance(entry.commit_sha, str) or not _SHA_RE.fullmatch(entry.commit_sha):
@@ -572,7 +714,15 @@ class GitHubGitDataPort:
         ):
             raise ValueError("blob entry descriptor was not issued by this adapter for these exact fields")
 
-        blob = self._request("GET", f"{self._repo_api}/git/blobs/{entry.blob_sha}")
+        blob = (
+            self._request("GET", f"{self._repo_api}/git/blobs/{entry.blob_sha}")
+            if request_budget is None
+            else self._request(
+                "GET",
+                f"{self._repo_api}/git/blobs/{entry.blob_sha}",
+                request_budget=request_budget,
+            )
+        )
         if blob.get("encoding") != "base64" or not isinstance(blob.get("content"), str):
             raise GitDataError("GitHub blob is not base64 encoded")
         try:
@@ -654,6 +804,7 @@ class GitHubGitDataPort:
         path: str,
         *,
         tree_get_budget: GitTreeRequestBudget,
+        request_budget: GitHubGetRequestBudget | None = None,
     ) -> bytes | None:
         """Read an exact path while charging each uncached Tree GET attempt.
 
@@ -663,10 +814,27 @@ class GitHubGitDataPort:
         """
         if not isinstance(tree_get_budget, GitTreeRequestBudget):
             raise ValueError("tree_get_budget must be a GitTreeRequestBudget")
+        if request_budget is not None and not isinstance(request_budget, GitHubGetRequestBudget):
+            raise ValueError("request_budget must be a GitHubGetRequestBudget")
+        if request_budget is not None:
+            ancestor = tree_get_budget.parent
+            while ancestor is not None and ancestor is not request_budget:
+                ancestor = ancestor.parent
+            if ancestor is None:
+                raise ValueError(
+                    "tree and GitHub GET budgets must share the same parent chain"
+                )
+        if request_budget is None:
+            return self._read_file_streaming(
+                commit_sha,
+                path,
+                tree_get_budget=tree_get_budget,
+            )
         return self._read_file_streaming(
             commit_sha,
             path,
             tree_get_budget=tree_get_budget,
+            request_budget=request_budget,
         )
 
     def _read_file_streaming(
@@ -675,9 +843,14 @@ class GitHubGitDataPort:
         path: str,
         *,
         tree_get_budget: GitTreeRequestBudget | None,
+        request_budget: GitHubGetRequestBudget | None = None,
     ) -> bytes | None:
         self._validate_memory_path(path)
-        tree_sha = self._commit_tree_sha(commit_sha)
+        tree_sha = (
+            self._commit_tree_sha(commit_sha)
+            if request_budget is None
+            else self._commit_tree_sha(commit_sha, request_budget=request_budget)
+        )
         parts = path.split("/")
         for index, name in enumerate(parts):
             entries = self._tree_entries(
@@ -703,7 +876,15 @@ class GitHubGitDataPort:
             blob_sha = entry.get("sha")
             if not isinstance(blob_sha, str) or not _SHA_RE.fullmatch(blob_sha):
                 raise GitDataError("GitHub returned an invalid blob identity")
-            blob = self._request("GET", f"{self._repo_api}/git/blobs/{blob_sha}")
+            blob = (
+                self._request("GET", f"{self._repo_api}/git/blobs/{blob_sha}")
+                if request_budget is None
+                else self._request(
+                    "GET",
+                    f"{self._repo_api}/git/blobs/{blob_sha}",
+                    request_budget=request_budget,
+                )
+            )
             if blob.get("encoding") != "base64" or not isinstance(blob.get("content"), str):
                 raise GitDataError("GitHub blob is not base64 encoded")
             try:

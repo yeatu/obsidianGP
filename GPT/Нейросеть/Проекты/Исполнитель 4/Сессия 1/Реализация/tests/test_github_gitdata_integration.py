@@ -383,8 +383,263 @@ def test_gitdata_retries_transient_504_for_read_requests(monkeypatch):
         timeout=1.0,
     )
 
-    assert port.branch_head() == fake.branch_head
+    budget = module.GitHubGetRequestBudget(limit=5)
+    response = port._request(
+        "GET",
+        "/repos/yeatu/obsidianGP/git/ref/heads/sfra-memory",
+        request_budget=budget,
+    )
+    assert response["object"]["sha"] == fake.branch_head
     assert attempts["count"] == 2
+    assert budget.used == 2
+
+
+
+def test_gitdata_does_not_retry_rate_limited_429_get_and_charges_one_budget_slot(monkeypatch):
+    import sfra_memory.github_gitdata as module
+
+    fake = FakeGitHubApi()
+    attempts = {"count": 0}
+    sleeps = []
+
+    def rate_limited_then_success(request, timeout):
+        attempts["count"] += 1
+        if attempts["count"] == 1:
+            raise HTTPError(
+                request.full_url,
+                429,
+                "secondary rate limit",
+                hdrs={
+                    "Retry-After": "60",
+                    "X-RateLimit-Reset": "1797001234",
+                },
+                fp=io.BytesIO(b""),
+            )
+        return fake.urlopen(request, timeout)
+
+    monkeypatch.setattr(module, "urlopen", rate_limited_then_success)
+    monkeypatch.setattr(module.time, "sleep", lambda seconds: sleeps.append(seconds))
+    port = GitHubGitDataPort(
+        "yeatu/obsidianGP",
+        "test-token",
+        api_url="https://api.github.com",
+        timeout=1.0,
+    )
+    budget = module.GitHubGetRequestBudget(limit=5)
+
+    with pytest.raises(
+        GitDataError,
+        match=r"HTTP 429.*Retry-After=60.*X-RateLimit-Reset=1797001234",
+    ):
+        port._request(
+            "GET",
+            f"/repos/yeatu/obsidianGP/git/commits/{fake.branch_head}",
+            request_budget=budget,
+        )
+
+    # GitHub instructs clients to stop/back off after secondary-limit 429s;
+    # a retry a few hundred milliseconds later can worsen the rate limit.
+    assert attempts["count"] == 1
+    assert budget.used == 1
+    assert sleeps == []
+
+
+
+
+def test_gitdata_surfaces_403_rate_limit_reset_without_retry(monkeypatch):
+    import sfra_memory.github_gitdata as module
+
+    attempts = {"count": 0}
+    sleeps = []
+
+    def forbidden_once(request, timeout):
+        attempts["count"] += 1
+        raise HTTPError(
+            request.full_url,
+            403,
+            "API rate limit exceeded",
+            hdrs={
+                "X-RateLimit-Remaining": "0",
+                "X-RateLimit-Reset": "1797002345",
+            },
+            fp=io.BytesIO(b""),
+        )
+
+    monkeypatch.setattr(module, "urlopen", forbidden_once)
+    monkeypatch.setattr(module.time, "sleep", lambda seconds: sleeps.append(seconds))
+    port = GitHubGitDataPort(
+        "yeatu/obsidianGP",
+        "test-token",
+        api_url="https://api.github.com",
+        timeout=1.0,
+    )
+    budget = module.GitHubGetRequestBudget(limit=5)
+
+    with pytest.raises(
+        GitDataError,
+        match=r"HTTP 403.*X-RateLimit-Reset=1797002345",
+    ):
+        port._request(
+            "GET",
+            f"/repos/yeatu/obsidianGP/git/commits/{'a' * 40}",
+            request_budget=budget,
+        )
+
+    assert attempts["count"] == 1
+    assert budget.used == 1
+    assert sleeps == []
+
+
+def test_gitdata_permission_403_with_only_reset_header_is_not_rate_limited(monkeypatch):
+    import sfra_memory.github_gitdata as module
+
+    attempts = {"count": 0}
+    sleeps = []
+
+    def forbidden_permission(request, timeout):
+        attempts["count"] += 1
+        raise HTTPError(
+            request.full_url,
+            403,
+            "permission denied",
+            hdrs={"X-RateLimit-Reset": "1800000000"},
+            fp=io.BytesIO(b"private permission response"),
+        )
+
+    monkeypatch.setattr(module, "urlopen", forbidden_permission)
+    monkeypatch.setattr(module.time, "sleep", lambda seconds: sleeps.append(seconds))
+    port = GitHubGitDataPort(
+        "yeatu/obsidianGP",
+        "test-token",
+        api_url="https://api.github.com",
+        timeout=1.0,
+    )
+    budget = module.GitHubGetRequestBudget(limit=5)
+
+    with pytest.raises(GitDataError) as raised:
+        port._request(
+            "GET",
+            "/repos/yeatu/obsidianGP/git/commits/" + "a" * 40,
+            request_budget=budget,
+        )
+
+    message = str(raised.value)
+    assert "HTTP 403" in message
+    assert "do not retry immediately" not in message
+    assert "X-RateLimit-Reset" not in message
+    assert "private permission response" not in message
+    assert attempts["count"] == 1
+    assert budget.used == 1
+    assert sleeps == []
+
+
+def test_gitdata_prefix_iterator_rejects_incomplete_api_budget_before_http(monkeypatch):
+    import sfra_memory.github_gitdata as module
+
+    fake = FakeGitHubApi()
+    monkeypatch.setattr(module, "urlopen", fake.urlopen)
+    port = GitHubGitDataPort(
+        "yeatu/obsidianGP",
+        "test-token",
+        api_url="https://api.github.com",
+        timeout=1.0,
+    )
+    api_budget = module.GitHubGetRequestBudget(limit=5)
+
+    with pytest.raises(
+        ValueError,
+        match="request_budget requires tree_get_budget for exact prefix traversal",
+    ):
+        list(
+            port.iter_file_entries(
+                fake.branch_head,
+                "memory/v1/",
+                request_budget=api_budget,
+            )
+        )
+
+    assert api_budget.used == 0
+    assert fake.calls == []
+
+
+
+def test_gitdata_exact_path_reader_rejects_unlinked_api_budget_before_http(monkeypatch):
+    import sfra_memory.github_gitdata as module
+
+    fake = FakeGitHubApi()
+    monkeypatch.setattr(module, "urlopen", fake.urlopen)
+    port = GitHubGitDataPort(
+        "yeatu/obsidianGP",
+        "test-token",
+        api_url="https://api.github.com",
+        timeout=1.0,
+    )
+    api_budget = module.GitHubGetRequestBudget(limit=5)
+    tree_budget = module.GitTreeRequestBudget(limit=5)
+
+    with pytest.raises(
+        ValueError,
+        match="tree and GitHub GET budgets must share the same parent chain",
+    ):
+        port.read_file_streaming_with_budget(
+            fake.branch_head,
+            "memory/v1/catalogue/current.json",
+            tree_get_budget=tree_budget,
+            request_budget=api_budget,
+        )
+
+    # Linkage is validated before commit metadata, tree or blob requests.
+    assert api_budget.used == 0
+    assert tree_budget.used == 0
+    assert fake.calls == []
+
+
+def test_gitdata_requires_tree_and_api_budgets_to_share_parent_chain(monkeypatch):
+    import sfra_memory.github_gitdata as module
+
+    fake = FakeGitHubApi()
+    monkeypatch.setattr(module, "urlopen", fake.urlopen)
+    port = GitHubGitDataPort(
+        "yeatu/obsidianGP",
+        "test-token",
+        api_url="https://api.github.com",
+        timeout=1.0,
+    )
+
+    independent_api_budget = module.GitHubGetRequestBudget(limit=5)
+    independent_tree_budget = module.GitTreeRequestBudget(limit=5)
+    with pytest.raises(
+        GitDataError,
+        match="tree and GitHub GET budgets must share the same parent chain",
+    ):
+        port._request(
+            "GET",
+            f"/repos/yeatu/obsidianGP/git/trees/{fake.initial_tree}",
+            tree_get_budget=independent_tree_budget,
+            request_budget=independent_api_budget,
+        )
+
+    # A mismatched pair is rejected before either budget is consumed or HTTP
+    # is attempted; otherwise the explicit API budget could be silently lost.
+    assert independent_api_budget.used == 0
+    assert independent_tree_budget.used == 0
+    assert fake.calls == []
+
+    shared_api_budget = module.GitHubGetRequestBudget(limit=5)
+    shared_tree_budget = module.GitTreeRequestBudget(
+        limit=5,
+        parent=shared_api_budget,
+    )
+    response = port._request(
+        "GET",
+        f"/repos/yeatu/obsidianGP/git/trees/{fake.initial_tree}",
+        tree_get_budget=shared_tree_budget,
+        request_budget=shared_api_budget,
+    )
+    assert response["tree"] == []
+    assert shared_api_budget.used == 1
+    assert shared_tree_budget.used == 1
+    assert len(fake.calls) == 1
 
 
 def test_gitdata_does_not_retry_transient_failures_for_write_requests(monkeypatch):
@@ -1550,3 +1805,172 @@ def test_memory_reader_v2_catalogue_pages_use_streaming_exact_path_reads(monkeyp
     assert all(query != "recursive=1" for _method, _route, query, _data, _headers in tree_requests)
     assert port._tree_entry_cache_bytes <= 4 * 1024 * 1024
 
+
+
+@pytest.mark.parametrize(
+    ("status", "headers", "expected_hints"),
+    [
+        (
+            429,
+            {
+                "Retry-After": "75",
+                "X-RateLimit-Reset": "1800000000",
+                "X-Secret": "must-not-be-exposed",
+            },
+            ("Retry-After=75s", "X-RateLimit-Reset=1800000000"),
+        ),
+        (
+            429,
+            {"Retry-After": "Wed, 21 Oct 2015 07:28:00 GMT"},
+            ("Retry-After=2015-10-21T07:28:00Z",),
+        ),
+        (
+            403,
+            {
+                "X-RateLimit-Remaining": "0",
+                "X-RateLimit-Reset": "1800000000",
+            },
+            ("X-RateLimit-Reset=1800000000",),
+        ),
+    ],
+)
+def test_gitdata_rate_limit_error_exposes_only_sanitized_backoff_hints(
+    monkeypatch,
+    status,
+    headers,
+    expected_hints,
+):
+    import sfra_memory.github_gitdata as module
+
+    attempts = {"count": 0}
+    sleeps = []
+
+    def rate_limited(request, timeout):
+        attempts["count"] += 1
+        raise HTTPError(
+            request.full_url,
+            status,
+            "rate limit",
+            hdrs=headers,
+            fp=io.BytesIO(b"private response body"),
+        )
+
+    monkeypatch.setattr(module, "urlopen", rate_limited)
+    monkeypatch.setattr(module.time, "sleep", lambda seconds: sleeps.append(seconds))
+    port = GitHubGitDataPort(
+        "yeatu/obsidianGP",
+        "test-token",
+        api_url="https://api.github.com",
+        timeout=1.0,
+    )
+    budget = module.GitHubGetRequestBudget(limit=5)
+
+    with pytest.raises(GitDataError) as raised:
+        port._request(
+            "GET",
+            "/repos/yeatu/obsidianGP/git/commits/" + "a" * 40,
+            request_budget=budget,
+        )
+
+    message = str(raised.value)
+    assert f"HTTP {status}" in message
+    assert "do not retry immediately" in message
+    for hint in expected_hints:
+        assert hint in message
+    assert "must-not-be-exposed" not in message
+    assert "private response body" not in message
+    assert attempts["count"] == 1
+    assert budget.used == 1
+    assert sleeps == []
+
+
+@pytest.mark.parametrize(
+    ("status", "headers", "untrusted_values", "expect_rate_limit_guidance"),
+    [
+        (
+            429,
+            {
+                "Retry-After": "opaque-private-retry-token",
+                "X-RateLimit-Reset": "https://internal.invalid/reset?token=secret",
+            },
+            (
+                "opaque-private-retry-token",
+                "https://internal.invalid/reset?token=secret",
+            ),
+            True,
+        ),
+        (
+            403,
+            {
+                "X-RateLimit-Remaining": "0",
+                "Retry-After": "not-a-date-private-value",
+                "X-RateLimit-Reset": "internal-account-identifier",
+            },
+            (
+                "not-a-date-private-value",
+                "internal-account-identifier",
+            ),
+            True,
+        ),
+        (
+            403,
+            {
+                "X-RateLimit-Reset": "permission-response-secret",
+            },
+            ("permission-response-secret",),
+            False,
+        ),
+    ],
+)
+def test_gitdata_rate_limit_diagnostics_never_echo_unvalidated_headers(
+    monkeypatch,
+    status,
+    headers,
+    untrusted_values,
+    expect_rate_limit_guidance,
+):
+    import sfra_memory.github_gitdata as module
+
+    attempts = {"count": 0}
+    sleeps = []
+
+    def rate_limited(request, timeout):
+        attempts["count"] += 1
+        raise HTTPError(
+            request.full_url,
+            status,
+            "rate limit",
+            hdrs=headers,
+            fp=io.BytesIO(b"private response body"),
+        )
+
+    monkeypatch.setattr(module, "urlopen", rate_limited)
+    monkeypatch.setattr(module.time, "sleep", lambda seconds: sleeps.append(seconds))
+    port = GitHubGitDataPort(
+        "yeatu/obsidianGP",
+        "test-token",
+        api_url="https://api.github.com",
+        timeout=1.0,
+    )
+    budget = module.GitHubGetRequestBudget(limit=5)
+
+    with pytest.raises(GitDataError) as raised:
+        port._request(
+            "GET",
+            "/repos/yeatu/obsidianGP/git/commits/" + "a" * 40,
+            request_budget=budget,
+        )
+
+    message = str(raised.value)
+    assert f"HTTP {status}" in message
+    if expect_rate_limit_guidance:
+        assert "do not retry immediately" in message
+        assert "inspect Retry-After or X-RateLimit-Reset" in message
+    else:
+        assert "do not retry immediately" not in message
+    assert "private response body" not in message
+    for value in untrusted_values:
+        assert value not in message
+    assert attempts["count"] == 1
+    assert budget.used == 1
+    assert sleeps == []
