@@ -1472,6 +1472,81 @@ def test_compact_interaction_projector_rejects_malformed_json_arrays(payload: by
         projector.finish()
 
 
+@pytest.mark.parametrize(
+    "transcript",
+    [
+        pytest.param(
+            b'[{"content":"visible","content":"shadow","entry_id":"one","entry_type":"decision"}]',
+            id="duplicate-object-key",
+        ),
+        pytest.param(
+            b'[{"entry_type":"decision","entry_id":"one","content":"visible"}]',
+            id="noncanonical-key-order",
+        ),
+        pytest.param(
+            b'[{"content": "visible","entry_id":"one","entry_type":"decision"}]',
+            id="object-whitespace",
+        ),
+        pytest.param(
+            b' [{"content":"visible","entry_id":"one","entry_type":"decision"}]',
+            id="leading-array-whitespace",
+        ),
+        pytest.param(
+            b'[ {"content":"visible","entry_id":"one","entry_type":"decision"}]',
+            id="array-entry-whitespace",
+        ),
+        pytest.param(
+            b'[{"content":"visible","entry_id":"one","entry_type":"decision"}] ',
+            id="trailing-array-whitespace",
+        ),
+        pytest.param(
+            b'[{"content":"x","entry_id":"one","entry_type":"decision","score":NaN}]',
+            id="non-finite-number",
+        ),
+    ],
+)
+def test_chunked_reader_loaders_reject_noncanonical_transcript_bytes(
+    transcript: bytes,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    full_reader = MemoryReader(_v2_port(count=1))
+    monkeypatch.setattr(
+        full_reader,
+        "_read_payload_manifest_bytes",
+        lambda *_args, **_kwargs: transcript,
+    )
+    with pytest.raises(MemoryReadError, match="canonical JSON entries"):
+        full_reader._load_interaction_entries(
+            COMMIT,
+            {"entries": [], "transcript_payload": {}},
+        )
+
+    compact_reader = MemoryReader(_v2_port(count=1))
+
+    def feed_verified_chunk(
+        _head,
+        _manifest,
+        *,
+        namespace,
+        expected_media_type,
+        on_chunk,
+    ):
+        assert namespace == "interactions"
+        assert expected_media_type == "application/vnd.sfra.interaction-entries+json"
+        on_chunk(transcript)
+
+    monkeypatch.setattr(
+        compact_reader,
+        "_verify_payload_manifest_chunks",
+        feed_verified_chunk,
+    )
+    with pytest.raises(MemoryReadError, match="canonical JSON entries"):
+        compact_reader._load_interaction_decisions(
+            COMMIT,
+            {"entries": [], "transcript_payload": {}},
+        )
+
+
 def test_full_interaction_loader_maps_deep_json_recursion_to_reader_error(monkeypatch) -> None:
     depth = 10_000
     transcript = (
@@ -1541,7 +1616,7 @@ def test_compact_interaction_projector_accepts_empty_and_incrementally_split_arr
     observed: list[dict] = []
     projector = reader_module._JsonArrayObjectProjector(observed.append)
 
-    payload = b' [ {"entry_id":"one"}, {"entry_id":"two","content":"ok"} ] ' + bytes((10,))
+    payload = b'[{"entry_id":"one"},{"content":"ok","entry_id":"two"}]'
     for byte in payload:
         projector.feed(bytes((byte,)))
     projector.finish()
