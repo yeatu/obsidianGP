@@ -115,3 +115,6 @@ This section supersedes the earlier note describing #933 and #934 as sibling chi
 - **#934 — closed unmerged, superseded by #935.** Its two-file Reader delta is now carried by #935, which also inherits #933's Store lifecycle guard. No code was merged by this closure.
 
 Current chain: **#923 → #927 → #933 → #935**. All four remain Draft/open; no PR was marked ready or merged. #933 is the Store lifecycle parent; #935 combines that guard with Reader typed-target enforcement. This is the reconciled candidate sequence, pending owner acceptance and integration order.
+
+
+- **#937 Reader duplicate — closed unmerged:** its reader.py and test_store_v3.py blobs are byte-identical to the corresponding two-file delta in #935 (reader.py blob `ae63aacee666813917af646291c976b9fd4d119c`; test blob `52b3bfe5f6d1cf61e6dc261b7263ebf4b6182b7a`). The canonical combined candidate is #935 on top of #933; #937 adds no unique implementation or regression coverage and was closed without merge. #935 exact-head Foundation **911 passed** (#48995693593), Producer Integration **2 passed** (#48995693550), and an independent non-approval review found no blocker.
