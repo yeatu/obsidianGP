@@ -2513,7 +2513,7 @@ def test_v3_entity_revision_fast_forward_race_rejects_stale_competing_successor(
     }
 
 
-def test_v3_reader_attaches_relation_facet_assignment_and_rejects_missing_relation_target() -> None:
+def test_v3_reader_attaches_relation_facet_assignment_and_rejects_missing_relation_target(monkeypatch) -> None:
     from sfra_memory.reader import MemoryReadError, MemoryReader
 
     port = _candidate_port()
@@ -2631,6 +2631,32 @@ def test_v3_reader_attaches_relation_facet_assignment_and_rejects_missing_relati
     orphan["target"]["target_id"] = missing_relation["body"]["relation"]["relation_id"]
     orphan["created_at"] = "2026-12-09T12:03:00Z"
     orphan["assignment_id"] = logical_record_id(orphan, "assignment_id")
+    before_orphan_head = port.head
+    before_orphan_commits = port.commits
+    before_orphan_snapshots = len(port.snapshots)
+
+    with pytest.raises(
+        MemorySchemaError,
+        match="candidate facet assignment relation target is missing",
+    ):
+        store.append_record_v3(
+            **_v3_assignment_args(
+                orphan,
+                "store-v3-orphan-relation-facet-assignment",
+            )
+        )
+
+    assert port.head == before_orphan_head
+    assert port.commits == before_orphan_commits
+    assert len(port.snapshots) == before_orphan_snapshots
+
+    # Preserve the Reader's independent fail-closed regression for a corrupted
+    # or legacy snapshot produced outside the current Store validation path.
+    monkeypatch.setattr(
+        store,
+        "_validate_candidate_entity_registry_append",
+        lambda *_args, **_kwargs: None,
+    )
     orphan_result = store.append_record_v3(
         **_v3_assignment_args(
             orphan,

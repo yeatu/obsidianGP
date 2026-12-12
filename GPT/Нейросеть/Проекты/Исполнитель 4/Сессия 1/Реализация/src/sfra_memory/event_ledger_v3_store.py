@@ -912,6 +912,25 @@ def append_record_v3(
         if record_kind == "facet_assignment":
             if lineage_index is None:
                 raise MemoryStoreError("candidate facet assignment cannot append without its lineage sidecar")
+            knowledge_index_pair = None
+            knowledge_record_count = None
+            assignment_target = supplied.get("target")
+            if (
+                isinstance(assignment_target, Mapping)
+                and assignment_target.get("target_type") in {"entity", "relation"}
+            ):
+                (
+                    knowledge_index_pair,
+                    knowledge_pointer,
+                    _knowledge_root_path,
+                    _knowledge_root_bytes,
+                ) = _catalogue_index(
+                    store,
+                    head,
+                    catalogue,
+                    "knowledge_records",
+                )
+                knowledge_record_count = knowledge_pointer["count"]
             facet_assignment_cardinality_one = store._validate_candidate_facet_assignment_append(
                 head,
                 catalogue,
@@ -921,6 +940,8 @@ def append_record_v3(
                 actor_id=actor_id,
                 event_created_at=created_at,
                 next_sequence=sequence,
+                knowledge_index_pair=knowledge_index_pair,
+                knowledge_record_count=knowledge_record_count,
             )
         try:
             previous_event_sha = writer.tail_event_sha256
