@@ -2773,7 +2773,8 @@ def test_v3_taxonomy_proposal_preflights_the_auditor_snapshot_ceiling_including_
     from sfra_memory.event_ledger_v3_store import _preflight_taxonomy_snapshot_capacity
 
     port = _candidate_port()
-    seed_head = _seed_v3_assignment_environment(port)
+    _seed_v3_assignment_environment(port)
+    seed_head = port.head
     store = MemoryStore(port)
     prefix = "memory/v1/taxonomy/"
 
@@ -2909,7 +2910,8 @@ def test_v3_taxonomy_inventory_rejects_same_count_version_status_substitution() 
     from sfra_memory.event_ledger_v3_store import _preflight_taxonomy_snapshot_capacity
 
     port = _candidate_port()
-    seed_head = _seed_v3_assignment_environment(port)
+    _seed_v3_assignment_environment(port)
+    seed_head = port.head
     store = MemoryStore(port)
 
     def taxonomy_update(version: int, status: str) -> tuple[str, bytes]:
@@ -2968,7 +2970,8 @@ def test_v3_taxonomy_inventory_rejects_same_count_version_status_substitution() 
 
 def test_v3_taxonomy_proposal_rejects_inventory_that_does_not_match_timeline() -> None:
     port = _candidate_port()
-    seed_head = _seed_v3_assignment_environment(port)
+    _seed_v3_assignment_environment(port)
+    seed_head = port.head
     store = MemoryStore(port)
     raw = canonical_json_bytes({"unreferenced": "synthetic orphan taxonomy path"})
     digest = content_digest(raw).split(":", 1)[1]
