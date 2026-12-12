@@ -25,6 +25,7 @@ from .catalogue_index import (
     SHA256_REF_RE,
 )
 from .github_gitdata import (
+    GitHubGetRequestBudget,
     GitHubGitDataPort,
     GitTreeRequestBudget,
     MAX_BLOB_BYTES,
@@ -78,6 +79,7 @@ def _read_exact(
     *,
     network_backed: bool = False,
     tree_get_budget: GitTreeRequestBudget | None = None,
+    request_budget: GitHubGetRequestBudget | None = None,
 ) -> bytes | None:
     if network_backed:
         if tree_get_budget is None:
@@ -90,7 +92,14 @@ def _read_exact(
                 "network-backed catalogue object reads require read_file_streaming_with_budget()"
             )
         try:
-            return reader(commit_sha, path, tree_get_budget=tree_get_budget)
+            if request_budget is None:
+                return reader(commit_sha, path, tree_get_budget=tree_get_budget)
+            return reader(
+                commit_sha,
+                path,
+                tree_get_budget=tree_get_budget,
+                request_budget=request_budget,
+            )
         except CatalogueObjectAuditError:
             raise
         except Exception as exc:
@@ -163,6 +172,7 @@ def _iter_object_file_readers(
     *,
     network_backed: bool = False,
     tree_get_budget: GitTreeRequestBudget | None = None,
+    request_budget: GitHubGetRequestBudget | None = None,
 ):
     """Yield validated exact-commit object paths with deferred blob readers.
 
@@ -190,11 +200,19 @@ def _iter_object_file_readers(
                 raise CatalogueObjectAuditError(
                     "network-backed catalogue object inventory requires the invocation Tree GET budget"
                 )
-            entries = entry_iterator(
-                commit_sha,
-                OBJECT_DIRECTORY_PREFIX,
-                tree_get_budget=tree_get_budget,
-            )
+            if request_budget is None:
+                entries = entry_iterator(
+                    commit_sha,
+                    OBJECT_DIRECTORY_PREFIX,
+                    tree_get_budget=tree_get_budget,
+                )
+            else:
+                entries = entry_iterator(
+                    commit_sha,
+                    OBJECT_DIRECTORY_PREFIX,
+                    tree_get_budget=tree_get_budget,
+                    request_budget=request_budget,
+                )
         else:
             entries = entry_iterator(commit_sha, OBJECT_DIRECTORY_PREFIX)
         for entry in entries:
@@ -220,7 +238,10 @@ def _iter_object_file_readers(
                 current_entry=entry,
                 expected_size=size,
             ) -> bytes:
-                raw = blob_reader(current_entry)
+                if request_budget is None:
+                    raw = blob_reader(current_entry)
+                else:
+                    raw = blob_reader(current_entry, request_budget=request_budget)
                 if not isinstance(raw, bytes) or (
                     expected_size is not None and len(raw) != expected_size
                 ):
@@ -256,6 +277,7 @@ def audit_catalogue_object_files(
     reserve_next_batch: Callable[[int], None] | None = None,
     network_backed: bool = False,
     tree_get_budget: GitTreeRequestBudget | None = None,
+    request_budget: GitHubGetRequestBudget | None = None,
 ) -> CatalogueObjectAuditResult:
     """Reconcile all v2 catalogue membership roots with exact object files.
 
@@ -287,6 +309,28 @@ def audit_catalogue_object_files(
     )
     if tree_get_budget is not None and not isinstance(tree_get_budget, GitTreeRequestBudget):
         raise CatalogueObjectAuditError("catalogue object audit Tree GET budget is invalid")
+    if request_budget is not None and not isinstance(request_budget, GitHubGetRequestBudget):
+        raise CatalogueObjectAuditError("catalogue object audit GitHub GET budget is invalid")
+    if request_budget is not None:
+        if not network_backed or tree_get_budget is None:
+            raise CatalogueObjectAuditError(
+                "GitHub GET request budget requires a network-backed audit and Tree GET budget"
+            )
+        ancestor = tree_get_budget.parent
+        while ancestor is not None and ancestor is not request_budget:
+            ancestor = ancestor.parent
+        if ancestor is None:
+            raise CatalogueObjectAuditError(
+                "Tree GET and GitHub GET budgets must share the same parent chain"
+            )
+    elif tree_get_budget is not None:
+        ancestor = tree_get_budget.parent
+        while ancestor is not None and not isinstance(ancestor, GitHubGetRequestBudget):
+            ancestor = ancestor.parent
+        if ancestor is not None:
+            raise CatalogueObjectAuditError(
+                "request_budget is required when the Tree GET budget has a GitHub GET budget ancestor"
+            )
     if type(phase_position) is not int or not 0 <= phase_position < (1 << 63):
         raise CatalogueObjectAuditError("catalogue object audit phase position is outside the bounded range")
     if max_phase_items_per_invocation is not None and (
@@ -341,6 +385,7 @@ def audit_catalogue_object_files(
         CATALOGUE_V2_PATH,
         network_backed=network_backed,
         tree_get_budget=tree_get_budget,
+        request_budget=request_budget,
     )
     if catalogue_bytes is None or not 0 < len(catalogue_bytes) <= MAX_BLOB_BYTES:
         raise CatalogueObjectAuditError("candidate v2 catalogue is missing, empty or oversized")
@@ -384,6 +429,7 @@ def audit_catalogue_object_files(
             expected_root_path,
             network_backed=network_backed,
             tree_get_budget=tree_get_budget,
+            request_budget=request_budget,
         )
         if (
             root_bytes is None
@@ -398,6 +444,7 @@ def audit_catalogue_object_files(
                 root_bytes,
                 read_path_streaming=streaming_reads,
                 tree_get_budget=(tree_get_budget if network_backed else None),
+                request_budget=(request_budget if network_backed else None),
             )
         except CatalogueIndexError as exc:
             raise CatalogueObjectAuditError(
@@ -491,6 +538,7 @@ def audit_catalogue_object_files(
                         commit_sha,
                         network_backed=network_backed,
                         tree_get_budget=tree_get_budget,
+                        request_budget=request_budget,
                     )
                     for object_path, read_object in object_files:
                         # The iterator yields validated metadata and a deferred
