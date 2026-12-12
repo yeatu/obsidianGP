@@ -869,7 +869,6 @@ def test_bplus_item_iterator_can_clear_each_node_without_changing_default_cache_
         list(tree.iter_items(clear_cache_after_node=1))
 
 
-
 @pytest.mark.parametrize(
     ("kind", "invalid_key", "message"),
     [
@@ -897,6 +896,7 @@ def test_bplus_point_lookup_rejects_malformed_key_before_loading_root(
     monkeypatch.setattr(tree, "_load", unexpected_load)
     with pytest.raises(CatalogueIndexError, match=message):
         tree.get(invalid_key)  # type: ignore[arg-type]
+
 
 @pytest.mark.parametrize(
     ("kind", "corruption", "message"),
