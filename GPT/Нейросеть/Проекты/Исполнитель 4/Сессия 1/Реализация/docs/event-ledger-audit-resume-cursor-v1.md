@@ -545,3 +545,14 @@ This section supersedes earlier pending entries for the same candidates. Each re
 - #977 is not a passing candidate: its Foundation run #49011235563 fails at pytest collection because an `overrides` parametrization decorator is attached to a no-argument V2 chunked race test. Producer #49011235572 passes. #975 is the clean alternative.
 
 All candidate implementation and test branches remain Draft/open and unmerged, pending owner acceptance and dependency sequencing. No production memory writes/migration, Vault/source reads, taxonomy activation, W1, deployment/permission changes or Gateway work are included.
+
+## Reader compact-projector stack update — 12 December 2026, 18:52 UTC
+
+This section supersedes earlier #910/#969 Reader entries in this document.
+
+- **#910 bounded session/context parent:** exact HEAD `ee641a0482e9af79fac4e9a9abc0493e2910aac6`, based on #903 `60e3b817e3b518ee7006f12689f15ff66f6116fe`. Foundation **890 passed in 106.36s** (#49009961256); Producer Integration **2 passed** (#49009961269). It provides bounded 128-entry family paging, the 1,000-interaction ceiling, global recent-context time window with UTC offset normalization/ties, strict V1 assignment validation and compact chunked transcript projection.
+- **#973 one-pass compact transcript projector:** exact HEAD `8c3c8267a4b1897fa60bbd130bfe0fbb432169e8`, child of current #910. Foundation **892 passed in 110.97s** (#49011057612); Producer **2 passed** (#49011057511). The projector frames each top-level JSON object incrementally using persistent UTF-8, nested object/array and string-escape state, and calls `raw_decode()` exactly once after the complete object is framed. The regression uses a >1 MiB entry across 256+ distinct 4 KiB input chunks, with braces/brackets/quotes/backslashes inside its string. Separate cases split escaped-backslash and escaped-quote sequences across chunk boundaries. Invalid UTF-8, malformed arrays, trailing commas/data, deep nesting and integer-conversion errors remain MemoryReadError failures. No full transcript join or repeated decode of an incomplete growing prefix.
+- **#969 combined Reader child:** exact HEAD `2ab38c02ba0574a921139b8a866ff6e37d04db10`, child of #973. Foundation **893 passed in 142.51s** (#49011269486); Producer **2 passed** (#49011269508). The 133-assignment fixture traverses two 128-entry pages once total across a unified Knowledge/Interaction/Artifact query, hydrates each assignment object once, and pins every read to one exact commit. The same combined head retains the current #910 session/context and #973 one-pass projector regression coverage.
+- The previous #969 HEAD `2be9e8a...` (890 passed) was restacked onto #973; do not treat it as current status. #962 remains closed as superseded by #969.
+
+This entire Reader stack is synthetic and commit-pinned. No live Vault/source reads, production memory writes/migration, W1 activation or taxonomy activation.
