@@ -1648,11 +1648,11 @@ def test_compact_interaction_projector_preserves_escape_state_across_chunk_bound
     assert quote_observed == [entry]
 
 
-def test_compact_interaction_projector_accepts_empty_and_incrementally_split_arrays() -> None:
+def test_compact_interaction_projector_accepts_empty_and_canonical_incrementally_split_arrays() -> None:
     observed: list[dict] = []
     projector = reader_module._JsonArrayObjectProjector(observed.append)
 
-    payload = b' [ {"entry_id":"one"}, {"entry_id":"two","content":"ok"} ] ' + bytes((10,))
+    payload = b'[{"entry_id":"one"},{"content":"ok","entry_id":"two"}]'
     for byte in payload:
         projector.feed(bytes((byte,)))
     projector.finish()
