@@ -3576,7 +3576,7 @@ def test_v3_lineage_bootstrap_carries_hash_chain_across_pages_and_finds_late_ass
     monkeypatch,
 ) -> None:
     from test_store import BRANCH
-    from sfra_memory.event_ledger import build_event_ledger_indexes
+    from sfra_memory.event_ledger import EventLedgerIndexPair, build_event_ledger_indexes
 
     port = _candidate_port()
     updates: dict[str, bytes] = {}
@@ -3615,10 +3615,26 @@ def test_v3_lineage_bootstrap_carries_hash_chain_across_pages_and_finds_late_ass
         message="synthetic 129-event legacy history across lineage bootstrap pages",
         branch=BRANCH,
     )
-    event_pair, _root = build_event_ledger_indexes(
+    draft_pair, _root = build_event_ledger_indexes(
         event_entries,
         leaf_capacity=8,
         fanout=4,
+    )
+    root_bytes = draft_pair.root_descriptor()
+    committed_updates = dict(updates)
+    committed_updates.update(draft_pair.pending_updates())
+
+    original_head = port.head
+    legacy_head = port.commit_files(
+        committed_updates,
+        expected_head=original_head,
+        message="synthetic 129-event legacy history and persisted EventLedger indexes",
+        branch=BRANCH,
+    )
+    event_pair = EventLedgerIndexPair.from_root_descriptor(
+        port,
+        legacy_head,
+        root_bytes,
     )
 
     page_calls: list[tuple[int, int]] = []
@@ -3646,9 +3662,14 @@ def test_v3_lineage_bootstrap_carries_hash_chain_across_pages_and_finds_late_ass
     ) is True
 
     assert page_calls == [(0, 128), (128, 128)]
-    assert len(exact_reads) == 129
-    assert all(commit_sha == legacy_head for commit_sha, _ in exact_reads)
-    assert len({object_path for _, object_path in exact_reads}) == 129
+    event_record_reads = [
+        (commit_sha, object_path)
+        for commit_sha, object_path in exact_reads
+        if object_path.startswith("memory/v1/events/")
+    ]
+    assert len(event_record_reads) == 129
+    assert all(commit_sha == legacy_head for commit_sha, _ in event_record_reads)
+    assert len({object_path for _, object_path in event_record_reads}) == 129
     assert port.head == legacy_head
     assert port.commits == 1
     assert len(port.snapshots) == 2
