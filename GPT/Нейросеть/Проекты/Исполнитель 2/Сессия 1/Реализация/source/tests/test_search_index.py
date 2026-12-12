@@ -1131,8 +1131,8 @@ def test_partial_fallback_keeps_rare_exact_name_when_other_query_terms_are_commo
 
 def test_partial_fallback_rejects_exact_name_above_rare_anchor_threshold(index):
     items = [
-        node("aylin_one", "profiles/one.md", "Aylin identity record one."),
-        node("aylin_two", "profiles/two.md", "Aylin identity record two."),
+        node("aylin_one", "profiles/one.md", "Aylin Vero identity record one."),
+        node("aylin_two", "profiles/two.md", "Aylin Vero identity record two."),
     ]
     items.extend(
         node(
@@ -1149,4 +1149,108 @@ def test_partial_fallback_rejects_exact_name_above_rare_anchor_threshold(index):
     found = results(index, "прочитать весь документ профиля Aylin")
     assert found == []
 
+def test_partial_fallback_keeps_unique_full_name_anchor_in_32_document_index(index):
+    items = [
+        node(
+            "aylin_identity",
+            "profiles/identity.md",
+            "Aylin Vero отвечает за калибровку узла Орбита.",
+        )
+    ]
+    items.extend(
+        node(
+            f"generic_{i}",
+            f"synthetic/generic/{i}.md",
+            "Прочитали все документы профили участников.",
+        )
+        for i in range(31)
+    )
+    index.import_nodes(items)
+
+    # The only exact token occurs in 1/32 documents (3.125%), above the
+    # generic 2% anchor ceiling. It is admitted only because the query and
+    # hash-indexed source agree on a unique full two-word proper name.
+    name_query = "прочитать весь документ профиля Aylin"
+    found = results(index, name_query)
+    assert {item["node_id"] for item in found} == {"aylin_identity"}
+    assert found[0]["relevance"]["tier"] == 6
+    assert "fts_exact_tokens_or_fallback" in found[0]["match_reasons"]
+
+
+def test_partial_fallback_does_not_promote_unique_title_case_word_without_full_name(index):
+    items = [
+        node("aylin_identity", "profiles/identity.md", "Aylin profile record.")
+    ]
+    items.extend(
+        node(
+            f"generic_{i}",
+            f"synthetic/generic/{i}.md",
+            "Прочитали все документы профили участников.",
+        )
+        for i in range(10)
+    )
+    index.import_nodes(items)
+
+    # A unique capitalized token alone is not enough: this 1/11 word has
+    # no matching two-word proper name in the source.
+    found = results(index, "прочитать весь документ профиля Aylin")
+    assert "aylin_identity" not in {item["node_id"] for item in found}
+
+def test_partial_fallback_keeps_unique_name_when_other_exact_terms_hit_unrelated_documents(index):
+    items = [
+        node(
+            "aylin_identity",
+            "profiles/identity.md",
+            "Айлin Веро (Aylin Vero) отвечает за калибровку узла Орбита.",
+        ),
+        node("exact_read", "queries/read.md", "прочитать"),
+        node("exact_whole", "queries/whole.md", "весь"),
+        node("exact_document", "queries/document.md", "документ"),
+        node("exact_profile", "queries/profile.md", "профиля"),
+    ]
+    items.extend(
+        node(
+            f"generic_{i}",
+            f"synthetic/generic/{i}.md",
+            "Прочитали все документы профили участников.",
+        )
+        for i in range(27)
+    )
+    index.import_nodes(items)
+
+    # Exact hits for other query words exist, but in unrelated documents.
+    # The OR fallback must still retain the one exact Aylin source whose
+    # indexed text independently contains the complete two-word name.
+    found = results(index, "прочитать весь документ профиля Aylin")
+    assert {item["node_id"] for item in found} == {"aylin_identity"}
+
+def test_unique_name_anchor_suppresses_unrelated_exact_group_candidates(index):
+    items = [
+        node(
+            "aylin_identity",
+            "profiles/identity.md",
+            "Айлin Веро (Aylin Vero) отвечает за калибровку узла Орбита.",
+        ),
+        node(
+            "unrelated_exact_group",
+            "journal/unrelated.md",
+            "Прочитать документ о другой теме.",
+        ),
+    ]
+    items.extend(
+        node(
+            f"generic_{i}",
+            f"synthetic/generic/{i}.md",
+            "Прочитали все документы профили участников.",
+        )
+        for i in range(30)
+    )
+    index.import_nodes(items)
+
+    # The unrelated document locally satisfies the generic two-term group
+    # rule. A unique full-name anchor must narrow the fallback to the named
+    # source rather than unioning unrelated structural groups into the Pack.
+    found = results(index, "прочитать весь документ профиля Aylin")
+    assert {item["node_id"] for item in found} == {"aylin_identity"}
+    assert len(found) == 1
 
