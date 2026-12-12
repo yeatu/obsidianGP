@@ -2377,6 +2377,8 @@ class MemoryStore:
         entries = interaction.get("entries")
         if not isinstance(entries, list):
             raise ValueError("interaction entries must be a list")
+        if any(not isinstance(entry, dict) for entry in entries):
+            raise ValueError("interaction entries must contain objects")
         if "transcript_payload" in interaction:
             raise ValueError("high-level interaction V3 append accepts inline entries, not a prebuilt manifest")
 

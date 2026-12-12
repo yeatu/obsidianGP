@@ -983,6 +983,26 @@ def test_v3_interaction_store_reader_auditor_share_exact_commit() -> None:
         "computation_artifacts": 0,
     }
 
+def test_v3_high_level_interaction_rejects_non_object_entry_before_commit() -> None:
+    port = _candidate_port()
+    before = port.head
+    invalid = sample_interaction()
+    invalid["entries"] = ["not an interaction entry object"]
+
+    with pytest.raises(ValueError, match="entries must contain objects"):
+        MemoryStore(port).append_interaction_record_v3(
+            invalid,
+            event_id="store-v3-high-level-invalid-entry",
+            actor_type="user",
+            actor_id="synthetic-test",
+            created_at=invalid["created_at"],
+        )
+
+    assert port.head == before
+    assert port.commits == 0
+    assert len(port.snapshots) == 1
+
+
 def test_v3_store_high_level_interaction_and_artifact_helpers_round_trip_atomically() -> None:
     from sfra_memory.reader import MemoryReader
 
