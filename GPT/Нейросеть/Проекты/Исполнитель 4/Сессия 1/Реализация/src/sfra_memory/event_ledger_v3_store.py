@@ -68,9 +68,6 @@ from .payload_chunks import SHA256_PREFIX_2_V1
 _SHA256_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
 _EVENT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 _MAX_ARTIFACT_BYTES = 20 * 1024 * 1024
-_TAXONOMY_SNAPSHOT_INVENTORY_RE = re.compile(
-    r"^memory/v1/taxonomy/([a-z0-9][a-z0-9._-]{0,127})-v([1-9][0-9]*)-(review|active)-([0-9a-f]{64})\.json$"
-)
 _FAMILY_NAMES = {
     "knowledge_records",
     "interaction_records",
@@ -1121,22 +1118,241 @@ def append_record_v3(
 
 
 
+def _taxonomy_snapshot_path_for_digest(
+    taxonomy_id: str,
+    version: int,
+    status: str,
+    digest: str,
+) -> str:
+    if (
+        not isinstance(taxonomy_id, str)
+        or not re.fullmatch(r"[a-z0-9][a-z0-9._-]{0,127}", taxonomy_id)
+        or type(version) is not int
+        or version < 1
+        or status not in {"review", "active"}
+        or not isinstance(digest, str)
+        or not _SHA256_RE.fullmatch(digest)
+    ):
+        raise ValueError("taxonomy snapshot identity or digest is invalid")
+    return (
+        f"{MEMORY_ROOT}taxonomy/{taxonomy_id}-v{version}-{status}-"
+        f"{digest.split(':', 1)[1]}.json"
+    )
+
+
+def _read_taxonomy_snapshot_from_exact_commit(
+    store: Any,
+    commit_sha: str,
+    path: str,
+    digest: str,
+    *,
+    taxonomy_id: str,
+    version: int,
+    status: str,
+) -> dict[str, Any]:
+    from .store import MemoryStoreError
+
+    raw = store._read_exact_candidate_file(commit_sha, path)
+    if (
+        not isinstance(raw, bytes)
+        or not raw
+        or len(raw) > MAX_BLOB_BYTES
+        or content_digest(raw) != digest
+    ):
+        raise MemoryStoreError(
+            "taxonomy history snapshot is missing or does not match its event-derived digest"
+        )
+    snapshot = store._json_object(raw, "taxonomy history snapshot")
+    if canonical_json_bytes(snapshot) != raw:
+        raise MemoryStoreError("taxonomy history snapshot is not canonical JSON")
+    store._validate_taxonomy_snapshot(commit_sha, snapshot)
+    if (
+        snapshot.get("taxonomy_id") != taxonomy_id
+        or type(snapshot.get("version")) is not int
+        or snapshot.get("version") != version
+        or snapshot.get("status") != status
+    ):
+        raise MemoryStoreError(
+            "taxonomy history snapshot identity differs from its event-derived path"
+        )
+    return snapshot
+
+
+def _derive_expected_taxonomy_snapshot_paths(
+    store: Any,
+    commit_sha: str,
+    current_taxonomy: Mapping[str, Any],
+    current_taxonomy_path: str,
+    current_taxonomy_bytes: bytes,
+) -> set[str]:
+    """Recover exact taxonomy paths from the pinned active snapshot chain.
+
+    Canonical activation changes only `status` and `review`. Reversing those
+    fields reconstructs the exact immutable proposal bytes/digest. Each active
+    snapshot's parent digest then identifies the prior active snapshot, ending
+    at the canonical initial v1 draft.
+    """
+    from .store import MemoryStoreError
+
+    if (
+        not isinstance(current_taxonomy_bytes, bytes)
+        or not current_taxonomy_bytes
+        or len(current_taxonomy_bytes) > MAX_BLOB_BYTES
+        or canonical_json_bytes(dict(current_taxonomy)) != current_taxonomy_bytes
+    ):
+        raise MemoryStoreError(
+            "current taxonomy bytes are not canonical exact-snapshot content"
+        )
+    taxonomy_id = current_taxonomy.get("taxonomy_id")
+    version = current_taxonomy.get("version")
+    status = current_taxonomy.get("status")
+    current_digest = content_digest(current_taxonomy_bytes)
+    if taxonomy_id != "sfra.core" or type(version) is not int or version < 1:
+        raise MemoryStoreError(
+            "current taxonomy identity is outside the public Auditor history contract"
+        )
+
+    if version == 1 and status == "draft":
+        if (
+            current_taxonomy_path != TAXONOMY_INITIAL_PATH
+            or current_taxonomy.get("parent_taxonomy") is not None
+        ):
+            raise MemoryStoreError(
+                "initial taxonomy snapshot is not the canonical core-v1 draft"
+            )
+        store._validate_taxonomy_snapshot(commit_sha, dict(current_taxonomy))
+        return {TAXONOMY_INITIAL_PATH}
+
+    if status != "active" or version < 2:
+        raise MemoryStoreError(
+            "current taxonomy state cannot seed a complete Auditor history"
+        )
+    if current_taxonomy_path != _taxonomy_snapshot_path_for_digest(
+        taxonomy_id,
+        version,
+        "active",
+        current_digest,
+    ):
+        raise MemoryStoreError(
+            "current active taxonomy path does not match its exact digest"
+        )
+
+    expected_paths = {current_taxonomy_path}
+    active = dict(current_taxonomy)
+    for expected_version in range(version, 1, -1):
+        if (
+            active.get("taxonomy_id") != taxonomy_id
+            or type(active.get("version")) is not int
+            or active.get("version") != expected_version
+            or active.get("status") != "active"
+        ):
+            raise MemoryStoreError(
+                "active taxonomy history is not a contiguous version chain"
+            )
+        approval = active.get("review")
+        if (
+            not isinstance(approval, Mapping)
+            or approval.get("outcome") != "approved"
+            or not isinstance(approval.get("reviewer"), str)
+            or not approval.get("reviewer")
+            or not isinstance(approval.get("reviewed_at"), str)
+            or not approval.get("reviewed_at")
+        ):
+            raise MemoryStoreError(
+                "active taxonomy snapshot lacks its exact approval transition"
+            )
+
+        # V1 activation copies the proposal, changing only status/review. This
+        # reconstructs the exact review snapshot, not merely its version label.
+        review = dict(active)
+        review["status"] = "review"
+        review["review"] = None
+        store._validate_taxonomy_snapshot(commit_sha, review)
+        review_bytes = canonical_json_bytes(review)
+        review_digest = content_digest(review_bytes)
+        review_path = _taxonomy_snapshot_path_for_digest(
+            taxonomy_id,
+            expected_version,
+            "review",
+            review_digest,
+        )
+        observed_review = store._read_exact_candidate_file(commit_sha, review_path)
+        if (
+            not isinstance(observed_review, bytes)
+            or observed_review != review_bytes
+            or content_digest(observed_review) != review_digest
+        ):
+            raise MemoryStoreError(
+                "taxonomy review snapshot is missing or does not match its reconstructed activation predecessor"
+            )
+        expected_paths.add(review_path)
+
+        parent = active.get("parent_taxonomy")
+        parent_version = expected_version - 1
+        parent_digest = parent.get("sha256") if isinstance(parent, Mapping) else None
+        if (
+            not isinstance(parent, Mapping)
+            or parent.get("taxonomy_id") != taxonomy_id
+            or type(parent.get("version")) is not int
+            or parent.get("version") != parent_version
+            or not isinstance(parent_digest, str)
+            or not _SHA256_RE.fullmatch(parent_digest)
+        ):
+            raise MemoryStoreError(
+                "active taxonomy parent digest/version is invalid"
+            )
+
+        if parent_version == 1:
+            initial = _read_taxonomy_snapshot_from_exact_commit(
+                store,
+                commit_sha,
+                TAXONOMY_INITIAL_PATH,
+                parent_digest,
+                taxonomy_id=taxonomy_id,
+                version=1,
+                status="draft",
+            )
+            if initial.get("parent_taxonomy") is not None:
+                raise MemoryStoreError(
+                    "initial taxonomy snapshot has an unexpected parent"
+                )
+            expected_paths.add(TAXONOMY_INITIAL_PATH)
+            break
+
+        parent_path = _taxonomy_snapshot_path_for_digest(
+            taxonomy_id,
+            parent_version,
+            "active",
+            parent_digest,
+        )
+        active = _read_taxonomy_snapshot_from_exact_commit(
+            store,
+            commit_sha,
+            parent_path,
+            parent_digest,
+            taxonomy_id=taxonomy_id,
+            version=parent_version,
+            status="active",
+        )
+        expected_paths.add(parent_path)
+
+    if len(expected_paths) != ((2 * version) - 1):
+        raise MemoryStoreError(
+            "reconstructed taxonomy history does not contain every review/active snapshot"
+        )
+    return expected_paths
+
+
 def _preflight_taxonomy_snapshot_capacity(
     store: Any,
     commit_sha: str,
     current_taxonomy: Mapping[str, Any],
+    current_taxonomy_path: str,
+    current_taxonomy_bytes: bytes,
 ) -> int:
-    """Reconcile the exact taxonomy path inventory with the Auditor timeline.
-
-    The canonical core-v1 snapshot is part of the 1,000-item history limit.
-    Every later version must have exactly one review snapshot and one active
-    snapshot. Checking only the path count is insufficient: a missing history
-    entry plus an unrelated or wrong-version path can preserve the same count
-    while making the public Auditor reject the committed proposal.
-    """
+    """Match the exact physical taxonomy inventory to its derived path/digest chain."""
     from .store import MemoryStoreError
 
-    prefix = f"{MEMORY_ROOT}taxonomy/"
     try:
         current_snapshot_count = _current_taxonomy_snapshot_count_for_auditor(
             current_taxonomy
@@ -1150,22 +1366,19 @@ def _preflight_taxonomy_snapshot_capacity(
             "candidate taxonomy history has reached the 1,000 snapshot Auditor limit"
         )
 
-    taxonomy_id = current_taxonomy.get("taxonomy_id")
-    current_version = current_taxonomy.get("version")
-    if (
-        not isinstance(taxonomy_id, str)
-        or type(current_version) is not int
-        or current_version < 1
-    ):
+    expected_paths = _derive_expected_taxonomy_snapshot_paths(
+        store,
+        commit_sha,
+        current_taxonomy,
+        current_taxonomy_path,
+        current_taxonomy_bytes,
+    )
+    if len(expected_paths) != current_snapshot_count:
         raise MemoryStoreError(
-            "candidate current taxonomy identity is invalid for physical inventory reconciliation"
+            "candidate reconstructed taxonomy inventory count disagrees with the Auditor timeline"
         )
 
-    expected_version_status = {
-        (version, status)
-        for version in range(2, current_version + 1)
-        for status in ("review", "active")
-    }
+    prefix = f"{MEMORY_ROOT}taxonomy/"
     path_iterator = getattr(store.port, "iter_paths", None)
     if not callable(path_iterator):
         raise MemoryStoreError(
@@ -1179,9 +1392,8 @@ def _preflight_taxonomy_snapshot_capacity(
         ) from None
 
     snapshot_count = 0
-    initial_snapshot_seen = False
+    observed_paths: set[str] = set()
     inventory_mismatch = False
-    observed_version_status: set[tuple[int, str]] = set()
     while True:
         try:
             path = next(paths)
@@ -1192,46 +1404,30 @@ def _preflight_taxonomy_snapshot_capacity(
                 "candidate taxonomy snapshot inventory failed during exact-commit enumeration"
             ) from None
         snapshot_count += 1
-        if not isinstance(path, str) or not path.startswith(prefix):
+        if (
+            not isinstance(path, str)
+            or not path.startswith(prefix)
+            or path not in expected_paths
+        ):
             inventory_mismatch = True
-        elif path == TAXONOMY_INITIAL_PATH:
-            initial_snapshot_seen = True
         else:
-            match = _TAXONOMY_SNAPSHOT_INVENTORY_RE.fullmatch(path)
-            if match is None or match.group(1) != taxonomy_id:
-                inventory_mismatch = True
-            else:
-                version = int(match.group(2))
-                status = match.group(3)
-                key = (version, status)
-                if (
-                    version < 2
-                    or version > current_version
-                    or key in observed_version_status
-                ):
-                    inventory_mismatch = True
-                else:
-                    observed_version_status.add(key)
-        # Continue only up to the configured ceiling. This check is deliberately
-        # independent of path-shape validity, so a malformed final entry cannot
-        # mask the hard capacity failure when the inventory already contains
-        # 1,000 files.
+            observed_paths.add(path)
+        # Existing history may contain at most 999 files: the next committed
+        # proposal would become the 1,000th Auditor snapshot. Give this hard
+        # cap priority over any accumulated path/digest mismatch.
         if snapshot_count >= MAX_TAXONOMY_SNAPSHOTS:
             raise MemoryStoreError(
                 "candidate taxonomy history has reached the 1,000 snapshot Auditor limit"
             )
 
-    if not initial_snapshot_seen:
-        raise MemoryStoreError(
-            "candidate taxonomy history is missing its canonical initial core-v1 snapshot"
-        )
     if (
         inventory_mismatch
         or snapshot_count != current_snapshot_count
-        or observed_version_status != expected_version_status
+        or observed_paths != expected_paths
+        or TAXONOMY_INITIAL_PATH not in observed_paths
     ):
         raise MemoryStoreError(
-            "candidate taxonomy snapshot inventory does not match the exact Auditor timeline"
+            "candidate taxonomy snapshot inventory does not match the exact Auditor path/digest history"
         )
     return snapshot_count
 
@@ -1502,6 +1698,8 @@ def propose_taxonomy_v3(
                 store,
                 head,
                 current_taxonomy,
+                current_ref["path"],
+                current_taxonomy_bytes,
             )
             if observed_snapshot_count != expected_snapshot_count:
                 raise MemoryStoreError(

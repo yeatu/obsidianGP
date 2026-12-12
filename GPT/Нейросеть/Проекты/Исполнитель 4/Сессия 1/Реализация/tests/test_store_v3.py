@@ -1622,6 +1622,92 @@ def _seed_v3_assignment_environment(port) -> str:
     return taxonomy_sha
 
 
+def _synthetic_taxonomy_transition(
+    parent_taxonomy: dict,
+    parent_bytes: bytes,
+    version: int,
+    *,
+    created_at: str,
+) -> tuple[dict, bytes, str, dict, bytes, str]:
+    taxonomy_id = parent_taxonomy["taxonomy_id"]
+    parent_version = parent_taxonomy["version"]
+    parent_digest = content_digest(parent_bytes)
+    review = dict(parent_taxonomy)
+    review.update({
+        "version": version,
+        "status": "review",
+        "created_at": created_at,
+        "parent_taxonomy": {
+            "taxonomy_id": taxonomy_id,
+            "version": parent_version,
+            "sha256": parent_digest,
+        },
+        "review": None,
+    })
+    review_bytes = canonical_json_bytes(review)
+    review_digest = content_digest(review_bytes)
+    review_path = (
+        f"memory/v1/taxonomy/{taxonomy_id}-v{version}-review-"
+        f"{review_digest.split(':', 1)[1]}.json"
+    )
+
+    active = dict(review)
+    active["status"] = "active"
+    active["review"] = {
+        "reviewer": "synthetic-reviewer",
+        "reviewed_at": created_at,
+        "outcome": "approved",
+    }
+    active_bytes = canonical_json_bytes(active)
+    active_digest = content_digest(active_bytes)
+    active_path = (
+        f"memory/v1/taxonomy/{taxonomy_id}-v{version}-active-"
+        f"{active_digest.split(':', 1)[1]}.json"
+    )
+    return review, review_bytes, review_path, active, active_bytes, active_path
+
+
+def _seed_synthetic_active_taxonomy_history(port, target_version: int):
+    if type(target_version) is not int or target_version < 2:
+        raise ValueError("target_version must be at least two")
+    seed_head = port.head
+    initial_path = "memory/v1/taxonomy/core-v1.json"
+    initial_bytes = port.read_file(seed_head, initial_path)
+    if not isinstance(initial_bytes, bytes):
+        raise AssertionError("canonical synthetic core-v1 snapshot is missing")
+    current_taxonomy = json.loads(initial_bytes)
+    current_bytes = initial_bytes
+    current_path = initial_path
+    updates = {}
+    for version in range(2, target_version + 1):
+        (
+            _review,
+            review_bytes,
+            review_path,
+            active,
+            active_bytes,
+            active_path,
+        ) = _synthetic_taxonomy_transition(
+            current_taxonomy,
+            current_bytes,
+            version,
+            created_at="2026-12-12T12:00:00Z",
+        )
+        updates[review_path] = review_bytes
+        updates[active_path] = active_bytes
+        current_taxonomy = active
+        current_bytes = active_bytes
+        current_path = active_path
+
+    head = port.commit_files(
+        updates,
+        expected_head=seed_head,
+        message=f"synthetic immutable taxonomy history through v{target_version}",
+        branch=BRANCH,
+    )
+    return head, current_taxonomy, current_path, current_bytes
+
+
 def _v3_assignment_args(assignment, event_id, *, actor_type="assistant", actor_id="model"):
     return {
         "record": assignment,
@@ -2774,59 +2860,50 @@ def test_v3_taxonomy_proposal_preflights_the_auditor_snapshot_ceiling_including_
 
     port = _candidate_port()
     _seed_v3_assignment_environment(port)
-    seed_head = port.head
     store = MemoryStore(port)
-    prefix = "memory/v1/taxonomy/"
+    seed_head = port.head
+    assert len(tuple(port.iter_paths(seed_head, "memory/v1/taxonomy/"))) == 1
 
-    def synthetic_taxonomy_update(index: int) -> tuple[str, bytes]:
-        version = (index // 2) + 2
-        status = "review" if index % 2 == 0 else "active"
-        raw = canonical_json_bytes({
-            "format": "sfra.facet-taxonomy.v1",
-            "schema_version": 1,
-            "taxonomy_id": "sfra.core",
-            "version": version,
-            "status": status,
-        })
-        digest = content_digest(raw).split(":", 1)[1]
-        return f"{prefix}sfra.core-v{version}-{status}-{digest}.json", raw
-
-    # Seed 998 additional paths through a real immutable fake-adapter commit.
-    # Together with core-v1 this is the complete active-v500 history (999 files).
-    first_batch = dict(synthetic_taxonomy_update(index) for index in range(998))
-    first_head = port.commit_files(
-        first_batch,
-        expected_head=seed_head,
-        message="synthetic taxonomy inventory seed: 999 snapshots",
-        branch=BRANCH,
+    # Active v500 is the maximum existing timeline below the Auditor ceiling:
+    # core-v1 plus 499 review/active pairs = 999 immutable snapshot paths.
+    first_head, current, current_path, current_bytes = (
+        _seed_synthetic_active_taxonomy_history(port, 500)
     )
     assert first_head != seed_head
-    assert len(tuple(port.iter_paths(seed_head, prefix))) == 1
-    assert len(tuple(port.iter_paths(first_head, prefix))) == 999
-
-    current_taxonomy = {
-        "taxonomy_id": "sfra.core",
-        "version": 500,
-        "status": "active",
-    }
+    assert len(tuple(port.iter_paths(first_head, "memory/v1/taxonomy/"))) == 999
     assert _preflight_taxonomy_snapshot_capacity(
         store,
         first_head,
-        current_taxonomy,
+        current,
+        current_path,
+        current_bytes,
     ) == 999
 
-    # The 1,000th physical path is deliberately outside active-v500's
-    # event-derived timeline. It must be rejected before the next Store write.
-    final_path, final_bytes = synthetic_taxonomy_update(998)
+    # Add a validly formed version-501 review file as the 1,000th physical
+    # path. The current active-v500 snapshot remains pinned; the new path is
+    # not part of its event-derived history, but the hard cap takes priority.
+    (
+        _review_501,
+        review_501_bytes,
+        review_501_path,
+        _active_501,
+        _active_501_bytes,
+        _active_501_path,
+    ) = _synthetic_taxonomy_transition(
+        current,
+        current_bytes,
+        501,
+        created_at="2026-12-12T16:20:00Z",
+    )
     final_head = port.commit_files(
-        {final_path: final_bytes},
+        {review_501_path: review_501_bytes},
         expected_head=first_head,
         message="synthetic taxonomy inventory seed: out-of-timeline 1,000th path",
         branch=BRANCH,
     )
     assert final_head != first_head
-    assert len(tuple(port.iter_paths(first_head, prefix))) == 999
-    assert len(tuple(port.iter_paths(final_head, prefix))) == 1_000
+    assert len(tuple(port.iter_paths(first_head, "memory/v1/taxonomy/"))) == 999
+    assert len(tuple(port.iter_paths(final_head, "memory/v1/taxonomy/"))) == 1_000
 
     before_head = port.head
     before_commits = port.commits
@@ -2844,12 +2921,10 @@ def test_v3_taxonomy_proposal_preflights_the_auditor_snapshot_ceiling_including_
             "version": 1,
             "sha256": content_digest(initial_raw),
         },
-        "description": "Synthetic proposal against a taxonomy inventory at the hard ceiling.",
+        "description": "Synthetic proposal at the exact taxonomy history ceiling.",
         "review": None,
     })
 
-    # The hard cap takes priority over an earlier lexicographic path-shape
-    # mismatch and rejects the proposal without writing another snapshot.
     with pytest.raises(
         MemoryStoreError,
         match="candidate taxonomy history has reached the 1,000 snapshot Auditor limit",
@@ -2865,6 +2940,7 @@ def test_v3_taxonomy_proposal_preflights_the_auditor_snapshot_ceiling_including_
     assert port.head == before_head
     assert port.commits == before_commits
     assert len(port.snapshots) == before_snapshots
+
 
 @pytest.mark.parametrize(
     ("status", "version", "expected_count"),
@@ -2908,67 +2984,78 @@ def test_v3_taxonomy_snapshot_count_rejects_non_auditable_timeline(status, versi
         })
 
 
-def test_v3_taxonomy_inventory_rejects_same_count_version_status_substitution() -> None:
+def test_v3_taxonomy_inventory_rejects_same_version_status_digest_substitution() -> None:
     from sfra_memory.event_ledger_v3_store import _preflight_taxonomy_snapshot_capacity
 
     port = _candidate_port()
     _seed_v3_assignment_environment(port)
-    seed_head = port.head
     store = MemoryStore(port)
+    seed_head = port.head
+    initial_bytes = port.read_file(seed_head, "memory/v1/taxonomy/core-v1.json")
+    assert isinstance(initial_bytes, bytes)
+    initial = json.loads(initial_bytes)
+    (
+        review,
+        _review_bytes,
+        expected_review_path,
+        active,
+        active_bytes,
+        active_path,
+    ) = _synthetic_taxonomy_transition(
+        initial,
+        initial_bytes,
+        2,
+        created_at="2026-12-12T16:40:00Z",
+    )
 
-    def taxonomy_update(version: int, status: str) -> tuple[str, bytes]:
-        raw = canonical_json_bytes({
-            "synthetic": True,
-            "taxonomy_id": "sfra.core",
-            "version": version,
-            "status": status,
-        })
-        digest = content_digest(raw).split(":", 1)[1]
-        path = (
-            f"memory/v1/taxonomy/sfra.core-v{version}-{status}-{digest}.json"
-        )
-        return path, raw
-
-    # Active v2 expects core-v1, v2-review and v2-active. Replace the
-    # expected review member with an out-of-timeline v3-active path while
-    # preserving the count. Both extras are committed as immutable snapshot data.
-    bad_inventory = dict([
-        taxonomy_update(2, "active"),
-        taxonomy_update(3, "active"),
-    ])
+    # Keep version=2/status=review but change canonical content, producing a
+    # different filename digest. The physical inventory still has three paths:
+    # core-v1, substituted v2-review and exact v2-active.
+    wrong_review = dict(review)
+    wrong_review["description"] = (
+        "Synthetic same-version/status review with a substituted digest."
+    )
+    wrong_review_bytes = canonical_json_bytes(wrong_review)
+    wrong_review_digest = content_digest(wrong_review_bytes)
+    wrong_review_path = (
+        "memory/v1/taxonomy/sfra.core-v2-review-"
+        f"{wrong_review_digest.split(':', 1)[1]}.json"
+    )
+    assert wrong_review_path != expected_review_path
     bad_head = port.commit_files(
-        bad_inventory,
+        {
+            wrong_review_path: wrong_review_bytes,
+            active_path: active_bytes,
+        },
         expected_head=seed_head,
-        message="synthetic same-count taxonomy timeline substitution",
+        message="synthetic same-version/status taxonomy digest substitution",
         branch=BRANCH,
     )
-    assert bad_head != seed_head
     observed_paths = tuple(
         port.iter_paths(bad_head, "memory/v1/taxonomy/")
     )
     assert len(observed_paths) == 3
     assert "memory/v1/taxonomy/core-v1.json" in observed_paths
-    assert len(tuple(port.iter_paths(seed_head, "memory/v1/taxonomy/"))) == 1
+    assert wrong_review_path in observed_paths
+    assert expected_review_path not in observed_paths
 
     before_commits = port.commits
     before_snapshots = len(port.snapshots)
     with pytest.raises(
         MemoryStoreError,
-        match="candidate taxonomy snapshot inventory does not match the exact Auditor timeline",
+        match="taxonomy review snapshot is missing or does not match its reconstructed activation predecessor",
     ):
         _preflight_taxonomy_snapshot_capacity(
             store,
             bad_head,
-            {
-                "taxonomy_id": "sfra.core",
-                "version": 2,
-                "status": "active",
-            },
+            active,
+            active_path,
+            active_bytes,
         )
-
     assert port.head == bad_head
     assert port.commits == before_commits
     assert len(port.snapshots) == before_snapshots
+
 
 def test_v3_taxonomy_proposal_rejects_inventory_that_does_not_match_timeline() -> None:
     port = _candidate_port()
@@ -3014,7 +3101,7 @@ def test_v3_taxonomy_proposal_rejects_inventory_that_does_not_match_timeline() -
     before_snapshots = len(port.snapshots)
     with pytest.raises(
         MemoryStoreError,
-        match="candidate taxonomy snapshot inventory does not match the exact Auditor timeline",
+        match="candidate taxonomy snapshot inventory does not match the exact Auditor path/digest history",
     ):
         store.propose_taxonomy_v3(
             proposal,
