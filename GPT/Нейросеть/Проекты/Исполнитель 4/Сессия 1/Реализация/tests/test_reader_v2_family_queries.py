@@ -1958,10 +1958,10 @@ def test_list_interactions_rejects_malformed_state_filter_before_snapshot(
 
 @pytest.mark.parametrize(
     "invalid_session_id",
-    [1, [], {}],
-    ids=["integer", "list", "mapping"],
+    [1, [], {}, ""],
+    ids=["integer", "list", "mapping", "empty-string"],
 )
-def test_list_interactions_rejects_non_string_session_id_before_snapshot(
+def test_list_interactions_rejects_invalid_session_id_before_snapshot(
     invalid_session_id: object,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1971,7 +1971,7 @@ def test_list_interactions_rejects_non_string_session_id_before_snapshot(
         pytest.fail("invalid session_id must be rejected before snapshot reads")
 
     monkeypatch.setattr(reader, "_snapshot", unexpected_snapshot)
-    with pytest.raises(ValueError, match="session_id must be a string or None"):
+    with pytest.raises(ValueError, match="session_id must be a non-empty string or None"):
         reader.list_interactions(
             session_id=invalid_session_id,  # type: ignore[arg-type]
         )
@@ -2165,3 +2165,27 @@ def test_query_artifacts_rejects_invalid_limit_before_snapshot(
     monkeypatch.setattr(reader, "_snapshot", unexpected_snapshot)
     with pytest.raises(ValueError, match="limit must be an integer between 1 and 500"):
         reader.query_artifacts(limit=invalid_limit)  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize("reader_method", ["list_interactions", "build_recent_context"])
+@pytest.mark.parametrize(
+    "invalid_states",
+    [("unknown",), ("open", "unknown")],
+    ids=["unknown-only", "mixed-known-and-unknown"],
+)
+def test_interaction_apis_reject_unsupported_states_before_snapshot(
+    reader_method: str,
+    invalid_states: tuple[str, ...],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    reader = MemoryReader(_v2_port(count=1))
+
+    def unexpected_snapshot(*_args, **_kwargs):
+        pytest.fail("unsupported interaction state must be rejected before snapshot reads")
+
+    monkeypatch.setattr(reader, "_snapshot", unexpected_snapshot)
+    with pytest.raises(ValueError, match="states contains an unsupported interaction state"):
+        if reader_method == "list_interactions":
+            reader.list_interactions(states=invalid_states)
+        else:
+            reader.build_recent_context(states=invalid_states)

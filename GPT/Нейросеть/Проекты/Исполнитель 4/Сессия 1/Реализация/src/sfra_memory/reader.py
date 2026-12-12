@@ -46,6 +46,7 @@ from .entity_registry import (
 _SHA256_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
 _GIT_SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 _MAX_INTERACTION_RECORDS = 1000
+_INTERACTION_STATES = frozenset({"open", "closed", "superseded", "archived"})
 _MAX_KNOWLEDGE_RECORDS = 1000
 _MAX_FACET_ASSIGNMENTS = 5000
 _MAX_COMPUTATION_ARTIFACTS = 5000
@@ -1772,12 +1773,16 @@ class MemoryReader:
     def _validate_interaction_states_filter(
         states: Sequence[str] | None,
     ) -> None:
-        if states is not None and (
+        if states is None:
+            return
+        if (
             isinstance(states, (str, bytes))
             or not isinstance(states, Sequence)
             or any(not isinstance(state, str) or not state for state in states)
         ):
             raise ValueError("states must be a sequence of non-empty strings or None")
+        if any(state not in _INTERACTION_STATES for state in states):
+            raise ValueError("states contains an unsupported interaction state")
 
     @staticmethod
     def _validate_facet_query_inputs(
@@ -1823,8 +1828,10 @@ class MemoryReader:
         commit_sha: str | None = None,
     ) -> list[dict[str, Any]]:
         """List v1 interactions; candidate-v2 callers use bounded query paths."""
-        if session_id is not None and not isinstance(session_id, str):
-            raise ValueError("session_id must be a string or None")
+        if session_id is not None and (
+            not isinstance(session_id, str) or not session_id
+        ):
+            raise ValueError("session_id must be a non-empty string or None")
         if limit is not None and (
             type(limit) is not int or not 1 <= limit <= _MAX_INTERACTION_RECORDS
         ):
