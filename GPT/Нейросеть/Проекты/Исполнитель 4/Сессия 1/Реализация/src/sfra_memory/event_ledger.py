@@ -2984,6 +2984,20 @@ def audit_event_ledger_stream(
                             f"Entity Registry record failed identity/bounds validation: {exc}"
                         ) from exc
 
+                if record_kind == "facet_assignment":
+                    assignment_target = payload_record.get("target")
+                    if (
+                        isinstance(assignment_target, Mapping)
+                        and assignment_target.get("target_type") in {"entity", "relation"}
+                        and not entity_registry_audit.contains_target(
+                            assignment_target.get("target_type"),
+                            assignment_target.get("target_id"),
+                        )
+                    ):
+                        raise EventLedgerStreamAuditError(
+                            f"facet assignment {assignment_target.get('target_type')} target is missing from prior Entity Registry events"
+                        )
+
                 payload_chunks_verified += _verify_event_payload_chunks(
                     payload_record,
                     record_kind=record_kind,

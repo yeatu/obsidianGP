@@ -2435,74 +2435,6 @@ def test_v3_store_bootstraps_empty_lineage_sidecar_once_for_legacy_ordinary_hist
     }
 
 
-@pytest.mark.parametrize(
-    ("metadata", "event_type", "target_type"),
-    [
-        ({"record_kind": "facet_assignment"}, "ordinary_event", "artifact"),
-        ({}, "facet_assignment_proposed", "artifact"),
-        ({}, "ordinary_event", "facet_assignment"),
-    ],
-)
-def test_v3_legacy_history_detector_recognizes_each_assignment_marker(
-    metadata, event_type, target_type
-) -> None:
-    store = MemoryStore(_candidate_port())
-    event = {
-        "format": "sfra.memory.event.v1",
-        "metadata": metadata,
-        "event_type": event_type,
-        "target": {"target_type": target_type, "target_id": "synthetic-target"},
-    }
-    raw = canonical_json_bytes(event)
-    digest = content_digest(raw)
-    store._read_exact_candidate_file = lambda _head, _path: raw
-
-    empty_tree = lambda: SimpleNamespace(nodes={}, refs={})
-    event_pair = SimpleNamespace(
-        event_count=1,
-        ordered=empty_tree(),
-        event_ids=empty_tree(),
-        event_digests=empty_tree(),
-        payload_chunks=empty_tree(),
-        page=lambda _start, _limit: [(1, digest)],
-    )
-
-    assert store._candidate_event_history_has_facet_assignments(
-        "a" * 40,
-        event_pair,
-    ) is True
-
-
-@pytest.mark.parametrize("metadata", [None, [], "not-an-object"])
-def test_v3_legacy_history_detector_rejects_malformed_event_metadata(metadata) -> None:
-    store = MemoryStore(_candidate_port())
-    event = {
-        "format": "sfra.memory.event.v1",
-        "metadata": metadata,
-        "event_type": "ordinary_event",
-        "target": {"target_type": "artifact", "target_id": "synthetic-target"},
-    }
-    raw = canonical_json_bytes(event)
-    digest = content_digest(raw)
-    store._read_exact_candidate_file = lambda _head, _path: raw
-
-    empty_tree = lambda: SimpleNamespace(nodes={}, refs={})
-    event_pair = SimpleNamespace(
-        event_count=1,
-        ordered=empty_tree(),
-        event_ids=empty_tree(),
-        event_digests=empty_tree(),
-        payload_chunks=empty_tree(),
-        page=lambda _start, _limit: [(1, digest)],
-    )
-
-    with pytest.raises(MemoryStoreError, match="historical event metadata is malformed"):
-        store._candidate_event_history_has_facet_assignments(
-            "a" * 40,
-            event_pair,
-        )
-
-
 def test_v3_store_refuses_missing_lineage_sidecar_after_assignment_history() -> None:
     port = _candidate_port()
     taxonomy_sha = _seed_v3_assignment_environment(port)
@@ -2611,7 +2543,6 @@ def test_v3_assignment_retry_reloads_lineage_after_competing_interaction_append(
                 **_append_args(
                     "store-v3-lineage-race-interaction",
                     sample_interaction("competing interaction refreshes the lineage anchor"),
-                    created_at="2026-12-09T10:10:00Z",
                 )
             )
         return original_commit_files(
@@ -4081,3 +4012,271 @@ def test_v3_assignment_idempotent_replay_revalidates_current_entity_registry() -
     assert len(port.snapshots) == before_snapshots
     assert target_result.sequence == 1
     assert unrelated_result.sequence == 2
+
+
+@pytest.mark.parametrize(
+    ("event_override", "indexed_event_id", "expected_error", "expected_assignment"),
+    [
+        pytest.param({}, None, None, False, id="ordinary-event"),
+        pytest.param(
+            {"metadata": []},
+            None,
+            "strict v1 event envelope",
+            False,
+            id="metadata-not-object",
+        ),
+        pytest.param(
+            {"sequence": 2},
+            None,
+            "ordered index position",
+            False,
+            id="event-sequence-mismatch",
+        ),
+        pytest.param(
+            {"previous_event_sha256": "sha256:" + ("b" * 64)},
+            None,
+            "previous-event hash chain",
+            False,
+            id="broken-previous-event-link",
+        ),
+        pytest.param(
+            {},
+            "different-indexed-event-id",
+            "event-ID index",
+            False,
+            id="event-id-root-mismatch",
+        ),
+        pytest.param(
+            {
+                "event_type": "facet_assignment_proposed",
+                "metadata": {"record_kind": "interaction_record"},
+            },
+            None,
+            None,
+            True,
+            id="assignment-event-type-with-mismatched-metadata",
+        ),
+        pytest.param(
+            {
+                "event_type": "interaction_record_added",
+                "metadata": {"record_kind": "facet_assignment"},
+            },
+            None,
+            None,
+            True,
+            id="assignment-record-kind-with-mismatched-event-type",
+        ),
+        pytest.param(
+            {
+                "event_type": "interaction_record_added",
+                "metadata": {"record_kind": "interaction_record"},
+                "target": {"target_id": "legacy-assignment", "target_type": "facet_assignment"},
+            },
+            None,
+            None,
+            True,
+            id="assignment-target-type-with-mismatched-event-markers",
+        ),
+    ],
+)
+def test_v3_lineage_bootstrap_validates_historical_event_envelopes_indexes_and_chain(
+    event_override: dict[str, object],
+    indexed_event_id: str | None,
+    expected_error: str | None,
+    expected_assignment: bool,
+) -> None:
+    from test_store import BRANCH
+    from sfra_memory.event_ledger import EventLedgerIndexError, build_event_ledger_indexes
+
+    port = _candidate_port()
+    event = {
+        "actor": {"actor_id": "legacy-user", "actor_type": "user"},
+        "created_at": "2026-12-12T12:00:00Z",
+        "event_id": "legacy-bootstrap-event-check",
+        "event_type": "interaction_record_added",
+        "format": "sfra.memory.event.v1",
+        "metadata": {"record_kind": "interaction_record"},
+        "payload_sha256": "sha256:" + ("a" * 64),
+        "previous_event_sha256": None,
+        "schema_version": 1,
+        "sequence": 1,
+        "target": {"target_id": "legacy-interaction", "target_type": "interaction"},
+    }
+    event.update(event_override)
+    event_bytes = canonical_json_bytes(event)
+    event_digest = content_digest(event_bytes)
+    event_path = event_record_path(event_digest)
+    original_head = port.head
+    legacy_head = port.commit_files(
+        {event_path: event_bytes},
+        expected_head=original_head,
+        message="synthetic legacy EventRecord for lineage bootstrap validation",
+        branch=BRANCH,
+    )
+
+    # Build structurally valid ordered/digest roots. The mismatch case stores a
+    # different ID in the ID root while retaining the EventRecord on an
+    # immutable descendant, so verify_event() must reject the missing mapping.
+    indexed_id = indexed_event_id or event["event_id"]
+    event_pair, _root = build_event_ledger_indexes(
+        [(indexed_id, event_digest)],
+        leaf_capacity=8,
+        fanout=4,
+    )
+
+    store = MemoryStore(port)
+    if expected_error is not None:
+        with pytest.raises(MemoryStoreError, match=expected_error):
+            store._candidate_event_history_has_facet_assignments(
+                legacy_head,
+                event_pair,
+            )
+    else:
+        assert store._candidate_event_history_has_facet_assignments(
+            legacy_head,
+            event_pair,
+        ) is expected_assignment
+
+    # The read-only bootstrap preflight must not write or reinterpret the
+    # already-issued immutable descendant.
+    assert port.head == legacy_head
+    assert port.commits == 1
+    assert len(port.snapshots) == 2
+    assert port.read_file(legacy_head, event_path) == event_bytes
+
+
+def test_v3_lineage_bootstrap_carries_hash_chain_across_pages_and_finds_late_assignment_marker(
+    monkeypatch,
+) -> None:
+    from test_store import BRANCH
+    from sfra_memory.event_ledger import (
+        EVENT_RECORD_PATH_PREFIX,
+        EventLedgerIndexPair,
+        build_event_ledger_indexes,
+    )
+
+    port = _candidate_port()
+    updates: dict[str, bytes] = {}
+    event_entries: list[tuple[str, str]] = []
+    previous_event_sha256: str | None = None
+
+    for sequence in range(1, 130):
+        event_id = f"legacy-bootstrap-page-boundary-{sequence:03d}"
+        event = {
+            "actor": {"actor_id": "legacy-user", "actor_type": "user"},
+            "created_at": "2026-12-12T12:00:00Z",
+            "event_id": event_id,
+            "event_type": "interaction_record_added",
+            "format": "sfra.memory.event.v1",
+            "metadata": {"record_kind": "interaction_record"},
+            "payload_sha256": "sha256:" + ("a" * 64),
+            "previous_event_sha256": previous_event_sha256,
+            "schema_version": 1,
+            "sequence": sequence,
+            "target": {
+                "target_id": f"legacy-target-{sequence:03d}",
+                # The only assignment marker is deliberately in page two.
+                "target_type": "facet_assignment" if sequence == 129 else "interaction",
+            },
+        }
+        raw_event = canonical_json_bytes(event)
+        event_sha256 = content_digest(raw_event)
+        updates[event_record_path(event_sha256)] = raw_event
+        event_entries.append((event_id, event_sha256))
+        previous_event_sha256 = event_sha256
+
+    draft_pair, _root = build_event_ledger_indexes(
+        event_entries,
+        leaf_capacity=8,
+        fanout=4,
+    )
+    root_bytes = draft_pair.root_descriptor()
+    committed_updates = dict(updates)
+    committed_updates.update(draft_pair.pending_updates())
+
+    original_head = port.head
+    legacy_head = port.commit_files(
+        committed_updates,
+        expected_head=original_head,
+        message="synthetic 129-event legacy history and persisted EventLedger indexes",
+        branch=BRANCH,
+    )
+    event_pair = EventLedgerIndexPair.from_root_descriptor(
+        port,
+        legacy_head,
+        root_bytes,
+    )
+
+    page_calls: list[tuple[int, int]] = []
+    original_page = event_pair.page
+
+    def track_page(start: int, limit: int):
+        page_calls.append((start, limit))
+        return original_page(start, limit)
+
+    monkeypatch.setattr(event_pair, "page", track_page)
+
+    exact_reads: list[tuple[str, str]] = []
+    original_streaming_read = port.read_file_streaming
+
+    def track_exact_read(commit_sha: str, object_path: str):
+        exact_reads.append((commit_sha, object_path))
+        return original_streaming_read(commit_sha, object_path)
+
+    # MemoryStore deliberately prefers the streaming reader, so instrument
+    # the actual exact-read path rather than the unused compatibility fallback.
+    monkeypatch.setattr(port, "read_file_streaming", track_exact_read)
+
+    store = MemoryStore(port)
+    assert store._candidate_event_history_has_facet_assignments(
+        legacy_head,
+        event_pair,
+    ) is True
+
+    assert page_calls == [(0, 128), (128, 128)]
+    event_record_reads = [
+        (commit_sha, object_path)
+        for commit_sha, object_path in exact_reads
+        if object_path.startswith(EVENT_RECORD_PATH_PREFIX)
+    ]
+    assert len(event_record_reads) == 129
+    assert all(commit_sha == legacy_head for commit_sha, _ in event_record_reads)
+    assert len({object_path for _, object_path in event_record_reads}) == 129
+    assert port.head == legacy_head
+    assert port.commits == 1
+    assert len(port.snapshots) == 2
+
+
+def test_v3_lineage_bootstrap_rejects_histories_over_work_limit_before_event_reads(
+    monkeypatch,
+) -> None:
+    from test_store import BRANCH
+    from sfra_memory.audit_contract import MAX_AUDIT_ITEMS_PER_INVOCATION
+
+    port = _candidate_port()
+    store = MemoryStore(port)
+    reads: list[tuple[str, str]] = []
+
+    def unexpected_event_read(commit_sha: str, path: str):
+        reads.append((commit_sha, path))
+        pytest.fail("over-limit lineage bootstrap must reject before any EventRecord read")
+
+    monkeypatch.setattr(store, "_read_exact_candidate_file", unexpected_event_read)
+
+    class _OverLimitPair:
+        event_count = MAX_AUDIT_ITEMS_PER_INVOCATION + 1
+
+        @staticmethod
+        def page(_start: int, _limit: int):
+            pytest.fail("over-limit lineage bootstrap must reject before page traversal")
+
+    with pytest.raises(
+        MemoryStoreError,
+        match="100,000-item EventRecord work limit",
+    ):
+        store._candidate_event_history_has_facet_assignments(port.head, _OverLimitPair())
+
+    assert reads == []
+    assert port.head == "0" * 40
+    assert port.commits == 0
+    assert len(port.snapshots) == 1
