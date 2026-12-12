@@ -1,3 +1,4 @@
+import hashlib
 import json
 
 import pytest
@@ -40,6 +41,42 @@ from test_store import (
 
 def _candidate_port(port=None):
     candidate = make_v2_fake_port(port)
+
+    def git_blob_sha(raw: bytes) -> str:
+        header = f"blob {len(raw)}\\x00".encode("ascii")
+        return hashlib.sha1(header + raw).hexdigest()
+
+    def iter_file_entries(commit_sha, prefix, *, tree_get_budget=None):
+        # The candidate V3 Auditor requires immutable file-entry enumeration.
+        # This fake represents each entry at the requested exact snapshot.
+        for path in candidate.iter_paths(commit_sha, prefix):
+            raw = candidate.read_file(commit_sha, path)
+            if raw is None:
+                raise KeyError(path)
+            yield SimpleNamespace(
+                commit_sha=commit_sha,
+                path=path,
+                blob_sha=git_blob_sha(raw),
+                size=len(raw),
+            )
+
+    def read_blob_entry(entry):
+        # Model the real GitHub adapter's exact commit/path/blob identity and
+        # declared-size checks before returning the in-memory blob bytes.
+        commit_sha = getattr(entry, "commit_sha", None)
+        path = getattr(entry, "path", None)
+        raw = candidate.read_file(commit_sha, path)
+        if (
+            raw is None
+            or len(raw) != getattr(entry, "size", None)
+            or git_blob_sha(raw) != getattr(entry, "blob_sha", None)
+        ):
+            raise ValueError("synthetic immutable blob entry does not match its exact snapshot")
+        return raw
+
+    candidate.iter_file_entries = iter_file_entries
+    candidate.read_blob_entry = read_blob_entry
+
     # Explicit opt-in on an in-memory fake only. The real GitHub port has no
     # such capability for the authoritative sfra-memory branch.
     candidate.candidate_v3_write_enabled = True
