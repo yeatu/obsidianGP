@@ -487,6 +487,49 @@ def test_gitdata_surfaces_403_rate_limit_reset_without_retry(monkeypatch):
     assert sleeps == []
 
 
+def test_gitdata_permission_403_with_only_reset_header_is_not_rate_limited(monkeypatch):
+    import sfra_memory.github_gitdata as module
+
+    attempts = {"count": 0}
+    sleeps = []
+
+    def forbidden_permission(request, timeout):
+        attempts["count"] += 1
+        raise HTTPError(
+            request.full_url,
+            403,
+            "permission denied",
+            hdrs={"X-RateLimit-Reset": "1800000000"},
+            fp=io.BytesIO(b"private permission response"),
+        )
+
+    monkeypatch.setattr(module, "urlopen", forbidden_permission)
+    monkeypatch.setattr(module.time, "sleep", lambda seconds: sleeps.append(seconds))
+    port = GitHubGitDataPort(
+        "yeatu/obsidianGP",
+        "test-token",
+        api_url="https://api.github.com",
+        timeout=1.0,
+    )
+    budget = module.GitHubGetRequestBudget(limit=5)
+
+    with pytest.raises(GitDataError) as raised:
+        port._request(
+            "GET",
+            "/repos/yeatu/obsidianGP/git/commits/" + "a" * 40,
+            request_budget=budget,
+        )
+
+    message = str(raised.value)
+    assert "HTTP 403" in message
+    assert "do not retry immediately" not in message
+    assert "X-RateLimit-Reset" not in message
+    assert "private permission response" not in message
+    assert attempts["count"] == 1
+    assert budget.used == 1
+    assert sleeps == []
+
+
 def test_gitdata_prefix_iterator_rejects_incomplete_api_budget_before_http(monkeypatch):
     import sfra_memory.github_gitdata as module
 
