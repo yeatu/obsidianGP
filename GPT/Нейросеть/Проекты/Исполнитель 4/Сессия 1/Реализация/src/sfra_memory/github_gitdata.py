@@ -9,6 +9,8 @@ import json
 import re
 import secrets
 import time
+from datetime import timezone
+from email.utils import parsedate_to_datetime
 from collections import OrderedDict
 from dataclasses import dataclass, field
 from typing import Any, Iterator, Mapping
@@ -38,6 +40,43 @@ MAX_CACHEABLE_DIRECT_TREE_RESPONSE_BYTES = 512 * 1024
 MAX_CACHED_TREE_ENTRY_BYTES = 4 * 1024 * 1024
 _MAX_GET_ATTEMPTS = 3
 _RETRYABLE_GET_STATUS = frozenset({500, 502, 503, 504})
+
+
+def _rate_limit_backoff_guidance(error: HTTPError) -> str:
+    """Expose only validated Retry-After/reset hints from a rate-limit response."""
+    headers = error.headers
+    hints: list[str] = []
+    if headers is not None:
+        retry_after = headers.get("Retry-After")
+        if isinstance(retry_after, str):
+            value = retry_after.strip()
+            if re.fullmatch(r"[0-9]{1,9}", value):
+                hints.append(f"Retry-After={value}s")
+            else:
+                try:
+                    parsed = parsedate_to_datetime(value)
+                    if parsed.tzinfo is not None:
+                        utc_value = (
+                            parsed.astimezone(timezone.utc)
+                            .isoformat(timespec="seconds")
+                            .replace("+00:00", "Z")
+                        )
+                        hints.append(f"Retry-After={utc_value}")
+                except (TypeError, ValueError, IndexError, OverflowError):
+                    pass
+
+        reset = headers.get("X-RateLimit-Reset")
+        if isinstance(reset, str):
+            value = reset.strip()
+            if re.fullmatch(r"[0-9]{1,12}", value):
+                hints.append(f"X-RateLimit-Reset={value}")
+
+    if hints:
+        return "; do not retry immediately; " + "; ".join(hints)
+    return (
+        "; do not retry immediately; inspect Retry-After or "
+        "X-RateLimit-Reset before another attempt"
+    )
 
 
 class GitDataError(RuntimeError):
@@ -270,7 +309,19 @@ class GitHubGitDataPort:
                     raise GitDataError(
                         f"GitHub Git-data request failed with HTTP {exc.code}{guidance}"
                     ) from None
-                raise GitDataError(f"GitHub Git-data request failed with HTTP {exc.code}") from None
+                message = f"GitHub Git-data request failed with HTTP {exc.code}"
+                rate_limit_headers = exc.headers
+                rate_limited = exc.code == 429 or (
+                    exc.code == 403
+                    and rate_limit_headers is not None
+                    and (
+                        rate_limit_headers.get("X-RateLimit-Remaining") == "0"
+                        or rate_limit_headers.get("Retry-After") is not None
+                    )
+                )
+                if rate_limited:
+                    message += _rate_limit_backoff_guidance(exc)
+                raise GitDataError(message) from None
             except (URLError, TimeoutError, OSError):
                 if method == "GET" and attempt + 1 < attempts:
                     time.sleep(0.2 * (2 ** attempt))
