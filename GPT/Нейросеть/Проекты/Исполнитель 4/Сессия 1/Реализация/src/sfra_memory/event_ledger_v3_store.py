@@ -23,6 +23,7 @@ from .canonical import canonical_json_bytes, content_digest, logical_record_id
 from .catalogue_index import CatalogueIndexError, CatalogueIndexPair
 from .event_ledger import (
     EVENT_LEDGER_HEAD_PATH,
+    MAX_TAXONOMY_SNAPSHOTS,
     event_id_key,
     event_ledger_root_path,
     event_payload_object_path,
@@ -1116,6 +1117,27 @@ def append_record_v3(
 
 
 
+def _current_taxonomy_snapshot_count_for_auditor(
+    current_taxonomy: Mapping[str, Any],
+) -> int:
+    """Return the exact referenced snapshot count implied by a valid taxonomy timeline.
+
+    The Auditor starts with the canonical v1 draft snapshot. Every later version
+    contributes one review proposal and one activation snapshot; the current
+    writable states are therefore v1/draft or N/active. The next proposal adds
+    exactly one more snapshot.
+    """
+    version = current_taxonomy.get("version")
+    status = current_taxonomy.get("status")
+    if type(version) is not int or version < 1:
+        raise ValueError("current taxonomy version is invalid")
+    if status == "draft" and version == 1:
+        return 1
+    if status == "active" and version >= 2:
+        return (2 * version) - 1
+    raise ValueError("current taxonomy state does not describe an auditable proposal timeline")
+
+
 def propose_taxonomy_v3(
     store: Any,
     taxonomy: Mapping[str, Any],
@@ -1345,6 +1367,19 @@ def propose_taxonomy_v3(
             ):
                 raise MemoryStoreError(
                     "current taxonomy snapshot digest does not match the candidate catalogue"
+                )
+
+            try:
+                current_snapshot_count = _current_taxonomy_snapshot_count_for_auditor(
+                    current_taxonomy
+                )
+            except ValueError as exc:
+                raise MemoryStoreError(
+                    f"candidate taxonomy history cannot be reconciled by the public Auditor: {exc}"
+                ) from None
+            if current_snapshot_count >= MAX_TAXONOMY_SNAPSHOTS:
+                raise MemoryStoreError(
+                    "candidate taxonomy snapshot history has reached the public Auditor limit"
                 )
 
             sequence = writer.event_count + 1

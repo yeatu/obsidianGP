@@ -2670,6 +2670,91 @@ def test_v3_store_proposes_taxonomy_atomically_and_audits_without_activation() -
     }
 
 
+
+@pytest.mark.parametrize(
+    ("status", "version", "expected_count"),
+    [
+        ("draft", 1, 1),
+        ("active", 2, 3),
+        ("active", 500, 999),
+    ],
+)
+def test_v3_taxonomy_snapshot_count_matches_auditor_timeline(status, version, expected_count) -> None:
+    from sfra_memory.event_ledger_v3_store import (
+        _current_taxonomy_snapshot_count_for_auditor,
+    )
+
+    assert _current_taxonomy_snapshot_count_for_auditor({
+        "status": status,
+        "version": version,
+    }) == expected_count
+
+
+@pytest.mark.parametrize(
+    ("status", "version"),
+    [
+        ("draft", 2),
+        ("review", 2),
+        ("active", 1),
+        ("active", True),
+        ("active", 0),
+    ],
+)
+def test_v3_taxonomy_snapshot_count_rejects_non_auditable_timeline(status, version) -> None:
+    from sfra_memory.event_ledger_v3_store import (
+        _current_taxonomy_snapshot_count_for_auditor,
+    )
+
+    with pytest.raises(ValueError):
+        _current_taxonomy_snapshot_count_for_auditor({
+            "status": status,
+            "version": version,
+        })
+
+
+def test_v3_taxonomy_proposal_fails_closed_at_public_auditor_snapshot_limit(monkeypatch) -> None:
+    from sfra_memory import event_ledger_v3_store as writer_module
+
+    port = _candidate_port()
+    initial_taxonomy_sha = _seed_v3_assignment_environment(port)
+    store = MemoryStore(port)
+    proposal_time = "2026-12-12T16:20:00Z"
+    proposal = json.loads(
+        port.snapshots[port.head]["memory/v1/taxonomy/core-v1.json"]
+    )
+    proposal.update({
+        "version": 2,
+        "status": "review",
+        "created_at": proposal_time,
+        "parent_taxonomy": {
+            "taxonomy_id": "sfra.core",
+            "version": 1,
+            "sha256": initial_taxonomy_sha,
+        },
+        "description": "Synthetic proposal at the Auditor taxonomy-history ceiling.",
+        "review": None,
+    })
+
+    # The canonical initial v1 snapshot already consumes the only available slot.
+    monkeypatch.setattr(writer_module, "MAX_TAXONOMY_SNAPSHOTS", 1)
+    original_head = port.head
+    with pytest.raises(
+        MemoryStoreError,
+        match="taxonomy snapshot history has reached the public Auditor limit",
+    ):
+        store.propose_taxonomy_v3(
+            proposal,
+            event_id="store-v3-taxonomy-history-at-auditor-limit",
+            actor_type="user",
+            actor_id="synthetic-reviewer",
+            created_at=proposal_time,
+        )
+
+    assert port.head == original_head
+    assert port.commits == 0
+    assert len(port.snapshots) == 1
+
+
 def test_v3_taxonomy_proposal_replans_after_competing_event_append() -> None:
     from sfra_memory.event_ledger import audit_event_ledger_stream
 
