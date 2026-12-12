@@ -760,13 +760,14 @@ class SFRAIndex:
         conn = self._connect()
         try:
             candidates: dict[int, dict[str, Any]] = {}
+            identity_anchor_selected = [False]
 
             fts_sql = """SELECT v.*, bm25(node_fts,8.0,2.0,6.0,1.0,6.0,4.0,1.0) AS bm25_rank
                          FROM node_fts JOIN node_versions v ON v.version_id=node_fts.rowid
                          JOIN nodes n ON n.node_id=v.node_id AND n.current_version_id=v.version_id AND n.state='active'
                          WHERE node_fts MATCH ?"""
             term_fts_sql = """SELECT v.version_id,v.node_id,v.source_path,v.parent_node_id,
-                                      v.heading_path_json,v.node_type
+                                      v.heading_path_json,v.node_type,v.raw_text
                               FROM node_fts JOIN node_versions v ON v.version_id=node_fts.rowid
                               JOIN nodes n ON n.node_id=v.node_id AND n.current_version_id=v.version_id AND n.state='active'
                               WHERE node_fts MATCH ?"""
@@ -812,11 +813,15 @@ class SFRAIndex:
                 Normally a multi-token fallback requires at least two distinct informative
                 query terms in one explicit source-document group. The grouped path treats
                 an anchor in at most 2% of active documents (with a one-document floor) as
-                rare. The single-exact-token exception below uses a strict percentage check
-                so one-off words in small corpora are not misclassified as rare identity
-                anchors. Without a rare anchor, the candidate itself must match at least half
-                of the distinct informative query terms (minimum two), and the group must
-                still contain a selective term (at most 10% of active documents).
+                rare. The default single-exact-token path uses the strict 2% ceiling. A
+                separate identity exception requires exactly one matching document, a
+                title-cased query token after other query words, and a matching two-word
+                title-cased name in that source; its corpus share may not exceed 5%. This
+                preserves a unique full-name anchor in a mid-sized index without admitting
+                a common token or an ambiguous repeated name. Without an accepted anchor,
+                the candidate itself must match at least half of the distinct informative
+                query terms (minimum two), and the group must still contain a selective
+                term (at most 10% of active documents).
                 Groups are limited to the same source document and an explicit parent/child,
                 shared-parent sibling, or non-empty shared heading-path relationship.
 
@@ -841,8 +846,19 @@ class SFRAIndex:
                 if len(terms) < 2 or not fallback_rows:
                     return set()
 
+                query_anchor_terms = {
+                    match.group(1).casefold()
+                    for match in re.finditer(
+                        r"(?<!\w)([A-ZА-ЯЁ][a-zа-яё]{2,})(?!\w)",
+                        query,
+                    )
+                    if query[:match.start()].strip()
+                }
                 term_hits: dict[str, list[sqlite3.Row]] = {}
                 term_document_frequency: dict[str, int] = {}
+                term_exact_document_paths: dict[str, set[str]] = {}
+                term_exact_version_ids: dict[str, set[int]] = {}
+                term_exact_rows: dict[str, dict[int, sqlite3.Row]] = {}
                 for term in terms:
                     term_query = (
                         build_morph_fts_query(term, self.morphology)
@@ -859,6 +875,8 @@ class SFRAIndex:
                     # morphology when that form already has an exact surface hit.
                     exact_documents: set[str] = set()
                     morphology_documents: set[str] = set()
+                    exact_version_ids: set[int] = set()
+                    exact_rows_by_id: dict[int, sqlite3.Row] = {}
                     for raw_term in term_sources[term]:
                         exact_rows = fetch_term_rows(build_fts_query(raw_term))
                         morphology_rows = fetch_term_rows(
@@ -866,9 +884,82 @@ class SFRAIndex:
                         )
                         exact_documents.update(row["source_path"] for row in exact_rows)
                         morphology_documents.update(row["source_path"] for row in morphology_rows)
+                        for row in exact_rows:
+                            version_id = int(row["version_id"])
+                            exact_version_ids.add(version_id)
+                            if term.casefold() in query_anchor_terms:
+                                exact_rows_by_id[version_id] = row
                     term_document_frequency[term] = len(exact_documents | morphology_documents)
+                    term_exact_document_paths[term] = exact_documents
+                    term_exact_version_ids[term] = exact_version_ids
+                    if exact_rows_by_id:
+                        term_exact_rows[term] = exact_rows_by_id
+
+                def unique_identity_anchor_versions() -> set[int]:
+                    """Keep a unique exact full-name anchor even when other query words hit elsewhere."""
+                    if channel != "exact" or not fallback_rows:
+                        return set()
+                    active_count = int(
+                        conn.execute(
+                            "SELECT COUNT(*) FROM documents WHERE state='active'"
+                        ).fetchone()[0]
+                    )
+                    if active_count == 0:
+                        return set()
+                    query_anchors: dict[str, list[str]] = {}
+                    for match in re.finditer(
+                        r"(?<!\w)([A-ZА-ЯЁ][a-zа-яё]{2,})(?!\w)",
+                        query,
+                    ):
+                        if query[:match.start()].strip():
+                            query_anchors.setdefault(match.group(1).casefold(), []).append(
+                                match.group(1)
+                            )
+                    allowed_ids: set[int] = set()
+                    for term, anchors in query_anchors.items():
+                        # Identity anchors are exact surface matches, not morphology-only
+                        # hits. A unique source document is required even if other query
+                        # terms have exact hits in unrelated documents.
+                        paths = term_exact_document_paths.get(term, set())
+                        if (
+                            len(paths) != 1
+                            or len(paths) * 100 > active_count * 5
+                        ):
+                            continue
+                        exact_rows = term_exact_rows.get(term, {})
+                        if not exact_rows:
+                            continue
+                        best_span_score: tuple[int, int] | None = None
+                        best_span_ids: set[int] = set()
+                        for candidate in exact_rows.values():
+                            version_id = int(candidate["version_id"])
+                            if candidate["source_path"] not in paths:
+                                continue
+                            raw_text = candidate["raw_text"]
+                            if not isinstance(raw_text, str):
+                                continue
+                            for anchor in anchors:
+                                name_pattern = re.compile(
+                                    rf"(?<!\w){re.escape(anchor)}\s+[A-ZА-ЯЁ][a-zа-яё]{{2,}}(?!\w)"
+                                )
+                                if not name_pattern.search(raw_text):
+                                    continue
+                                node_type = str(candidate["node_type"]).casefold()
+                                node_type_priority = 1 if node_type == "document" else 0
+                                span_score = (node_type_priority, len(raw_text.strip()))
+                                if best_span_score is None or span_score < best_span_score:
+                                    best_span_score = span_score
+                                    best_span_ids = {version_id}
+                                elif span_score == best_span_score:
+                                    best_span_ids.add(version_id)
+                        allowed_ids.update(best_span_ids)
+                    return allowed_ids
 
                 if len(term_hits) < 2:
+                    identity_versions = unique_identity_anchor_versions()
+                    if identity_versions:
+                        identity_anchor_selected[0] = True
+                        return identity_versions
                     # Preserve legacy exact partial search only when exactly one
                     # original query token has hits across exact AND morphology.
                     # The same token's two channels remain one logical query term.
@@ -899,11 +990,12 @@ class SFRAIndex:
                     rare_exact_anchor = (
                         only_term_frequency * 100 <= active_document_count * 2
                     )
-                    if not (legacy_single_term or rare_exact_anchor):
-                        return set()
                     only_term_hits = {
                         int(hit["version_id"]) for hit in next(iter(term_hits.values()))
                     }
+
+                    if not (legacy_single_term or rare_exact_anchor):
+                        return set()
                     return {
                         int(candidate["version_id"])
                         for candidate in fallback_rows
@@ -941,6 +1033,14 @@ class SFRAIndex:
                         and left_heading != "[]"
                         and left_heading == right_heading
                     )
+
+                identity_versions = unique_identity_anchor_versions()
+                if identity_versions:
+                    # An exact, unique full-name anchor is more selective than
+                    # unrelated query-token groups. Do not mix those groups into
+                    # a candidate set that the accepted name anchor has narrowed.
+                    identity_anchor_selected[0] = True
+                    return identity_versions
 
                 allowed: set[int] = set()
                 for candidate in fallback_rows:
@@ -1004,7 +1104,7 @@ class SFRAIndex:
             exact_q = build_fts_query(query)
             morph_q = build_morph_fts_query(query, self.morphology)
             with_or_fallback(exact_q, "fts_exact_tokens", 4, "exact")
-            if morph_q and morph_q != exact_q:
+            if morph_q and morph_q != exact_q and not identity_anchor_selected[0]:
                 with_or_fallback(morph_q, "fts_morphology", 5, "morphology")
 
             # Numeric lookup uses exact canonical equality, not FTS token or substring matching.
