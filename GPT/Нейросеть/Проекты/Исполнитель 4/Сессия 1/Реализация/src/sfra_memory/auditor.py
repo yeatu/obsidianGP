@@ -268,7 +268,12 @@ class MemoryAuditor:
 
     def audit(self, commit_sha: str | None = None) -> dict[str, Any]:
         """Audit one immutable memory commit and return a deterministic summary."""
-        head = commit_sha or self.port.branch_head(MEMORY_BRANCH)
+        if commit_sha is None:
+            head = self.port.branch_head(MEMORY_BRANCH)
+        else:
+            if not isinstance(commit_sha, str) or not _GIT_SHA_RE.fullmatch(commit_sha):
+                raise MemoryAuditError("memory commit SHA is invalid")
+            head = commit_sha
         if not isinstance(head, str) or not _GIT_SHA_RE.fullmatch(head):
             raise MemoryAuditError("memory commit SHA is invalid")
 

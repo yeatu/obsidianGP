@@ -5,7 +5,7 @@ import json
 import pytest
 
 from sfra_memory.canonical import canonical_json_bytes, content_digest
-from sfra_memory.github_gitdata import GitTreeRequestBudget
+from sfra_memory.github_gitdata import GitHubGetRequestBudget, GitTreeRequestBudget
 from sfra_memory.facet_assignment_lineage import (
     FACET_ASSIGNMENT_LINEAGE_HEAD_PATH,
     FACET_ASSIGNMENT_LINEAGE_HEAD_FORMAT,
@@ -451,11 +451,13 @@ def test_sidecar_head_is_bound_to_exact_event_ledger_root_and_count() -> None:
         )
 
 
-def test_network_backed_reference_reads_use_the_invocation_tree_budget() -> None:
+def test_network_backed_reference_reads_use_the_invocation_api_and_tree_budgets() -> None:
     class BudgetedMemoryPort(MemoryPort):
         def __init__(self) -> None:
             super().__init__()
-            self.budgeted_reads: list[tuple[str, GitTreeRequestBudget]] = []
+            self.budgeted_reads: list[
+                tuple[str, GitTreeRequestBudget, GitHubGetRequestBudget]
+            ] = []
 
         def read_file_streaming_with_budget(
             self,
@@ -463,9 +465,11 @@ def test_network_backed_reference_reads_use_the_invocation_tree_budget() -> None
             path: str,
             *,
             tree_get_budget: GitTreeRequestBudget,
+            request_budget: GitHubGetRequestBudget,
         ) -> bytes | None:
-            self.budgeted_reads.append((path, tree_get_budget))
+            self.budgeted_reads.append((path, tree_get_budget, request_budget))
             tree_get_budget.consume()
+            request_budget.consume()
             return self.read_file(commit_sha, path)
 
     port = BudgetedMemoryPort()
@@ -479,13 +483,22 @@ def test_network_backed_reference_reads_use_the_invocation_tree_budget() -> None
         assignment_id=assignment_id,
     )
     root_bytes, _root_sha = persist(index, port)
-    budget = GitTreeRequestBudget(32, purpose="synthetic assignment lineage audit")
+    api_budget = GitHubGetRequestBudget(
+        64,
+        purpose="synthetic assignment lineage invocation GETs",
+    )
+    tree_budget = GitTreeRequestBudget(
+        32,
+        purpose="synthetic assignment lineage Tree GETs",
+        parent=api_budget,
+    )
 
     reopened = FacetAssignmentLineageIndex.from_root_descriptor(
         port,
         COMMIT,
         root_bytes,
-        tree_get_budget=budget,
+        tree_get_budget=tree_budget,
+        request_budget=api_budget,
         network_backed=True,
     )
     reference = reopened.get_assignment_reference(assignment_id)
@@ -495,10 +508,12 @@ def test_network_backed_reference_reads_use_the_invocation_tree_budget() -> None
     reference_path = facet_assignment_lineage_reference_path(
         content_digest(reference.to_bytes())
     )
-    assert any(path == reference_path for path, _tree_budget in port.budgeted_reads)
+    assert any(path == reference_path for path, _tree_budget, _api_budget in port.budgeted_reads)
     assert port.budgeted_reads
-    assert all(tree_budget is budget for _path, tree_budget in port.budgeted_reads)
-    assert budget.used == len(port.budgeted_reads)
+    assert all(tree is tree_budget for _path, tree, _api in port.budgeted_reads)
+    assert all(api is api_budget for _path, _tree, api in port.budgeted_reads)
+    assert api_budget.used == 2 * len(port.budgeted_reads)
+    assert tree_budget.used == len(port.budgeted_reads)
 
 
 @pytest.mark.parametrize("marker", ("network_backed", "is_network_backed"))

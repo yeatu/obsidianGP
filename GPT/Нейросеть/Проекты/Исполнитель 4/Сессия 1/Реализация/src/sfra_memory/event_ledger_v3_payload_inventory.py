@@ -67,13 +67,13 @@ def _iter_inventory_entries(
     prefix: str,
     *,
     tree_get_budget: GitTreeRequestBudget,
+    request_budget: Any | None = None,
 ):
     """Enumerate blob identities only through the budget-aware exact-commit API."""
-    for entry in port.iter_file_entries(
-        commit_sha,
-        prefix,
-        tree_get_budget=tree_get_budget,
-    ):
+    entry_kwargs = {"tree_get_budget": tree_get_budget}
+    if request_budget is not None:
+        entry_kwargs["request_budget"] = request_budget
+    for entry in port.iter_file_entries(commit_sha, prefix, **entry_kwargs):
         entry_commit = getattr(entry, "commit_sha", None)
         path = getattr(entry, "path", None)
         size = getattr(entry, "size", None)
@@ -95,11 +95,15 @@ def _read_inventory_blob(
     *,
     maximum_bytes: int,
     label: str,
+    request_budget: Any | None = None,
 ) -> bytes:
     """Hydrate only a previously classified exact GitBlobEntry."""
     if declared_size is not None and declared_size > maximum_bytes:
         raise EventLedgerV3PayloadInventoryError(f"{label} blob entry exceeds its byte limit")
-    raw = port.read_blob_entry(entry)
+    if request_budget is None:
+        raw = port.read_blob_entry(entry)
+    else:
+        raw = port.read_blob_entry(entry, request_budget=request_budget)
     if (
         not isinstance(raw, bytes)
         or not raw
@@ -217,6 +221,7 @@ def audit_event_ledger_v3_payload_locations(
     tree_get_budget: GitTreeRequestBudget | None = None,
     namespace_tree_get_budgets: Mapping[str, GitTreeRequestBudget] | None = None,
     descriptor_tree_get_budget: GitTreeRequestBudget | None = None,
+    request_budget: Any | None = None,
     phase_position: int = 0,
     max_phase_items_per_invocation: int | None = None,
     ensure_next_batch_capacity: Callable[[int], None] | None = None,
@@ -352,7 +357,10 @@ def audit_event_ledger_v3_payload_locations(
             "bounded v3 payload inventory requires read_file_streaming_with_budget()"
         )
     try:
-        payload_index.bind_tree_get_budget(tree_get_budget)
+        payload_index.bind_tree_get_budget(
+            tree_get_budget,
+            request_budget=request_budget,
+        )
     except Exception as exc:
         raise EventLedgerV3PayloadInventoryError(
             f"v3 B+ payload-map reads cannot use the shared Tree GET budget: {exc}"
@@ -405,6 +413,7 @@ def audit_event_ledger_v3_payload_locations(
             declared_size,
             maximum_bytes=maximum_bytes,
             label=label,
+            request_budget=request_budget,
         )
 
     try:
@@ -468,6 +477,7 @@ def audit_event_ledger_v3_payload_locations(
                     commit_sha,
                     descriptor_prefix,
                     tree_get_budget=descriptor_tree_get_budget,
+                    request_budget=request_budget,
                 ):
                     descriptor_sha, shard_index = _parse_location_object_path(path)
                     if (
@@ -551,6 +561,7 @@ def audit_event_ledger_v3_payload_locations(
                         commit_sha,
                         chunk_prefix,
                         tree_get_budget=namespace_tree_get_budgets[namespace],
+                        request_budget=request_budget,
                     ):
                         try:
                             chunk_sha, path_scheme, shard_index = parse_payload_chunk_inventory_path(

@@ -112,6 +112,42 @@ def test_event_ledger_empty_and_single_event_root_contract() -> None:
     assert json.loads(one_descriptor)["event_count"] == 1
 
 
+def test_event_membership_after_ordered_page_skips_duplicate_ordered_lookup(monkeypatch) -> None:
+    event_id = synthetic_id(1)
+    event_sha256 = event_sha(1)
+    pair, _descriptor = build_event_ledger_indexes([(event_id, event_sha256)])
+    page = pair.page(0, 1)
+    assert page == [(1, event_sha256)]
+    sequence, digest = page[0]
+
+    def unexpected_ordered_lookup(_key: int) -> str:
+        pytest.fail("ordered membership was already established by the page traversal")
+
+    id_lookup_keys: list[str] = []
+    digest_lookup_keys: list[str] = []
+    original_id_get = pair.event_ids.get
+    original_digest_get = pair.event_digests.get
+
+    def track_id_lookup(key: str):
+        id_lookup_keys.append(key)
+        return original_id_get(key)
+
+    def track_digest_lookup(key: str):
+        digest_lookup_keys.append(key)
+        return original_digest_get(key)
+
+    monkeypatch.setattr(pair.ordered, "get", unexpected_ordered_lookup)
+    monkeypatch.setattr(pair.event_ids, "get", track_id_lookup)
+    monkeypatch.setattr(pair.event_digests, "get", track_digest_lookup)
+    assert pair._verify_event_from_ordered_page(event_id, digest, sequence) is None
+    assert id_lookup_keys == [event_id_key(event_id)]
+    assert digest_lookup_keys == [digest]
+
+    with pytest.raises(EventLedgerIndexError, match="event-ID index"):
+        pair._verify_event_from_ordered_page("not-in-the-index", digest, sequence)
+    assert id_lookup_keys == [event_id_key(event_id), event_id_key("not-in-the-index")]
+
+
 def test_event_id_is_domain_separated_and_stable() -> None:
     event_id = "request-42"
     key = event_id_key(event_id)
@@ -3900,13 +3936,19 @@ def test_streaming_audit_uses_exact_commit_blob_entries_for_chunk_inventory() ->
             self.exact_read_tree_budgets = []
             self.exact_read_calls = []
 
-        def read_file_streaming_with_budget(self, commit_sha, path, *, tree_get_budget):
+        def read_file_streaming_with_budget(
+            self, commit_sha, path, *, tree_get_budget, request_budget=None
+        ):
             self.exact_read_tree_budgets.append(tree_get_budget)
             self.exact_read_calls.append((commit_sha, path, tree_get_budget))
             tree_get_budget.consume()
+            if request_budget is not None:
+                request_budget.consume()
             return self.read_file(commit_sha, path)
 
-        def iter_file_entries(self, commit_sha, prefix, *, tree_get_budget=None):
+        def iter_file_entries(
+            self, commit_sha, prefix, *, tree_get_budget=None, request_budget=None
+        ):
             self.blob_entry_scans.append((commit_sha, prefix))
             self.blob_entry_tree_budgets.append((prefix, tree_get_budget))
             if prefix.startswith(("memory/v1/interactions/chunks/", "memory/v1/artifacts/chunks/")):
@@ -3928,7 +3970,9 @@ def test_streaming_audit_uses_exact_commit_blob_entries_for_chunk_inventory() ->
                         blob_sha="a" * 40,
                     )
 
-        def read_blob_entry(self, entry):
+        def read_blob_entry(self, entry, *, request_budget=None):
+            if request_budget is not None:
+                request_budget.consume()
             if entry.commit_sha not in self.snapshots:
                 raise ValueError("blob entry commit is not available")
             content = self.snapshots[entry.commit_sha].get(entry.path)
@@ -4081,12 +4125,18 @@ def test_v2_payload_replay_and_physical_walk_share_one_namespace_tree_budget(
             self.blocked_prefix = None
             self.blob_reads = []
 
-        def read_file_streaming_with_budget(self, commit_sha, path, *, tree_get_budget):
+        def read_file_streaming_with_budget(
+            self, commit_sha, path, *, tree_get_budget, request_budget=None
+        ):
             self.exact_budget_reads.append((commit_sha, path, tree_get_budget))
             tree_get_budget.consume()
+            if request_budget is not None:
+                request_budget.consume()
             return self.read_file(commit_sha, path)
 
-        def iter_file_entries(self, commit_sha, prefix, *, tree_get_budget):
+        def iter_file_entries(
+            self, commit_sha, prefix, *, tree_get_budget, request_budget=None
+        ):
             self.walk_parent_budgets.append((prefix, tree_get_budget))
             if prefix.startswith((
                 "memory/v1/interactions/chunks/",
@@ -4115,7 +4165,9 @@ def test_v2_payload_replay_and_physical_walk_share_one_namespace_tree_budget(
                         blob_sha="a" * 40,
                     )
 
-        def read_blob_entry(self, entry):
+        def read_blob_entry(self, entry, *, request_budget=None):
+            if request_budget is not None:
+                request_budget.consume()
             raw = self.snapshots[entry.commit_sha].get(entry.path)
             if raw is None or len(raw) != entry.size:
                 raise ValueError("immutable blob entry is missing or changed")
@@ -5141,10 +5193,13 @@ def test_network_terminal_path_inventories_share_invocation_tree_budget() -> Non
         path: str,
         *,
         tree_get_budget: GitTreeRequestBudget,
+        request_budget=None,
     ) -> bytes | None:
         assert commit_sha == exact_commit
         read_budgets.append(tree_get_budget)
         tree_get_budget.consume()
+        if request_budget is not None:
+            request_budget.consume()
         return original_read_file(commit_sha, path)
 
     def iter_file_entries(
@@ -5152,6 +5207,7 @@ def test_network_terminal_path_inventories_share_invocation_tree_budget() -> Non
         prefix: str,
         *,
         tree_get_budget: GitTreeRequestBudget,
+        request_budget=None,
     ):
         assert commit_sha == exact_commit
         walk_budgets.append((prefix, tree_get_budget))
@@ -5166,8 +5222,10 @@ def test_network_terminal_path_inventories_share_invocation_tree_budget() -> Non
                     size=len(snapshot[entry_path]),
                 )
 
-    def read_blob_entry(entry):
+    def read_blob_entry(entry, *, request_budget=None):
         assert entry.commit_sha == exact_commit
+        if request_budget is not None:
+            request_budget.consume()
         raw = snapshot.get(entry.path)
         assert raw is not None and len(raw) == entry.size
         return raw
@@ -6499,11 +6557,14 @@ def test_network_event_ledger_exact_reads_and_all_index_roots_share_invocation_t
         path: str,
         *,
         tree_get_budget: GitTreeRequestBudget,
+        request_budget=None,
     ) -> bytes | None:
         assert commit_sha == exact_commit
         read_budgets.append(tree_get_budget)
         exact_read_paths.append(path)
         tree_get_budget.consume()
+        if request_budget is not None:
+            request_budget.consume()
         return original_read_file(commit_sha, path)
 
     def unbudgeted_read(commit_sha: str, path: str) -> bytes | None:
@@ -6517,6 +6578,7 @@ def test_network_event_ledger_exact_reads_and_all_index_roots_share_invocation_t
         prefix: str,
         *,
         tree_get_budget: GitTreeRequestBudget,
+        request_budget=None,
     ):
         assert commit_sha == exact_commit
         walk_budgets.append((prefix, tree_get_budget))
@@ -6530,8 +6592,10 @@ def test_network_event_ledger_exact_reads_and_all_index_roots_share_invocation_t
                     blob_sha="a" * 40,
                 )
 
-    def read_blob_entry(entry) -> bytes:
+    def read_blob_entry(entry, *, request_budget=None) -> bytes:
         assert entry.commit_sha == exact_commit
+        if request_budget is not None:
+            request_budget.consume()
         blob_entry_reads.append(entry.path)
         raw = snapshot.get(entry.path)
         assert raw is not None
@@ -6953,3 +7017,131 @@ def test_v2_store_chunked_transcript_auditor_inventory_and_reader_share_exact_co
         commit_sha=exact_commit,
     )
     assert restored_entries == expected_entries
+
+
+@pytest.mark.parametrize(
+    ("event_count", "expected_pages"),
+    [
+        pytest.param(4_097, 65, id="cross-4096-root-boundary"),
+        pytest.param(65_537, 1_025, id="cross-65536-events-2048-leaf-boundary"),
+    ],
+)
+def test_public_streaming_auditor_replays_large_event_ledgers_across_bounded_pages(
+    event_count: int,
+    expected_pages: int,
+) -> None:
+    """Replay 4,097/65,537 events through 65/1,025 public-Auditor pages."""
+    page_size = 64
+    port, _empty_root = make_empty_atomic_ledger_port()
+    # This is a local in-memory adapter, not a GitHub network client. Its
+    # budgeted helper deliberately charges every exact blob read as a Tree GET;
+    # disable that network-only accounting for this many-event replay fixture.
+    port.read_file_streaming_with_budget = None
+
+    event_entries: list[tuple[str, str]] = []
+    updates: dict[str, bytes] = {}
+    previous_event_sha: str | None = None
+    previous_tail_sha: str | None = None
+
+    for number in range(1, event_count + 1):
+        payload_bytes = event_payload(number)
+        payload_sha = content_digest(payload_bytes)
+        event_bytes = event_record(
+            synthetic_id(number),
+            number,
+            payload_sha,
+            previous_event_sha,
+        )
+        event_sha = content_digest(event_bytes)
+        event_entries.append((synthetic_id(number), event_sha))
+        updates[event_record_path(event_sha)] = event_bytes
+        updates[event_payload_object_path(payload_sha)] = payload_bytes
+        previous_tail_sha = previous_event_sha
+        previous_event_sha = event_sha
+
+    pair, _draft_root = build_event_ledger_indexes(
+        event_entries,
+        leaf_capacity=32,
+        fanout=32,
+    )
+    root_bytes = pair.root_descriptor()
+    root_sha = content_digest(root_bytes)
+    root_path = event_ledger_root_path(root_sha)
+    updates.update(persist_all_nodes(pair))
+    updates[root_path] = root_bytes
+    updates[EVENT_LEDGER_HEAD_PATH] = canonical_json_bytes({
+        "event_count": event_count,
+        "event_id_key": event_id_key(synthetic_id(event_count)),
+        "event_sha256": previous_event_sha,
+        "format": "sfra.memory.event-ledger-head.v2",
+        "previous_event_sha256": previous_tail_sha,
+        "root_path": root_path,
+        "root_sha256": root_sha,
+        "schema_version": 2,
+        "sequence": event_count,
+    })
+
+    first_event_path = event_record_path(event_entries[0][1])
+    last_event_path = event_record_path(event_entries[-1][1])
+    exact_commit = port.commit_files(
+        updates,
+        expected_head=port.head,
+        message=f"synthetic {event_count:,}-event EventLedger fixture",
+        branch=MEMORY_BRANCH,
+    )
+
+    # Keep the immutable snapshot as the only full fixture representation.
+    # The fake's commit log stores a second copy of the update map, and the
+    # builder's temporary lists/trees are not part of the Auditor workload.
+    port.commits.clear()
+    del event_entries, updates, pair, _draft_root
+
+    read_summary = {
+        "count": 0,
+        "all_exact_commit": True,
+        "first_event": False,
+        "last_event": False,
+    }
+
+    def observe_exact_read(pinned_commit: str, read_path: str) -> bytes | None:
+        read_summary["count"] += 1
+        read_summary["all_exact_commit"] = (
+            read_summary["all_exact_commit"] and pinned_commit == exact_commit
+        )
+        read_summary["first_event"] = (
+            read_summary["first_event"] or read_path == first_event_path
+        )
+        read_summary["last_event"] = (
+            read_summary["last_event"] or read_path == last_event_path
+        )
+        return port.snapshots.get(pinned_commit, {}).get(read_path)
+
+    # Record only the properties under test instead of retaining one Python
+    # tuple per exact read across the complete 65k-event replay.
+    port.read_file = observe_exact_read
+    port.path_scan_calls.clear()
+
+    report = audit_event_ledger_stream(
+        port,
+        exact_commit,
+        page_size=page_size,
+        scan_orphan_event_records=True,
+    )
+
+    assert expected_pages == (event_count + page_size - 1) // page_size
+    assert report.complete is True
+    assert report.commit_sha == exact_commit
+    assert report.event_count == event_count
+    assert report.verified_event_count == event_count
+    assert report.page_count == expected_pages
+    assert report.last_event_sha256 == previous_event_sha
+    assert report.event_record_file_count == event_count
+    assert report.orphan_event_record_count == 0
+
+    # The complete event and physical EventRecord census stays pinned to one
+    # immutable snapshot; no partial page or unrelated commit can contribute.
+    assert port.path_scan_calls == [(exact_commit, EVENT_RECORD_PATH_PREFIX)]
+    assert read_summary["count"] > 0
+    assert read_summary["all_exact_commit"] is True
+    assert read_summary["first_event"] is True
+    assert read_summary["last_event"] is True
