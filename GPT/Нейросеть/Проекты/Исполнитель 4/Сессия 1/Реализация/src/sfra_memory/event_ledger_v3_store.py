@@ -1180,6 +1180,7 @@ def _preflight_taxonomy_snapshot_capacity(
 
     snapshot_count = 0
     initial_snapshot_seen = False
+    inventory_mismatch = False
     observed_version_status: set[tuple[int, str]] = set()
     while True:
         try:
@@ -1190,42 +1191,43 @@ def _preflight_taxonomy_snapshot_capacity(
             raise MemoryStoreError(
                 "candidate taxonomy snapshot inventory failed during exact-commit enumeration"
             ) from None
-        if not isinstance(path, str) or not path.startswith(prefix):
-            raise MemoryStoreError(
-                "candidate taxonomy inventory returned a path outside its exact prefix"
-            )
         snapshot_count += 1
-        if snapshot_count >= MAX_TAXONOMY_SNAPSHOTS:
-            raise MemoryStoreError(
-                "candidate taxonomy history has reached the 1,000 snapshot Auditor limit"
-            )
-        if path == TAXONOMY_INITIAL_PATH:
+        if not isinstance(path, str) or not path.startswith(prefix):
+            inventory_mismatch = True
+        elif path == TAXONOMY_INITIAL_PATH:
             initial_snapshot_seen = True
         else:
             match = _TAXONOMY_SNAPSHOT_INVENTORY_RE.fullmatch(path)
             if match is None or match.group(1) != taxonomy_id:
-                raise MemoryStoreError(
-                    "candidate taxonomy snapshot inventory does not match the exact Auditor timeline"
-                )
-            version = int(match.group(2))
-            status = match.group(3)
-            key = (version, status)
-            if (
-                version < 2
-                or version > current_version
-                or key in observed_version_status
-            ):
-                raise MemoryStoreError(
-                    "candidate taxonomy snapshot inventory does not match the exact Auditor timeline"
-                )
-            observed_version_status.add(key)
+                inventory_mismatch = True
+            else:
+                version = int(match.group(2))
+                status = match.group(3)
+                key = (version, status)
+                if (
+                    version < 2
+                    or version > current_version
+                    or key in observed_version_status
+                ):
+                    inventory_mismatch = True
+                else:
+                    observed_version_status.add(key)
+        # Continue only up to the configured ceiling. This check is deliberately
+        # independent of path-shape validity, so a malformed final entry cannot
+        # mask the hard capacity failure when the inventory already contains
+        # 1,000 files.
+        if snapshot_count >= MAX_TAXONOMY_SNAPSHOTS:
+            raise MemoryStoreError(
+                "candidate taxonomy history has reached the 1,000 snapshot Auditor limit"
+            )
 
     if not initial_snapshot_seen:
         raise MemoryStoreError(
             "candidate taxonomy history is missing its canonical initial core-v1 snapshot"
         )
     if (
-        snapshot_count != current_snapshot_count
+        inventory_mismatch
+        or snapshot_count != current_snapshot_count
         or observed_version_status != expected_version_status
     ):
         raise MemoryStoreError(
