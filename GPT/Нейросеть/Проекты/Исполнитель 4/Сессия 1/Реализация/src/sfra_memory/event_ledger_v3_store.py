@@ -1199,6 +1199,24 @@ def _preflight_taxonomy_snapshot_event_references(
                     "candidate taxonomy EventRecord is missing or corrupt at its exact digest path"
                 )
             event = _validated_event_record(event_bytes)
+            try:
+                writer.verify_event(
+                    event["event_id"],
+                    event_sha,
+                    expected_sequence,
+                )
+            except EventLedgerV3WriterError:
+                raise MemoryStoreError(
+                    "candidate taxonomy EventRecord does not match all ordered, ID and digest roots"
+                ) from None
+            finally:
+                for tree in (
+                    writer._pair.ordered,
+                    writer._pair.event_ids,
+                    writer._pair.event_digests,
+                ):
+                    tree.nodes.clear()
+                    tree.refs.clear()
             if (
                 event.get("sequence") != expected_sequence
                 or event.get("previous_event_sha256") != previous_event_sha
