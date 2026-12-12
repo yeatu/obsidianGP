@@ -1111,11 +1111,11 @@ def test_v3_store_high_level_interaction_and_artifact_helpers_round_trip_atomica
         1,
         480 * 1024 - 1024,
         480 * 1024 - 1023,
-        2 * (480 * 1024 - 1024) - 2,
         2 * (480 * 1024 - 1024) - 1,
         2 * (480 * 1024 - 1024),
-        3 * (480 * 1024 - 1024) - 6,
-        3 * (480 * 1024 - 1024) - 5,
+        2 * (480 * 1024 - 1024) + 1,
+        3 * (480 * 1024 - 1024) - 3,
+        3 * (480 * 1024 - 1024) - 2,
         3 * (480 * 1024 - 1024),
         20 * 1024 * 1024,
     ],
@@ -1130,10 +1130,10 @@ def test_v3_high_level_chunk_partition_is_unique_minimal_and_blob_bounded(total_
     assert all(1 <= length <= target for length in lengths)
     assert len(set(lengths)) == part_count
     assert sum(lengths) == total_bytes
-    assert total_bytes <= part_count * target - part_count * (part_count - 1)
+    assert total_bytes <= part_count * target - part_count * (part_count - 1) // 2
     if part_count > 1:
+        previous_parts = part_count - 1
         previous_capacity = (
-            (part_count - 1) * target
-            - (part_count - 1) * (part_count - 2)
+            previous_parts * target - previous_parts * (previous_parts - 1) // 2
         )
         assert total_bytes > previous_capacity

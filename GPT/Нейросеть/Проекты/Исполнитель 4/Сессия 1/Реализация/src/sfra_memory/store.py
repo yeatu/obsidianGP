@@ -112,13 +112,17 @@ def _candidate_v3_chunk_lengths(total_bytes: int) -> tuple[int, ...]:
         raise MemoryStoreError("candidate v3 payload size is outside the configured total limit")
     target = _ARTIFACT_CHUNK_BYTES - 1024
     part_count = 1
-    while total_bytes > part_count * target - part_count * (part_count - 1):
+    while total_bytes > (
+        part_count * target - (part_count * (part_count - 1) // 2)
+    ):
         part_count += 1
 
-    offset_sum = part_count * (part_count - 1)
+    # The largest total that fits in N distinct, blob-bounded parts is the
+    # sum of the N largest allowed lengths: target + (target - 1) + ... .
+    offset_sum = part_count * (part_count - 1) // 2
     base, remainder = divmod(total_bytes - offset_sum, part_count)
     lengths = [
-        base + (2 * index) + (1 if index >= part_count - remainder else 0)
+        base + index + (1 if index >= part_count - remainder else 0)
         for index in range(part_count)
     ]
     if (
