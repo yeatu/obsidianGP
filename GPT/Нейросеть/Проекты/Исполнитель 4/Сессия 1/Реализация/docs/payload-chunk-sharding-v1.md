@@ -280,3 +280,16 @@ All V3/Reader candidates remain Draft/open and unmerged. No production write, li
 - **#957 combined 65,537-event replay + B+ lookup allocation regression:** exact HEAD `06ac6037755e5a28f8327d2b745dae2a3fa8712b`, base #953 `b645f7f1eb73f6fa7870a85df516f2fa78a067c5`. Producer **2 passed** (#49005803873); corrected exact-head Foundation **IN PROGRESS** (#49005803876). The first attempt failed only at setup because the parameterized test lacked its decorator (905 passed, one setup error); current head includes the decorator. Do not claim a green Foundation until run #49005803876 completes.
 
 All PRs remain Draft/open, unmerged and owner-gated. No production writes, source/Vault reads, migration, taxonomy approval/activation, W1, permission/deployment changes or Gateway work are included.
+
+
+## Exact-head performance and Store checkpoint — 12 December 2026
+
+- **#953 B+ point lookup allocation reduction:** HEAD `b645f7f1eb73f6fa7870a85df516f2fa78a067c5`; Foundation **906 passed in 240.11s** (#49004925501), Producer **2 passed** (#49004925520). Primitive B+ child descriptors avoid sibling `NodeRef` allocations and copied leaf-key arrays. Allocation reduction only; no wall-clock speedup claim.
+- **#938 canonical 65,537-event public Auditor replay:** HEAD `12e339182376e2d1b0f565bde7e15aa10177b64c`, based on #953. It tests 4,097 events/65 pages and 65,537 events/1,025 pages at page size 64, all four roots pinned to 32/32 leaf/fanout geometry. Producer **2 passed** (#49005848063); Foundation **in progress** (#49005848196). Earlier #947-based HEAD `ddb8942…` passed 904 tests in 540.97s, but that result does not transfer to the optimized #953-based HEAD.
+- **#957 duplicate test child:** HEAD `06ac6037755e5a28f8327d2b745dae2a3fa8712b`, based on #953. Producer **2 passed** (#49005803873); Foundation **in progress** (#49005803876). Its one-file diff duplicates #938's public Auditor fixture except the test parameter ID wording. #938 remains the canonical candidate; do not count #957 as independent coverage.
+- **#952 preferred taxonomy replay/capacity guard:** HEAD `c31d1970d1ac17ed1ed290e33354955b590a77e2`, based on #929. Foundation **934 passed in 84.34s** (#49006117683); Producer **2 passed in 1.07s** (#49006117680). Explicit `reserve_next_snapshot` separates write from replay; review parents remain read-only and the exact 1,000 terminal-review boundary is tested.
+- **#956/#958 alternatives:** both pass **934 Foundation + 2 Producer** on their own exact HEADs, but #952 is preferred because reservation semantics are explicit at the API boundary.
+- **#919/#954 V3 composite and typed replay:** #919 HEAD `084a2308dc3141d99e40940539960ad8038d4c23` passed **914 + 2** (#49004014901/#49004014836); #954 HEAD `8fb1ee59d54fbebe2ef3f499a11ea71659126a3b` passed **918 + 2** (#49005382066/#49005382008). Entity/Relation typed-target replay revalidates the exact current Registry and fails without a new commit on corrupt or missing targets.
+- **Docs PR #884 current head:** `a74ee949fbe9ffd65ee23daae3e11dae0558e574`; Producer Integration **2 passed** (#49006198431); Foundation **in progress** (#49006198428).
+
+All implementation PRs remain Draft/open and unmerged. No production payloads, live source/Vault reads, migration, taxonomy activation, W1, deployment/permission changes or Gateway work.
