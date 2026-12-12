@@ -3440,31 +3440,80 @@ def test_v3_high_level_artifact_writer_fast_forward_retry_preserves_payload_maps
     }
 
 
+
 @pytest.mark.parametrize(
-    "event_override,expected_error,expected_assignment",
+    ("event_override", "indexed_event_id", "expected_error", "expected_assignment"),
     [
-        pytest.param({"metadata": []}, "strict v1 event envelope", False, id="metadata-not-object"),
-        pytest.param({"sequence": 2}, "ordered index position", False, id="event-sequence-mismatch"),
+        pytest.param({}, None, None, False, id="ordinary-event"),
         pytest.param(
-            {"event_type": "facet_assignment_proposed", "metadata": {"record_kind": "interaction_record"}},
+            {"metadata": []},
+            None,
+            "strict v1 event envelope",
+            False,
+            id="metadata-not-object",
+        ),
+        pytest.param(
+            {"sequence": 2},
+            None,
+            "ordered index position",
+            False,
+            id="event-sequence-mismatch",
+        ),
+        pytest.param(
+            {"previous_event_sha256": "b" * 64},
+            None,
+            "previous-event hash chain",
+            False,
+            id="broken-previous-event-link",
+        ),
+        pytest.param(
+            {},
+            "different-indexed-event-id",
+            "event-ID index",
+            False,
+            id="event-id-root-mismatch",
+        ),
+        pytest.param(
+            {
+                "event_type": "facet_assignment_proposed",
+                "metadata": {"record_kind": "interaction_record"},
+            },
+            None,
             None,
             True,
             id="assignment-event-type-with-mismatched-metadata",
         ),
         pytest.param(
-            {"event_type": "interaction_record_added", "metadata": {"record_kind": "facet_assignment"}},
+            {
+                "event_type": "interaction_record_added",
+                "metadata": {"record_kind": "facet_assignment"},
+            },
+            None,
             None,
             True,
             id="assignment-record-kind-with-mismatched-event-type",
         ),
+        pytest.param(
+            {
+                "event_type": "interaction_record_added",
+                "metadata": {"record_kind": "interaction_record"},
+                "target": {"target_id": "legacy-assignment", "target_type": "facet_assignment"},
+            },
+            None,
+            None,
+            True,
+            id="assignment-target-type-with-mismatched-event-markers",
+        ),
     ],
 )
-def test_v3_lineage_bootstrap_validates_historical_event_envelopes_and_assignment_markers(
+def test_v3_lineage_bootstrap_validates_historical_event_envelopes_indexes_and_chain(
     event_override: dict[str, object],
+    indexed_event_id: str | None,
     expected_error: str | None,
     expected_assignment: bool,
 ) -> None:
     from test_store import BRANCH
+    from sfra_memory.event_ledger import EventLedgerIndexError, build_event_ledger_indexes
 
     port = _candidate_port()
     event = {
@@ -3492,36 +3541,27 @@ def test_v3_lineage_bootstrap_validates_historical_event_envelopes_and_assignmen
         branch=BRANCH,
     )
 
-    class _CacheTree:
-        def __init__(self) -> None:
-            self.nodes = {}
-            self.refs = {}
-
-    class _OneEventPair:
-        event_count = 1
-
-        def __init__(self) -> None:
-            self.ordered = _CacheTree()
-            self.event_ids = _CacheTree()
-            self.event_digests = _CacheTree()
-            self.payload_chunks = _CacheTree()
-
-        def page(self, start: int, limit: int):
-            assert start == 0
-            assert limit == 128
-            return [(1, event_digest)]
+    # Build structurally valid ordered/digest roots. The mismatch case stores a
+    # different ID in the ID root while retaining the EventRecord on an
+    # immutable descendant, so verify_event() must reject the missing mapping.
+    indexed_id = indexed_event_id or event["event_id"]
+    event_pair, _root = build_event_ledger_indexes(
+        [(indexed_id, event_digest)],
+        leaf_capacity=8,
+        fanout=4,
+    )
 
     store = MemoryStore(port)
     if expected_error is not None:
         with pytest.raises(MemoryStoreError, match=expected_error):
             store._candidate_event_history_has_facet_assignments(
                 legacy_head,
-                _OneEventPair(),
+                event_pair,
             )
     else:
         assert store._candidate_event_history_has_facet_assignments(
             legacy_head,
-            _OneEventPair(),
+            event_pair,
         ) is expected_assignment
 
     # The read-only bootstrap preflight must not write or reinterpret the
@@ -3530,3 +3570,38 @@ def test_v3_lineage_bootstrap_validates_historical_event_envelopes_and_assignmen
     assert port.commits == 1
     assert len(port.snapshots) == 2
     assert port.read_file(legacy_head, event_path) == event_bytes
+
+
+def test_v3_lineage_bootstrap_rejects_histories_over_work_limit_before_event_reads(
+    monkeypatch,
+) -> None:
+    from test_store import BRANCH
+    from sfra_memory.audit_contract import MAX_AUDIT_ITEMS_PER_INVOCATION
+
+    port = _candidate_port()
+    store = MemoryStore(port)
+    reads: list[tuple[str, str]] = []
+
+    def unexpected_event_read(commit_sha: str, path: str):
+        reads.append((commit_sha, path))
+        pytest.fail("over-limit lineage bootstrap must reject before any EventRecord read")
+
+    monkeypatch.setattr(store, "_read_exact_candidate_file", unexpected_event_read)
+
+    class _OverLimitPair:
+        event_count = MAX_AUDIT_ITEMS_PER_INVOCATION + 1
+
+        @staticmethod
+        def page(_start: int, _limit: int):
+            pytest.fail("over-limit lineage bootstrap must reject before page traversal")
+
+    with pytest.raises(
+        MemoryStoreError,
+        match="100,000-item EventRecord work limit",
+    ):
+        store._candidate_event_history_has_facet_assignments(port.head, _OverLimitPair())
+
+    assert reads == []
+    assert port.head == "0" * 40
+    assert port.commits == 0
+    assert len(port.snapshots) == 1
