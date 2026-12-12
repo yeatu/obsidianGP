@@ -17,7 +17,14 @@ from .dependencies import DependencyGroup, build_dependency_groups
 from .integrity import content_hash
 from .models import DependencyResolver, RetrievalCandidate, SearchBatch, SearchRequest, SnapshotIdentity, TokenCounterProtocol
 from .ranking import rank_key
-from .validation import ContractValidationError, parse_candidate, parse_search_batch, parse_search_request, validate_context_pack
+from .validation import (
+    ContractValidationError,
+    candidate_filter_reason,
+    parse_candidate,
+    parse_search_batch,
+    parse_search_request,
+    validate_context_pack,
+)
 
 
 class ContextBuilder:
@@ -45,8 +52,26 @@ class ContextBuilder:
                 "snapshot is required when a DependencyResolver is supplied"
             )
 
-        search_complete = normalized_batch.complete and not normalized_batch.truncated_by_limit
+        strict_source_filters = bool(
+            normalized_request.excluded_paths or normalized_request.literal_line_markers
+        )
+        search_complete = (
+            normalized_batch.complete
+            and not normalized_batch.truncated_by_limit
+            and not strict_source_filters
+        )
         diagnostics: list[dict[str, Any]] = []
+        if strict_source_filters:
+            diagnostics.append({
+                "code": "strict_source_filters_require_exhaustive_scan",
+                "severity": "warning",
+                "message": "Строгие фильтры применены, но E2 не подтвердил исчерпывающий просмотр исходного корпуса.",
+                "node_ids": [],
+                "details": {
+                    "excluded_path_filter": bool(normalized_request.excluded_paths),
+                    "literal_line_marker_filter": bool(normalized_request.literal_line_markers),
+                },
+            })
         rejected_count = 0
         retrieved_count = len(normalized_batch.candidates)
 
@@ -66,6 +91,19 @@ class ContextBuilder:
                         "included": False,
                         "deferred": False,
                     },
+                })
+                continue
+            filter_reason = candidate_filter_reason(
+                candidate.source_path, candidate.raw_text, normalized_request
+            )
+            if filter_reason is not None:
+                rejected_count += 1
+                diagnostics.append({
+                    "code": filter_reason,
+                    "severity": "warning",
+                    "message": "Кандидат исключён строгим ограничением исходного запроса.",
+                    "node_ids": [candidate.node_id],
+                    "details": {"included": False, "deferred": False},
                 })
                 continue
             verified.append(candidate)
@@ -100,6 +138,11 @@ class ContextBuilder:
             snapshot=snapshot,
             verify_resolved_hash=lambda item: content_hash(item.raw_text) == item.content_hash,
             diagnostics=diagnostics,
+            allow_resolved_candidate=lambda item: (
+                candidate_filter_reason(
+                    item.source_path, item.raw_text, normalized_request
+                ) is None
+            ),
         )
         rejected_count += resolver_rejected
         by_id = {candidate.node_id: candidate for candidate in candidates}
