@@ -1938,3 +1938,27 @@ def test_build_recent_context_rejects_non_boolean_transcript_flag_before_snapsho
         reader.build_recent_context(
             include_transcripts=invalid_flag,  # type: ignore[arg-type]
         )
+
+
+@pytest.mark.parametrize(
+    "invalid_states",
+    ["open", b"open", 1, {}, ["open", None], [""]],
+    ids=["string", "bytes", "integer", "mapping", "non-string-member", "empty-member"],
+)
+def test_build_recent_context_rejects_malformed_state_filter_before_snapshot(
+    invalid_states: object,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    reader = MemoryReader(_v2_port(count=1))
+
+    def unexpected_snapshot(*_args, **_kwargs):
+        pytest.fail("invalid states filter must be rejected before snapshot reads")
+
+    monkeypatch.setattr(reader, "_snapshot", unexpected_snapshot)
+    with pytest.raises(
+        ValueError,
+        match="states must be a sequence of non-empty strings or None",
+    ):
+        reader.build_recent_context(
+            states=invalid_states,  # type: ignore[arg-type]
+        )
