@@ -1507,3 +1507,115 @@ def test_candidate_v2_recent_context_selects_global_newest_across_sessions():
         "b-middle-session",
         "a-newest-session",
     ]
+
+def test_candidate_v3_chunked_interaction_restores_session_and_compact_context(monkeypatch) -> None:
+    from sfra_memory.store import MemoryStore
+    from sfra_memory.payload_chunk_manifest import (
+        PayloadChunkManifestPart,
+        build_payload_chunk_manifest_v2,
+    )
+    from sfra_memory.payload_chunks import SHA256_PREFIX_2_V1, payload_chunk_path
+    from test_store import make_v2_fake_port, sample_interaction
+
+    port = make_v2_fake_port()
+    port.candidate_v3_write_enabled = True
+
+    # Keep one large non-decision entry ahead of a small decision. The UTF-8
+    # code point is deliberately split between immutable V3 payload chunks.
+    large_content = ("x" * 300_000) + "💡" + ("y" * 300_000)
+    record = sample_interaction(content=large_content)
+    record["session_id"] = "v3-reader-context-session"
+    record["entries"].append({
+        "entry_id": "decision-v3-1",
+        "entry_type": "decision",
+        "created_at": record["created_at"],
+        "speaker_id": "owner",
+        "content": "Keep the V3 decision in compact context.",
+        "content_format": "plain_text",
+    })
+    expected_entries = [dict(item) for item in record["entries"]]
+    transcript_bytes = canonical_json_bytes(expected_entries)
+    emoji_offset = transcript_bytes.index("💡".encode("utf-8"))
+    split_at = emoji_offset + 2
+    chunks = (
+        transcript_bytes[:split_at],
+        transcript_bytes[split_at:],
+    )
+    assert all(chunks)
+    assert all(len(chunk) < MAX_BLOB_BYTES for chunk in chunks)
+
+    parts = []
+    additional_objects = {}
+    for chunk in chunks:
+        digest = content_digest(chunk)
+        path = payload_chunk_path("interactions", digest, SHA256_PREFIX_2_V1)
+        parts.append(PayloadChunkManifestPart(
+            path=path,
+            sha256=digest,
+            byte_size=len(chunk),
+            path_scheme=SHA256_PREFIX_2_V1,
+        ))
+        additional_objects[path] = chunk
+    record["entries"] = []
+    record["transcript_payload"] = build_payload_chunk_manifest_v2(
+        namespace="interactions",
+        media_type="application/vnd.sfra.interaction-entries+json",
+        sha256=content_digest(transcript_bytes),
+        byte_size=len(transcript_bytes),
+        parts=parts,
+        expected_media_type="application/vnd.sfra.interaction-entries+json",
+    )
+
+    appended = MemoryStore(port).append_record_v3(
+        record,
+        record_kind="interaction_record",
+        event_id="v3-reader-context-round-trip",
+        actor_type="user",
+        actor_id="owner",
+        created_at=record["created_at"],
+        target_type="interaction",
+        additional_objects=additional_objects,
+    )
+
+    reader = MemoryReader(port)
+    restored = reader.restore_session(
+        "v3-reader-context-session",
+        include_transcript=True,
+        commit_sha=appended.commit_sha,
+    )
+    assert restored["memory_commit_sha"] == appended.commit_sha
+    assert len(restored["records"]) == 1
+    assert restored["records"][0]["interaction_id"] == appended.logical_id
+    assert restored["records"][0]["entries"] == expected_entries
+    assert restored["records"][0]["decisions"] == [{
+        "entry_id": "decision-v3-1",
+        "content": "Keep the V3 decision in compact context.",
+    }]
+
+    compact_reader = MemoryReader(port)
+
+    def unexpected_full_transcript_load(*_args, **_kwargs):
+        raise AssertionError("compact V3 context must not materialize the full transcript")
+
+    monkeypatch.setattr(
+        compact_reader,
+        "_load_interaction_entries",
+        unexpected_full_transcript_load,
+    )
+    recent = compact_reader.build_recent_context(
+        limit=1,
+        include_transcripts=False,
+        states=None,
+        commit_sha=appended.commit_sha,
+    )
+    assert recent["memory_commit_sha"] == appended.commit_sha
+    assert recent["includes_transcripts"] is False
+    assert len(recent["sessions"]) == 1
+    assert recent["sessions"][0]["session_id"] == "v3-reader-context-session"
+    assert recent["sessions"][0]["entries"] == []
+    assert recent["decisions"] == [{
+        "session_id": "v3-reader-context-session",
+        "interaction_ref": appended.object_sha256,
+        "entry_id": "decision-v3-1",
+        "decision": "Keep the V3 decision in compact context.",
+    }]
