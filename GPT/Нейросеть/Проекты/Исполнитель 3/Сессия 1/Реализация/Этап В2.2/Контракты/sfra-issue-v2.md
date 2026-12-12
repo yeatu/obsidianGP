@@ -20,7 +20,7 @@ The v1 envelope remains exactly `protocol_version/request_id/operation/payload`.
 For `search_vault`, both v1 and v2 payloads also accept optional structured hard filters:
 
 - `excluded_paths`: up to 100 unique canonical relative POSIX paths. Absolute paths, parent/current-directory segments, empty segments, backslashes and control characters are rejected.
-- `literal_line_markers`: unique values from the exact allowlist `- [ ] `, `- [x] `, `- [X] `, `* [ ] `, `* [x] `, `* [X] `, `TODO:`, `FIXME:`, `TODO —`, `FIXME —`.
+- `literal_line_markers`: unique values from the exact allowlist `- [ ] `, `- [x] `, `- [X] `, `* [ ] `, `* [x] `, `TODO:`, `FIXME:`, `TODO —`, `FIXME —`.
 
 These are data fields, not natural-language instructions inferred from `query`. The worker passes them unchanged into `SearchRequest`; the search adapter and B1 independently enforce the predicates before a candidate can become Included. TODO/FIXME text matching is case-insensitive in the search layer.
 

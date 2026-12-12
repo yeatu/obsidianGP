@@ -139,6 +139,19 @@ def test_parser_accepts_structured_search_filters_in_v2_payload():
     assert parsed.payload["literal_line_markers"] == ["- [ ] ", "FIXME —"]
 
 
+
+def test_parser_v2_rejects_unallowlisted_uppercase_bullet_marker():
+    with pytest.raises(IssueRequestError) as error:
+        IssueRequestParser().parse(issue_record(json.dumps(
+            v2_envelope(payload={
+                "query": "x",
+                "literal_line_markers": ["* [X] "],
+            }),
+            separators=(",", ":"),
+        )))
+    assert error.value.code == "invalid_field"
+
+
 def test_parser_rejects_noncanonical_excluded_path_in_v2_payload():
     with pytest.raises(IssueRequestError) as error:
         IssueRequestParser().parse(issue_record(json.dumps(

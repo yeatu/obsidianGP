@@ -94,7 +94,7 @@ def test_search_request_rejects_noncanonical_excluded_paths(path):
         parse_search_request({"query": "x", "excluded_paths": [path]})
 
 
-@pytest.mark.parametrize("marker", ["TODO", "- [ ]", "todo —", "## TODO:"])
+@pytest.mark.parametrize("marker", ["TODO", "- [ ]", "todo —", "## TODO:", "* [X] "])
 def test_search_request_rejects_markers_outside_literal_allowlist(marker):
     with pytest.raises(ContractValidationError, match="unsupported or duplicate"):
         parse_search_request({"query": "x", "literal_line_markers": [marker]})
