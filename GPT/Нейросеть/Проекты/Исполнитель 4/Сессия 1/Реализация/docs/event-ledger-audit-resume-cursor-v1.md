@@ -162,3 +162,10 @@ This block supersedes the earlier five-minute timeout note for #938.
 - **#940 immutable fake snapshot fixtures:** [Draft PR #940](https://github.com/yeatu/obsidianGP/pull/940), HEAD `7b0960ab2dc7fe92c9ccc7d2159a52e971396567`. V2 idempotent/missing-schema and corrupt-tail tests, plus V3 missing-lineage/bootstrap tests, use immutable descendant commits. Foundation **902 passed in 123.25s** (#48997626539); Producer Integration **2 passed** (#48997626517).
 
 #938 remains Draft pending its new exact-head Foundation result and owner acceptance. No million-event public-Auditor claim is made; the one-million-reference B+ traversal in #891 is a separate test.
+
+
+## Public taxonomy Store API history regression — 12 December 2026
+
+- **#942 public Store API history integrity:** [Draft PR #942](https://github.com/yeatu/obsidianGP/pull/942), exact HEAD `131d648b79dff47e60cf699c7733d3c22ec68bea`, based on #929 HEAD `9550f047d9a1bee8d4ec2af6e499635e9881e853`. Two immutable-descendant regressions use the public `MemoryStore.propose_taxonomy_v3()` after a valid v2 review/activation timeline: one removes an EventRecord-referenced historical v2 review snapshot and replaces it with an unreferenced digest path while preserving taxonomy path count; the other removes only the separate EventRecord payload-object blob while retaining the canonical taxonomy snapshot and path count. Both proposals fail before commit and preserve prior immutable SHAs. Foundation **926 passed** (#49000427198); Synthetic Producer Integration **2 passed** (#49000427199). Test-only; Draft/unmerged.
+
+This complements #929's helper-level replay/path checks with end-to-end coverage through the public Store API. No taxonomy approval or activation path was added.
