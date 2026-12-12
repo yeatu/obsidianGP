@@ -1055,6 +1055,12 @@ class MemoryReader:
         """List assignments belonging to the exact current taxonomy version."""
         if limit is not None and (type(limit) is not int or not 1 <= limit <= _MAX_FACET_ASSIGNMENTS):
             raise ValueError("limit must be between 1 and 5000")
+        if target_id is not None and (
+            not isinstance(target_id, str) or not target_id or target_id != target_id.strip()
+        ):
+            raise ValueError("target_id must be a non-empty trimmed string or None")
+        if states is not None:
+            self._validate_facet_query_inputs((), (), states, "all", False)
         head, catalogue = self._snapshot(commit_sha, allow_v2=True)
         taxonomy = self._load_current_taxonomy(head, catalogue)
         candidate_v2 = catalogue.get("format") == "sfra.memory.catalogue.v2"
@@ -1591,6 +1597,14 @@ class MemoryReader:
         """Resolve an exact entity ID or label/alias without guessing across collisions."""
         if not isinstance(identifier, str) or not identifier.strip():
             raise ValueError("entity identifier is required")
+        for value, name in (
+            (entity_type, "entity_type"),
+            (namespace, "namespace"),
+            (language, "language"),
+            (scope, "scope"),
+        ):
+            if value is not None and not isinstance(value, str):
+                raise ValueError(f"{name} must be a string or None")
         snapshot = self._entity_registry_snapshot(commit_sha)
         entities = snapshot["registry"]["entities"]
         if identifier.startswith("ent:"):
@@ -1651,8 +1665,10 @@ class MemoryReader:
             not isinstance(entity_id, str) or not re.fullmatch(r"ent:[0-9a-f]{64}", entity_id)
         ):
             raise ValueError("entity_id must be an exact stable entity ID")
-        if direction not in {"both", "outgoing", "incoming"}:
+        if not isinstance(direction, str) or direction not in {"both", "outgoing", "incoming"}:
             raise ValueError("direction must be both, outgoing or incoming")
+        if relation_type is not None and not isinstance(relation_type, str):
+            raise ValueError("relation_type must be a string or None")
         snapshot = self._entity_registry_snapshot(commit_sha)
         registry = snapshot["registry"]
         item_by_record_id = snapshot["item_by_record_id"]

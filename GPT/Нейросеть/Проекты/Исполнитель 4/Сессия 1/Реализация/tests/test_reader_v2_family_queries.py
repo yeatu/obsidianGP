@@ -2321,6 +2321,81 @@ def test_payload_readers_reject_invalid_object_digest_before_snapshot(
 
 
 @pytest.mark.parametrize(
+    ("argument_name", "invalid_value", "message"),
+    [
+        pytest.param("target_id", [], "target_id must be a non-empty trimmed string or None", id="target-id-list"),
+        pytest.param("target_id", "", "target_id must be a non-empty trimmed string or None", id="target-id-empty"),
+        pytest.param("target_id", " target ", "target_id must be a non-empty trimmed string or None", id="target-id-untrimmed"),
+        pytest.param("states", "confirmed", "states must be a sequence of non-empty strings", id="states-string"),
+        pytest.param("states", 1, "states must be a sequence of non-empty strings", id="states-integer"),
+        pytest.param("states", ["confirmed", "invalid"], "states contains an unsupported assignment status", id="states-unsupported"),
+    ],
+)
+def test_list_facet_assignments_rejects_malformed_filters_before_snapshot(
+    argument_name: str,
+    invalid_value: object,
+    message: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    reader = MemoryReader(_v2_port(count=1))
+
+    def unexpected_snapshot(*_args, **_kwargs):
+        pytest.fail("malformed assignment filter must be rejected before snapshot reads")
+
+    monkeypatch.setattr(reader, "_snapshot", unexpected_snapshot)
+    with pytest.raises(ValueError, match=message):
+        reader.list_facet_assignments(**{argument_name: invalid_value})  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize(
+    ("argument_name", "invalid_value"),
+    [
+        pytest.param("entity_type", [], id="entity-type-list"),
+        pytest.param("namespace", 1, id="namespace-integer"),
+        pytest.param("language", {}, id="language-mapping"),
+        pytest.param("scope", False, id="scope-bool"),
+    ],
+)
+def test_resolve_entity_rejects_non_string_optional_filters_before_snapshot(
+    argument_name: str,
+    invalid_value: object,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    reader = MemoryReader(_v2_port(count=1))
+
+    def unexpected_registry_snapshot(*_args, **_kwargs):
+        pytest.fail("non-string entity filter must be rejected before snapshot reads")
+
+    monkeypatch.setattr(reader, "_entity_registry_snapshot", unexpected_registry_snapshot)
+    with pytest.raises(ValueError, match=rf"{argument_name} must be a string or None"):
+        reader.resolve_entity("synthetic entity", **{argument_name: invalid_value})  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize(
+    ("argument_name", "invalid_value", "message"),
+    [
+        pytest.param("direction", [], "direction must be both, outgoing or incoming", id="direction-list"),
+        pytest.param("direction", None, "direction must be both, outgoing or incoming", id="direction-none"),
+        pytest.param("relation_type", [], "relation_type must be a string or None", id="relation-type-list"),
+    ],
+)
+def test_list_entity_relations_rejects_malformed_filters_before_snapshot(
+    argument_name: str,
+    invalid_value: object,
+    message: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    reader = MemoryReader(_v2_port(count=1))
+
+    def unexpected_registry_snapshot(*_args, **_kwargs):
+        pytest.fail("malformed relation filter must be rejected before snapshot reads")
+
+    monkeypatch.setattr(reader, "_entity_registry_snapshot", unexpected_registry_snapshot)
+    with pytest.raises(ValueError, match=message):
+        reader.list_entity_relations(**{argument_name: invalid_value})  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize(
     "invalid_commit_sha",
     ["", False, 0, [], {}],
     ids=["empty-string", "false", "zero", "empty-list", "empty-mapping"],
