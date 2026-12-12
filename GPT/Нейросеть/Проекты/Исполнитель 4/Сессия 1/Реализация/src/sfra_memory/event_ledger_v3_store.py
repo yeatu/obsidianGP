@@ -72,6 +72,14 @@ _FAMILY_NAMES = {
     "computation_artifacts",
 }
 _KIND_METADATA = {
+    "knowledge_record": (
+        "record_id",
+        "knowledge-record.schema.json",
+        "knowledge_records",
+        "knowledge_record_added",
+        None,
+        None,
+    ),
     "interaction_record": (
         "interaction_id",
         "interaction-record.schema.json",
@@ -622,11 +630,15 @@ def append_record_v3(
     target_type: str,
     additional_objects: Mapping[str, bytes] | None = None,
 ):
-    """Append one interaction or artifact to a candidate v3 EventLedger atomically.
+    """Append one supported record to a candidate v3 EventLedger atomically.
 
-    A single expected-head commit contains the object, event, payload chunks,
-    immutable location descriptors, v3 four-root index, EventLedger HEAD and
-    updated catalogue. The current v1 path and v2 writer are not modified.
+    Knowledge, Interaction, Computation Artifact and facet-assignment records
+    share the four-family catalogue. Entity/Relation knowledge writes reuse the
+    bounded exact-commit Entity Registry validator. A single expected-head
+    commit contains the object, EventRecord, applicable payload chunks,
+    immutable location descriptors, catalogue index, EventLedger HEAD and
+    assignment-lineage sidecar anchor. The current v1 and v2 writers are not
+    modified.
     """
     from .store import (
         AppendResult,
@@ -643,8 +655,10 @@ def append_record_v3(
             "the explicit synthetic candidate capability; the configured real GitHub adapter "
             "targets the authoritative sfra-memory branch"
         )
-    if record_kind not in {"interaction_record", "computation_artifact", "facet_assignment"}:
-        raise ValueError("candidate v3 Store supports interaction_record, computation_artifact and facet_assignment only")
+    if record_kind not in {"knowledge_record", "interaction_record", "computation_artifact", "facet_assignment"}:
+        raise ValueError(
+            "candidate v3 Store supports knowledge_record, interaction_record, computation_artifact and facet_assignment"
+        )
     if not isinstance(event_id, str) or not _EVENT_ID_RE.fullmatch(event_id):
         raise ValueError("event_id must be a stable 1-128 character idempotency key")
     if (
@@ -657,8 +671,16 @@ def append_record_v3(
     if not isinstance(record, Mapping):
         raise ValueError("record must be a mapping")
     expected_target = _KIND_METADATA[record_kind][4]
-    if target_type != expected_target:
+    if not isinstance(target_type, str) or not target_type:
+        raise ValueError("target_type is required")
+    if expected_target is not None and target_type != expected_target:
         raise ValueError(f"{record_kind} events require target_type={expected_target!r}")
+    if (
+        record_kind == "knowledge_record"
+        and record.get("record_kind") in {"entity", "relation"}
+        and target_type != record.get("record_kind")
+    ):
+        raise ValueError("entity/relation knowledge events require a matching target_type")
     if not isinstance(created_at, str):
         raise ValueError("created_at must be an ISO-8601 string")
     store._parse_time(created_at)
@@ -751,11 +773,13 @@ def append_record_v3(
                 "candidate facet-assignment lineage ID count disagrees with the catalogue family count"
             )
 
-        if record_kind == "facet_assignment":
+        if record_kind in {"knowledge_record", "facet_assignment"}:
             if additional_objects:
-                raise MemoryStoreError("facet assignments cannot add payload chunk objects")
+                raise MemoryStoreError(
+                    f"{record_kind} records cannot add payload chunk objects"
+                )
             payload = _PreparedPayload(
-                namespace="assignments",
+                namespace="knowledge" if record_kind == "knowledge_record" else "assignments",
                 manifest=None,
                 location_refs=(),
                 updates={},
@@ -869,6 +893,18 @@ def append_record_v3(
                 event_sha256=prior_event_sha,
                 sequence=prior_event["sequence"],
                 idempotent_replay=True,
+            )
+
+        if (
+            record_kind == "knowledge_record"
+            and supplied.get("record_kind") in {"entity", "relation"}
+        ):
+            store._validate_candidate_entity_registry_append(
+                head,
+                index_pair,
+                old_pointer["count"],
+                supplied,
+                lambda exact_head, path: _read_exact(store, exact_head, path),
             )
 
         sequence = writer.event_count + 1
