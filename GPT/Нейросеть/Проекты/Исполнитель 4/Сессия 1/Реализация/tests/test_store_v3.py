@@ -1998,3 +1998,141 @@ def test_v3_high_level_interaction_writer_fast_forward_retry_preserves_chunked_p
         "facet_assignments": 0,
         "computation_artifacts": 0,
     }
+
+
+def test_v3_high_level_artifact_writer_fast_forward_retry_preserves_payload_maps() -> None:
+    from sfra_memory.reader import MemoryReader
+
+    created_at = "2026-12-12T12:00:00Z"
+
+    def artifact_record(source_commit: str) -> dict:
+        return {
+            "format": "sfra.computation-artifact.v1",
+            "schema_version": 1,
+            "artifact_kind": "b1_context_pack",
+            "created_at": created_at,
+            "source_binding": {
+                "repository": "yeatu/obsidianGP",
+                "branch": "main",
+                "commit_sha": source_commit,
+                "scope": "ГП/",
+            },
+            "producer": {"component": "B1", "version": "1.0", "schema_version": 1},
+            "payload": {"media_type": "application/octet-stream"},
+        }
+
+    winning_record = artifact_record("b" * 40)
+    winning_payload = b"W" * 1_000_000
+    original_record = artifact_record("a" * 40)
+    original_payload = b"L" * 1_000_000
+
+    class CompetingHighLevelArtifactPort(FakeGitDataPort):
+        def __init__(self):
+            super().__init__()
+            self.inject_competing_append = True
+            self.competing_result = None
+            self.commit_attempts = 0
+
+        def commit_files(self, updates, *, expected_head, message, branch=BRANCH):
+            self.commit_attempts += 1
+            if self.inject_competing_append:
+                self.inject_competing_append = False
+                self.competing_result = MemoryStore(self).append_artifact_payload_v3(
+                    winning_record,
+                    winning_payload,
+                    event_id="store-v3-high-level-artifact-concurrent-winner",
+                    actor_type="system",
+                    actor_id="synthetic-test",
+                    created_at=created_at,
+                )
+            return super().commit_files(
+                updates,
+                expected_head=expected_head,
+                message=message,
+                branch=branch,
+            )
+
+    port = _candidate_port(CompetingHighLevelArtifactPort())
+    original = MemoryStore(port).append_artifact_payload_v3(
+        original_record,
+        original_payload,
+        event_id="store-v3-high-level-artifact-original-retries",
+        actor_type="system",
+        actor_id="synthetic-test",
+        created_at=created_at,
+    )
+
+    assert port.competing_result is not None
+    assert port.competing_result.sequence == 1
+    assert original.sequence == 2
+    assert port.commit_attempts == 3  # winner, stale original attempt, retry
+    assert port.commits == 2
+    assert len(port.snapshots) == 3
+    assert original.commit_sha == port.head
+    assert original.commit_sha != port.competing_result.commit_sha
+    assert port.force_used is False
+
+    snapshot = port.snapshots[original.commit_sha]
+    winner_object = json.loads(snapshot[port.competing_result.object_path])
+    original_object = json.loads(snapshot[original.object_path])
+    winner_parts = winner_object["payload"]["parts"]
+    original_parts = original_object["payload"]["parts"]
+    winner_paths = {part["path"] for part in winner_parts}
+    original_paths = {part["path"] for part in original_parts}
+    assert len(winner_parts) == len(original_parts) == 3
+    assert winner_paths.isdisjoint(original_paths)
+    assert all(path in snapshot for path in winner_paths | original_paths)
+
+    reader = MemoryReader(port)
+    assert reader.load_artifact_payload(
+        port.competing_result.object_sha256,
+        commit_sha=original.commit_sha,
+    ) == winning_payload
+    assert reader.load_artifact_payload(
+        original.object_sha256,
+        commit_sha=original.commit_sha,
+    ) == original_payload
+
+    event_head = json.loads(snapshot[EVENT_LEDGER_HEAD_PATH])
+    assert event_head["event_count"] == 2
+    assert event_head["sequence"] == 2
+    assert event_head["previous_event_sha256"] == port.competing_result.event_sha256
+    winner_event = json.loads(snapshot[event_record_path(port.competing_result.event_sha256)])
+    original_event = json.loads(snapshot[event_record_path(original.event_sha256)])
+    assert winner_event["sequence"] == 1
+    assert original_event["sequence"] == 2
+    assert original_event["previous_event_sha256"] == port.competing_result.event_sha256
+
+    from sfra_memory.event_ledger import audit_event_ledger_stream
+
+    audited = audit_event_ledger_stream(
+        port,
+        original.commit_sha,
+        page_size=1,
+        scan_orphan_event_records=True,
+        scan_orphan_payload_chunks=True,
+        scan_catalogue_objects=True,
+    )
+    expected_payload_paths = winner_paths | original_paths
+    expected_manifest_parts = len(winner_parts) + len(original_parts)
+    assert audited.complete is True
+    assert audited.commit_sha == original.commit_sha
+    assert audited.event_count == audited.verified_event_count == 2
+    assert audited.event_record_file_count == 2
+    assert audited.orphan_event_record_count == 0
+    assert audited.payload_chunks_verified == expected_manifest_parts == 6
+    assert audited.payload_chunk_file_count == len(expected_payload_paths) == 6
+    assert audited.orphan_payload_chunk_file_count == 0
+    assert audited.audit_report is not None
+    payload_counters = audited.audit_report["phase_counters"]["orphan_payload_chunks"]
+    assert payload_counters["location_reference_count"] == len(expected_payload_paths)
+    assert payload_counters["location_descriptor_file_count"] == len(expected_payload_paths)
+    assert payload_counters["payload_chunk_file_count"] == len(expected_payload_paths)
+    assert audited.catalogue_object_files_verified == 2
+    assert dict(audited.catalogue_object_family_counts or ()) == {
+        "knowledge_records": 0,
+        "interaction_records": 0,
+        "facet_assignments": 0,
+        "computation_artifacts": 2,
+    }
+
