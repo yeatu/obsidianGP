@@ -1670,6 +1670,10 @@ def test_v3_store_appends_assignment_proposal_review_and_refreshes_lineage_ancho
     assert replay.commit_sha == proposed.commit_sha
     assert replay.event_sha256 == proposed.event_sha256
     assert len(port.snapshots) == 2
+    # New proposal and idempotent replay must both reconcile the Auditor
+    # timeline identities, first from the current v1 draft and then from the
+    # exact replayed v2 review snapshot.
+    assert capacity_timeline_statuses == ["draft", "review"]
 
     interaction = store.append_record_v3(
         **_append_args(
@@ -1912,6 +1916,7 @@ def test_v3_store_rejects_cardinality_conflict_and_second_review_successor() -> 
 
 def test_v3_assignment_retry_reloads_lineage_after_competing_interaction_append() -> None:
     from sfra_memory.event_ledger import audit_event_ledger_stream
+    from sfra_memory import event_ledger_v3_store as event_ledger_v3_store_module
 
     port = _candidate_port()
     taxonomy_sha = _seed_v3_assignment_environment(port)
@@ -2513,12 +2518,42 @@ def test_v3_entity_revision_fast_forward_race_rejects_stale_competing_successor(
     }
 
 
-def test_v3_store_proposes_taxonomy_atomically_and_audits_without_activation() -> None:
+def test_v3_store_proposes_taxonomy_atomically_and_audits_without_activation(monkeypatch) -> None:
     from sfra_memory.event_ledger import audit_event_ledger_stream
 
     port = _candidate_port()
     initial_taxonomy_sha = _seed_v3_assignment_environment(port)
     store = MemoryStore(port)
+
+    capacity_timeline_statuses = []
+    original_capacity_preflight = (
+        event_ledger_v3_store_module._preflight_taxonomy_snapshot_capacity
+    )
+
+    def observe_capacity_timeline(
+        candidate_store,
+        commit_sha,
+        *,
+        expected_paths=None,
+        current_taxonomy=None,
+    ):
+        if expected_paths is not None:
+            capacity_timeline_statuses.append(
+                None if current_taxonomy is None else current_taxonomy.get("status")
+            )
+        return original_capacity_preflight(
+            candidate_store,
+            commit_sha,
+            expected_paths=expected_paths,
+            current_taxonomy=current_taxonomy,
+        )
+
+    monkeypatch.setattr(
+        event_ledger_v3_store_module,
+        "_preflight_taxonomy_snapshot_capacity",
+        observe_capacity_timeline,
+    )
+
     proposal_time = "2026-12-12T16:00:00Z"
 
     proposal = json.loads(
