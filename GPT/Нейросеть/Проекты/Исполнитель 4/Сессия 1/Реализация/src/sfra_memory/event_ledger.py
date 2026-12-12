@@ -30,6 +30,8 @@ from jsonschema import Draft202012Validator, FormatChecker, SchemaError, Validat
 from .canonical import canonical_json_bytes, content_digest, logical_record_id
 from .audit_contract import (
     MAX_AUDIT_ITEMS_PER_INVOCATION,
+    MAX_EVENT_LEDGER_V3_MANIFEST_PART_REFERENCES,
+    MAX_EVENT_LEDGER_V3_PAYLOAD_MAP_REFERENCES,
     AuditContractError,
     AuditProfile,
     AuditSnapshot,
@@ -1183,6 +1185,7 @@ class EventLedgerStreamAuditResult:
     payload_chunks_verified: int = 0
     payload_chunk_file_count: int | None = None
     orphan_payload_chunk_file_count: int | None = None
+    payload_location_inventory_summary: dict[str, int] | None = None
     taxonomy_snapshots_verified: int = 0
     taxonomy_snapshot_file_count: int | None = None
     orphan_taxonomy_snapshot_count: int | None = None
@@ -1281,6 +1284,156 @@ def _validate_candidate_source_snapshots(catalogue: Mapping[str, Any]) -> None:
             )
 
 
+class _CanonicalJsonObjectArrayStream:
+    """Validate a canonical JSON object array with one pass over its bytes.
+
+    JSON structural characters are ASCII, so framing can be tracked safely at
+    the byte level even when UTF-8 code points cross chunk boundaries. The
+    decoder parses each complete object once; only that current object is
+    retained. The payload-manifest verifier separately checks aggregate size
+    and SHA-256 across the exact ordered chunk stream.
+    """
+
+    __slots__ = (
+        "_json_decoder",
+        "_buffer",
+        "_state",
+        "_finished",
+        "_depth",
+        "_in_string",
+        "_escaped",
+    )
+
+    def __init__(self) -> None:
+        self._json_decoder = json.JSONDecoder()
+        self._buffer = bytearray()
+        self._state = "start"
+        self._finished = False
+        self._depth = 0
+        self._in_string = False
+        self._escaped = False
+
+    @staticmethod
+    def _invalid() -> EventLedgerStreamAuditError:
+        return EventLedgerStreamAuditError(
+            "chunked interaction transcript is not a canonical array of entry objects"
+        )
+
+    def feed(self, chunk: bytes) -> None:
+        if self._finished or not isinstance(chunk, bytes):
+            raise self._invalid()
+        try:
+            self._consume(chunk)
+        except EventLedgerStreamAuditError:
+            raise
+        except (UnicodeDecodeError, ValueError, RecursionError, TypeError):
+            raise self._invalid() from None
+
+    def finish(self) -> None:
+        if self._finished:
+            raise self._invalid()
+        self._finished = True
+        if (
+            self._state != "done"
+            or self._buffer
+            or self._depth != 0
+            or self._in_string
+            or self._escaped
+        ):
+            raise self._invalid()
+
+    def _start_item(self) -> None:
+        self._buffer.clear()
+        self._buffer.append(ord("{"))
+        self._depth = 1
+        self._in_string = False
+        self._escaped = False
+        self._state = "item"
+
+    def _finish_item(self) -> None:
+        raw = bytes(self._buffer)
+        try:
+            text = raw.decode("utf-8", errors="strict")
+            value, end = self._json_decoder.raw_decode(text)
+        except (UnicodeDecodeError, json.JSONDecodeError, RecursionError):
+            raise self._invalid() from None
+        if not isinstance(value, dict) or end != len(text):
+            raise self._invalid()
+        if canonical_json_bytes(value) != raw:
+            raise self._invalid()
+        self._buffer.clear()
+        self._state = "separator"
+
+    def _consume(self, chunk: bytes) -> None:
+        index = 0
+        while index < len(chunk):
+            byte = chunk[index]
+
+            if self._state == "start":
+                if byte != ord("["):
+                    raise self._invalid()
+                self._state = "first_item_or_end"
+                index += 1
+                continue
+
+            if self._state == "first_item_or_end":
+                if byte == ord("]"):
+                    self._state = "done"
+                elif byte == ord("{"):
+                    self._start_item()
+                else:
+                    raise self._invalid()
+                index += 1
+                continue
+
+            if self._state == "item_start":
+                if byte != ord("{"):
+                    raise self._invalid()
+                self._start_item()
+                index += 1
+                continue
+
+            if self._state == "item":
+                self._buffer.append(byte)
+                index += 1
+
+                if self._in_string:
+                    if self._escaped:
+                        self._escaped = False
+                    elif byte == ord("\\"):
+                        self._escaped = True
+                    elif byte == ord('"'):
+                        self._in_string = False
+                    continue
+
+                if byte == ord('"'):
+                    self._in_string = True
+                elif byte in (ord("{"), ord("[")):
+                    self._depth += 1
+                elif byte in (ord("}"), ord("]")):
+                    self._depth -= 1
+                    if self._depth < 0:
+                        raise self._invalid()
+                    if self._depth == 0:
+                        self._finish_item()
+                continue
+
+            if self._state == "separator":
+                if byte == ord(","):
+                    self._state = "item_start"
+                elif byte == ord("]"):
+                    self._state = "done"
+                else:
+                    raise self._invalid()
+                index += 1
+                continue
+
+            if self._state == "done":
+                raise self._invalid()
+
+            raise self._invalid()
+
+
 def _verify_event_payload_chunks(
     record: Mapping[str, Any],
     *,
@@ -1290,6 +1443,7 @@ def _verify_event_payload_chunks(
     payload_index: Any,
     consume_inventory_item: Any | None = None,
     namespace_tree_get_budgets: Mapping[str, Any] | None = None,
+    descriptor_tree_get_budget: Any | None = None,
 ) -> int:
     """Verify versioned chunk manifests against the exact v2/v3 payload map.
 
@@ -1336,7 +1490,11 @@ def _verify_event_payload_chunks(
             f"payload manifest is invalid or outside configured bounds: {exc}"
         ) from exc
 
-    transcript_bytes = bytearray() if record_kind == "interaction_record" else None
+    transcript_verifier = (
+        _CanonicalJsonObjectArrayStream()
+        if record_kind == "interaction_record"
+        else None
+    )
 
     def read_indexed_part(part) -> bytes | None:
         if consume_inventory_item is not None:
@@ -1344,16 +1502,14 @@ def _verify_event_payload_chunks(
             # Repeated references therefore consume the same invocation cap as
             # physical descriptor/chunk inventory and cannot amplify reads.
             consume_inventory_item("event payload manifest parts")
-        namespace_tree_get_budget = (
-            None
-            if namespace_tree_get_budgets is None
-            else namespace_tree_get_budgets.get(namespace)
-        )
         try:
+            # V3 location-descriptor blob reads use the dedicated 263-attempt
+            # child. Chunk-body reads below use the namespace's 262-attempt
+            # child through read_payload_file().
             location = payload_index.resolve(
                 namespace,
                 part.sha256,
-                tree_get_budget=namespace_tree_get_budget,
+                tree_get_budget=descriptor_tree_get_budget,
             )
         except ValueError as exc:
             raise EventLedgerStreamAuditError(
@@ -1385,8 +1541,8 @@ def _verify_event_payload_chunks(
             raise EventLedgerStreamAuditError(
                 "payload chunk content digest does not match its exact location-map key"
             )
-        if transcript_bytes is not None:
-            transcript_bytes.extend(chunk)
+        if transcript_verifier is not None:
+            transcript_verifier.feed(chunk)
         return chunk
 
     try:
@@ -1401,22 +1557,8 @@ def _verify_event_payload_chunks(
             f"payload chunk integrity verification failed: {exc}"
         ) from exc
 
-    if transcript_bytes is not None:
-        raw_transcript = bytes(transcript_bytes)
-        try:
-            entries = json.loads(raw_transcript.decode("utf-8", errors="strict"))
-        except (UnicodeDecodeError, json.JSONDecodeError):
-            raise EventLedgerStreamAuditError(
-                "chunked interaction transcript is not valid UTF-8 JSON"
-            ) from None
-        if (
-            not isinstance(entries, list)
-            or any(not isinstance(item, dict) for item in entries)
-            or canonical_json_bytes(entries) != raw_transcript
-        ):
-            raise EventLedgerStreamAuditError(
-                "chunked interaction transcript is not a canonical array of entry objects"
-            )
+    if transcript_verifier is not None:
+        transcript_verifier.finish()
     return verification.verified_parts
 
 
@@ -1556,6 +1698,14 @@ def audit_event_ledger_stream(
     prefers exact Git blob-entry reads. Mode A cursors carry only a phase
     position and exact snapshot/profile bindings. Every resume replays the
     prefix from sequence zero; cursor contents never authorize skipping earlier events.
+    Phase-aware continuation supports exactly one terminal phase per profile:
+    orphan_event_records, orphan_payload_chunks, orphan_taxonomy_snapshots,
+    orphan_assignment_references or catalogue_objects. Payload cursors replay the
+    exact v2 chunk namespaces or the full v3 descriptor inventory and both physical
+    chunk namespaces from the pinned commit. Catalogue-object cursors replay the
+    saved exact-prefix object inventory with metadata-only lookahead before blob
+    hydration. No saved cursor position authorizes a seek or an unchecked skip;
+    partial reports withhold full-inventory counters until reconciliation completes.
 
     For v2 orphan scans, the port may expose paired exact-commit
     iter_file_entries(commit_sha, prefix) and read_blob_entry(entry), or the
@@ -1638,19 +1788,18 @@ def audit_event_ledger_stream(
             phase
             for phase, enabled in (
                 ("orphan_event_records", scan_orphan_event_records),
+                ("orphan_payload_chunks", scan_orphan_payload_chunks),
                 ("orphan_taxonomy_snapshots", scan_orphan_taxonomy_snapshots),
                 ("orphan_assignment_references", scan_orphan_facet_assignment_references),
+                ("catalogue_objects", scan_catalogue_objects),
             )
             if enabled
         ]
-        if (
-            len(selected_phase_targets) != 1
-            or scan_orphan_payload_chunks
-            or scan_catalogue_objects
-        ):
+        if len(selected_phase_targets) != 1:
             raise EventLedgerStreamAuditError(
                 "phase-aware continuation currently supports exactly one terminal phase: "
-                "orphan_event_records, orphan_taxonomy_snapshots or orphan_assignment_references"
+                "orphan_event_records, orphan_payload_chunks, orphan_taxonomy_snapshots, "
+                "orphan_assignment_references or catalogue_objects"
             )
         phase_target = selected_phase_targets[0]
     if max_phase_items_per_invocation is not None and max_work_pages is None:
@@ -1659,9 +1808,9 @@ def audit_event_ledger_stream(
             "to bound exact-prefix EventLedger replay"
         )
 
-    read_exact_file = getattr(port, "read_file_streaming", None)
-    if not callable(read_exact_file):
-        read_exact_file = port.read_file
+    read_exact_file_legacy = getattr(port, "read_file_streaming", None)
+    if not callable(read_exact_file_legacy):
+        read_exact_file_legacy = getattr(port, "read_file", None)
 
     from .github_gitdata import (
         GitHubGitDataPort,
@@ -1671,12 +1820,12 @@ def audit_event_ledger_stream(
         MAX_V3_PAYLOAD_AUDIT_TREE_GETS,
     )
 
-    # Start the v3 invocation budget before the first exact-commit HEAD read.
-    # HEAD and root path resolution themselves can require multiple uncached
-    # non-recursive Tree GETs, so they belong to the same 4,096-attempt ceiling.
+    # Start the invocation-wide payload Tree GET budget before the first
+    # exact-commit HEAD read. Network-backed v2 and all v3 payload reads share
+    # this ceiling with their fixed namespace/descriptor child budgets.
     bootstrap_tree_get_budget = GitTreeRequestBudget(
         MAX_V3_PAYLOAD_AUDIT_TREE_GETS,
-        purpose="EventLedger v3 payload audit",
+        purpose="EventLedger payload audit",
     )
     budgeted_exact_read = getattr(port, "read_file_streaming_with_budget", None)
     network_backed = (
@@ -1692,11 +1841,34 @@ def audit_event_ledger_stream(
         )
     if network_backed and (
         scan_orphan_event_records or scan_orphan_taxonomy_snapshots
-    ) and not callable(getattr(port, "iter_file_entries", None)):
-        raise EventLedgerStreamAuditError(
-            "network-backed terminal path inventories require iter_file_entries() "
-            "with the invocation-owned tree request budget"
-        )
+    ):
+        has_entry_iterator = callable(getattr(port, "iter_file_entries", None))
+        has_blob_reader = callable(getattr(port, "read_blob_entry", None))
+        if has_entry_iterator != has_blob_reader or not has_entry_iterator:
+            # Event-record/taxonomy scans do not hydrate file blobs, but the
+            # network adapter still must expose the complete immutable-entry
+            # capability. A half-advertised pair is never treated as safe.
+            raise EventLedgerStreamAuditError(
+                "network-backed terminal path inventories require "
+                "iter_file_entries() and read_blob_entry() together"
+            )
+    if network_backed and scan_catalogue_objects:
+        entry_iterator = getattr(port, "iter_file_entries", None)
+        blob_reader = getattr(port, "read_blob_entry", None)
+        has_entry_iterator = callable(entry_iterator)
+        has_blob_reader = callable(blob_reader)
+        if has_entry_iterator != has_blob_reader:
+            raise EventLedgerStreamAuditError(
+                "catalogue object scan requires iter_file_entries() and read_blob_entry() together"
+            )
+        if not has_entry_iterator:
+            # This must fail before HEAD/root bootstrap reads. Catalogue objects
+            # are content-bearing, so path-only iteration would re-resolve each
+            # file outside the invocation's shared Tree GET budget.
+            raise EventLedgerStreamAuditError(
+                "network-backed catalogue object scan requires "
+                "iter_file_entries() and read_blob_entry() together"
+            )
     if network_backed and scan_orphan_facet_assignment_references:
         entry_iterator = getattr(port, "iter_file_entries", None)
         blob_reader = getattr(port, "read_blob_entry", None)
@@ -1716,6 +1888,18 @@ def audit_event_ledger_stream(
                 "iter_file_entries() and read_blob_entry() together"
             )
 
+    if network_backed and scan_orphan_payload_chunks:
+        has_entry_iterator = callable(getattr(port, "iter_file_entries", None))
+        has_blob_reader = callable(getattr(port, "read_blob_entry", None))
+        if has_entry_iterator != has_blob_reader or not has_entry_iterator:
+            # V2 and v3 physical chunk walks must use immutable blob entries.
+            # A path-only network fallback would re-resolve each chunk without
+            # charging the invocation-owned Tree GET budget.
+            raise EventLedgerStreamAuditError(
+                "network-backed payload inventory requires iter_file_entries() "
+                "and read_blob_entry() together"
+            )
+
     def read_bootstrap_file(pinned_commit: str, path: str) -> bytes | None:
         if callable(budgeted_exact_read):
             try:
@@ -1728,7 +1912,11 @@ def audit_event_ledger_stream(
                 raise EventLedgerStreamAuditError(
                     f"bounded exact-commit bootstrap read failed: {exc}"
                 ) from exc
-        return read_exact_file(pinned_commit, path)
+        if not callable(read_exact_file_legacy):
+            raise EventLedgerStreamAuditError(
+                "local EventLedger adapter does not expose an exact-commit file reader"
+            )
+        return read_exact_file_legacy(pinned_commit, path)
 
     head_bytes = read_bootstrap_file(commit_sha, EVENT_LEDGER_HEAD_PATH)
     if head_bytes is None:
@@ -1820,11 +2008,12 @@ def audit_event_ledger_stream(
         raise EventLedgerStreamAuditError(
             "v3 EventLedger auditing requires read_file_streaming_with_budget()"
         )
-    # v3 reuses the very same budget already charged for HEAD and root reads.
-    # v2 retains its existing per-namespace inventory contract.
+    # Every network-backed payload version reuses the invocation budget already
+    # charged for HEAD/root bootstrap. V3 additionally applies the descriptor
+    # namespace child; local synthetic v2 adapters retain their legacy path reads.
     payload_tree_get_budget = (
         bootstrap_tree_get_budget
-        if payload_root_contract.schema_version == 3
+        if payload_root_contract.schema_version == 3 or network_backed
         else None
     )
     # Exact-path descriptor resolution and manifest-part reads are separate
@@ -1834,7 +2023,7 @@ def audit_event_ledger_stream(
         {
             namespace: payload_tree_get_budget.child(
                 MAX_PAYLOAD_CHUNK_NAMESPACE_TREE_GETS,
-                purpose=f"{namespace} event manifest/descriptor exact-path reads",
+                purpose=f"{namespace} manifest chunk reads and physical inventory",
             )
             for namespace in ("interactions", "artifacts")
         }
@@ -1844,11 +2033,40 @@ def audit_event_ledger_stream(
     payload_descriptor_tree_get_budget = (
         payload_tree_get_budget.child(
             MAX_PAYLOAD_LOCATION_DESCRIPTOR_TREE_GETS,
-            purpose="v3 descriptor-directory replay/inventory",
+            purpose="v3 descriptor exact-path reads and directory inventory",
         )
-        if payload_tree_get_budget is not None
+        if (
+            payload_tree_get_budget is not None
+            and payload_root_contract.schema_version == 3
+        )
         else None
     )
+    def read_exact_file(pinned_commit: str, path: str) -> bytes | None:
+        if callable(budgeted_exact_read):
+            active_budget = bootstrap_tree_get_budget
+            for namespace in ("interactions", "artifacts"):
+                if path.startswith(f"memory/v1/{namespace}/chunks/"):
+                    active_budget = payload_namespace_tree_get_budgets.get(
+                        namespace,
+                        active_budget,
+                    )
+                    break
+            try:
+                return budgeted_exact_read(
+                    pinned_commit,
+                    path,
+                    tree_get_budget=active_budget,
+                )
+            except Exception as exc:
+                raise EventLedgerStreamAuditError(
+                    f"bounded exact-commit audit read failed: {exc}"
+                ) from exc
+        if network_backed:
+            raise EventLedgerStreamAuditError(
+                "network-backed EventLedger auditing requires read_file_streaming_with_budget()"
+            )
+        return read_exact_file_legacy(pinned_commit, path)
+
     pair, payload_index = _open_event_ledger_audit_indexes(
         port,
         commit_sha,
@@ -1906,14 +2124,22 @@ def audit_event_ledger_stream(
             ) from exc
 
     inventory_items_scanned = 0
+    v3_manifest_parts_scanned = 0
 
     def consume_inventory_item(phase: str) -> None:
-        nonlocal inventory_items_scanned
+        nonlocal inventory_items_scanned, v3_manifest_parts_scanned
         if inventory_items_scanned >= max_items_per_invocation:
             raise EventLedgerStreamAuditError(
                 "event-ledger inventory item budget "
                 f"{max_items_per_invocation} exceeded during {phase}"
             )
+        if phase == "event payload manifest parts" and payload_index.schema_version == 3:
+            if v3_manifest_parts_scanned >= MAX_EVENT_LEDGER_V3_MANIFEST_PART_REFERENCES:
+                raise EventLedgerStreamAuditError(
+                    "v3 payload manifest part count exceeds its configured bound "
+                    f"of {MAX_EVENT_LEDGER_V3_MANIFEST_PART_REFERENCES}"
+                )
+            v3_manifest_parts_scanned += 1
         inventory_items_scanned += 1
 
     def iter_terminal_inventory_paths(prefix: str, phase: str):
@@ -1926,6 +2152,19 @@ def audit_event_ledger_stream(
         entry_iterator = getattr(port, "iter_file_entries", None)
         if callable(entry_iterator):
             tree_get_budget = payload_tree_get_budget or bootstrap_tree_get_budget
+            # Exact payload reads during event replay and the later physical
+            # directory walk share the same persistent 262-request namespace
+            # child. GitHubGitDataPort may create a nested per-walk child, but
+            # that child must consume this same replay child rather than reset
+            # the namespace allowance from the invocation parent.
+            if prefix.startswith("memory/v1/interactions/chunks/"):
+                tree_get_budget = payload_namespace_tree_get_budgets.get(
+                    "interactions", tree_get_budget
+                )
+            elif prefix.startswith("memory/v1/artifacts/chunks/"):
+                tree_get_budget = payload_namespace_tree_get_budgets.get(
+                    "artifacts", tree_get_budget
+                )
 
             def iter_validated_entries():
                 try:
@@ -2054,6 +2293,8 @@ def audit_event_ledger_stream(
                 port,
                 commit_sha,
                 lineage_root_bytes,
+                tree_get_budget=(bootstrap_tree_get_budget if network_backed else None),
+                network_backed=network_backed,
             )
             if (
                 lineage.assignment_event_count != lineage_head["assignment_event_count"]
@@ -2751,6 +2992,7 @@ def audit_event_ledger_stream(
                     payload_index=payload_index,
                     consume_inventory_item=consume_inventory_item,
                     namespace_tree_get_budgets=payload_namespace_tree_get_budgets,
+                    descriptor_tree_get_budget=payload_descriptor_tree_get_budget,
                 )
 
                 if record_kind == "computation_artifact":
@@ -3238,6 +3480,18 @@ def audit_event_ledger_stream(
             else terminal_phase_cursor.phase_position
         )
         phase_new_items = 0
+        expected_taxonomy_snapshot_count = len(taxonomy_snapshot_paths)
+        required_taxonomy_items = (
+            inventory_items_scanned + expected_taxonomy_snapshot_count
+        )
+        if required_taxonomy_items > max_items_per_invocation:
+            raise EventLedgerStreamAuditError(
+                "taxonomy snapshot inventory cannot complete under the shared item budget: "
+                f"{inventory_items_scanned} replay item(s) plus "
+                f"{expected_taxonomy_snapshot_count} indexed snapshot(s) require "
+                f"{required_taxonomy_items} items, but the selected profile allows "
+                f"{max_items_per_invocation}"
+            )
         phase_iterator = iter_terminal_inventory_paths(prefix, "taxonomy snapshot")
         try:
             while True:
@@ -3277,14 +3531,21 @@ def audit_event_ledger_stream(
                             next(phase_iterator)
                         except StopIteration:
                             break
+                        remaining_taxonomy_items = max(
+                            0,
+                            expected_taxonomy_snapshot_count - taxonomy_snapshot_file_count,
+                        )
+                        next_taxonomy_batch_items = min(
+                            max_phase_items_per_invocation,
+                            max(1, remaining_taxonomy_items),
+                        )
                         if (
-                            inventory_items_scanned
-                            + max_phase_items_per_invocation
+                            inventory_items_scanned + next_taxonomy_batch_items
                             > max_items_per_invocation
                         ):
                             raise EventLedgerStreamAuditError(
-                                "orphan taxonomy snapshot phase cannot reserve the full next "
-                                "batch within the shared inventory budget"
+                                "orphan taxonomy snapshot phase cannot replay its saved prefix "
+                                "and reserve the next forward batch within the shared inventory budget"
                             )
                         phase_token = AuditResumeCursor.create(
                             audit_profile,
@@ -3384,6 +3645,18 @@ def audit_event_ledger_stream(
             else terminal_phase_cursor.phase_position
         )
         phase_new_items = 0
+        expected_reference_count = (
+            lineage.assignment_event_count if lineage is not None else 0
+        )
+        required_reference_items = inventory_items_scanned + expected_reference_count
+        if required_reference_items > max_items_per_invocation:
+            raise EventLedgerStreamAuditError(
+                "facet-assignment reference inventory cannot complete under the shared item budget: "
+                f"{inventory_items_scanned} replay item(s) plus "
+                f"{expected_reference_count} indexed reference(s) require "
+                f"{required_reference_items} items, but the selected profile allows "
+                f"{max_items_per_invocation}"
+            )
         try:
             if use_blob_entries:
                 # For v3 this is the same invocation-wide budget already charged
@@ -3517,14 +3790,21 @@ def audit_event_ledger_stream(
                             next(phase_iterator)
                         except StopIteration:
                             break
+                        remaining_reference_items = max(
+                            0,
+                            expected_reference_count - facet_assignment_reference_file_count,
+                        )
+                        next_reference_batch_items = min(
+                            max_phase_items_per_invocation,
+                            max(1, remaining_reference_items),
+                        )
                         if (
-                            inventory_items_scanned
-                            + max_phase_items_per_invocation
+                            inventory_items_scanned + next_reference_batch_items
                             > max_items_per_invocation
                         ):
                             raise EventLedgerStreamAuditError(
-                                "orphan facet-assignment reference phase cannot reserve the "
-                                "full next batch within the shared inventory budget"
+                                "orphan facet-assignment reference phase cannot replay its saved prefix "
+                                "and reserve the next forward batch within the shared inventory budget"
                             )
                         phase_token = AuditResumeCursor.create(
                             audit_profile,
@@ -3581,7 +3861,6 @@ def audit_event_ledger_stream(
             raise EventLedgerStreamAuditError(
                 "phase-aware audit cursor position exceeds the exact-commit facet-assignment reference inventory"
             )
-        expected_reference_count = lineage.assignment_event_count if lineage is not None else 0
         if matched_reference_files != expected_reference_count:
             raise EventLedgerStreamAuditError(
                 "facet-assignment reference directory is missing a referenced event object"
@@ -3601,6 +3880,14 @@ def audit_event_ledger_stream(
             0 if terminal_phase_cursor is None else terminal_phase_cursor.phase_position
         )
         phase_new_items = 0
+        required_event_record_items = inventory_items_scanned + event_count
+        if required_event_record_items > max_items_per_invocation:
+            raise EventLedgerStreamAuditError(
+                "event-record inventory cannot complete under the shared item budget: "
+                f"{inventory_items_scanned} replay item(s) plus {event_count} indexed event record(s) "
+                f"require {required_event_record_items} items, but the selected profile allows "
+                f"{max_items_per_invocation}"
+            )
         phase_iterator = iter_terminal_inventory_paths(EVENT_RECORD_PATH_PREFIX, "event-record")
         try:
             while True:
@@ -3652,18 +3939,21 @@ def audit_event_ledger_stream(
                         except StopIteration:
                             break
                         # The next invocation replays every event manifest part
-                        # and this entire saved event-record prefix before it may
-                        # process another forward batch. Reserve that whole batch
-                        # now; a single free item is not enough to guarantee progress.
+                        # and this saved event-record prefix before advancing.
+                        # Reserve the expected next suffix, with a one-item floor
+                        # so an extra physical path cannot be silently skipped.
+                        remaining_event_records = max(0, event_count - event_record_file_count)
+                        next_event_record_batch_items = min(
+                            max_phase_items_per_invocation,
+                            max(1, remaining_event_records),
+                        )
                         if (
-                            inventory_items_scanned
-                            + max_phase_items_per_invocation
+                            inventory_items_scanned + next_event_record_batch_items
                             > max_items_per_invocation
                         ):
                             raise EventLedgerStreamAuditError(
                                 "orphan event-record phase cannot replay its saved prefix "
-                                "and process the full next forward batch within the global "
-                                "inventory budget"
+                                "and reserve the next forward batch within the global inventory budget"
                             )
                         phase_token = AuditResumeCursor.create(
                             audit_profile,
@@ -3726,26 +4016,153 @@ def audit_event_ledger_stream(
     payload_chunk_file_count: int | None = None
     orphan_payload_chunk_file_count: int | None = None
     payload_location_inventory_summary: dict[str, int] | None = None
+
+    def ensure_payload_phase_next_batch_capacity(item_count: int) -> None:
+        if max_phase_items_per_invocation is None:
+            raise EventLedgerStreamAuditError(
+                "payload inventory continuation requires a finite phase batch limit"
+            )
+        if (
+            type(item_count) is not int
+            or not 1 <= item_count <= max_phase_items_per_invocation
+        ):
+            raise EventLedgerStreamAuditError(
+                "payload inventory continuation next-batch reservation is invalid"
+            )
+        if inventory_items_scanned + item_count > max_items_per_invocation:
+            raise EventLedgerStreamAuditError(
+                "orphan payload chunk phase cannot replay its saved prefix "
+                "and reserve the next forward batch within the global "
+                "inventory budget"
+            )
+
+    def build_partial_payload_inventory_result(
+        verified_items: int,
+    ) -> EventLedgerStreamAuditResult:
+        if phase_target != "orphan_payload_chunks" or max_phase_items_per_invocation is None:
+            raise EventLedgerStreamAuditError(
+                "payload inventory attempted continuation without its selected phase profile"
+            )
+        phase_token = AuditResumeCursor.create(
+            audit_profile,
+            audit_snapshot,
+            event_count=event_count,
+            phase="orphan_payload_chunks",
+            phase_position=verified_items,
+        ).encode()
+        return EventLedgerStreamAuditResult(
+            commit_sha=commit_sha,
+            root_sha256=head["root_sha256"],
+            event_count=event_count,
+            page_count=page_count,
+            last_event_sha256=last_event_sha,
+            event_record_file_count=None,
+            orphan_event_record_count=None,
+            payload_chunks_verified=payload_chunks_verified,
+            payload_chunk_file_count=None,
+            orphan_payload_chunk_file_count=None,
+            taxonomy_snapshots_verified=taxonomy_snapshots_verified,
+            taxonomy_snapshot_file_count=None,
+            orphan_taxonomy_snapshot_count=None,
+            facet_assignment_events_verified=facet_assignment_events_verified,
+            facet_assignment_reviews_verified=facet_assignment_reviews_verified,
+            facet_assignment_id_entries_verified=facet_assignment_id_entries_verified,
+            facet_assignment_cardinality_groups_verified=facet_assignment_cardinality_groups_verified,
+            facet_assignment_reference_file_count=None,
+            orphan_facet_assignment_reference_count=None,
+            entity_revisions_verified=entity_registry_summary["entity_revision_count"],
+            entities_verified=entity_registry_summary["entity_count"],
+            relation_revisions_verified=entity_registry_summary["relation_revision_count"],
+            relations_verified=entity_registry_summary["relation_count"],
+            complete=False,
+            verified_event_count=event_count,
+            next_cursor=phase_token,
+            replayed_page_count=replayed_page_count,
+            audit_profile_sha256=audit_profile_sha256,
+            audit_report=build_report(audit_profile.required_phases[:3]),
+            inventory_items_scanned=inventory_items_scanned,
+            resume_phase="orphan_payload_chunks",
+            verified_phase_items=verified_items,
+        )
+
+    payload_phase_prefix_position = (
+        terminal_phase_cursor.phase_position
+        if terminal_phase_cursor is not None
+        and terminal_phase_cursor.phase == "orphan_payload_chunks"
+        else 0
+    )
+
     if scan_orphan_payload_chunks and payload_index.schema_version == 3:
         from .event_ledger_v3_payload_inventory import (
             EventLedgerV3PayloadInventoryError,
             audit_event_ledger_v3_payload_locations,
         )
 
+        # Event replay has already charged every manifest part to this
+        # invocation's shared inventory budget. A complete V3 terminal audit
+        # must additionally enumerate one descriptor and one physical chunk
+        # for every exact-pinned map reference. A phase cursor does not reduce
+        # this work: each continuation replays the full event history and the
+        # saved terminal prefix, so the complete lower bound is M + 2R.
+        reference_count = payload_index.location_reference_count
+        if type(reference_count) is not int or reference_count < 0:
+            raise EventLedgerStreamAuditError(
+                "v3 payload location map reference count is invalid"
+            )
+        minimum_complete_items = inventory_items_scanned + (2 * reference_count)
+        if minimum_complete_items > max_items_per_invocation:
+            raise EventLedgerStreamAuditError(
+                "v3 payload inventory cannot complete under the shared item budget: "
+                f"{inventory_items_scanned} manifest part(s) were verified during replay, "
+                f"{reference_count} descriptor file(s) and {reference_count} physical chunk file(s) "
+                f"require at least {minimum_complete_items} items, but the selected profile has a "
+                f"{max_items_per_invocation}-item invocation ceiling"
+            )
+
         try:
             inventory_result = audit_event_ledger_v3_payload_locations(
                 port,
                 commit_sha,
                 payload_index,
+                max_map_references=MAX_EVENT_LEDGER_V3_PAYLOAD_MAP_REFERENCES,
                 tree_get_budget=payload_tree_get_budget,
                 namespace_tree_get_budgets=payload_namespace_tree_get_budgets,
                 descriptor_tree_get_budget=payload_descriptor_tree_get_budget,
                 consume_inventory_item=consume_inventory_item,
+                phase_position=payload_phase_prefix_position,
+                max_phase_items_per_invocation=(
+                    max_phase_items_per_invocation
+                    if phase_target == "orphan_payload_chunks"
+                    else None
+                ),
+                ensure_next_batch_capacity=(
+                    ensure_payload_phase_next_batch_capacity
+                    if phase_target == "orphan_payload_chunks"
+                    else None
+                ),
             )
         except EventLedgerV3PayloadInventoryError as exc:
             raise EventLedgerStreamAuditError(
                 f"v3 payload location inventory audit failed: {exc}"
             ) from exc
+        if not inventory_result.complete:
+            if inventory_result.next_phase_position is None:
+                raise EventLedgerStreamAuditError(
+                    "v3 payload inventory returned an incomplete result without a replay position"
+                )
+            return build_partial_payload_inventory_result(
+                inventory_result.next_phase_position
+            )
+        if (
+            phase_target == "orphan_payload_chunks"
+            and payload_phase_prefix_position > (
+                inventory_result.location_descriptor_file_count
+                + inventory_result.payload_chunk_file_count
+            )
+        ):
+            raise EventLedgerStreamAuditError(
+                "phase-aware audit cursor position exceeds the exact-commit v3 payload inventory"
+            )
         payload_chunk_file_count = inventory_result.payload_chunk_file_count
         orphan_payload_chunk_file_count = 0
         payload_location_inventory_summary = {
@@ -3756,6 +4173,26 @@ def audit_event_ledger_stream(
             "blob_entry_reads": inventory_result.blob_entry_reads,
         }
     elif scan_orphan_payload_chunks:
+        # V2 has no descriptor namespace, but replay has already charged every
+        # manifest-part occurrence. Each exact-pinned digest-map reference
+        # additionally requires one physical chunk file during this full-prefix
+        # replay inventory. Prove M+R fits before opening either namespace;
+        # otherwise a sequence of valid-looking cursors could never complete.
+        v2_reference_count = pair.payload_chunk_count
+        if type(v2_reference_count) is not int or v2_reference_count < 0:
+            raise EventLedgerStreamAuditError(
+                "v2 payload chunk reference count is invalid"
+            )
+        minimum_v2_inventory_items = inventory_items_scanned + v2_reference_count
+        if minimum_v2_inventory_items > max_items_per_invocation:
+            raise EventLedgerStreamAuditError(
+                "v2 payload inventory cannot complete under the shared item budget: "
+                f"{inventory_items_scanned} manifest-part occurrence(s) were replayed and "
+                f"{v2_reference_count} physical chunk file(s) require at least "
+                f"{minimum_v2_inventory_items} items, but the selected profile allows "
+                f"{max_items_per_invocation}"
+            )
+
         iter_file_entries = getattr(port, "iter_file_entries", None)
         read_blob_entry = getattr(port, "read_blob_entry", None)
         has_file_entries = callable(iter_file_entries)
@@ -3775,6 +4212,7 @@ def audit_event_ledger_stream(
         payload_chunk_file_count = 0
         orphan_payload_chunk_file_count = 0
         indexed_payload_chunk_file_count = 0
+        payload_phase_item_position = 0
         try:
             for namespace in ("interactions", "artifacts"):
                 prefix = f"memory/v1/{namespace}/chunks/"
@@ -3782,9 +4220,21 @@ def audit_event_ledger_stream(
                 # retaining a corpus-sized set of paths or digests.
                 shard_counts = [0] * 256
                 inventory = (
-                    iter_file_entries(commit_sha, prefix)
-                    if use_blob_entries
-                    else iter_paths(commit_sha, prefix)
+                    iter_file_entries(
+                        commit_sha,
+                        prefix,
+                        # Reuse the exact namespace child already consumed by
+                        # manifest/descriptor reads during EventLedger replay.
+                        # GitDataPort adds its physical-walk child beneath this
+                        # scope, so replay plus inventory share one 262-GET ceiling.
+                        tree_get_budget=payload_namespace_tree_get_budgets[namespace],
+                    )
+                    if use_blob_entries and network_backed
+                    else (
+                        iter_file_entries(commit_sha, prefix)
+                        if use_blob_entries
+                        else iter_paths(commit_sha, prefix)
+                    )
                 )
                 for item in inventory:
                     if use_blob_entries:
@@ -3819,6 +4269,34 @@ def audit_event_ledger_stream(
                             f"payload chunk directory contains a non-canonical physical path: {exc}"
                         ) from exc
 
+                    # The iterator has yielded a real suffix item, but the
+                    # saved prefix remains the only portion this invocation
+                    # is allowed to claim as verified. Re-enumerate it all on
+                    # the next call instead of seeking to this ordinal.
+                    if (
+                        phase_target == "orphan_payload_chunks"
+                        and max_phase_items_per_invocation is not None
+                        and payload_phase_item_position
+                        >= payload_phase_prefix_position + max_phase_items_per_invocation
+                    ):
+                        if orphan_payload_chunk_file_count:
+                            raise EventLedgerStreamAuditError(
+                                "payload chunk inventory contains "
+                                f"{orphan_payload_chunk_file_count} unindexed orphan file(s)"
+                            )
+                        remaining_v2_files = max(
+                            0,
+                            v2_reference_count - payload_phase_item_position,
+                        )
+                        next_v2_batch_items = min(
+                            max_phase_items_per_invocation,
+                            max(1, remaining_v2_files),
+                        )
+                        ensure_payload_phase_next_batch_capacity(next_v2_batch_items)
+                        return build_partial_payload_inventory_result(
+                            payload_phase_item_position
+                        )
+
                     if shard_index is not None:
                         shard_counts[shard_index] += 1
                         if shard_counts[shard_index] > MAX_FILES_PER_PREFIX_SHARD:
@@ -3829,6 +4307,7 @@ def audit_event_ledger_stream(
 
                     consume_inventory_item("payload chunks")
                     payload_chunk_file_count += 1
+                    payload_phase_item_position += 1
                     chunk = (
                         read_blob_entry(entry)
                         if use_blob_entries
@@ -3887,6 +4366,13 @@ def audit_event_ledger_stream(
         except Exception as exc:
             raise EventLedgerStreamAuditError("streaming payload-chunk path enumeration failed") from exc
 
+        if (
+            phase_target == "orphan_payload_chunks"
+            and payload_phase_prefix_position > payload_phase_item_position
+        ):
+            raise EventLedgerStreamAuditError(
+                "phase-aware audit cursor position exceeds the exact-commit payload chunk inventory"
+            )
         if orphan_payload_chunk_file_count:
             raise EventLedgerStreamAuditError(
                 f"payload chunk directories contain {orphan_payload_chunk_file_count} unindexed orphan file(s)"
@@ -3910,12 +4396,104 @@ def audit_event_ledger_stream(
                 except EventLedgerStreamAuditError as exc:
                     raise CatalogueObjectAuditError(str(exc)) from exc
 
+            def preflight_catalogue_object_inventory(item_count: int) -> None:
+                required_items = inventory_items_scanned + item_count
+                if required_items > max_items_per_invocation:
+                    raise CatalogueObjectAuditError(
+                        "catalogue object inventory cannot complete under the shared item budget: "
+                        f"{inventory_items_scanned} replay item(s) plus {item_count} indexed object(s) "
+                        f"require {required_items} items, but the selected profile allows "
+                        f"{max_items_per_invocation}"
+                    )
+
+            def reserve_catalogue_object_batch(item_count: int) -> None:
+                if inventory_items_scanned + item_count > max_items_per_invocation:
+                    raise CatalogueObjectAuditError(
+                        "catalogue object phase cannot reserve the full next batch "
+                        "within the shared inventory budget"
+                    )
+
+            phase_prefix_position = (
+                terminal_phase_cursor.phase_position
+                if (
+                    terminal_phase_cursor is not None
+                    and terminal_phase_cursor.phase == "catalogue_objects"
+                )
+                else 0
+            )
             catalogue_object_summary = audit_catalogue_object_files(
                 port,
                 commit_sha,
                 page_size=page_size,
                 consume_inventory_item=consume_catalogue_object_item,
+                preflight_total_items=preflight_catalogue_object_inventory,
+                phase_position=phase_prefix_position,
+                max_phase_items_per_invocation=(
+                    max_phase_items_per_invocation
+                    if phase_target == "catalogue_objects"
+                    else None
+                ),
+                reserve_next_batch=(
+                    reserve_catalogue_object_batch
+                    if phase_target == "catalogue_objects"
+                    else None
+                ),
+                network_backed=network_backed,
+                tree_get_budget=payload_tree_get_budget or bootstrap_tree_get_budget,
             )
+            if not catalogue_object_summary.complete:
+                if (
+                    phase_target != "catalogue_objects"
+                    or catalogue_object_summary.next_position is None
+                ):
+                    raise CatalogueObjectAuditError(
+                        "catalogue object audit returned an incomplete result without "
+                        "a matching phase continuation position"
+                    )
+                phase_token = AuditResumeCursor.create(
+                    audit_profile,
+                    audit_snapshot,
+                    event_count=event_count,
+                    phase="catalogue_objects",
+                    phase_position=catalogue_object_summary.next_position,
+                ).encode()
+                return EventLedgerStreamAuditResult(
+                    commit_sha=commit_sha,
+                    root_sha256=head["root_sha256"],
+                    event_count=event_count,
+                    page_count=page_count,
+                    last_event_sha256=last_event_sha,
+                    event_record_file_count=event_record_file_count,
+                    orphan_event_record_count=orphan_event_record_count,
+                    payload_chunks_verified=payload_chunks_verified,
+                    payload_chunk_file_count=payload_chunk_file_count,
+                    orphan_payload_chunk_file_count=orphan_payload_chunk_file_count,
+                    taxonomy_snapshots_verified=taxonomy_snapshots_verified,
+                    taxonomy_snapshot_file_count=taxonomy_snapshot_file_count,
+                    orphan_taxonomy_snapshot_count=orphan_taxonomy_snapshot_count,
+                    facet_assignment_events_verified=facet_assignment_events_verified,
+                    facet_assignment_reviews_verified=facet_assignment_reviews_verified,
+                    facet_assignment_id_entries_verified=facet_assignment_id_entries_verified,
+                    facet_assignment_cardinality_groups_verified=facet_assignment_cardinality_groups_verified,
+                    facet_assignment_reference_file_count=facet_assignment_reference_file_count,
+                    orphan_facet_assignment_reference_count=orphan_facet_assignment_reference_count,
+                    entity_revisions_verified=entity_registry_summary["entity_revision_count"],
+                    entities_verified=entity_registry_summary["entity_count"],
+                    relation_revisions_verified=entity_registry_summary["relation_revision_count"],
+                    relations_verified=entity_registry_summary["relation_count"],
+                    complete=False,
+                    verified_event_count=event_count,
+                    next_cursor=phase_token,
+                    replayed_page_count=replayed_page_count,
+                    catalogue_object_files_verified=None,
+                    catalogue_object_bytes_verified=None,
+                    catalogue_object_family_counts=None,
+                    audit_profile_sha256=audit_profile_sha256,
+                    audit_report=build_report(audit_profile.required_phases[:-1]),
+                    inventory_items_scanned=inventory_items_scanned,
+                    resume_phase="catalogue_objects",
+                    verified_phase_items=catalogue_object_summary.next_position,
+                )
         except CatalogueObjectAuditError as exc:
             raise EventLedgerStreamAuditError(
                 f"catalogue object inventory audit failed: {exc}"
@@ -3970,7 +4548,7 @@ def audit_event_ledger_stream(
             "orphan_count": orphan_facet_assignment_reference_count or 0,
         }
     if scan_catalogue_objects:
-        if catalogue_object_summary is None:
+        if catalogue_object_summary is None or not catalogue_object_summary.complete:
             raise EventLedgerStreamAuditError(
                 "catalogue object audit was selected but no completed summary exists"
             )
@@ -4011,6 +4589,7 @@ def audit_event_ledger_stream(
         payload_chunks_verified=payload_chunks_verified,
         payload_chunk_file_count=payload_chunk_file_count,
         orphan_payload_chunk_file_count=orphan_payload_chunk_file_count,
+        payload_location_inventory_summary=payload_location_inventory_summary,
         taxonomy_snapshots_verified=taxonomy_snapshots_verified,
         taxonomy_snapshot_file_count=taxonomy_snapshot_file_count,
         orphan_taxonomy_snapshot_count=orphan_taxonomy_snapshot_count,

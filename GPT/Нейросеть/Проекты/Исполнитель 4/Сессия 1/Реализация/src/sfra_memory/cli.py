@@ -85,7 +85,7 @@ def _parser() -> argparse.ArgumentParser:
         "--max-items-per-invocation",
         type=int,
         default=MAX_AUDIT_ITEMS_PER_INVOCATION,
-        help="maximum inventory files/objects across all requested scans in this invocation (default: 100000)",
+        help=f"maximum inventory files/objects across all requested scans in this invocation (default: {MAX_AUDIT_ITEMS_PER_INVOCATION})",
     )
     event_audit.add_argument(
         "--max-phase-items-per-invocation",

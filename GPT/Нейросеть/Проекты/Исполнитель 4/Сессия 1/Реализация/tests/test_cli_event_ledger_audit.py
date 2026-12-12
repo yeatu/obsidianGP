@@ -6,6 +6,7 @@ import json
 import pytest
 
 from sfra_memory import cli
+from sfra_memory.audit_contract import MAX_AUDIT_ITEMS_PER_INVOCATION
 from sfra_memory.event_ledger import EventLedgerStreamAuditError
 
 
@@ -249,3 +250,39 @@ def test_candidate_event_audit_cli_keeps_event_and_phase_cursors_mutually_exclus
     assert output.out == ""
     assert "event-page and phase-aware audit cursors cannot be used together" in output.err
     assert "Traceback" not in output.err
+
+
+def test_candidate_event_audit_cli_forwards_catalogue_object_phase_cursor(monkeypatch, capsys):
+    calls = install(monkeypatch)
+    phase_cursor = "sfra.memory.audit-resume-cursor.v1:catalogue-object-synthetic"
+
+    assert cli.main([
+        "audit-event-ledger",
+        "--repository", "yeatu/obsidianGP",
+        "--commit-sha", PINNED_SHA,
+        "--scan-catalogue-objects",
+        "--phase-resume-cursor", phase_cursor,
+        "--max-pages", "1",
+        "--max-work-pages", "1",
+        "--max-items-per-invocation", "20",
+        "--max-phase-items-per-invocation", "1",
+    ]) == 0
+
+    output = capsys.readouterr()
+    assert output.err == ""
+    assert calls[0]["scan_catalogue_objects"] is True
+    assert calls[0]["phase_resume_cursor"] == phase_cursor
+    assert calls[0]["resume_cursor"] is None
+    assert calls[0]["max_work_pages"] == 1
+    assert calls[0]["max_items_per_invocation"] == 20
+    assert calls[0]["max_phase_items_per_invocation"] == 1
+
+
+def test_candidate_event_audit_cli_help_reports_configured_inventory_default(capsys):
+    with pytest.raises(SystemExit) as exit_info:
+        cli.main(["audit-event-ledger", "--help"])
+
+    assert exit_info.value.code == 0
+    output = capsys.readouterr()
+    assert f"default: {MAX_AUDIT_ITEMS_PER_INVOCATION}" in output.out
+    assert "default: 100000" not in output.out
