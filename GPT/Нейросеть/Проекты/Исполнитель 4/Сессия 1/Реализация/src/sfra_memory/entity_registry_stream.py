@@ -39,7 +39,6 @@ class _RelationRef:
     source_entity_id: str
     target_entity_id: str
     position: int
-    object_sha256: str | None
 
 
 class EntityRegistryStreamAudit:
