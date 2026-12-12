@@ -196,10 +196,10 @@ def test_query_memory_merges_three_families_on_one_pinned_commit(monkeypatch):
     reader = MemoryReader(InteractionFacetPort())
     calls = []
 
-    def fake_knowledge(required_facets=(), **kwargs):
-        calls.append(("knowledge", kwargs["commit_sha"]))
+    def fake_knowledge(head, catalogue, required_facets=(), **kwargs):
+        calls.append(("knowledge", head))
         return {
-            "memory_commit_sha": kwargs["commit_sha"],
+            "memory_commit_sha": head,
             "taxonomy_id": "interaction-query",
             "taxonomy_version": 1,
             "results": [
@@ -209,12 +209,12 @@ def test_query_memory_merges_three_families_on_one_pinned_commit(monkeypatch):
             "total_matches": 2,
         }
 
-    def fake_artifacts(**kwargs):
-        calls.append(("artifacts", kwargs["commit_sha"]))
+    def fake_artifacts(head, catalogue, **kwargs):
+        calls.append(("artifacts", head))
         return [_artifact_item("2026-12-09T12:00:03Z", "c")]
 
-    monkeypatch.setattr(reader, "query_knowledge_records", fake_knowledge)
-    monkeypatch.setattr(reader, "query_artifacts", fake_artifacts)
+    monkeypatch.setattr(reader, "_query_knowledge_records_from_snapshot", fake_knowledge)
+    monkeypatch.setattr(reader, "_query_artifacts_from_snapshot", fake_artifacts)
 
     result = reader.query_memory_records(
         [INTERACTION_FACET],
@@ -243,20 +243,20 @@ def test_query_memory_merges_three_families_on_one_pinned_commit(monkeypatch):
 def test_query_memory_reports_a_lower_bound_when_artifact_window_is_full(monkeypatch):
     reader = MemoryReader(InteractionFacetPort())
 
-    def fake_knowledge(required_facets=(), **kwargs):
+    def fake_knowledge(head, catalogue, required_facets=(), **kwargs):
         return {
-            "memory_commit_sha": kwargs["commit_sha"],
+            "memory_commit_sha": head,
             "taxonomy_id": "interaction-query",
             "taxonomy_version": 1,
             "results": [_knowledge_item("2026-12-09T12:00:01Z", "a")],
             "total_matches": 2,
         }
 
-    def fake_artifacts(**kwargs):
+    def fake_artifacts(head, catalogue, **kwargs):
         return [_artifact_item(f"2026-12-09T12:00:{i:02d}Z", "c") for i in range(1, 2)]
 
-    monkeypatch.setattr(reader, "query_knowledge_records", fake_knowledge)
-    monkeypatch.setattr(reader, "query_artifacts", fake_artifacts)
+    monkeypatch.setattr(reader, "_query_knowledge_records_from_snapshot", fake_knowledge)
+    monkeypatch.setattr(reader, "_query_artifacts_from_snapshot", fake_artifacts)
 
     result = reader.query_memory_records(
         [INTERACTION_FACET],
@@ -307,8 +307,16 @@ def test_family_queries_select_newest_created_records_before_applying_limit(monk
     ]
 
     monkeypatch.setattr(reader, "_load_current_taxonomy", lambda head, catalogue: taxonomy)
-    monkeypatch.setattr(reader, "list_knowledge_records", lambda **kwargs: knowledge_items)
-    monkeypatch.setattr(reader, "list_interactions", lambda **kwargs: interaction_items)
+    monkeypatch.setattr(
+        reader,
+        "_list_knowledge_records_from_snapshot",
+        lambda head, catalogue, **kwargs: knowledge_items,
+    )
+    monkeypatch.setattr(
+        reader,
+        "_list_interactions_from_snapshot",
+        lambda head, catalogue, **kwargs: interaction_items,
+    )
     monkeypatch.setattr(
         reader_module,
         "filter_candidates_by_facets",
@@ -353,9 +361,14 @@ def test_artifact_query_scans_bounded_family_before_selecting_newest_window(monk
         artifacts_by_digest[digest] = record
 
     # Deliberately make catalogue append order differ from creation-time order.
-    reader._snapshot = lambda commit_sha=None: (
+    reader._snapshot = lambda commit_sha=None, **kwargs: (
         HEAD,
-        {"computation_artifacts": [artifacts[0], artifacts[1], artifacts[2], artifacts[3]], "facet_assignments": []},
+        {
+            "format": "sfra.memory.catalogue.v1",
+            "schema_version": 1,
+            "computation_artifacts": [artifacts[0], artifacts[1], artifacts[2], artifacts[3]],
+            "facet_assignments": [],
+        },
     )
     reader._load_object = lambda head, digest: artifacts_by_digest[digest]
     monkeypatch.setattr(reader, "_load_current_taxonomy", lambda head, catalogue: _taxonomy())
@@ -385,20 +398,20 @@ def test_query_memory_sorts_legacy_candidates_without_string_timestamps_last(mon
     legacy["record"]["created_at"] = None
     dated = _knowledge_item("2026-12-09T12:00:02Z", "b")
 
-    def fake_knowledge(required_facets=(), **kwargs):
+    def fake_knowledge(head, catalogue, required_facets=(), **kwargs):
         return {
-            "memory_commit_sha": kwargs["commit_sha"],
+            "memory_commit_sha": head,
             "taxonomy_id": "interaction-query",
             "taxonomy_version": 1,
             "results": [legacy, dated],
             "total_matches": 2,
         }
 
-    def fake_artifacts(**kwargs):
+    def fake_artifacts(head, catalogue, **kwargs):
         return [_artifact_item("2026-12-09T10:00:00+09:00", "c")]
 
-    monkeypatch.setattr(reader, "query_knowledge_records", fake_knowledge)
-    monkeypatch.setattr(reader, "query_artifacts", fake_artifacts)
+    monkeypatch.setattr(reader, "_query_knowledge_records_from_snapshot", fake_knowledge)
+    monkeypatch.setattr(reader, "_query_artifacts_from_snapshot", fake_artifacts)
 
     result = reader.query_memory_records(
         [INTERACTION_FACET],
