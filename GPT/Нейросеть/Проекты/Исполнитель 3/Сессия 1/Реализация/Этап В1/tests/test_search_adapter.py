@@ -336,6 +336,9 @@ def test_adapter_requires_literal_task_line_in_verified_e1_text():
         "node_semantic": "Нужно определить и разработать правила.",
         "node_exact": "Параграф.\n- [x] Исправить буквальный фильтр.",
     }
+    for hit in (semantic_hit, exact_hit):
+        hit["raw_text"] = source_text[hit["node_id"]]
+        hit["content_hash"] = _hash(hit["raw_text"])
     def read_node(node_id, expected_hash, snapshot):
         return _source(semantic_hit if node_id == "node_semantic" else exact_hit, source_text[node_id])
     adapter = make_test_search_adapter(
