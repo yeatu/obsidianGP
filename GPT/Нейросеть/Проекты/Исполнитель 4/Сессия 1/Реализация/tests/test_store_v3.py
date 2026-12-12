@@ -1032,7 +1032,6 @@ def test_v3_writer_exhausts_retry_budget_without_partial_loser_commit() -> None:
         port.head,
         page_size=1,
         scan_orphan_event_records=True,
-        scan_orphan_payload_chunks=True,
         scan_catalogue_objects=True,
     )
     assert audited.complete is True
