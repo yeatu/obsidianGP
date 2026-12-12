@@ -634,3 +634,15 @@ Exact-head results only. All implementation PRs below remain Draft/open and unme
 - **#990 combined key/descriptor corruption matrix:** HEAD `6f8c3f8c14302d36340588eb8d937d3968c7d180`, based on #987. Foundation **930 passed in 136.08s** (#49016880967); Producer **2 passed** (#49016880935). Covers key-type rejection and 14 malformed ordered/mapping/membership child descriptors, failing after one pinned root read and before child NodeRef construction.
 
 All candidates remain synthetic-only and Draft/unmerged pending dependency sequence and owner acceptance. No production writes, source/Vault reads, migration, taxonomy approval/activation, W1, deployment or Gateway activity is included.
+
+
+
+## Reader facet-query preflight — exact-head completion, 12 December 2026
+
+- **#997** exact HEAD `5bff749497f7f779edd504d3f9ae55c300a499e1`, based on #986 `023fee698aa6c5a3f8c9a888fc9aff4f35bb125d`.
+- Foundation **1,058 passed in 104.66s** (#49018623330); Synthetic Producer Integration **2 passed** (#49018623277).
+- One shared preflight now guards all four public facet-query entry points: Knowledge, Interaction, Computation Artifact and combined `query_memory_records()`. It validates required/excluded filter containers and members, non-empty `facet_id`, mode, exact boolean `include_descendants`, states sequence/state enum and exact-int limits before snapshot I/O. Tests use fail-fast snapshot sentinels.
+- Artifact limit is separately bounded to 1..500; Knowledge/Interaction to 1..1000; combined remains 1..500.
+- **#997 is the preferred complete candidate over #995.** #995 passed on its own earlier SHA, but covered only three APIs and included a `states=None` facet-engine semantic change outside the public query signature contract. No PR was merged or closed.
+
+All candidates remain Draft/open pending owner acceptance and dependency sequencing. No production writes, source/Vault reads, migration, taxonomy approval/activation, W1, deployment or Gateway activity.
