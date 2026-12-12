@@ -3460,7 +3460,7 @@ def test_v3_high_level_artifact_writer_fast_forward_retry_preserves_payload_maps
             id="event-sequence-mismatch",
         ),
         pytest.param(
-            {"previous_event_sha256": "b" * 64},
+            {"previous_event_sha256": "sha256:" + ("b" * 64)},
             None,
             "previous-event hash chain",
             False,
