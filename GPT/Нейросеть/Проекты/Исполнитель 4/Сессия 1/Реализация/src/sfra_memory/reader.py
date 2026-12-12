@@ -516,6 +516,205 @@ class MemoryReader:
         return self._json_object(raw, "memory object")
 
 
+    def _catalogue_family_digests(
+        self,
+        head: str,
+        catalogue: Mapping[str, Any],
+        family: str,
+        *,
+        maximum: int,
+    ) -> list[str]:
+        """Read one family at a pinned snapshot, paging candidate-v2 B+ indexes.
+
+        The record-hydration APIs deliberately retain their existing per-family
+        object-count ceilings. Candidate-v2 references are fetched in bounded
+        128-entry pages rather than materializing the catalogue root's B+ index.
+        """
+        if family not in {
+            "knowledge_records",
+            "interaction_records",
+            "facet_assignments",
+            "computation_artifacts",
+        }:
+            raise MemoryReadError("catalogue family is unsupported")
+        if type(maximum) is not int or maximum < 0:
+            raise MemoryReadError("catalogue family bound is invalid")
+
+        if catalogue.get("format") == "sfra.memory.catalogue.v1":
+            digests = catalogue.get(family)
+            if not isinstance(digests, list) or len(digests) > maximum:
+                raise MemoryReadError(f"catalogue {family} is invalid or exceeds its bounded read contract")
+            if any(not isinstance(item, str) or not _SHA256_RE.fullmatch(item) for item in digests):
+                raise MemoryReadError(f"catalogue {family} contains an invalid digest reference")
+            if len(set(digests)) != len(digests):
+                raise MemoryReadError(f"catalogue {family} contains duplicate references")
+            return list(digests)
+
+        if catalogue.get("format") != "sfra.memory.catalogue.v2":
+            raise MemoryReadError("catalogue format is unsupported for family pagination")
+        indexes = catalogue.get("catalogue_indexes")
+        expected_families = {
+            "knowledge_records",
+            "interaction_records",
+            "facet_assignments",
+            "computation_artifacts",
+        }
+        if not isinstance(indexes, Mapping) or set(indexes) != expected_families:
+            raise MemoryReadError("v2 catalogue family index map is malformed")
+        pointer = indexes.get(family)
+        count = pointer.get("count") if isinstance(pointer, Mapping) else None
+        if type(count) is not int or not 0 <= count <= maximum:
+            raise MemoryReadError(
+                f"v2 catalogue {family} exceeds its bounded object hydration limit"
+            )
+
+        page_size = 128
+        cursor: str | None = None
+        seen_cursors: set[str] = set()
+        seen_digests: set[str] = set()
+        digests: list[str] = []
+        observed = 0
+        while True:
+            page = self.read_catalogue_page(
+                family,
+                cursor=cursor,
+                limit=page_size,
+                commit_sha=head,
+            )
+            items = page.get("items")
+            next_cursor = page.get("next_cursor")
+            if (
+                page.get("memory_commit_sha") != head
+                or page.get("catalogue_format") != "sfra.memory.catalogue.v2"
+                or page.get("family") != family
+                or not isinstance(items, list)
+                or len(items) > page_size
+            ):
+                raise MemoryReadError(f"v2 {family} page is not bound to the requested exact snapshot")
+            if not items and (observed < count or cursor is not None):
+                raise MemoryReadError(f"v2 {family} pagination returned an unexpected empty page")
+            if any(not isinstance(item, str) or not _SHA256_RE.fullmatch(item) for item in items):
+                raise MemoryReadError(f"v2 {family} page contains an invalid object reference")
+            for digest in items:
+                if digest in seen_digests:
+                    raise MemoryReadError(f"v2 {family} pages contain duplicate object references")
+                seen_digests.add(digest)
+            observed += len(items)
+            if observed > count:
+                raise MemoryReadError(f"v2 {family} pages exceed their declared root count")
+            digests.extend(items)
+
+            if next_cursor is None:
+                if observed != count:
+                    raise MemoryReadError(f"v2 {family} pages do not cover their declared root count")
+                break
+            if len(items) != page_size or observed >= count:
+                raise MemoryReadError(f"v2 {family} pagination cursor is inconsistent with its root count")
+            if next_cursor in seen_cursors:
+                raise MemoryReadError(f"v2 {family} pagination cursor repeated")
+            seen_cursors.add(next_cursor)
+            cursor = next_cursor
+
+        return digests
+
+    def _load_v2_catalogue_object(
+        self,
+        head: str,
+        object_sha256: str,
+        *,
+        label: str,
+    ) -> dict[str, Any]:
+        """Load one canonical candidate-v2 content-addressed object at an exact commit."""
+        if not isinstance(object_sha256, str) or not _SHA256_RE.fullmatch(object_sha256):
+            raise MemoryReadError(f"{label} reference is not an exact SHA-256 identity")
+        path = f"{MEMORY_ROOT}objects/sha256/{object_sha256.split(':', 1)[1]}.json"
+        raw = self._read_exact_file(head, path)
+        if (
+            not isinstance(raw, bytes)
+            or not raw
+            or len(raw) > MAX_BLOB_BYTES
+            or content_digest(raw) != object_sha256
+        ):
+            raise MemoryReadError(f"{label} is missing, oversized or has a digest mismatch")
+        value = self._json_object(raw, label)
+        try:
+            canonical = canonical_json_bytes(value)
+        except (TypeError, ValueError):
+            raise MemoryReadError(f"{label} cannot be represented as canonical JSON") from None
+        if canonical != raw:
+            raise MemoryReadError(f"{label} is not canonical JSON")
+        return value
+
+    def _candidate_v2_facet_assignments(
+        self,
+        head: str,
+        catalogue: Mapping[str, Any],
+        taxonomy: Mapping[str, Any],
+        *,
+        digests: Sequence[str] | None = None,
+    ) -> list[tuple[str, dict[str, Any]]]:
+        """Load and validate the bounded v2 assignment stream in append order.
+
+        A caller that already paged the assignment family passes that validated
+        sequence so one family query does not repeat the same B+ traversal.
+        """
+        if digests is None:
+            digests = self._catalogue_family_digests(
+                head,
+                catalogue,
+                "facet_assignments",
+                maximum=_MAX_FACET_ASSIGNMENTS,
+            )
+        if (
+            isinstance(digests, (str, bytes))
+            or not isinstance(digests, Sequence)
+            or len(digests) > _MAX_FACET_ASSIGNMENTS
+            or any(not isinstance(item, str) or not _SHA256_RE.fullmatch(item) for item in digests)
+            or len(set(digests)) != len(digests)
+        ):
+            raise MemoryReadError("v2 facet assignment digest sequence is invalid or duplicated")
+        prior: list[Mapping[str, Any]] = []
+        result: list[tuple[str, dict[str, Any]]] = []
+        for digest in digests:
+            assignment = self._load_v2_catalogue_object(
+                head,
+                digest,
+                label="v2 facet assignment object",
+            )
+            if (
+                assignment.get("format") != "sfra.facet-assignment.v1"
+                or type(assignment.get("schema_version")) is not int
+                or assignment.get("schema_version") != 1
+                or assignment.get("assignment_id") != logical_record_id(assignment, "assignment_id")
+            ):
+                raise MemoryReadError("v2 facet assignment canonical identity or schema is invalid")
+            # Reject malformed target structure before taxonomy validation.
+            # This keeps the public failure contract deterministic and avoids
+            # sending an invalid target into downstream facet applicability logic.
+            target = assignment.get("target")
+            if (
+                not isinstance(target, Mapping)
+                or not isinstance(target.get("target_type"), str)
+                or not target.get("target_type")
+                or not isinstance(target.get("target_id"), str)
+                or not target.get("target_id")
+            ):
+                raise MemoryReadError("v2 facet assignment target identity is malformed")
+            try:
+                validate_facet_assignment(
+                    assignment,
+                    taxonomy,
+                    existing_assignments=prior,
+                )
+            except FacetValidationError:
+                raise MemoryReadError(
+                    "v2 facet assignment does not validate against its exact taxonomy"
+                ) from None
+            prior.append(assignment)
+            result.append((digest, assignment))
+        return result
+
+
     def _load_current_taxonomy(
         self,
         head: str,
@@ -649,21 +848,28 @@ class MemoryReader:
         """List assignments belonging to the exact current taxonomy version."""
         if limit is not None and (type(limit) is not int or not 1 <= limit <= _MAX_FACET_ASSIGNMENTS):
             raise ValueError("limit must be between 1 and 5000")
-        head, catalogue = self._snapshot(commit_sha)
+        head, catalogue = self._snapshot(commit_sha, allow_v2=True)
         taxonomy = self._load_current_taxonomy(head, catalogue)
-        digests = catalogue.get("facet_assignments", [])
-        if not isinstance(digests, list) or len(digests) > _MAX_FACET_ASSIGNMENTS:
-            raise MemoryReadError("catalogue facet_assignments exceeds its bounded read contract")
+        candidate_v2 = catalogue.get("format") == "sfra.memory.catalogue.v2"
+        if candidate_v2:
+            assignment_items = self._candidate_v2_facet_assignments(head, catalogue, taxonomy)
+        else:
+            digests = catalogue.get("facet_assignments", [])
+            if not isinstance(digests, list) or len(digests) > _MAX_FACET_ASSIGNMENTS:
+                raise MemoryReadError("catalogue facet_assignments exceeds its bounded read contract")
+            prior: list[Mapping[str, Any]] = []
+            assignment_items = []
+            for digest in digests:
+                assignment = self._load_facet_assignment(
+                    head,
+                    digest,
+                    taxonomy,
+                    existing_assignments=prior,
+                )
+                prior.append(assignment)
+                assignment_items.append((digest, assignment))
         result: list[dict[str, Any]] = []
-        existing_assignments: list[Mapping[str, Any]] = []
-        for digest in digests:
-            assignment = self._load_facet_assignment(
-                head,
-                digest,
-                taxonomy,
-                existing_assignments=existing_assignments,
-            )
-            existing_assignments.append(assignment)
+        for digest, assignment in assignment_items:
             target = assignment.get("target", {})
             if target_id is not None and target.get("target_id") != target_id:
                 continue
@@ -678,32 +884,55 @@ class MemoryReader:
         limit: int | None = None,
         commit_sha: str | None = None,
     ) -> list[dict[str, Any]]:
-        """Load knowledge records and hydrate target-matched assignments from one snapshot.
+        """List v1 knowledge records; candidate-v2 callers use bounded query paths."""
+        head, catalogue = self._snapshot(commit_sha)
+        return self._list_knowledge_records_from_snapshot(head, catalogue, limit=limit)
 
-        Knowledge record objects are immutable. New facet assignments therefore
-        arrive only through the append-only catalogue and must not require
-        rewriting the record's original ``facet_assignments`` back-reference list.
+    def _list_knowledge_records_from_snapshot(
+        self,
+        head: str,
+        catalogue: Mapping[str, Any],
+        *,
+        limit: int | None = None,
+        candidate_v2_assignment_items: Sequence[tuple[str, dict[str, Any]]] | None = None,
+        taxonomy: Mapping[str, Any] | None = None,
+    ) -> list[dict[str, Any]]:
+        """Hydrate knowledge records and target-matched assignments at one exact snapshot.
+
+        Candidate-v2 query callers enter through this private, page-backed path.
+        Public full-list compatibility APIs remain restricted to v1 catalogues.
         """
         if limit is not None and (type(limit) is not int or not 1 <= limit <= _MAX_KNOWLEDGE_RECORDS):
             raise ValueError("limit must be between 1 and 1000")
-        head, catalogue = self._snapshot(commit_sha)
-        taxonomy = self._load_current_taxonomy(head, catalogue)
-        digests = catalogue.get("knowledge_records", [])
-        if not isinstance(digests, list) or len(digests) > _MAX_KNOWLEDGE_RECORDS:
-            raise MemoryReadError("catalogue knowledge_records exceeds its bounded read limit")
-        if any(not isinstance(item, str) or not _SHA256_RE.fullmatch(item) for item in digests):
-            raise MemoryReadError("catalogue knowledge record reference is invalid")
-        if len(set(digests)) != len(digests):
-            raise MemoryReadError("catalogue knowledge_records contains duplicate references")
-
-        assignment_digests = catalogue.get("facet_assignments", [])
-        if (
-            not isinstance(assignment_digests, list)
-            or len(assignment_digests) > _MAX_FACET_ASSIGNMENTS
-            or any(not isinstance(item, str) or not _SHA256_RE.fullmatch(item) for item in assignment_digests)
-            or len(set(assignment_digests)) != len(assignment_digests)
-        ):
-            raise MemoryReadError("catalogue facet_assignments exceeds its bounded read contract")
+        candidate_v2 = catalogue.get("format") == "sfra.memory.catalogue.v2"
+        taxonomy = taxonomy if taxonomy is not None else self._load_current_taxonomy(head, catalogue)
+        digests = self._catalogue_family_digests(
+            head,
+            catalogue,
+            "knowledge_records",
+            maximum=_MAX_KNOWLEDGE_RECORDS,
+        )
+        if candidate_v2_assignment_items is not None:
+            if not candidate_v2:
+                raise MemoryReadError("candidate-v2 assignment context was supplied for a v1 snapshot")
+            assignment_digests = [digest for digest, _assignment in candidate_v2_assignment_items]
+            candidate_v2_assignments = dict(candidate_v2_assignment_items)
+        else:
+            assignment_digests = self._catalogue_family_digests(
+                head,
+                catalogue,
+                "facet_assignments",
+                maximum=_MAX_FACET_ASSIGNMENTS,
+            )
+            candidate_v2_assignments = (
+                dict(self._candidate_v2_facet_assignments(
+                    head,
+                    catalogue,
+                    taxonomy,
+                    digests=assignment_digests,
+                ))
+                if candidate_v2 else {}
+            )
 
         # Validate the complete assignment stream in append order, including
         # supersession relationships, before hydrating any family-specific view.
@@ -712,12 +941,15 @@ class MemoryReader:
         catalogue_assignments: dict[str, dict[str, Any]] = {}
         prior_assignments: list[Mapping[str, Any]] = []
         for assignment_digest in assignment_digests:
-            assignment = self._load_facet_assignment(
-                head,
-                assignment_digest,
-                taxonomy,
-                existing_assignments=prior_assignments,
-            )
+            if candidate_v2:
+                assignment = candidate_v2_assignments[assignment_digest]
+            else:
+                assignment = self._load_facet_assignment(
+                    head,
+                    assignment_digest,
+                    taxonomy,
+                    existing_assignments=prior_assignments,
+                )
             prior_assignments.append(assignment)
             catalogue_assignments[assignment_digest] = assignment
             target = assignment.get("target")
@@ -735,7 +967,16 @@ class MemoryReader:
 
         loaded_records: list[tuple[str, dict[str, Any]]] = []
         for digest in digests:
-            record = self._load_object(head, digest)
+            record = (
+                self._load_v2_catalogue_object(head, digest, label="v2 knowledge object")
+                if candidate_v2 else self._load_object(head, digest)
+            )
+            if candidate_v2 and (
+                type(record.get("schema_version")) is not int
+                or record.get("schema_version") != 1
+                or record.get("record_id") != logical_record_id(record, "record_id")
+            ):
+                raise MemoryReadError("v2 knowledge record schema or logical identity is invalid")
             if record.get("format") != "sfra.knowledge-record.v1":
                 raise MemoryReadError("knowledge catalogue points to a different record type")
             record_id = record.get("record_id")
@@ -1010,9 +1251,22 @@ class MemoryReader:
                     if (
                         canonical_json_bytes(assignment) != assignment_raw
                         or assignment.get("format") != "sfra.facet-assignment.v1"
+                        or type(assignment.get("schema_version")) is not int
+                        or assignment.get("schema_version") != 1
                         or assignment.get("assignment_id") != logical_record_id(assignment, "assignment_id")
                     ):
-                        raise MemoryReadError("v2 facet assignment canonical form or logical identity is invalid")
+                        raise MemoryReadError(
+                            "v2 facet assignment schema, canonical form or logical identity is invalid"
+                        )
+                    target = assignment.get("target")
+                    if (
+                        not isinstance(target, Mapping)
+                        or not isinstance(target.get("target_type"), str)
+                        or not target.get("target_type")
+                        or not isinstance(target.get("target_id"), str)
+                        or not target.get("target_id")
+                    ):
+                        raise MemoryReadError("v2 facet assignment target identity is malformed")
                     try:
                         validate_facet_assignment(
                             assignment,
@@ -1024,12 +1278,8 @@ class MemoryReader:
                             "v2 facet assignment does not validate against its exact taxonomy"
                         ) from None
                     prior_assignments.append(assignment)
-
-                    target = assignment.get("target")
-                    if not isinstance(target, Mapping):
-                        raise MemoryReadError("v2 facet assignment target is malformed")
-                    target_type = target.get("target_type")
-                    target_id = target.get("target_id")
+                    target_type = target["target_type"]
+                    target_id = target["target_id"]
                     selected_record: Mapping[str, Any] | None = None
                     if target_type == "entity":
                         selected_record = registry["entities"].get(target_id)
@@ -1250,11 +1500,42 @@ class MemoryReader:
         commit_sha: str | None = None,
     ) -> dict[str, Any]:
         """Query hydrated knowledge records using the current, versioned facet taxonomy."""
+        head, catalogue = self._snapshot(commit_sha, allow_v2=True)
+        return self._query_knowledge_records_from_snapshot(
+            head,
+            catalogue,
+            required_facets,
+            mode=mode,
+            exclude=exclude,
+            states=states,
+            include_descendants=include_descendants,
+            limit=limit,
+        )
+
+    def _query_knowledge_records_from_snapshot(
+        self,
+        head: str,
+        catalogue: Mapping[str, Any],
+        required_facets: tuple[Mapping[str, Any], ...] | list[Mapping[str, Any]] = (),
+        *,
+        mode: str = "all",
+        exclude: tuple[Mapping[str, Any], ...] | list[Mapping[str, Any]] = (),
+        states: tuple[str, ...] = ("confirmed",),
+        include_descendants: bool = False,
+        limit: int = 100,
+        candidate_v2_assignment_items: Sequence[tuple[str, dict[str, Any]]] | None = None,
+        _taxonomy: Mapping[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Query one exact snapshot, optionally reusing its private validated assignment stream."""
         if type(limit) is not int or not 1 <= limit <= 1000:
             raise ValueError("limit must be between 1 and 1000")
-        head, catalogue = self._snapshot(commit_sha)
-        taxonomy = self._load_current_taxonomy(head, catalogue)
-        records = self.list_knowledge_records(commit_sha=head)
+        taxonomy = _taxonomy if _taxonomy is not None else self._load_current_taxonomy(head, catalogue)
+        records = self._list_knowledge_records_from_snapshot(
+            head,
+            catalogue,
+            candidate_v2_assignment_items=candidate_v2_assignment_items,
+            taxonomy=taxonomy,
+        )
         selected = filter_candidates_by_facets(
             records,
             required_facets,
@@ -1276,7 +1557,7 @@ class MemoryReader:
             "results": selected[:limit],
             "total_matches": len(selected),
         }
-
+    
     def list_interactions(
         self,
         *,
@@ -1285,20 +1566,50 @@ class MemoryReader:
         limit: int | None = None,
         commit_sha: str | None = None,
     ) -> list[dict[str, Any]]:
-        """List persisted interactions and hydrate assignments from the same pinned catalogue."""
+        """List v1 interactions; candidate-v2 callers use bounded query paths."""
+        head, catalogue = self._snapshot(commit_sha)
+        return self._list_interactions_from_snapshot(
+            head,
+            catalogue,
+            session_id=session_id,
+            states=states,
+            limit=limit,
+        )
+
+    def _list_interactions_from_snapshot(
+        self,
+        head: str,
+        catalogue: Mapping[str, Any],
+        *,
+        session_id: str | None = None,
+        states: tuple[str, ...] | None = None,
+        limit: int | None = None,
+        candidate_v2_assignment_items: Sequence[tuple[str, dict[str, Any]]] | None = None,
+        taxonomy: Mapping[str, Any] | None = None,
+    ) -> list[dict[str, Any]]:
+        """Hydrate interactions from one exact snapshot, paging candidate-v2 families."""
         if limit is not None and (type(limit) is not int or not 1 <= limit <= _MAX_INTERACTION_RECORDS):
             raise ValueError("limit must be between 1 and 1000")
-        head, catalogue = self._snapshot(commit_sha)
-        digests = catalogue.get("interaction_records", [])
-        if not isinstance(digests, list):
-            raise MemoryReadError("catalogue interaction_records is invalid")
-        if len(digests) > _MAX_INTERACTION_RECORDS:
-            raise MemoryReadError("interaction catalogue exceeds the bounded read limit")
+        candidate_v2 = catalogue.get("format") == "sfra.memory.catalogue.v2"
+        digests = self._catalogue_family_digests(
+            head,
+            catalogue,
+            "interaction_records",
+            maximum=_MAX_INTERACTION_RECORDS,
+        )
 
         records: list[dict[str, Any]] = []
         records_by_id: dict[str, dict[str, Any]] = {}
         for digest in digests:
-            record = self._load_object(head, digest)
+            record = (
+                self._load_v2_catalogue_object(head, digest, label="v2 interaction object")
+                if candidate_v2 else self._load_object(head, digest)
+            )
+            if candidate_v2 and (
+                type(record.get("schema_version")) is not int
+                or record.get("schema_version") != 1
+            ):
+                raise MemoryReadError("v2 interaction object has an unsupported schema version")
             if record.get("format") != "sfra.interaction-record.v1":
                 raise MemoryReadError("interaction catalogue points to a different record type")
             interaction_id = record.get("interaction_id")
@@ -1316,19 +1627,39 @@ class MemoryReader:
             records.append(item)
             records_by_id[interaction_id] = item
 
-        assignment_digests = catalogue.get("facet_assignments", [])
-        if not isinstance(assignment_digests, list) or len(assignment_digests) > _MAX_FACET_ASSIGNMENTS:
-            raise MemoryReadError("catalogue facet_assignments exceeds its bounded read contract")
+        if candidate_v2_assignment_items is not None:
+            if not candidate_v2:
+                raise MemoryReadError("candidate-v2 assignment context was supplied for a v1 snapshot")
+            assignment_digests = [digest for digest, _assignment in candidate_v2_assignment_items]
+            candidate_v2_assignments = dict(candidate_v2_assignment_items)
+        else:
+            assignment_digests = self._catalogue_family_digests(
+                head,
+                catalogue,
+                "facet_assignments",
+                maximum=_MAX_FACET_ASSIGNMENTS,
+            )
+            candidate_v2_assignments = {}
         if assignment_digests:
-            taxonomy = self._load_current_taxonomy(head, catalogue)
+            taxonomy = taxonomy if taxonomy is not None else self._load_current_taxonomy(head, catalogue)
+            if candidate_v2 and candidate_v2_assignment_items is None:
+                candidate_v2_assignments = dict(self._candidate_v2_facet_assignments(
+                    head,
+                    catalogue,
+                    taxonomy,
+                    digests=assignment_digests,
+                ))
             existing_assignments: list[Mapping[str, Any]] = []
             for assignment_digest in assignment_digests:
-                assignment = self._load_facet_assignment(
-                    head,
-                    assignment_digest,
-                    taxonomy,
-                    existing_assignments=existing_assignments,
-                )
+                if candidate_v2:
+                    assignment = candidate_v2_assignments[assignment_digest]
+                else:
+                    assignment = self._load_facet_assignment(
+                        head,
+                        assignment_digest,
+                        taxonomy,
+                        existing_assignments=existing_assignments,
+                    )
                 existing_assignments.append(assignment)
                 target = assignment.get("target")
                 if not isinstance(target, Mapping) or target.get("target_type") != "interaction":
@@ -1368,11 +1699,42 @@ class MemoryReader:
         commit_sha: str | None = None,
     ) -> dict[str, Any]:
         """Query interaction records using taxonomy assignments from one exact memory snapshot."""
+        head, catalogue = self._snapshot(commit_sha, allow_v2=True)
+        return self._query_interactions_from_snapshot(
+            head,
+            catalogue,
+            required_facets,
+            mode=mode,
+            exclude=exclude,
+            states=states,
+            include_descendants=include_descendants,
+            limit=limit,
+        )
+
+    def _query_interactions_from_snapshot(
+        self,
+        head: str,
+        catalogue: Mapping[str, Any],
+        required_facets: tuple[Mapping[str, Any], ...] | list[Mapping[str, Any]] = (),
+        *,
+        mode: str = "all",
+        exclude: tuple[Mapping[str, Any], ...] | list[Mapping[str, Any]] = (),
+        states: tuple[str, ...] = ("confirmed",),
+        include_descendants: bool = False,
+        limit: int = 100,
+        candidate_v2_assignment_items: Sequence[tuple[str, dict[str, Any]]] | None = None,
+        _taxonomy: Mapping[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Query one exact snapshot, optionally reusing its private validated assignment stream."""
         if type(limit) is not int or not 1 <= limit <= 1000:
             raise ValueError("limit must be between 1 and 1000")
-        head, catalogue = self._snapshot(commit_sha)
-        taxonomy = self._load_current_taxonomy(head, catalogue)
-        records = self.list_interactions(commit_sha=head)
+        taxonomy = _taxonomy if _taxonomy is not None else self._load_current_taxonomy(head, catalogue)
+        records = self._list_interactions_from_snapshot(
+            head,
+            catalogue,
+            candidate_v2_assignment_items=candidate_v2_assignment_items,
+            taxonomy=taxonomy,
+        )
         selected = filter_candidates_by_facets(
             records,
             required_facets,
@@ -1394,8 +1756,7 @@ class MemoryReader:
             "results": selected[:limit],
             "total_matches": len(selected),
         }
-
-
+    
     def _load_interaction_entries(
         self,
         head: str,
@@ -1439,8 +1800,21 @@ class MemoryReader:
         obtained from a bounded candidate-v2 catalogue page. It does not enable
         the legacy unbounded list/restore APIs for v2 catalogues.
         """
-        head, _ = self._snapshot(commit_sha, allow_v2=True)
-        record = self._load_object(head, interaction_sha256)
+        head, catalogue = self._snapshot(commit_sha, allow_v2=True)
+        candidate_v2 = catalogue.get("format") == "sfra.memory.catalogue.v2"
+        record = (
+            self._load_v2_catalogue_object(
+                head,
+                interaction_sha256,
+                label="v2 interaction object",
+            )
+            if candidate_v2 else self._load_object(head, interaction_sha256)
+        )
+        if candidate_v2 and (
+            type(record.get("schema_version")) is not int
+            or record.get("schema_version") != 1
+        ):
+            raise MemoryReadError("v2 interaction object has an unsupported schema version")
         if record.get("format") != "sfra.interaction-record.v1":
             raise MemoryReadError("interaction transcript reference points to another record type")
         interaction_id = record.get("interaction_id")
@@ -1556,6 +1930,7 @@ class MemoryReader:
         }
 
     def list_artifacts(self, *, commit_sha: str | None = None) -> list[dict[str, Any]]:
+        """List v1 artifacts; candidate-v2 callers use the bounded query API."""
         head, catalogue = self._snapshot(commit_sha)
         digests = catalogue.get("computation_artifacts", [])
         if not isinstance(digests, list):
@@ -1590,6 +1965,57 @@ class MemoryReader:
         include_descendants: bool = False,
         limit: int = 100,
         commit_sha: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """Find computation artifacts at one exact snapshot."""
+        head, catalogue = self._snapshot(commit_sha, allow_v2=True)
+        return self._query_artifacts_from_snapshot(
+            head,
+            catalogue,
+            artifact_kind=artifact_kind,
+            source_commit_sha=source_commit_sha,
+            source_repository=source_repository,
+            source_branch=source_branch,
+            source_scope=source_scope,
+            snapshot_id=snapshot_id,
+            producer_component=producer_component,
+            producer_version=producer_version,
+            node_id=node_id,
+            node_content_hash=node_content_hash,
+            node_role=node_role,
+            interaction_ref=interaction_ref,
+            required_facets=required_facets,
+            mode=mode,
+            exclude=exclude,
+            states=states,
+            include_descendants=include_descendants,
+            limit=limit,
+        )
+
+    def _query_artifacts_from_snapshot(
+        self,
+        head: str,
+        catalogue: Mapping[str, Any],
+        *,
+        artifact_kind: str | None = None,
+        source_commit_sha: str | None = None,
+        source_repository: str | None = None,
+        source_branch: str | None = None,
+        source_scope: str | None = None,
+        snapshot_id: str | None = None,
+        producer_component: str | None = None,
+        producer_version: str | None = None,
+        node_id: str | None = None,
+        node_content_hash: str | None = None,
+        node_role: str | None = None,
+        interaction_ref: str | None = None,
+        required_facets: Sequence[Mapping[str, Any]] = (),
+        mode: str = "all",
+        exclude: Sequence[Mapping[str, Any]] = (),
+        states: Sequence[str] = ("confirmed",),
+        include_descendants: bool = False,
+        limit: int = 100,
+        candidate_v2_assignment_items: Sequence[tuple[str, dict[str, Any]]] | None = None,
+        _taxonomy: Mapping[str, Any] | None = None,
     ) -> list[dict[str, Any]]:
         """Find computation artifacts using combined provenance, links and taxonomy facets.
 
@@ -1657,14 +2083,13 @@ class MemoryReader:
         if type(limit) is not int or not 1 <= limit <= 500:
             raise ValueError("limit must be an integer between 1 and 500")
 
-        head, catalogue = self._snapshot(commit_sha)
-        digests = catalogue.get("computation_artifacts", [])
-        if not isinstance(digests, list) or len(digests) > _MAX_COMPUTATION_ARTIFACTS:
-            raise MemoryReadError("catalogue computation_artifacts exceeds its bounded read contract")
-        if any(not isinstance(item, str) or not _SHA256_RE.fullmatch(item) for item in digests):
-            raise MemoryReadError("catalogue computation artifact reference is invalid")
-        if len(set(digests)) != len(digests):
-            raise MemoryReadError("catalogue computation_artifacts contains duplicate references")
+        candidate_v2 = catalogue.get("format") == "sfra.memory.catalogue.v2"
+        digests = self._catalogue_family_digests(
+            head,
+            catalogue,
+            "computation_artifacts",
+            maximum=_MAX_COMPUTATION_ARTIFACTS,
+        )
 
         has_facet_filter = bool(required_facets or exclude)
 
@@ -1708,7 +2133,15 @@ class MemoryReader:
         candidates: list[dict[str, Any]] = []
         newest_heap: list[tuple[tuple[bool, datetime], str, dict[str, Any]]] = []
         for digest in reversed(digests):
-            record = self._load_object(head, digest)
+            record = (
+                self._load_v2_catalogue_object(head, digest, label="v2 computation artifact")
+                if candidate_v2 else self._load_object(head, digest)
+            )
+            if candidate_v2 and (
+                type(record.get("schema_version")) is not int
+                or record.get("schema_version") != 1
+            ):
+                raise MemoryReadError("v2 computation artifact has an unsupported schema version")
             if record.get("format") != "sfra.computation-artifact.v1":
                 raise MemoryReadError("artifact catalogue points to a different record type")
             artifact_id = record.get("artifact_id")
@@ -1774,26 +2207,39 @@ class MemoryReader:
         assignments_by_artifact: dict[str, list[dict[str, Any]]] = {}
         taxonomy = None
         if has_facet_filter:
-            taxonomy = self._load_current_taxonomy(head, catalogue)
-            assignment_digests = catalogue.get("facet_assignments", [])
-            if (
-                not isinstance(assignment_digests, list)
-                or len(assignment_digests) > _MAX_FACET_ASSIGNMENTS
-            ):
-                raise MemoryReadError("catalogue facet_assignments exceeds its bounded read contract")
-            if any(not isinstance(item, str) or not _SHA256_RE.fullmatch(item) for item in assignment_digests):
-                raise MemoryReadError("catalogue facet assignment reference is invalid")
-            if len(set(assignment_digests)) != len(assignment_digests):
-                raise MemoryReadError("catalogue facet_assignments contains duplicate references")
-
+            taxonomy = _taxonomy if _taxonomy is not None else self._load_current_taxonomy(head, catalogue)
+            if candidate_v2_assignment_items is not None:
+                if not candidate_v2:
+                    raise MemoryReadError("candidate-v2 assignment context was supplied for a v1 snapshot")
+                assignment_digests = [digest for digest, _assignment in candidate_v2_assignment_items]
+                candidate_v2_assignments = dict(candidate_v2_assignment_items)
+            else:
+                assignment_digests = self._catalogue_family_digests(
+                    head,
+                    catalogue,
+                    "facet_assignments",
+                    maximum=_MAX_FACET_ASSIGNMENTS,
+                )
+                candidate_v2_assignments = (
+                    dict(self._candidate_v2_facet_assignments(
+                        head,
+                        catalogue,
+                        taxonomy,
+                        digests=assignment_digests,
+                    ))
+                    if candidate_v2 else {}
+                )
             prior_assignments: list[Mapping[str, Any]] = []
             for assignment_digest in assignment_digests:
-                assignment = self._load_facet_assignment(
-                    head,
-                    assignment_digest,
-                    taxonomy,
-                    existing_assignments=prior_assignments,
-                )
+                if candidate_v2:
+                    assignment = candidate_v2_assignments[assignment_digest]
+                else:
+                    assignment = self._load_facet_assignment(
+                        head,
+                        assignment_digest,
+                        taxonomy,
+                        existing_assignments=prior_assignments,
+                    )
                 prior_assignments.append(assignment)
                 target = assignment.get("target")
                 if not isinstance(target, Mapping):
@@ -1872,8 +2318,22 @@ class MemoryReader:
             raise ValueError("mode must be 'all' or 'any'")
         if include_descendants and not (required_facets or exclude):
             raise ValueError("include_descendants requires at least one facet filter")
-        head, catalogue = self._snapshot(commit_sha)
+        head, catalogue = self._snapshot(commit_sha, allow_v2=True)
         taxonomy = self._load_current_taxonomy(head, catalogue)
+        candidate_v2_assignment_items: Sequence[tuple[str, dict[str, Any]]] | None = None
+        if catalogue.get("format") == "sfra.memory.catalogue.v2":
+            assignment_digests = self._catalogue_family_digests(
+                head,
+                catalogue,
+                "facet_assignments",
+                maximum=_MAX_FACET_ASSIGNMENTS,
+            )
+            candidate_v2_assignment_items = self._candidate_v2_facet_assignments(
+                head,
+                catalogue,
+                taxonomy,
+                digests=assignment_digests,
+            )
 
         grouped: dict[str, list[dict[str, Any]]] = {
             "knowledge": [],
@@ -1885,14 +2345,17 @@ class MemoryReader:
         family_total_counts: dict[str, int | None] = {}
 
         if "knowledge" in families:
-            result = self.query_knowledge_records(
+            result = self._query_knowledge_records_from_snapshot(
+                head,
+                catalogue,
                 required_facets,
                 mode=mode,
                 exclude=exclude,
                 states=states,
                 include_descendants=include_descendants,
                 limit=limit,
-                commit_sha=head,
+                candidate_v2_assignment_items=candidate_v2_assignment_items,
+                _taxonomy=taxonomy,
             )
             grouped["knowledge"] = [
                 {"family": "knowledge", **item}
@@ -1902,14 +2365,17 @@ class MemoryReader:
             exact_total += result["total_matches"]
 
         if "interactions" in families:
-            result = self.query_interactions(
+            result = self._query_interactions_from_snapshot(
+                head,
+                catalogue,
                 required_facets,
                 mode=mode,
                 exclude=exclude,
                 states=states,
                 include_descendants=include_descendants,
                 limit=limit,
-                commit_sha=head,
+                candidate_v2_assignment_items=candidate_v2_assignment_items,
+                _taxonomy=taxonomy,
             )
             grouped["interactions"] = [
                 {"family": "interactions", **item}
@@ -1919,14 +2385,17 @@ class MemoryReader:
             exact_total += result["total_matches"]
 
         if "artifacts" in families:
-            artifact_results = self.query_artifacts(
+            artifact_results = self._query_artifacts_from_snapshot(
+                head,
+                catalogue,
                 required_facets=required_facets,
                 mode=mode,
                 exclude=exclude,
                 states=states,
                 include_descendants=include_descendants,
                 limit=limit,
-                commit_sha=head,
+                candidate_v2_assignment_items=candidate_v2_assignment_items,
+                _taxonomy=taxonomy,
             )
             grouped["artifacts"] = [
                 {"family": "artifacts", **item}
@@ -1996,8 +2465,26 @@ class MemoryReader:
         commit_sha: str | None = None,
     ) -> bytes:
         """Read and verify every chunk of one exact computation artifact."""
-        head, _ = self._snapshot(commit_sha, allow_v2=True)
-        artifact = self._load_object(head, artifact_sha256)
+        head, catalogue = self._snapshot(commit_sha, allow_v2=True)
+        candidate_v2 = catalogue.get("format") == "sfra.memory.catalogue.v2"
+        artifact = (
+            self._load_v2_catalogue_object(
+                head,
+                artifact_sha256,
+                label="v2 computation artifact",
+            )
+            if candidate_v2 else self._load_object(head, artifact_sha256)
+        )
+        if candidate_v2 and (
+            type(artifact.get("schema_version")) is not int
+            or artifact.get("schema_version") != 1
+            or not isinstance(artifact.get("artifact_id"), str)
+            or not _SHA256_RE.fullmatch(artifact["artifact_id"])
+            or artifact["artifact_id"] != logical_record_id(artifact, "artifact_id")
+        ):
+            raise MemoryReadError("v2 computation artifact schema or logical identity is invalid")
+        if candidate_v2 and artifact.get("format") != "sfra.computation-artifact.v1":
+            raise MemoryReadError("v2 artifact payload reference points to another record type")
         payload = artifact.get("payload")
         if not isinstance(payload, Mapping):
             raise MemoryReadError("artifact payload manifest is invalid")
