@@ -98,6 +98,62 @@ def test_mapping_point_lookup_materializes_only_selected_child_refs(
     assert tree.get("sha256:" + "f" * 64) is None
 
 
+def test_persisted_point_lookup_does_not_allocate_aggregate_node_refs(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sfra_memory.catalogue_index as catalogue_index
+
+    values, ordered, _membership, _root, port, _reader = make_pinned_reader(513)
+    commit_sha = "a" * 40
+    lazy = PersistentBPlusTree.from_persisted_root(
+        "ordered",
+        ordered.root,
+        leaf_capacity=ordered.leaf_capacity,
+        fanout=ordered.fanout,
+        port=port,
+        commit_sha=commit_sha,
+        node_path_prefix=INDEX_NODE_PATH_PREFIX,
+        node_path_sharded=False,
+    )
+    expected_height = ordered.height
+    assert expected_height >= 2
+
+    # Force the point lookup through the persisted-node loader, rather than
+    # the builder's already populated in-memory node cache.
+    lazy.nodes.clear()
+    lazy.refs.clear()
+    port.calls.clear()
+
+    original_node_ref = catalogue_index.NodeRef
+    constructed_refs: list[str] = []
+
+    def track_node_ref(sha256, minimum, maximum, count):
+        constructed_refs.append(sha256)
+        return original_node_ref(sha256, minimum, maximum, count)
+
+    monkeypatch.setattr(catalogue_index, "NodeRef", track_node_ref)
+
+    sequence = 512
+    before = len(constructed_refs)
+    assert lazy.get(sequence) == values[sequence]
+    # One selected-child reference per internal level; _load() must not
+    # allocate an additional aggregate NodeRef for the root or any child.
+    assert len(constructed_refs) - before == expected_height
+    assert port.calls
+    assert {commit for commit, _path in port.calls} == {commit_sha}
+
+    # A persisted miss beyond the root range loads only the root and
+    # returns without materializing any child or aggregate NodeRef.
+    lazy.nodes.clear()
+    lazy.refs.clear()
+    port.calls.clear()
+    before = len(constructed_refs)
+    assert lazy.get(10_000) is None
+    assert len(constructed_refs) - before == 0
+    assert len(port.calls) == 1
+    assert {commit for commit, _path in port.calls} == {commit_sha}
+
+
 def test_membership_and_order_trees_preserve_distinct_semantics() -> None:
     values = [digest_for(i) for i in range(513)]
     ordered, membership, _ = build_catalogue_indexes(values)
