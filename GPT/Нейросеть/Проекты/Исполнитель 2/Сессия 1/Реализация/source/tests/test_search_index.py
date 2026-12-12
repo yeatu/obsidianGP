@@ -1121,7 +1121,7 @@ def test_partial_fallback_keeps_rare_exact_name_when_other_query_terms_are_commo
     assert "aylin_identity" not in {
         item["node_id"] for item in results(index, "прочитать весь документ профиля")
     }
-    assert len(results(index, "прочитать")) >= 49
+    assert len(index.search("прочитать", limit=100)["results"]) >= 49
 
     found = results(index, "прочитать весь документ профиля Aylin")
     assert {item["node_id"] for item in found} == {"aylin_identity"}
