@@ -1986,3 +1986,45 @@ def test_list_interactions_rejects_malformed_state_filter_before_snapshot(
         reader.list_interactions(
             states=invalid_states,  # type: ignore[arg-type]
         )
+
+
+@pytest.mark.parametrize(
+    "invalid_session_id",
+    [1, [], {}],
+    ids=["integer", "list", "mapping"],
+)
+def test_list_interactions_rejects_non_string_session_id_before_snapshot(
+    invalid_session_id: object,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    reader = MemoryReader(_v2_port(count=1))
+
+    def unexpected_snapshot(*_args, **_kwargs):
+        pytest.fail("invalid session_id must be rejected before snapshot reads")
+
+    monkeypatch.setattr(reader, "_snapshot", unexpected_snapshot)
+    with pytest.raises(ValueError, match="session_id must be a string or None"):
+        reader.list_interactions(
+            session_id=invalid_session_id,  # type: ignore[arg-type]
+        )
+
+
+@pytest.mark.parametrize(
+    "invalid_limit",
+    [True, False, 0, 1001, "10"],
+    ids=["true-is-not-int", "false-is-not-int", "zero", "above-maximum", "string"],
+)
+def test_list_interactions_rejects_invalid_limit_before_snapshot(
+    invalid_limit: object,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    reader = MemoryReader(_v2_port(count=1))
+
+    def unexpected_snapshot(*_args, **_kwargs):
+        pytest.fail("invalid limit must be rejected before snapshot reads")
+
+    monkeypatch.setattr(reader, "_snapshot", unexpected_snapshot)
+    with pytest.raises(ValueError, match="limit must be between 1 and 1000"):
+        reader.list_interactions(
+            limit=invalid_limit,  # type: ignore[arg-type]
+        )
