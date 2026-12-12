@@ -39,16 +39,58 @@ from test_store import (
 )
 
 
-def _candidate_port(port=None):
-    from importlib.resources import files as resource_files
+# The package test fixture carries the exact Interaction entry-item contract.
+# It is added to the candidate commit so Store and V3 payload validation use
+# the same schema bytes as an exact-commit read would in the real adapter.
+_INTERACTION_ENTRY_SCHEMA = {
+    "type": "object",
+    "additionalProperties": False,
+    "required": ["entry_id", "entry_type", "created_at", "content"],
+    "properties": {
+        "entry_id": {"type": "string"},
+        "entry_type": {
+            "enum": [
+                "message", "summary", "decision", "open_question", "intent",
+                "constraint", "correction", "tool_event", "attachment_ref",
+            ]
+        },
+        "created_at": {"type": "string", "format": "date-time"},
+        "speaker_id": {"type": ["string", "null"]},
+        "content": {"type": "string"},
+        "content_format": {"enum": ["plain_text", "markdown", "json", "reference"]},
+        "reply_to": {"type": ["string", "null"]},
+        "attachments": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "additionalProperties": False,
+                "required": ["media_type", "reference"],
+                "properties": {
+                    "media_type": {"type": "string"},
+                    "reference": {"type": "string"},
+                    "sha256": {
+                        "type": ["string", "null"],
+                        "pattern": "^sha256:[0-9a-f]{64}$",
+                    },
+                    "byte_size": {"type": ["integer", "null"], "minimum": 0},
+                },
+            },
+        },
+        "tags": {"type": "array", "items": {"type": "string"}},
+    },
+}
 
+
+def _candidate_port(port=None):
     candidate = make_v2_fake_port(port)
-    strict_schema = resource_files("sfra_memory").joinpath(
-        "schemas/interaction-record.schema.json"
-    ).read_bytes()
-    candidate.snapshots[candidate.branch_head(BRANCH)][
-        "memory/v1/schemas/interaction-record.schema.json"
-    ] = strict_schema
+    head = candidate.branch_head(BRANCH)
+    schema_path = "memory/v1/schemas/interaction-record.schema.json"
+    schema = json.loads(candidate.read_file(head, schema_path))
+    schema["properties"]["entries"] = {
+        "type": "array",
+        "items": _INTERACTION_ENTRY_SCHEMA,
+    }
+    candidate.snapshots[head][schema_path] = canonical_json_bytes(schema)
 
     def git_blob_sha(raw: bytes) -> str:
         header = b"blob " + str(len(raw)).encode("ascii") + bytes((0,))
@@ -1022,8 +1064,19 @@ def test_v3_payload_preparation_allows_exact_indexed_flat_chunk_reuse():
 
     from sfra_memory.event_ledger_v3_store import _prepare_payload
 
-    prepared = _prepare_payload(SimpleNamespace(port=ExactReadPort()), HEAD_1, IndexedWriter(),
-                                "interaction_record", record, None)
+    prepared = _prepare_payload(
+        SimpleNamespace(port=ExactReadPort()),
+        HEAD_1,
+        IndexedWriter(),
+        "interaction_record",
+        record,
+        None,
+        interaction_schema={
+            "properties": {
+                "entries": {"items": _INTERACTION_ENTRY_SCHEMA},
+            },
+        },
+    )
 
     assert prepared.manifest is not None
     assert prepared.has_decisions is False
