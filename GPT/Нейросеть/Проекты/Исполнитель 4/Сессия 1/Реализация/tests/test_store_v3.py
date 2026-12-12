@@ -3801,8 +3801,14 @@ def test_v3_facet_assignment_accepts_hash_of_prior_immutable_entity_revision() -
 
 
 @pytest.mark.parametrize("assignment_target_type", ["entity", "relation"])
+@pytest.mark.parametrize(
+    "target_hash_case",
+    ["mismatched", "omitted", "null"],
+    ids=["mismatched-revision", "missing-hash", "null-hash"],
+)
 def test_v3_facet_assignment_requires_target_content_hash_from_exact_registry_revision(
     assignment_target_type: str,
+    target_hash_case: str,
     monkeypatch,
 ) -> None:
     port = _candidate_port()
@@ -3895,8 +3901,11 @@ def test_v3_facet_assignment_requires_target_content_hash_from_exact_registry_re
     assignment["target"].update({
         "target_type": assignment_target_type,
         "target_id": target_id,
-        "content_hash": "sha256:" + ("f" * 64),
     })
+    if target_hash_case == "mismatched":
+        assignment["target"]["content_hash"] = "sha256:" + ("f" * 64)
+    elif target_hash_case == "null":
+        assignment["target"]["content_hash"] = None
     assignment["assignment_id"] = logical_record_id(assignment, "assignment_id")
     assignment_args = _v3_assignment_args(
         assignment,
@@ -3929,7 +3938,7 @@ def test_v3_facet_assignment_requires_target_content_hash_from_exact_registry_re
         *,
         expected_target=None,
     ):
-        if incoming is None and isinstance(expected_target, dict) and "content_hash" in expected_target:
+        if incoming is None and isinstance(expected_target, dict):
             expected_target = {
                 "target_type": expected_target.get("target_type"),
                 "target_id": expected_target.get("target_id"),
@@ -3986,15 +3995,28 @@ def test_v3_facet_assignment_requires_target_content_hash_from_exact_registry_re
         audit_event_ledger_stream,
     )
 
-    with pytest.raises(
-        EventLedgerStreamAuditError,
-        match=rf"facet assignment {assignment_target_type} target content hash does not match a prior Entity Registry revision",
-    ):
-        audit_event_ledger_stream(
+    if target_hash_case == "mismatched":
+        with pytest.raises(
+            EventLedgerStreamAuditError,
+            match=rf"facet assignment {assignment_target_type} target content hash does not match a prior Entity Registry revision",
+        ):
+            audit_event_ledger_stream(
+                port,
+                appended.commit_sha,
+                page_size=1,
+            )
+    else:
+        audited = audit_event_ledger_stream(
             port,
             appended.commit_sha,
             page_size=1,
+            scan_orphan_event_records=True,
+            scan_orphan_facet_assignment_references=True,
+            scan_catalogue_objects=True,
         )
+        assert audited.complete is True
+        assert audited.event_count == audited.verified_event_count == 4
+        assert audited.facet_assignment_events_verified == 1
     assert port.read_file(
         appended.commit_sha,
         event_payload_object_path(appended.object_sha256),

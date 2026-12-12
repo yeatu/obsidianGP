@@ -2822,10 +2822,15 @@ def audit_event_ledger_stream(
                             raise EventLedgerStreamAuditError(
                                 f"facet assignment {assignment_target_type} target is missing from prior Entity Registry events"
                             )
-                        if not entity_registry_audit.contains_target_revision(
+                        target_content_hash = assignment_target.get("content_hash")
+                        # The v1 schema permits legacy assignments without this
+                        # optional field. New Store writes require it; the Auditor
+                        # verifies every non-null hash while retaining read
+                        # compatibility for already persisted legacy assignments.
+                        if target_content_hash is not None and not entity_registry_audit.contains_target_revision(
                             assignment_target_type,
                             assignment_target_id,
-                            assignment_target.get("content_hash"),
+                            target_content_hash,
                         ):
                             raise EventLedgerStreamAuditError(
                                 f"facet assignment {assignment_target_type} target content hash does not match a prior Entity Registry revision"

@@ -1381,16 +1381,15 @@ class MemoryStore:
                 raise MemorySchemaError(
                     f"candidate facet assignment {target_type} target is missing from the exact knowledge registry"
                 )
-            if "content_hash" in expected_target:
-                target_content_hash = expected_target.get("content_hash")
-                if (
-                    not isinstance(target_content_hash, str)
-                    or not re.fullmatch(r"sha256:[0-9a-f]{64}", target_content_hash)
-                    or target_content_hash not in expected_target_revision_digests
-                ):
-                    raise MemorySchemaError(
-                        f"candidate facet assignment {target_type} target content hash does not match an exact knowledge registry revision"
-                    )
+            target_content_hash = expected_target.get("content_hash")
+            if (
+                not isinstance(target_content_hash, str)
+                or not re.fullmatch(r"sha256:[0-9a-f]{64}", target_content_hash)
+                or target_content_hash not in expected_target_revision_digests
+            ):
+                raise MemorySchemaError(
+                    f"candidate facet assignment {target_type} target content hash does not match an exact knowledge registry revision"
+                )
 
         if incoming is None:
             return
