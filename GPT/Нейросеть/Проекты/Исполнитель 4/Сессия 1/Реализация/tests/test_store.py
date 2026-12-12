@@ -1247,6 +1247,70 @@ def test_v2_writer_keeps_membership_unique_when_same_record_has_another_event():
     )["items"] == [first.object_sha256]
 
 
+def test_v2_high_level_interaction_rejects_deeply_nested_entries_before_commit() -> None:
+    port = make_v2_fake_port()
+    original_head = port.head
+    interaction = sample_interaction(content="")
+    nested_value: dict[str, object] = {"leaf": "synthetic"}
+    for _ in range(10_000):
+        nested_value = {"value": nested_value}
+    interaction["entries"] = [{
+        "entry_type": "message",
+        "nested": nested_value,
+    }]
+
+    with pytest.raises(
+        MemoryStoreError,
+        match="interaction transcript cannot be canonically serialized within the configured bounds",
+    ):
+        MemoryStore(port).append_interaction_record_v2(
+            interaction,
+            event_id="store-v2-high-level-deep-nesting-before-commit",
+            actor_type="user",
+            actor_id="synthetic-test",
+            created_at=interaction["created_at"],
+        )
+
+    assert port.head == original_head
+    assert port.commits == 0
+    assert len(port.snapshots) == 1
+
+
+@pytest.mark.parametrize(
+    "entry_value",
+    [
+        pytest.param(float("nan"), id="non-finite-number"),
+        pytest.param(object(), id="unsupported-python-object"),
+    ],
+)
+def test_v2_high_level_interaction_normalizes_canonicalization_value_errors_before_commit(
+    entry_value: object,
+) -> None:
+    port = make_v2_fake_port()
+    original_head = port.head
+    interaction = sample_interaction(content="")
+    interaction["entries"] = [{
+        "entry_type": "message",
+        "value": entry_value,
+    }]
+
+    with pytest.raises(
+        MemoryStoreError,
+        match="interaction transcript cannot be canonically serialized within the configured bounds",
+    ):
+        MemoryStore(port).append_interaction_record_v2(
+            interaction,
+            event_id="store-v2-high-level-canonicalization-value-error-before-commit",
+            actor_type="user",
+            actor_id="synthetic-test",
+            created_at=interaction["created_at"],
+        )
+
+    assert port.head == original_head
+    assert port.commits == 0
+    assert len(port.snapshots) == 1
+
+
 def test_v2_writer_retries_a_fast_forward_conflict_from_a_fresh_exact_head():
     class ConflictOncePort(FakeGitDataPort):
         def __init__(self):
