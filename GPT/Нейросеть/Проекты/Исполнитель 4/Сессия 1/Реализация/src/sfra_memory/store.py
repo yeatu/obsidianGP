@@ -293,7 +293,13 @@ class MemoryStore:
         previous_event_sha256: str | None = None
         for start in range(0, event_count, page_size):
             found = False
-            for sequence, digest in event_pair.page(start, page_size):
+            try:
+                page_entries = event_pair.page(start, page_size)
+            except (EventLedgerIndexError, CatalogueIndexError) as exc:
+                raise MemoryStoreError(
+                    f"candidate historical EventLedger page {start} is invalid: {exc}"
+                ) from None
+            for sequence, digest in page_entries:
                 raw = self._read_exact_candidate_file(head, event_record_path(digest))
                 if (
                     not isinstance(raw, bytes)
@@ -314,7 +320,7 @@ class MemoryStore:
                     )
                 try:
                     event_pair.verify_event(event["event_id"], digest, sequence)
-                except EventLedgerIndexError as exc:
+                except (EventLedgerIndexError, CatalogueIndexError) as exc:
                     raise MemoryStoreError(
                         f"candidate historical event record {sequence} does not match all EventLedger indexes: {exc}"
                     ) from None
