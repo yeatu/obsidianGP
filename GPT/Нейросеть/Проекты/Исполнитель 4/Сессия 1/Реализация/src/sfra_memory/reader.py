@@ -1681,6 +1681,9 @@ class MemoryReader:
         commit_sha: str | None = None,
     ) -> dict[str, Any]:
         """Query hydrated knowledge records using the current, versioned facet taxonomy."""
+        if type(limit) is not int or not 1 <= limit <= 1000:
+            raise ValueError("limit must be between 1 and 1000")
+        self._validate_interaction_states_filter(states)
         head, catalogue = self._snapshot(commit_sha, allow_v2=True)
         return self._query_knowledge_records_from_snapshot(
             head,
@@ -1906,6 +1909,9 @@ class MemoryReader:
         commit_sha: str | None = None,
     ) -> dict[str, Any]:
         """Query interaction records using taxonomy assignments from one exact memory snapshot."""
+        if type(limit) is not int or not 1 <= limit <= 1000:
+            raise ValueError("limit must be between 1 and 1000")
+        self._validate_interaction_states_filter(states)
         head, catalogue = self._snapshot(commit_sha, allow_v2=True)
         return self._query_interactions_from_snapshot(
             head,
@@ -2607,6 +2613,7 @@ class MemoryReader:
         """
         if type(limit) is not int or not 1 <= limit <= 500:
             raise ValueError("limit must be between 1 and 500")
+        self._validate_interaction_states_filter(states)
         if isinstance(families, (str, bytes)) or not isinstance(families, Sequence):
             raise ValueError("families must be a sequence")
         allowed_families = {"knowledge", "interactions", "artifacts"}
