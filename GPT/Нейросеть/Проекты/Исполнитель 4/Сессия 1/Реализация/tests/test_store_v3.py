@@ -3597,6 +3597,7 @@ def test_v3_facet_assignment_idempotent_replay_rejects_missing_typed_target_in_v
         read_exact,
         *,
         expected_target=None,
+        require_target_content_hash=False,
     ):
         if incoming is None and expected_target is not None:
             return None
@@ -3607,6 +3608,7 @@ def test_v3_facet_assignment_idempotent_replay_rejects_missing_typed_target_in_v
             incoming,
             read_exact,
             expected_target=expected_target,
+            require_target_content_hash=require_target_content_hash,
         )
 
     monkeypatch.setattr(

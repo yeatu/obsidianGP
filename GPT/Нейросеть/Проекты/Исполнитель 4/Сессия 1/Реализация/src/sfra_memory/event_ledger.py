@@ -2824,7 +2824,7 @@ def audit_event_ledger_stream(
                             )
                         target_content_hash = assignment_target.get("content_hash")
                         # The v1 schema permits legacy assignments without this
-                        # optional field. New Store writes require it; the Auditor
+                        # optional field. New V3 Store writes require it; the Auditor
                         # verifies every non-null hash while retaining read
                         # compatibility for already persisted legacy assignments.
                         if (
