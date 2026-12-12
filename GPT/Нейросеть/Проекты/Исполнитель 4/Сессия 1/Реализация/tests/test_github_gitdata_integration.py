@@ -439,6 +439,54 @@ def test_gitdata_does_not_retry_rate_limited_429_get_and_charges_one_budget_slot
 
 
 
+def test_gitdata_requires_tree_and_api_budgets_to_share_parent_chain(monkeypatch):
+    import sfra_memory.github_gitdata as module
+
+    fake = FakeGitHubApi()
+    monkeypatch.setattr(module, "urlopen", fake.urlopen)
+    port = GitHubGitDataPort(
+        "yeatu/obsidianGP",
+        "test-token",
+        api_url="https://api.github.com",
+        timeout=1.0,
+    )
+
+    independent_api_budget = module.GitHubGetRequestBudget(limit=5)
+    independent_tree_budget = module.GitTreeRequestBudget(limit=5)
+    with pytest.raises(
+        GitDataError,
+        match="tree and GitHub GET budgets must share the same parent chain",
+    ):
+        port._request(
+            "GET",
+            f"/repos/yeatu/obsidianGP/git/trees/{fake.initial_tree}",
+            tree_get_budget=independent_tree_budget,
+            request_budget=independent_api_budget,
+        )
+
+    # A mismatched pair is rejected before either budget is consumed or HTTP
+    # is attempted; otherwise the explicit API budget could be silently lost.
+    assert independent_api_budget.used == 0
+    assert independent_tree_budget.used == 0
+    assert fake.calls == []
+
+    shared_api_budget = module.GitHubGetRequestBudget(limit=5)
+    shared_tree_budget = module.GitTreeRequestBudget(
+        limit=5,
+        parent=shared_api_budget,
+    )
+    response = port._request(
+        "GET",
+        f"/repos/yeatu/obsidianGP/git/trees/{fake.initial_tree}",
+        tree_get_budget=shared_tree_budget,
+        request_budget=shared_api_budget,
+    )
+    assert response["tree"] == []
+    assert shared_api_budget.used == 1
+    assert shared_tree_budget.used == 1
+    assert len(fake.calls) == 1
+
+
 def test_gitdata_does_not_retry_transient_failures_for_write_requests(monkeypatch):
     import sfra_memory.github_gitdata as module
 
