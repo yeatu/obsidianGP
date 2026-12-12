@@ -173,3 +173,41 @@ def test_parser_normalizes_deep_json_recursion_error_under_body_limit() -> None:
 
     assert error.value.code == "invalid_json"
 
+
+
+def test_parser_accepts_and_preserves_structured_search_filters():
+    parsed = IssueRequestParser().parse(issue_record(body_for(payload={
+        "query": "literal task scan",
+        "excluded_paths": ["ГП/tasks/current.md", "ГП/tasks/backlog.md"],
+        "literal_line_markers": ["- [ ] ", "- [x] ", "* [X] ", "TODO:"],
+    })))
+    assert parsed.payload["excluded_paths"] == [
+        "ГП/tasks/current.md", "ГП/tasks/backlog.md"
+    ]
+    assert parsed.payload["literal_line_markers"] == [
+        "- [ ] ", "- [x] ", "* [X] ", "TODO:"
+    ]
+
+
+@pytest.mark.parametrize(
+    "path",
+    ["/absolute.md", "../outside.md", "a/../outside.md", "a//b.md", "a" + chr(92) + "b.md", "./relative.md"],
+)
+def test_parser_rejects_noncanonical_excluded_paths(path):
+    with pytest.raises(IssueRequestError) as error:
+        IssueRequestParser().parse(issue_record(body_for(payload={
+            "query": "x", "excluded_paths": [path]
+        })))
+    assert error.value.code == "invalid_field"
+
+
+@pytest.mark.parametrize(
+    "markers",
+    [["TODO"], ["- [ ]"], ["TODO:", "TODO:"], ["semantic-only"]],
+)
+def test_parser_rejects_unsupported_or_duplicate_literal_markers(markers):
+    with pytest.raises(IssueRequestError) as error:
+        IssueRequestParser().parse(issue_record(body_for(payload={
+            "query": "x", "literal_line_markers": markers
+        })))
+    assert error.value.code == "invalid_field"
