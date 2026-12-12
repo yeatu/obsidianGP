@@ -16,6 +16,10 @@ from sfra_memory.event_ledger_payload_contract import (
     PAYLOAD_CHUNK_LOCATION_REF_VALUE_V1,
 )
 from sfra_memory.event_ledger_payload_index import EventLedgerPayloadChunkIndex
+from sfra_memory.facet_assignment_lineage import (
+    FACET_ASSIGNMENT_LINEAGE_HEAD_PATH,
+    FacetAssignmentLineageIndex,
+)
 from sfra_memory.payload_chunk_manifest import (
     PayloadChunkManifestPart,
     build_payload_chunk_manifest_v2,
