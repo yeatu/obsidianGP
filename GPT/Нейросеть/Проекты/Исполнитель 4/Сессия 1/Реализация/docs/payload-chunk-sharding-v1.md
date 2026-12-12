@@ -432,3 +432,12 @@ This section supersedes earlier payload and compact-Reader status entries above 
 - **#969 unified Reader session/context plus assignment stream:** HEAD `2ab38c02ba0574a921139b8a866ff6e37d04db10`, based on #973. Its 133-assignment fixture proves one public unified query performs exactly two assignment-page reads and one hydration per unique assignment across Knowledge, Interaction and Artifact, with all reads pinned to one commit. Foundation **893 passed in 142.51s** (#49011269486); Producer **2 passed** (#49011269508). The two-parent restack preserves #973's compact Reader runtime and #969's test-only shared-assignment regression.
 
 All V3/Reader candidates remain Draft/open and unmerged. No real GitHub write, production payload/source/Vault read, migration, taxonomy activation, W1, deployment/permission change or Gateway work is included.
+
+## Compact transcript one-pass Reader stack — 12 December 2026, 18:52 UTC
+
+- #910 exact HEAD `ee641a0482e9af79fac4e9a9abc0493e2910aac6`: Foundation **890 passed in 106.36s** (#49009961256), Producer **2 passed** (#49009961269).
+- #973 exact HEAD `8c3c8267a4b1897fa60bbd130bfe0fbb432169e8`: Foundation **892 passed in 110.97s** (#49011057612), Producer **2 passed** (#49011057511). The compact V2 transcript projector carries UTF-8, object/array depth and escape state across chunks, frames only new bytes/text and performs one raw JSON decode per complete object. A >1 MiB / 256+ 4 KiB chunk regression asserts exactly one large decode; escaped backslash and escaped quote are each split at chunk boundaries.
+- #969 current combined exact HEAD `2ab38c02ba0574a921139b8a866ff6e37d04db10`: Foundation **893 passed in 142.51s** (#49011269486), Producer **2 passed** (#49011269508). It carries the 133-assignment/two-page single-traversal regression onto the compact one-pass projector parent. The unified query traverses assignment pages once total and hydrates each unique assignment once, with exact commit pinning.
+- Full transcript V3 payload projection remains incremental and separately verified; the new #973 runtime change is the candidate-v2 compact Reader path. These are complementary paths, not a V3 writer change.
+
+All checks above use synthetic exact-commit readers. No production/source/Vault payloads, production memory writes, migration, W1 activation, deployment/permission changes or Gateway work are included.
