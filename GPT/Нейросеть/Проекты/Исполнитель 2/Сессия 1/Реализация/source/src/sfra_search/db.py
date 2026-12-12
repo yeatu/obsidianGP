@@ -942,7 +942,7 @@ class SFRAIndex:
                     identity_versions = unique_identity_anchor_versions()
                     if identity_versions:
                         identity_anchor_selected[0] = True
-                    return identity_versions
+                        return identity_versions
                     # Preserve legacy exact partial search only when exactly one
                     # original query token has hits across exact AND morphology.
                     # The same token's two channels remain one logical query term.
