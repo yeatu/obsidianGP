@@ -2267,3 +2267,51 @@ def test_query_artifacts_rejects_descendants_without_facet_filter_before_snapsho
     monkeypatch.setattr(reader, "_snapshot", unexpected_snapshot)
     with pytest.raises(ValueError, match="include_descendants requires at least one facet filter"):
         reader.query_artifacts(include_descendants=True)
+
+
+@pytest.mark.parametrize(
+    "invalid_limit",
+    [True, False, 0, 1001, "10"],
+    ids=["true-is-not-int", "false-is-not-int", "zero", "above-maximum", "string"],
+)
+def test_list_knowledge_records_rejects_invalid_limit_before_snapshot(
+    invalid_limit: object,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    reader = MemoryReader(_v2_port(count=1))
+
+    def unexpected_snapshot(*_args, **_kwargs):
+        pytest.fail("invalid knowledge-record limit must be rejected before snapshot reads")
+
+    monkeypatch.setattr(reader, "_snapshot", unexpected_snapshot)
+    with pytest.raises(ValueError, match="limit must be between 1 and 1000"):
+        reader.list_knowledge_records(limit=invalid_limit)  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize(
+    ("reader_method", "argument_name"),
+    [
+        ("load_interaction_transcript", "interaction_sha256"),
+        ("load_artifact_payload", "artifact_sha256"),
+    ],
+)
+@pytest.mark.parametrize(
+    "invalid_digest",
+    ["", None, False, 0, "sha256:" + "G" * 64, "sha256:" + "a" * 63],
+    ids=["empty", "none", "false", "zero", "uppercase-hex", "short-digest"],
+)
+def test_payload_readers_reject_invalid_object_digest_before_snapshot(
+    reader_method: str,
+    argument_name: str,
+    invalid_digest: object,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    reader = MemoryReader(_v2_port(count=1))
+
+    def unexpected_snapshot(*_args, **_kwargs):
+        pytest.fail("invalid object digest must be rejected before snapshot reads")
+
+    monkeypatch.setattr(reader, "_snapshot", unexpected_snapshot)
+    method = getattr(reader, reader_method)
+    with pytest.raises(MemoryReadError, match="object reference is not an exact SHA-256 identity"):
+        method(invalid_digest)  # type: ignore[arg-type]

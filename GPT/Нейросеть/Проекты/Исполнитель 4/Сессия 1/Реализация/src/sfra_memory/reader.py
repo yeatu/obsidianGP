@@ -1087,6 +1087,10 @@ class MemoryReader:
         commit_sha: str | None = None,
     ) -> list[dict[str, Any]]:
         """List v1 knowledge records; candidate-v2 callers use bounded query paths."""
+        if limit is not None and (
+            type(limit) is not int or not 1 <= limit <= _MAX_KNOWLEDGE_RECORDS
+        ):
+            raise ValueError("limit must be between 1 and 1000")
         head, catalogue = self._snapshot(commit_sha)
         return self._list_knowledge_records_from_snapshot(head, catalogue, limit=limit)
 
@@ -2139,6 +2143,8 @@ class MemoryReader:
         obtained from a bounded candidate-v2 catalogue page. It does not enable
         the legacy unbounded list/restore APIs for v2 catalogues.
         """
+        if not isinstance(interaction_sha256, str) or not _SHA256_RE.fullmatch(interaction_sha256):
+            raise MemoryReadError("object reference is not an exact SHA-256 identity")
         head, catalogue = self._snapshot(commit_sha, allow_v2=True)
         candidate_v2 = catalogue.get("format") == "sfra.memory.catalogue.v2"
         record = (
@@ -2941,6 +2947,8 @@ class MemoryReader:
         commit_sha: str | None = None,
     ) -> bytes:
         """Read and verify every chunk of one exact computation artifact."""
+        if not isinstance(artifact_sha256, str) or not _SHA256_RE.fullmatch(artifact_sha256):
+            raise MemoryReadError("object reference is not an exact SHA-256 identity")
         head, catalogue = self._snapshot(commit_sha, allow_v2=True)
         candidate_v2 = catalogue.get("format") == "sfra.memory.catalogue.v2"
         artifact = (
