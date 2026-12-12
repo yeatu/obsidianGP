@@ -439,6 +439,37 @@ def test_gitdata_does_not_retry_rate_limited_429_get_and_charges_one_budget_slot
 
 
 
+
+def test_gitdata_prefix_iterator_rejects_incomplete_api_budget_before_http(monkeypatch):
+    import sfra_memory.github_gitdata as module
+
+    fake = FakeGitHubApi()
+    monkeypatch.setattr(module, "urlopen", fake.urlopen)
+    port = GitHubGitDataPort(
+        "yeatu/obsidianGP",
+        "test-token",
+        api_url="https://api.github.com",
+        timeout=1.0,
+    )
+    api_budget = module.GitHubGetRequestBudget(limit=5)
+
+    with pytest.raises(
+        ValueError,
+        match="request_budget requires tree_get_budget for exact prefix traversal",
+    ):
+        list(
+            port.iter_file_entries(
+                fake.branch_head,
+                "memory/v1/",
+                request_budget=api_budget,
+            )
+        )
+
+    assert api_budget.used == 0
+    assert fake.calls == []
+
+
+
 def test_gitdata_requires_tree_and_api_budgets_to_share_parent_chain(monkeypatch):
     import sfra_memory.github_gitdata as module
 
