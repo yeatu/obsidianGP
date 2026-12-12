@@ -1225,16 +1225,36 @@ def test_candidate_v2_store_interaction_transcript_round_trips_from_chunks(monke
     # externalize the transcript into immutable interaction chunk blobs.
     # Place a four-byte UTF-8 character across the 240 KiB immutable chunk
     # boundary so the compact projector must retain decoder state between parts.
-    empty_entries = sample_interaction(content="")["entries"]
-    empty_raw = canonical_json_bytes(empty_entries)
-    content_prefix = empty_raw.index(b'"content":"') + len(b'"content":"')
+    record = sample_interaction(content="")
+    first_entry = dict(record["entries"][0])
+    first_entry["entry_id"] = "turn-large"
+    first_entry["entry_type"] = "message"
+    empty_first = canonical_json_bytes([first_entry])
+    content_prefix = empty_first.index(b'"content":"') + len(b'"content":"')
     chunk_bytes = 240 * 1024
     leading_x = chunk_bytes - content_prefix - 2
-    record = sample_interaction(content=("x" * leading_x) + "💡" + ("y" * 5_000))
-    record["entries"][0]["entry_type"] = "decision"
+    first_entry["content"] = ("x" * leading_x) + "💡" + ("y" * 5_000)
+    decision_content = "Preserve this compact decision."
+    decision_entry = {
+        **first_entry,
+        "entry_id": "decision-1",
+        "entry_type": "decision",
+        "content": decision_content,
+    }
+    tail_entry = {
+        **first_entry,
+        "entry_id": "turn-tail",
+        "entry_type": "message",
+        "content": "A final synthetic message.",
+    }
+    record["entries"] = [first_entry, decision_entry, tail_entry]
     encoded_entries = canonical_json_bytes(record["entries"])
     assert encoded_entries.index("💡".encode("utf-8")) == chunk_bytes - 2
     expected_entries = record["entries"]
+    expected_decisions = [{
+        "entry_id": "decision-1",
+        "content": decision_content,
+    }]
     appended = store.append_interaction_record_v2(
         record,
         event_id="reader-store-round-trip-large-interaction",
@@ -1264,10 +1284,7 @@ def test_candidate_v2_store_interaction_transcript_round_trips_from_chunks(monke
     assert session["memory_commit_sha"] == appended.commit_sha
     assert len(session["records"]) == 1
     assert session["records"][0]["entries"] == expected_entries
-    assert session["records"][0]["decisions"] == [{
-        "entry_id": "turn-1",
-        "content": expected_entries[0]["content"],
-    }]
+    assert session["records"][0]["decisions"] == expected_decisions
 
     recent = MemoryReader(port).build_recent_context(
         limit=5,
@@ -1282,8 +1299,8 @@ def test_candidate_v2_store_interaction_transcript_round_trips_from_chunks(monke
     assert recent["decisions"] == [{
         "session_id": record["session_id"],
         "interaction_ref": appended.object_sha256,
-        "entry_id": "turn-1",
-        "decision": expected_entries[0]["content"],
+        "entry_id": expected_decisions[0]["entry_id"],
+        "decision": expected_decisions[0]["content"],
     }]
 
     compact_reader = MemoryReader(port)
@@ -1302,10 +1319,7 @@ def test_candidate_v2_store_interaction_transcript_round_trips_from_chunks(monke
         commit_sha=appended.commit_sha,
     )
     assert compact_session["records"][0]["entries"] == []
-    assert compact_session["records"][0]["decisions"] == [{
-        "entry_id": "turn-1",
-        "content": expected_entries[0]["content"],
-    }]
+    assert compact_session["records"][0]["decisions"] == expected_decisions
 
     compact_recent = compact_reader.build_recent_context(
         limit=5,
