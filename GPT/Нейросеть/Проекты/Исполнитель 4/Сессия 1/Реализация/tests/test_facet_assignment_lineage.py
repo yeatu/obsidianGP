@@ -5,6 +5,7 @@ import json
 import pytest
 
 from sfra_memory.canonical import canonical_json_bytes, content_digest
+from sfra_memory.github_gitdata import GitTreeRequestBudget
 from sfra_memory.facet_assignment_lineage import (
     FACET_ASSIGNMENT_LINEAGE_HEAD_PATH,
     FACET_ASSIGNMENT_LINEAGE_HEAD_FORMAT,
@@ -448,3 +449,118 @@ def test_sidecar_head_is_bound_to_exact_event_ledger_root_and_count() -> None:
             event_ledger_root_sha256=event_root_sha,
             lineage_root_bytes=future_index.root_descriptor(),
         )
+
+
+def test_network_backed_reference_reads_use_the_invocation_tree_budget() -> None:
+    class BudgetedMemoryPort(MemoryPort):
+        def __init__(self) -> None:
+            super().__init__()
+            self.budgeted_reads: list[tuple[str, GitTreeRequestBudget]] = []
+
+        def read_file_streaming_with_budget(
+            self,
+            commit_sha: str,
+            path: str,
+            *,
+            tree_get_budget: GitTreeRequestBudget,
+        ) -> bytes | None:
+            self.budgeted_reads.append((path, tree_get_budget))
+            tree_get_budget.consume()
+            return self.read_file(commit_sha, path)
+
+    port = BudgetedMemoryPort()
+    index = make_index()
+    assignment_id = sha(b"budgeted-reference-assignment-id")
+    assignment_sha = sha(b"budgeted-reference-assignment-object")
+    assert index.append_assignment_event(
+        sequence=1,
+        event_sha256=sha(b"budgeted-reference-event"),
+        assignment_sha256=assignment_sha,
+        assignment_id=assignment_id,
+    )
+    root_bytes, _root_sha = persist(index, port)
+    budget = GitTreeRequestBudget(32, purpose="synthetic assignment lineage audit")
+
+    reopened = FacetAssignmentLineageIndex.from_root_descriptor(
+        port,
+        COMMIT,
+        root_bytes,
+        tree_get_budget=budget,
+        network_backed=True,
+    )
+    reference = reopened.get_assignment_reference(assignment_id)
+
+    assert reference is not None
+    assert reference.assignment_sha256 == assignment_sha
+    reference_path = facet_assignment_lineage_reference_path(
+        content_digest(reference.to_bytes())
+    )
+    assert any(path == reference_path for path, _tree_budget in port.budgeted_reads)
+    assert port.budgeted_reads
+    assert all(tree_budget is budget for _path, tree_budget in port.budgeted_reads)
+    assert budget.used == len(port.budgeted_reads)
+
+
+@pytest.mark.parametrize("marker", ("network_backed", "is_network_backed"))
+def test_network_backed_reference_read_rejects_unbudgeted_fallback(marker: str) -> None:
+    class NetworkPort(MemoryPort):
+        def __init__(self) -> None:
+            super().__init__()
+            self.legacy_read_attempts: list[str] = []
+
+        def read_file_streaming(self, commit_sha: str, path: str) -> bytes | None:
+            self.legacy_read_attempts.append(path)
+            return super().read_file_streaming(commit_sha, path)
+
+    port = NetworkPort()
+    setattr(port, marker, True)
+    index = make_index()
+    assignment_id = sha(b"network-no-fallback-assignment-id")
+    assignment_sha = sha(b"network-no-fallback-assignment-object")
+    assert index.append_assignment_event(
+        sequence=1,
+        event_sha256=sha(b"network-no-fallback-event"),
+        assignment_sha256=assignment_sha,
+        assignment_id=assignment_id,
+    )
+    root_bytes, _root_sha = persist(index, port)
+    with pytest.raises(
+        FacetAssignmentLineageError,
+        match="network-backed facet-assignment lineage requires an invocation",
+    ):
+        # Do not opt in manually: the reader must recognize network-backed
+        # adapters and fail before opening any of the four B+ roots.
+        FacetAssignmentLineageIndex.from_root_descriptor(
+            port,
+            COMMIT,
+            root_bytes,
+        )
+
+    assert port.legacy_read_attempts == []
+
+
+def test_github_gitdata_port_is_detected_before_any_lineage_root_read(monkeypatch) -> None:
+    from sfra_memory.github_gitdata import GitHubGitDataPort
+
+    memory_port = MemoryPort()
+    index = make_index()
+    root_bytes, _root_sha = persist(index, memory_port)
+    github_port = GitHubGitDataPort("yeatu/obsidianGP", "synthetic-test-token")
+    requests: list[str] = []
+
+    def reject_unbudgeted_request(*args, **kwargs):
+        requests.append(str(args[1] if len(args) > 1 else "unknown"))
+        raise AssertionError("lineage preflight must happen before GitHub I/O")
+
+    monkeypatch.setattr(github_port, "_request", reject_unbudgeted_request)
+    with pytest.raises(
+        FacetAssignmentLineageError,
+        match="network-backed facet-assignment lineage requires an invocation",
+    ):
+        FacetAssignmentLineageIndex.from_root_descriptor(
+            github_port,
+            COMMIT,
+            root_bytes,
+        )
+
+    assert requests == []
