@@ -1905,3 +1905,159 @@ def test_public_catalogue_object_inventory_preflights_replay_plus_full_indexed_c
     assert phase_invocations == [(0, 2), (2, 1)]
     assert len(physical_scans) == 2
 
+
+
+class _NetworkRequestBudgetTrackingPort:
+    """Synthetic network-backed adapter that accounts Tree, commit and Blob GET attempts."""
+
+    network_backed = True
+
+    def __init__(self, base_port) -> None:
+        self._base = base_port
+        self.api_budgets: list[object] = []
+        self.tree_root_budget = None
+        self.direct_api_attempts = 0
+        self.blob_paths: list[str] = []
+        self.inventory_prefixes: list[str] = []
+        self._commit_metadata_seen: set[str] = set()
+
+    def __getattr__(self, name):
+        return getattr(self._base, name)
+
+    def _charge_commit_metadata_once(self, commit_sha: str, request_budget) -> None:
+        if commit_sha not in self._commit_metadata_seen:
+            request_budget.consume()
+            self.direct_api_attempts += 1
+            self._commit_metadata_seen.add(commit_sha)
+
+    def read_file_streaming_with_budget(
+        self,
+        commit_sha: str,
+        path: str,
+        *,
+        tree_get_budget,
+        request_budget,
+    ) -> bytes | None:
+        self.api_budgets.append(request_budget)
+        if path == "memory/v1/ledger/v2/HEAD.json":
+            self.tree_root_budget = tree_get_budget
+        self._charge_commit_metadata_once(commit_sha, request_budget)
+        # One exact-path lookup consumes a Tree GET and then a Blob GET.
+        tree_get_budget.consume()
+        request_budget.consume()
+        self.direct_api_attempts += 1
+        return self._base.read_file_streaming(commit_sha, path)
+
+    def iter_file_entries(
+        self,
+        commit_sha: str,
+        prefix: str,
+        *,
+        tree_get_budget,
+        request_budget,
+    ):
+        self.api_budgets.append(request_budget)
+        self._charge_commit_metadata_once(commit_sha, request_budget)
+        self.inventory_prefixes.append(prefix)
+        tree_get_budget.consume()
+        yield from self._base.iter_file_entries(commit_sha, prefix)
+
+    def read_blob_entry(self, entry, *, request_budget):
+        self.api_budgets.append(request_budget)
+        request_budget.consume()
+        self.direct_api_attempts += 1
+        self.blob_paths.append(entry.path)
+        return self._base.read_blob_entry(entry)
+
+
+def test_public_v3_audit_uses_one_api_budget_for_exact_tree_and_blob_inventory_gets() -> None:
+    from sfra_memory.event_ledger import audit_event_ledger_stream
+
+    port, _record, chunks, appended = _append_public_v3_chunked_interaction()
+    network_port = _NetworkRequestBudgetTrackingPort(port)
+
+    report = audit_event_ledger_stream(
+        network_port,
+        appended.commit_sha,
+        page_size=1,
+        scan_orphan_payload_chunks=True,
+    )
+
+    assert report.complete is True
+    assert network_port.tree_root_budget is not None
+    assert network_port.tree_root_budget.parent is network_port.api_budgets[0]
+    assert network_port.api_budgets
+    api_budget = network_port.api_budgets[0]
+    assert all(budget is api_budget for budget in network_port.api_budgets)
+    assert api_budget.parent is None
+    assert api_budget.used == (
+        network_port.tree_root_budget.used + network_port.direct_api_attempts
+    )
+    assert api_budget.used <= api_budget.limit
+    assert set(chunks).issubset(set(network_port.blob_paths))
+    assert set(network_port.inventory_prefixes) == {
+        "memory/v1/ledger/v3/payload-chunk-locations/sha256/",
+        "memory/v1/interactions/chunks/",
+        "memory/v1/artifacts/chunks/",
+    }
+
+
+def test_public_auditor_passes_same_api_budget_to_catalogue_object_audit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from sfra_memory.event_ledger import audit_event_ledger_stream
+
+    port, _record, _chunks, appended = _append_public_v3_chunked_interaction()
+    network_port = _NetworkRequestBudgetTrackingPort(port)
+    observed: dict[str, object] = {}
+
+    def fake_catalogue_object_audit(
+        port_arg,
+        commit_sha: str,
+        *,
+        preflight_total_items,
+        request_budget,
+        tree_get_budget,
+        **_kwargs,
+    ):
+        observed["request_budget"] = request_budget
+        observed["tree_get_budget"] = tree_get_budget
+        assert port_arg is network_port
+        assert commit_sha == appended.commit_sha
+        preflight_total_items(0)
+        return SimpleNamespace(
+            family_counts=(
+                ("knowledge_records", 0),
+                ("interaction_records", 0),
+                ("facet_assignments", 0),
+                ("computation_artifacts", 0),
+            ),
+            object_file_count=0,
+            object_total_bytes=0,
+            complete=True,
+            next_position=None,
+        )
+
+    import sfra_memory.catalogue_object_audit as catalogue_object_audit_module
+
+    monkeypatch.setattr(
+        catalogue_object_audit_module,
+        "audit_catalogue_object_files",
+        fake_catalogue_object_audit,
+    )
+
+    report = audit_event_ledger_stream(
+        network_port,
+        appended.commit_sha,
+        page_size=1,
+        scan_catalogue_objects=True,
+    )
+
+    assert report.complete is True
+    assert observed["request_budget"] is network_port.api_budgets[0]
+    assert observed["tree_get_budget"] is not None
+    assert observed["tree_get_budget"].parent is observed["request_budget"]
+    assert all(budget is observed["request_budget"] for budget in network_port.api_budgets)
+    assert observed["request_budget"].used == (
+        network_port.tree_root_budget.used + network_port.direct_api_attempts
+    )
