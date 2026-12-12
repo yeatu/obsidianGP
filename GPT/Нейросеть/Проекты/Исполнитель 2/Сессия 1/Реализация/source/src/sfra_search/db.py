@@ -865,6 +865,7 @@ class SFRAIndex:
                     # morphology when that form already has an exact surface hit.
                     exact_documents: set[str] = set()
                     morphology_documents: set[str] = set()
+                    exact_version_ids: set[int] = set()
                     for raw_term in term_sources[term]:
                         exact_rows = fetch_term_rows(build_fts_query(raw_term))
                         morphology_rows = fetch_term_rows(
@@ -872,11 +873,10 @@ class SFRAIndex:
                         )
                         exact_documents.update(row["source_path"] for row in exact_rows)
                         morphology_documents.update(row["source_path"] for row in morphology_rows)
+                        exact_version_ids.update(int(row["version_id"]) for row in exact_rows)
                     term_document_frequency[term] = len(exact_documents | morphology_documents)
                     term_exact_document_paths[term] = exact_documents
-                    term_exact_version_ids[term] = {
-                        int(row["version_id"]) for row in exact_rows
-                    }
+                    term_exact_version_ids[term] = exact_version_ids
 
                 def unique_identity_anchor_versions() -> set[int]:
                     """Keep a unique exact full-name anchor even when other query words hit elsewhere."""
@@ -891,7 +891,7 @@ class SFRAIndex:
                         return set()
                     query_anchors: dict[str, list[str]] = {}
                     for match in re.finditer(
-                        r"(?<!\\w)([A-ZА-ЯЁ][a-zа-яё]{2,})(?!\\w)",
+                        r"(?<!\w)([A-ZА-ЯЁ][a-zа-яё]{2,})(?!\w)",
                         query,
                     ):
                         if query[:match.start()].strip():
@@ -927,7 +927,7 @@ class SFRAIndex:
                             )
                             for anchor in anchors:
                                 name_pattern = re.compile(
-                                    rf"(?<!\\w){re.escape(anchor)}\\s+[A-ZА-ЯЁ][a-zа-яё]{{2,}}(?!\\w)"
+                                    rf"(?<!\w){re.escape(anchor)}\s+[A-ZА-ЯЁ][a-zа-яё]{{2,}}(?!\w)"
                                 )
                                 if any(
                                     isinstance(value, str) and name_pattern.search(value)
