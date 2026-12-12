@@ -385,6 +385,7 @@ class PersistentBPlusTree:
         node_path_sharded: bool = False,
         read_path_streaming: bool = False,
         tree_get_budget: Any | None = None,
+        request_budget: Any | None = None,
     ) -> "PersistentBPlusTree":
         """Create a lazy mutation view over one immutable exact-commit root."""
         if not isinstance(commit_sha, str) or not GIT_SHA_RE.fullmatch(commit_sha):
@@ -424,6 +425,9 @@ class PersistentBPlusTree:
                 "bounded persisted index reads require read_file_streaming_with_budget()"
             )
         tree._read_tree_get_budget = tree_get_budget
+        if request_budget is not None and tree_get_budget is None:
+            raise CatalogueIndexError("API request budget requires a Tree GET budget")
+        tree._read_api_request_budget = request_budget
         tree.root = root
         # Verify only the root envelope now; inserts lazily load each path they touch.
         tree._load(root)
