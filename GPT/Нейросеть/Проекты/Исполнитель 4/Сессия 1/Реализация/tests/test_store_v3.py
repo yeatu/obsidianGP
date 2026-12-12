@@ -2831,3 +2831,87 @@ def test_v3_taxonomy_proposal_preflights_the_auditor_snapshot_ceiling_including_
     assert port.head == before_head
     assert port.commits == before_commits
     assert len(port.snapshots) == 1
+
+
+@pytest.mark.parametrize(
+    ("status", "version", "expected_count"),
+    [
+        ("draft", 1, 1),
+        ("active", 2, 3),
+        ("active", 500, 999),
+    ],
+)
+def test_v3_taxonomy_snapshot_count_matches_auditor_timeline(status, version, expected_count) -> None:
+    from sfra_memory.event_ledger_v3_store import (
+        _current_taxonomy_snapshot_count_for_auditor,
+    )
+
+    assert _current_taxonomy_snapshot_count_for_auditor({
+        "status": status,
+        "version": version,
+    }) == expected_count
+
+
+@pytest.mark.parametrize(
+    ("status", "version"),
+    [
+        ("draft", 2),
+        ("review", 2),
+        ("active", 1),
+        ("retired", 2),
+        ("active", True),
+        ("active", 0),
+    ],
+)
+def test_v3_taxonomy_snapshot_count_rejects_non_auditable_timeline(status, version) -> None:
+    from sfra_memory.event_ledger_v3_store import (
+        _current_taxonomy_snapshot_count_for_auditor,
+    )
+
+    with pytest.raises(ValueError):
+        _current_taxonomy_snapshot_count_for_auditor({
+            "status": status,
+            "version": version,
+        })
+
+
+def test_v3_taxonomy_proposal_rejects_inventory_that_does_not_match_timeline() -> None:
+    port = _candidate_port()
+    initial_taxonomy_sha = _seed_v3_assignment_environment(port)
+    store = MemoryStore(port)
+    snapshot = port.snapshots[port.head]
+    raw = canonical_json_bytes({"unreferenced": "synthetic orphan taxonomy path"})
+    digest = content_digest(raw).split(":", 1)[1]
+    snapshot[
+        f"memory/v1/taxonomy/synthetic-orphan-v1-review-{digest}.json"
+    ] = raw
+
+    proposal_time = "2026-12-12T16:30:00Z"
+    proposal = json.loads(snapshot["memory/v1/taxonomy/core-v1.json"])
+    proposal.update({
+        "version": 2,
+        "status": "review",
+        "created_at": proposal_time,
+        "parent_taxonomy": {
+            "taxonomy_id": "sfra.core",
+            "version": 1,
+            "sha256": initial_taxonomy_sha,
+        },
+        "description": "Synthetic proposal with an unreconciled taxonomy inventory.",
+        "review": None,
+    })
+    before_head = port.head
+    with pytest.raises(
+        MemoryStoreError,
+        match="candidate taxonomy snapshot inventory does not match the exact Auditor timeline",
+    ):
+        store.propose_taxonomy_v3(
+            proposal,
+            event_id="store-v3-taxonomy-unreconciled-inventory",
+            actor_type="user",
+            actor_id="synthetic-reviewer",
+            created_at=proposal_time,
+        )
+    assert port.head == before_head
+    assert port.commits == 0
+    assert len(port.snapshots) == 1
