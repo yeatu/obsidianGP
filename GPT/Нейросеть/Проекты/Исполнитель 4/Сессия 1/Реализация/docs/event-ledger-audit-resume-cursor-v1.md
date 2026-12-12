@@ -102,3 +102,16 @@ The following exact heads supersede the earlier snapshot entries above. Every it
 Stack note: #933 and #934 are sibling Draft children of #927, not a single combined PR. #933 and #934 exact-head Foundation and Producer Integration are green. #934 HEAD `205143624fe5cff476b4f924a2344ccf4c69b847` passed Foundation **909 tests in 95.30s** (#48995293716) and Producer Integration **2 tests** (#48995293518). Keep both Draft pending current CI, independent review and owner-approved stack sequencing.
 
 No production `sfra-memory` access/write, migration, live Vault/source reads, taxonomy activation, W1 change, workflow/permission/deployment edit or Gateway change occurred.
+
+
+## Combined assignment / Reader stack — latest correction (12 December 2026)
+
+This section supersedes the earlier note describing #933 and #934 as sibling children.
+
+- **#923 Store target validation:** [Draft PR #923](https://github.com/yeatu/obsidianGP/pull/923), HEAD `4275ef1800820fcf0ebd5f4f61423cd42966746c`. Candidate V2/V3 assignment targets are resolved against the exact bounded Knowledge registry before commit. Foundation **908 passed** (#48991191838); Producer Integration **2 passed** (#48991191845).
+- **#927 public Auditor target validation:** [Draft PR #927](https://github.com/yeatu/obsidianGP/pull/927), HEAD `cf3f6aa44f1688d22385466e49a9f6d1d9f1a6a0`, based on #923. Chronological replay rejects missing/forward Entity and Relation assignment targets against exact-commit typed IDs. Foundation **908 passed** (#48992700671); Producer Integration **2 passed** (#48992700708).
+- **#933 Store lifecycle guard:** [Draft PR #933](https://github.com/yeatu/obsidianGP/pull/933), HEAD `5f7e3e7e0a97c05678d411831be107920b25423a`, based on #927. Candidate V2/V3 writes reject unsupported `superseded` assignments and `proposed` assignments carrying `supersedes` before commit. Foundation **909 passed** (#48993432181); Producer Integration **2 passed** (#48993432261).
+- **#935 combined Reader + Store child:** [Draft PR #935](https://github.com/yeatu/obsidianGP/pull/935), HEAD `6eb54e24a421e7797742b95b1e357fbbe9a1ed9a`, based on #933. Carries the strict Reader typed-ID change: Entity targets resolve only by `body.entity.entity_id`; Relation targets only by `body.relation.relation_id`; Knowledge `record_id` and cross-type IDs are rejected. The typed-ID regression covers both positive and negative paths. Exact-head Foundation **911 passed in 147.07s** (#48995693593); Synthetic Producer Integration **2 passed in 0.95s** (#48995693550).
+- **#934 — closed unmerged, superseded by #935.** Its two-file Reader delta is now carried by #935, which also inherits #933's Store lifecycle guard. No code was merged by this closure.
+
+Current chain: **#923 → #927 → #933 → #935**. All four remain Draft/open; no PR was marked ready or merged. #933 is the Store lifecycle parent; #935 combines that guard with Reader typed-target enforcement. This is the reconciled candidate sequence, pending owner acceptance and integration order.
