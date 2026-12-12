@@ -1143,6 +1143,10 @@ def _preflight_taxonomy_snapshot_capacity(
             raise MemoryStoreError(
                 f"candidate taxonomy history cannot be reconciled by the public Auditor: {exc}"
             ) from None
+        if expected_count >= MAX_TAXONOMY_SNAPSHOTS:
+            raise MemoryStoreError(
+                "candidate taxonomy history has reached the 1,000 snapshot Auditor limit"
+            )
         taxonomy_id = current_taxonomy.get("taxonomy_id")
         if taxonomy_id != "sfra.core":
             raise MemoryStoreError(
