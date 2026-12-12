@@ -1597,6 +1597,8 @@ class MemoryReader:
         """Resolve an exact entity ID or label/alias without guessing across collisions."""
         if not isinstance(identifier, str) or not identifier.strip():
             raise ValueError("entity identifier is required")
+        if identifier.startswith("ent:") and not re.fullmatch(r"ent:[0-9a-f]{64}", identifier):
+            raise ValueError("entity identifier must be an exact stable entity ID")
         for value, name in (
             (entity_type, "entity_type"),
             (namespace, "namespace"),
