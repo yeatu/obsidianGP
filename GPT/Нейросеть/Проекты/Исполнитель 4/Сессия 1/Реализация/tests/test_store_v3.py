@@ -2511,3 +2511,242 @@ def test_v3_entity_revision_fast_forward_race_rejects_stale_competing_successor(
         "facet_assignments": 0,
         "computation_artifacts": 0,
     }
+
+
+def test_v3_full_candidate_snapshot_reconciles_all_four_catalogue_families() -> None:
+    """One exact V3 snapshot must compose Knowledge, payloads and assignment lineage."""
+    from sfra_memory.event_ledger import audit_event_ledger_stream
+    from sfra_memory.reader import MemoryReader
+
+    port = _candidate_port()
+    _install_candidate_knowledge_schema(port)
+    taxonomy_sha = _seed_v3_assignment_environment(port)
+    store = MemoryStore(port)
+
+    entity_a = _candidate_entity_record(
+        "sfra",
+        "person",
+        "fixture/full-stack/entity-a",
+        "Synthetic full-stack Entity A",
+    )
+    entity_b = _candidate_entity_record(
+        "sfra",
+        "person",
+        "fixture/full-stack/entity-b",
+        "Synthetic full-stack Entity B",
+    )
+
+    def append_knowledge(record, event_id: str, target_type: str):
+        return store.append_record_v3(
+            record,
+            record_kind="knowledge_record",
+            event_id=event_id,
+            actor_type="system",
+            actor_id="synthetic-full-stack-test",
+            created_at=record["created_at"],
+            target_type=target_type,
+        )
+
+    entity_a_result = append_knowledge(
+        entity_a,
+        "v3-full-stack-entity-a",
+        "entity",
+    )
+    entity_b_result = append_knowledge(
+        entity_b,
+        "v3-full-stack-entity-b",
+        "entity",
+    )
+
+    relation = _candidate_relation_record(
+        "supports",
+        entity_a["body"]["entity"]["entity_id"],
+        entity_b["body"]["entity"]["entity_id"],
+        {"scope": "synthetic-full-stack"},
+    )
+    relation["created_at"] = "2026-12-09T12:01:00Z"
+    relation["record_id"] = logical_record_id(relation, "record_id")
+    relation_result = append_knowledge(
+        relation,
+        "v3-full-stack-relation",
+        "relation",
+    )
+
+    interaction = sample_interaction(
+        content="Synthetic full-stack chunked Interaction " + ("i" * 600_000)
+    )
+    interaction["created_at"] = "2026-12-09T12:02:00Z"
+    interaction_entries = [dict(entry) for entry in interaction["entries"]]
+    for entry in interaction["entries"]:
+        entry["created_at"] = interaction["created_at"]
+    interaction_result = store.append_interaction_record_v3(
+        interaction,
+        event_id="v3-full-stack-interaction",
+        actor_type="user",
+        actor_id="synthetic-owner",
+        created_at=interaction["created_at"],
+    )
+
+    source_commit = "a" * 40
+    artifact_created_at = "2026-12-09T12:03:00Z"
+    artifact = {
+        "format": "sfra.computation-artifact.v1",
+        "schema_version": 1,
+        "artifact_kind": "b1_context_pack",
+        "created_at": artifact_created_at,
+        "source_binding": {
+            "repository": "yeatu/obsidianGP",
+            "branch": "main",
+            "commit_sha": source_commit,
+            "scope": "ГП/",
+        },
+        "producer": {"component": "B1", "version": "1.0", "schema_version": 1},
+        "payload": {"media_type": "application/octet-stream"},
+    }
+    artifact_payload = b"a" * 600_000
+    artifact_result = store.append_artifact_payload_v3(
+        artifact,
+        artifact_payload,
+        event_id="v3-full-stack-artifact",
+        actor_type="system",
+        actor_id="synthetic-full-stack-test",
+        created_at=artifact_created_at,
+    )
+    artifact_snapshot = port.snapshots[artifact_result.commit_sha]
+    persisted_artifact = json.loads(artifact_snapshot[artifact_result.object_path])
+
+    assignment = _v3_assignment_with_taxonomy(
+        taxonomy_sha,
+        created_at="2026-12-09T12:04:00Z",
+    )
+    assignment["target"].update({
+        "target_id": artifact_result.logical_id,
+        "content_hash": persisted_artifact["payload"]["sha256"],
+        "source_commit_sha": source_commit,
+    })
+    assignment["assignment_id"] = logical_record_id(assignment, "assignment_id")
+    assignment_result = store.append_record_v3(
+        **_v3_assignment_args(
+            assignment,
+            "v3-full-stack-artifact-assignment",
+        )
+    )
+    final_commit = assignment_result.commit_sha
+    assert [
+        entity_a_result.sequence,
+        entity_b_result.sequence,
+        relation_result.sequence,
+        interaction_result.sequence,
+        artifact_result.sequence,
+        assignment_result.sequence,
+    ] == [1, 2, 3, 4, 5, 6]
+
+    final_snapshot = port.snapshots[final_commit]
+    event_head = json.loads(final_snapshot[EVENT_LEDGER_HEAD_PATH])
+    lineage_head = json.loads(final_snapshot[FACET_ASSIGNMENT_LINEAGE_HEAD_PATH])
+    catalogue = json.loads(final_snapshot["memory/v1/catalogue/current.json"])
+    assert event_head["event_count"] == 6
+    assert lineage_head["event_count"] == 6
+    assert lineage_head["assignment_event_count"] == 1
+    assert lineage_head["event_ledger_root_sha256"] == event_head["root_sha256"]
+    assert catalogue["taxonomy"]["status"] == "draft"
+    assert json.loads(
+        final_snapshot["memory/v1/taxonomy/core-v1.json"]
+    )["status"] == "draft"
+
+    reader = MemoryReader(port)
+    registry = reader.list_entity_registry(commit_sha=final_commit)
+    assert registry["memory_commit_sha"] == final_commit
+    assert registry["entity_count"] == 2
+    assert registry["relation_count"] == 1
+    assert {item["record_id"] for item in registry["relations"]} == {
+        relation_result.logical_id,
+    }
+
+    family_expectations = {
+        "knowledge_records": 3,
+        "interaction_records": 1,
+        "computation_artifacts": 1,
+        "facet_assignments": 1,
+    }
+    for family, expected_count in family_expectations.items():
+        page = reader.read_catalogue_page(
+            family,
+            limit=16,
+            commit_sha=final_commit,
+        )
+        assert page["memory_commit_sha"] == final_commit
+        assert len(page["items"]) == expected_count
+        assert page["next_cursor"] is None
+
+    interaction_page = reader.read_catalogue_page(
+        "interaction_records",
+        limit=4,
+        commit_sha=final_commit,
+    )
+    assert interaction_page["items"] == [interaction_result.object_sha256]
+    assert reader.load_interaction_transcript(
+        interaction_result.object_sha256,
+        commit_sha=final_commit,
+    ) == interaction_entries
+    artifact_page = reader.read_catalogue_page(
+        "computation_artifacts",
+        limit=4,
+        commit_sha=final_commit,
+    )
+    assert artifact_page["items"] == [artifact_result.object_sha256]
+    assert reader.load_artifact_payload(
+        artifact_result.object_sha256,
+        commit_sha=final_commit,
+    ) == artifact_payload
+
+    query = reader.query_memory_records(
+        [{"facet_id": "artifact.kind", "value": "artifact.kind.one"}],
+        states=("proposed",),
+        families=("artifacts",),
+        limit=8,
+        commit_sha=final_commit,
+    )
+    assert query["memory_commit_sha"] == final_commit
+    assert query["family_match_counts"] == {"artifacts": 1}
+    assert query["total_matches"] == 1
+    assert query["results"][0]["object_sha256"] == artifact_result.object_sha256
+    assert query["results"][0]["facet_assignments"] == [assignment]
+
+    interaction_record = json.loads(
+        final_snapshot[interaction_result.object_path]
+    )
+    artifact_record = json.loads(
+        final_snapshot[artifact_result.object_path]
+    )
+    expected_payload_parts = (
+        len(interaction_record["transcript_payload"]["parts"])
+        + len(artifact_record["payload"]["parts"])
+    )
+    audited = audit_event_ledger_stream(
+        port,
+        final_commit,
+        page_size=2,
+        scan_orphan_event_records=True,
+        scan_orphan_payload_chunks=True,
+        scan_orphan_facet_assignment_references=True,
+        scan_catalogue_objects=True,
+    )
+    assert audited.complete is True
+    assert audited.commit_sha == final_commit
+    assert audited.event_count == audited.verified_event_count == 6
+    assert audited.event_record_file_count == 6
+    assert audited.orphan_event_record_count == 0
+    assert audited.payload_chunks_verified == expected_payload_parts
+    assert audited.payload_chunk_file_count == expected_payload_parts
+    assert audited.orphan_payload_chunk_file_count == 0
+    assert audited.facet_assignment_events_verified == 1
+    assert audited.facet_assignment_reference_file_count == 1
+    assert audited.orphan_facet_assignment_reference_count == 0
+    assert audited.catalogue_object_files_verified == 6
+    assert dict(audited.catalogue_object_family_counts or ()) == {
+        "knowledge_records": 3,
+        "interaction_records": 1,
+        "facet_assignments": 1,
+        "computation_artifacts": 1,
+    }
