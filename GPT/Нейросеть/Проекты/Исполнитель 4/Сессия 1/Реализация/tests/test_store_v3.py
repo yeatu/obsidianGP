@@ -2820,3 +2820,7 @@ def test_reader_entity_and_relation_assignments_require_the_typed_logical_id() -
         assignment("relation", entity_record["body"]["entity"]["entity_id"]),
         entity_record,
     )
+    assert not MemoryReader._assignment_targets_record(
+        assignment("entity", relation_record["body"]["relation"]["relation_id"]),
+        relation_record,
+    )
