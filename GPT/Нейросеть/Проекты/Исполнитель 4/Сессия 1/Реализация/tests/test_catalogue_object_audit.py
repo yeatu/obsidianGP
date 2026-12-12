@@ -570,6 +570,10 @@ class BudgetedBlobEntryFixturePort(BlobEntryFixturePort):
         self.read_budgets.append(tree_get_budget)
         if request_budget is not None:
             self.api_read_budgets.append(request_budget)
+            # Exact reads resolve the pinned commit and then hydrate its blob;
+            # both are API GETs in addition to the non-recursive Tree GET.
+            request_budget.consume()
+            request_budget.consume()
         tree_get_budget.consume()
         return super().read_file(commit_sha, path)
 
@@ -584,6 +588,9 @@ class BudgetedBlobEntryFixturePort(BlobEntryFixturePort):
         self.walk_budgets.append(tree_get_budget)
         if request_budget is not None:
             self.api_walk_budgets.append(request_budget)
+            # Prefix enumeration resolves the immutable commit before walking
+            # its Tree objects. Tree responses consume the parent via tree_budget.
+            request_budget.consume()
         tree_get_budget.consume()
         yield from super().iter_file_entries(commit_sha, prefix)
 
@@ -659,9 +666,15 @@ def test_audit_catalogue_objects_share_invocation_api_and_tree_budgets_with_blob
     assert all(item is api_budget for item in port.api_read_budgets)
     assert len(port.api_blob_budgets) == 8
     assert all(item is api_budget for item in port.api_blob_budgets)
-    # Every exact-path/prefix Tree GET is charged through the child budget;
-    # every content-bearing Blob GET is charged directly to the invocation.
-    assert api_budget.used == tree_budget.used + len(port.api_blob_budgets)
+    # Exact reads add commit metadata + blob GETs, prefix walks add commit
+    # metadata GETs, Tree GETs charge through the shared parent, and object
+    # blobs add one direct GET each.
+    assert api_budget.used == (
+        tree_budget.used
+        + 2 * len(port.api_read_budgets)
+        + len(port.api_walk_budgets)
+        + len(port.api_blob_budgets)
+    )
     assert api_budget.used > tree_budget.used
 
 
