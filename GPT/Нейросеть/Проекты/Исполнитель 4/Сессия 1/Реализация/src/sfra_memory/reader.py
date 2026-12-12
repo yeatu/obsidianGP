@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import codecs
 import heapq
 import json
 import re
@@ -122,6 +123,100 @@ def _sort_candidates_newest(candidates: Sequence[dict[str, Any]]) -> list[dict[s
         ),
         reverse=True,
     )
+
+
+class _JsonArrayObjectProjector:
+    """Project JSON array objects incrementally while retaining only one object."""
+
+    def __init__(self, on_object: Any) -> None:
+        self._utf8 = codecs.getincrementaldecoder("utf-8")("strict")
+        self._json = json.JSONDecoder()
+        self._on_object = on_object
+        self._buffer = ""
+        self._started = False
+        self._ended = False
+        self._expect_value = True
+        self._after_comma = False
+
+    def feed(self, chunk: bytes) -> None:
+        if not isinstance(chunk, bytes):
+            raise MemoryReadError("interaction transcript chunk is not bytes")
+        try:
+            text = self._utf8.decode(chunk, final=False)
+        except UnicodeDecodeError:
+            raise MemoryReadError("interaction transcript payload is not valid UTF-8 JSON") from None
+        self._consume(text, final=False)
+
+    def finish(self) -> None:
+        try:
+            tail = self._utf8.decode(b"", final=True)
+        except UnicodeDecodeError:
+            raise MemoryReadError("interaction transcript payload is not valid UTF-8 JSON") from None
+        self._consume(tail, final=True)
+        if not self._started or not self._ended:
+            raise MemoryReadError("interaction transcript payload is not a complete JSON array")
+
+    def _consume(self, text: str, *, final: bool) -> None:
+        self._buffer += text
+        while True:
+            if self._ended:
+                if self._buffer.strip():
+                    raise MemoryReadError("interaction transcript payload has trailing JSON data")
+                self._buffer = ""
+                return
+
+            self._buffer = self._buffer.lstrip()
+            if not self._started:
+                if not self._buffer:
+                    if final:
+                        raise MemoryReadError("interaction transcript payload is not a JSON array")
+                    return
+                if self._buffer[0] != "[":
+                    raise MemoryReadError("interaction transcript payload is not a JSON array")
+                self._buffer = self._buffer[1:]
+                self._started = True
+                continue
+
+            if not self._buffer:
+                if final:
+                    raise MemoryReadError("interaction transcript payload is not a complete JSON array")
+                return
+
+            if self._expect_value:
+                if self._buffer[0] == "]":
+                    if self._after_comma:
+                        raise MemoryReadError("interaction transcript payload has a trailing array comma")
+                    self._buffer = self._buffer[1:]
+                    self._ended = True
+                    continue
+                try:
+                    item, end = self._json.raw_decode(self._buffer)
+                except json.JSONDecodeError:
+                    if final:
+                        raise MemoryReadError(
+                            "interaction transcript payload is not valid UTF-8 JSON"
+                        ) from None
+                    return
+                if not isinstance(item, dict):
+                    raise MemoryReadError(
+                        "interaction transcript payload must contain entry objects"
+                    )
+                self._on_object(item)
+                self._buffer = self._buffer[end:]
+                self._expect_value = False
+                self._after_comma = False
+                continue
+
+            if self._buffer[0] == ",":
+                self._buffer = self._buffer[1:]
+                self._expect_value = True
+                self._after_comma = True
+                continue
+            if self._buffer[0] == "]":
+                self._buffer = self._buffer[1:]
+                self._ended = True
+                continue
+            raise MemoryReadError("interaction transcript payload has invalid array separators")
 
 
 class MemoryReader:
@@ -272,29 +367,27 @@ class MemoryReader:
             self._payload_index_cache.pop(next(iter(self._payload_index_cache)))
         return index
 
-    def _read_payload_manifest_bytes(
+    def _verify_payload_manifest_chunks(
         self,
         head: str,
         manifest: Mapping[str, Any],
         *,
         namespace: str,
         expected_media_type: str | None = None,
-    ) -> bytes:
-        """Validate and hydrate a v1/v2 payload manifest from one exact commit.
+        on_chunk: Any | None = None,
+    ) -> Any:
+        """Verify exact-commit payload chunks and optionally consume each verified part.
 
-        V1 remains flat-path-only. V2 accepts only explicitly declared canonical
-        flat or SHA-256-prefix paths. The verifier reads each part through the
-        exact-commit callback and checks both part and aggregate identities.
-        The caller receives joined bytes only after the complete manifest passes.
+        The verifier retains only the current chunk. Consumers such as compact
+        transcript projections can process entries incrementally without joining
+        the complete transcript into another bytes object.
         """
-        chunks: list[bytes] = []
         try:
             parsed = parse_payload_chunk_manifest(
                 manifest,
                 namespace=namespace,
                 expected_media_type=expected_media_type,
             )
-
             payload_index = self._load_payload_chunk_index(head)
 
             def read_part(part: Any) -> bytes | None:
@@ -321,11 +414,11 @@ class MemoryReader:
                         )
                     path = location.path
                 raw = self._read_exact_file(head, path)
-                if isinstance(raw, bytes):
-                    chunks.append(raw)
+                if isinstance(raw, bytes) and on_chunk is not None:
+                    on_chunk(raw)
                 return raw
 
-            verification = verify_payload_chunk_manifest(
+            return verify_payload_chunk_manifest(
                 parsed,
                 read_part=read_part,
             )
@@ -334,6 +427,23 @@ class MemoryReader:
                 f"{namespace} payload manifest or chunk integrity verification failed"
             ) from None
 
+    def _read_payload_manifest_bytes(
+        self,
+        head: str,
+        manifest: Mapping[str, Any],
+        *,
+        namespace: str,
+        expected_media_type: str | None = None,
+    ) -> bytes:
+        """Validate and hydrate a payload while retaining bytes for full-transcript callers."""
+        chunks: list[bytes] = []
+        verification = self._verify_payload_manifest_chunks(
+            head,
+            manifest,
+            namespace=namespace,
+            expected_media_type=expected_media_type,
+            on_chunk=chunks.append,
+        )
         if (
             len(chunks) != verification.verified_parts
             or sum(len(chunk) for chunk in chunks) != verification.byte_size
@@ -1796,6 +1906,46 @@ class MemoryReader:
         return decoded
 
 
+    def _load_interaction_decisions(
+        self,
+        head: str,
+        record: Mapping[str, Any],
+    ) -> list[dict[str, Any]]:
+        """Extract decisions while verifying chunked transcripts without materializing all entries."""
+        entries = record.get("entries", [])
+        manifest = record.get("transcript_payload")
+        decisions: list[dict[str, Any]] = []
+
+        def collect(entry: Mapping[str, Any]) -> None:
+            if entry.get("entry_type") == "decision":
+                decisions.append({
+                    "entry_id": entry.get("entry_id"),
+                    "content": entry.get("content"),
+                })
+
+        if manifest is None:
+            if not isinstance(entries, list) or any(not isinstance(item, dict) for item in entries):
+                raise MemoryReadError("interaction record entries are invalid")
+            for entry in entries:
+                collect(entry)
+            return decisions
+
+        if entries != []:
+            raise MemoryReadError("chunked interaction also contains inline transcript entries")
+        if not isinstance(manifest, Mapping):
+            raise MemoryReadError("interaction transcript manifest is invalid")
+
+        projector = _JsonArrayObjectProjector(collect)
+        self._verify_payload_manifest_chunks(
+            head,
+            manifest,
+            namespace="interactions",
+            expected_media_type="application/vnd.sfra.interaction-entries+json",
+            on_chunk=projector.feed,
+        )
+        projector.finish()
+        return decisions
+
     def load_interaction_transcript(
         self,
         interaction_sha256: str,
@@ -1866,11 +2016,15 @@ class MemoryReader:
                 else []
             )
             selected_entries = entries if include_transcript else []
-            decisions = [
-                {"entry_id": entry.get("entry_id"), "content": entry.get("content")}
-                for entry in entries
-                if isinstance(entry, Mapping) and entry.get("entry_type") == "decision"
-            ]
+            decisions = (
+                [
+                    {"entry_id": entry.get("entry_id"), "content": entry.get("content")}
+                    for entry in entries
+                    if isinstance(entry, Mapping) and entry.get("entry_type") == "decision"
+                ]
+                if include_transcript
+                else self._load_interaction_decisions(head, record)
+            )
             restored.append({
                 "interaction_id": record.get("interaction_id"),
                 "object_sha256": item["object_sha256"],
@@ -1920,21 +2074,33 @@ class MemoryReader:
         for item in records:
             record = item["record"]
             record_ref = item["object_sha256"]
-            entries = self._load_interaction_entries(head, record)
+            entries = (
+                self._load_interaction_entries(head, record)
+                if include_transcripts
+                else []
+            )
+            decisions_for_record = (
+                [
+                    {"entry_id": entry.get("entry_id"), "content": entry.get("content")}
+                    for entry in entries
+                    if isinstance(entry, Mapping) and entry.get("entry_type") == "decision"
+                ]
+                if include_transcripts
+                else self._load_interaction_decisions(head, record)
+            )
             for question in record.get("open_questions", []):
                 open_questions.append({
                     "session_id": record.get("session_id"),
                     "interaction_ref": record_ref,
                     "question": question,
                 })
-            for entry in entries:
-                if isinstance(entry, Mapping) and entry.get("entry_type") == "decision":
-                    decisions.append({
-                        "session_id": record.get("session_id"),
-                        "interaction_ref": record_ref,
-                        "entry_id": entry.get("entry_id"),
-                        "decision": entry.get("content"),
-                    })
+            for decision in decisions_for_record:
+                decisions.append({
+                    "session_id": record.get("session_id"),
+                    "interaction_ref": record_ref,
+                    "entry_id": decision.get("entry_id"),
+                    "decision": decision.get("content"),
+                })
             sessions.append({
                 "session_id": record.get("session_id"),
                 "sequence": record.get("sequence"),

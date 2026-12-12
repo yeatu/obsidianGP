@@ -1209,7 +1209,7 @@ def test_candidate_v2_store_append_round_trips_into_reader_facet_query() -> None
     assert audited.audit_report["completion_status"] == "complete"
     assert audited.audit_report["snapshot"]["memory_commit_sha"] == appended_assignment.commit_sha
 
-def test_candidate_v2_store_interaction_transcript_round_trips_from_chunks() -> None:
+def test_candidate_v2_store_interaction_transcript_round_trips_from_chunks(monkeypatch) -> None:
     from sfra_memory.store import MemoryStore
     from test_store import (
         make_v2_fake_port,
@@ -1223,8 +1223,17 @@ def test_candidate_v2_store_interaction_transcript_round_trips_from_chunks() -> 
 
     # Cross the candidate Store's 240 KiB inline threshold so the writer must
     # externalize the transcript into immutable interaction chunk blobs.
-    record = sample_interaction(content="full transcript " + ("x" * 250_000))
+    # Place a four-byte UTF-8 character across the 240 KiB immutable chunk
+    # boundary so the compact projector must retain decoder state between parts.
+    empty_entries = sample_interaction(content="")["entries"]
+    empty_raw = canonical_json_bytes(empty_entries)
+    content_prefix = empty_raw.index(b'"content":"') + len(b'"content":"')
+    chunk_bytes = 240 * 1024
+    leading_x = chunk_bytes - content_prefix - 2
+    record = sample_interaction(content=("x" * leading_x) + "💡" + ("y" * 5_000))
     record["entries"][0]["entry_type"] = "decision"
+    encoded_entries = canonical_json_bytes(record["entries"])
+    assert encoded_entries.index("💡".encode("utf-8")) == chunk_bytes - 2
     expected_entries = record["entries"]
     appended = store.append_interaction_record_v2(
         record,
@@ -1277,7 +1286,28 @@ def test_candidate_v2_store_interaction_transcript_round_trips_from_chunks() -> 
         "decision": expected_entries[0]["content"],
     }]
 
-    compact_recent = MemoryReader(port).build_recent_context(
+    compact_reader = MemoryReader(port)
+
+    def unexpected_full_transcript_load(*_args, **_kwargs):
+        raise AssertionError("compact context must not materialize the complete transcript")
+
+    monkeypatch.setattr(
+        compact_reader,
+        "_load_interaction_entries",
+        unexpected_full_transcript_load,
+    )
+    compact_session = compact_reader.restore_session(
+        record["session_id"],
+        include_transcript=False,
+        commit_sha=appended.commit_sha,
+    )
+    assert compact_session["records"][0]["entries"] == []
+    assert compact_session["records"][0]["decisions"] == [{
+        "entry_id": "turn-1",
+        "content": expected_entries[0]["content"],
+    }]
+
+    compact_recent = compact_reader.build_recent_context(
         limit=5,
         include_transcripts=False,
         states=None,
