@@ -1840,9 +1840,10 @@ def audit_event_ledger_stream(
     # Derive a finite invocation-wide REST GET-attempt ceiling from the
     # already bounded work profile. Event-record reads are bounded by
     # page_size * work_pages; manifest/terminal-object reads by the shared
-    # inventory item budget; Tree traversal has its own 4096-attempt parent
-    # ceiling. GitData charges every retry attempt, so include its three-GET
-    # retry envelope. Local synthetic/legacy ports retain their prior contract.
+    # inventory item budget; B+ exact-node Blob reads and Tree traversal each
+    # have a 4096-attempt envelope. GitData charges every retry attempt, so
+    # include its three-GET retry envelope. Local synthetic/legacy ports retain
+    # their prior contract.
     effective_work_pages = (
         max_work_pages
         if max_work_pages is not None
@@ -1851,7 +1852,7 @@ def audit_event_ledger_stream(
     maximum_exact_reads = (
         effective_work_pages * page_size
         + max_items_per_invocation
-        + MAX_V3_PAYLOAD_AUDIT_TREE_GETS
+        + (2 * MAX_V3_PAYLOAD_AUDIT_TREE_GETS)
         + 32
     )
     api_request_budget = (
