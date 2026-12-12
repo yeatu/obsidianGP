@@ -1245,6 +1245,17 @@ def test_candidate_v2_store_interaction_transcript_round_trips_from_chunks() -> 
     assert len(session["records"]) == 1
     assert session["records"][0]["entries"] == expected_entries
 
+    recent = MemoryReader(port).build_recent_context(
+        limit=5,
+        include_transcripts=True,
+        states=None,
+        commit_sha=appended.commit_sha,
+    )
+    assert recent["memory_commit_sha"] == appended.commit_sha
+    assert len(recent["sessions"]) == 1
+    assert recent["sessions"][0]["session_id"] == record["session_id"]
+    assert recent["sessions"][0]["entries"] == expected_entries
+
     assert all(
         len(snapshot[part["path"]]) == part["byte_size"]
         for part in manifest["parts"]
