@@ -47,6 +47,7 @@ from .facet_engine import (
     validate_assignment_review_transition,
     validate_facet_assignment,
     validate_taxonomy,
+    validate_taxonomy_activation_preserves_review_snapshot,
 )
 from .entity_registry_stream import (
     EntityRegistryStreamAudit,
@@ -2664,6 +2665,15 @@ def audit_event_ledger_stream(
                         raise EventLedgerStreamAuditError(
                             "taxonomy activation does not review the exact preceding review snapshot"
                         )
+                    try:
+                        validate_taxonomy_activation_preserves_review_snapshot(
+                            timeline_taxonomy,
+                            snapshot,
+                        )
+                    except FacetValidationError:
+                        raise EventLedgerStreamAuditError(
+                            "taxonomy activation changed the exact reviewed snapshot"
+                        ) from None
 
                 timeline_taxonomy = snapshot
                 timeline_taxonomy_digest = payload_sha
