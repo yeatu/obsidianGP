@@ -559,7 +559,12 @@ class MemoryReader:
         *,
         allow_v2: bool = False,
     ) -> tuple[str, dict[str, Any]]:
-        head = commit_sha or self.port.branch_head(MEMORY_BRANCH)
+        if commit_sha is None:
+            head = self.port.branch_head(MEMORY_BRANCH)
+        else:
+            if not isinstance(commit_sha, str) or not _GIT_SHA_RE.fullmatch(commit_sha):
+                raise MemoryReadError("memory commit identity is invalid")
+            head = commit_sha
         if not isinstance(head, str) or not _GIT_SHA_RE.fullmatch(head):
             raise MemoryReadError("memory commit identity is invalid")
         raw = self._read_exact_file(head, f"{MEMORY_ROOT}catalogue/current.json")
