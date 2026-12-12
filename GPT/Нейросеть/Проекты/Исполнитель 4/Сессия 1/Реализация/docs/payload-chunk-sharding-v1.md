@@ -302,3 +302,21 @@ All implementation PRs remain Draft/open and unmerged. No production payloads, l
 - **#884 docs:** current exact HEAD `6b8bc1b58d2ba393afbe6fdd4322496b1604236f`. Foundation **827 passed in 92.02s** (#49006534359); Synthetic Producer Integration **2 passed** (#49006534367). This checkpoint itself validates the two status documents.
 
 All implementation candidates remain Draft/open, unmerged and owner-gated. No production writes, source/Vault reads, migration, taxonomy approval/activation, W1, deployment/permission changes or Gateway work are included.
+
+
+
+## Latest exact-head payload / Store / Reader checkpoint — 12 December 2026
+
+This block supersedes earlier exact-head entries above where the listed PRs have advanced.
+
+- **#919 composite candidate Store/Reader/Auditor snapshot:** HEAD `084a2308dc3141d99e40940539960ad8038d4c23`; Foundation **914 passed in 148.60s** (#49004014901), Producer **2 passed** (#49004014836). Entity, Relation, Interaction, Artifact and facet assignments reconcile through one synthetic immutable commit.
+- **#945 Knowledge idempotent replay Registry integrity:** HEAD `6c2a5221c75ae25f9de3f25a426e67fc853663a5`; Foundation **913 passed in 95.48s** (#49003149258), Producer **2 passed** (#49003149174). Exact-descendant Registry is revalidated before replay success.
+- **#954 typed facet-assignment replay integrity:** HEAD `8fb1ee59d54fbebe2ef3f499a11ea71659126a3b`; Foundation **918 passed in 123.54s** (#49005382066), Producer **2 passed** (#49005382008). Entity/Relation replay rejects corrupt current Registry objects and absent typed target IDs without additional commit/snapshot.
+- **#952 preferred taxonomy replay/capacity candidate:** HEAD `2e52c73c4c46487aa93eb998db88be5dfb6aadd8`; Foundation **935 passed in 145.29s** (#49006438706), Producer **2 passed** (#49006438658). Explicit `reserve_next_snapshot` separates write from replay; exact review-v501/1,000-path replay is valid, while new proposal at the physical 1,000-path ceiling fails before commit. Public tests also reject a new proposal rooted at terminal review state.
+- **#951 consolidated taxonomy/Entity Reader tests:** HEAD `4dda2f8b7979647e609fa1a30aa0773851f60d8d`; Foundation **932 passed in 146.47s** (#49003954492), Producer **2 passed** (#49003954507). Includes all tests from #942 and #943 plus two additional regressions.
+- **#953 B+ persisted index allocation reduction:** HEAD `b645f7f1eb73f6fa7870a85df516f2fa78a067c5`; Foundation **906 passed in 240.11s** (#49004925501), Producer **2 passed** (#49004925520). All child descriptors remain validated without sibling `NodeRef` construction; only the selected child is materialized during a point lookup.
+- **#957 combined optimized 65k replay:** HEAD `06ac6037755e5a28f8327d2b745dae2a3fa8712b`; Foundation **907 passed in 537.61s** (#49005803876), Producer **2 passed** (#49005803873). It parameterizes 4,097/65 and 65,537/1,025 public-Auditor cases at page size 64.
+- **#938 canonical restacked 65k replay:** HEAD `12e339182376e2d1b0f565bde7e15aa10177b64c`; Producer **2 passed** (#49005848063), Foundation **in progress** (#49005848196). Same functional scale fixture as #957; keep #938 as canonical history-preserving child but do not transfer the #957 pass across heads.
+- **#959 persisted B+ point-lookup allocation test:** HEAD `d5456c7785053a9cb2e44b8e7d0e741cd25087f2`; Producer **2 passed** (#49006961940), Foundation **in progress** (#49006961956). After cache clearing, it asserts one selected reference per internal level on a hit and root-only read/zero child refs on an out-of-range miss. This complements #953's builder/in-memory constructor-count regression.
+
+All PRs remain synthetic, Draft/open and unmerged pending exact-head checks, stack sequencing and owner acceptance. No production payloads, live source/Vault reads, migration, taxonomy activation, W1, deployment/permissions or Gateway work are included.
