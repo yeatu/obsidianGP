@@ -1461,12 +1461,23 @@ def _preflight_taxonomy_snapshot_event_references(
         )
     _validate_catalogue(catalogue)
     current_ref = store._taxonomy_ref(catalogue)
+    current_snapshot_bytes = _read_exact(
+        store,
+        commit_sha,
+        current_ref["path"],
+    )
     if (
-        current_ref.get("taxonomy_id") != timeline_taxonomy.get("taxonomy_id")
+        not isinstance(current_snapshot_bytes, bytes)
+        or not current_snapshot_bytes
+        or content_digest(current_snapshot_bytes) != timeline_digest
+        or (
+            current_ref.get("sha256") is not None
+            and current_ref.get("sha256") != timeline_digest
+        )
+        or current_ref.get("taxonomy_id") != timeline_taxonomy.get("taxonomy_id")
         or current_ref.get("version") != timeline_taxonomy.get("version")
         or current_ref.get("status") != timeline_taxonomy.get("status")
         or current_ref.get("path") != timeline_path
-        or current_ref.get("sha256") != timeline_digest
     ):
         raise MemoryStoreError(
             "candidate taxonomy catalogue pointer does not match final EventRecord replay"
