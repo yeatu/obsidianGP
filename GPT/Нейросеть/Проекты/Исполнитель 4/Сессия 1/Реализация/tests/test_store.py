@@ -135,7 +135,52 @@ class FakeGitDataPort:
                         "capture_mode": {"enum": ["full_transcript","structured","summary","decision_log","mixed"]},
                         "created_at": {"type": "string", "format":"date-time"},
                         "participants": {"type":"array", "minItems":1},
-                        "entries": {"type":"array"},
+                        "entries": {
+                            "type": "array",
+                            "items": {
+                                "type": "object",
+                                "additionalProperties": False,
+                                "required": ["entry_id", "entry_type", "created_at", "content"],
+                                "properties": {
+                                    "entry_id": {"type": "string"},
+                                    "entry_type": {
+                                        "enum": [
+                                            "message", "summary", "decision", "open_question",
+                                            "intent", "constraint", "correction", "tool_event",
+                                            "attachment_ref"
+                                        ]
+                                    },
+                                    "created_at": {"type": "string", "format": "date-time"},
+                                    "speaker_id": {"type": ["string", "null"]},
+                                    "content": {"type": "string"},
+                                    "content_format": {
+                                        "enum": ["plain_text", "markdown", "json", "reference"]
+                                    },
+                                    "reply_to": {"type": ["string", "null"]},
+                                    "attachments": {
+                                        "type": "array",
+                                        "items": {
+                                            "type": "object",
+                                            "additionalProperties": False,
+                                            "required": ["media_type", "reference"],
+                                            "properties": {
+                                                "media_type": {"type": "string"},
+                                                "reference": {"type": "string"},
+                                                "sha256": {
+                                                    "type": ["string", "null"],
+                                                    "pattern": "^sha256:[0-9a-f]{64}$"
+                                                },
+                                                "byte_size": {
+                                                    "type": ["integer", "null"],
+                                                    "minimum": 0
+                                                }
+                                            }
+                                        }
+                                    },
+                                    "tags": {"type": "array", "items": {"type": "string"}}
+                                }
+                            }
+                        },
                         "state": {"enum":["open","closed","superseded","archived"]},
                         "interaction_id": {"type":"string"}
                     }
