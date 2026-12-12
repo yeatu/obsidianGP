@@ -2096,9 +2096,68 @@ def test_v3_store_assignment_is_visible_to_public_reader_facet_query_at_exact_co
         commit_sha=appended_assignment.commit_sha,
     ) == artifact_payload
 
+
+    review_time = "2026-12-12T12:07:00Z"
+    reviewed_assignment = dict(assignment)
+    reviewed_assignment.update({
+        "state": "rejected",
+        "origin": "reviewer",
+        "created_at": review_time,
+        "supersedes": assignment["assignment_id"],
+        "review": {
+            "reviewer": "owner",
+            "reviewed_at": review_time,
+            "outcome": "rejected",
+        },
+    })
+    reviewed_assignment["assignment_id"] = logical_record_id(
+        reviewed_assignment,
+        "assignment_id",
+    )
+    appended_review = store.append_record_v3(
+        **_v3_assignment_args(
+            reviewed_assignment,
+            "store-v3-reader-facet-query-review",
+            actor_type="user",
+            actor_id="owner",
+        )
+    )
+
+    reviewed_result = MemoryReader(port).query_memory_records(
+        [{"facet_id": "artifact.kind", "value": "artifact.kind.one"}],
+        states=("rejected",),
+        families=("artifacts",),
+        limit=10,
+        commit_sha=appended_review.commit_sha,
+    )
+    assert reviewed_result["memory_commit_sha"] == appended_review.commit_sha
+    assert reviewed_result["family_match_counts"] == {"artifacts": 1}
+    assert reviewed_result["total_matches"] == 1
+    assert len(reviewed_result["results"]) == 1
+    reviewed_selected = reviewed_result["results"][0]
+    assert reviewed_selected["object_sha256"] == appended_artifact.object_sha256
+    assert reviewed_selected["facet_assignments"] == [
+        assignment,
+        reviewed_assignment,
+    ]
+    assert MemoryReader(port).load_artifact_payload(
+        appended_artifact.object_sha256,
+        commit_sha=appended_review.commit_sha,
+    ) == artifact_payload
+
+    confirmed_result = MemoryReader(port).query_memory_records(
+        [{"facet_id": "artifact.kind", "value": "artifact.kind.one"}],
+        states=("confirmed",),
+        families=("artifacts",),
+        limit=10,
+        commit_sha=appended_review.commit_sha,
+    )
+    assert confirmed_result["memory_commit_sha"] == appended_review.commit_sha
+    assert confirmed_result["results"] == []
+
     audited = audit_event_ledger_stream(
         port,
-        appended_assignment.commit_sha,
+        appended_review.commit_sha,
         page_size=1,
         scan_orphan_event_records=True,
         scan_orphan_payload_chunks=True,
@@ -2106,18 +2165,19 @@ def test_v3_store_assignment_is_visible_to_public_reader_facet_query_at_exact_co
         scan_catalogue_objects=True,
     )
     assert audited.complete is True
-    assert audited.commit_sha == appended_assignment.commit_sha
-    assert audited.event_count == audited.verified_event_count == 2
-    assert audited.event_record_file_count == 2
+    assert audited.commit_sha == appended_review.commit_sha
+    assert audited.event_count == audited.verified_event_count == 3
+    assert audited.event_record_file_count == 3
     assert audited.payload_chunk_file_count == 1
     assert audited.orphan_payload_chunk_file_count == 0
-    assert audited.facet_assignment_events_verified == 1
-    assert audited.facet_assignment_reference_file_count == 1
+    assert audited.facet_assignment_events_verified == 2
+    assert audited.facet_assignment_reference_file_count == 2
     assert audited.orphan_facet_assignment_reference_count == 0
-    assert audited.catalogue_object_files_verified == 2
+    assert audited.facet_assignment_reviews_verified == 1
+    assert audited.catalogue_object_files_verified == 3
     assert dict(audited.catalogue_object_family_counts or ()) == {
         "knowledge_records": 0,
         "interaction_records": 0,
-        "facet_assignments": 1,
+        "facet_assignments": 2,
         "computation_artifacts": 1,
     }
