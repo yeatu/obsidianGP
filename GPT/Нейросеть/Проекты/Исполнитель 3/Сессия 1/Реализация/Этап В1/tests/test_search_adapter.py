@@ -312,3 +312,39 @@ def test_zone_post_filter_is_exact_and_marks_result_incomplete():
     assert result.batch.complete is False
     assert any(d["code"] == "zone_post_filter_applied" for d in result.diagnostics)
     assert len(reader.calls) == 1
+
+
+def test_adapter_applies_exact_excluded_path_before_e1_read():
+    hit = _hit()
+    hit["source_path"] = "Хогвартс/Устройство Хогвартса.md"
+    reader = FakeSourceReader(_source(hit))
+    adapter = make_test_search_adapter(_pinned(), reader, search_call=_engine([hit]), search_limit=10)
+    result = adapter.search(_request(excluded_paths=("Хогвартс/Устройство Хогвартса.md",)))
+    assert result.batch.candidates == ()
+    assert result.batch.complete is False
+    assert reader.calls == []
+    diagnostic = next(item for item in result.diagnostics if item["code"] == "excluded_source_path_post_filter_applied")
+    assert diagnostic["details"]["filtered_hit_count"] == 1
+
+
+def test_adapter_requires_literal_task_line_in_verified_e1_text():
+    semantic_hit = _hit()
+    semantic_hit["node_id"] = "node_semantic"
+    exact_hit = _hit()
+    exact_hit["node_id"] = "node_exact"
+    source_text = {
+        "node_semantic": "Нужно определить и разработать правила.",
+        "node_exact": "Параграф.\n- [x] Исправить буквальный фильтр.",
+    }
+    def read_node(node_id, expected_hash, snapshot):
+        return _source(semantic_hit if node_id == "node_semantic" else exact_hit, source_text[node_id])
+    adapter = make_test_search_adapter(
+        _pinned(), FakeSourceReader(read_node),
+        search_call=_engine([semantic_hit, exact_hit]), search_limit=10,
+    )
+    result = adapter.search(_request(literal_line_markers=("- [x] ",)))
+    assert [item.node_id for item in result.batch.candidates] == ["node_exact"]
+    assert result.batch.complete is False
+    diagnostic = next(item for item in result.diagnostics if item["code"] == "literal_line_marker_post_filter_applied")
+    assert diagnostic["details"]["checked_source_count"] == 2
+    assert diagnostic["details"]["filtered_source_count"] == 1

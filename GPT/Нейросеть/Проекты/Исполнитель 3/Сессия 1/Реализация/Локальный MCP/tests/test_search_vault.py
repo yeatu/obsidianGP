@@ -126,6 +126,8 @@ def test_search_vault_uses_existing_service_and_returns_full_snapshot_and_pack()
         "query": "fixture query",
         "task": "fixture task",
         "entities": ["Entity A"],
+        "excluded_paths": ["blocked/source.md"],
+        "literal_line_markers": ["- [ ] ", "TODO:"],
         "budget_tokens": 1200,
         "known": [{
             "node_id": "node_fixture",
@@ -144,6 +146,8 @@ def test_search_vault_uses_existing_service_and_returns_full_snapshot_and_pack()
     assert request.query == "fixture query"
     assert request.task == "fixture task"
     assert request.entities == ("Entity A",)
+    assert request.excluded_paths == ("blocked/source.md",)
+    assert request.literal_line_markers == ("- [ ] ", "TODO:")
     assert request.budget_tokens == 1200
     assert request.known[0].node_id == "node_fixture"
     assert request.focus[0].aspect_id == "focus_1"
@@ -267,6 +271,8 @@ def test_build_search_vault_handler_exposes_the_contract_signature():
         "entities",
         "facets",
         "zones",
+        "excluded_paths",
+        "literal_line_markers",
         "budget_tokens",
         "known",
         "focus",
@@ -279,6 +285,8 @@ def test_build_search_vault_handler_exposes_the_contract_signature():
     assert hints["entities"] == list[NonEmptyString] | None
     assert hints["facets"] == list[NonEmptyString] | None
     assert hints["zones"] == list[NonEmptyString] | None
+    assert hints["excluded_paths"] == list[NonEmptyString] | None
+    assert hints["literal_line_markers"] == list[NonEmptyString] | None
     assert hints["known"] == list[PublishedKnownVersionInput] | None
     assert hints["focus"] == list[PublishedFocusInput] | None
     request_context = ServerRequestContext(
@@ -308,6 +316,8 @@ def test_build_search_vault_handler_exposes_the_contract_signature():
     assert published["properties"]["query"]["minLength"] == 1
     assert published["properties"]["task"]["anyOf"][0]["minLength"] == 1
     assert published["properties"]["budget_tokens"]["minimum"] == 1
+    assert published["properties"]["excluded_paths"]["items"]["minLength"] == 1
+    assert published["properties"]["literal_line_markers"]["items"]["minLength"] == 1
     known = published["$defs"]["KnownVersionInput"]
     assert known["additionalProperties"] is False
     assert known["properties"]["node_id"]["minLength"] == 1
@@ -443,4 +453,16 @@ def test_sdk_handler_rejects_unknown_raw_json_rpc_arguments_before_service_call(
     with pytest.raises(ToolError):
         handler("valid query", ctx=ctx)
 
+    assert service.calls == []
+
+
+def test_search_vault_rejects_unsafe_filter_shapes_before_service_call():
+    service = _service()
+    tool = SearchVaultTool(service, _snapshot())
+    with pytest.raises(SearchVaultToolError) as invalid_path:
+        tool.handle({"query": "x", "excluded_paths": ["../outside.md"]})
+    assert invalid_path.value.code == "invalid_request"
+    with pytest.raises(SearchVaultToolError) as invalid_marker:
+        tool.handle({"query": "x", "literal_line_markers": ["TODO"]})
+    assert invalid_marker.value.code == "invalid_request"
     assert service.calls == []
