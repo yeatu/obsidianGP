@@ -1350,3 +1350,36 @@ def test_v1_session_and_recent_context_keep_strict_facet_assignment_validation()
     ):
         reader.build_recent_context(states=None)
 
+
+
+@pytest.mark.parametrize("context_api", ["restore_session", "build_recent_context"])
+def test_candidate_v2_context_apis_reject_over_limit_interaction_family_before_page_reads(
+    context_api,
+    monkeypatch,
+):
+    # The existing contract caps interaction hydration at 1,000 records.
+    # A 1,001-record root must fail from its declared count before page traversal
+    # or immutable interaction-object hydration begins.
+    port = _v2_port(count=1001)
+    reader = MemoryReader(port)
+    page_calls: list[tuple[str, str | None]] = []
+
+    def tracked_read_page(family, *, cursor=None, limit=128, commit_sha=None):
+        page_calls.append((family, cursor))
+        raise AssertionError("over-limit context must fail before catalogue page reads")
+
+    monkeypatch.setattr(reader, "read_catalogue_page", tracked_read_page)
+
+    with pytest.raises(
+        MemoryReadError,
+        match="interaction_records exceeds its bounded object hydration limit",
+    ):
+        if context_api == "restore_session":
+            reader.restore_session("synthetic-session", commit_sha=COMMIT)
+        else:
+            reader.build_recent_context(
+                states=None,
+                commit_sha=COMMIT,
+            )
+
+    assert page_calls == []
