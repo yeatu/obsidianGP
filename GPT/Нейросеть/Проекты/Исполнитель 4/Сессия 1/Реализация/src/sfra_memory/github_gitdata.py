@@ -515,6 +515,18 @@ class GitHubGitDataPort:
             raise ValueError("tree_get_budget must be a GitTreeRequestBudget")
         if request_budget is not None and not isinstance(request_budget, GitHubGetRequestBudget):
             raise ValueError("request_budget must be a GitHubGetRequestBudget")
+        if request_budget is not None:
+            if tree_get_budget is None:
+                raise ValueError(
+                    "request_budget requires tree_get_budget for exact prefix traversal"
+                )
+            ancestor = tree_get_budget.parent
+            while ancestor is not None and ancestor is not request_budget:
+                ancestor = ancestor.parent
+            if ancestor is None:
+                raise ValueError(
+                    "tree and GitHub GET budgets must share the same parent chain"
+                )
         if is_payload_chunk_namespace:
             local_budget_limit = MAX_PAYLOAD_CHUNK_NAMESPACE_TREE_GETS
             local_budget_purpose = f"{prefix_parts[2]} payload chunk namespace inventory"
