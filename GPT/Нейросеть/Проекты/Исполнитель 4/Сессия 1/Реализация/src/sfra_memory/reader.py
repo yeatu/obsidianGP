@@ -1743,7 +1743,7 @@ class MemoryReader:
             "taxonomy_id": taxonomy["taxonomy_id"],
             "taxonomy_version": taxonomy["version"],
             "match_mode": mode,
-            "assignment_states": list(states),
+            "assignment_states": None if states is None else list(states),
             "results": selected[:limit],
             "total_matches": len(selected),
         }
@@ -2011,7 +2011,7 @@ class MemoryReader:
             "taxonomy_id": taxonomy["taxonomy_id"],
             "taxonomy_version": taxonomy["version"],
             "match_mode": mode,
-            "assignment_states": list(states),
+            "assignment_states": None if states is None else list(states),
             "results": selected[:limit],
             "total_matches": len(selected),
         }
@@ -2803,7 +2803,7 @@ class MemoryReader:
             "taxonomy_id": taxonomy["taxonomy_id"],
             "taxonomy_version": taxonomy["version"],
             "match_mode": mode,
-            "assignment_states": list(states),
+            "assignment_states": None if states is None else list(states),
             "families": list(families),
             "family_match_counts": family_total_counts,
             "match_count": len(selected),
