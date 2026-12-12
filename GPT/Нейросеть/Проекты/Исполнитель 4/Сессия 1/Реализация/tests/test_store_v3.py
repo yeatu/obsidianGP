@@ -554,7 +554,7 @@ def test_v3_store_appends_artifact_payload_with_sharded_location_descriptors():
             "repository": "yeatu/obsidianGP",
             "branch": "main",
             "commit_sha": "a" * 40,
-            "scope": "synthetic/",
+            "scope": "ГП/",
         },
         "producer": {
             "component": "store-v3-test",
