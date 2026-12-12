@@ -2425,6 +2425,13 @@ def test_v2_high_level_interaction_rejects_deeply_nested_entries_before_commit()
     assert len(port.snapshots) == 1
 
 
+@pytest.mark.parametrize(
+    "entry_value",
+    [
+        pytest.param(float("nan"), id="non-finite-number"),
+        pytest.param(object(), id="unsupported-python-object"),
+    ],
+)
 def test_v2_high_level_interaction_normalizes_canonicalization_value_errors_before_commit(
     entry_value: object,
 ) -> None:
