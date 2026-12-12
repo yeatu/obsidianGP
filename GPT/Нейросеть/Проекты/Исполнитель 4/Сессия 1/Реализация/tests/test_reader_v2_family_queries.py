@@ -46,6 +46,28 @@ def test_compact_transcript_projector_rejects_non_json_whitespace(payload: bytes
 
 
 
+@pytest.mark.parametrize(
+    "chunks",
+    [
+        pytest.param((b"{}",), id="root-object"),
+        pytest.param((b"[null]",), id="non-object-entry"),
+        pytest.param((b"[{},", b"]"), id="trailing-comma-across-chunks"),
+        pytest.param((b"[{}", b" {}]"), id="missing-comma-across-chunks"),
+        pytest.param((b"[{}]", b" {}"), id="trailing-json-across-chunks"),
+        pytest.param((b"[{}",), id="incomplete-array"),
+        pytest.param((b'[{"text":"\xf0', b"\x9f"), id="incomplete-utf8-at-eof"),
+    ],
+)
+def test_compact_transcript_projector_rejects_malformed_json_streams(chunks) -> None:
+    projected: list[dict] = []
+    projector = reader_module._JsonArrayObjectProjector(projected.append)
+
+    with pytest.raises(MemoryReadError):
+        for chunk in chunks:
+            projector.feed(chunk)
+        projector.finish()
+
+
 class ExactCommitFamilyPort:
     """Candidate-v2 synthetic port with exact-commit reads and no tree listing."""
 
