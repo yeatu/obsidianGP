@@ -7,6 +7,7 @@ after their per-record validators have run.
 from __future__ import annotations
 
 from dataclasses import dataclass
+import re
 from typing import Any, Mapping
 
 from .entity_registry import (
@@ -28,6 +29,7 @@ class _RevisionRef:
     record_id: str
     supersedes: str | None
     position: int
+    object_sha256: str | None
 
 
 @dataclass(frozen=True)
@@ -38,6 +40,7 @@ class _RelationRef:
     source_entity_id: str
     target_entity_id: str
     position: int
+    object_sha256: str | None
 
 
 class EntityRegistryStreamAudit:
@@ -63,8 +66,20 @@ class EntityRegistryStreamAudit:
     def relation_revision_count(self) -> int:
         return len(self._relations)
 
-    def add_knowledge_record(self, record: Mapping[str, Any]) -> None:
-        """Validate and retain only registry metadata from one Knowledge record."""
+    def add_knowledge_record(
+        self,
+        record: Mapping[str, Any],
+        *,
+        object_sha256: str | None = None,
+    ) -> None:
+        """Validate and retain only bounded registry metadata from one Knowledge record."""
+        if object_sha256 is not None and (
+            not isinstance(object_sha256, str)
+            or not re.fullmatch(r"sha256:[0-9a-f]{64}", object_sha256)
+        ):
+            raise EntityRegistryStreamAuditError(
+                "Entity Registry object digest is malformed"
+            )
         if self._validated:
             raise EntityRegistryStreamAuditError(
                 "cannot append Entity Registry records after final validation"
@@ -87,6 +102,7 @@ class EntityRegistryStreamAudit:
                     record_id=str(record["record_id"]),
                     supersedes=record.get("supersedes"),
                     position=len(self._entities),
+                    object_sha256=object_sha256,
                 )
             )
             self._entity_ids.add(entity_id)
@@ -110,6 +126,7 @@ class EntityRegistryStreamAudit:
                     source_entity_id=str(descriptor["source_entity_id"]),
                     target_entity_id=str(descriptor["target_entity_id"]),
                     position=len(self._relations),
+                    object_sha256=object_sha256,
                 )
             )
             self._relation_ids.add(relation_id)
@@ -122,6 +139,34 @@ class EntityRegistryStreamAudit:
             return target_id in self._entity_ids
         if target_type == "relation":
             return target_id in self._relation_ids
+        return False
+
+    def contains_target_revision(
+        self,
+        target_type: str,
+        target_id: str,
+        content_hash: str,
+    ) -> bool:
+        """Check exact content-addressed membership in a typed Registry revision chain."""
+        if (
+            not isinstance(target_id, str)
+            or not target_id
+            or not isinstance(content_hash, str)
+            or not re.fullmatch(r"sha256:[0-9a-f]{64}", content_hash)
+        ):
+            return False
+        if target_type == "entity":
+            return any(
+                revision.stable_id == target_id
+                and revision.object_sha256 == content_hash
+                for revision in self._entities
+            )
+        if target_type == "relation":
+            return any(
+                revision.stable_id == target_id
+                and revision.object_sha256 == content_hash
+                for revision in self._relations
+            )
         return False
 
     @staticmethod
