@@ -3366,6 +3366,148 @@ def test_taxonomy_activation_preserves_every_reviewed_definition_and_value() -> 
             )
 
 
+
+def test_v3_knowledge_store_round_trips_public_entity_registry_reader_at_exact_commit() -> None:
+    from sfra_memory.reader import MemoryReader
+
+    port = _candidate_port()
+    _install_candidate_knowledge_schema(port)
+    store = MemoryStore(port)
+
+    entity_a = _candidate_entity_record(
+        "sfra",
+        "person",
+        "fixture/person/v3-registry-reader-a",
+        "Synthetic V3 Person A",
+        aliases=[{"value": "A. Example", "kind": "short", "language": "en"}],
+    )
+    entity_b = _candidate_entity_record(
+        "sfra",
+        "person",
+        "fixture/person/v3-registry-reader-b",
+        "Synthetic V3 Person B",
+    )
+
+    def append_knowledge(record, event_id):
+        return store.append_record_v3(
+            record,
+            record_kind="knowledge_record",
+            event_id=event_id,
+            actor_type="system",
+            actor_id="synthetic-v3-registry-test",
+            created_at=record["created_at"],
+            target_type=record["record_kind"],
+        )
+
+    first = append_knowledge(entity_a, "store-v3-registry-reader-entity-a")
+    second = append_knowledge(entity_b, "store-v3-registry-reader-entity-b")
+
+    entity_a_revision = _candidate_entity_record(
+        "sfra",
+        "person",
+        "fixture/person/v3-registry-reader-a",
+        "Synthetic V3 Person A revised",
+        aliases=[
+            {"value": "A. Example", "kind": "short", "language": "en"},
+            {"value": "Synthetic V3 Person A", "kind": "former", "language": "en"},
+        ],
+        supersedes=entity_a["record_id"],
+    )
+    entity_a_revision["created_at"] = "2026-12-12T18:55:00Z"
+    entity_a_revision["record_id"] = logical_record_id(
+        entity_a_revision,
+        "record_id",
+    )
+    revised = append_knowledge(
+        entity_a_revision,
+        "store-v3-registry-reader-entity-a-revision",
+    )
+
+    relation = _candidate_relation_record(
+        "supports",
+        entity_a["body"]["entity"]["entity_id"],
+        entity_b["body"]["entity"]["entity_id"],
+        {"scope": "synthetic-v3-registry-reader"},
+    )
+    relation["created_at"] = "2026-12-12T18:56:00Z"
+    relation["record_id"] = logical_record_id(relation, "record_id")
+    appended_relation = append_knowledge(
+        relation,
+        "store-v3-registry-reader-relation",
+    )
+    assert (first.sequence, second.sequence, revised.sequence, appended_relation.sequence) == (
+        1,
+        2,
+        3,
+        4,
+    )
+
+    reader = MemoryReader(port)
+    registry = reader.list_entity_registry(commit_sha=appended_relation.commit_sha)
+    assert registry["memory_commit_sha"] == appended_relation.commit_sha
+    assert registry["entity_count"] == 2
+    assert registry["relation_count"] == 1
+    selected_a = next(
+        item
+        for item in registry["entities"]
+        if item["entity_id"] == entity_a["body"]["entity"]["entity_id"]
+    )
+    assert selected_a["record_id"] == entity_a_revision["record_id"]
+    assert selected_a["object_sha256"] == revised.object_sha256
+    assert selected_a["entity"]["preferred_label"] == "Synthetic V3 Person A revised"
+
+    exact_resolution = reader.resolve_entity(
+        entity_a["body"]["entity"]["entity_id"],
+        commit_sha=appended_relation.commit_sha,
+    )
+    assert exact_resolution["memory_commit_sha"] == appended_relation.commit_sha
+    assert exact_resolution["status"] == "resolved"
+    assert exact_resolution["candidates"][0]["record_id"] == entity_a_revision["record_id"]
+
+    alias_resolution = reader.resolve_entity(
+        "A. Example",
+        namespace="sfra",
+        language="en",
+        commit_sha=appended_relation.commit_sha,
+    )
+    assert alias_resolution["memory_commit_sha"] == appended_relation.commit_sha
+    assert alias_resolution["status"] == "resolved"
+    assert alias_resolution["match_count"] == 1
+    assert alias_resolution["candidates"][0]["entity_id"] == entity_a["body"]["entity"]["entity_id"]
+
+    outgoing = reader.list_entity_relations(
+        entity_a["body"]["entity"]["entity_id"],
+        direction="outgoing",
+        commit_sha=appended_relation.commit_sha,
+    )
+    incoming = reader.list_entity_relations(
+        entity_b["body"]["entity"]["entity_id"],
+        direction="incoming",
+        commit_sha=appended_relation.commit_sha,
+    )
+    assert outgoing["memory_commit_sha"] == appended_relation.commit_sha
+    assert incoming["memory_commit_sha"] == appended_relation.commit_sha
+    assert outgoing["match_count"] == incoming["match_count"] == 1
+    assert outgoing["relations"][0]["relation_id"] == relation["body"]["relation"]["relation_id"]
+    assert outgoing["relations"][0]["source"]["entity_id"] == entity_a["body"]["entity"]["entity_id"]
+    assert outgoing["relations"][0]["target"]["entity_id"] == entity_b["body"]["entity"]["entity_id"]
+    assert incoming["relations"][0]["record_id"] == appended_relation.logical_id
+
+    # Pinning the earlier exact commit must not expose later revisions or links.
+    earlier_registry = reader.list_entity_registry(commit_sha=second.commit_sha)
+    assert earlier_registry["memory_commit_sha"] == second.commit_sha
+    assert earlier_registry["entity_count"] == 2
+    assert earlier_registry["relation_count"] == 0
+    earlier_a = next(
+        item
+        for item in earlier_registry["entities"]
+        if item["entity_id"] == entity_a["body"]["entity"]["entity_id"]
+    )
+    assert earlier_a["record_id"] == entity_a["record_id"]
+    assert earlier_a["entity"]["preferred_label"] == "Synthetic V3 Person A"
+
+
+
 def _append_synthetic_taxonomy_activation(
     store: MemoryStore,
     taxonomy: dict,
