@@ -1901,6 +1901,75 @@ def test_v3_store_refuses_missing_lineage_sidecar_after_assignment_history() -> 
     assert len(port.snapshots) == before_snapshots
 
 
+@pytest.mark.parametrize("stale_field", ["event_count", "event_ledger_root_sha256"])
+def test_v3_store_rejects_lineage_sidecar_not_anchored_to_exact_event_ledger_head(
+    stale_field: str,
+) -> None:
+    port = _candidate_port()
+    taxonomy_sha = _seed_v3_assignment_environment(port)
+    store = MemoryStore(port)
+    proposal = _v3_assignment_with_taxonomy(taxonomy_sha)
+    proposed = store.append_record_v3(
+        **_v3_assignment_args(proposal, f"store-v3-stale-lineage-anchor-{stale_field}-proposal")
+    )
+    prior_sidecar = port.read_file(
+        proposed.commit_sha,
+        FACET_ASSIGNMENT_LINEAGE_HEAD_PATH,
+    )
+    assert prior_sidecar is not None
+
+    interaction = store.append_record_v3(
+        **_append_args(
+            f"store-v3-stale-lineage-anchor-{stale_field}-interaction",
+            sample_interaction("advance EventLedger while retaining assignment lineage"),
+        )
+    )
+    current_sidecar = port.read_file(
+        interaction.commit_sha,
+        FACET_ASSIGNMENT_LINEAGE_HEAD_PATH,
+    )
+    current_event_head = port.read_file(interaction.commit_sha, EVENT_LEDGER_HEAD_PATH)
+    assert current_sidecar is not None
+    assert current_event_head is not None
+    current_sidecar_object = json.loads(current_sidecar)
+    current_event_head_object = json.loads(current_event_head)
+    assert current_sidecar_object["event_count"] == 2
+    assert current_sidecar_object["event_ledger_root_sha256"] == current_event_head_object["root_sha256"]
+
+    # Build a new immutable descendant whose sidecar is individually valid
+    # JSON but is no longer anchored to the descendant's exact EventLedger.
+    stale_sidecar = dict(current_sidecar_object)
+    if stale_field == "event_count":
+        stale_sidecar["event_count"] = 1
+    else:
+        expected_root = stale_sidecar["event_ledger_root_sha256"]
+        stale_sidecar["event_ledger_root_sha256"] = (
+            "sha256:" + ("0" * 64 if expected_root != "sha256:" + ("0" * 64) else "1" * 64)
+        )
+    stale_sidecar_bytes = canonical_json_bytes(stale_sidecar)
+    stale_descendant = port.commit_files(
+        {FACET_ASSIGNMENT_LINEAGE_HEAD_PATH: stale_sidecar_bytes},
+        expected_head=interaction.commit_sha,
+        message=f"synthetic descendant with stale lineage {stale_field}",
+    )
+    assert stale_descendant != interaction.commit_sha
+    assert port.read_file(interaction.commit_sha, FACET_ASSIGNMENT_LINEAGE_HEAD_PATH) == current_sidecar
+    assert port.read_file(stale_descendant, FACET_ASSIGNMENT_LINEAGE_HEAD_PATH) == stale_sidecar_bytes
+
+    before_commits = port.commits
+    before_snapshots = len(port.snapshots)
+    with pytest.raises(MemoryStoreError, match="lineage sidecar failed exact-head validation"):
+        MemoryStore(port).append_record_v3(
+            **_append_args(
+                f"store-v3-stale-lineage-anchor-{stale_field}-must-not-commit",
+                sample_interaction("reject stale assignment lineage anchor before writing"),
+            )
+        )
+    assert port.head == stale_descendant
+    assert port.commits == before_commits
+    assert len(port.snapshots) == before_snapshots
+
+
 def test_v3_store_rejects_cardinality_conflict_and_second_review_successor() -> None:
     port = _candidate_port()
     taxonomy_sha = _seed_v3_assignment_environment(port)
