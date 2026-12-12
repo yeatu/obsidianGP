@@ -983,12 +983,7 @@ class MemoryStore:
         entries = interaction.get("entries")
         if not isinstance(entries, list):
             raise ValueError("interaction entries must be a list")
-        try:
-            entries_bytes = canonical_json_bytes(entries)
-        except (RecursionError, ValueError):
-            raise MemoryStoreError(
-                "interaction transcript cannot be canonically serialized within the configured bounds"
-            ) from None
+        entries_bytes = canonical_json_bytes(entries)
         if len(entries_bytes) > _MAX_ARTIFACT_BYTES:
             raise MemoryStoreError("interaction transcript exceeds the configured total size limit")
 
@@ -2244,7 +2239,12 @@ class MemoryStore:
         entries = interaction.get("entries")
         if not isinstance(entries, list):
             raise ValueError("interaction entries must be a list")
-        entries_bytes = canonical_json_bytes(entries)
+        try:
+            entries_bytes = canonical_json_bytes(entries)
+        except (RecursionError, ValueError):
+            raise MemoryStoreError(
+                "interaction transcript cannot be canonically serialized within the configured bounds"
+            ) from None
         if len(entries_bytes) > _MAX_ARTIFACT_BYTES:
             raise MemoryStoreError("interaction transcript exceeds the configured total size limit")
 
@@ -2387,7 +2387,12 @@ class MemoryStore:
         if "transcript_payload" in interaction:
             raise ValueError("high-level interaction V3 append accepts inline entries, not a prebuilt manifest")
 
-        entries_bytes = canonical_json_bytes(entries)
+        try:
+            entries_bytes = canonical_json_bytes(entries)
+        except (RecursionError, ValueError):
+            raise MemoryStoreError(
+                "interaction transcript cannot be canonically serialized within the configured bounds"
+            ) from None
         if len(entries_bytes) > _MAX_ARTIFACT_BYTES:
             raise MemoryStoreError("interaction transcript exceeds the configured total size limit")
 
