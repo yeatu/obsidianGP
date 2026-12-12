@@ -389,6 +389,10 @@ class _CanonicalInteractionEntriesProjector:
                     continue
                 try:
                     item, end = self._decoder.raw_decode(self._buffer)
+                except RecursionError:
+                    raise _CanonicalInteractionEntriesError(
+                        "transcript entry exceeds the supported JSON nesting depth"
+                    ) from None
                 except json.JSONDecodeError:
                     if final:
                         raise _CanonicalInteractionEntriesError(
@@ -403,7 +407,7 @@ class _CanonicalInteractionEntriesProjector:
                 try:
                     canonical_entry = canonical_json_bytes(item)
                     observed_entry = raw_entry.encode("utf-8", errors="strict")
-                except (TypeError, ValueError, UnicodeError):
+                except (TypeError, ValueError, UnicodeError, RecursionError):
                     raise _CanonicalInteractionEntriesError(
                         "transcript entry is not canonical JSON"
                     ) from None
