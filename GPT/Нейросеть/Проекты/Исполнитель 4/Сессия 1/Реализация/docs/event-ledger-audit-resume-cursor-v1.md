@@ -575,3 +575,24 @@ This entire Reader stack is synthetic and commit-pinned. No live Vault/source re
 - **#884 docs validation:** current docs HEAD before this status refresh `e6dbb21af715bda7fd138574fb9b2d96461aa317`; Foundation **827 passed in 92.23s** (#49012551481); Producer **2 passed** (#49012551490). The new docs commit below requires its own exact-head checks.
 
 All listed checks use synthetic exact-commit readers/writers. No production memory writes, live Vault/source reads, migration, taxonomy activation, W1, workflow/permission/deployment changes or Gateway work are included.
+
+## Current exact-head EventLedger / taxonomy checkpoint — 12 December 2026, 19:15 UTC
+
+This section supersedes earlier entries above for current candidate status. Every result below is tied to its exact candidate SHA.
+
+### P0 EventLedger integrity and bounded REST access
+
+- **#891 resumable terminal inventories:** exact HEAD `71e672eb376045a2552714197671098d778268ce`; Foundation **901 passed** (#48900742299), Producer Integration **2 passed** (#48900742285). The one-million fixture is a B+ reference inventory, not a one-million-event public Auditor replay.
+- **#887 invocation-wide REST GET budget:** exact HEAD `70f0670e19737fd2a3fa20d9d781b3f9959a3033`; Foundation **850 passed** (#48996975807), Producer Integration **2 passed** (#48996975813). The 800 default REST GET budget is invocation-scoped and distinct from #891's terminal inventory continuation and the 65k synthetic Auditor.
+- **#963 public Auditor scale:** exact HEAD `36ea005e8217220d7e2a94c987b82f7bad9fa331`; Foundation **909 passed in 534.67s** (#49008744270), Producer Integration **2 passed** (#49008743710). It validates 4,097 events/65 pages and 65,537 events/1,025 pages at page size 64 with hash-chain, index, payload and zero-orphan EventRecord reconciliation.
+- **#953 B+ point-lookup allocation reduction:** exact HEAD `1d9c89300987d174940d4af6af38d8ccc77c0125`; Foundation **908 passed** (#49008174232), Producer **2 passed** (#49008174135). It validates primitive child descriptors and selected-child-only NodeRef construction, including persisted mapping/membership lookup coverage.
+- **#965 malformed B+ descriptors:** exact HEAD `83fe45615b45ae21de5f8808d3adad3a365403b4`; Foundation **922 passed** (#49010000698), Producer **2 passed** (#49010000654). Fourteen ordered/mapping/membership corruption variants fail closed before child NodeRef construction.
+
+### V3 taxonomy EventRecord/path reconciliation
+
+- **#929 exact snapshot timeline preflight:** current exact HEAD `3499ac4ce1fe36304af6c4cf367668fea9f193c2`, base #922 `6869d3beb216e03086ffcc2045931eeb5fa6942e`. Producer Integration **2 passed** (#49014853170). Exact-head Foundation is **IN PROGRESS** (#49014853160); the preceding HEAD `6f78f513...` had **938 passed, 3 failed and 1 setup error** because of test fixture wiring/expectations. The latest commit corrects only those tests; do not transfer the previous result to the current SHA.
+- The runtime preflight streams the exact pinned EventLedger, verifies ordered/Event-ID/EventDigest membership, sequence and predecessor hash, binds each taxonomy proposal/activation EventRecord to exact canonical snapshot path and payload bytes, checks the final catalogue pointer, and reconciles the EventRecord-derived path set against the physical taxonomy prefix.
+- The current exact HEAD also checks the 100,000-EventRecord non-resumable work ceiling after the single HEAD read but before persisted-root or EventRecord reads. This is a fail-closed Store limit, not a resumable cursor.
+- Taxonomy activation remains validation-only. No activation operation is added or executed.
+
+All implementation candidates remain Draft/unmerged and owner-gated. No production memory writes/migration, live Vault/source reads, taxonomy activation, W1, workflow/permission/deployment changes or Gateway work.
