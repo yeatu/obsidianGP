@@ -266,6 +266,7 @@ class FacetAssignmentLineageIndex:
         last_assignment_event_sequence: int | None = None,
         new_references: Mapping[str, bytes] | None = None,
         tree_get_budget: Any | None = None,
+        request_budget: Any | None = None,
         network_backed: bool = False,
     ) -> None:
         trees = (
@@ -311,6 +312,7 @@ class FacetAssignmentLineageIndex:
         if type(network_backed) is not bool:
             raise FacetAssignmentLineageError("network-backed lineage reader marker is invalid")
         self._tree_get_budget = tree_get_budget
+        self._request_budget = request_budget
         self._network_backed = network_backed
 
     @classmethod
@@ -335,11 +337,12 @@ class FacetAssignmentLineageIndex:
         root_bytes: bytes,
         *,
         tree_get_budget: Any | None = None,
+        request_budget: Any | None = None,
         network_backed: bool = False,
     ) -> "FacetAssignmentLineageIndex":
         if not isinstance(commit_sha, str) or not GIT_SHA_RE.fullmatch(commit_sha):
             raise FacetAssignmentLineageError("lineage memory commit SHA is invalid")
-        from .github_gitdata import GitHubGitDataPort, GitTreeRequestBudget
+        from .github_gitdata import GitHubGetRequestBudget, GitHubGitDataPort, GitTreeRequestBudget
 
         if type(network_backed) is not bool:
             raise FacetAssignmentLineageError("network-backed lineage reader marker is invalid")
@@ -351,6 +354,22 @@ class FacetAssignmentLineageIndex:
         )
         if tree_get_budget is not None and not isinstance(tree_get_budget, GitTreeRequestBudget):
             raise FacetAssignmentLineageError("lineage reader Tree GET budget is invalid")
+        if request_budget is not None and not isinstance(request_budget, GitHubGetRequestBudget):
+            raise FacetAssignmentLineageError("lineage reader GitHub GET budget is invalid")
+        if request_budget is not None:
+            if tree_get_budget is None:
+                raise FacetAssignmentLineageError("lineage API GET budget requires a Tree GET budget")
+            ancestor = tree_get_budget.parent
+            while ancestor is not None and ancestor is not request_budget:
+                ancestor = ancestor.parent
+            if ancestor is None:
+                raise FacetAssignmentLineageError("lineage Tree and API GET budgets must share a parent chain")
+        elif tree_get_budget is not None:
+            ancestor = tree_get_budget.parent
+            while ancestor is not None and not isinstance(ancestor, GitHubGetRequestBudget):
+                ancestor = ancestor.parent
+            if ancestor is not None:
+                raise FacetAssignmentLineageError("lineage API GET budget is required for nested Tree budget")
         if network_backed and (
             tree_get_budget is None
             or not callable(getattr(port, "read_file_streaming_with_budget", None))
@@ -439,6 +458,7 @@ class FacetAssignmentLineageIndex:
                 node_path_sharded=True,
                 read_path_streaming=True,
                 tree_get_budget=tree_get_budget,
+                request_budget=request_budget,
             )
             for node_ref in refs
         ]
@@ -448,6 +468,7 @@ class FacetAssignmentLineageIndex:
             root_sha=content_digest(root_bytes),
             last_assignment_event_sequence=last_sequence,
             tree_get_budget=tree_get_budget,
+            request_budget=request_budget,
             network_backed=network_backed,
         )
 
@@ -523,11 +544,19 @@ class FacetAssignmentLineageIndex:
                         "read_file_streaming_with_budget()"
                     )
                 try:
-                    raw = budgeted_reader(
-                        self.commit_sha,
-                        path,
-                        tree_get_budget=self._tree_get_budget,
-                    )
+                    if self._request_budget is None:
+                        raw = budgeted_reader(
+                            self.commit_sha,
+                            path,
+                            tree_get_budget=self._tree_get_budget,
+                        )
+                    else:
+                        raw = budgeted_reader(
+                            self.commit_sha,
+                            path,
+                            tree_get_budget=self._tree_get_budget,
+                            request_budget=self._request_budget,
+                        )
                 except Exception as exc:
                     raise FacetAssignmentLineageError(
                         "budgeted facet-assignment reference read failed"
