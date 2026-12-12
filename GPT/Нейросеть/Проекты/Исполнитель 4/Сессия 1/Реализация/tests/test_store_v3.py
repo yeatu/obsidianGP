@@ -2645,3 +2645,102 @@ def test_v3_store_proposes_taxonomy_atomically_and_audits_without_activation() -
         "facet_assignments": 0,
         "computation_artifacts": 0,
     }
+
+
+def test_v3_taxonomy_proposal_replans_after_competing_event_append() -> None:
+    from sfra_memory.event_ledger import audit_event_ledger_stream
+
+    port = _candidate_port()
+    initial_taxonomy_sha = _seed_v3_assignment_environment(port)
+    proposal_time = "2026-12-12T16:10:00Z"
+    proposal = json.loads(
+        port.snapshots[port.head]["memory/v1/taxonomy/core-v1.json"]
+    )
+    proposal.update({
+        "version": 2,
+        "status": "review",
+        "created_at": proposal_time,
+        "parent_taxonomy": {
+            "taxonomy_id": "sfra.core",
+            "version": 1,
+            "sha256": initial_taxonomy_sha,
+        },
+        "description": "Synthetic candidate V3 taxonomy proposal after a competing append.",
+        "review": None,
+    })
+
+    original_commit_files = port.commit_files
+    race = {
+        "pending": True,
+        "interaction_result": None,
+        "commit_attempts": 0,
+    }
+
+    def competing_commit_files(updates, *, expected_head, message, branch=BRANCH):
+        race["commit_attempts"] += 1
+        if race["pending"]:
+            race["pending"] = False
+            # A normal V3 interaction wins after taxonomy validation but before
+            # the proposal's expected-head commit.
+            race["interaction_result"] = MemoryStore(port).append_record_v3(
+                **_append_args(
+                    "store-v3-taxonomy-race-interaction",
+                    sample_interaction("competing V3 append precedes taxonomy proposal"),
+                )
+            )
+        return original_commit_files(
+            updates,
+            expected_head=expected_head,
+            message=message,
+            branch=branch,
+        )
+
+    port.commit_files = competing_commit_files
+    proposed = MemoryStore(port).propose_taxonomy_v3(
+        proposal,
+        event_id="store-v3-taxonomy-race-proposal",
+        actor_type="user",
+        actor_id="synthetic-reviewer",
+        created_at=proposal_time,
+    )
+
+    interaction = race["interaction_result"]
+    assert interaction is not None
+    assert interaction.sequence == 1
+    assert proposed.sequence == 2
+    assert proposed.commit_sha == port.head
+    assert race["commit_attempts"] == 3
+    assert port.commits == 2
+    assert port.force_used is False
+
+    final_snapshot = port.snapshots[proposed.commit_sha]
+    proposal_event = json.loads(
+        final_snapshot[event_record_path(proposed.event_sha256)]
+    )
+    assert proposal_event["previous_event_sha256"] == interaction.event_sha256
+    event_head = json.loads(final_snapshot[EVENT_LEDGER_HEAD_PATH])
+    lineage_head = json.loads(final_snapshot[FACET_ASSIGNMENT_LINEAGE_HEAD_PATH])
+    catalogue = json.loads(final_snapshot["memory/v1/catalogue/current.json"])
+    assert event_head["event_count"] == 2
+    assert lineage_head["event_count"] == 2
+    assert lineage_head["assignment_event_count"] == 0
+    assert lineage_head["event_ledger_root_sha256"] == event_head["root_sha256"]
+    assert catalogue["generation"] == 2
+    assert catalogue["taxonomy"]["version"] == 2
+    assert catalogue["taxonomy"]["status"] == "review"
+
+    audited = audit_event_ledger_stream(
+        port,
+        proposed.commit_sha,
+        page_size=1,
+        scan_orphan_event_records=True,
+        scan_orphan_taxonomy_snapshots=True,
+        scan_orphan_facet_assignment_references=True,
+        scan_catalogue_objects=True,
+    )
+    assert audited.complete is True
+    assert audited.event_count == audited.verified_event_count == 2
+    assert audited.taxonomy_snapshots_verified == 2
+    assert audited.orphan_taxonomy_snapshot_count == 0
+    assert audited.orphan_event_record_count == 0
+    assert audited.orphan_facet_assignment_reference_count == 0
