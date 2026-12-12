@@ -1032,16 +1032,22 @@ class MemoryReader:
                 target.get("target_type") == "interaction"
                 and target.get("target_id") == record.get("interaction_id")
             )
-        target_id = target.get("target_id")
-        candidates = {record.get("record_id")}
         body = record.get("body")
         if isinstance(body, Mapping):
             entity = body.get("entity")
+            if isinstance(entity, Mapping):
+                return (
+                    target.get("target_type") == "entity"
+                    and target.get("target_id") == entity.get("entity_id")
+                )
             relation = body.get("relation")
-            if isinstance(entity, Mapping) and isinstance(entity.get("entity_id"), str):
-                candidates.add(entity["entity_id"])
-            if isinstance(relation, Mapping) and isinstance(relation.get("relation_id"), str):
-                candidates.add(relation["relation_id"])
+            if isinstance(relation, Mapping):
+                return (
+                    target.get("target_type") == "relation"
+                    and target.get("target_id") == relation.get("relation_id")
+                )
+        target_id = target.get("target_id")
+        candidates = {record.get("record_id")}
         source = record.get("source")
         if isinstance(source, Mapping):
             candidates.update({

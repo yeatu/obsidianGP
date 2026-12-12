@@ -240,6 +240,46 @@ def test_v3_high_level_interaction_rejects_single_oversized_string_before_nfc_sc
     assert len(port.snapshots) == 1
 
 
+def test_v3_high_level_interaction_rejects_same_size_mutation_between_streaming_passes():
+    class MutatingEntry(dict):
+        def __init__(self, value):
+            super().__init__(value)
+            self.content_reads = 0
+
+        def __getitem__(self, key):
+            value = dict.__getitem__(self, key)
+            if key == "content":
+                self.content_reads += 1
+                if self.content_reads > 1:
+                    # Same encoded byte length, different transcript bytes.
+                    return "y" * len(value)
+            return value
+
+    port = _candidate_port()
+    original_head = port.head
+    interaction = sample_interaction(content="")
+    entry = dict(interaction["entries"][0])
+    entry["content"] = "x" * 300_000
+    interaction["entries"] = [MutatingEntry(entry)]
+
+    with pytest.raises(
+        MemoryStoreError,
+        match="interaction transcript changed while bounded chunks were being built",
+    ):
+        MemoryStore(port).append_interaction_record_v3(
+            interaction,
+            event_id="store-v3-transcript-mutation-between-passes",
+            actor_type="user",
+            actor_id="synthetic-test",
+            created_at=interaction["created_at"],
+        )
+
+    assert interaction["entries"][0].content_reads == 2
+    assert port.head == original_head
+    assert port.commits == 0
+    assert len(port.snapshots) == 1
+
+
 def test_v3_high_level_interaction_preflights_single_field_before_nfc_scan(monkeypatch):
     from sfra_memory import store as store_module
 
@@ -485,14 +525,20 @@ def test_v3_writer_penultimate_digest_is_none_for_one_event_and_indexed_for_two(
     assert second_writer.penultimate_event_sha256 == first.event_sha256
 
 
-def _append_args(event_id, record, additional_objects=None):
+def _append_args(
+    event_id,
+    record,
+    additional_objects=None,
+    *,
+    created_at="2026-12-11T12:00:00Z",
+):
     return {
         "record": record,
         "record_kind": "interaction_record",
         "event_id": event_id,
         "actor_type": "user",
         "actor_id": "synthetic-owner",
-        "created_at": "2026-12-11T12:00:00Z",
+        "created_at": created_at,
         "target_type": "interaction",
         "additional_objects": additional_objects,
     }
@@ -2565,6 +2611,7 @@ def test_v3_assignment_retry_reloads_lineage_after_competing_interaction_append(
                 **_append_args(
                     "store-v3-lineage-race-interaction",
                     sample_interaction("competing interaction refreshes the lineage anchor"),
+                    created_at="2026-12-09T10:10:00Z",
                 )
             )
         return original_commit_files(

@@ -3327,8 +3327,9 @@ def audit_event_ledger_stream(
             if (
                 sequence_entries != lineage.assignment_event_count
                 or sequence_entries != facet_assignment_events_verified
-                or (maximum_assignment_sequence if sequence_entries else None)
-                != lineage.last_assignment_event_sequence
+                or (
+                    maximum_assignment_sequence if sequence_entries else None
+                ) != lineage.last_assignment_event_sequence
             ):
                 raise EventLedgerStreamAuditError(
                     "assignment sequence root count or numeric tail does not reconcile with the event stream"

@@ -644,18 +644,38 @@ def _prepare_payload(
             "additional payload chunks must exactly match new or byte-identical reused manifest locations"
         )
 
-    def validate_interaction_entry(item: Mapping[str, Any]) -> None:
-        if record_schema_validator is None or not callable(
-            getattr(record_schema_validator, "validate", None)
+    interaction_entry_validator = None
+    if record_kind == "interaction_record":
+        record_definition = getattr(record_schema_validator, "schema", None)
+        entry_schema = (
+            record_definition.get("properties", {})
+            .get("entries", {})
+            .get("items")
+            if isinstance(record_definition, Mapping)
+            else None
+        )
+        if (
+            not isinstance(entry_schema, Mapping)
+            or not callable(getattr(record_schema_validator, "evolve", None))
         ):
             raise MemoryStoreError(
-                "chunked interaction transcript has no exact-commit record schema validator"
+                "chunked interaction transcript has no exact-commit entries.items schema"
             )
-        candidate_record = dict(supplied)
-        candidate_record.pop("transcript_payload", None)
-        candidate_record["entries"] = [dict(item)]
+        # The complete record has already passed this same exact-commit
+        # validator. Reuse only its validated entry subschema for each
+        # streamed object, avoiding repeated validation/copying of unrelated
+        # top-level arrays such as decisions, questions and intents.
+        interaction_entry_validator = record_schema_validator.evolve(
+            schema=entry_schema
+        )
+
+    def validate_interaction_entry(item: Mapping[str, Any]) -> None:
+        if interaction_entry_validator is None:
+            raise MemoryStoreError(
+                "chunked interaction transcript has no exact-commit entries.items validator"
+            )
         try:
-            record_schema_validator.validate(candidate_record)
+            interaction_entry_validator.validate(item)
         except ValidationError:
             raise MemoryStoreError(
                 "chunked interaction transcript entry does not satisfy the exact-commit interaction schema"
