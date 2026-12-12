@@ -2181,3 +2181,46 @@ def test_v3_store_assignment_is_visible_to_public_reader_facet_query_at_exact_co
         "facet_assignments": 2,
         "computation_artifacts": 1,
     }
+
+
+def test_v3_store_rejects_unsupported_superseded_assignment_before_commit() -> None:
+    port = _candidate_port()
+    taxonomy_sha = _seed_v3_assignment_environment(port)
+    store = MemoryStore(port)
+
+    proposal = _v3_assignment_with_taxonomy(taxonomy_sha)
+    proposed = store.append_record_v3(
+        **_v3_assignment_args(proposal, "store-v3-superseded-proposal")
+    )
+    before_head = port.head
+    before_commits = port.commits
+    before_snapshots = len(port.snapshots)
+
+    superseded = dict(proposal)
+    superseded.update({
+        "state": "superseded",
+        "origin": "model",
+        "created_at": "2026-12-09T10:16:00Z",
+        "supersedes": proposal["assignment_id"],
+        "review": None,
+    })
+    superseded["assignment_id"] = logical_record_id(superseded, "assignment_id")
+
+    with pytest.raises(
+        MemorySchemaError,
+        match="does not yet support superseded assignment records",
+    ):
+        store.append_record_v3(
+            **_v3_assignment_args(
+                superseded,
+                "store-v3-superseded-unsupported",
+                actor_type="system",
+                actor_id="synthetic-system",
+            )
+        )
+
+    assert port.head == before_head == proposed.commit_sha
+    assert port.commits == before_commits == 1
+    assert len(port.snapshots) == before_snapshots == 2
+
+

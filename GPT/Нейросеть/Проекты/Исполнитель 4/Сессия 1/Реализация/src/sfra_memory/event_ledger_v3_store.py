@@ -680,6 +680,14 @@ def append_record_v3(
             supplied,
             validate_facet_semantics=(record_kind != "facet_assignment"),
         )
+        if (
+            record_kind == "facet_assignment"
+            and supplied.get("state") == "superseded"
+        ):
+            raise MemorySchemaError(
+                "candidate v3 Store does not yet support superseded assignment records; "
+                "the public Auditor only accepts explicit confirmed/rejected/disputed review successors"
+            )
         catalogue_raw = _read_exact(store, head, _CATALOGUE_PATH)
         if not isinstance(catalogue_raw, bytes):
             raise MemoryStoreError("candidate v2 catalogue is missing")
