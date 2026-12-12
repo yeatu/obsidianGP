@@ -2057,17 +2057,24 @@ class MemoryReader:
         commit_sha: str | None = None,
     ) -> dict[str, Any]:
         """Build a compact context block from recent durable interaction records."""
+        if type(limit) is not int or not 1 <= limit <= _MAX_INTERACTION_RECORDS:
+            raise ValueError("limit must be between 1 and 1000")
         head, catalogue = self._snapshot(commit_sha, allow_v2=True)
+        candidate_v2 = catalogue.get("format") == "sfra.memory.catalogue.v2"
         records = self._list_interactions_from_snapshot(
             head,
             catalogue,
             states=states,
-            limit=limit,
+            # Candidate-v2 recent context selects a global timestamp window after
+            # bounded family hydration. V1 retains its legacy session/sequence window.
+            limit=None if candidate_v2 else limit,
             # Preserve strict v1 validation; v2 context projections do not expose facets.
-            include_facet_assignments=(
-                catalogue.get("format") != "sfra.memory.catalogue.v2"
-            ),
+            include_facet_assignments=not candidate_v2,
         )
+        if candidate_v2:
+            # Select globally newest records across all sessions, then retain
+            # chronological order within the chosen context window.
+            records = list(reversed(_sort_candidates_newest(records)[:limit]))
         sessions: list[dict[str, Any]] = []
         decisions: list[dict[str, Any]] = []
         open_questions: list[dict[str, Any]] = []
