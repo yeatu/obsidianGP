@@ -3705,3 +3705,104 @@ def test_v3_lineage_bootstrap_rejects_histories_over_work_limit_before_event_rea
     assert port.head == "0" * 40
     assert port.commits == 0
     assert len(port.snapshots) == 1
+
+
+@pytest.mark.parametrize(
+    ("missing_index", "expected_error"),
+    [
+        pytest.param("ordered", "historical EventLedger page 0 is invalid", id="ordered-page-node"),
+        pytest.param("event-id", "does not match all EventLedger indexes", id="event-id-mapping-node"),
+    ],
+)
+def test_v3_lineage_bootstrap_normalizes_corrupt_index_nodes_to_memory_store_error(
+    missing_index: str,
+) -> None:
+    from sfra_memory.event_ledger import (
+        EventLedgerIndexPair,
+        build_event_ledger_indexes,
+        event_id_key,
+        event_ledger_node_path,
+    )
+
+    port = _candidate_port()
+    # Make the first ordered event also the minimum Event-ID key so that the
+    # event-id variant deterministically traverses the first mapping child.
+    event_ids = sorted(
+        (f"legacy-index-node-{sequence:03d}" for sequence in range(1, 130)),
+        key=event_id_key,
+    )
+    updates: dict[str, bytes] = {}
+    entries: list[tuple[str, str]] = []
+    previous_event_sha256: str | None = None
+
+    for sequence, event_id in enumerate(event_ids, start=1):
+        event = {
+            "actor": {"actor_id": "legacy-user", "actor_type": "user"},
+            "created_at": "2026-12-12T12:00:00Z",
+            "event_id": event_id,
+            "event_type": "interaction_record_added",
+            "format": "sfra.memory.event.v1",
+            "metadata": {"record_kind": "interaction_record"},
+            "payload_sha256": "sha256:" + ("a" * 64),
+            "previous_event_sha256": previous_event_sha256,
+            "schema_version": 1,
+            "sequence": sequence,
+            "target": {
+                "target_id": f"legacy-target-{sequence:03d}",
+                "target_type": "interaction",
+            },
+        }
+        raw_event = canonical_json_bytes(event)
+        event_sha256 = content_digest(raw_event)
+        updates[event_record_path(event_sha256)] = raw_event
+        entries.append((event_id, event_sha256))
+        previous_event_sha256 = event_sha256
+
+    pair, _root = build_event_ledger_indexes(
+        entries,
+        leaf_capacity=8,
+        fanout=4,
+    )
+    root_bytes = pair.root_descriptor()
+    updates.update(pair.pending_updates())
+    initial_head = port.head
+    legacy_head = port.commit_files(
+        updates,
+        expected_head=initial_head,
+        message="synthetic legacy EventLedger for malformed-index bootstrap regression",
+        branch=BRANCH,
+    )
+
+    root = json.loads(root_bytes)
+    index_root_field = "ordered_root" if missing_index == "ordered" else "event_id_index_root"
+    index_root = root[index_root_field]
+    root_path = event_ledger_node_path(index_root["sha256"])
+    root_bytes_for_index = port.read_file(legacy_head, root_path)
+    assert isinstance(root_bytes_for_index, bytes)
+    root_node = json.loads(root_bytes_for_index)
+    assert root_node["leaf"] is False
+    missing_child_path = event_ledger_node_path(root_node["children"][0]["sha256"])
+
+    descendant = port.commit_files(
+        {},
+        expected_head=legacy_head,
+        message=f"synthetic descendant missing {missing_index} EventLedger child",
+        branch=BRANCH,
+        remove_paths=(missing_child_path,),
+    )
+    event_pair = EventLedgerIndexPair.from_root_descriptor(port, descendant, root_bytes)
+
+    before_head = port.head
+    before_commits = port.commits
+    before_snapshots = len(port.snapshots)
+    with pytest.raises(MemoryStoreError, match=expected_error):
+        MemoryStore(port)._candidate_event_history_has_facet_assignments(
+            descendant,
+            event_pair,
+        )
+
+    assert port.head == before_head == descendant
+    assert port.commits == before_commits
+    assert len(port.snapshots) == before_snapshots
+    assert port.read_file(legacy_head, missing_child_path) is not None
+    assert port.read_file(descendant, missing_child_path) is None
