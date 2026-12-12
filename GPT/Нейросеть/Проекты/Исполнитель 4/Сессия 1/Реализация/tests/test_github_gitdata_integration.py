@@ -383,8 +383,15 @@ def test_gitdata_retries_transient_504_for_read_requests(monkeypatch):
         timeout=1.0,
     )
 
-    assert port.branch_head() == fake.branch_head
+    budget = module.GitHubGetRequestBudget(limit=5)
+    response = port._request(
+        "GET",
+        "/repos/yeatu/obsidianGP/git/ref/heads/sfra-memory",
+        request_budget=budget,
+    )
+    assert response["object"]["sha"] == fake.branch_head
     assert attempts["count"] == 2
+    assert budget.used == 2
 
 
 
