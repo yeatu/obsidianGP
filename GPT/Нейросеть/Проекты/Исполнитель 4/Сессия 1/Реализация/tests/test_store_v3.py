@@ -1039,7 +1039,7 @@ def test_v3_writer_exhausts_retry_budget_without_partial_loser_commit() -> None:
     assert audited.event_count == audited.verified_event_count == 2
     assert audited.event_record_file_count == 2
     assert audited.orphan_event_record_count == 0
-    assert audited.orphan_payload_chunk_file_count == 0
+    assert audited.orphan_payload_chunk_file_count is None
     assert audited.catalogue_object_files_verified == 2
     assert dict(audited.catalogue_object_family_counts or ()) == {
         "knowledge_records": 0,
