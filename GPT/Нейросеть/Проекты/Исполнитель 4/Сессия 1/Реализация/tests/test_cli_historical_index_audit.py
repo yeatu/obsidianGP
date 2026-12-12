@@ -24,9 +24,10 @@ def test_historical_index_audit_cli_uses_exact_commit_and_prints_json(monkeypatc
     monkeypatch.setenv("GITHUB_TOKEN", "test-read-token")
     observed: dict[str, object] = {}
 
-    def run(port, commit_sha):
+    def run(port, commit_sha, *, max_api_gets):
         observed["port"] = port
         observed["commit_sha"] = commit_sha
+        observed["max_api_gets"] = max_api_gets
         return HistoricalIndexAuditResult(
             commit_sha=commit_sha,
             root_descriptor_count=6,
@@ -59,6 +60,7 @@ def test_historical_index_audit_cli_uses_exact_commit_and_prints_json(monkeypatc
     report = json.loads(output.out)
     assert output.err == ""
     assert observed["commit_sha"] == PINNED_SHA
+    assert observed["max_api_gets"] == 800
     assert isinstance(observed["port"], FakePort)
     assert report == {
         "commit_sha": PINNED_SHA,

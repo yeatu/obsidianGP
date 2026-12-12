@@ -63,6 +63,8 @@ EVENT_NODE_PREFIXES = (EVENT_LEDGER_NODE_PATH_PREFIX,)
 LINEAGE_NODE_PREFIXES = (FACET_ASSIGNMENT_LINEAGE_NODE_PATH_PREFIX,)
 MAX_HISTORICAL_INDEX_AUDIT_TREE_GETS = 4_096
 MAX_HISTORICAL_INDEX_AUDIT_API_GETS = 4_096
+# Leave headroom below GitHub's 900 REST secondary-limit points per minute.
+DEFAULT_HISTORICAL_INDEX_AUDIT_API_GETS = 800
 CATALOGUE_ROOT_PREFIXES = tuple(
     (
         f"{MEMORY_ROOT}catalogue/index-roots/{family}/sha256/",
@@ -749,7 +751,7 @@ def audit_historical_index_nodes(
     max_pending_nodes: int = MAX_PENDING_TREE_NODES,
     max_reachable_nodes: int = 4_000_000,
     max_tree_gets: int = MAX_HISTORICAL_INDEX_AUDIT_TREE_GETS,
-    max_api_gets: int = MAX_HISTORICAL_INDEX_AUDIT_API_GETS,
+    max_api_gets: int = DEFAULT_HISTORICAL_INDEX_AUDIT_API_GETS,
 ) -> HistoricalIndexAuditResult:
     """Validate retained roots and prove node reachability at one exact commit.
 
