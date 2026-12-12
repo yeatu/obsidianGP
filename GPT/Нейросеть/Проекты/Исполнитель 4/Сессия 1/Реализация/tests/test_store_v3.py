@@ -3917,10 +3917,6 @@ def test_v3_taxonomy_preflight_rejects_same_count_version_status_substitution(mo
 
 @pytest.mark.parametrize(
     ("status", "version"),
-    [pytest.param("active", 501, id="active-v501-over-auditor-ceiling")],
-)
-@pytest.mark.parametrize(
-    ("status", "version"),
     [
         pytest.param("active", 501, id="active-v501-1001-snapshots"),
         pytest.param("review", 502, id="review-v502-1002-snapshots"),
