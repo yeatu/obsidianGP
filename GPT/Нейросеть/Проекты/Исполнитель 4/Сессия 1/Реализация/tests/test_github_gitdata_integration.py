@@ -517,6 +517,37 @@ def test_gitdata_prefix_iterator_rejects_incomplete_api_budget_before_http(monke
 
 
 
+def test_gitdata_exact_path_reader_rejects_unlinked_api_budget_before_http(monkeypatch):
+    import sfra_memory.github_gitdata as module
+
+    fake = FakeGitHubApi()
+    monkeypatch.setattr(module, "urlopen", fake.urlopen)
+    port = GitHubGitDataPort(
+        "yeatu/obsidianGP",
+        "test-token",
+        api_url="https://api.github.com",
+        timeout=1.0,
+    )
+    api_budget = module.GitHubGetRequestBudget(limit=5)
+    tree_budget = module.GitTreeRequestBudget(limit=5)
+
+    with pytest.raises(
+        ValueError,
+        match="tree and GitHub GET budgets must share the same parent chain",
+    ):
+        port.read_file_streaming_with_budget(
+            fake.branch_head,
+            "memory/v1/catalogue/current.json",
+            tree_get_budget=tree_budget,
+            request_budget=api_budget,
+        )
+
+    # Linkage is validated before commit metadata, tree or blob requests.
+    assert api_budget.used == 0
+    assert tree_budget.used == 0
+    assert fake.calls == []
+
+
 def test_gitdata_requires_tree_and_api_budgets_to_share_parent_chain(monkeypatch):
     import sfra_memory.github_gitdata as module
 
