@@ -237,6 +237,8 @@ def test_published_v1_and_v2_path_schemas_match_canonical_parser_boundary():
     assert patterns[0] == patterns[1]
 
 def test_published_v1_and_v2_task_marker_schemas_match_exact_allowlist():
+    from pathlib import Path
+
     expected = [
         "- [ ] ",
         "- [x] ",
