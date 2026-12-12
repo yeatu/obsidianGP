@@ -265,6 +265,8 @@ class FacetAssignmentLineageIndex:
         root_sha: str | None = None,
         last_assignment_event_sequence: int | None = None,
         new_references: Mapping[str, bytes] | None = None,
+        tree_get_budget: Any | None = None,
+        network_backed: bool = False,
     ) -> None:
         trees = (
             assignment_sequences,
@@ -306,6 +308,10 @@ class FacetAssignmentLineageIndex:
         self.root_sha = root_sha
         self.last_assignment_event_sequence = last_assignment_event_sequence
         self._new_references = dict(new_references or {})
+        if type(network_backed) is not bool:
+            raise FacetAssignmentLineageError("network-backed lineage reader marker is invalid")
+        self._tree_get_budget = tree_get_budget
+        self._network_backed = network_backed
 
     @classmethod
     def create_empty(
@@ -327,9 +333,32 @@ class FacetAssignmentLineageIndex:
         port: CatalogueIndexReadPort,
         commit_sha: str,
         root_bytes: bytes,
+        *,
+        tree_get_budget: Any | None = None,
+        network_backed: bool = False,
     ) -> "FacetAssignmentLineageIndex":
         if not isinstance(commit_sha, str) or not GIT_SHA_RE.fullmatch(commit_sha):
             raise FacetAssignmentLineageError("lineage memory commit SHA is invalid")
+        from .github_gitdata import GitHubGitDataPort, GitTreeRequestBudget
+
+        if type(network_backed) is not bool:
+            raise FacetAssignmentLineageError("network-backed lineage reader marker is invalid")
+        network_backed = (
+            network_backed
+            or isinstance(port, GitHubGitDataPort)
+            or getattr(port, "network_backed", False) is True
+            or getattr(port, "is_network_backed", False) is True
+        )
+        if tree_get_budget is not None and not isinstance(tree_get_budget, GitTreeRequestBudget):
+            raise FacetAssignmentLineageError("lineage reader Tree GET budget is invalid")
+        if network_backed and (
+            tree_get_budget is None
+            or not callable(getattr(port, "read_file_streaming_with_budget", None))
+        ):
+            raise FacetAssignmentLineageError(
+                "network-backed facet-assignment lineage requires an invocation "
+                "Tree GET budget and read_file_streaming_with_budget()"
+            )
         if not isinstance(root_bytes, bytes) or not root_bytes or len(root_bytes) > MAX_BLOB_BYTES:
             raise FacetAssignmentLineageError("lineage root is empty or oversized")
         root = _strict_json_object(root_bytes, "facet-assignment lineage root")
@@ -409,6 +438,7 @@ class FacetAssignmentLineageIndex:
                 node_path_prefix=FACET_ASSIGNMENT_LINEAGE_NODE_PATH_PREFIX,
                 node_path_sharded=True,
                 read_path_streaming=True,
+                tree_get_budget=tree_get_budget,
             )
             for node_ref in refs
         ]
@@ -417,6 +447,8 @@ class FacetAssignmentLineageIndex:
             commit_sha=commit_sha,
             root_sha=content_digest(root_bytes),
             last_assignment_event_sequence=last_sequence,
+            tree_get_budget=tree_get_budget,
+            network_backed=network_backed,
         )
 
     @property
@@ -483,12 +515,35 @@ class FacetAssignmentLineageIndex:
             port = self.assignment_sequences._read_port
             if port is None:
                 raise FacetAssignmentLineageError("lineage reference reader is unavailable")
-            streaming_reader = getattr(port, "read_file_streaming", None)
-            raw = (
-                streaming_reader(self.commit_sha, path)
-                if callable(streaming_reader)
-                else port.read_file(self.commit_sha, path)
-            )
+            budgeted_reader = getattr(port, "read_file_streaming_with_budget", None)
+            if self._tree_get_budget is not None:
+                if not callable(budgeted_reader):
+                    raise FacetAssignmentLineageError(
+                        "budgeted facet-assignment reference reads require "
+                        "read_file_streaming_with_budget()"
+                    )
+                try:
+                    raw = budgeted_reader(
+                        self.commit_sha,
+                        path,
+                        tree_get_budget=self._tree_get_budget,
+                    )
+                except Exception as exc:
+                    raise FacetAssignmentLineageError(
+                        "budgeted facet-assignment reference read failed"
+                    ) from exc
+            elif self._network_backed:
+                raise FacetAssignmentLineageError(
+                    "network-backed facet-assignment reference reads require "
+                    "the invocation Tree GET budget"
+                )
+            else:
+                streaming_reader = getattr(port, "read_file_streaming", None)
+                raw = (
+                    streaming_reader(self.commit_sha, path)
+                    if callable(streaming_reader)
+                    else port.read_file(self.commit_sha, path)
+                )
         if raw is None or len(raw) > MAX_BLOB_BYTES or content_digest(raw) != digest:
             raise FacetAssignmentLineageError("lineage reference object is missing or corrupt")
         return FacetAssignmentLineageReference.from_bytes(raw)

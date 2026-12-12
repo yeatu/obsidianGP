@@ -703,3 +703,27 @@ def test_serializer_rejects_missing_snapshot_root_or_unknown_report_extension() 
     valid_report["unreviewed_extension"] = True
     with pytest.raises(AuditContractError, match="strict v1 envelope"):
         serialize_audit_report(valid_report)
+
+def test_v3_payload_map_bound_fits_complete_manifest_descriptor_chunk_inventory() -> None:
+    from sfra_memory.audit_contract import (
+        MAX_AUDIT_ITEMS_PER_INVOCATION,
+        MAX_EVENT_LEDGER_V3_MANIFEST_PART_REFERENCES,
+        MAX_EVENT_LEDGER_V3_PAYLOAD_MAP_REFERENCES,
+    )
+
+    # A complete valid one-to-one V3 inventory accounts for each unique
+    # reference once during manifest replay, once as a descriptor path and
+    # once as a physical chunk path. The profile ceiling must admit all three.
+    assert MAX_EVENT_LEDGER_V3_MANIFEST_PART_REFERENCES == 100_000
+    assert MAX_EVENT_LEDGER_V3_PAYLOAD_MAP_REFERENCES == 100_000
+    assert MAX_AUDIT_ITEMS_PER_INVOCATION == (
+        MAX_EVENT_LEDGER_V3_MANIFEST_PART_REFERENCES
+        + 2 * MAX_EVENT_LEDGER_V3_PAYLOAD_MAP_REFERENCES
+    )
+
+    profile = AuditProfile.for_event_ledger_stream(
+        page_size=1_000,
+        scan_orphan_payload_chunks=True,
+        max_items_per_invocation=MAX_AUDIT_ITEMS_PER_INVOCATION,
+    )
+    assert profile.max_items_per_invocation == 300_000

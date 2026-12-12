@@ -445,7 +445,11 @@ def test_auditor_verifies_v3_artifact_namespace_and_payload_bytes() -> None:
     )
     artifact_path_budget = invocation_budget.child(
         262,
-        purpose="artifacts event manifest/descriptor exact-path reads",
+        purpose="artifacts manifest chunk reads and physical inventory",
+    )
+    descriptor_path_budget = invocation_budget.child(
+        263,
+        purpose="v3 descriptor exact-path reads and directory inventory",
     )
     pair, payload_index = _open_event_ledger_audit_indexes(
         port,
@@ -471,6 +475,7 @@ def test_auditor_verifies_v3_artifact_namespace_and_payload_bytes() -> None:
         read_file=read_artifact_file,
         payload_index=payload_index,
         namespace_tree_get_budgets={"artifacts": artifact_path_budget},
+        descriptor_tree_get_budget=descriptor_path_budget,
     )
 
     assert pair.event_count == 1
@@ -488,9 +493,16 @@ def test_auditor_verifies_v3_artifact_namespace_and_payload_bytes() -> None:
         path for commit_sha, path in port.calls if commit_sha == COMMIT
     } >= expected_exact_paths
     assert len(exact_reads) == len(parts)
-    assert artifact_path_budget.used == len(parts) * 2
+    assert artifact_path_budget.used == len(parts)
     assert artifact_path_budget.parent is invocation_budget
-    assert invocation_budget.used == parent_used_before_payload + artifact_path_budget.used
+    assert descriptor_path_budget.used == len(parts)
+    assert descriptor_path_budget.parent is invocation_budget
+    assert descriptor_path_budget.limit == 263
+    assert invocation_budget.used == (
+        parent_used_before_payload
+        + artifact_path_budget.used
+        + descriptor_path_budget.used
+    )
 
 def test_public_auditor_replays_v3_chunked_interaction_through_exact_location_map():
     from sfra_memory.event_ledger import audit_event_ledger_stream
@@ -645,20 +657,28 @@ def test_public_v3_audit_charges_head_and_root_bootstrap_reads_to_one_shared_bud
     assert len(inventory_walks) == 3
     assert counters["tree_get_attempts"] > len(inventory_walks)
 
-    interaction_path_reads = [
+    descriptor_exact_reads = [
         (budget, path)
         for budget, path in budget_paths
         if not path.startswith(("inventory:", "inventory_scope:"))
-        and (
-            "/payload-chunk-locations/sha256/" in path
-            or path.startswith(interaction_prefix)
-        )
+        and path.startswith(descriptor_prefix)
     ]
-    assert interaction_path_reads
-    interaction_budget = interaction_path_reads[0][0]
+    interaction_chunk_reads = [
+        (budget, path)
+        for budget, path in budget_paths
+        if not path.startswith(("inventory:", "inventory_scope:"))
+        and path.startswith(interaction_prefix)
+    ]
+    assert descriptor_exact_reads
+    assert interaction_chunk_reads
+    descriptor_budget = descriptor_exact_reads[0][0]
+    interaction_budget = interaction_chunk_reads[0][0]
+    assert descriptor_budget.parent is parent_budget
+    assert descriptor_budget.limit == 263
+    assert all(budget is descriptor_budget for budget, _path in descriptor_exact_reads)
     assert interaction_budget.parent is parent_budget
     assert interaction_budget.limit == 262
-    assert all(budget is interaction_budget for budget, _path in interaction_path_reads)
+    assert all(budget is interaction_budget for budget, _path in interaction_chunk_reads)
 
     scope_budgets = {
         path.removeprefix("inventory_scope:"): budget
@@ -670,8 +690,8 @@ def test_public_v3_audit_charges_head_and_root_bootstrap_reads_to_one_shared_bud
         for budget, path in budget_paths
         if path.startswith("inventory:")
     }
-    descriptor_budget = scope_budgets[descriptor_prefix]
     artifact_budget = scope_budgets[artifact_prefix]
+    assert scope_budgets[descriptor_prefix] is descriptor_budget
     assert scope_budgets[interaction_prefix] is interaction_budget
     assert descriptor_budget.parent is parent_budget
     assert descriptor_budget.limit == 263
@@ -681,35 +701,39 @@ def test_public_v3_audit_charges_head_and_root_bootstrap_reads_to_one_shared_bud
 
     assert walk_budgets[descriptor_prefix].parent is descriptor_budget
     assert walk_budgets[descriptor_prefix].limit == 263
-    assert descriptor_budget.used == walk_budgets[descriptor_prefix].used
+    assert descriptor_budget.used == (
+        len(descriptor_exact_reads) + walk_budgets[descriptor_prefix].used
+    )
     assert walk_budgets[interaction_prefix].parent is interaction_budget
     assert walk_budgets[interaction_prefix].limit == 262
     assert walk_budgets[artifact_prefix].parent is artifact_budget
     assert walk_budgets[artifact_prefix].limit == 262
-    assert interaction_budget.used >= len(interaction_path_reads)
+    assert interaction_budget.used >= len(interaction_chunk_reads)
     assert artifact_budget.used == walk_budgets[artifact_prefix].used
 
 
-def test_public_v3_audit_combines_interaction_replay_and_inventory_under_one_262_get_child(
+def test_public_v3_audit_keeps_descriptor_and_chunk_namespace_budgets_separate(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from sfra_memory.event_ledger import (
         EVENT_LEDGER_HEAD_PATH,
         audit_event_ledger_stream,
     )
-    from sfra_memory.github_gitdata import GitDataError, GitTreeRequestBudget
+    from sfra_memory.github_gitdata import GitTreeRequestBudget
     from sfra_memory.store import MemoryStore
     from test_store import sample_interaction
     from test_store_v3 import _append_args, _candidate_port
 
-    # 131 manifest parts require 131 descriptor reads plus 131 exact chunk
-    # reads during replay. The same 262-attempt child must then deny the first
-    # physical interaction-directory GET, which would be attempt 263.
+    # 262 manifest parts cause 262 descriptor reads and 262 chunk-body reads
+    # during replay. They must consume separate children: descriptor=263,
+    # interactions=262. The descriptor physical walk uses the spare 263rd
+    # request successfully; the subsequent interaction walk is denied because
+    # its own namespace child is already exhausted.
     record = sample_interaction(
-        content="".join(f"{value:08x}" for value in range(3000))
+        content="".join(f"{value:08x}" for value in range(6000))
     )
     entries_bytes = canonical_json_bytes(record["entries"])
-    chunk_count = 131
+    chunk_count = 262
     parts: list[PayloadChunkManifestPart] = []
     chunks: dict[str, bytes] = {}
     for index in range(chunk_count):
@@ -728,6 +752,7 @@ def test_public_v3_audit_combines_interaction_replay_and_inventory_under_one_262
             )
         )
         chunks[path] = chunk
+    assert len(parts) == len(chunks) == chunk_count
 
     record["entries"] = []
     record["transcript_payload"] = build_payload_chunk_manifest_v2(
@@ -741,7 +766,7 @@ def test_public_v3_audit_combines_interaction_replay_and_inventory_under_one_262
 
     port = _candidate_port()
     appended = MemoryStore(port).append_record_v3(
-        **_append_args("auditor-interaction-262-replay-budget", record, chunks)
+        **_append_args("auditor-v3-separate-descriptor-and-chunk-budgets", record, chunks)
     )
     _enable_synthetic_blob_entry_capability(port)
 
@@ -750,17 +775,17 @@ def test_public_v3_audit_combines_interaction_replay_and_inventory_under_one_262
 
     def capture_child(self, limit: int, *, purpose: str):
         child = original_child(self, limit, purpose=purpose)
-        if purpose == "interactions event manifest/descriptor exact-path reads":
+        if purpose == "interactions manifest chunk reads and physical inventory":
             created_budgets["interactions"] = child
-        elif purpose == "artifacts event manifest/descriptor exact-path reads":
+        elif purpose == "artifacts manifest chunk reads and physical inventory":
             created_budgets["artifacts"] = child
-        elif purpose == "v3 descriptor-directory replay/inventory":
+        elif purpose == "v3 descriptor exact-path reads and directory inventory":
             created_budgets["descriptors"] = child
         return child
 
     monkeypatch.setattr(GitTreeRequestBudget, "child", capture_child)
 
-    exact_namespace_reads: list[tuple[object, str]] = []
+    exact_reads: list[tuple[object, str]] = []
     attempted_inventory_prefixes: list[str] = []
     delegated_inventory_prefixes: list[str] = []
     parent_budgets: list[object] = []
@@ -783,8 +808,7 @@ def test_public_v3_audit_combines_interaction_replay_and_inventory_under_one_262
                 path.startswith("memory/v1/ledger/v3/payload-chunk-locations/sha256/")
                 or path in chunks
             ):
-                exact_namespace_reads.append((tree_get_budget, path))
-            # The in-memory fake performs no network Tree GET by itself.
+                exact_reads.append((tree_get_budget, path))
             tree_get_budget.consume()
             return original_read(
                 commit_sha,
@@ -823,8 +847,8 @@ def test_public_v3_audit_combines_interaction_replay_and_inventory_under_one_262
                 262,
                 purpose=f"synthetic {namespace} physical walk",
             )
-            # This is the 263rd combined interaction Tree GET. consume() must
-            # refuse before the fake port can enumerate the directory.
+            # The interaction namespace child has already charged 262 exact
+            # chunk-body reads. Its physical-walk GET is rejected before I/O.
             walk_budget.consume()
             delegated_inventory_prefixes.append(prefix)
             yield from port.iter_file_entries(
@@ -845,13 +869,20 @@ def test_public_v3_audit_combines_interaction_replay_and_inventory_under_one_262
     interaction_budget = created_budgets["interactions"]
     artifact_budget = created_budgets["artifacts"]
     descriptor_budget = created_budgets["descriptors"]
-    interaction_paths = [
-        path for budget, path in exact_namespace_reads
-        if budget is interaction_budget
+    descriptor_reads = [
+        (budget, path)
+        for budget, path in exact_reads
+        if path.startswith("memory/v1/ledger/v3/payload-chunk-locations/sha256/")
     ]
-    assert len(interaction_paths) == 2 * chunk_count == 262
-    assert sum(path.startswith("memory/v1/ledger/v3/payload-chunk-locations/sha256/") for path in interaction_paths) == chunk_count
-    assert sum(path in chunks for path in interaction_paths) == chunk_count
+    interaction_reads = [
+        (budget, path)
+        for budget, path in exact_reads
+        if path in chunks
+    ]
+    assert len(descriptor_reads) == chunk_count
+    assert len(interaction_reads) == chunk_count
+    assert all(budget is descriptor_budget for budget, _path in descriptor_reads)
+    assert all(budget is interaction_budget for budget, _path in interaction_reads)
 
     assert interaction_budget.parent is parent_budget
     assert interaction_budget.limit == 262
@@ -862,6 +893,9 @@ def test_public_v3_audit_combines_interaction_replay_and_inventory_under_one_262
     assert artifact_budget is not interaction_budget
     assert descriptor_budget.parent is parent_budget
     assert descriptor_budget.limit == 263
+    # 262 exact descriptor reads plus one successful descriptor inventory
+    # Tree GET consume, but do not exceed, the 263-attempt descriptor ceiling.
+    assert descriptor_budget.used == 263
 
     assert attempted_inventory_prefixes == [
         "memory/v1/ledger/v3/payload-chunk-locations/sha256/",
@@ -870,8 +904,6 @@ def test_public_v3_audit_combines_interaction_replay_and_inventory_under_one_262
     assert delegated_inventory_prefixes == [
         "memory/v1/ledger/v3/payload-chunk-locations/sha256/",
     ]
-    # Descriptor blobs are inspected first, but the refused interaction walk
-    # never reaches the payload blob reader.
     assert not any(path in chunks for path in port.blob_reads)
 
 
@@ -1282,4 +1314,594 @@ def test_auditor_manifest_parts_consume_shared_inventory_item_budget_before_read
     ]
     assert (COMMIT, second_descriptor.path) not in port.calls
     assert (COMMIT, parts[1].path) not in port.calls
+
+
+def test_public_auditor_resumes_v3_payload_inventory_across_descriptor_and_chunk_phases():
+    from sfra_memory.event_ledger import audit_event_ledger_stream
+
+    port, record, chunks, appended = _append_public_v3_chunked_interaction()
+    exact_commit = appended.commit_sha
+    common = {
+        "page_size": 1,
+        "scan_orphan_payload_chunks": True,
+        "max_pages": 1,
+        "max_work_pages": 1,
+        "max_items_per_invocation": 100,
+        "max_phase_items_per_invocation": 1,
+    }
+
+    port.blob_reads.clear()
+    first = audit_event_ledger_stream(port, exact_commit, **common)
+    assert first.complete is False
+    assert first.resume_phase == "orphan_payload_chunks"
+    assert first.verified_phase_items == 1
+    assert first.payload_chunk_file_count is None
+    assert first.orphan_payload_chunk_file_count is None
+    assert first.next_cursor is not None
+
+    cursor = first.next_cursor
+    result = first
+    for _ in range(2 * len(chunks) + 4):
+        if result.complete:
+            break
+        result = audit_event_ledger_stream(
+            port,
+            exact_commit,
+            phase_resume_cursor=cursor,
+            **common,
+        )
+        cursor = result.next_cursor
+    assert result.complete is True
+    assert result.next_cursor is None
+    assert result.resume_phase is None
+    assert result.verified_phase_items is None
+    assert result.payload_chunk_file_count == len(chunks)
+    assert result.orphan_payload_chunk_file_count == 0
+
+    counters = result.audit_report["phase_counters"]["orphan_payload_chunks"]
+    assert counters["location_reference_count"] == len(chunks)
+    assert counters["location_descriptor_file_count"] == len(chunks)
+    assert counters["payload_chunk_file_count"] == len(chunks)
+    descriptor_paths = [
+        path for path in port.blob_reads
+        if "/payload-chunk-locations/sha256/" in path
+    ]
+    assert descriptor_paths
+    # SQLite reconciliation is rebuilt on every invocation, so a verified
+    # descriptor prefix is hydrated again instead of trusting a saved DB.
+    assert len(descriptor_paths) >= 2
+    assert set(chunks) <= set(port.blob_reads)
+
+
+def test_public_v3_payload_inventory_exact_batch_boundary_completes_without_extra_cursor():
+    from sfra_memory.event_ledger import audit_event_ledger_stream
+
+    port, _record, chunks, appended = _append_public_v3_chunked_interaction()
+    exact_inventory_size = 2 * len(chunks)
+    result = audit_event_ledger_stream(
+        port,
+        appended.commit_sha,
+        page_size=1,
+        scan_orphan_payload_chunks=True,
+        max_pages=1,
+        max_work_pages=1,
+        max_items_per_invocation=100,
+        max_phase_items_per_invocation=exact_inventory_size,
+    )
+
+    assert result.complete is True
+    assert result.next_cursor is None
+    assert result.resume_phase is None
+    assert result.verified_phase_items is None
+    assert result.payload_chunk_file_count == len(chunks)
+    assert result.orphan_payload_chunk_file_count == 0
+    counters = result.audit_report["phase_counters"]["orphan_payload_chunks"]
+    assert counters["location_descriptor_file_count"] + counters["payload_chunk_file_count"] == exact_inventory_size
+
+
+def test_public_v3_manifest_part_reference_ceiling_fails_before_terminal_walk(monkeypatch):
+    import sfra_memory.event_ledger as event_ledger_module
+    from sfra_memory.event_ledger import EventLedgerStreamAuditError, audit_event_ledger_stream
+    from sfra_memory.store import MemoryStore
+    from test_store_v3 import _append_args
+
+    port, record, chunks, first_append = _append_public_v3_chunked_interaction()
+    second_append = MemoryStore(port).append_record_v3(
+        **_append_args("auditor-public-v3-manifest-part-limit", record, chunks)
+    )
+    assert first_append.sequence == 1
+    assert second_append.sequence == 2
+    assert len(chunks) == 2
+
+    # Two events reuse the same two immutable chunks: M=4 manifest-part
+    # occurrences but R=2 unique map keys. Lower only the explicit M ceiling
+    # to three so the fourth occurrence is the first unsupported reference.
+    monkeypatch.setattr(
+        event_ledger_module,
+        "MAX_EVENT_LEDGER_V3_MANIFEST_PART_REFERENCES",
+        3,
+    )
+    directory_walks: list[str] = []
+    original_iterator = port.iter_file_entries
+
+    def track_directory_walk(commit_sha, prefix, *, tree_get_budget):
+        directory_walks.append(prefix)
+        yield from original_iterator(
+            commit_sha,
+            prefix,
+            tree_get_budget=tree_get_budget,
+        )
+
+    port.iter_file_entries = track_directory_walk
+    port.blob_reads.clear()
+
+    with pytest.raises(
+        EventLedgerStreamAuditError,
+        match="v3 payload manifest part count exceeds its configured bound of 3",
+    ):
+        audit_event_ledger_stream(
+            port,
+            second_append.commit_sha,
+            page_size=1,
+            scan_orphan_payload_chunks=True,
+            max_pages=2,
+            max_work_pages=2,
+            max_items_per_invocation=8,
+            max_phase_items_per_invocation=1,
+        )
+
+    assert directory_walks == []
+    assert port.blob_reads == []
+
+
+def test_public_v3_payload_resume_fails_closed_on_orphan_in_unscanned_suffix():
+    from sfra_memory.event_ledger import audit_event_ledger_stream
+
+    port, _record, chunks, appended = _append_public_v3_chunked_interaction()
+    orphan_bytes = b"orphan v3 physical artifact chunk after the saved inventory prefix"
+    orphan_path = payload_chunk_path(
+        "artifacts",
+        content_digest(orphan_bytes),
+        FLAT_SHA256_V1,
+    )
+    # Publish the orphan in a distinct immutable tree; cursor binding must
+    # never observe changed bytes behind the Store commit SHA.
+    exact_commit = port.commit_files(
+        {orphan_path: orphan_bytes},
+        expected_head=appended.commit_sha,
+        message="Synthetic immutable v3 snapshot with an orphan payload chunk",
+    )
+    common = {
+        "page_size": 1,
+        "scan_orphan_payload_chunks": True,
+        "max_pages": 1,
+        "max_work_pages": 1,
+        "max_items_per_invocation": 100,
+        "max_phase_items_per_invocation": 1,
+    }
+
+    cursor = None
+    for _ in range(2 * len(chunks) + 4):
+        kwargs = {} if cursor is None else {"phase_resume_cursor": cursor}
+        try:
+            result = audit_event_ledger_stream(
+                port,
+                exact_commit,
+                **kwargs,
+                **common,
+            )
+        except EventLedgerStreamAuditError as exc:
+            assert "unindexed orphan" in str(exc)
+            break
+        assert result.complete is False
+        assert result.resume_phase == "orphan_payload_chunks"
+        assert result.next_cursor is not None
+        cursor = result.next_cursor
+    else:
+        raise AssertionError("orphan suffix was not reached by bounded continuation")
+
+
+def test_public_auditor_resumes_v3_payload_inventory_across_artifact_namespace():
+    from sfra_memory.event_ledger import audit_event_ledger_stream
+    from sfra_memory.store import MemoryStore
+
+    port, _interaction_record, interaction_chunks, _interaction_append = (
+        _append_public_v3_chunked_interaction()
+    )
+
+    artifact_payload = b"synthetic v3 computation artifact continued with interaction chunks"
+    split = max(1, len(artifact_payload) // 2)
+    artifact_chunks = (artifact_payload[:split], artifact_payload[split:])
+    artifact_parts = []
+    artifact_objects = {}
+    for chunk in artifact_chunks:
+        digest = content_digest(chunk)
+        path = payload_chunk_path("artifacts", digest, SHA256_PREFIX_2_V1)
+        artifact_parts.append(
+            PayloadChunkManifestPart(
+                path=path,
+                sha256=digest,
+                byte_size=len(chunk),
+                path_scheme=SHA256_PREFIX_2_V1,
+            )
+        )
+        artifact_objects[path] = chunk
+
+    created_at = "2026-12-11T12:30:00Z"
+    artifact_manifest = build_payload_chunk_manifest_v2(
+        namespace="artifacts",
+        media_type="application/octet-stream",
+        sha256=content_digest(artifact_payload),
+        byte_size=len(artifact_payload),
+        parts=artifact_parts,
+    )
+    artifact_record = {
+        "format": "sfra.computation-artifact.v1",
+        "schema_version": 1,
+        "artifact_kind": "other",
+        "created_at": created_at,
+        "source_binding": {
+            "repository": "yeatu/obsidianGP",
+            "branch": "main",
+            "commit_sha": "a" * 40,
+            "scope": "ГП/",
+        },
+        "producer": {
+            "component": "v3-auditor-continuation-test",
+            "version": "1.0",
+            "schema_version": 1,
+        },
+        "payload": artifact_manifest,
+    }
+    artifact_append = MemoryStore(port).append_record_v3(
+        artifact_record,
+        record_kind="computation_artifact",
+        event_id="auditor-public-v3-artifact-continuation",
+        actor_type="system",
+        actor_id="synthetic-test",
+        created_at=created_at,
+        target_type="artifact",
+        additional_objects=artifact_objects,
+    )
+    exact_commit = artifact_append.commit_sha
+
+    common = {
+        "page_size": 1,
+        "scan_orphan_payload_chunks": True,
+        "max_pages": 2,
+        "max_work_pages": 2,
+        "max_items_per_invocation": 100,
+        "max_phase_items_per_invocation": 1,
+    }
+    first = audit_event_ledger_stream(port, exact_commit, **common)
+    assert first.complete is False
+    assert first.resume_phase == "orphan_payload_chunks"
+    assert first.verified_phase_items == 1
+    assert first.next_cursor is not None
+
+    result = first
+    cursor = first.next_cursor
+    for _ in range(2 * (len(interaction_chunks) + len(artifact_objects)) + 4):
+        if result.complete:
+            break
+        result = audit_event_ledger_stream(
+            port,
+            exact_commit,
+            phase_resume_cursor=cursor,
+            **common,
+        )
+        cursor = result.next_cursor
+
+    expected_chunks = set(interaction_chunks) | set(artifact_objects)
+    expected_physical_files = len(expected_chunks) * 2
+    assert result.complete is True
+    assert result.next_cursor is None
+    assert result.resume_phase is None
+    assert result.verified_phase_items is None
+    assert result.payload_chunk_file_count == len(expected_chunks)
+    assert result.orphan_payload_chunk_file_count == 0
+    counters = result.audit_report["phase_counters"]["orphan_payload_chunks"]
+    assert counters["location_reference_count"] == len(expected_chunks)
+    assert counters["location_descriptor_file_count"] == len(expected_chunks)
+    assert counters["payload_chunk_file_count"] == len(expected_chunks)
+    assert expected_chunks <= set(port.blob_reads)
+    assert any(path.startswith("memory/v1/interactions/chunks/") for path in port.blob_reads)
+    assert any(path.startswith("memory/v1/artifacts/chunks/") for path in port.blob_reads)
+    assert counters["location_descriptor_file_count"] + counters["payload_chunk_file_count"] == expected_physical_files
+
+def test_public_v3_payload_inventory_preflights_minimum_completion_capacity() -> None:
+    from sfra_memory.event_ledger import audit_event_ledger_stream
+
+    port, _record, _chunks, appended = _append_public_v3_chunked_interaction()
+    directory_walks: list[str] = []
+    original_iterator = port.iter_file_entries
+
+    def tracked_iter_file_entries(commit_sha, prefix, *, tree_get_budget):
+        directory_walks.append(prefix)
+        yield from original_iterator(
+            commit_sha,
+            prefix,
+            tree_get_budget=tree_get_budget,
+        )
+
+    port.iter_file_entries = tracked_iter_file_entries
+    common = {
+        "page_size": 1,
+        "scan_orphan_payload_chunks": True,
+        "max_pages": 1,
+        "max_work_pages": 1,
+        "max_phase_items_per_invocation": 3,
+    }
+
+    # Two manifest parts were charged during EventLedger replay. The exact map
+    # has two references, requiring at least two descriptors and two physical
+    # chunk paths. Five items cannot complete the valid six-item inventory and
+    # must be rejected before any terminal-phase directory walk or cursor.
+    with pytest.raises(
+        EventLedgerStreamAuditError,
+        match=r"cannot complete under the shared item budget: 2 manifest part.*at least 6 item.*5-item",
+    ):
+        audit_event_ledger_stream(
+            port,
+            appended.commit_sha,
+            **{**common, "max_items_per_invocation": 5},
+        )
+    assert directory_walks == []
+
+    # The exact minimum boundary is sufficient. A three-item batch leaves one
+    # physical file in the final suffix; the continuation reserves only that
+    # final item instead of another full three-item batch.
+    report = audit_event_ledger_stream(
+        port,
+        appended.commit_sha,
+        **{**common, "max_items_per_invocation": 6},
+    )
+    resumes = 0
+    while not report.complete:
+        assert report.next_cursor is not None
+        report = audit_event_ledger_stream(
+            port,
+            appended.commit_sha,
+            phase_resume_cursor=report.next_cursor,
+            **{**common, "max_items_per_invocation": 6},
+        )
+        resumes += 1
+        assert resumes <= 1
+
+    assert resumes == 1
+    assert report.payload_chunks_verified == 2
+    assert report.payload_chunk_file_count == 2
+    assert report.payload_location_inventory_summary["location_reference_count"] == 2
+    assert report.payload_location_inventory_summary["location_descriptor_file_count"] == 2
+    assert report.inventory_items_scanned == 6
+    assert len(directory_walks) >= 4
+
+def test_public_v3_payload_inventory_preflights_reused_manifest_parts_against_unique_map_refs() -> None:
+    from sfra_memory.store import MemoryStore
+    from test_store import sample_interaction
+    from test_store_v3 import _append_args, _candidate_port
+    from sfra_memory.event_ledger import audit_event_ledger_stream
+
+    # Two immutable EventRecords reuse the exact same one-chunk transcript.
+    # This produces M=2 manifest-part occurrences but only R=1 unique V3 map
+    # reference. The total terminal audit cost is M + 2R = 4.
+    record = sample_interaction(content="reused immutable transcript chunk")
+    payload = canonical_json_bytes(record["entries"])
+    digest = content_digest(payload)
+    chunk_path = payload_chunk_path("interactions", digest, SHA256_PREFIX_2_V1)
+    chunks = {chunk_path: payload}
+    part = PayloadChunkManifestPart(
+        path=chunk_path,
+        sha256=digest,
+        byte_size=len(payload),
+        path_scheme=SHA256_PREFIX_2_V1,
+    )
+    record["entries"] = []
+    record["transcript_payload"] = build_payload_chunk_manifest_v2(
+        namespace="interactions",
+        media_type=INTERACTION_MEDIA,
+        sha256=digest,
+        byte_size=len(payload),
+        parts=[part],
+        expected_media_type=INTERACTION_MEDIA,
+    )
+
+    port = _candidate_port()
+    store = MemoryStore(port)
+    first = store.append_record_v3(
+        **_append_args("auditor-reused-manifest-part-1", record, chunks)
+    )
+    second = store.append_record_v3(
+        **_append_args("auditor-reused-manifest-part-2", record, chunks)
+    )
+    assert (first.sequence, second.sequence) == (1, 2)
+    _enable_synthetic_blob_entry_capability(port)
+
+    directory_walks: list[str] = []
+    original_iterator = port.iter_file_entries
+
+    def tracked_iter_file_entries(commit_sha, prefix, *, tree_get_budget):
+        directory_walks.append(prefix)
+        yield from original_iterator(
+            commit_sha,
+            prefix,
+            tree_get_budget=tree_get_budget,
+        )
+
+    port.iter_file_entries = tracked_iter_file_entries
+    common = {
+        "page_size": 1,
+        "scan_orphan_payload_chunks": True,
+        "max_work_pages": 10,
+        "max_phase_items_per_invocation": 1,
+    }
+
+    with pytest.raises(
+        EventLedgerStreamAuditError,
+        match=r"2 manifest part\(s\).*at least 4 items.*3-item invocation ceiling",
+    ):
+        audit_event_ledger_stream(
+            port,
+            second.commit_sha,
+            **{**common, "max_items_per_invocation": 3},
+        )
+    # The M + 2R preflight fails before either descriptor or chunk directory
+    # is enumerated, so no unusable terminal cursor can be returned.
+    assert directory_walks == []
+
+    report = audit_event_ledger_stream(
+        port,
+        second.commit_sha,
+        **{**common, "max_items_per_invocation": 4},
+    )
+    resumes = 0
+    while not report.complete:
+        assert report.next_cursor is not None
+        report = audit_event_ledger_stream(
+            port,
+            second.commit_sha,
+            phase_resume_cursor=report.next_cursor,
+            **{**common, "max_items_per_invocation": 4},
+        )
+        resumes += 1
+        assert resumes <= 1
+
+    assert resumes == 1
+    assert report.complete is True
+    assert report.payload_chunks_verified == 2
+    assert report.payload_chunk_file_count == 1
+    assert report.payload_location_inventory_summary["location_reference_count"] == 1
+    assert report.payload_location_inventory_summary["location_descriptor_file_count"] == 1
+    assert report.inventory_items_scanned == 4
+    expected_prefixes = {
+        "memory/v1/ledger/v3/payload-chunk-locations/sha256/",
+        "memory/v1/interactions/chunks/",
+        "memory/v1/artifacts/chunks/",
+    }
+    assert expected_prefixes.issubset(set(directory_walks))
+    assert set(directory_walks).issubset(expected_prefixes)
+
+def test_public_catalogue_object_inventory_preflights_replay_plus_full_indexed_count(monkeypatch: pytest.MonkeyPatch) -> None:
+    from sfra_memory.event_ledger import audit_event_ledger_stream
+
+    port, record, _chunks, appended = _append_public_v3_chunked_interaction()
+    manifest_part_count = len(record["transcript_payload"]["parts"])
+    indexed_object_count = 3
+    exact_inventory_size = manifest_part_count + indexed_object_count
+    physical_scans: list[tuple[str, int]] = []
+    preflight_counts: list[int] = []
+    phase_invocations: list[tuple[int, int]] = []
+    family_counts = (
+        ("knowledge_records", 2),
+        ("interaction_records", 1),
+        ("facet_assignments", 0),
+        ("computation_artifacts", 0),
+    )
+
+    def fake_catalogue_object_audit(
+        port_arg,
+        commit_sha: str,
+        *,
+        consume_inventory_item,
+        preflight_total_items,
+        phase_position: int = 0,
+        max_phase_items_per_invocation: int | None = None,
+        reserve_next_batch=None,
+        **_kwargs,
+    ):
+        # The public Auditor passes the exact catalogue-root count to this
+        # callback before opening the physical object directory.
+        preflight_counts.append(indexed_object_count)
+        preflight_total_items(indexed_object_count)
+        physical_scans.append((commit_sha, phase_position))
+        assert max_phase_items_per_invocation == 2
+        remaining = indexed_object_count - phase_position
+        batch_count = min(max_phase_items_per_invocation, remaining)
+
+        # Simulate exact-prefix replay plus the new bounded suffix. The public
+        # Auditor's inventory counter already contains every replayed manifest
+        # part when this helper is entered.
+        for _ in range(phase_position + batch_count):
+            consume_inventory_item("catalogue objects")
+        next_position = phase_position + batch_count
+        complete = next_position == indexed_object_count
+        if not complete:
+            assert callable(reserve_next_batch)
+            remaining_expected = max(0, indexed_object_count - next_position)
+            next_batch_items = min(
+                max_phase_items_per_invocation,
+                max(1, remaining_expected),
+            )
+            reserve_next_batch(next_batch_items)
+        phase_invocations.append((phase_position, batch_count))
+        return SimpleNamespace(
+            commit_sha=commit_sha,
+            family_counts=family_counts,
+            object_file_count=next_position,
+            object_total_bytes=0,
+            complete=complete,
+            next_position=None if complete else next_position,
+        )
+
+    import sfra_memory.catalogue_object_audit as catalogue_object_audit_module
+
+    monkeypatch.setattr(
+        catalogue_object_audit_module,
+        "audit_catalogue_object_files",
+        fake_catalogue_object_audit,
+    )
+
+    common = {
+        "page_size": 1,
+        "max_pages": 1,
+        "max_work_pages": 1,
+        "scan_catalogue_objects": True,
+        "max_phase_items_per_invocation": 2,
+    }
+
+    # The first unsupported profile is one item below M+N. Replay still
+    # consumes M manifest-part occurrences, but the object directory is not
+    # opened and no resumable cursor can be returned.
+    with pytest.raises(
+        EventLedgerStreamAuditError,
+        match="catalogue object inventory cannot complete under the shared item budget",
+    ):
+        audit_event_ledger_stream(
+            port,
+            appended.commit_sha,
+            max_items_per_invocation=exact_inventory_size - 1,
+            **common,
+        )
+    assert preflight_counts == [indexed_object_count]
+    assert physical_scans == []
+    assert phase_invocations == []
+
+    # At the exact M+N boundary, the three-object catalogue inventory
+    # completes across two invocations: a two-object batch and one-item tail.
+    # The second invocation replays M and the saved two-object prefix.
+    first = audit_event_ledger_stream(
+        port,
+        appended.commit_sha,
+        max_items_per_invocation=exact_inventory_size,
+        **common,
+    )
+    assert first.complete is False
+    assert first.resume_phase == "catalogue_objects"
+    assert first.next_cursor is not None
+
+    result = audit_event_ledger_stream(
+        port,
+        appended.commit_sha,
+        phase_resume_cursor=first.next_cursor,
+        max_items_per_invocation=exact_inventory_size,
+        **common,
+    )
+    assert result.complete is True
+    assert result.next_cursor is None
+    assert result.resume_phase is None
+    assert result.catalogue_object_files_verified == indexed_object_count
+    assert result.catalogue_object_family_counts == family_counts
+    assert preflight_counts == [indexed_object_count] * 3
+    assert phase_invocations == [(0, 2), (2, 1)]
+    assert len(physical_scans) == 2
 
