@@ -2848,10 +2848,12 @@ def test_v3_taxonomy_proposal_preflights_the_auditor_snapshot_ceiling_including_
         "review": None,
     })
 
-    # The inventory is invalid both as a complete active-v500 timeline and as
-    # a candidate history at the 1,000-file ceiling. The public Store boundary
-    # must fail closed without writing another snapshot.
-    with pytest.raises(MemoryStoreError):
+    # The hard cap takes priority over an earlier lexicographic path-shape
+    # mismatch and rejects the proposal without writing another snapshot.
+    with pytest.raises(
+        MemoryStoreError,
+        match="candidate taxonomy history has reached the 1,000 snapshot Auditor limit",
+    ):
         store.propose_taxonomy_v3(
             proposal,
             event_id="store-v3-taxonomy-at-auditor-ceiling",
