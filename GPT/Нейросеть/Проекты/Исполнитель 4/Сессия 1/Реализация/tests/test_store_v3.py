@@ -2995,3 +2995,95 @@ def test_v3_taxonomy_snapshot_preflight_rejects_same_count_event_reference_subst
     assert port.head == substituted_sha
     assert port.commits == commits_before_check
     assert len(observed_paths) == 2
+
+
+def test_v3_taxonomy_proposal_rejects_catalogue_pointer_not_matching_event_replay() -> None:
+    port = _candidate_port()
+    _seed_v3_assignment_environment(port)
+    store = MemoryStore(port)
+    seed_head = port.head
+    initial_path = "memory/v1/taxonomy/core-v1.json"
+    initial_bytes = port.read_file(seed_head, initial_path)
+    assert initial_bytes is not None
+
+    # Prepare a second schema-valid snapshot with the same taxonomy ID,
+    # version and status but a different immutable digest/path.
+    alternative = json.loads(initial_bytes)
+    alternative["description"] = "Valid but unrecorded catalogue-pointer target."
+    alternative_bytes = canonical_json_bytes(alternative)
+    alternative_digest = content_digest(alternative_bytes)
+    alternative_path = (
+        "memory/v1/taxonomy/sfra.core-v1-draft-"
+        f"{alternative_digest.split(':', 1)[1]}.json"
+    )
+
+    # First add the alternate immutable object, then create a descendant whose
+    # only changed file is the catalogue pointer. The original seed snapshot
+    # remains unchanged at its original commit.
+    object_commit = port.commit_files(
+        {alternative_path: alternative_bytes},
+        expected_head=seed_head,
+        message="synthetic unrecorded taxonomy snapshot for pointer-divergence test",
+        branch=BRANCH,
+    )
+    catalogue = json.loads(
+        port.read_file(
+            object_commit,
+            "memory/v1/catalogue/current.json",
+        )
+    )
+    catalogue["taxonomy"] = {
+        "taxonomy_id": alternative["taxonomy_id"],
+        "version": alternative["version"],
+        "path": alternative_path,
+        "sha256": alternative_digest,
+        "status": alternative["status"],
+    }
+    redirected_commit = port.commit_files(
+        {
+            "memory/v1/catalogue/current.json": canonical_json_bytes(catalogue),
+        },
+        expected_head=object_commit,
+        message="synthetic catalogue taxonomy pointer redirect",
+        branch=BRANCH,
+    )
+    assert redirected_commit != object_commit
+    assert port.snapshots[redirected_commit][alternative_path] == alternative_bytes
+    assert port.snapshots[seed_head][initial_path] == initial_bytes
+    assert port.snapshots[seed_head]["memory/v1/catalogue/current.json"] != (
+        port.snapshots[redirected_commit]["memory/v1/catalogue/current.json"]
+    )
+
+    proposal_time = "2026-12-12T17:10:00Z"
+    proposal = json.loads(alternative_bytes)
+    proposal.update({
+        "version": 2,
+        "status": "review",
+        "created_at": proposal_time,
+        "parent_taxonomy": {
+            "taxonomy_id": alternative["taxonomy_id"],
+            "version": alternative["version"],
+            "sha256": alternative_digest,
+        },
+        "description": "Proposal must not extend an unrecorded catalogue pointer.",
+        "review": None,
+    })
+
+    before_head = port.head
+    before_commits = port.commits
+    before_snapshots = len(port.snapshots)
+    with pytest.raises(
+        MemoryStoreError,
+        match="catalogue taxonomy pointer does not match the final exact EventRecord replay state",
+    ):
+        store.propose_taxonomy_v3(
+            proposal,
+            event_id="store-v3-taxonomy-pointer-diverges-from-event-replay",
+            actor_type="user",
+            actor_id="synthetic-reviewer",
+            created_at=proposal_time,
+        )
+
+    assert port.head == before_head == redirected_commit
+    assert port.commits == before_commits
+    assert len(port.snapshots) == before_snapshots
