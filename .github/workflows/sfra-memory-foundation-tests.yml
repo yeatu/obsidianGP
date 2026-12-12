@@ -13,7 +13,7 @@ permissions:
 jobs:
   test:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 15 # 65,537-event synthetic Auditor replay takes about nine minutes
     permissions:
       contents: read
     steps:
