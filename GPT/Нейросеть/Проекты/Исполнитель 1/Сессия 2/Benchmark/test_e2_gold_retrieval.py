@@ -10,10 +10,10 @@ from sfra_search import SFRAIndex
 
 
 GOLD_CORPUS_RELATIVE_PATH = Path(
-    "GPT/Нейросеть/Проекты/Аналитик 1/Сессия 4/Issue 41/corpus.v1.json"
+    "GPT/Нейросеть/Проекты/Аналитик 1/Сессия 4/Issue 41/corpus.v1.0.1.json"
 )
 GOLD_CORPUS_SHA256 = (
-    "sha256:915304e812906f64003d9aacb0dd4b7701f7fbcf4f24fdc3cda21d1108b13068"
+    "sha256:ea0e82855aa6e540c90fa888fb5f3f91dcb5bc2d9001b0be3cac7107c805d916"
 )
 
 
@@ -21,7 +21,7 @@ def _find_repository_root() -> Path:
     for parent in Path(__file__).resolve().parents:
         if (parent / GOLD_CORPUS_RELATIVE_PATH).is_file():
             return parent
-    raise RuntimeError("Accepted synthetic gold corpus is not present in this checkout")
+    raise RuntimeError("Current synthetic gold corpus is not present in this checkout")
 
 
 @pytest.fixture(scope="module")
@@ -109,3 +109,12 @@ def test_full_gold_gq015_dependency_root_is_retrieved_before_b1_resolution(
 
     assert "launch_z9" in found
     assert found["launch_z9"]["source_path"] == "synthetic/dependencies/chain.md"
+
+
+
+def test_full_gold_gq030_document_scope_query_retrieves_named_identity(
+    full_gold_e2_index: SFRAIndex,
+):
+    found = _search_ids(full_gold_e2_index, "Aylin Vero")
+    assert "aylin_identity" in found
+    assert found["aylin_identity"]["source_path"] == "synthetic/entities/aylin-profile.md"
