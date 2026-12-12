@@ -3901,7 +3901,7 @@ def test_streaming_audit_uses_exact_commit_blob_entries_for_chunk_inventory() ->
             self.exact_read_tree_budgets = []
             self.exact_read_calls = []
 
-        def read_file_streaming_with_budget(self, commit_sha, path, *, tree_get_budget):
+        def read_file_streaming_with_budget(self, commit_sha, path, *, tree_get_budget, request_budget=None):
             self.exact_read_tree_budgets.append(tree_get_budget)
             self.exact_read_calls.append((commit_sha, path, tree_get_budget))
             tree_get_budget.consume()
@@ -4082,7 +4082,7 @@ def test_v2_payload_replay_and_physical_walk_share_one_namespace_tree_budget(
             self.blocked_prefix = None
             self.blob_reads = []
 
-        def read_file_streaming_with_budget(self, commit_sha, path, *, tree_get_budget):
+        def read_file_streaming_with_budget(self, commit_sha, path, *, tree_get_budget, request_budget=None):
             self.exact_budget_reads.append((commit_sha, path, tree_get_budget))
             tree_get_budget.consume()
             return self.read_file(commit_sha, path)
@@ -5175,7 +5175,7 @@ def test_network_terminal_path_inventories_share_invocation_tree_budget() -> Non
                     size=len(snapshot[entry_path]),
                 )
 
-    def read_blob_entry(entry):
+    def read_blob_entry(entry, *, request_budget=None):
         assert entry.commit_sha == exact_commit
         raw = snapshot.get(entry.path)
         assert raw is not None and len(raw) == entry.size
