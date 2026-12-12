@@ -828,7 +828,10 @@ def test_v3_store_rejects_malformed_chunked_interaction_stream_before_commit(tra
 def test_v3_store_accepts_utf8_codepoint_split_across_payload_chunks() -> None:
     from sfra_memory.reader import MemoryReader
 
-    entries = [{"entry_type": "decision", "content": "prefix-😀-suffix"}]
+    record = sample_interaction(content="")
+    entries = [dict(record["entries"][0])]
+    entries[0]["entry_type"] = "decision"
+    entries[0]["content"] = "prefix-😀-suffix"
     transcript_bytes = canonical_json_bytes(entries)
     emoji_bytes = "😀".encode("utf-8")
     emoji_start = transcript_bytes.index(emoji_bytes)
@@ -854,7 +857,6 @@ def test_v3_store_accepts_utf8_codepoint_split_across_payload_chunks() -> None:
         )
         additional[part_path] = chunk
 
-    record = sample_interaction(content="")
     record["entries"] = []
     record["transcript_payload"] = build_payload_chunk_manifest_v2(
         namespace="interactions",
