@@ -860,3 +860,65 @@ def test_v3_writer_rejects_competing_reuse_of_event_id_with_different_payload() 
         "facet_assignments": 0,
         "computation_artifacts": 0,
     }
+
+def test_v3_writer_concurrent_same_idempotency_key_becomes_exact_replay() -> None:
+    event_id = "store-v3-concurrent-same-event"
+    record = sample_interaction("identical competing v3 interaction payload")
+
+    class ConcurrentSameV3EventPort(FakeGitDataPort):
+        def __init__(self):
+            super().__init__()
+            self.inject_competing_append = True
+            self.competing_result = None
+            self.commit_attempts = 0
+
+        def commit_files(self, updates, *, expected_head, message, branch=BRANCH):
+            self.commit_attempts += 1
+            if self.inject_competing_append:
+                self.inject_competing_append = False
+                self.competing_result = MemoryStore(self).append_record_v3(
+                    **_append_args(event_id, record)
+                )
+            return super().commit_files(
+                updates,
+                expected_head=expected_head,
+                message=message,
+                branch=branch,
+            )
+
+    port = _candidate_port(ConcurrentSameV3EventPort())
+    replay = MemoryStore(port).append_record_v3(**_append_args(event_id, record))
+
+    assert port.competing_result is not None
+    assert port.competing_result.idempotent_replay is False
+    assert port.competing_result.sequence == 1
+    assert replay.idempotent_replay is True
+    assert replay.sequence == port.competing_result.sequence
+    assert replay.commit_sha == port.competing_result.commit_sha == port.head
+    assert replay.event_sha256 == port.competing_result.event_sha256
+    assert replay.object_sha256 == port.competing_result.object_sha256
+    assert port.commit_attempts == 2  # winner and stale attempt; replay commits nothing
+    assert port.commits == 1
+    assert len(port.snapshots) == 2
+    assert port.force_used is False
+
+    from sfra_memory.event_ledger import audit_event_ledger_stream
+
+    audited = audit_event_ledger_stream(
+        port,
+        replay.commit_sha,
+        page_size=1,
+        scan_orphan_event_records=True,
+        scan_catalogue_objects=True,
+    )
+    assert audited.complete is True
+    assert audited.event_count == audited.verified_event_count == 1
+    assert audited.event_record_file_count == 1
+    assert audited.orphan_event_record_count == 0
+    assert audited.catalogue_object_files_verified == 1
+    assert dict(audited.catalogue_object_family_counts or ()) == {
+        "knowledge_records": 0,
+        "interaction_records": 1,
+        "facet_assignments": 0,
+        "computation_artifacts": 0,
+    }
