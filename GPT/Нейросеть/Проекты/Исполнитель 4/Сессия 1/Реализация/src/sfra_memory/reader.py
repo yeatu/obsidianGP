@@ -1683,7 +1683,13 @@ class MemoryReader:
         """Query hydrated knowledge records using the current, versioned facet taxonomy."""
         if type(limit) is not int or not 1 <= limit <= 1000:
             raise ValueError("limit must be between 1 and 1000")
-        self._validate_interaction_states_filter(states)
+        self._validate_facet_query_inputs(
+            required_facets,
+            mode=mode,
+            exclude=exclude,
+            states=states,
+            include_descendants=include_descendants,
+        )
         head, catalogue = self._snapshot(commit_sha, allow_v2=True)
         return self._query_knowledge_records_from_snapshot(
             head,
@@ -1752,6 +1758,40 @@ class MemoryReader:
             or any(not isinstance(state, str) or not state for state in states)
         ):
             raise ValueError("states must be a sequence of non-empty strings or None")
+
+    @staticmethod
+    def _validate_facet_query_inputs(
+        required_facets: Sequence[Mapping[str, Any]],
+        *,
+        mode: str,
+        exclude: Sequence[Mapping[str, Any]],
+        states: Sequence[str] | None,
+        include_descendants: bool,
+    ) -> None:
+        """Reject malformed facet-query arguments before opening a memory snapshot."""
+        for filters, name in (
+            (required_facets, "required_facets"),
+            (exclude, "exclude"),
+        ):
+            if isinstance(filters, (str, bytes)) or not isinstance(filters, Sequence):
+                raise ValueError(f"{name} must be a sequence")
+            for item in filters:
+                if not isinstance(item, Mapping):
+                    raise ValueError(f"{name} items must be mappings")
+                facet_id = item.get("facet_id")
+                if not isinstance(facet_id, str) or not facet_id:
+                    raise ValueError("each facet filter requires facet_id")
+
+        if not isinstance(mode, str) or mode not in {"all", "any"}:
+            raise ValueError("mode must be 'all' or 'any'")
+        if type(include_descendants) is not bool:
+            raise ValueError("include_descendants must be a boolean")
+        MemoryReader._validate_interaction_states_filter(states)
+        allowed_states = {"proposed", "confirmed", "rejected", "disputed", "superseded"}
+        if states is not None and any(state not in allowed_states for state in states):
+            raise ValueError("states contains an unsupported facet assignment state")
+        if include_descendants and not (required_facets or exclude):
+            raise ValueError("include_descendants requires at least one facet filter")
 
     def list_interactions(
         self,
@@ -1911,7 +1951,13 @@ class MemoryReader:
         """Query interaction records using taxonomy assignments from one exact memory snapshot."""
         if type(limit) is not int or not 1 <= limit <= 1000:
             raise ValueError("limit must be between 1 and 1000")
-        self._validate_interaction_states_filter(states)
+        self._validate_facet_query_inputs(
+            required_facets,
+            mode=mode,
+            exclude=exclude,
+            states=states,
+            include_descendants=include_descendants,
+        )
         head, catalogue = self._snapshot(commit_sha, allow_v2=True)
         return self._query_interactions_from_snapshot(
             head,
@@ -2613,7 +2659,13 @@ class MemoryReader:
         """
         if type(limit) is not int or not 1 <= limit <= 500:
             raise ValueError("limit must be between 1 and 500")
-        self._validate_interaction_states_filter(states)
+        self._validate_facet_query_inputs(
+            required_facets,
+            mode=mode,
+            exclude=exclude,
+            states=states,
+            include_descendants=include_descendants,
+        )
         if isinstance(families, (str, bytes)) or not isinstance(families, Sequence):
             raise ValueError("families must be a sequence")
         allowed_families = {"knowledge", "interactions", "artifacts"}
@@ -2625,10 +2677,6 @@ class MemoryReader:
             raise ValueError("families must be a non-empty unique subset of knowledge, interactions and artifacts")
         if not (required_facets or exclude):
             raise ValueError("combined memory search requires at least one facet filter")
-        if mode not in {"all", "any"}:
-            raise ValueError("mode must be 'all' or 'any'")
-        if include_descendants and not (required_facets or exclude):
-            raise ValueError("include_descendants requires at least one facet filter")
         head, catalogue = self._snapshot(commit_sha, allow_v2=True)
         taxonomy = self._load_current_taxonomy(head, catalogue)
         candidate_v2_assignment_items: Sequence[tuple[str, dict[str, Any]]] | None = None
