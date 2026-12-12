@@ -18,6 +18,14 @@ from .models import (
 HASH_RE = re.compile(r"^sha256:[0-9a-fA-F]{64}$")
 NODE_HASH_RE = re.compile(r"^sha256:[0-9a-fA-F]{64}$")
 
+MAX_EXCLUDED_SOURCE_PATHS = 100
+MAX_EXCLUDED_SOURCE_PATH_LENGTH = 1024
+SUPPORTED_LITERAL_TASK_MARKERS = (
+    "- [ ] ", "- [x] ", "- [X] ",
+    "* [ ] ", "* [x] ",
+    "TODO:", "FIXME:", "TODO —", "FIXME —",
+)
+
 
 class ContractValidationError(ValueError):
     """Raised when an operation payload violates its published contract."""
@@ -71,11 +79,80 @@ def _hash(value: Any, name: str, *, nullable: bool = False) -> str | None:
     return value.lower()
 
 
+def _relative_path_tuple(value: Any, name: str) -> tuple[str, ...]:
+    paths = _string_tuple(value, name)
+    if len(paths) > MAX_EXCLUDED_SOURCE_PATHS or len(set(paths)) != len(paths):
+        raise ContractValidationError(f"{name} exceeds its bound or contains duplicates")
+    for index, path in enumerate(paths):
+        parts = path.split("/")
+        if (
+            len(path) > MAX_EXCLUDED_SOURCE_PATH_LENGTH
+            or path != path.strip()
+            or path.startswith("/")
+            or chr(92) in path
+            or any(part in {"", ".", ".."} for part in parts)
+            or any(ord(char) < 32 for char in path)
+        ):
+            raise ContractValidationError(
+                f"{name}[{index}] must be a canonical relative POSIX source path"
+            )
+    return paths
+
+
+def has_literal_task_marker(raw_text: str, markers: Sequence[str]) -> bool:
+    """Match standalone task-marker lines, never prose, quotes or fenced code."""
+    if not isinstance(raw_text, str) or not markers:
+        return False
+    fence_char: str | None = None
+    fence_length = 0
+    for line in re.split(r"\r\n|\r|\n", raw_text):
+        fence_match = re.match(r"^ {0,3}(\x60{3,}|~{3,})", line)
+        if fence_char is not None:
+            if fence_match:
+                fence = fence_match.group(1)
+                indent = len(line) - len(line.lstrip(" "))
+                remainder = line[indent + len(fence):]
+                if fence[0] == fence_char and len(fence) >= fence_length and not remainder.strip():
+                    fence_char = None
+                    fence_length = 0
+            continue
+        if fence_match:
+            fence = fence_match.group(1)
+            fence_char, fence_length = fence[0], len(fence)
+            continue
+        indent = len(line) - len(line.lstrip(" "))
+        if indent > 3:
+            continue
+        candidate_line = line[indent:]
+        if candidate_line.startswith(">"):
+            continue
+        for marker in markers:
+            prefix = candidate_line[:len(marker)]
+            if marker.startswith(("TODO:", "FIXME:", "TODO —", "FIXME —")):
+                if prefix.casefold() != marker.casefold():
+                    continue
+            elif not candidate_line.startswith(marker):
+                continue
+            if candidate_line[len(marker):].strip():
+                return True
+    return False
+
+
+def candidate_filter_reason(source_path: str, raw_text: str, request: SearchRequest) -> str | None:
+    if source_path in request.excluded_paths:
+        return "excluded_source_path"
+    if request.literal_line_markers and not has_literal_task_marker(
+        raw_text, request.literal_line_markers
+    ):
+        return "literal_task_marker_not_found"
+    return None
+
+
 def parse_search_request(value: Mapping[str, Any]) -> SearchRequest:
     obj = _mapping(value, "SearchRequest")
     allowed = {
         "query", "task", "entities", "facets", "budget_tokens",
-        "known", "zones", "focus",
+        "known", "zones", "focus", "excluded_paths", "literal_line_markers",
     }
     extra = set(obj) - allowed
     if extra:
@@ -140,6 +217,17 @@ def parse_search_request(value: Mapping[str, Any]) -> SearchRequest:
         focus_ids.add(aspect.aspect_id)
         focus.append(aspect)
 
+    excluded_paths = _relative_path_tuple(
+        obj.get("excluded_paths", ()), "excluded_paths"
+    )
+    markers = _string_tuple(obj.get("literal_line_markers", ()), "literal_line_markers")
+    if (
+        len(markers) > len(SUPPORTED_LITERAL_TASK_MARKERS)
+        or len(set(markers)) != len(markers)
+        or any(marker not in SUPPORTED_LITERAL_TASK_MARKERS for marker in markers)
+    ):
+        raise ContractValidationError("literal_line_markers contains an unsupported or duplicate marker")
+
     return SearchRequest(
         query=query,
         task=task,
@@ -149,6 +237,8 @@ def parse_search_request(value: Mapping[str, Any]) -> SearchRequest:
         zones=_string_tuple(obj.get("zones", ()), "zones"),
         known=tuple(known),
         focus=tuple(focus),
+        excluded_paths=excluded_paths,
+        literal_line_markers=markers,
     )
 
 
