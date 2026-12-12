@@ -293,8 +293,14 @@ def filter_candidates_by_facets(
     """
     if mode not in {"all", "any"}:
         raise ValueError("mode must be 'all' or 'any'")
-    allowed_states = set(states)
-    if not allowed_states.issubset({"proposed", "confirmed", "rejected", "disputed", "superseded"}):
+    allowed_states = (
+        None
+        if states is None
+        else set(states)
+    )
+    if allowed_states is not None and not allowed_states.issubset(
+        {"proposed", "confirmed", "rejected", "disputed", "superseded"}
+    ):
         raise ValueError("states contains an unsupported assignment status")
 
     def matches(assignments: list[Mapping[str, Any]], query: Mapping[str, Any]) -> bool:
@@ -311,7 +317,7 @@ def filter_candidates_by_facets(
         wanted_value = query.get("value")
         return any(
             item.get("facet_id") in accepted_facets
-            and item.get("state") in allowed_states
+            and (allowed_states is None or item.get("state") in allowed_states)
             and (
                 taxonomy is None
                 or (
