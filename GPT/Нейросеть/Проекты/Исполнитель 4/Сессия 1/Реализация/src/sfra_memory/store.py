@@ -102,19 +102,49 @@ class MemorySchemaError(MemoryStoreError):
     """A record does not validate against its versioned schema."""
 
 
-def _iter_canonical_json_bytes(value: Any) -> Iterator[bytes]:
-    """Yield canonical JSON bytes in bounded fragments without joining the document."""
+def _iter_canonical_json_bytes(
+    value: Any,
+    *,
+    maximum_bytes: int | None = None,
+) -> Iterator[bytes]:
+    """Yield canonical JSON fragments under an optional aggregate byte ceiling.
+
+    The shared byte counter lets nested strings reject a code-point lower bound
+    against the *remaining* transcript budget before the C-level NFC scan.
+    Escaping can expand beyond that lower bound, so every emitted fragment is
+    also checked before it is yielded.
+    """
+    if maximum_bytes is not None and (
+        type(maximum_bytes) is not int or maximum_bytes < 0
+    ):
+        raise ValueError("maximum_bytes must be a non-negative integer or None")
+
+    emitted_bytes = 0
+
+    def emit(fragment: bytes) -> bytes:
+        nonlocal emitted_bytes
+        if maximum_bytes is not None and len(fragment) > maximum_bytes - emitted_bytes:
+            raise MemoryStoreError(
+                "interaction transcript exceeds the configured total size limit"
+            )
+        emitted_bytes += len(fragment)
+        return fragment
 
     def encode_string(text: str) -> Iterator[bytes]:
-        # UTF-8 output is never shorter than the number of Unicode code points.
-        # Reject a single impossible field before the full NFC scan.
-        if str.__len__(text) > _MAX_ARTIFACT_BYTES:
+        # JSON string quoting adds two bytes and UTF-8 output is never shorter
+        # than the number of code points. Compare with remaining capacity before
+        # the full C-level NFC scan. Bypass subclass overrides for both length
+        # and iteration, preserving a deterministic canonical serialization path.
+        remaining_bytes = (
+            None if maximum_bytes is None else maximum_bytes - emitted_bytes
+        )
+        if remaining_bytes is not None and str.__len__(text) + 2 > remaining_bytes:
             raise MemoryStoreError(
                 "interaction transcript exceeds the configured total size limit"
             )
         if not unicodedata.is_normalized("NFC", text):
             raise CanonicalizationError("string must use Unicode NFC normalization")
-        yield b'"'
+        yield emit(b'"')
         fragments: list[str] = []
         for character in str.__iter__(text):
             if unicodedata.category(character) == "Cs":
@@ -140,19 +170,19 @@ def _iter_canonical_json_bytes(value: Any) -> Iterator[bytes]:
                 fragment = character
             fragments.append(fragment)
             if len(fragments) >= 2048:
-                yield "".join(fragments).encode("utf-8", errors="strict")
+                yield emit("".join(fragments).encode("utf-8", errors="strict"))
                 fragments.clear()
         if fragments:
-            yield "".join(fragments).encode("utf-8", errors="strict")
-        yield b'"'
+            yield emit("".join(fragments).encode("utf-8", errors="strict"))
+        yield emit(b'"')
 
     def encode(item: Any) -> Iterator[bytes]:
         if item is None:
-            yield b"null"
+            yield emit(b"null")
         elif item is True:
-            yield b"true"
+            yield emit(b"true")
         elif item is False:
-            yield b"false"
+            yield emit(b"false")
         elif isinstance(item, str):
             yield from encode_string(item)
         elif isinstance(item, int):
@@ -165,7 +195,7 @@ def _iter_canonical_json_bytes(value: Any) -> Iterator[bytes]:
                 )
             except (TypeError, ValueError):
                 raise CanonicalizationError("integer exceeds canonical JSON parser bounds") from None
-            yield encoded.encode("ascii")
+            yield emit(encoded.encode("ascii"))
         elif isinstance(item, float):
             try:
                 encoded = json.dumps(
@@ -176,7 +206,7 @@ def _iter_canonical_json_bytes(value: Any) -> Iterator[bytes]:
                 )
             except (TypeError, ValueError):
                 raise CanonicalizationError("non-finite or unsupported numeric value") from None
-            yield encoded.encode("ascii")
+            yield emit(encoded.encode("ascii"))
         elif isinstance(item, dict):
             keys = list(item.keys())
             if any(not isinstance(key, str) for key in keys):
@@ -185,21 +215,21 @@ def _iter_canonical_json_bytes(value: Any) -> Iterator[bytes]:
                 keys.sort()
             except TypeError:
                 raise CanonicalizationError("object keys cannot be sorted canonically") from None
-            yield b"{"
+            yield emit(b"{")
             for index, key in enumerate(keys):
                 if index:
-                    yield b","
+                    yield emit(b",")
                 yield from encode_string(key)
-                yield b":"
+                yield emit(b":")
                 yield from encode(item[key])
-            yield b"}"
+            yield emit(b"}")
         elif isinstance(item, (list, tuple)):
-            yield b"["
+            yield emit(b"[")
             for index, child in enumerate(item):
                 if index:
-                    yield b","
+                    yield emit(b",")
                 yield from encode(child)
-            yield b"]"
+            yield emit(b"]")
         else:
             raise CanonicalizationError("value cannot be encoded as canonical JSON")
 
@@ -210,7 +240,10 @@ def _candidate_v3_interaction_entries_size(entries: list[dict[str, Any]]) -> int
     """Measure a canonical transcript without retaining its serialized bytes."""
     total_bytes = 0
     try:
-        for fragment in _iter_canonical_json_bytes(entries):
+        for fragment in _iter_canonical_json_bytes(
+            entries,
+            maximum_bytes=_MAX_ARTIFACT_BYTES,
+        ):
             if len(fragment) > _MAX_ARTIFACT_BYTES - total_bytes:
                 raise MemoryStoreError(
                     "interaction transcript exceeds the configured total size limit"
@@ -232,7 +265,7 @@ def _build_candidate_v3_interaction_manifest(
 ) -> tuple[dict[str, Any], dict[str, bytes]]:
     """Build bounded, distinct-size chunks from a second canonical serialization pass."""
     lengths = _candidate_v3_chunk_lengths(total_bytes)
-    fragments = iter(_iter_canonical_json_bytes(entries))
+    fragments = iter(_iter_canonical_json_bytes(entries, maximum_bytes=total_bytes))
     pending = b""
     pending_offset = 0
     aggregate = hashlib.sha256()
@@ -607,9 +640,21 @@ class MemoryStore:
         actor_id: str,
         event_created_at: str,
         next_sequence: int,
+        knowledge_index_pair: CatalogueIndexPair | None = None,
+        knowledge_record_count: int | None = None,
+        replay_reference: tuple[int, str, str] | None = None,
     ) -> bool:
         """Validate one candidate assignment through bounded sidecar point reads, never a v1 list scan."""
         try:
+            state = assignment.get("state")
+            if state == "superseded":
+                raise FacetValidationError(
+                    "candidate lineage does not yet support superseded assignment transitions"
+                )
+            if state == "proposed" and assignment.get("supersedes") is not None:
+                raise FacetValidationError(
+                    "proposed assignments cannot carry a predecessor edge"
+                )
             taxonomy = self._read_current_taxonomy(
                 head,
                 self._taxonomy_ref(catalogue),
@@ -619,6 +664,23 @@ class MemoryStore:
                 taxonomy,
                 existing_assignments=(),
             )
+            target = assignment.get("target")
+            if (
+                isinstance(target, Mapping)
+                and target.get("target_type") in {"entity", "relation"}
+            ):
+                if knowledge_index_pair is None or knowledge_record_count is None:
+                    raise MemorySchemaError(
+                        "candidate facet assignment knowledge target cannot be checked without its exact catalogue root"
+                    )
+                self._validate_candidate_entity_registry_append(
+                    head,
+                    knowledge_index_pair,
+                    knowledge_record_count,
+                    None,
+                    self._read_exact_candidate_file,
+                    expected_target=target,
+                )
             facet_id = assignment.get("facet_id")
             facet = next(
                 (item for item in taxonomy.get("facets", []) if item.get("facet_id") == facet_id),
@@ -651,7 +713,15 @@ class MemoryStore:
                     predecessor_ref.assignment_sha256,
                     expected_assignment_id=predecessor_id,
                 )
-                if lineage.get_reviewed_successor_reference(predecessor_id) is not None:
+                successor_reference = lineage.get_reviewed_successor_reference(predecessor_id)
+                if successor_reference is not None and (
+                    replay_reference is None
+                    or (
+                        successor_reference.sequence,
+                        successor_reference.event_sha256,
+                        successor_reference.assignment_sha256,
+                    ) != replay_reference
+                ):
                     raise FacetValidationError(
                         "a proposed assignment can have only one reviewed successor"
                     )
@@ -1385,8 +1455,10 @@ class MemoryStore:
         head: str,
         index_pair: CatalogueIndexPair,
         existing_count: int,
-        incoming: Mapping[str, Any],
+        incoming: Mapping[str, Any] | None,
         read_exact,
+        *,
+        expected_target: Mapping[str, Any] | None = None,
     ) -> None:
         """Validate one candidate Entity/Relation write using bounded exact-commit pages.
 
@@ -1396,10 +1468,22 @@ class MemoryStore:
         append-ordered object references from its immutable B+ index rather
         than a materialized catalogue array.
         """
-        incoming_kind = incoming.get("record_kind")
-        if incoming_kind not in {"entity", "relation"}:
+        incoming_kind = incoming.get("record_kind") if incoming is not None else None
+        if (
+            incoming is not None
+            and incoming_kind not in {"entity", "relation"}
+            and expected_target is None
+        ):
             return
-        if type(existing_count) is not int or not 0 <= existing_count < 1000:
+        if (
+            type(existing_count) is not int
+            or existing_count < 0
+            or existing_count > 1000
+            or (
+                incoming_kind in {"entity", "relation"}
+                and existing_count >= 1000
+            )
+        ):
             raise MemorySchemaError(
                 "candidate entity registry exceeds the v1 knowledge-record bound"
             )
@@ -1504,6 +1588,32 @@ class MemoryStore:
 
         try:
             current = build_entity_registry(existing)
+        except EntityRegistryValidationError:
+            raise MemorySchemaError(
+                "candidate entity registry failed identity, revision or relation validation"
+            ) from None
+
+        if expected_target is not None:
+            target_type = expected_target.get("target_type")
+            target_id = expected_target.get("target_id")
+            if (
+                target_type not in {"entity", "relation"}
+                or not isinstance(target_id, str)
+                or not target_id
+            ):
+                raise MemorySchemaError(
+                    "candidate facet assignment knowledge target identity is malformed"
+                )
+            target_registry = current["entities"] if target_type == "entity" else current["relations"]
+            if target_id not in target_registry:
+                raise MemorySchemaError(
+                    f"candidate facet assignment {target_type} target is missing from the exact knowledge registry"
+                )
+
+        if incoming is None:
+            return
+
+        try:
             if incoming_kind == "entity":
                 validate_entity_record(incoming)
                 validate_entity_revision(existing, incoming)
@@ -2311,6 +2421,62 @@ class MemoryStore:
                     raise MemoryStoreError(
                         "candidate facet assignment cannot append without its lineage sidecar"
                     )
+
+                knowledge_index_pair = None
+                knowledge_record_count = None
+                assignment_target = supplied.get("target")
+                if (
+                    isinstance(assignment_target, Mapping)
+                    and assignment_target.get("target_type") in {"entity", "relation"}
+                ):
+                    knowledge_pointer = indexes.get("knowledge_records")
+                    if (
+                        not isinstance(knowledge_pointer, Mapping)
+                        or set(knowledge_pointer) != {"count", "path", "sha256"}
+                    ):
+                        raise MemoryStoreError(
+                            "candidate knowledge catalogue root pointer is malformed for facet target validation"
+                        )
+                    knowledge_record_count = knowledge_pointer.get("count")
+                    knowledge_root_sha = knowledge_pointer.get("sha256")
+                    knowledge_root_path = knowledge_pointer.get("path")
+                    if (
+                        type(knowledge_record_count) is not int
+                        or not 0 <= knowledge_record_count <= 1000
+                        or not isinstance(knowledge_root_sha, str)
+                        or not re.fullmatch(r"^sha256:[0-9a-f]{64}$", knowledge_root_sha)
+                        or knowledge_root_path != (
+                            f"{MEMORY_ROOT}catalogue/index-roots/knowledge_records/sha256/"
+                            f"{knowledge_root_sha.split(':', 1)[1]}.json"
+                        )
+                    ):
+                        raise MemoryStoreError(
+                            "candidate knowledge catalogue root pointer is invalid for facet target validation"
+                        )
+                    knowledge_root_bytes = read_exact(head, knowledge_root_path)
+                    if (
+                        not isinstance(knowledge_root_bytes, bytes)
+                        or content_digest(knowledge_root_bytes) != knowledge_root_sha
+                    ):
+                        raise MemoryStoreError(
+                            "candidate knowledge catalogue root is missing or corrupt for facet target validation"
+                        )
+                    try:
+                        knowledge_index_pair = CatalogueIndexPair.from_root_descriptor(
+                            self.port,
+                            head,
+                            knowledge_root_bytes,
+                            read_path_streaming=callable(getattr(self.port, "read_file_streaming", None)),
+                        )
+                    except CatalogueIndexError:
+                        raise MemoryStoreError(
+                            "candidate knowledge catalogue root failed exact path validation for facet target"
+                        ) from None
+                    if knowledge_index_pair.ordered.root.count != knowledge_record_count:
+                        raise MemoryStoreError(
+                            "candidate knowledge catalogue root count mismatch for facet target validation"
+                        )
+
                 facet_assignment_cardinality_one = self._validate_candidate_facet_assignment_append(
                     head,
                     catalogue,
@@ -2320,6 +2486,8 @@ class MemoryStore:
                     actor_id=actor_id,
                     event_created_at=created_at,
                     next_sequence=sequence,
+                    knowledge_index_pair=knowledge_index_pair,
+                    knowledge_record_count=knowledge_record_count,
                 )
             previous_event_sha = event_pair.ordered.get(event_pair.event_count - 1) if event_pair.event_count else None
             event = {
