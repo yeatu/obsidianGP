@@ -1,9 +1,10 @@
 """Candidate-only atomic Store append integration for EventLedger v3.
 
-This module deliberately supports only interaction and computation-artifact
-records. It leaves the existing v1 Store and candidate v2 writer unchanged.
-A populated v2 EventLedger is read-only to this writer: no implicit migration
-or reinterpretation is attempted.
+This module supports Interaction, Computation Artifact and facet-assignment
+records on explicitly enabled synthetic adapters. Assignment records update a
+bounded companion lineage sidecar in the same immutable commit. The existing
+v1 Store and candidate v2 writer remain unchanged; a populated v2 EventLedger
+is read-only to this writer, with no implicit migration or reinterpretation.
 """
 from __future__ import annotations
 
@@ -53,6 +54,7 @@ from .github_gitdata import (
 from .facet_assignment_lineage import (
     FACET_ASSIGNMENT_LINEAGE_HEAD_PATH,
     FacetAssignmentLineageError,
+    FacetAssignmentLineageIndex,
     build_facet_assignment_lineage_head,
     cardinality_group_key_for_assignment,
     facet_assignment_lineage_node_path,
