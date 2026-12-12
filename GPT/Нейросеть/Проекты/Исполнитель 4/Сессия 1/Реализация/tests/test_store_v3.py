@@ -2423,6 +2423,7 @@ def test_v3_entity_revision_fast_forward_race_rejects_stale_competing_successor(
     )
     loser["created_at"] = "2026-12-09T12:02:00Z"
     loser["record_id"] = logical_record_id(loser, "record_id")
+    loser_object_sha = content_digest(canonical_json_bytes(loser))
 
     original_commit_files = port.commit_files
     race = {"pending": True, "winner_result": None, "commit_attempts": 0}
@@ -2490,9 +2491,7 @@ def test_v3_entity_revision_fast_forward_race_rejects_stale_competing_successor(
         label="winning synthetic knowledge revision",
     )
     assert winner_payload["body"]["entity"]["preferred_label"] == "Synthetic winning revision"
-    assert loser["record_id"] not in {
-        item for item in page["items"]
-    }
+    assert loser_object_sha not in page["items"]
 
     audited = audit_event_ledger_stream(
         port,
