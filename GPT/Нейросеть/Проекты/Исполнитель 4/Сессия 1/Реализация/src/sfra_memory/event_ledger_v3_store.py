@@ -372,6 +372,10 @@ class _CanonicalInteractionEntriesProjector:
                     continue
                 try:
                     item, end = self._decoder.raw_decode(self._buffer)
+                except RecursionError:
+                    raise _CanonicalInteractionEntriesError(
+                        "transcript JSON nesting exceeds the parser depth limit"
+                    ) from None
                 except json.JSONDecodeError:
                     if final:
                         raise _CanonicalInteractionEntriesError(
