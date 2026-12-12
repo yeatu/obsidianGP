@@ -1243,6 +1243,7 @@ class MemoryStore:
 
         existing: list[dict[str, Any]] = []
         record_positions: dict[str, int] = {}
+        expected_target_revision_digests: set[str] = set()
         page_size = min(MAX_PAGE_ENTRIES, 128)
         for start in range(0, existing_count, page_size):
             expected_count = min(page_size, existing_count - start)
@@ -1311,6 +1312,24 @@ class MemoryStore:
                         "candidate knowledge catalogue contains duplicate record IDs"
                     )
                 record_positions[record_id] = sequence
+                if expected_target is not None:
+                    expected_type = expected_target.get("target_type")
+                    expected_id = expected_target.get("target_id")
+                    if previous.get("record_kind") == expected_type:
+                        previous_body = previous.get("body")
+                        previous_typed = (
+                            previous_body.get(expected_type)
+                            if isinstance(previous_body, Mapping)
+                            else None
+                        )
+                        if (
+                            isinstance(previous_typed, Mapping)
+                            and previous_typed.get(f"{expected_type}_id") == expected_id
+                        ):
+                            # Retain hashes for every immutable revision of this
+                            # stable typed ID. Assignments may legitimately refer
+                            # to an earlier revision, not just the latest one.
+                            expected_target_revision_digests.add(digest)
                 existing.append(previous)
 
             # Bound cached tree material to one page even if this catalogue
@@ -1362,6 +1381,16 @@ class MemoryStore:
                 raise MemorySchemaError(
                     f"candidate facet assignment {target_type} target is missing from the exact knowledge registry"
                 )
+            if "content_hash" in expected_target:
+                target_content_hash = expected_target.get("content_hash")
+                if (
+                    not isinstance(target_content_hash, str)
+                    or not re.fullmatch(r"sha256:[0-9a-f]{64}", target_content_hash)
+                    or target_content_hash not in expected_target_revision_digests
+                ):
+                    raise MemorySchemaError(
+                        f"candidate facet assignment {target_type} target content hash does not match an exact knowledge registry revision"
+                    )
 
         if incoming is None:
             return
