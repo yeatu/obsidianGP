@@ -757,6 +757,65 @@ def test_v3_store_rejects_malformed_chunked_interaction_stream_before_commit(tra
     assert len(port.snapshots[original_head]) > 0
 
 
+def test_v3_store_rejects_deeply_nested_chunked_transcript_before_commit() -> None:
+    record = sample_interaction(content="")
+    nesting_depth = 10_000
+    nested_value = b'{"value":' * nesting_depth + b"0" + b"}" * nesting_depth
+    transcript_bytes = (
+        b'[{"entry_type":"message","nested":' + nested_value + b"}]"
+    )
+    midpoint = len(transcript_bytes) // 2
+    chunks = tuple(
+        chunk
+        for chunk in (transcript_bytes[:midpoint], transcript_bytes[midpoint:])
+        if chunk
+    )
+    parts = []
+    additional = {}
+    for chunk in chunks:
+        digest = content_digest(chunk)
+        part_path = payload_chunk_path("interactions", digest, SHA256_PREFIX_2_V1)
+        parts.append(
+            PayloadChunkManifestPart(
+                path=part_path,
+                sha256=digest,
+                byte_size=len(chunk),
+                path_scheme=SHA256_PREFIX_2_V1,
+            )
+        )
+        additional[part_path] = chunk
+
+    record["entries"] = []
+    record["transcript_payload"] = build_payload_chunk_manifest_v2(
+        namespace="interactions",
+        media_type="application/vnd.sfra.interaction-entries+json",
+        sha256=content_digest(transcript_bytes),
+        byte_size=len(transcript_bytes),
+        parts=parts,
+        expected_media_type="application/vnd.sfra.interaction-entries+json",
+    )
+
+    port = _candidate_port()
+    original_head = port.head
+    with pytest.raises(
+        MemoryStoreError,
+        match="chunked interaction transcript is not canonical JSON entries",
+    ):
+        MemoryStore(port).append_record_v3(
+            **_append_args(
+                "store-v3-deeply-nested-stream",
+                record,
+                additional,
+            )
+        )
+
+    # RecursionError from the JSON decoder is normalized and fails before the
+    # first immutable write, just like other malformed transcript streams.
+    assert port.head == original_head
+    assert port.commits == 0
+    assert len(port.snapshots) == 1
+
+
 def test_v3_store_classifies_chunked_decision_transcript_as_decision_event():
     port = _candidate_port()
     record, chunks = _chunked_interaction(decision=True)
