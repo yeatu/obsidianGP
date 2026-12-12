@@ -133,3 +133,19 @@ def test_literal_task_marker_recognizes_markdown_line_endings(line_ending):
         ("- [ ] ",),
     )
 
+def test_literal_task_marker_ignores_html_comments_and_raw_html_code_or_quote_blocks():
+    from sfra_context_builder.validation import has_literal_task_marker
+
+    markers = ("- [ ] ", "TODO:", "FIXME:")
+    commented = "<!--\n- [ ] commented task\nTODO: commented work\n-->"
+    html_pre = "<pre>\n- [ ] code example\nTODO: code example\n</pre>"
+    html_code = "<code>\n- [ ] code example\n</code>"
+    html_quote = "<blockquote>\n- [ ] quoted task\n</blockquote>"
+
+    assert not has_literal_task_marker(commented, markers)
+    assert not has_literal_task_marker(html_pre, markers)
+    assert not has_literal_task_marker(html_code, markers)
+    assert not has_literal_task_marker(html_quote, markers)
+    assert has_literal_task_marker("<!-- note -->\n- [ ] real task", markers)
+    assert has_literal_task_marker("- [ ] real task <!-- note -->", markers)
+
