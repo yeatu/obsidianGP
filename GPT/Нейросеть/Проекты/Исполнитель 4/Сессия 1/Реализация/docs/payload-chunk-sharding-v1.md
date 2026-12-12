@@ -106,3 +106,16 @@ Use this block as the current status; earlier entries are historical checkpoints
 #933 and #934 are sibling Draft children of #927. They do not yet constitute one integrated branch. Keep them separate pending owner/maintainer stack reconciliation and acceptance. No PR was marked ready or merged.
 
 No production memory, live Source/Vault access, migration, taxonomy approval/activation, W1, deployment, workflow/permission or Gateway action occurred.
+
+
+## Combined Store lifecycle and Reader typed-target stack — latest correction (12 December 2026)
+
+The latest implementation sequence is **#923 → #927 → #933 → #935**. The earlier sibling-child note for #933/#934 is superseded.
+
+- **#923 Store:** [Draft PR #923](https://github.com/yeatu/obsidianGP/pull/923), HEAD `4275ef1800820fcf0ebd5f4f61423cd42966746c`. V2/V3 candidate writers validate Entity/Relation assignment targets against the exact bounded Knowledge registry before commit. Foundation **908 passed** (#48991191838); Producer Integration **2 passed** (#48991191845).
+- **#927 Auditor:** [Draft PR #927](https://github.com/yeatu/obsidianGP/pull/927), HEAD `cf3f6aa44f1688d22385466e49a9f6d1d9f1a6a0`, based on #923. Public Auditor rejects missing or forward Entity/Relation targets during exact EventRecord replay. Foundation **908 passed** (#48992700671); Producer Integration **2 passed** (#48992700708).
+- **#933 Store lifecycle:** [Draft PR #933](https://github.com/yeatu/obsidianGP/pull/933), HEAD `5f7e3e7e0a97c05678d411831be107920b25423a`, based on #927. Candidate V2/V3 writes reject unsupported `superseded` and `proposed`-with-`supersedes` shapes before commit. Foundation **909 passed** (#48993432181); Producer Integration **2 passed** (#48993432261).
+- **#935 combined Reader/Store child:** [Draft PR #935](https://github.com/yeatu/obsidianGP/pull/935), HEAD `6eb54e24a421e7797742b95b1e357fbbe9a1ed9a`, based on #933. Reader requires `entity_id` for Entity and `relation_id` for Relation; Knowledge `record_id` and cross-type IDs cannot satisfy either. It retains #933's lifecycle guards. Foundation **911 passed in 147.07s** (#48995693593); Producer Integration **2 passed in 0.95s** (#48995693550).
+- **#934 — closed unmerged as superseded by #935.** The Reader delta has been carried into #935; do not integrate #934 separately.
+
+All candidates remain Draft pending owner acceptance. Nothing was merged or promoted to production. No live memory access, source/Vault reads, migration, taxonomy activation, W1, permission or deployment action.
