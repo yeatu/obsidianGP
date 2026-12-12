@@ -29,6 +29,7 @@ from .event_ledger import (
     event_record_path,
     event_ledger_root_path,
     payload_chunk_key,
+    _validated_event_record,
     prepare_event_ledger_commit,
 )
 from .facet_assignment_lineage import (
@@ -290,10 +291,24 @@ class MemoryStore:
                     raise MemoryStoreError(
                         f"candidate event history record {sequence} is missing or corrupt"
                     )
-                event = self._json_object(raw, "candidate historical event")
-                if canonical_json_bytes(event) != raw:
-                    raise MemoryStoreError("candidate historical event is not canonical")
-                if event.get("metadata", {}).get("record_kind") == "facet_assignment":
+                try:
+                    event = _validated_event_record(raw)
+                except EventLedgerIndexError as exc:
+                    raise MemoryStoreError(
+                        f"candidate historical event record {sequence} is invalid: {exc}"
+                    ) from None
+                if event.get("sequence") != sequence:
+                    raise MemoryStoreError(
+                        f"candidate historical event record {sequence} disagrees with its ordered index position"
+                    )
+                metadata_kind = event["metadata"].get("record_kind")
+                if (
+                    metadata_kind == "facet_assignment"
+                    or event["event_type"] in {
+                        "facet_assignment_proposed",
+                        "facet_assignment_reviewed",
+                    }
+                ):
                     found = True
             self._clear_event_pair_caches(event_pair)
             if found:
