@@ -1689,6 +1689,41 @@ class MemoryReader:
             "relations": edges,
         }
 
+    @staticmethod
+    def _validate_facet_query_inputs(
+        required_facets: Sequence[Mapping[str, Any]],
+        exclude: Sequence[Mapping[str, Any]],
+        states: Sequence[str],
+        mode: str,
+        include_descendants: bool,
+    ) -> None:
+        for label, filters in (
+            ("required_facets", required_facets),
+            ("exclude", exclude),
+        ):
+            if isinstance(filters, (str, bytes)) or not isinstance(filters, Sequence):
+                raise ValueError(f"{label} must be a sequence of facet mappings")
+            for item in filters:
+                if not isinstance(item, Mapping):
+                    raise ValueError(f"{label} must contain only facet mappings")
+                facet_id = item.get("facet_id")
+                if not isinstance(facet_id, str) or not facet_id:
+                    raise ValueError(f"{label} entries require a non-empty facet_id string")
+        if not isinstance(mode, str) or mode not in {"all", "any"}:
+            raise ValueError("mode must be 'all' or 'any'")
+        if type(include_descendants) is not bool:
+            raise ValueError("include_descendants must be a boolean")
+        if (
+            isinstance(states, (str, bytes))
+            or not isinstance(states, Sequence)
+            or any(not isinstance(state, str) or not state for state in states)
+        ):
+            raise ValueError("states must be a sequence of non-empty strings")
+        if not set(states).issubset(
+            {"proposed", "confirmed", "rejected", "disputed", "superseded"}
+        ):
+            raise ValueError("states contains an unsupported assignment status")
+
     def query_knowledge_records(
         self,
         required_facets: tuple[Mapping[str, Any], ...] | list[Mapping[str, Any]] = (),
@@ -1701,6 +1736,11 @@ class MemoryReader:
         commit_sha: str | None = None,
     ) -> dict[str, Any]:
         """Query hydrated knowledge records using the current, versioned facet taxonomy."""
+        if type(limit) is not int or not 1 <= limit <= 1000:
+            raise ValueError("limit must be between 1 and 1000")
+        self._validate_facet_query_inputs(
+            required_facets, exclude, states, mode, include_descendants
+        )
         head, catalogue = self._snapshot(commit_sha, allow_v2=True)
         return self._query_knowledge_records_from_snapshot(
             head,
@@ -1759,6 +1799,17 @@ class MemoryReader:
             "total_matches": len(selected),
         }
     
+    @staticmethod
+    def _validate_interaction_states_filter(
+        states: Sequence[str] | None,
+    ) -> None:
+        if states is not None and (
+            isinstance(states, (str, bytes))
+            or not isinstance(states, Sequence)
+            or any(not isinstance(state, str) or not state for state in states)
+        ):
+            raise ValueError("states must be a sequence of non-empty strings or None")
+
     def list_interactions(
         self,
         *,
@@ -1768,6 +1819,13 @@ class MemoryReader:
         commit_sha: str | None = None,
     ) -> list[dict[str, Any]]:
         """List v1 interactions; candidate-v2 callers use bounded query paths."""
+        if session_id is not None and not isinstance(session_id, str):
+            raise ValueError("session_id must be a string or None")
+        if limit is not None and (
+            type(limit) is not int or not 1 <= limit <= _MAX_INTERACTION_RECORDS
+        ):
+            raise ValueError("limit must be between 1 and 1000")
+        self._validate_interaction_states_filter(states)
         head, catalogue = self._snapshot(commit_sha)
         return self._list_interactions_from_snapshot(
             head,
@@ -1908,6 +1966,11 @@ class MemoryReader:
         commit_sha: str | None = None,
     ) -> dict[str, Any]:
         """Query interaction records using taxonomy assignments from one exact memory snapshot."""
+        if type(limit) is not int or not 1 <= limit <= 1000:
+            raise ValueError("limit must be between 1 and 1000")
+        self._validate_facet_query_inputs(
+            required_facets, exclude, states, mode, include_descendants
+        )
         head, catalogue = self._snapshot(commit_sha, allow_v2=True)
         return self._query_interactions_from_snapshot(
             head,
@@ -2097,6 +2160,8 @@ class MemoryReader:
         """Restore session records, optionally including complete persisted entries."""
         if not isinstance(session_id, str) or not session_id:
             raise ValueError("session_id is required")
+        if type(include_transcript) is not bool:
+            raise ValueError("include_transcript must be a boolean")
         head, catalogue = self._snapshot(commit_sha, allow_v2=True)
         found = self._list_interactions_from_snapshot(
             head,
@@ -2162,6 +2227,9 @@ class MemoryReader:
         """Build a compact context block from recent durable interaction records."""
         if type(limit) is not int or not 1 <= limit <= _MAX_INTERACTION_RECORDS:
             raise ValueError("limit must be between 1 and 1000")
+        if type(include_transcripts) is not bool:
+            raise ValueError("include_transcripts must be a boolean")
+        self._validate_interaction_states_filter(states)
         head, catalogue = self._snapshot(commit_sha, allow_v2=True)
         candidate_v2 = catalogue.get("format") == "sfra.memory.catalogue.v2"
         records = self._list_interactions_from_snapshot(
@@ -2268,6 +2336,11 @@ class MemoryReader:
         commit_sha: str | None = None,
     ) -> list[dict[str, Any]]:
         """Find computation artifacts at one exact snapshot."""
+        if type(limit) is not int or not 1 <= limit <= 500:
+            raise ValueError("limit must be an integer between 1 and 500")
+        self._validate_facet_query_inputs(
+            required_facets, exclude, states, mode, include_descendants
+        )
         head, catalogue = self._snapshot(commit_sha, allow_v2=True)
         return self._query_artifacts_from_snapshot(
             head,
@@ -2602,6 +2675,9 @@ class MemoryReader:
         fills its candidate window; this is reported rather than silently
         claiming an exact total.
         """
+        self._validate_facet_query_inputs(
+            required_facets, exclude, states, mode, include_descendants
+        )
         if type(limit) is not int or not 1 <= limit <= 500:
             raise ValueError("limit must be between 1 and 500")
         if isinstance(families, (str, bytes)) or not isinstance(families, Sequence):
