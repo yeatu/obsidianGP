@@ -1411,3 +1411,46 @@ def test_candidate_v2_context_apis_reject_over_limit_interaction_family_before_p
             )
 
     assert page_calls == []
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        b"{}",
+        b"[1]",
+        b'[{"entry_id":"one"},]',
+        b'[{"entry_id":"one"}]trailing',
+        b'[{"entry_id":"one"}',
+        b'[{"entry_id":}]',
+        b'["not an entry object"]',
+        b"[\\xff]",
+    ],
+)
+def test_compact_interaction_projector_rejects_malformed_json_arrays(payload: bytes) -> None:
+    projector = reader_module._JsonArrayObjectProjector(lambda _entry: None)
+    split_at = max(1, len(payload) // 2)
+
+    with pytest.raises(MemoryReadError):
+        projector.feed(payload[:split_at])
+        projector.feed(payload[split_at:])
+        projector.finish()
+
+
+def test_compact_interaction_projector_accepts_empty_and_incrementally_split_arrays() -> None:
+    observed: list[dict] = []
+    projector = reader_module._JsonArrayObjectProjector(observed.append)
+
+    payload = b' [ {"entry_id":"one"}, {"entry_id":"two","content":"ok"} ] \\n'
+    for byte in payload:
+        projector.feed(bytes((byte,)))
+    projector.finish()
+
+    assert observed == [
+        {"entry_id": "one"},
+        {"entry_id": "two", "content": "ok"},
+    ]
+
+    empty_observed: list[dict] = []
+    empty = reader_module._JsonArrayObjectProjector(empty_observed.append)
+    empty.feed(b"[]")
+    empty.finish()
+    assert empty_observed == []
