@@ -2332,7 +2332,7 @@ def test_v3_store_appends_knowledge_entities_and_relations_with_exact_registry_v
     page = MemoryReader(port).read_catalogue_page(
         "knowledge_records",
         limit=10,
-        commit_sha=third.commit_sha,
+        commit_sha=fourth.commit_sha,
     )
     assert page["items"] == [
         first.object_sha256,
