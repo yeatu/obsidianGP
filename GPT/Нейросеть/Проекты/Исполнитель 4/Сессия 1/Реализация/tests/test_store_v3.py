@@ -757,6 +757,66 @@ def test_v3_store_rejects_malformed_chunked_interaction_stream_before_commit(tra
     assert len(port.snapshots[original_head]) > 0
 
 
+def test_v3_store_accepts_utf8_codepoint_split_across_payload_chunks() -> None:
+    from sfra_memory.reader import MemoryReader
+
+    entries = [{"entry_type": "decision", "content": "prefix-😀-suffix"}]
+    transcript_bytes = canonical_json_bytes(entries)
+    emoji_bytes = "😀".encode("utf-8")
+    emoji_start = transcript_bytes.index(emoji_bytes)
+    # End the first immutable payload chunk in the middle of the four-byte
+    # UTF-8 code point. The incremental decoder must carry its prefix forward.
+    split_at = emoji_start + 2
+    chunks = (transcript_bytes[:split_at], transcript_bytes[split_at:])
+    assert chunks[0].endswith(emoji_bytes[:2])
+    assert chunks[1].startswith(emoji_bytes[2:])
+
+    parts = []
+    additional = {}
+    for chunk in chunks:
+        digest = content_digest(chunk)
+        part_path = payload_chunk_path("interactions", digest, SHA256_PREFIX_2_V1)
+        parts.append(
+            PayloadChunkManifestPart(
+                path=part_path,
+                sha256=digest,
+                byte_size=len(chunk),
+                path_scheme=SHA256_PREFIX_2_V1,
+            )
+        )
+        additional[part_path] = chunk
+
+    record = sample_interaction(content="")
+    record["entries"] = []
+    record["transcript_payload"] = build_payload_chunk_manifest_v2(
+        namespace="interactions",
+        media_type="application/vnd.sfra.interaction-entries+json",
+        sha256=content_digest(transcript_bytes),
+        byte_size=len(transcript_bytes),
+        parts=parts,
+        expected_media_type="application/vnd.sfra.interaction-entries+json",
+    )
+
+    port = _candidate_port()
+    appended = MemoryStore(port).append_record_v3(
+        **_append_args(
+            "store-v3-valid-utf8-split-across-chunks",
+            record,
+            additional,
+        )
+    )
+
+    event = json.loads(port.read_file(appended.commit_sha, event_record_path(appended.event_sha256)))
+    assert event["event_type"] == "decision_recorded"
+    restored = MemoryReader(port).load_interaction_transcript(
+        appended.object_sha256,
+        commit_sha=appended.commit_sha,
+    )
+    assert restored == entries
+    assert port.commits == 1
+    assert len(port.snapshots) == 2
+
+
 def test_v3_store_rejects_deeply_nested_chunked_transcript_before_commit() -> None:
     record = sample_interaction(content="")
     nesting_depth = 10_000
