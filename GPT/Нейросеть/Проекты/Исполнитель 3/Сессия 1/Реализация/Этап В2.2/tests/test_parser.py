@@ -218,7 +218,7 @@ def test_published_v1_and_v2_path_schemas_match_canonical_parser_boundary():
     import re
 
     contract_root = Path(__file__).resolve().parents[1] / "Контракты"
-    invalid_paths = ("a/", " leading.md", "trailing.md ", "\\tleading.md")
+    invalid_paths = ("a/", " leading.md", "trailing.md ", "\tleading.md")
     valid_paths = ("ГП/tasks/current.md", "folder name/task list.md")
 
     for version in ("v1", "v2"):
