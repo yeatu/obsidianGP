@@ -144,3 +144,13 @@ Exact-head CI:
 - **#940 immutable fake-commit tests:** [Draft PR #940](https://github.com/yeatu/obsidianGP/pull/940), exact HEAD `7b0960ab2dc7fe92c9ccc7d2159a52e971396567`, child of #916. V2 idempotent replay with a missing schema, V2 corrupt-tail detection, V3 missing-sidecar rejection and legacy sidecar bootstrap now use immutable descendants; parent snapshots remain unchanged. Foundation **902 passed in 123.25s** (#48997626539); Synthetic Producer Integration **2 passed in 0.73s** (#48997626517). Test-only; Draft/unmerged.
 
 No production data, live Vault/source reads, migration, taxonomy activation, W1, permissions or deployment changes are part of these candidates.
+
+
+## Public Auditor replay — inherited Foundation timeout correction (12 December 2026)
+
+The earlier status entry that #938 was still constrained by a five-minute Foundation timeout is superseded by the current stacked candidate chain:
+
+- **#906 timeout support:** [PR #906](https://github.com/yeatu/obsidianGP/pull/906), HEAD `ba4f585dcc63c85f31de9957776b26bc5189fc56`, based on #913 HEAD `231b6a7df98824ad9a0092ea978e38bbdae9e8df`. Only the Foundation job timeout changes from 5 to 15 minutes; triggers and `contents: read` permissions are unchanged. Producer Integration **2 passed** (#48998401651); Foundation **in progress** (#48998401653).
+- **#938 65,537 events / 1,025 pages:** [Draft PR #938](https://github.com/yeatu/obsidianGP/pull/938), HEAD `3957fac0358d2ebd086a36ec401f506817053d05`, based on #906 HEAD `ba4f585dcc63c85f31de9957776b26bc5189fc56`. The child diff is one test file only; it inherits the 15-minute workflow. Producer Integration **2 passed** (#48998461732); Foundation **in progress** (#48998461749).
+
+The old cancelled five-minute attempts are historical evidence on the previous #913 base. No assertion failure was observed in those attempts. The current stacked Foundation result is pending. This remains a synthetic local fake-adapter replay, not network-budget validation or a million-event public audit.
