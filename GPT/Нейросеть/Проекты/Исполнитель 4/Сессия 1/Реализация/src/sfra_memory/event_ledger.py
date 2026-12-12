@@ -3023,7 +3023,7 @@ def audit_event_ledger_stream(
                 tree.refs.clear()
 
         sequence_entries = 0
-        maximum_assignment_sequence = 0
+        maximum_assignment_sequence: int | None = None
         try:
             for sequence_key, reference_sha in lineage.iter_assignment_sequence_items():
                 reference = lineage.read_reference(reference_sha)
@@ -3057,7 +3057,11 @@ def audit_event_ledger_stream(
                         "assignment sequence mapping points to a non-assignment or different payload event"
                     )
                 sequence_entries += 1
-                maximum_assignment_sequence = max(maximum_assignment_sequence, reference.sequence)
+                maximum_assignment_sequence = (
+                    reference.sequence
+                    if maximum_assignment_sequence is None
+                    else max(maximum_assignment_sequence, reference.sequence)
+                )
                 if sequence_entries % page_size == 0:
                     clear_lineage_caches()
             if (
