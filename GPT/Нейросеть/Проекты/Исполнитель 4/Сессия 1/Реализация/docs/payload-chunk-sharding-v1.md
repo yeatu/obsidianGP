@@ -119,3 +119,6 @@ The latest implementation sequence is **#923 → #927 → #933 → #935**. The e
 - **#934 — closed unmerged as superseded by #935.** The Reader delta has been carried into #935; do not integrate #934 separately.
 
 All candidates remain Draft pending owner acceptance. Nothing was merged or promoted to production. No live memory access, source/Vault reads, migration, taxonomy activation, W1, permission or deployment action.
+
+
+- **#937 Reader duplicate — closed unmerged:** its reader.py and test_store_v3.py blobs are byte-identical to the corresponding two-file delta in #935 (reader.py blob `ae63aacee666813917af646291c976b9fd4d119c`; test blob `52b3bfe5f6d1cf61e6dc261b7263ebf4b6182b7a`). The canonical combined candidate is #935 on top of #933; #937 adds no unique implementation or regression coverage and was closed without merge. #935 exact-head Foundation **911 passed** (#48995693593), Producer Integration **2 passed** (#48995693550), and an independent non-approval review found no blocker.
