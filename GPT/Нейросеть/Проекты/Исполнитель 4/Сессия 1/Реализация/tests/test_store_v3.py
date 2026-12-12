@@ -3714,6 +3714,7 @@ def test_v3_lineage_bootstrap_rejects_histories_over_work_limit_before_event_rea
     [
         pytest.param("ordered", "historical EventLedger page 0 is invalid", id="ordered-page-node"),
         pytest.param("event-id", "does not match all EventLedger indexes", id="event-id-mapping-node"),
+        pytest.param("event-digest", "does not match all EventLedger indexes", id="event-digest-mapping-node"),
     ],
 )
 def test_v3_lineage_bootstrap_normalizes_corrupt_index_nodes_to_memory_store_error(
@@ -3777,14 +3778,27 @@ def test_v3_lineage_bootstrap_normalizes_corrupt_index_nodes_to_memory_store_err
     )
 
     root = json.loads(root_bytes)
-    index_root_field = "ordered_root" if missing_index == "ordered" else "event_id_index_root"
+    index_root_field = {
+        "ordered": "ordered_root",
+        "event-id": "event_id_index_root",
+        "event-digest": "event_digest_root",
+    }[missing_index]
     index_root = root[index_root_field]
     root_path = event_ledger_node_path(index_root["sha256"])
     root_bytes_for_index = port.read_file(legacy_head, root_path)
     assert isinstance(root_bytes_for_index, bytes)
     root_node = json.loads(root_bytes_for_index)
     assert root_node["leaf"] is False
-    missing_child_path = event_ledger_node_path(root_node["children"][0]["sha256"])
+    if missing_index == "event-digest":
+        first_event_digest = entries[0][1]
+        child = next(
+            descriptor
+            for descriptor in root_node["children"]
+            if descriptor["min"] <= first_event_digest <= descriptor["max"]
+        )
+    else:
+        child = root_node["children"][0]
+    missing_child_path = event_ledger_node_path(child["sha256"])
 
     descendant = port.commit_files(
         {},
