@@ -132,7 +132,11 @@ class _JsonArrayObjectProjector:
         self._utf8 = codecs.getincrementaldecoder("utf-8")("strict")
         self._json = json.JSONDecoder()
         self._on_object = on_object
-        self._buffer = ""
+        self._entry_parts: list[str] = []
+        self._object_depth = 0
+        self._array_depth = 0
+        self._in_string = False
+        self._escaped = False
         self._started = False
         self._ended = False
         self._expect_value = True
@@ -145,88 +149,148 @@ class _JsonArrayObjectProjector:
             text = self._utf8.decode(chunk, final=False)
         except UnicodeDecodeError:
             raise MemoryReadError("interaction transcript payload is not valid UTF-8 JSON") from None
-        self._consume(text, final=False)
+        self._consume(text)
 
     def finish(self) -> None:
         try:
             tail = self._utf8.decode(b"", final=True)
         except UnicodeDecodeError:
             raise MemoryReadError("interaction transcript payload is not valid UTF-8 JSON") from None
-        self._consume(tail, final=True)
-        if not self._started or not self._ended:
+        self._consume(tail)
+        if (
+            not self._started
+            or not self._ended
+            or self._entry_parts
+            or self._object_depth
+            or self._array_depth
+            or self._in_string
+            or self._escaped
+        ):
             raise MemoryReadError("interaction transcript payload is not a complete JSON array")
 
-    def _consume(self, text: str, *, final: bool) -> None:
-        self._buffer += text
-        while True:
+    def _consume(self, text: str) -> None:
+        index = 0
+        while index < len(text):
             if self._ended:
-                if self._buffer.strip(" \t\r\n"):
+                while index < len(text) and text[index] in " \t\r\n":
+                    index += 1
+                if index < len(text):
                     raise MemoryReadError("interaction transcript payload has trailing JSON data")
-                self._buffer = ""
                 return
 
-            self._buffer = self._buffer.lstrip(" \t\r\n")
             if not self._started:
-                if not self._buffer:
-                    if final:
-                        raise MemoryReadError("interaction transcript payload is not a JSON array")
+                while index < len(text) and text[index] in " \t\r\n":
+                    index += 1
+                if index >= len(text):
                     return
-                if self._buffer[0] != "[":
+                if text[index] != "[":
                     raise MemoryReadError("interaction transcript payload is not a JSON array")
-                self._buffer = self._buffer[1:]
                 self._started = True
+                index += 1
                 continue
 
-            if not self._buffer:
-                if final:
-                    raise MemoryReadError("interaction transcript payload is not a complete JSON array")
-                return
+            if not self._expect_value:
+                while index < len(text) and text[index] in " \t\r\n":
+                    index += 1
+                if index >= len(text):
+                    return
+                separator = text[index]
+                if separator == ",":
+                    self._expect_value = True
+                    self._after_comma = True
+                    index += 1
+                    continue
+                if separator == "]":
+                    self._ended = True
+                    index += 1
+                    continue
+                raise MemoryReadError("interaction transcript payload has invalid array separators")
 
-            if self._expect_value:
-                if self._buffer[0] == "]":
+            if not self._entry_parts:
+                while index < len(text) and text[index] in " \t\r\n":
+                    index += 1
+                if index >= len(text):
+                    return
+                first = text[index]
+                if first == "]":
                     if self._after_comma:
                         raise MemoryReadError("interaction transcript payload has a trailing array comma")
-                    self._buffer = self._buffer[1:]
                     self._ended = True
+                    index += 1
                     continue
+                if first != "{":
+                    raise MemoryReadError("interaction transcript payload must contain entry objects")
+                self._entry_parts.append("{")
+                self._object_depth = 1
+                self._array_depth = 0
+                self._in_string = False
+                self._escaped = False
+                index += 1
+                continue
+
+            # Frame the next object by scanning only new text. The structural
+            # and string-escape state survives chunk boundaries, so an
+            # incomplete megabyte entry is never decoded again on every part.
+            segment_start = index
+            while index < len(text):
+                character = text[index]
+                if self._in_string:
+                    if self._escaped:
+                        self._escaped = False
+                    elif character == "\\":
+                        self._escaped = True
+                    elif character == '"':
+                        self._in_string = False
+                else:
+                    if character == '"':
+                        self._in_string = True
+                    elif character == "{":
+                        self._object_depth += 1
+                    elif character == "}":
+                        self._object_depth -= 1
+                        if self._object_depth < 0:
+                            raise MemoryReadError("interaction transcript payload has malformed object structure")
+                    elif character == "[":
+                        self._array_depth += 1
+                    elif character == "]":
+                        self._array_depth -= 1
+                        if self._array_depth < 0:
+                            raise MemoryReadError("interaction transcript payload has malformed array structure")
+                index += 1
+                if self._object_depth == 0 and self._array_depth == 0 and not self._in_string:
+                    break
+
+            self._entry_parts.append(text[segment_start:index])
+            if self._object_depth == 0 and self._array_depth == 0 and not self._in_string:
+                raw_entry = "".join(self._entry_parts)
                 try:
-                    item, end = self._json.raw_decode(self._buffer)
+                    item, end = self._json.raw_decode(raw_entry)
                 except RecursionError:
                     raise MemoryReadError(
                         "interaction transcript payload exceeds the supported JSON nesting depth"
                     ) from None
                 except json.JSONDecodeError:
-                    if final:
-                        raise MemoryReadError(
-                            "interaction transcript payload is not valid UTF-8 JSON"
-                        ) from None
-                    return
+                    raise MemoryReadError(
+                        "interaction transcript payload is not valid UTF-8 JSON"
+                    ) from None
                 except ValueError:
-                    # CPython exposes the integer-string conversion limit as a
-                    # plain ValueError rather than JSONDecodeError.
                     raise MemoryReadError(
                         "interaction transcript payload contains a JSON scalar beyond parser bounds"
                     ) from None
+                if end != len(raw_entry):
+                    raise MemoryReadError("interaction transcript payload has trailing object data")
                 if not isinstance(item, dict):
                     raise MemoryReadError(
                         "interaction transcript payload must contain entry objects"
                     )
                 self._on_object(item)
-                self._buffer = self._buffer[end:]
+                self._entry_parts.clear()
+                self._object_depth = 0
+                self._array_depth = 0
+                self._in_string = False
+                self._escaped = False
                 self._expect_value = False
                 self._after_comma = False
-                continue
-
-            if self._buffer[0] == ",":
-                self._buffer = self._buffer[1:]
-                self._expect_value = True
-                self._after_comma = True
-                continue
-            if self._buffer[0] == "]":
-                self._buffer = self._buffer[1:]
-                self._ended = True
-                continue
-            raise MemoryReadError("interaction transcript payload has invalid array separators")
 
 
 class MemoryReader:
