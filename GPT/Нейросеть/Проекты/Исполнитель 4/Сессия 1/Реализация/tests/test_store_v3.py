@@ -122,6 +122,138 @@ def _chunked_interaction(*, decision=False, path_scheme=SHA256_PREFIX_2_V1, cont
     return record, additional
 
 
+def _chunked_interaction_from_entries(entries):
+    record = sample_interaction(content="")
+    transcript_bytes = canonical_json_bytes(entries)
+    digest = content_digest(transcript_bytes)
+    part_path = payload_chunk_path("interactions", digest, SHA256_PREFIX_2_V1)
+    part = PayloadChunkManifestPart(
+        path=part_path,
+        sha256=digest,
+        byte_size=len(transcript_bytes),
+        path_scheme=SHA256_PREFIX_2_V1,
+    )
+    record["entries"] = []
+    record["transcript_payload"] = build_payload_chunk_manifest_v2(
+        namespace="interactions",
+        media_type="application/vnd.sfra.interaction-entries+json",
+        sha256=digest,
+        byte_size=len(transcript_bytes),
+        parts=[part],
+        expected_media_type="application/vnd.sfra.interaction-entries+json",
+    )
+    return record, {part_path: transcript_bytes}
+
+
+def test_v3_streaming_canonical_encoder_matches_canonical_json_bytes():
+    from sfra_memory import store as store_module
+
+    value = [
+        {
+            "content": 'quotes " slash \\\\ controls \\b\\f\\n\\r\\t and emoji 😀',
+            "created_at": "2026-12-10T00:00:00Z",
+            "entry_id": "streaming-canonical-entry",
+            "entry_type": "message",
+            "nested": [True, False, None, -0.0, 1.25, {"z": "last", "a": "first"}],
+            "unicode": "café",
+        }
+    ]
+    assert b"".join(store_module._iter_canonical_json_bytes(value)) == canonical_json_bytes(value)
+
+
+def test_v3_high_level_interaction_stops_serializing_at_total_limit(monkeypatch):
+    from sfra_memory import store as store_module
+
+    class TrackingString(str):
+        def __new__(cls, value):
+            result = super().__new__(cls, value)
+            result.consumed_characters = 0
+            return result
+
+        def __iter__(self):
+            for index in range(len(self)):
+                self.consumed_characters += 1
+                yield str.__getitem__(self, index)
+
+    monkeypatch.setattr(store_module, "_MAX_ARTIFACT_BYTES", 8192)
+    monkeypatch.setattr(store_module, "_MAX_INLINE_INTERACTION_BYTES", 4096)
+    monkeypatch.setattr(store_module, "_ARTIFACT_CHUNK_BYTES", 4096)
+
+    port = _candidate_port()
+    original_head = port.head
+    interaction = sample_interaction(content="")
+    tracked = TrackingString("x" * 100_000)
+    interaction["entries"][0]["content"] = tracked
+
+    with pytest.raises(MemoryStoreError, match="interaction transcript exceeds the configured total size limit"):
+        MemoryStore(port).append_interaction_record_v3(
+            interaction,
+            event_id="store-v3-bounded-streaming-oversize",
+            actor_type="user",
+            actor_id="synthetic-test",
+            created_at=interaction["created_at"],
+        )
+
+    assert tracked.consumed_characters < len(tracked)
+    assert port.head == original_head
+    assert port.commits == 0
+    assert len(port.snapshots) == 1
+
+
+@pytest.mark.parametrize(
+    "entry",
+    [
+        pytest.param(
+            {
+                "entry_type": "message",
+                "created_at": "2026-12-10T00:00:00Z",
+                "content": "required entry_id is absent",
+            },
+            id="missing-required-entry-id",
+        ),
+        pytest.param(
+            {
+                "entry_id": "invalid-enum",
+                "entry_type": "not-an-entry-type",
+                "created_at": "2026-12-10T00:00:00Z",
+                "content": "invalid entry type",
+            },
+            id="unsupported-entry-type",
+        ),
+        pytest.param(
+            {
+                "entry_id": "extra-property",
+                "entry_type": "message",
+                "created_at": "2026-12-10T00:00:00Z",
+                "content": "extra property is forbidden",
+                "unrecognized_field": True,
+            },
+            id="additional-property",
+        ),
+    ],
+)
+def test_v3_store_rejects_chunked_interaction_entries_that_violate_exact_schema_before_commit(entry):
+    record, additional = _chunked_interaction_from_entries([entry])
+    port = _candidate_port()
+    original_head = port.head
+
+    with pytest.raises(
+        MemoryStoreError,
+        match="chunked interaction transcript entry does not satisfy the exact-commit interaction schema",
+    ):
+        MemoryStore(port).append_record_v3(
+            **_append_args(
+                "store-v3-schema-reject-" + content_digest(canonical_json_bytes(entry)).split(":", 1)[1][:12],
+                record,
+                additional,
+            )
+        )
+
+    assert port.head == original_head
+    assert port.commits == 0
+    assert len(port.snapshots) == 1
+
+
 def test_v3_writer_tail_digest_accessor_remains_a_property():
     # Store append consumes this value directly; a plain method would serialize
     # the bound method into the EventLedger event envelope instead of a digest.
