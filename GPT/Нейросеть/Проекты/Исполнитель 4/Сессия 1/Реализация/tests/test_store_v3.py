@@ -1592,6 +1592,27 @@ def test_v3_high_level_payload_helpers_reject_total_size_over_limit_before_commi
     assert len(port.snapshots) == 1
 
 
+def _seed_v3_assignment_environment(port) -> str:
+    # The public Auditor always starts taxonomy replay from canonical sfra.core
+    # v1 draft. Keep the synthetic artifact.kind fixture, but model it as that
+    # initial draft and pin the updated exact taxonomy digest in the catalogue.
+    seed_candidate_assignment_environment(port)
+    snapshot = port.snapshots[port.head]
+    taxonomy_path = "memory/v1/taxonomy/core-v1.json"
+    taxonomy = json.loads(snapshot[taxonomy_path])
+    taxonomy["status"] = "draft"
+    taxonomy["review"] = None
+    taxonomy["description"] = "Synthetic sfra.core v1 draft for candidate V3 assignment tests."
+    taxonomy_bytes = canonical_json_bytes(taxonomy)
+    taxonomy_sha = content_digest(taxonomy_bytes)
+    snapshot[taxonomy_path] = taxonomy_bytes
+    catalogue = json.loads(snapshot["memory/v1/catalogue/current.json"])
+    catalogue["taxonomy"]["sha256"] = taxonomy_sha
+    catalogue["taxonomy"]["status"] = "draft"
+    snapshot["memory/v1/catalogue/current.json"] = canonical_json_bytes(catalogue)
+    return taxonomy_sha
+
+
 def _v3_assignment_args(assignment, event_id, *, actor_type="assistant", actor_id="model"):
     return {
         "record": assignment,
@@ -1616,7 +1637,7 @@ def test_v3_store_appends_assignment_proposal_review_and_refreshes_lineage_ancho
     from sfra_memory.reader import MemoryReader
 
     port = _candidate_port()
-    taxonomy_sha = seed_candidate_assignment_environment(port)
+    taxonomy_sha = _seed_v3_assignment_environment(port)
     store = MemoryStore(port)
 
     proposal = _v3_assignment_with_taxonomy(taxonomy_sha)
@@ -1723,7 +1744,7 @@ def test_v3_store_appends_assignment_proposal_review_and_refreshes_lineage_ancho
 
 def test_v3_store_refuses_missing_lineage_sidecar_after_assignment_history() -> None:
     port = _candidate_port()
-    taxonomy_sha = seed_candidate_assignment_environment(port)
+    taxonomy_sha = _seed_v3_assignment_environment(port)
     proposal = _v3_assignment_with_taxonomy(taxonomy_sha)
     proposed = MemoryStore(port).append_record_v3(
         **_v3_assignment_args(proposal, "store-v3-missing-lineage-sidecar-seed")
@@ -1744,7 +1765,7 @@ def test_v3_store_refuses_missing_lineage_sidecar_after_assignment_history() -> 
 
 def test_v3_store_rejects_cardinality_conflict_and_second_review_successor() -> None:
     port = _candidate_port()
-    taxonomy_sha = seed_candidate_assignment_environment(port)
+    taxonomy_sha = _seed_v3_assignment_environment(port)
     store = MemoryStore(port)
     proposal = _v3_assignment_with_taxonomy(taxonomy_sha)
     first = store.append_record_v3(
@@ -1788,3 +1809,117 @@ def test_v3_store_rejects_cardinality_conflict_and_second_review_successor() -> 
         review_child("rejected", "2026-12-09T10:16:00Z", "store-v3-second-review-successor")
     assert port.head == confirmed.commit_sha
     assert len(port.snapshots) == 3
+
+def test_v3_assignment_retry_reloads_lineage_after_competing_interaction_append() -> None:
+    from sfra_memory.event_ledger import audit_event_ledger_stream
+
+    port = _candidate_port()
+    taxonomy_sha = _seed_v3_assignment_environment(port)
+    store = MemoryStore(port)
+    proposal = _v3_assignment_with_taxonomy(taxonomy_sha)
+    proposed = store.append_record_v3(
+        **_v3_assignment_args(proposal, "store-v3-lineage-race-proposal")
+    )
+
+    review_time = "2026-12-09T10:15:00Z"
+    review = dict(proposal)
+    review.update({
+        "state": "confirmed",
+        "origin": "reviewer",
+        "created_at": review_time,
+        "supersedes": proposal["assignment_id"],
+        "review": {
+            "reviewer": "owner",
+            "reviewed_at": review_time,
+            "outcome": "confirmed",
+        },
+    })
+    review["assignment_id"] = logical_record_id(review, "assignment_id")
+
+    original_commit_files = port.commit_files
+    race = {"pending": True, "competing_result": None, "commit_attempts": 0}
+
+    def competing_commit_files(updates, *, expected_head, message, branch=BRANCH):
+        race["commit_attempts"] += 1
+        if race["pending"]:
+            race["pending"] = False
+            # A real candidate V3 Interaction append wins while the assignment
+            # review is trying to commit against the proposal-only exact HEAD.
+            race["competing_result"] = MemoryStore(port).append_record_v3(
+                **_append_args(
+                    "store-v3-lineage-race-interaction",
+                    sample_interaction("competing interaction refreshes the lineage anchor"),
+                    created_at="2026-12-09T10:10:00Z",
+                )
+            )
+        return original_commit_files(
+            updates,
+            expected_head=expected_head,
+            message=message,
+            branch=branch,
+        )
+
+    port.commit_files = competing_commit_files
+    reviewed = MemoryStore(port).append_record_v3(
+        **_v3_assignment_args(
+            review,
+            "store-v3-lineage-race-review",
+            actor_type="user",
+            actor_id="owner",
+        )
+    )
+
+    assert race["competing_result"] is not None
+    assert race["competing_result"].sequence == 2
+    assert race["competing_result"].commit_sha != proposed.commit_sha
+    assert reviewed.sequence == 3
+    assert reviewed.commit_sha == port.head
+    assert reviewed.commit_sha != race["competing_result"].commit_sha
+    assert race["commit_attempts"] == 2
+    assert port.commits == 3
+    assert port.force_used is False
+
+    final_snapshot = port.snapshots[reviewed.commit_sha]
+    event_head = json.loads(final_snapshot[EVENT_LEDGER_HEAD_PATH])
+    lineage_head = json.loads(final_snapshot[FACET_ASSIGNMENT_LINEAGE_HEAD_PATH])
+    review_event = json.loads(final_snapshot[event_record_path(reviewed.event_sha256)])
+    assert event_head["event_count"] == 3
+    assert event_head["sequence"] == 3
+    assert review_event["previous_event_sha256"] == race["competing_result"].event_sha256
+    assert lineage_head["event_count"] == 3
+    assert lineage_head["assignment_event_count"] == 2
+    assert lineage_head["event_ledger_root_sha256"] == event_head["root_sha256"]
+
+    lineage_root = final_snapshot[lineage_head["lineage_root_path"]]
+    lineage = FacetAssignmentLineageIndex.from_root_descriptor(
+        port,
+        reviewed.commit_sha,
+        lineage_root,
+    )
+    successor = lineage.get_reviewed_successor_reference(proposal["assignment_id"])
+    assert successor is not None
+    assert successor.assignment_sha256 == reviewed.object_sha256
+    assert successor.sequence == 3
+
+    audited = audit_event_ledger_stream(
+        port,
+        reviewed.commit_sha,
+        page_size=1,
+        scan_orphan_event_records=True,
+        scan_orphan_facet_assignment_references=True,
+        scan_catalogue_objects=True,
+    )
+    assert audited.complete is True
+    assert audited.event_count == audited.verified_event_count == 3
+    assert audited.facet_assignment_events_verified == 2
+    assert audited.facet_assignment_reviews_verified == 1
+    assert audited.facet_assignment_reference_file_count == 2
+    assert audited.orphan_facet_assignment_reference_count == 0
+    assert audited.catalogue_object_files_verified == 3
+    assert dict(audited.catalogue_object_family_counts or ()) == {
+        "knowledge_records": 0,
+        "interaction_records": 1,
+        "facet_assignments": 2,
+        "computation_artifacts": 0,
+    }
+
