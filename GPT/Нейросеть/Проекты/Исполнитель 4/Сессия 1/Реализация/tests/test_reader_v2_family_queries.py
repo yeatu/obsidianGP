@@ -2028,3 +2028,66 @@ def test_list_interactions_rejects_invalid_limit_before_snapshot(
         reader.list_interactions(
             limit=invalid_limit,  # type: ignore[arg-type]
         )
+
+
+@pytest.mark.parametrize(
+    "invalid_limit",
+    [True, False, 0, 1001, "10"],
+    ids=["true-is-not-int", "false-is-not-int", "zero", "above-maximum", "string"],
+)
+@pytest.mark.parametrize("query_method", ["knowledge", "interactions"])
+def test_public_facet_queries_reject_invalid_limit_before_snapshot(
+    invalid_limit: object,
+    query_method: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    reader = MemoryReader(_v2_port(count=1))
+
+    def unexpected_snapshot(*_args, **_kwargs):
+        pytest.fail("invalid facet-query limit must be rejected before snapshot reads")
+
+    monkeypatch.setattr(reader, "_snapshot", unexpected_snapshot)
+    method = (
+        reader.query_knowledge_records
+        if query_method == "knowledge"
+        else reader.query_interactions
+    )
+    with pytest.raises(ValueError, match="limit must be between 1 and 1000"):
+        method(limit=invalid_limit)  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize(
+    "invalid_states",
+    ["confirmed", b"confirmed", None, 1, {}, ["confirmed", None], [""]],
+    ids=["string", "bytes", "none-member-container", "integer", "mapping", "non-string-member", "empty-member"],
+)
+@pytest.mark.parametrize(
+    "query_method",
+    ["knowledge", "interactions", "combined"],
+)
+def test_public_facet_queries_reject_malformed_states_before_snapshot(
+    invalid_states: object,
+    query_method: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    reader = MemoryReader(_v2_port(count=1))
+
+    def unexpected_snapshot(*_args, **_kwargs):
+        pytest.fail("invalid facet-query states must be rejected before snapshot reads")
+
+    monkeypatch.setattr(reader, "_snapshot", unexpected_snapshot)
+    if query_method == "knowledge":
+        call = lambda: reader.query_knowledge_records(states=invalid_states)  # type: ignore[arg-type]
+    elif query_method == "interactions":
+        call = lambda: reader.query_interactions(states=invalid_states)  # type: ignore[arg-type]
+    else:
+        call = lambda: reader.query_memory_records(
+            required_facets=({"facet_id": "knowledge.kind", "value": "knowledge.kind.note"},),
+            families=("knowledge",),
+            states=invalid_states,  # type: ignore[arg-type]
+        )
+    with pytest.raises(
+        ValueError,
+        match="states must be a sequence of non-empty strings or None",
+    ):
+        call()
