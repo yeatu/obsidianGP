@@ -3208,3 +3208,75 @@ def test_v3_taxonomy_proposal_rejects_catalogue_pointer_not_matching_event_repla
     assert port.head == before_head == redirected_commit
     assert port.commits == before_commits
     assert len(port.snapshots) == before_snapshots
+
+
+def test_taxonomy_event_work_limit_rejects_before_root_or_event_record_reads() -> None:
+    from sfra_memory.event_ledger import (
+        EVENT_LEDGER_HEAD_PATH,
+        event_ledger_root_path,
+        event_record_path,
+    )
+    from sfra_memory.event_ledger_v3_store import (
+        MAX_AUDIT_EVENT_WORK_PAGES_PER_INVOCATION,
+        _load_v3_writer,
+    )
+
+    port = _candidate_port()
+    _seed_v3_assignment_environment(port)
+    store = MemoryStore(port)
+
+    event_count = MAX_AUDIT_EVENT_WORK_PAGES_PER_INVOCATION + 1
+    root_sha = "sha256:" + "a" * 64
+    event_sha = "sha256:" + "b" * 64
+    ledger_head = {
+        "event_count": event_count,
+        "event_id_key": "sha256:" + "c" * 64,
+        "event_sha256": event_sha,
+        "format": "sfra.memory.event-ledger-head.v2",
+        "previous_event_sha256": "sha256:" + "d" * 64,
+        "root_path": event_ledger_root_path(root_sha),
+        "root_sha256": root_sha,
+        "schema_version": 2,
+        "sequence": event_count,
+    }
+    oversized_head = port.commit_files(
+        {EVENT_LEDGER_HEAD_PATH: canonical_json_bytes(ledger_head)},
+        expected_head=port.head,
+        message="synthetic oversized EventLedger head for taxonomy preflight bound",
+        branch=BRANCH,
+    )
+
+    blocked_reads = {
+        ledger_head["root_path"],
+        event_record_path(event_sha),
+    }
+    observed_blocked_reads = []
+    original_read_file = port.read_file
+
+    def tracked_read_file(commit_sha, path):
+        if path in blocked_reads:
+            observed_blocked_reads.append((commit_sha, path))
+        return original_read_file(commit_sha, path)
+
+    port.read_file = tracked_read_file
+    before_commits = port.commits
+    before_snapshots = len(port.snapshots)
+
+    with pytest.raises(
+        MemoryStoreError,
+        match=(
+            "candidate taxonomy EventLedger replay exceeds the public Auditor "
+            "work-page limit"
+        ),
+    ):
+        _load_v3_writer(
+            store,
+            oversized_head,
+            {},
+            max_event_count=MAX_AUDIT_EVENT_WORK_PAGES_PER_INVOCATION,
+        )
+
+    assert observed_blocked_reads == []
+    assert port.head == oversized_head
+    assert port.commits == before_commits
+    assert len(port.snapshots) == before_snapshots
