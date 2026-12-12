@@ -708,3 +708,83 @@ def test_v3_store_normalizes_writer_adapter_errors(monkeypatch, failure_point):
 
     assert port.head == first.commit_sha
     assert len(port.snapshots) == 2
+
+
+
+def test_v3_writer_retries_after_a_competing_v3_append_wins_fast_forward_race() -> None:
+    class CompetingV3AppendPort(FakeGitDataPort):
+        def __init__(self):
+            super().__init__()
+            self.inject_competing_append = True
+            self.competing_result = None
+            self.commit_attempts = 0
+
+        def commit_files(self, updates, *, expected_head, message, branch=BRANCH):
+            self.commit_attempts += 1
+            if self.inject_competing_append:
+                self.inject_competing_append = False
+                # A second v3 Store commits a real interaction while the
+                # original writer is inside its expected-head commit attempt.
+                self.competing_result = MemoryStore(self).append_record_v3(
+                    **_append_args(
+                        "store-v3-concurrent-winner",
+                        sample_interaction("competing v3 writer committed first"),
+                    )
+                )
+            # The original caller now reaches the ordinary exact-head guard
+            # with its stale expected_head and receives BranchConflict.
+            return super().commit_files(
+                updates,
+                expected_head=expected_head,
+                message=message,
+                branch=branch,
+            )
+
+    port = _candidate_port(CompetingV3AppendPort())
+    original = MemoryStore(port).append_record_v3(
+        **_append_args(
+            "store-v3-original-writer-retries",
+            sample_interaction("original v3 writer retries on the new head"),
+        )
+    )
+
+    assert port.competing_result is not None
+    assert port.competing_result.sequence == 1
+    assert original.sequence == 2
+    assert original.commit_sha == port.head
+    assert original.commit_sha != port.competing_result.commit_sha
+    assert port.commit_attempts == 3  # winner, stale attempt, successful retry
+    assert port.commits == 2
+    assert len(port.snapshots) == 3
+    assert port.force_used is False
+
+    final_snapshot = port.snapshots[original.commit_sha]
+    final_head = json.loads(final_snapshot[EVENT_LEDGER_HEAD_PATH])
+    assert final_head["event_count"] == 2
+    assert final_head["sequence"] == 2
+    assert final_head["previous_event_sha256"] == port.competing_result.event_sha256
+    assert json.loads(
+        final_snapshot[event_record_path(original.event_sha256)]
+    )["previous_event_sha256"] == port.competing_result.event_sha256
+
+    from sfra_memory.event_ledger import audit_event_ledger_stream
+
+    audited = audit_event_ledger_stream(
+        port,
+        original.commit_sha,
+        page_size=1,
+        scan_orphan_event_records=True,
+        scan_catalogue_objects=True,
+    )
+    assert audited.complete is True
+    assert audited.commit_sha == original.commit_sha
+    assert audited.event_count == audited.verified_event_count == 2
+    assert audited.event_record_file_count == 2
+    assert audited.orphan_event_record_count == 0
+    assert audited.catalogue_object_files_verified == 2
+    assert dict(audited.catalogue_object_family_counts or ()) == {
+        "knowledge_records": 0,
+        "interaction_records": 2,
+        "facet_assignments": 0,
+        "computation_artifacts": 0,
+    }
