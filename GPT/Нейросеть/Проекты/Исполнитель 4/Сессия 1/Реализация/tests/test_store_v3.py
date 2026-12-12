@@ -2615,17 +2615,39 @@ def test_v3_store_proposes_taxonomy_atomically_and_audits_without_activation() -
         )
     )
     assert interaction.sequence == 2
-    final_snapshot = port.snapshots[interaction.commit_sha]
+
+    # Proposed assignments may use the exact review-state taxonomy version;
+    # activation is required only before a reviewer can confirm an assignment.
+    proposal_taxonomy_sha = content_digest(taxonomy_bytes)
+    assignment = make_candidate_assignment(
+        created_at="2026-12-12T16:01:00Z",
+    )
+    assignment["taxonomy"].update({
+        "version": 2,
+        "taxonomy_sha256": proposal_taxonomy_sha,
+    })
+    assignment["assignment_id"] = logical_record_id(assignment, "assignment_id")
+    assigned = store.append_record_v3(
+        **_v3_assignment_args(
+            assignment,
+            "store-v3-proposed-assignment-on-review-taxonomy",
+        )
+    )
+    assert assigned.sequence == 3
+
+    final_snapshot = port.snapshots[assigned.commit_sha]
     final_sidecar = json.loads(final_snapshot[FACET_ASSIGNMENT_LINEAGE_HEAD_PATH])
     final_event_head = json.loads(final_snapshot[EVENT_LEDGER_HEAD_PATH])
-    assert final_sidecar["event_count"] == 2
-    assert final_sidecar["assignment_event_count"] == 0
+    final_catalogue = json.loads(final_snapshot["memory/v1/catalogue/current.json"])
+    assert final_sidecar["event_count"] == 3
+    assert final_sidecar["assignment_event_count"] == 1
     assert final_sidecar["event_ledger_root_sha256"] == final_event_head["root_sha256"]
-    assert json.loads(final_snapshot["memory/v1/catalogue/current.json"])["taxonomy"]["status"] == "review"
+    assert final_catalogue["taxonomy"]["status"] == "review"
+    assert final_catalogue["taxonomy"]["version"] == 2
 
     audited = audit_event_ledger_stream(
         port,
-        interaction.commit_sha,
+        assigned.commit_sha,
         page_size=1,
         scan_orphan_event_records=True,
         scan_orphan_taxonomy_snapshots=True,
@@ -2633,16 +2655,17 @@ def test_v3_store_proposes_taxonomy_atomically_and_audits_without_activation() -
         scan_catalogue_objects=True,
     )
     assert audited.complete is True
-    assert audited.event_count == audited.verified_event_count == 2
+    assert audited.event_count == audited.verified_event_count == 3
     assert audited.taxonomy_snapshots_verified == 2
     assert audited.taxonomy_snapshot_file_count == 2
+    assert audited.facet_assignment_events_verified == 1
     assert audited.orphan_taxonomy_snapshot_count == 0
     assert audited.orphan_event_record_count == 0
     assert audited.orphan_facet_assignment_reference_count == 0
     assert dict(audited.catalogue_object_family_counts or ()) == {
         "knowledge_records": 0,
         "interaction_records": 1,
-        "facet_assignments": 0,
+        "facet_assignments": 1,
         "computation_artifacts": 0,
     }
 
