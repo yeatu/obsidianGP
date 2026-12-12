@@ -3651,6 +3651,143 @@ def test_v3_facet_assignment_idempotent_replay_rejects_missing_typed_target_in_v
     assert environment_commit != seed_head
 
 
+
+def test_v3_facet_assignment_accepts_hash_of_prior_immutable_entity_revision() -> None:
+    port = _candidate_port()
+    _seed_v3_assignment_environment(port)
+    _install_candidate_knowledge_schema(port)
+
+    taxonomy_path = "memory/v1/taxonomy/core-v1.json"
+    catalogue_path = "memory/v1/catalogue/current.json"
+    assignment_schema_path = "memory/v1/schemas/facet-assignment.schema.json"
+    seed_head = port.head
+    taxonomy = json.loads(port.read_file(seed_head, taxonomy_path))
+    facet = next(item for item in taxonomy["facets"] if item.get("facet_id") == "artifact.kind")
+    facet["applies_to"] = ["artifact", "entity", "relation"]
+    taxonomy_bytes = canonical_json_bytes(taxonomy)
+    taxonomy_sha = content_digest(taxonomy_bytes)
+
+    catalogue = json.loads(port.read_file(seed_head, catalogue_path))
+    catalogue["taxonomy"]["sha256"] = taxonomy_sha
+    catalogue["taxonomy"]["status"] = "draft"
+    assignment_schema = json.loads(port.read_file(seed_head, assignment_schema_path))
+    assignment_schema["properties"]["target"]["properties"]["target_type"] = {
+        "enum": ["artifact", "entity", "relation"]
+    }
+    environment_commit = port.commit_files(
+        {
+            taxonomy_path: taxonomy_bytes,
+            catalogue_path: canonical_json_bytes(catalogue),
+            assignment_schema_path: canonical_json_bytes(assignment_schema),
+        },
+        expected_head=seed_head,
+        message="synthetic prior-revision assignment content-hash environment",
+        branch=BRANCH,
+    )
+
+    store = MemoryStore(port)
+
+    def append_knowledge(record, event_id):
+        return store.append_record_v3(
+            record,
+            record_kind="knowledge_record",
+            event_id=event_id,
+            actor_type="system",
+            actor_id="synthetic-prior-revision-assignment-test",
+            created_at=record["created_at"],
+            target_type="entity",
+        )
+
+    entity_a = _candidate_entity_record(
+        "sfra",
+        "person",
+        "fixture/person/v3-assignment-prior-revision-a",
+        "Synthetic prior-revision Entity A",
+    )
+    entity_b = _candidate_entity_record(
+        "sfra",
+        "person",
+        "fixture/person/v3-assignment-prior-revision-b",
+        "Synthetic prior-revision Entity B",
+    )
+    original = append_knowledge(
+        entity_a,
+        "v3-assignment-prior-revision-entity-a",
+    )
+    append_knowledge(
+        entity_b,
+        "v3-assignment-prior-revision-entity-b",
+    )
+
+    latest_entity_a = _candidate_entity_record(
+        "sfra",
+        "person",
+        "fixture/person/v3-assignment-prior-revision-a",
+        "Synthetic prior-revision Entity A revised",
+        supersedes=entity_a["record_id"],
+    )
+    latest_entity_a["created_at"] = "2026-12-12T20:20:00Z"
+    latest_entity_a["record_id"] = logical_record_id(latest_entity_a, "record_id")
+    latest = append_knowledge(
+        latest_entity_a,
+        "v3-assignment-prior-revision-entity-a-latest",
+    )
+    original_hash = content_digest(canonical_json_bytes(entity_a))
+    latest_hash = content_digest(canonical_json_bytes(latest_entity_a))
+    assert original_hash == original.object_sha256
+    assert latest_hash == latest.object_sha256
+    assert original_hash != latest_hash
+
+    assignment = _v3_assignment_with_taxonomy(
+        taxonomy_sha,
+        created_at="2026-12-12T20:21:00Z",
+    )
+    assignment["target"].update({
+        "target_type": "entity",
+        "target_id": entity_a["body"]["entity"]["entity_id"],
+        # The immutable earlier revision remains a valid assignment target,
+        # even though the Registry now projects a newer revision by default.
+        "content_hash": original_hash,
+    })
+    assignment["assignment_id"] = logical_record_id(assignment, "assignment_id")
+    appended = store.append_record_v3(
+        **_v3_assignment_args(
+            assignment,
+            "v3-assignment-prior-revision-historical-hash",
+        )
+    )
+
+    assert appended.sequence == 4
+    assert appended.idempotent_replay is False
+    assert appended.commit_sha == port.head
+    assert port.read_file(appended.commit_sha, original.object_path) == canonical_json_bytes(entity_a)
+    assert port.read_file(appended.commit_sha, latest.object_path) == canonical_json_bytes(latest_entity_a)
+    assert port.read_file(appended.commit_sha, appended.object_path) == canonical_json_bytes(assignment)
+
+    from sfra_memory.event_ledger import audit_event_ledger_stream
+
+    audited = audit_event_ledger_stream(
+        port,
+        appended.commit_sha,
+        page_size=1,
+        scan_orphan_event_records=True,
+        scan_orphan_facet_assignment_references=True,
+        scan_catalogue_objects=True,
+    )
+    assert audited.complete is True
+    assert audited.event_count == audited.verified_event_count == 4
+    assert audited.facet_assignment_events_verified == 1
+    assert audited.orphan_facet_assignment_reference_count == 0
+    assert audited.catalogue_object_files_verified == 4
+    assert dict(audited.catalogue_object_family_counts or ()) == {
+        "knowledge_records": 3,
+        "interaction_records": 0,
+        "facet_assignments": 1,
+        "computation_artifacts": 0,
+    }
+    assert environment_commit != seed_head
+
+
 @pytest.mark.parametrize("assignment_target_type", ["entity", "relation"])
 def test_v3_facet_assignment_requires_target_content_hash_from_exact_registry_revision(
     assignment_target_type: str,
