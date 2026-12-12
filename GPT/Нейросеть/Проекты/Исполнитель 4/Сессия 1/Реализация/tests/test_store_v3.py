@@ -1748,7 +1748,7 @@ def test_v3_store_appends_assignment_proposal_review_and_refreshes_lineage_ancho
     }
 
 
-def test_v3_store_bootstraps_empty_lineage_sidecar_for_ordinary_appends() -> None:
+def test_v3_store_bootstraps_empty_lineage_sidecar_once_for_legacy_ordinary_history() -> None:
     port = _candidate_port()
     store = MemoryStore(port)
     history_scans: list[int] = []
@@ -1760,42 +1760,57 @@ def test_v3_store_bootstraps_empty_lineage_sidecar_for_ordinary_appends() -> Non
 
     store._candidate_event_history_has_facet_assignments = track_history_scan
 
+    # Model a legacy V3 commit created before the companion lineage sidecar
+    # was introduced. The first append below must scan that old prefix once.
+    legacy = store.append_record_v3(
+        **_append_args(
+            "store-v3-legacy-no-lineage-sidecar",
+            sample_interaction("legacy ordinary V3 event predating lineage sidecar"),
+        )
+    )
+    legacy_snapshot = port.snapshots[legacy.commit_sha]
+    assert FACET_ASSIGNMENT_LINEAGE_HEAD_PATH in legacy_snapshot
+    legacy_snapshot.pop(FACET_ASSIGNMENT_LINEAGE_HEAD_PATH)
+    history_scans.clear()
+
+    # The next normal V3 append checks the one-record historical prefix, then
+    # atomically creates an empty lineage sidecar at its new EventLedger root.
     first = store.append_record_v3(
         **_append_args(
             "store-v3-empty-lineage-bootstrap-first",
-            sample_interaction("first ordinary V3 event establishes empty lineage"),
+            sample_interaction("first append upgrades legacy lineage state"),
         )
     )
     first_snapshot = port.snapshots[first.commit_sha]
-    assert FACET_ASSIGNMENT_LINEAGE_HEAD_PATH in first_snapshot
     first_sidecar = json.loads(first_snapshot[FACET_ASSIGNMENT_LINEAGE_HEAD_PATH])
     first_event_head = json.loads(first_snapshot[EVENT_LEDGER_HEAD_PATH])
-    assert first_sidecar["event_count"] == 1
+    assert first.sequence == 2
+    assert first_sidecar["event_count"] == 2
     assert first_sidecar["assignment_event_count"] == 0
     assert first_sidecar["event_ledger_root_sha256"] == first_event_head["root_sha256"]
     empty_lineage_root_sha = first_sidecar["lineage_root_sha256"]
-    assert history_scans == []
+    assert history_scans == [1]
 
+    # Once present, every subsequent append refreshes the sidecar anchor
+    # without scanning the EventRecord prefix again.
     second = store.append_record_v3(
         **_append_args(
             "store-v3-empty-lineage-bootstrap-second",
-            sample_interaction("second ordinary V3 event reuses the empty lineage"),
+            sample_interaction("second append reuses the bootstrapped empty lineage"),
         )
     )
     second_snapshot = port.snapshots[second.commit_sha]
     second_sidecar = json.loads(second_snapshot[FACET_ASSIGNMENT_LINEAGE_HEAD_PATH])
     second_event_head = json.loads(second_snapshot[EVENT_LEDGER_HEAD_PATH])
-    assert second.sequence == 2
-    assert second_sidecar["event_count"] == 2
+    assert second.sequence == 3
+    assert second_sidecar["event_count"] == 3
     assert second_sidecar["assignment_event_count"] == 0
     assert second_sidecar["lineage_root_sha256"] == empty_lineage_root_sha
     assert second_sidecar["event_ledger_root_sha256"] == second_event_head["root_sha256"]
     assert second_sidecar["event_ledger_root_sha256"] != first_sidecar["event_ledger_root_sha256"]
-    # The first append bootstrapped an empty sidecar; the second did not replay
-    # the existing EventRecord prefix to prove the sidecar's absence.
-    assert history_scans == []
-    assert port.commits == 2
-    assert len(port.snapshots) == 3
+    assert history_scans == [1]
+    assert port.commits == 3
+    assert len(port.snapshots) == 4
     assert port.force_used is False
 
 
