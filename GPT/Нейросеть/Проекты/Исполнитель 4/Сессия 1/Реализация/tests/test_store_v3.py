@@ -1,3 +1,4 @@
+import hashlib
 import json
 
 import pytest
@@ -22,7 +23,7 @@ from sfra_memory.payload_chunk_manifest import (
 from sfra_memory.payload_chunks import FLAT_SHA256_V1, SHA256_PREFIX_2_V1, payload_chunk_path
 from sfra_memory.payload_chunk_location_objects import payload_chunk_location_object_path
 from sfra_memory.store import MemoryStore, MemoryStoreError
-from sfra_memory.github_gitdata import BranchConflict, GitHubGitDataPort
+from sfra_memory.github_gitdata import MAX_BLOB_BYTES, BranchConflict, GitHubGitDataPort
 from sfra_memory.catalogue_index import CatalogueIndexError, CatalogueIndexPair
 from sfra_memory.event_ledger_v3_writer_index import EventLedgerV3IndexWriter, EventLedgerV3WriterError
 from sfra_memory.event_ledger_v3_store import _load_v3_writer
@@ -40,14 +41,54 @@ from test_store import (
 
 def _candidate_port(port=None):
     candidate = make_v2_fake_port(port)
+
+    def git_blob_sha(raw: bytes) -> str:
+        header = b"blob " + str(len(raw)).encode("ascii") + bytes((0,))
+        return hashlib.sha1(header + raw).hexdigest()
+
+    def iter_file_entries(commit_sha, prefix, *, tree_get_budget=None):
+        # The candidate V3 Auditor requires immutable file-entry enumeration.
+        # This fake represents each entry at the requested exact snapshot.
+        for path in candidate.iter_paths(commit_sha, prefix):
+            raw = candidate.read_file(commit_sha, path)
+            if raw is None:
+                raise KeyError(path)
+            yield SimpleNamespace(
+                commit_sha=commit_sha,
+                path=path,
+                blob_sha=git_blob_sha(raw),
+                size=len(raw),
+            )
+
+    def read_blob_entry(entry):
+        # Model the real GitHub adapter's exact commit/path/blob identity and
+        # declared-size checks before returning the in-memory blob bytes.
+        commit_sha = getattr(entry, "commit_sha", None)
+        path = getattr(entry, "path", None)
+        raw = candidate.read_file(commit_sha, path)
+        if (
+            raw is None
+            or len(raw) != getattr(entry, "size", None)
+            or git_blob_sha(raw) != getattr(entry, "blob_sha", None)
+        ):
+            raise ValueError("synthetic immutable blob entry does not match its exact snapshot")
+        return raw
+
+    candidate.iter_file_entries = iter_file_entries
+    candidate.read_blob_entry = read_blob_entry
+
     # Explicit opt-in on an in-memory fake only. The real GitHub port has no
     # such capability for the authoritative sfra-memory branch.
     candidate.candidate_v3_write_enabled = True
     return candidate
 
 
-def _chunked_interaction(*, decision=False, path_scheme=SHA256_PREFIX_2_V1):
-    record = sample_interaction()
+def _chunked_interaction(*, decision=False, path_scheme=SHA256_PREFIX_2_V1, content=None):
+    record = (
+        sample_interaction()
+        if content is None
+        else sample_interaction(content=content)
+    )
     if decision:
         record["entries"][0]["entry_type"] = "decision"
     entries_bytes = canonical_json_bytes(record["entries"])
@@ -688,6 +729,8 @@ def test_v3_store_rejects_non_identical_retry_bytes_for_an_indexed_chunk():
     "failure_point",
     ["location_descriptor_sha256", "event_digest_for_id", "tail_event_sha256", "root_descriptor", "pending_updates"],
 )
+
+
 def test_v3_store_normalizes_writer_adapter_errors(monkeypatch, failure_point):
     port = _candidate_port()
     store = MemoryStore(port)
@@ -708,3 +751,234 @@ def test_v3_store_normalizes_writer_adapter_errors(monkeypatch, failure_point):
 
     assert port.head == first.commit_sha
     assert len(port.snapshots) == 2
+
+
+def test_v3_artifact_store_reader_and_public_auditor_share_exact_commit() -> None:
+    from sfra_memory.event_ledger import audit_event_ledger_stream
+    from sfra_memory.reader import MemoryReader
+
+    port = _candidate_port()
+
+    # Three immutable chunks exercise both the descriptor map and the physical
+    # artifact namespace. The source SHA is a non-resolving synthetic identity;
+    # the scope string is metadata required by the candidate Auditor, not a
+    # request to read any source files.
+    payload_bytes = bytes(index % 251 for index in range(1_000_000))
+    chunk_size = 480 * 1024
+    chunks = tuple(
+        payload_bytes[offset : offset + chunk_size]
+        for offset in range(0, len(payload_bytes), chunk_size)
+    )
+    parts = []
+    additional = {}
+    for chunk in chunks:
+        digest = content_digest(chunk)
+        path = payload_chunk_path("artifacts", digest, SHA256_PREFIX_2_V1)
+        parts.append(
+            PayloadChunkManifestPart(
+                path=path,
+                sha256=digest,
+                byte_size=len(chunk),
+                path_scheme=SHA256_PREFIX_2_V1,
+            )
+        )
+        additional[path] = chunk
+    manifest = build_payload_chunk_manifest_v2(
+        namespace="artifacts",
+        media_type="application/octet-stream",
+        sha256=content_digest(payload_bytes),
+        byte_size=len(payload_bytes),
+        parts=parts,
+    )
+    created_at = "2026-12-12T12:00:00Z"
+    record = {
+        "format": "sfra.computation-artifact.v1",
+        "schema_version": 1,
+        "artifact_kind": "other",
+        "created_at": created_at,
+        "source_binding": {
+            "repository": "yeatu/obsidianGP",
+            "branch": "main",
+            "commit_sha": "a" * 40,
+            "scope": "ГП/",
+        },
+        "producer": {
+            "component": "store-v3-round-trip-test",
+            "version": "1.0",
+            "schema_version": 1,
+        },
+        "payload": manifest,
+    }
+
+    store = MemoryStore(port)
+    appended = store.append_record_v3(
+        record,
+        record_kind="computation_artifact",
+        event_id="store-v3-artifact-reader-auditor-round-trip",
+        actor_type="system",
+        actor_id="synthetic-test",
+        created_at=created_at,
+        target_type="artifact",
+        additional_objects=additional,
+    )
+
+    snapshot = port.snapshots[appended.commit_sha]
+    persisted = json.loads(snapshot[appended.object_path])
+    persisted_parts = persisted["payload"]["parts"]
+    assert len(persisted_parts) == 3
+    assert [part["path"] for part in persisted_parts] == [
+        part.path for part in parts
+    ]
+    assert all(part["path"] in snapshot for part in persisted_parts)
+    assert all(
+        snapshot[part["path"]] == chunk
+        for part, chunk in zip(persisted_parts, chunks, strict=True)
+    )
+
+    # Append an InteractionRecord through the same V3 Store after the artifact.
+    # Both families now share one exact EventLedger root and payload-location map.
+    interaction_record, interaction_chunks = _chunked_interaction()
+    interaction_parts = interaction_record["transcript_payload"]["parts"]
+    appended_interaction = store.append_record_v3(
+        **_append_args(
+            "store-v3-mixed-family-reader-auditor-interaction",
+            interaction_record,
+            interaction_chunks,
+        )
+    )
+    assert appended_interaction.sequence == 2
+    assert appended_interaction.commit_sha != appended.commit_sha
+
+    # Candidate-v2 catalogue references are read through the bounded page
+    # API. Payload bytes remain a separately verified exact-object read.
+    reader = MemoryReader(port)
+    artifact_page = reader.read_catalogue_page(
+        "computation_artifacts",
+        limit=10,
+        commit_sha=appended_interaction.commit_sha,
+    )
+    assert artifact_page["memory_commit_sha"] == appended_interaction.commit_sha
+    assert artifact_page["catalogue_format"] == "sfra.memory.catalogue.v2"
+    assert artifact_page["family"] == "computation_artifacts"
+    assert artifact_page["next_cursor"] is None
+    assert len(artifact_page["items"]) == 1
+    queried_artifact_sha = artifact_page["items"][0]
+    assert queried_artifact_sha == appended.object_sha256
+    restored = reader.load_artifact_payload(
+        queried_artifact_sha,
+        commit_sha=appended_interaction.commit_sha,
+    )
+    assert restored == payload_bytes
+    assert content_digest(restored) == persisted["payload"]["sha256"]
+    restored_entries = reader.load_interaction_transcript(
+        appended_interaction.object_sha256,
+        commit_sha=appended_interaction.commit_sha,
+    )
+    expected_entries = json.loads(
+        b"".join(interaction_chunks[part["path"]] for part in interaction_parts).decode("utf-8")
+    )
+    assert restored_entries == expected_entries
+
+    # Public Auditor independently reconciles both EventRecords, both payload
+    # namespaces, all immutable location descriptors, and catalogue membership.
+    audited = audit_event_ledger_stream(
+        port,
+        appended_interaction.commit_sha,
+        page_size=1,
+        scan_orphan_event_records=True,
+        scan_orphan_payload_chunks=True,
+        scan_catalogue_objects=True,
+    )
+    assert audited.complete is True
+    assert audited.commit_sha == appended_interaction.commit_sha
+    total_payload_chunks = len(parts) + len(interaction_parts)
+    assert audited.event_count == audited.verified_event_count == 2
+    assert audited.event_record_file_count == 2
+    assert audited.orphan_event_record_count == 0
+    assert audited.payload_chunks_verified == total_payload_chunks
+    assert audited.payload_chunk_file_count == total_payload_chunks
+    assert audited.orphan_payload_chunk_file_count == 0
+    assert audited.audit_report is not None
+    payload_counters = audited.audit_report["phase_counters"]["orphan_payload_chunks"]
+    assert payload_counters["location_reference_count"] == total_payload_chunks
+    assert payload_counters["location_descriptor_file_count"] == total_payload_chunks
+    assert payload_counters["payload_chunk_file_count"] == total_payload_chunks
+    assert audited.catalogue_object_files_verified == 2
+    assert dict(audited.catalogue_object_family_counts or ()) == {
+        "knowledge_records": 0,
+        "interaction_records": 1,
+        "facet_assignments": 0,
+        "computation_artifacts": 1,
+    }
+
+
+
+def test_v3_interaction_store_reader_auditor_share_exact_commit() -> None:
+    from sfra_memory.event_ledger import audit_event_ledger_stream
+    from sfra_memory.reader import MemoryReader
+
+    port = _candidate_port()
+    record, chunks = _chunked_interaction(
+        content="synthetic v3 transcript " + ("x" * 1_000_000),
+    )
+    manifest_parts = record["transcript_payload"]["parts"]
+    assert len(manifest_parts) == 2
+    assert all(len(chunk) <= MAX_BLOB_BYTES for chunk in chunks.values())
+    assert sum(len(chunk) for chunk in chunks.values()) > 1_000_000
+    expected_entries = json.loads(
+        b"".join(chunks[part["path"]] for part in manifest_parts).decode("utf-8")
+    )
+
+    appended = MemoryStore(port).append_record_v3(
+        **_append_args(
+            "store-v3-interaction-reader-auditor-round-trip",
+            record,
+            chunks,
+        )
+    )
+
+    snapshot = port.snapshots[appended.commit_sha]
+    persisted = json.loads(snapshot[appended.object_path])
+    persisted_manifest = persisted["transcript_payload"]
+    assert persisted["entries"] == []
+    assert len(persisted_manifest["parts"]) == len(manifest_parts)
+    assert all(part["path"] in snapshot for part in persisted_manifest["parts"])
+    assert all(
+        snapshot[part["path"]] == chunks[part["path"]]
+        for part in persisted_manifest["parts"]
+    )
+
+    restored = MemoryReader(port).load_interaction_transcript(
+        appended.object_sha256,
+        commit_sha=appended.commit_sha,
+    )
+    assert restored == expected_entries
+
+    audited = audit_event_ledger_stream(
+        port,
+        appended.commit_sha,
+        page_size=1,
+        scan_orphan_event_records=True,
+        scan_orphan_payload_chunks=True,
+        scan_catalogue_objects=True,
+    )
+    assert audited.complete is True
+    assert audited.commit_sha == appended.commit_sha
+    assert audited.event_count == audited.verified_event_count == 1
+    assert audited.event_record_file_count == 1
+    assert audited.orphan_event_record_count == 0
+    assert audited.payload_chunks_verified == len(manifest_parts)
+    assert audited.payload_chunk_file_count == len(manifest_parts)
+    assert audited.orphan_payload_chunk_file_count == 0
+    assert audited.audit_report is not None
+    payload_counters = audited.audit_report["phase_counters"]["orphan_payload_chunks"]
+    assert payload_counters["location_reference_count"] == len(manifest_parts)
+    assert payload_counters["location_descriptor_file_count"] == len(manifest_parts)
+    assert payload_counters["payload_chunk_file_count"] == len(manifest_parts)
+    assert audited.catalogue_object_files_verified == 1
+    assert dict(audited.catalogue_object_family_counts or ()) == {
+        "knowledge_records": 0,
+        "interaction_records": 1,
+        "facet_assignments": 0,
+        "computation_artifacts": 0,
+    }
