@@ -3037,6 +3037,87 @@ def test_v3_taxonomy_snapshot_preflight_rejects_same_count_event_reference_subst
     assert len(observed_paths) == 2
 
 
+
+def test_v3_taxonomy_event_replay_respects_public_auditor_work_page_bound(monkeypatch) -> None:
+    from sfra_memory import event_ledger_v3_store
+    from sfra_memory.event_ledger_v3_store import (
+        _preflight_taxonomy_snapshot_event_references,
+    )
+
+    port = _candidate_port()
+    initial_taxonomy_sha = _seed_v3_assignment_environment(port)
+    store = MemoryStore(port)
+    proposal_time = "2026-12-12T17:20:00Z"
+    proposal = json.loads(port.read_file(port.head, "memory/v1/taxonomy/core-v1.json"))
+    proposal.update({
+        "version": 2,
+        "status": "review",
+        "created_at": proposal_time,
+        "parent_taxonomy": {
+            "taxonomy_id": "sfra.core",
+            "version": 1,
+            "sha256": initial_taxonomy_sha,
+        },
+        "description": "Synthetic taxonomy proposal for work-page boundary coverage.",
+        "review": None,
+    })
+    proposed = store.propose_taxonomy_v3(
+        proposal,
+        event_id="store-v3-taxonomy-work-page-boundary",
+        actor_type="user",
+        actor_id="synthetic-reviewer",
+        created_at=proposal_time,
+    )
+    catalogue = json.loads(
+        port.read_file(proposed.commit_sha, "memory/v1/catalogue/current.json")
+    )
+    writer = _load_v3_writer(store, proposed.commit_sha, catalogue)
+
+    # One EventRecord is one work unit for this non-resumable Store preflight.
+    monkeypatch.setattr(
+        event_ledger_v3_store,
+        "MAX_AUDIT_EVENT_WORK_PAGES_PER_INVOCATION",
+        1,
+    )
+    referenced_paths, replayed_taxonomy, replayed_path, replayed_digest = (
+        _preflight_taxonomy_snapshot_event_references(
+            store,
+            proposed.commit_sha,
+            writer,
+        )
+    )
+    assert len(referenced_paths) == 2
+    assert replayed_taxonomy["version"] == 2
+    assert replayed_path == proposed.object_path
+    assert replayed_digest == proposed.object_sha256
+
+    # A two-event writer exceeds the patched one-EventRecord budget. The
+    # guard must reject before any exact-commit file/EventRecord read begins.
+    original_read_file = port.read_file
+    read_paths = []
+
+    def tracked_read_file(commit_sha, path):
+        read_paths.append((commit_sha, path))
+        return original_read_file(commit_sha, path)
+
+    port.read_file = tracked_read_file
+    over_budget_writer = SimpleNamespace(
+        commit_sha=proposed.commit_sha,
+        event_count=2,
+    )
+    with pytest.raises(
+        MemoryStoreError,
+        match="exceeds the public Auditor work-page limit of 1 EventRecords",
+    ):
+        _preflight_taxonomy_snapshot_event_references(
+            store,
+            proposed.commit_sha,
+            over_budget_writer,
+        )
+    assert read_paths == []
+
+
+
 def test_v3_taxonomy_proposal_rejects_catalogue_pointer_not_matching_event_replay() -> None:
     port = _candidate_port()
     _seed_v3_assignment_environment(port)
