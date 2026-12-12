@@ -68,6 +68,9 @@ from .payload_chunks import SHA256_PREFIX_2_V1
 _SHA256_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
 _EVENT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 _MAX_ARTIFACT_BYTES = 20 * 1024 * 1024
+_TAXONOMY_SNAPSHOT_INVENTORY_RE = re.compile(
+    r"^memory/v1/taxonomy/([a-z0-9][a-z0-9._-]{0,127})-v([1-9][0-9]*)-(review|active)-([0-9a-f]{64})\.json$"
+)
 _FAMILY_NAMES = {
     "knowledge_records",
     "interaction_records",
@@ -1118,17 +1121,51 @@ def append_record_v3(
 
 
 
-def _preflight_taxonomy_snapshot_capacity(store: Any, commit_sha: str) -> int:
-    """Count the exact taxonomy inventory with the Auditor's initial-snapshot bound.
+def _preflight_taxonomy_snapshot_capacity(
+    store: Any,
+    commit_sha: str,
+    current_taxonomy: Mapping[str, Any],
+) -> int:
+    """Reconcile the exact taxonomy path inventory with the Auditor timeline.
 
     The canonical core-v1 snapshot is part of the 1,000-item history limit.
-    Stop as soon as a new proposal could no longer be replayed by the public
-    Auditor. Candidate V3 writes are synthetic-only and require the same
-    lazy exact-commit path iterator used by terminal inventory audits.
+    Every later version must have exactly one review snapshot and one active
+    snapshot. Checking only the path count is insufficient: a missing history
+    entry plus an unrelated or wrong-version path can preserve the same count
+    while making the public Auditor reject the committed proposal.
     """
     from .store import MemoryStoreError
 
     prefix = f"{MEMORY_ROOT}taxonomy/"
+    try:
+        current_snapshot_count = _current_taxonomy_snapshot_count_for_auditor(
+            current_taxonomy
+        )
+    except ValueError as exc:
+        raise MemoryStoreError(
+            f"candidate taxonomy history cannot be reconciled by the public Auditor: {exc}"
+        ) from None
+    if current_snapshot_count >= MAX_TAXONOMY_SNAPSHOTS:
+        raise MemoryStoreError(
+            "candidate taxonomy history has reached the 1,000 snapshot Auditor limit"
+        )
+
+    taxonomy_id = current_taxonomy.get("taxonomy_id")
+    current_version = current_taxonomy.get("version")
+    if (
+        not isinstance(taxonomy_id, str)
+        or type(current_version) is not int
+        or current_version < 1
+    ):
+        raise MemoryStoreError(
+            "candidate current taxonomy identity is invalid for physical inventory reconciliation"
+        )
+
+    expected_version_status = {
+        (version, status)
+        for version in range(2, current_version + 1)
+        for status in ("review", "active")
+    }
     path_iterator = getattr(store.port, "iter_paths", None)
     if not callable(path_iterator):
         raise MemoryStoreError(
@@ -1143,6 +1180,7 @@ def _preflight_taxonomy_snapshot_capacity(store: Any, commit_sha: str) -> int:
 
     snapshot_count = 0
     initial_snapshot_seen = False
+    observed_version_status: set[tuple[int, str]] = set()
     while True:
         try:
             path = next(paths)
@@ -1159,6 +1197,24 @@ def _preflight_taxonomy_snapshot_capacity(store: Any, commit_sha: str) -> int:
         snapshot_count += 1
         if path == TAXONOMY_INITIAL_PATH:
             initial_snapshot_seen = True
+        else:
+            match = _TAXONOMY_SNAPSHOT_INVENTORY_RE.fullmatch(path)
+            if match is None or match.group(1) != taxonomy_id:
+                raise MemoryStoreError(
+                    "candidate taxonomy snapshot inventory does not match the exact Auditor timeline"
+                )
+            version = int(match.group(2))
+            status = match.group(3)
+            key = (version, status)
+            if (
+                version < 2
+                or version > current_version
+                or key in observed_version_status
+            ):
+                raise MemoryStoreError(
+                    "candidate taxonomy snapshot inventory does not match the exact Auditor timeline"
+                )
+            observed_version_status.add(key)
         if snapshot_count >= MAX_TAXONOMY_SNAPSHOTS:
             raise MemoryStoreError(
                 "candidate taxonomy history has reached the 1,000 snapshot Auditor limit"
@@ -1167,6 +1223,13 @@ def _preflight_taxonomy_snapshot_capacity(store: Any, commit_sha: str) -> int:
     if not initial_snapshot_seen:
         raise MemoryStoreError(
             "candidate taxonomy history is missing its canonical initial core-v1 snapshot"
+        )
+    if (
+        snapshot_count != current_snapshot_count
+        or observed_version_status != expected_version_status
+    ):
+        raise MemoryStoreError(
+            "candidate taxonomy snapshot inventory does not match the exact Auditor timeline"
         )
     return snapshot_count
 
@@ -1436,6 +1499,7 @@ def propose_taxonomy_v3(
             observed_snapshot_count = _preflight_taxonomy_snapshot_capacity(
                 store,
                 head,
+                current_taxonomy,
             )
             if observed_snapshot_count != expected_snapshot_count:
                 raise MemoryStoreError(
