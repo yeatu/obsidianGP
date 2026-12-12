@@ -1581,9 +1581,14 @@ def _preflight_taxonomy_snapshot_capacity(
             raise MemoryStoreError(
                 f"candidate taxonomy history cannot be reconciled by the public Auditor: {exc}"
             ) from None
-        # The proposal itself adds one more review snapshot. Reject at the
-        # existing-history boundary before enumerating the physical prefix.
-        if expected_count >= MAX_TAXONOMY_SNAPSHOTS:
+        taxonomy_status = current_taxonomy.get("status")
+        # A new proposal from a writable draft/active parent adds another
+        # review snapshot. Idempotent replay instead checks the terminal review
+        # state, where 1,000 existing snapshots are still a valid exact history.
+        if expected_count > MAX_TAXONOMY_SNAPSHOTS or (
+            taxonomy_status != "review"
+            and expected_count >= MAX_TAXONOMY_SNAPSHOTS
+        ):
             raise MemoryStoreError(
                 "candidate taxonomy history has reached the 1,000 snapshot Auditor limit"
             )
@@ -1593,9 +1598,20 @@ def _preflight_taxonomy_snapshot_capacity(
                 "candidate taxonomy snapshot inventory does not match the exact Auditor timeline"
             )
         expected_identities = {("sfra.core", 1, "draft")}
-        for version in range(2, current_taxonomy["version"] + 1):
+        for version in range(2, current_taxonomy["version"]):
             expected_identities.add((taxonomy_id, version, "review"))
             expected_identities.add((taxonomy_id, version, "active"))
+        if current_taxonomy["status"] == "review":
+            expected_identities.add(
+                (taxonomy_id, current_taxonomy["version"], "review")
+            )
+        elif current_taxonomy["status"] == "active":
+            expected_identities.add(
+                (taxonomy_id, current_taxonomy["version"], "review")
+            )
+            expected_identities.add(
+                (taxonomy_id, current_taxonomy["version"], "active")
+            )
         if len(expected_identities) != expected_count:
             raise MemoryStoreError(
                 "candidate taxonomy snapshot inventory does not match the exact Auditor timeline"
@@ -1653,9 +1669,9 @@ def _preflight_taxonomy_snapshot_capacity(
             )
         observed_identities.add(identity)
 
-        if snapshot_count >= MAX_TAXONOMY_SNAPSHOTS:
+        if snapshot_count > MAX_TAXONOMY_SNAPSHOTS:
             raise MemoryStoreError(
-                "candidate taxonomy history has reached the 1,000 snapshot Auditor limit"
+                "candidate taxonomy history exceeds the 1,000 snapshot Auditor limit"
             )
 
     if not initial_snapshot_seen:
@@ -1677,12 +1693,13 @@ def _preflight_taxonomy_snapshot_capacity(
 def _current_taxonomy_snapshot_count_for_auditor(
     current_taxonomy: Mapping[str, Any],
 ) -> int:
-    """Derive the number of snapshots in the only writable Auditor timelines.
+    """Count the canonical read-only Auditor timelines ending at this snapshot.
 
-    The canonical v1 draft contributes one initial snapshot. Each later
-    version contributes one review proposal and one activation snapshot, so
-    active version N has 2N-1 snapshots. Review/retired states are not writable
-    parents for a new proposal.
+    Core v1 contributes one draft snapshot. Every completed version from v2
+    through vN-1 contributes review and active snapshots. The current version
+    contributes review only when the exact catalogue pointer is still in
+    review, or both review and active when it is active. Proposal writes still
+    separately require a draft-v1 or active-vN parent.
     """
     version = current_taxonomy.get("version")
     status = current_taxonomy.get("status")
@@ -1690,6 +1707,8 @@ def _current_taxonomy_snapshot_count_for_auditor(
         raise ValueError("current taxonomy version is invalid")
     if status == "draft" and version == 1:
         return 1
+    if status == "review" and version >= 2:
+        return (2 * version) - 2
     if status == "active" and version >= 2:
         return (2 * version) - 1
     raise ValueError(
@@ -1930,6 +1949,7 @@ def propose_taxonomy_v3(
                     store,
                     head,
                     expected_paths=referenced_snapshot_paths,
+                    current_taxonomy=replayed_taxonomy,
                 )
                 return AppendResult(
                     branch=MEMORY_BRANCH,
