@@ -330,3 +330,25 @@ def test_unverified_successor_cannot_consume_a_confirmed_predecessor():
         states=("superseded",),
     )
     assert unverified_terminal == []
+
+
+
+
+def test_facet_filter_does_not_trust_unverified_supersedes_edges() -> None:
+    confirmed = assignment(state="confirmed")
+    confirmed["assignment_id"] = "sha256:" + "a" * 64
+    forged_successor = assignment(state="superseded")
+    forged_successor["assignment_id"] = "sha256:" + "b" * 64
+    forged_successor["supersedes"] = confirmed["assignment_id"]
+
+    candidates = [{
+        "id": "candidate",
+        "facet_assignments": [confirmed, forged_successor],
+    }]
+    selected = filter_candidates_by_facets(
+        candidates,
+        [{"facet_id": "subject", "value": "person"}],
+        states=("confirmed",),
+    )
+    # Raw successor-shaped input is not proof of an owner-reviewed transition.
+    assert [item["id"] for item in selected] == ["candidate"]
