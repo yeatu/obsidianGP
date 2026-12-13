@@ -11,6 +11,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 from dataclasses import dataclass
 import codecs
+import hashlib
 import json
 import re
 from importlib.resources import files as resource_files
@@ -808,6 +809,7 @@ def append_record_v3(
         IdempotencyConflict,
         MemorySchemaError,
         MemoryStoreError,
+        _iter_canonical_json_bytes,
     )
 
     if (
@@ -852,17 +854,41 @@ def append_record_v3(
     id_field, schema_name, catalogue_key, default_event_type, _target, _namespace = _KIND_METADATA[record_kind]
     supplied = dict(record)
     try:
-        computed_id = logical_record_id(supplied, id_field)
+        # Compute the logical ID incrementally under the same 512 KiB object
+        # ceiling used by the final immutable Blob. Do not call
+        # logical_record_id(), which materializes an unbounded JSON byte string.
+        unsigned_record = {
+            key: value for key, value in supplied.items() if key != id_field
+        }
+        identity_digest = hashlib.sha256()
+        for fragment in _iter_canonical_json_bytes(
+            unsigned_record,
+            maximum_bytes=MAX_BLOB_BYTES,
+            maximum_bytes_error="record exceeds the single-object size limit",
+        ):
+            identity_digest.update(fragment)
+        computed_id = "sha256:" + identity_digest.hexdigest()
+
         existing_id = supplied.get(id_field)
         if existing_id is not None and existing_id != computed_id:
             raise IdempotencyConflict("supplied logical ID does not match the record content")
         supplied[id_field] = computed_id
-        object_bytes = canonical_json_bytes(supplied)
+
+        # The object itself is at most MAX_BLOB_BYTES. Joining its fragments
+        # therefore has a hard upper bound and preserves the exact canonical
+        # byte representation used by Readers and Auditors.
+        object_bytes = b"".join(
+            _iter_canonical_json_bytes(
+                supplied,
+                maximum_bytes=MAX_BLOB_BYTES,
+                maximum_bytes_error="record exceeds the single-object size limit",
+            )
+        )
     except CanonicalizationError:
         raise MemoryStoreError(
             "record cannot be canonically serialized within the configured bounds"
         ) from None
-    if not object_bytes or len(object_bytes) > MAX_BLOB_BYTES:
+    if not object_bytes:
         raise MemoryStoreError("record exceeds the single-object size limit")
     object_sha = content_digest(object_bytes)
     object_path = f"{MEMORY_ROOT}objects/sha256/{object_sha.split(':', 1)[1]}.json"
