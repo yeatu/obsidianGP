@@ -645,7 +645,7 @@ def run_w1_offline_cases(specs, snapshot, runtime, second_runtime, worker_commit
 
 def scan_node_id_collisions(vault_root, markdown_files=None):
     from collections import Counter
-    from sfra_indexer import parse_markdown, read_markdown_file, source_address_node_ids
+    from sfra_indexer import parse_markdown, read_vault_markdown_file, source_address_node_ids
     from sfra_indexer.identity import deterministic_node_id
 
     namespace = "github:yeatu/obsidianGP@main:ГП"
@@ -658,7 +658,7 @@ def scan_node_id_collisions(vault_root, markdown_files=None):
     for source_file in markdown_files:
         relative_path = source_file.relative_to(vault_root).as_posix()
         parsed = parse_markdown(
-            read_markdown_file(source_file, max_bytes=_MAX_MARKDOWN_DOCUMENT_BYTES),
+            read_vault_markdown_file(vault_root, relative_path),
             relative_path,
         )
         nodes = list(parsed.iter_nodes())
