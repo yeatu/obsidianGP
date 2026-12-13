@@ -12,6 +12,7 @@ class CanonicalizationError(ValueError):
     """A value cannot be represented as canonical SFRA JSON."""
 
 
+_MAX_CANONICAL_JSON_NESTING_DEPTH = 4096
 _UNICODE_KEY_PATH_SEGMENT = object()
 
 _MAX_UNICODE_DIAGNOSTIC_PATH_CHARS = 2048
@@ -98,17 +99,17 @@ def _check_unicode(value: Any, path: str = "$") -> None:
     # A linked (parent, segment) path keeps one small node per active traversal
     # level. Storing the full rendered path on every pending frame made a deep
     # but otherwise valid object consume O(depth²) temporary string memory.
-    pending: list[tuple[str, Any, Any]] = [("value", value, (None, path))]
+    pending: list[tuple[str, Any, Any, int]] = [("value", value, (None, path), 0)]
     visited_containers: set[int] = set()
     while pending:
-        kind, current, current_path = pending.pop()
+        kind, current, current_path, depth = pending.pop()
         if kind == "mapping":
             iterator = current
             try:
                 key, item = next(iterator)
             except StopIteration:
                 continue
-            pending.append(("mapping", iterator, current_path))
+            pending.append(("mapping", iterator, current_path, depth))
             if type(key) is not str:
                 location = _format_unicode_path(current_path)
                 raise CanonicalizationError(
@@ -118,8 +119,9 @@ def _check_unicode(value: Any, path: str = "$") -> None:
                 "value",
                 item,
                 (current_path, (_UNICODE_KEY_PATH_SEGMENT, key)),
+                depth + 1,
             ))
-            pending.append(("value", key, (current_path, ".<key>")))
+            pending.append(("value", key, (current_path, ".<key>"), depth + 1))
             continue
         if kind == "sequence":
             iterator = current
@@ -127,8 +129,8 @@ def _check_unicode(value: Any, path: str = "$") -> None:
                 index, item = next(iterator)
             except StopIteration:
                 continue
-            pending.append(("sequence", iterator, current_path))
-            pending.append(("value", item, (current_path, f"[{index}]")))
+            pending.append(("sequence", iterator, current_path, depth))
+            pending.append(("value", item, (current_path, f"[{index}]"), depth + 1))
             continue
 
         if isinstance(current, str):
@@ -151,15 +153,27 @@ def _check_unicode(value: Any, path: str = "$") -> None:
                 raise CanonicalizationError(
                     f"{location} must use a built-in JSON object"
                 )
+            if depth >= _MAX_CANONICAL_JSON_NESTING_DEPTH:
+                location = _format_unicode_path(current_path)
+                raise CanonicalizationError(
+                    f"{location} exceeds maximum JSON nesting depth "
+                    f"({_MAX_CANONICAL_JSON_NESTING_DEPTH})"
+                )
             identity = id(current)
             if identity not in visited_containers:
                 visited_containers.add(identity)
-                pending.append(("mapping", iter(dict.items(current)), current_path))
+                pending.append(("mapping", iter(dict.items(current)), current_path, depth))
         elif isinstance(current, list):
             if type(current) is not list:
                 location = _format_unicode_path(current_path)
                 raise CanonicalizationError(
                     f"{location} must use a built-in JSON array"
+                )
+            if depth >= _MAX_CANONICAL_JSON_NESTING_DEPTH:
+                location = _format_unicode_path(current_path)
+                raise CanonicalizationError(
+                    f"{location} exceeds maximum JSON nesting depth "
+                    f"({_MAX_CANONICAL_JSON_NESTING_DEPTH})"
                 )
             identity = id(current)
             if identity not in visited_containers:
@@ -168,12 +182,19 @@ def _check_unicode(value: Any, path: str = "$") -> None:
                     "sequence",
                     iter(enumerate(list.__iter__(current))),
                     current_path,
+                    depth,
                 ))
         elif isinstance(current, tuple):
             if type(current) is not tuple:
                 location = _format_unicode_path(current_path)
                 raise CanonicalizationError(
                     f"{location} must use a built-in JSON sequence"
+                )
+            if depth >= _MAX_CANONICAL_JSON_NESTING_DEPTH:
+                location = _format_unicode_path(current_path)
+                raise CanonicalizationError(
+                    f"{location} exceeds maximum JSON nesting depth "
+                    f"({_MAX_CANONICAL_JSON_NESTING_DEPTH})"
                 )
             identity = id(current)
             if identity not in visited_containers:
@@ -182,6 +203,7 @@ def _check_unicode(value: Any, path: str = "$") -> None:
                     "sequence",
                     iter(enumerate(tuple.__iter__(current))),
                     current_path,
+                    depth,
                 ))
 
 

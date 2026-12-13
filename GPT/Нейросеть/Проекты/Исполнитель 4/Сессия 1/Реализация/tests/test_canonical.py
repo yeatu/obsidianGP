@@ -285,3 +285,22 @@ def test_canonical_json_error_path_is_bounded_for_deep_shared_large_keys() -> No
     # The input graph is caller-owned and created before tracing. Rendering an
     # error must not copy a 100 KB key at each of the 300 nested levels.
     assert peak < 6 * 1024 * 1024
+
+def test_canonical_json_preflight_rejects_excessive_container_nesting() -> None:
+    from sfra_memory.canonical import (
+        _MAX_CANONICAL_JSON_NESTING_DEPTH,
+        _check_unicode,
+    )
+
+    value: list[object] = []
+    cursor = value
+    for _ in range(_MAX_CANONICAL_JSON_NESTING_DEPTH):
+        child: list[object] = []
+        cursor.append(child)
+        cursor = child
+
+    with pytest.raises(
+        CanonicalizationError,
+        match="maximum JSON nesting depth",
+    ):
+        _check_unicode(value)
