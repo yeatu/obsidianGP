@@ -958,7 +958,6 @@ def test_computation_artifact_payload_apis_reject_bytes_subclasses_before_size_c
 
     oversized = LyingBytes(b"oversized")
     common = {
-        "request_id": "reject-bytes-subclass",
         "artifact_kind": "other",
         "source_binding": _binding(),
         "producer": {"component": "fixture", "version": "1"},
@@ -967,14 +966,15 @@ def test_computation_artifact_payload_apis_reject_bytes_subclasses_before_size_c
 
     with pytest.raises(CaptureError, match="payload_bytes must be non-empty bytes"):
         build_computation_artifact_request(
+            request_id="reject-bytes-subclass",
             **common,
             payload_bytes=oversized,
         )
 
     valid_payload = b"safe"
     request = build_computation_artifact_request(
-        **common,
         request_id="preview-reject-bytes-subclass",
+        **common,
         payload_bytes=valid_payload,
     )
     with pytest.raises(CaptureError, match="payload_bytes must be non-empty bytes"):
