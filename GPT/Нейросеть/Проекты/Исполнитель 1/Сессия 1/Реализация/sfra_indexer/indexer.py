@@ -188,6 +188,29 @@ def _read_source_markdown(
             os.close(descriptor)
 
 
+def read_vault_markdown_file(
+    vault_path: str | Path,
+    source_path: str | Path,
+) -> str:
+    """Read one Markdown file beneath a canonical Vault root without following symlinks."""
+    raw_vault = Path(vault_path).expanduser()
+    if ".." in raw_vault.parts:
+        raise ValueError("source Vault path must not contain parent traversal")
+    vault_candidate = raw_vault.absolute()
+    for component in (vault_candidate, *vault_candidate.parents):
+        if component.is_symlink():
+            raise ValueError("source Vault path contains a symbolic link")
+    vault = vault_candidate.resolve(strict=True)
+    inventory = _source_inventory(vault, (source_path,))
+    if len(inventory) != 1:
+        raise ValueError("exactly one Markdown source path is required")
+    root_fd = _open_canonical_root(vault)
+    try:
+        return _read_source_markdown(vault, root_fd, inventory[0])
+    finally:
+        os.close(root_fd)
+
+
 def read_markdown_file(
     path: Path,
     *,
