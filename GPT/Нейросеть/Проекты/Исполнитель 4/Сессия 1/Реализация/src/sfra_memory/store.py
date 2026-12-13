@@ -678,26 +678,57 @@ _MAX_V3_HIGH_LEVEL_INPUT_MAPPING_ITEMS = 50_000
 def _copy_v3_high_level_record_mapping(
     record: Mapping[str, Any],
 ) -> dict[str, Any]:
-    """Copy a caller-supplied V3 record mapping under a fixed member ceiling."""
+    """Copy a caller-supplied V3 record mapping under fixed item and byte ceilings."""
     if not isinstance(record, Mapping):
         raise MemoryStoreError("candidate v3 record must be a mapping")
     copied: dict[str, Any] = {}
+    minimum_object_bytes = 1
     try:
-        for key in record:
+        # A dict subclass can override iteration, lookup and length methods.
+        # Use the builtin items view so caller-defined methods cannot bypass
+        # these bounds. Other Mapping implementations retain their bounded
+        # key-iteration/value-lookup protocol.
+        if isinstance(record, dict):
+            iterator = iter(dict.items(record))
+            is_builtin_dict = True
+        else:
+            iterator = iter(record)
+            is_builtin_dict = False
+
+        for item in iterator:
             if len(copied) >= _MAX_V3_HIGH_LEVEL_INPUT_MAPPING_ITEMS:
                 raise MemoryStoreError(
                     "record exceeds the configured object member-count limit"
                 )
+            if is_builtin_dict:
+                key, value = item
+            else:
+                key = item
             if not isinstance(key, str):
                 raise MemoryStoreError(
                     "record mapping has a non-string or duplicate top-level key"
                 )
-            canonical_key = str.__str__(key)
+
+            # Bound the aggregate JSON key footprint before materializing a
+            # builtin string or asking a custom Mapping for its value. The
+            # lower bound includes braces, quotes, colons, commas and one-byte
+            # minimum values for every member.
+            minimum_object_bytes += 5 + str.__len__(key)
+            if minimum_object_bytes > MAX_BLOB_BYTES:
+                raise MemoryStoreError("record exceeds the single-object size limit")
+            try:
+                canonical_key = str.encode(key, "utf-8", "strict").decode("utf-8")
+            except UnicodeEncodeError:
+                raise MemoryStoreError(
+                    "record mapping contains a non-canonical top-level key"
+                ) from None
             if canonical_key in copied:
                 raise MemoryStoreError(
                     "record mapping has a non-string or duplicate top-level key"
                 )
-            copied[canonical_key] = record[key]
+            if not is_builtin_dict:
+                value = record[key]
+            copied[canonical_key] = value
     except MemoryStoreError:
         raise
     except Exception:
