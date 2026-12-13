@@ -110,6 +110,10 @@ class MemorySchemaError(MemoryStoreError):
     """A record does not validate against its versioned schema."""
 
 
+class _CanonicalJSONContainerMutationError(RuntimeError):
+    """A caller-owned JSON container changed cardinality during streaming."""
+
+
 def _iter_canonical_json_bytes(
     value: Any,
     *,
@@ -214,7 +218,7 @@ def _iter_canonical_json_bytes(
                         for key in keys
                     )
                 ):
-                    raise RuntimeError(
+                    raise _CanonicalJSONContainerMutationError(
                         "object keys changed during canonical JSON serialization"
                     )
                 active_containers.remove(id(mapping))
@@ -236,7 +240,7 @@ def _iter_canonical_json_bytes(
                     sequence_kind == "list"
                     and list.__len__(sequence) != item_count
                 ):
-                    raise RuntimeError(
+                    raise _CanonicalJSONContainerMutationError(
                         "array changed size during canonical JSON serialization"
                     )
                 active_containers.remove(id(sequence))
@@ -398,7 +402,7 @@ def _candidate_v3_interaction_entries_identity(
         raise MemoryStoreError(
             "interaction transcript cannot be canonically serialized within the configured bounds"
         ) from None
-    except (KeyError, IndexError, RuntimeError):
+    except (_CanonicalJSONContainerMutationError, KeyError, IndexError):
         raise MemoryStoreError(
             "interaction transcript changed while bounded size and digest were being measured"
         ) from None
@@ -440,7 +444,7 @@ def _build_candidate_v3_interaction_manifest(
             raise MemoryStoreError(
                 "interaction transcript cannot be canonically serialized within the configured bounds"
             ) from None
-        except (KeyError, IndexError, RuntimeError):
+        except (_CanonicalJSONContainerMutationError, KeyError, IndexError):
             raise MemoryStoreError(
                 "interaction transcript changed while bounded chunks were being built"
             ) from None
