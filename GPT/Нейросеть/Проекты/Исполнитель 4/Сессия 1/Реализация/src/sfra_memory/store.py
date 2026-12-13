@@ -439,7 +439,8 @@ def _iter_canonical_json_bytes(
     # Use an explicit task stack instead of recursive encoder generator frames.
     # The shared canonical serializer supports deeper valid JSON than a chain of
     # nested Python generator frames; this encoder must preserve the same domain.
-    pending: list[tuple[Any, ...]] = [("value", value, initial_depth)]    active_containers: set[int] = set()
+    pending: list[tuple[Any, ...]] = [("value", value, initial_depth)]
+    active_containers: set[int] = set()
     while pending:
         task = pending.pop()
         task_kind = task[0]
@@ -3616,10 +3617,9 @@ class MemoryStore:
             ),
         )
         entries = interaction.get("entries")
-        # The bounded encoder deliberately uses builtin list access rather
-        # than caller-defined iteration. Reject subclasses before any traversal
-        # so an overridden or unbounded __iter__ cannot run ahead of its byte
-        # ceiling.
+        # Require an exact builtin list. The transcript streamer uses builtin
+        # len/getitem access and validates each exact-dict entry incrementally
+        # while consuming the shared byte ceiling, without a separate full scan.
         if type(entries) is not list:
             raise ValueError("interaction entries must be a list")
         if "transcript_payload" in interaction:
