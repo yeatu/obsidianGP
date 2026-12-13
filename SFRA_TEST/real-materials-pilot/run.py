@@ -71,12 +71,15 @@ def list_markdown_files(vault_root: Path) -> list[Path]:
     while pending:
         directory = pending.pop()
         try:
+            entries = []
             with os.scandir(directory) as scan:
-                entries = sorted(scan, key=lambda entry: (entry.name.casefold(), entry.name))
-                for entry in entries:
+                for entry in scan:
                     entry_count += 1
                     if entry_count > _MAX_SOURCE_TREE_ENTRIES:
                         raise PilotFailure("source tree exceeds the configured entry limit")
+                    entries.append(entry)
+            entries.sort(key=lambda entry: (entry.name.casefold(), entry.name))
+            for entry in entries:
                     path = Path(entry.path)
                     relative = path.relative_to(root).as_posix()
                     try:
