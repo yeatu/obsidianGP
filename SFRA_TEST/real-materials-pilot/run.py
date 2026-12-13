@@ -19,6 +19,10 @@ class PilotFailure(RuntimeError):
 
 
 _FULL_COMMIT_SHA_RE = re.compile(r"[0-9a-f]{40}")
+_MAX_SOURCE_TREE_ENTRIES = 500_000
+_MAX_MARKDOWN_DOCUMENTS = 100_000
+_MAX_MARKDOWN_DOCUMENT_BYTES = 32 * 1024 * 1024
+_MAX_TOTAL_MARKDOWN_BYTES = 2 * 1024 * 1024 * 1024
 
 
 def validate_full_commit_sha(value: str, label: str) -> str:
@@ -62,12 +66,17 @@ def list_markdown_files(vault_root: Path) -> list[Path]:
 
     pending = [root]
     markdown_files: list[Path] = []
+    entry_count = 0
+    total_markdown_bytes = 0
     while pending:
         directory = pending.pop()
         try:
             with os.scandir(directory) as scan:
                 entries = sorted(scan, key=lambda entry: (entry.name.casefold(), entry.name))
                 for entry in entries:
+                    entry_count += 1
+                    if entry_count > _MAX_SOURCE_TREE_ENTRIES:
+                        raise PilotFailure("source tree exceeds the configured entry limit")
                     path = Path(entry.path)
                     relative = path.relative_to(root).as_posix()
                     try:
@@ -79,7 +88,22 @@ def list_markdown_files(vault_root: Path) -> list[Path]:
                             pending.append(path)
                         elif entry.is_file(follow_symlinks=False):
                             if path.suffix.lower() == ".md":
+                                info = entry.stat(follow_symlinks=False)
+                                if info.st_size > _MAX_MARKDOWN_DOCUMENT_BYTES:
+                                    raise PilotFailure(
+                                        "Markdown document exceeds the configured byte limit: "
+                                        + relative
+                                    )
                                 markdown_files.append(path)
+                                if len(markdown_files) > _MAX_MARKDOWN_DOCUMENTS:
+                                    raise PilotFailure(
+                                        "source tree exceeds the Markdown document limit"
+                                    )
+                                total_markdown_bytes += info.st_size
+                                if total_markdown_bytes > _MAX_TOTAL_MARKDOWN_BYTES:
+                                    raise PilotFailure(
+                                        "source tree exceeds the configured Markdown byte limit"
+                                    )
                         else:
                             raise PilotFailure(
                                 "source tree contains a non-regular filesystem entry: "
