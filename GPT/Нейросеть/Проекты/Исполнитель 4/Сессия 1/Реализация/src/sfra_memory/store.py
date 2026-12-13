@@ -638,7 +638,11 @@ def _iter_bounded_canonical_json_bytes(
     if type(maximum_bytes) is not int or maximum_bytes < 0:
         raise ValueError("maximum_bytes must be a non-negative integer")
     emitted = 0
-    for fragment in _iter_canonical_json_bytes(value):
+    for fragment in _iter_canonical_json_bytes(
+        value,
+        maximum_bytes=maximum_bytes,
+        maximum_bytes_error=maximum_bytes_error,
+    ):
         if len(fragment) > maximum_bytes - emitted:
             raise MemoryStoreError(maximum_bytes_error)
         emitted += len(fragment)
