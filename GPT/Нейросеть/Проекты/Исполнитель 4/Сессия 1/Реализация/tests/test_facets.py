@@ -245,6 +245,11 @@ def test_facet_filter_returns_only_the_current_leaf_after_successor_transitions(
         candidates,
         query,
         states=("confirmed",),
+        validated_successor_assignment_ids={
+            superseded_marker["assignment_id"],
+            reopened_proposal["assignment_id"],
+            terminal_marker["assignment_id"],
+        },
     ) == []
     assert [
         item["id"]
@@ -252,6 +257,11 @@ def test_facet_filter_returns_only_the_current_leaf_after_successor_transitions(
             candidates,
             query,
             states=("superseded",),
+            validated_successor_assignment_ids={
+                superseded_marker["assignment_id"],
+                reopened_proposal["assignment_id"],
+                terminal_marker["assignment_id"],
+            },
         )
     ] == ["terminal"]
     assert [
@@ -260,6 +270,11 @@ def test_facet_filter_returns_only_the_current_leaf_after_successor_transitions(
             candidates,
             query,
             states=("proposed",),
+            validated_successor_assignment_ids={
+                superseded_marker["assignment_id"],
+                reopened_proposal["assignment_id"],
+                terminal_marker["assignment_id"],
+            },
         )
     ] == ["reopened"]
 
