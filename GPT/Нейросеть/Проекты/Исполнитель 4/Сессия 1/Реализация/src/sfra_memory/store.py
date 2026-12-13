@@ -1878,12 +1878,20 @@ class MemoryStore:
         if len(payload) > _MAX_ARTIFACT_BYTES:
             raise MemoryStoreError("artifact payload exceeds the configured total size limit")
 
-        artifact = _copy_bounded_json_value(record, label="record")
-        payload_meta = artifact.get("payload")
-        if not isinstance(payload_meta, Mapping):
+        # Preflight caller-controlled metadata before recursive JSON
+        # normalization. This preserves exact input-type checks and gives the
+        # nested mapping its own bounded copy before any metadata value lookup.
+        artifact_input = _copy_bounded_write_mapping(record, label="record")
+        payload_meta_input = artifact_input.get("payload")
+        if not isinstance(payload_meta_input, Mapping):
             raise ValueError("artifact payload metadata must be an object")
-        payload_meta = _copy_bounded_write_mapping(payload_meta, label="payload metadata")
+        payload_meta = _copy_bounded_write_mapping(
+            payload_meta_input,
+            label="payload metadata",
+        )
         media_type = payload_meta.get("media_type")
+        artifact_input["payload"] = payload_meta
+        artifact = _copy_bounded_json_value(artifact_input, label="record")
         if type(media_type) is not str or not media_type.strip():
             raise ValueError("artifact media_type is required")
 
@@ -3269,12 +3277,20 @@ class MemoryStore:
             raise ValueError("artifact payload must be non-empty bytes")
         if len(payload) > _MAX_ARTIFACT_BYTES:
             raise MemoryStoreError("artifact payload exceeds the configured total size limit")
-        artifact = _copy_bounded_json_value(record, label="record")
-        payload_meta = artifact.get("payload")
-        if not isinstance(payload_meta, Mapping):
+        # Preflight caller-controlled metadata before recursive JSON
+        # normalization. This preserves exact input-type checks and gives the
+        # nested mapping its own bounded copy before any metadata value lookup.
+        artifact_input = _copy_bounded_write_mapping(record, label="record")
+        payload_meta_input = artifact_input.get("payload")
+        if not isinstance(payload_meta_input, Mapping):
             raise ValueError("artifact payload metadata must be an object")
-        payload_meta = _copy_bounded_write_mapping(payload_meta, label="payload metadata")
+        payload_meta = _copy_bounded_write_mapping(
+            payload_meta_input,
+            label="payload metadata",
+        )
         media_type = payload_meta.get("media_type")
+        artifact_input["payload"] = payload_meta
+        artifact = _copy_bounded_json_value(artifact_input, label="record")
         if type(media_type) is not str or not media_type.strip():
             raise ValueError("artifact media_type is required")
 
