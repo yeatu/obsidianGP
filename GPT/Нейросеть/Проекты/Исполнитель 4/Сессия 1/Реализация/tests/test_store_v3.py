@@ -3656,12 +3656,15 @@ def test_v3_reader_attaches_relation_facet_assignment_and_rejects_missing_relati
     assert appended_relation.sequence == 3
 
 
-def test_v3_store_rejects_unsupported_superseded_assignment_before_commit() -> None:
+def test_v3_store_requires_owner_review_for_supersession_and_allows_reopen() -> None:
     port = _candidate_port()
     taxonomy_sha = _seed_v3_assignment_environment(port)
     store = MemoryStore(port)
 
-    proposal = _v3_assignment_with_taxonomy(taxonomy_sha)
+    proposal = _v3_assignment_with_taxonomy(
+        taxonomy_sha,
+        created_at="2026-12-09T10:15:00Z",
+    )
     proposed = store.append_record_v3(
         **_v3_assignment_args(proposal, "store-v3-superseded-proposal")
     )
@@ -3669,58 +3672,70 @@ def test_v3_store_rejects_unsupported_superseded_assignment_before_commit() -> N
     before_commits = port.commits
     before_snapshots = len(port.snapshots)
 
-    proposed_with_predecessor = dict(proposal)
-    proposed_with_predecessor.update({
-        "state": "proposed",
+    unreviewed = dict(proposal)
+    unreviewed.update({
+        "state": "superseded",
         "origin": "model",
         "created_at": "2026-12-09T10:16:00Z",
         "supersedes": proposal["assignment_id"],
         "review": None,
     })
-    proposed_with_predecessor["assignment_id"] = logical_record_id(
-        proposed_with_predecessor,
-        "assignment_id",
-    )
-
-    with pytest.raises(
-        MemorySchemaError,
-        match="proposed assignments cannot carry a supersedes predecessor",
-    ):
+    unreviewed["assignment_id"] = logical_record_id(unreviewed, "assignment_id")
+    with pytest.raises(MemorySchemaError, match="candidate facet assignment failed"):
         store.append_record_v3(
             **_v3_assignment_args(
-                proposed_with_predecessor,
-                "store-v3-proposal-with-predecessor",
+                unreviewed,
+                "store-v3-superseded-without-owner-review",
                 actor_type="system",
                 actor_id="synthetic-system",
             )
         )
+    assert port.head == before_head
+    assert port.commits == before_commits
+    assert len(port.snapshots) == before_snapshots
 
+    reviewed_at = "2026-12-09T10:17:00Z"
     superseded = dict(proposal)
     superseded.update({
         "state": "superseded",
-        "origin": "model",
-        "created_at": "2026-12-09T10:17:00Z",
+        "origin": "reviewer",
+        "created_at": reviewed_at,
         "supersedes": proposal["assignment_id"],
-        "review": None,
+        "review": {
+            "reviewer": "synthetic-owner",
+            "reviewed_at": reviewed_at,
+            "outcome": "superseded",
+        },
     })
     superseded["assignment_id"] = logical_record_id(superseded, "assignment_id")
-
-    with pytest.raises(
-        MemorySchemaError,
-        match="does not yet support superseded assignment records",
-    ):
-        store.append_record_v3(
-            **_v3_assignment_args(
-                superseded,
-                "store-v3-superseded-unsupported",
-                actor_type="system",
-                actor_id="synthetic-system",
-            )
+    retired = store.append_record_v3(
+        **_v3_assignment_args(
+            superseded,
+            "store-v3-superseded-owner-review",
+            actor_type="user",
+            actor_id="synthetic-owner",
         )
+    )
+    assert retired.sequence == 2
 
-    assert port.head == before_head == proposed.commit_sha
-    assert port.commits == before_commits == 1
-    assert len(port.snapshots) == before_snapshots == 2
+    reopened = _v3_assignment_with_taxonomy(
+        taxonomy_sha,
+        value="artifact.kind.two",
+        state="proposed",
+        origin="model",
+        created_at="2026-12-09T10:18:00Z",
+        supersedes=superseded["assignment_id"],
+    )
+    next_proposal = store.append_record_v3(
+        **_v3_assignment_args(
+            reopened,
+            "store-v3-superseded-reopen",
+            actor_type="assistant",
+            actor_id="synthetic-model",
+        )
+    )
+    assert next_proposal.sequence == 3
+    assert port.head == next_proposal.commit_sha
 
 
 def test_reader_entity_and_relation_assignments_require_the_typed_logical_id() -> None:
