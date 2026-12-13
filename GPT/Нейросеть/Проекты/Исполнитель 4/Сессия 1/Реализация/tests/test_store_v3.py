@@ -7047,3 +7047,27 @@ def test_v3_high_level_interaction_append_uses_builtin_list_storage(monkeypatch)
     assert result.sequence == 1
     assert entries.iteration_called is False
     assert entries.item_reads == 0
+
+def test_v3_streaming_encoder_rejects_str_subclass_keys_before_sorting() -> None:
+    from sfra_memory import store as store_module
+
+    class HostileStringKey(str):
+        comparison_calls = 0
+
+        def __lt__(self, other):
+            type(self).comparison_calls += 1
+            raise AssertionError("canonical key ordering must not invoke subclass comparison")
+
+        def __gt__(self, other):
+            type(self).comparison_calls += 1
+            raise AssertionError("canonical key ordering must not invoke subclass comparison")
+
+    entries = [{"plain": 0, HostileStringKey("hostile"): 1}]
+
+    with pytest.raises(
+        MemoryStoreError,
+        match="interaction transcript cannot be canonically serialized within the configured bounds",
+    ):
+        store_module._candidate_v3_interaction_entries_identity(entries)
+
+    assert HostileStringKey.comparison_calls == 0

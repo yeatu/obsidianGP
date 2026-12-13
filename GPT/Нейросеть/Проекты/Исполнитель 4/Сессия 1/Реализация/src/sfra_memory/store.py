@@ -225,8 +225,10 @@ def _iter_canonical_json_bytes(
             # overridden keys()/__getitem__ on a dict subclass could fabricate
             # an arbitrarily large key list after the member-count preflight.
             keys = list(dict.keys(item))
-            if any(not isinstance(key, str) for key in keys):
-                raise CanonicalizationError("object has a non-string key")
+            if any(type(key) is not str for key in keys):
+                # String subclasses can override rich comparisons; sorting them
+                # would execute caller code during canonical serialization.
+                raise CanonicalizationError("object keys must be plain strings")
             try:
                 keys.sort()
             except TypeError:
