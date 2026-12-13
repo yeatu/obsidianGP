@@ -40,7 +40,7 @@
 
 #1126 closes two remaining artifact-capture resource gaps on the #1018 candidate Store parent. E1 now rejects oversized or unsafe `structure.sqlite3` files before allocation and before invoking the verifier. E2 rejects oversized snapshot bytes and bytes subclasses before temporary-file creation or SQLite integrity checks. The focused regression tests prove both fail before the expensive operation. It remains Draft pending exact-head Foundation/Producer checks and normal dependency ordering.
 
-#1117 addresses the remaining V3 input-mapping allocation review gap beneath #1018: it bounds aggregate key material before copying/lookup, rejects overlong canonical payload paths before value access, and caps the retained additional-payload set at 20 MiB. The current exact-head checks #49169691509 (Foundation) and #49169691462 (Synthetic Producer Integration) are queued; the earlier Producer pass on a superseded SHA is not transferable.
+#1117 addresses the remaining V3 input-mapping allocation review gap beneath #1018: it bounds aggregate key material before copying/lookup, rejects overlong canonical payload paths before value access, and caps the retained additional-payload set at 20 MiB. At current exact HEAD `e0c8c27`, Foundation #49170209808 is queued and Producer Integration #49170209770 is pending; the earlier Producer pass on a superseded SHA is not transferable.
 
 #1068's latest update corrected repeated successor handling more narrowly than the short-lived child PR #1119: reuse requires an exact original immutable reference and requires that reference to remain the current cardinality-group representative. It retains rejection for a different edge or a no-longer-current successor. PR #1119 was closed unmerged as superseded by this parent implementation; no duplicate change remains open.
 
@@ -48,9 +48,11 @@ PR #1108's bounded encoder includes iterative traversal, a 4,096-container depth
 
 PR #1068 preserves the legacy catalogue-backed V2 Reader path only for non-transition assignments in snapshots without EventLedger/lineage anchors; supersession/reopen transitions still require authenticated lineage. Its exact-head Producer Integration #49168829354 passed; Foundation #49168829372 remains queued. The parent also rejects stale duplicate successor replay after the cardinality representative advances. Test-only children #1122 and #1124 protect that guard.
 
-#1122 adds a synthetic regression proving an earlier immutable successor cannot be replayed after its cardinality-one group has advanced. #1124 parameterizes that scenario for both `review_decision=True` and proposal-continuation `False`; it also asserts that the original and latest assignment references and predecessor edges remain unchanged after the rejected replay. It changes tests only. Exact-head Foundation #49170373685 and Producer #49170373671 are queued. No live memory mutation.
+#1122 adds a synthetic regression proving an earlier immutable successor cannot be replayed after its cardinality-one group has advanced. #1124 parameterizes that scenario for both `review_decision=True` and proposal-continuation `False`; it also asserts that the original and latest assignment references and predecessor edges remain unchanged after the rejected replay. It changes tests only. Exact-head Foundation #49169558979 and Producer #49169558980 are both in progress. No live memory mutation.
 
 #1121 binds each typed Entity/Relation facet assignment to an exact immutable Registry object digest at the Store and Reader boundaries; the streaming Auditor validates every supplied digest against a prior Registry object. Hashless V2 legacy assignments retain latest-revision behavior; Entity and Relation have separate positive legacy and exact-revision tests. At exact HEAD `4a4e4ae`, Producer #49169187549 passed and Foundation #49169187523 remains in progress.
+
+#1126 hardens the E1/E2 capture boundary beneath #1018. E1 rejects unsafe or oversized SQLite snapshots before verification; E2 rejects oversized or non-exact bytes before SQLite validation. Exact-head Producer #49170355837 passed and Foundation #49170355915 remains queued.
 
 ### Read-only pilot workflow
 
