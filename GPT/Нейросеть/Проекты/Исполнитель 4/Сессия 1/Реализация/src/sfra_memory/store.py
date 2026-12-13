@@ -122,18 +122,31 @@ def _copy_bounded_write_mapping(
         raise ValueError(f"{label} must be a mapping")
     copied: dict[str, Any] = {}
     try:
-        iterator = iter(value)
-        for key in iterator:
+        # dict subclasses may override __iter__, __getitem__, items() and
+        # __len__. Bypass those hooks with the builtin view; ordinary Mapping
+        # implementations still use their bounded iteration protocol.
+        if isinstance(value, dict):
+            iterator = iter(dict.items(value))
+            is_builtin_dict = True
+        else:
+            iterator = iter(value)
+            is_builtin_dict = False
+        for item in iterator:
             if len(copied) >= _MAX_WRITE_MAPPING_ITEMS:
                 raise ValueError(
                     f"{label} exceeds the configured object member-count limit"
                 )
+            if is_builtin_dict:
+                key, item_value = item
+            else:
+                key = item
+                item_value = value[key]
             if not isinstance(key, str):
                 raise ValueError(f"{label} contains a non-string or duplicate key")
             canonical_key = str.__str__(key)
             if canonical_key in copied:
                 raise ValueError(f"{label} contains a non-string or duplicate key")
-            copied[canonical_key] = value[key]
+            copied[canonical_key] = item_value
     except ValueError:
         raise
     except Exception:
