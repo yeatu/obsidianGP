@@ -2649,6 +2649,8 @@ def audit_event_ledger_stream(
     timeline_taxonomy: dict[str, Any] | None = None
     timeline_taxonomy_digest: str | None = None
     timeline_taxonomy_path: str | None = None
+    taxonomy_snapshots_by_digest: dict[str, Mapping[str, Any]] = {}
+    taxonomy_digest_aliases: dict[str, str] = {}
     timeline_facet_index_digest: str | None = None
     timeline_facet_index: dict[str, Mapping[str, Any]] = {}
 
@@ -2819,6 +2821,7 @@ def audit_event_ledger_stream(
         timeline_taxonomy = initial
         timeline_taxonomy_digest = content_digest(initial_bytes)
         timeline_taxonomy_path = TAXONOMY_INITIAL_PATH
+        taxonomy_snapshots_by_digest[timeline_taxonomy_digest] = initial
         taxonomy_snapshot_paths.add(TAXONOMY_INITIAL_PATH)
         taxonomy_snapshots_verified = 1
 
@@ -3034,7 +3037,9 @@ def audit_event_ledger_stream(
                         raise EventLedgerStreamAuditError(
                             "taxonomy activation changed the exact reviewed snapshot"
                         ) from None
+                    taxonomy_digest_aliases[timeline_taxonomy_digest] = payload_sha
 
+                taxonomy_snapshots_by_digest[payload_sha] = snapshot
                 timeline_taxonomy = snapshot
                 timeline_taxonomy_digest = payload_sha
                 timeline_taxonomy_path = snapshot_path
@@ -3336,6 +3341,8 @@ def audit_event_ledger_stream(
                                 actor_type=actor.get("actor_type"),
                                 actor_id=actor.get("actor_id"),
                                 event_created_at=event.get("created_at"),
+                                taxonomy_snapshots=taxonomy_snapshots_by_digest,
+                                taxonomy_digest_aliases=taxonomy_digest_aliases,
                             )
                         except FacetValidationError as exc:
                             raise EventLedgerStreamAuditError(
