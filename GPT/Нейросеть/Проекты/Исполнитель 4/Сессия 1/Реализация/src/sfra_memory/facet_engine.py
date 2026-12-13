@@ -413,6 +413,67 @@ def validate_assignment_supersession_transition(
             "an assignment can have only one reviewed successor"
         )
 
+
+def validate_assignment_reopen_transition(
+    assignment: Mapping[str, Any],
+    existing_assignments: Iterable[Mapping[str, Any]],
+    *,
+    actor_type: str,
+    actor_id: str,
+    event_created_at: str,
+) -> None:
+    """Require a new proposal to explicitly continue after a terminal predecessor.
+
+    A rejected or superseded assignment releases a cardinality-one slot. The
+    next proposal links to that terminal record so the append-only lineage
+    preserves the complete slot history without scanning the catalogue.
+    """
+    assignment = _mapping(assignment, "reopened assignment")
+    if assignment.get("state") != "proposed" or assignment.get("supersedes") is None:
+        return
+
+    predecessor_id = assignment.get("supersedes")
+    if (
+        not isinstance(predecessor_id, str)
+        or not predecessor_id.startswith("sha256:")
+        or len(predecessor_id) != 71
+        or any(ch not in "0123456789abcdef" for ch in predecessor_id[7:])
+        or actor_type not in {"user", "assistant", "system", "tool"}
+        or not isinstance(actor_id, str)
+        or not actor_id
+        or assignment.get("created_at") != event_created_at
+        or assignment.get("origin") not in {"user", "model", "rule", "importer"}
+        or assignment.get("review") is not None
+    ):
+        raise FacetValidationError(
+            "reopened facet proposal has invalid predecessor or proposal provenance"
+        )
+
+    prior = [
+        item for item in existing_assignments
+        if isinstance(item, Mapping)
+    ]
+    parent = next(
+        (item for item in prior if item.get("assignment_id") == predecessor_id),
+        None,
+    )
+    if parent is None or parent.get("state") not in {"rejected", "superseded"}:
+        raise FacetValidationError(
+            "a new proposal may only follow an existing rejected or superseded assignment"
+        )
+    if (
+        parent.get("target") != assignment.get("target")
+        or parent.get("taxonomy") != assignment.get("taxonomy")
+        or parent.get("facet_id") != assignment.get("facet_id")
+    ):
+        raise FacetValidationError(
+            "reopened facet proposal must preserve the predecessor target, taxonomy and facet"
+        )
+    if any(item.get("supersedes") == predecessor_id for item in prior):
+        raise FacetValidationError(
+            "a terminal assignment can have only one successor proposal"
+        )
+
 def facet_descendants(
     taxonomy: Mapping[str, Any], facet_id: str, *, include_self: bool = True
 ) -> frozenset[str]:
