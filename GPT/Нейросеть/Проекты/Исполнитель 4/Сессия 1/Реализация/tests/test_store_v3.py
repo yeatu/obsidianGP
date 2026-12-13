@@ -420,6 +420,50 @@ def test_v3_store_rejects_chunked_interaction_entries_that_violate_exact_schema_
     assert len(port.snapshots) == 1
 
 
+def test_v3_store_normalizes_recursive_chunked_entry_schema_validation_before_commit(monkeypatch) -> None:
+    record, additional = _chunked_interaction()
+    port = _candidate_port()
+    store = MemoryStore(port)
+    original_head = port.head
+    original_schema_validate = store._schema_validate
+
+    class RecursiveEntryValidator:
+        def validate(self, _item):
+            raise RecursionError("synthetic jsonschema entry recursion overflow")
+
+    class RootSchemaValidator:
+        def __init__(self, schema):
+            self.schema = schema
+
+        def evolve(self, *, schema):
+            assert schema is self.schema["properties"]["entries"]["items"]
+            return RecursiveEntryValidator()
+
+    def schema_validate(head, schema_name, supplied, **kwargs):
+        validator = original_schema_validate(head, schema_name, supplied, **kwargs)
+        if schema_name == "interaction-record.schema.json":
+            return RootSchemaValidator(validator.schema)
+        return validator
+
+    monkeypatch.setattr(store, "_schema_validate", schema_validate)
+
+    with pytest.raises(
+        MemoryStoreError,
+        match="chunked interaction transcript entry does not satisfy the exact-commit interaction schema",
+    ):
+        store.append_record_v3(
+            **_append_args(
+                "store-v3-recursive-entry-schema-validation",
+                record,
+                additional,
+            )
+        )
+
+    assert port.head == original_head
+    assert port.commits == 0
+    assert len(port.snapshots) == 1
+
+
 def test_v3_writer_tail_digest_accessor_remains_a_property():
     # Store append consumes this value directly; a plain method would serialize
     # the bound method into the EventLedger event envelope instead of a digest.
