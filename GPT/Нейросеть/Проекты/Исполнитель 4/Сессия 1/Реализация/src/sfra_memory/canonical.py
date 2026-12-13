@@ -5,7 +5,6 @@ from __future__ import annotations
 import hashlib
 import json
 import unicodedata
-from collections.abc import Mapping, Sequence
 from typing import Any
 
 
@@ -52,10 +51,10 @@ def _check_unicode(value: Any, path: str = "$") -> None:
             except StopIteration:
                 continue
             pending.append(("mapping", iterator, current_path))
-            if not isinstance(key, str):
+            if type(key) is not str:
                 location = _format_unicode_path(current_path)
                 raise CanonicalizationError(
-                    f"{location} has a non-string object key"
+                    f"{location} object keys must be plain strings"
                 )
             pending.append((
                 "value",
@@ -88,18 +87,29 @@ def _check_unicode(value: Any, path: str = "$") -> None:
                 raise CanonicalizationError(
                     f"{location} contains an unpaired surrogate"
                 )
-        elif isinstance(current, Mapping):
+        elif isinstance(current, dict):
             identity = id(current)
             if identity not in visited_containers:
                 visited_containers.add(identity)
-                pending.append(("mapping", iter(current.items()), current_path))
-        elif isinstance(current, Sequence) and not isinstance(
-            current, (bytes, bytearray, str)
-        ):
+                pending.append(("mapping", iter(dict.items(current)), current_path))
+        elif isinstance(current, list):
             identity = id(current)
             if identity not in visited_containers:
                 visited_containers.add(identity)
-                pending.append(("sequence", iter(enumerate(current)), current_path))
+                pending.append((
+                    "sequence",
+                    iter(enumerate(list.__iter__(current))),
+                    current_path,
+                ))
+        elif isinstance(current, tuple):
+            identity = id(current)
+            if identity not in visited_containers:
+                visited_containers.add(identity)
+                pending.append((
+                    "sequence",
+                    iter(enumerate(tuple.__iter__(current))),
+                    current_path,
+                ))
 
 
 def canonical_json_bytes(value: Any) -> bytes:

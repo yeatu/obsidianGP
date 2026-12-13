@@ -137,18 +137,24 @@ def test_canonical_json_deep_shared_large_keys_are_not_copied_per_level() -> Non
     assert peak < 6 * 1024 * 1024
 
 
-def test_canonical_json_path_formatting_ignores_string_subclass_overrides() -> None:
-    class HostileFormatKey(str):
-        def __format__(self, _spec):
-            raise AssertionError("path construction must not format user key subclasses")
+def test_canonical_json_rejects_str_subclass_keys_before_sorting() -> None:
+    class HostileStringKey(str):
+        comparison_calls = 0
 
-    value = {HostileFormatKey("label"): "e\u0301"}
+        def __lt__(self, _other):
+            type(self).comparison_calls += 1
+            raise AssertionError("canonical sorting must not invoke key subclass comparisons")
 
-    with pytest.raises(
-        CanonicalizationError,
-        match=r"\$\.label must use Unicode NFC normalization",
-    ):
+        def __gt__(self, _other):
+            type(self).comparison_calls += 1
+            raise AssertionError("canonical sorting must not invoke key subclass comparisons")
+
+    value = {"plain": 0, HostileStringKey("hostile"): 1}
+
+    with pytest.raises(CanonicalizationError, match="plain strings"):
         canonical_json_bytes(value)
+
+    assert HostileStringKey.comparison_calls == 0
 
 
 def test_canonical_json_checks_underlying_string_not_overridden_inequality() -> None:
@@ -177,3 +183,33 @@ def test_canonical_json_bypasses_string_subclass_iteration_during_preflight() ->
 
     assert canonical_json_bytes(value) == b'{"label":"caf\xc3\xa9"}'
     assert HostileIterationString.iteration_calls == 0
+
+def test_canonical_json_preflight_uses_builtin_dict_and_sequence_storage() -> None:
+    class HostileDict(dict):
+        items_called = False
+
+        def items(self):
+            type(self).items_called = True
+            raise AssertionError("preflight must use built-in dict storage")
+
+    class HostileList(list):
+        iteration_called = False
+        index_calls = 0
+
+        def __iter__(self):
+            type(self).iteration_called = True
+            raise AssertionError("preflight must use built-in list storage")
+
+        def __getitem__(self, index):
+            type(self).index_calls += 1
+            raise AssertionError("preflight must use built-in list storage")
+
+    value = {
+        "object": HostileDict({"value": "plain"}),
+        "array": HostileList(["plain"]),
+    }
+
+    assert canonical_json_bytes(value) == b'{"array":["plain"],"object":{"value":"plain"}}'
+    assert HostileDict.items_called is False
+    assert HostileList.iteration_called is False
+    assert HostileList.index_calls == 0
