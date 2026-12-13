@@ -676,7 +676,10 @@ def _prepare_payload(
             )
         try:
             interaction_entry_validator.validate(item)
-        except ValidationError:
+        except (ValidationError, RecursionError):
+            # A deeply nested but syntactically valid entry can exhaust Python's
+            # validator recursion before jsonschema can return a ValidationError.
+            # Keep that failure inside the Store contract, before any commit.
             raise MemoryStoreError(
                 "chunked interaction transcript entry does not satisfy the exact-commit interaction schema"
             ) from None
