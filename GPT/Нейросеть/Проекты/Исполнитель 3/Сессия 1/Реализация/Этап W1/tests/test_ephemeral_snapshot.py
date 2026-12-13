@@ -336,6 +336,45 @@ def test_runtime_artifacts_outside_source_tree_do_not_fail_pinned_source_validat
     assert _git(checkout, "status", "--porcelain", "--untracked-files=all", "--", "ГП") == ""
 
 
+def test_builder_rejects_ignored_markdown_not_present_in_the_pinned_git_tree(
+    tmp_path: Path,
+) -> None:
+    checkout, source, _ = _source_checkout(tmp_path)
+    (checkout / ".gitignore").write_text(
+        "/ГП/ignored.md\\n",
+        encoding="utf-8",
+    )
+    _git(checkout, "add", "--", ".gitignore")
+    _git(checkout, "commit", "--no-gpg-sign", "-m", "Ignore synthetic source file")
+
+    ignored_markdown = source / "ignored.md"
+    ignored_markdown.write_text("# Ignored local content\\n", encoding="utf-8")
+    # Ordinary path-scoped git status reports a clean source tree because the
+    # additional Markdown is ignored. The pinned Git tree is still authoritative.
+    assert _git(
+        checkout,
+        "status",
+        "--porcelain",
+        "--untracked-files=all",
+        "--",
+        "ГП",
+    ) == ""
+
+    workspace = tmp_path / "runner-ignored-source"
+    with pytest.raises(EphemeralSnapshotError) as captured:
+        build_ephemeral_pinned_snapshot(
+            vault_git_root=checkout,
+            vault_root=source,
+            workspace_root=workspace,
+            source_commit_sha=_git(checkout, "rev-parse", "HEAD"),
+            workflow_run_id="synthetic-ignored-markdown",
+        )
+
+    assert captured.value.diagnostic_code == "EPHEMERAL_SOURCE_TREE_IO_ERROR"
+    assert "ignored.md" not in str(captured.value)
+    assert not workspace.exists()
+
+
 def test_rejects_source_symlinks_before_e1_traversal(tmp_path: Path):
     checkout, source, source_sha = _source_checkout(tmp_path)
     target = tmp_path / "outside.md"
