@@ -9317,7 +9317,6 @@ def test_v3_taxonomy_proposal_replays_cardinality_one_assignment_lineage(monkeyp
 
 
 def test_v3_taxonomy_proposal_replays_entity_registry_assignment_target(monkeypatch) -> None:
-    from sfra_memory import store as store_module
     from sfra_memory.event_ledger import (
         EventLedgerStreamAuditError,
         audit_event_ledger_stream,
