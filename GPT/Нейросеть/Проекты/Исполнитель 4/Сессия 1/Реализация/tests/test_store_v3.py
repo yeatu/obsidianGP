@@ -7149,3 +7149,99 @@ def test_v3_high_level_interaction_bypasses_dict_subclass_methods() -> None:
     assert result.commit_sha == port.head
     assert result.sequence == 1
     assert port.commits == 1
+
+def test_v3_high_level_record_mapping_counts_utf8_bytes_before_value_lookup() -> None:
+    from collections.abc import Mapping
+    import sfra_memory.store as store_module
+
+    oversized_key = "🧪" * (store_module.MAX_BLOB_BYTES // 4 + 1)
+
+    class UnicodeKeys(Mapping):
+        def __init__(self) -> None:
+            self.read_keys: list[str] = []
+
+        def __iter__(self):
+            yield oversized_key
+
+        def __len__(self) -> int:
+            return 1
+
+        def __getitem__(self, key: str) -> str:
+            self.read_keys.append(key)
+            return "synthetic"
+
+    record = UnicodeKeys()
+    with pytest.raises(
+        MemoryStoreError,
+        match="record exceeds the single-object size limit",
+    ):
+        store_module._copy_v3_high_level_record_mapping(record)
+
+    # The Python character count is below MAX_BLOB_BYTES, but the UTF-8
+    # representation is larger. Reject the key before requesting its value.
+    assert len(oversized_key) < store_module.MAX_BLOB_BYTES
+    assert len(oversized_key.encode("utf-8")) > store_module.MAX_BLOB_BYTES
+    assert record.read_keys == []
+
+def test_v3_high_level_record_mapping_rejects_empty_key_after_budget_is_exhausted() -> None:
+    from collections.abc import Mapping
+    import sfra_memory.store as store_module
+
+    first_key = "a" * (store_module.MAX_BLOB_BYTES - 6)
+
+    class ExhaustedBudgetKeys(Mapping):
+        def __init__(self) -> None:
+            self.read_keys: list[str] = []
+
+        def __iter__(self):
+            yield first_key
+            yield ""
+
+        def __len__(self) -> int:
+            return 2
+
+        def __getitem__(self, key: str) -> str:
+            self.read_keys.append(key)
+            return "synthetic"
+
+    record = ExhaustedBudgetKeys()
+    with pytest.raises(
+        MemoryStoreError,
+        match="record exceeds the single-object size limit",
+    ):
+        store_module._copy_v3_high_level_record_mapping(record)
+
+    # The first key consumes the complete minimum JSON object budget.
+    # Even an empty next key still needs five structural bytes.
+    assert record.read_keys == [first_key]
+
+def test_v3_high_level_record_mapping_rejects_non_nfc_keys_before_value_lookup() -> None:
+    from collections.abc import Mapping
+    import sfra_memory.store as store_module
+
+    decomposed_key = "é"
+
+    class NonCanonicalKeys(Mapping):
+        def __init__(self) -> None:
+            self.read_keys: list[str] = []
+
+        def __iter__(self):
+            yield decomposed_key
+
+        def __len__(self) -> int:
+            return 1
+
+        def __getitem__(self, key: str) -> str:
+            self.read_keys.append(key)
+            return "synthetic"
+
+    record = NonCanonicalKeys()
+    with pytest.raises(
+        MemoryStoreError,
+        match="non-canonical top-level key",
+    ):
+        store_module._copy_v3_high_level_record_mapping(record)
+
+    assert record.read_keys == []
+
+
