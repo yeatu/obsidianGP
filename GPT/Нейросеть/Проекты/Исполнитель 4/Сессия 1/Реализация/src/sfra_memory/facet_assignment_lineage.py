@@ -56,6 +56,7 @@ _CARDINALITY_GROUP_KEY_ALGORITHM = (
     "sha256(domain-separated-target-type-target-id-facet-id-v1)"
 )
 _REFERENCE_PATH_ALGORITHM = "sha256-content-addressed-lineage-reference-v1"
+FACET_ASSIGNMENT_LINEAGE_SUCCESSOR_KEY_ALGORITHM = _PREDECESSOR_KEY_ALGORITHM
 
 _ACTIVE_CARDINALITY_STATES = frozenset({"proposed", "confirmed", "disputed"})
 _REVIEWED_STATES = frozenset({"confirmed", "rejected", "disputed"})
