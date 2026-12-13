@@ -185,6 +185,31 @@ _MAX_WRITE_JSON_DEPTH = 64
 # drift or leave the encoder with an undefined depth guard.
 _MAX_STREAMING_JSON_DEPTH = _MAX_WRITE_JSON_DEPTH
 
+# A JSON object written to GitDataPort must fit one bounded blob. Count raw
+# UTF-8 bytes across every key and string value before copying string subclasses;
+# the streaming encoder separately accounts for JSON escaping and structure.
+_MAX_WRITE_JSON_UTF8_BYTES = MAX_BLOB_BYTES
+
+
+def _bounded_utf8_string_size(value: str, maximum_bytes: int, label: str) -> int:
+    """Count strict UTF-8 bytes without allocating a normalized string copy."""
+    size = 0
+    for character in str.__iter__(value):
+        codepoint = ord(character)
+        if 0xD800 <= codepoint <= 0xDFFF:
+            raise ValueError(f"{label} contains a string that is not valid UTF-8")
+        if codepoint <= 0x7F:
+            size += 1
+        elif codepoint <= 0x7FF:
+            size += 2
+        elif codepoint <= 0xFFFF:
+            size += 3
+        else:
+            size += 4
+        if size > maximum_bytes:
+            raise ValueError(f"{label} exceeds the configured JSON UTF-8 byte limit")
+    return size
+
 
 def _copy_bounded_json_value(value: Any, *, label: str) -> Any:
     """Normalize caller-owned JSON data without trusting builtin subclasses.
@@ -194,16 +219,21 @@ def _copy_bounded_json_value(value: Any, *, label: str) -> Any:
     __iter__, __getitem__, __len__, items(), and get() hooks are not invoked.
     """
     item_count = 0
+    string_bytes = 0
     active: set[int] = set()
 
     def copy_item(item: Any, depth: int) -> Any:
-        nonlocal item_count
+        nonlocal item_count, string_bytes
         if depth > _MAX_WRITE_JSON_DEPTH:
             raise ValueError(f"{label} exceeds the configured JSON nesting limit")
 
         if item is None or type(item) is bool:
             return item
         if isinstance(item, str):
+            remaining = _MAX_WRITE_JSON_UTF8_BYTES - string_bytes
+            string_bytes += _bounded_utf8_string_size(item, remaining, label)
+            # Only materialize an exact builtin string after the aggregate UTF-8
+            # budget has been checked, including for hostile str subclasses.
             return str.__str__(item)
         if isinstance(item, int):
             return int.__int__(item)
@@ -238,6 +268,8 @@ def _copy_bounded_json_value(value: Any, *, label: str) -> Any:
                         raise ValueError(
                             f"{label} contains a non-string or duplicate key"
                         )
+                    remaining = _MAX_WRITE_JSON_UTF8_BYTES - string_bytes
+                    string_bytes += _bounded_utf8_string_size(key, remaining, label)
                     canonical_key = str.__str__(key)
                     if canonical_key in copied:
                         raise ValueError(
