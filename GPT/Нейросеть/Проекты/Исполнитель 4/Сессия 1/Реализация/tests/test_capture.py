@@ -404,6 +404,39 @@ def test_preview_rejects_payload_digest_mismatch():
         preview_computation_artifact(request, b"tampered bytes")
 
 
+def test_preview_bounds_request_before_canonical_materialization(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sfra_memory.capture as capture_module
+
+    monkeypatch.setattr(capture_module, "MAX_REQUEST_BYTES", 32)
+
+    def unexpected_materialization(_value):
+        raise AssertionError("oversized request must fail before canonical materialization")
+
+    monkeypatch.setattr(capture_module, "canonical_json_bytes", unexpected_materialization)
+    request = {
+        "format": "sfra.memory.write-request.v1",
+        "schema_version": 1,
+        "request_id": "bounded-preview",
+        "record_kind": "computation_artifact",
+        "actor_type": "assistant",
+        "actor_id": "assistant",
+        "created_at": "2026-12-14T00:00:00Z",
+        "target_type": "artifact",
+        "record": {"large": "x" * 128},
+        "payload_ref": {
+            "path": "payloads/" + "a" * 64 + ".bin",
+            "sha256": "sha256:" + "a" * 64,
+            "byte_size": 1,
+            "media_type": "application/octet-stream",
+        },
+    }
+
+    with pytest.raises(CaptureError, match="configured JSON byte limit"):
+        capture_module.preview_computation_artifact(request, b"x")
+
+
 def test_preview_rejects_high_confidence_secret_material():
     payload = b"-----BEGIN PRIVATE KEY-----"
     request = build_computation_artifact_request(
