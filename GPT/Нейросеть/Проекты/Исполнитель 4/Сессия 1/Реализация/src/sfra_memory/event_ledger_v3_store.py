@@ -1441,6 +1441,17 @@ def _validate_non_taxonomy_event_payload_reference(
             f"candidate EventRecord payload object is not canonical JSON: {exc}"
         ) from None
 
+    if record_kind == "facet_assignment":
+        expected_assignment_event_type = (
+            "facet_assignment_proposed"
+            if payload_record.get("state") == "proposed"
+            else "facet_assignment_reviewed"
+        )
+        if event_type != expected_assignment_event_type:
+            raise MemoryStoreError(
+                "candidate facet-assignment event type does not match its assignment state"
+            )
+
     expected_format, id_field = _EVENT_RECORD_ID_FIELDS[record_kind]
     logical_id = payload_record.get(id_field)
     target = event.get("target")
