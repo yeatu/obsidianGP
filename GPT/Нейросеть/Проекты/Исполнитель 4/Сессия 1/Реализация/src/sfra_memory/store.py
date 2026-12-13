@@ -338,6 +338,10 @@ def _candidate_v3_interaction_entries_identity(
             digest.update(fragment)
     except MemoryStoreError:
         raise
+    except (KeyError, IndexError, RuntimeError):
+        raise MemoryStoreError(
+            "interaction transcript changed while bounded size and digest were being measured"
+        ) from None
     except (CanonicalizationError, RecursionError, TypeError, ValueError, UnicodeError):
         raise MemoryStoreError(
             "interaction transcript cannot be canonically serialized within the configured bounds"
@@ -368,6 +372,10 @@ def _build_candidate_v3_interaction_manifest(
             return None
         except MemoryStoreError:
             raise
+        except (KeyError, IndexError, RuntimeError):
+            raise MemoryStoreError(
+                "interaction transcript changed while bounded chunks were being built"
+            ) from None
         except (RecursionError, TypeError, ValueError, UnicodeError):
             raise MemoryStoreError(
                 "interaction transcript cannot be canonically serialized within the configured bounds"
