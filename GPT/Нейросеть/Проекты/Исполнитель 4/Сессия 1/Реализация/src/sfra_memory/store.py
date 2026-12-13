@@ -29,6 +29,8 @@ from .catalogue_index import (
 )
 from .event_ledger import (
     EVENT_LEDGER_HEAD_PATH,
+    MAX_TAXONOMY_SNAPSHOTS,
+    TAXONOMY_INITIAL_PATH,
     EventIdempotencyConflict as EventLedgerIdempotencyConflict,
     EventLedgerIndexError,
     EventLedgerIndexPair,
@@ -57,6 +59,7 @@ from .facet_engine import (
     validate_assignment_supersession_transition,
     validate_facet_assignment,
     validate_taxonomy,
+    validate_taxonomy_activation_preserves_review_snapshot,
 )
 from .github_gitdata import BranchConflict, MEMORY_BRANCH, MEMORY_ROOT, MAX_BLOB_BYTES
 from .payload_chunk_manifest import (
@@ -905,6 +908,145 @@ class MemoryStore:
         )
         return assignment
 
+    def _candidate_assignment_taxonomy_context(
+        self,
+        head: str,
+        catalogue: Mapping[str, Any],
+        predecessor: Mapping[str, Any],
+    ) -> tuple[dict[str, Mapping[str, Any]], dict[str, str]]:
+        """Load the exact active taxonomy ancestry required by one assignment edge."""
+        current_ref = self._taxonomy_ref(catalogue)
+        current_taxonomy = self._read_current_taxonomy(head, current_ref)
+        current_raw = self._read_exact_candidate_file(head, current_ref["path"])
+        if not isinstance(current_raw, bytes):
+            raise MemoryStoreError("current taxonomy snapshot is missing from the exact candidate commit")
+        current_digest = content_digest(current_raw)
+        if current_ref.get("sha256") is not None and current_ref["sha256"] != current_digest:
+            raise MemoryStoreError("current taxonomy digest changed while loading assignment ancestry")
+
+        snapshots: dict[str, Mapping[str, Any]] = {current_digest: current_taxonomy}
+        aliases: dict[str, str] = {}
+        child = current_taxonomy
+        child_digest = current_digest
+        taxonomy_id = current_taxonomy.get("taxonomy_id")
+        current_version = current_taxonomy.get("version")
+        if not isinstance(taxonomy_id, str) or type(current_version) is not int:
+            raise MemoryStoreError("current taxonomy ancestry identity is malformed")
+
+        for _step in range(MAX_TAXONOMY_SNAPSHOTS):
+            version = child.get("version")
+            if type(version) is not int or version <= 1:
+                break
+            parent_ref = child.get("parent_taxonomy")
+            if (
+                not isinstance(parent_ref, Mapping)
+                or parent_ref.get("taxonomy_id") != taxonomy_id
+                or type(parent_ref.get("version")) is not int
+                or parent_ref["version"] != version - 1
+                or not isinstance(parent_ref.get("sha256"), str)
+                or not re.fullmatch(r"sha256:[0-9a-f]{64}", parent_ref["sha256"])
+            ):
+                raise MemoryStoreError("taxonomy parent chain is not a contiguous exact-version history")
+            parent_version = parent_ref["version"]
+            parent_digest = parent_ref["sha256"]
+            if parent_version == 1:
+                candidate_paths = (TAXONOMY_INITIAL_PATH,)
+            else:
+                digest_hex = parent_digest.split(":", 1)[1]
+                candidate_paths = (
+                    f"{MEMORY_ROOT}taxonomy/{taxonomy_id}-v{parent_version}-active-{digest_hex}.json",
+                    f"{MEMORY_ROOT}taxonomy/{taxonomy_id}-v{parent_version}-review-{digest_hex}.json",
+                )
+            parent_raw = None
+            for candidate_path in candidate_paths:
+                observed = self._read_exact_candidate_file(head, candidate_path)
+                if observed is not None:
+                    if content_digest(observed) != parent_digest:
+                        raise MemoryStoreError("taxonomy parent object does not match its exact digest path")
+                    parent_raw = observed
+                    break
+            if parent_raw is None:
+                raise MemoryStoreError("exact taxonomy parent snapshot is missing from the candidate commit")
+            parent_taxonomy = self._json_object(parent_raw, "taxonomy ancestry parent")
+            self._validate_taxonomy_snapshot(head, parent_taxonomy)
+            if (
+                parent_taxonomy.get("taxonomy_id") != taxonomy_id
+                or parent_taxonomy.get("version") != parent_version
+                or (
+                    parent_version == 1
+                    and (
+                        parent_taxonomy.get("status") != "draft"
+                        or parent_taxonomy.get("parent_taxonomy") is not None
+                    )
+                )
+                or (
+                    parent_version > 1
+                    and parent_taxonomy.get("status") not in {"active", "review"}
+                )
+            ):
+                raise MemoryStoreError("taxonomy parent snapshot identity or status is inconsistent")
+            snapshots[parent_digest] = parent_taxonomy
+            child = parent_taxonomy
+            child_digest = parent_digest
+        else:
+            raise MemoryStoreError("taxonomy ancestry exceeds the bounded snapshot limit")
+
+        predecessor_ref = predecessor.get("taxonomy")
+        if not isinstance(predecessor_ref, Mapping):
+            raise MemoryStoreError("assignment predecessor has no taxonomy reference")
+        predecessor_digest = predecessor_ref.get("taxonomy_sha256")
+        predecessor_version = predecessor_ref.get("version")
+        if (
+            predecessor_ref.get("taxonomy_id") != taxonomy_id
+            or type(predecessor_version) is not int
+            or not isinstance(predecessor_digest, str)
+            or not re.fullmatch(r"sha256:[0-9a-f]{64}", predecessor_digest)
+        ):
+            raise MemoryStoreError("assignment predecessor taxonomy reference is malformed")
+        if predecessor_digest not in snapshots:
+            if predecessor_version >= current_version or predecessor_version <= 1:
+                raise MemoryStoreError("assignment predecessor taxonomy is not in the exact current ancestry")
+            digest_hex = predecessor_digest.split(":", 1)[1]
+            review_path = (
+                f"{MEMORY_ROOT}taxonomy/{taxonomy_id}-v{predecessor_version}-review-{digest_hex}.json"
+            )
+            review_raw = self._read_exact_candidate_file(head, review_path)
+            if (
+                not isinstance(review_raw, bytes)
+                or content_digest(review_raw) != predecessor_digest
+            ):
+                raise MemoryStoreError("assignment predecessor review snapshot is missing or corrupt")
+            review_taxonomy = self._json_object(review_raw, "predecessor review taxonomy")
+            self._validate_taxonomy_snapshot(head, review_taxonomy)
+            active_digest = next(
+                (
+                    digest for digest, snapshot in snapshots.items()
+                    if snapshot.get("taxonomy_id") == taxonomy_id
+                    and snapshot.get("version") == predecessor_version
+                    and snapshot.get("status") == "active"
+                ),
+                None,
+            )
+            active_taxonomy = snapshots.get(active_digest) if active_digest is not None else None
+            if (
+                review_taxonomy.get("taxonomy_id") != taxonomy_id
+                or review_taxonomy.get("version") != predecessor_version
+                or review_taxonomy.get("status") != "review"
+                or not isinstance(active_taxonomy, Mapping)
+            ):
+                raise MemoryStoreError("assignment predecessor review snapshot has no exact active successor")
+            try:
+                validate_taxonomy_activation_preserves_review_snapshot(
+                    review_taxonomy,
+                    active_taxonomy,
+                )
+            except FacetValidationError:
+                raise MemoryStoreError("assignment predecessor review snapshot differs from its approved active version") from None
+            snapshots[predecessor_digest] = review_taxonomy
+            aliases[predecessor_digest] = active_digest
+
+        return snapshots, aliases
+
     def _validate_candidate_facet_assignment_append(
         self,
         head: str,
@@ -1016,12 +1158,21 @@ class MemoryStore:
                     transition_validator = validate_assignment_reopen_transition
                 else:
                     transition_validator = validate_assignment_review_transition
+                taxonomy_snapshots, taxonomy_digest_aliases = (
+                    self._candidate_assignment_taxonomy_context(
+                        head,
+                        catalogue,
+                        predecessor,
+                    )
+                )
                 transition_validator(
                     assignment,
                     [predecessor],
                     actor_type=actor_type,
                     actor_id=actor_id,
                     event_created_at=event_created_at,
+                    taxonomy_snapshots=taxonomy_snapshots,
+                    taxonomy_digest_aliases=taxonomy_digest_aliases,
                 )
             return cardinality_one
         except (FacetValidationError, FacetAssignmentLineageError) as exc:
