@@ -154,6 +154,120 @@ def _copy_bounded_write_mapping(
     return copied
 
 
+
+_MAX_WRITE_JSON_DEPTH = 64
+
+
+def _copy_bounded_json_value(value: Any, *, label: str) -> Any:
+    """Normalize caller-owned JSON data without trusting builtin subclasses.
+
+    Mapping members and sequence elements share one hard item budget. Builtin
+    container methods are used directly for subclasses so overridden
+    __iter__, __getitem__, __len__, items(), and get() hooks are not invoked.
+    """
+    item_count = 0
+    active: set[int] = set()
+
+    def copy_item(item: Any, depth: int) -> Any:
+        nonlocal item_count
+        if depth > _MAX_WRITE_JSON_DEPTH:
+            raise ValueError(f"{label} exceeds the configured JSON nesting limit")
+
+        if item is None or type(item) is bool:
+            return item
+        if isinstance(item, str):
+            return str.__str__(item)
+        if isinstance(item, int):
+            return int.__int__(item)
+        if isinstance(item, float):
+            return float.__float__(item)
+
+        if isinstance(item, Mapping):
+            identity = id(item)
+            if identity in active:
+                raise ValueError(f"{label} contains a circular JSON mapping")
+            active.add(identity)
+            copied: dict[str, Any] = {}
+            try:
+                if isinstance(item, dict):
+                    iterator = iter(dict.items(item))
+                    is_builtin_dict = True
+                else:
+                    iterator = iter(item)
+                    is_builtin_dict = False
+                for entry in iterator:
+                    item_count += 1
+                    if item_count > _MAX_WRITE_MAPPING_ITEMS:
+                        raise ValueError(
+                            f"{label} exceeds the configured object member-count limit"
+                        )
+                    if is_builtin_dict:
+                        key, child = entry
+                    else:
+                        key = entry
+                        child = item[key]
+                    if not isinstance(key, str):
+                        raise ValueError(
+                            f"{label} contains a non-string or duplicate key"
+                        )
+                    canonical_key = str.__str__(key)
+                    if canonical_key in copied:
+                        raise ValueError(
+                            f"{label} contains a non-string or duplicate key"
+                        )
+                    copied[canonical_key] = copy_item(child, depth + 1)
+            finally:
+                active.remove(identity)
+            return copied
+
+        if isinstance(item, list):
+            identity = id(item)
+            if identity in active:
+                raise ValueError(f"{label} contains a circular JSON sequence")
+            active.add(identity)
+            try:
+                size = list.__len__(item)
+                result = []
+                for index in range(size):
+                    item_count += 1
+                    if item_count > _MAX_WRITE_MAPPING_ITEMS:
+                        raise ValueError(
+                            f"{label} exceeds the configured JSON item-count limit"
+                        )
+                    result.append(copy_item(list.__getitem__(item, index), depth + 1))
+                return result
+            finally:
+                active.remove(identity)
+
+        if isinstance(item, tuple):
+            identity = id(item)
+            if identity in active:
+                raise ValueError(f"{label} contains a circular JSON sequence")
+            active.add(identity)
+            try:
+                size = tuple.__len__(item)
+                result = []
+                for index in range(size):
+                    item_count += 1
+                    if item_count > _MAX_WRITE_MAPPING_ITEMS:
+                        raise ValueError(
+                            f"{label} exceeds the configured JSON item-count limit"
+                        )
+                    result.append(copy_item(tuple.__getitem__(item, index), depth + 1))
+                return tuple(result)
+            finally:
+                active.remove(identity)
+
+        raise ValueError(f"{label} contains a value that is not JSON-compatible")
+
+    try:
+        return copy_item(value, 0)
+    except ValueError:
+        raise
+    except Exception:
+        raise ValueError(f"{label} could not be normalized safely") from None
+
+
 def _iter_canonical_json_bytes(
     value: Any,
     *,
@@ -1499,7 +1613,7 @@ class MemoryStore:
         if actor_type != "user" or not isinstance(actor_id, str) or not actor_id:
             raise ValueError("taxonomy proposals require an authenticated user actor")
         self._parse_time(created_at)
-        candidate = _copy_bounded_write_mapping(taxonomy, label="taxonomy")
+        candidate = _copy_bounded_json_value(taxonomy, label="taxonomy")
         if candidate.get("status") != "review" or candidate.get("review") is not None:
             raise MemoryStoreError("a proposed taxonomy must be in review state without a review decision")
         if candidate.get("created_at") != created_at:
@@ -1665,7 +1779,7 @@ class MemoryStore:
         created_at: str,
     ) -> AppendResult:
         """Persist an interaction, externalizing large full transcripts into immutable chunks."""
-        interaction = _copy_bounded_write_mapping(record, label="record")
+        interaction = _copy_bounded_json_value(record, label="record")
         entries = interaction.get("entries")
         if type(entries) is not list:
             raise ValueError("interaction entries must be a list")
@@ -1727,7 +1841,7 @@ class MemoryStore:
         if len(payload) > _MAX_ARTIFACT_BYTES:
             raise MemoryStoreError("artifact payload exceeds the configured total size limit")
 
-        artifact = _copy_bounded_write_mapping(record, label="record")
+        artifact = _copy_bounded_json_value(record, label="record")
         payload_meta = artifact.get("payload")
         if not isinstance(payload_meta, Mapping):
             raise ValueError("artifact payload metadata must be an object")
@@ -2072,7 +2186,7 @@ class MemoryStore:
             raise ValueError("actor identity is invalid")
         if not isinstance(record, Mapping):
             raise ValueError("record must be a mapping")
-        record = _copy_bounded_write_mapping(record, label="record")
+        record = _copy_bounded_json_value(record, label="record")
         if not isinstance(target_type, str) or not target_type:
             raise ValueError("target_type is required")
         timestamp = self._parse_time(created_at)
@@ -2314,7 +2428,7 @@ class MemoryStore:
             raise ValueError("actor identity is invalid")
         if not isinstance(record, Mapping):
             raise ValueError("record must be a mapping")
-        record = _copy_bounded_write_mapping(record, label="record")
+        record = _copy_bounded_json_value(record, label="record")
         if not isinstance(target_type, str) or not target_type:
             raise ValueError("target_type is required")
         expected_target_type = {
@@ -3024,7 +3138,7 @@ class MemoryStore:
         created_at: str,
     ) -> AppendResult:
         """Persist an interaction and, when needed, its transcript chunks in v2."""
-        interaction = _copy_bounded_write_mapping(record, label="record")
+        interaction = _copy_bounded_json_value(record, label="record")
         entries = interaction.get("entries")
         if type(entries) is not list:
             raise ValueError("interaction entries must be a list")
@@ -3090,7 +3204,7 @@ class MemoryStore:
             raise ValueError("artifact payload must be non-empty bytes")
         if len(payload) > _MAX_ARTIFACT_BYTES:
             raise MemoryStoreError("artifact payload exceeds the configured total size limit")
-        artifact = _copy_bounded_write_mapping(record, label="record")
+        artifact = _copy_bounded_json_value(record, label="record")
         payload_meta = artifact.get("payload")
         if not isinstance(payload_meta, Mapping):
             raise ValueError("artifact payload metadata must be an object")
