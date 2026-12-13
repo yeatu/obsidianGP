@@ -402,6 +402,24 @@ def test_cardinality_one_representative_preserves_v1_value_equality_and_grouping
     assert cardinality_group_key_for_assignment(superseded, cardinality_one=True) == group_key
     assert cardinality_group_key_for_assignment(existing, cardinality_one=False) is None
 
+    # The lineage sidecar permits another EventRecord to reference the same
+    # immutable assignment object. This is not a state transition and does not
+    # require a self-predecessor edge.
+    index.append_assignment_event(
+        sequence=2,
+        event_sha256=sha(b"duplicate-existing-event"),
+        assignment_sha256=existing_sha,
+        assignment_id=existing_id,
+        cardinality_group_key=group_key,
+    )
+    validate_cardinality_one_assignment(
+        index,
+        existing,
+        cardinality_one=True,
+        load_assignment=lambda digest: existing,
+        before_sequence=2,
+    )
+
     # Taxonomy version is intentionally absent from the v1 target+facet group key.
     changed_taxonomy = dict(existing, taxonomy={"taxonomy_id": "other", "version": 99})
     assert cardinality_group_key_for_assignment(
