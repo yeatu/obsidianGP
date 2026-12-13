@@ -928,7 +928,9 @@ def test_v3_store_bounds_caller_record_mapping_before_copying():
         def __iter__(self):
             for index in range(60_000):
                 self.iterated += 1
-                yield f"field-{index}"
+                # Keep aggregate key bytes below their independent ceiling so
+                # this fixture exercises the item-count guard deterministically.
+                yield f"k{index:x}"
 
         def __getitem__(self, key):
             return 0
