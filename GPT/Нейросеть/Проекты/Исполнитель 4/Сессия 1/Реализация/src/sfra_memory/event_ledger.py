@@ -3215,7 +3215,8 @@ def audit_event_ledger_stream(
                         )
                     target_content_hash = assignment_target.get("content_hash")
                     if (
-                        target_content_hash is not None
+                        assignment_target_type in {"entity", "relation"}
+                        and target_content_hash is not None
                         and not entity_registry_audit.contains_target_revision(
                             assignment_target_type,
                             assignment_target_id,
