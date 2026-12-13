@@ -25,6 +25,20 @@ _MAX_MARKDOWN_DOCUMENT_BYTES = 32 * 1024 * 1024
 _MAX_TOTAL_MARKDOWN_BYTES = 2 * 1024 * 1024 * 1024
 
 
+def resolve_path_without_symlinks(path: Path, label: str) -> Path:
+    """Reject symlinks in the supplied path before resolving it canonically."""
+    try:
+        candidate = Path(path).expanduser().absolute()
+        for component in (candidate, *candidate.parents):
+            if component.is_symlink():
+                raise PilotFailure(f"{label} path contains a symbolic link")
+        return candidate.resolve(strict=True)
+    except PilotFailure:
+        raise
+    except (OSError, RuntimeError, ValueError):
+        raise PilotFailure(f"{label} path cannot be resolved safely") from None
+
+
 def validate_full_commit_sha(value: str, label: str) -> str:
     if not isinstance(value, str) or _FULL_COMMIT_SHA_RE.fullmatch(value) is None:
         raise PilotFailure(f"{label} must be a full lowercase 40-character commit SHA")
@@ -712,8 +726,16 @@ def main():
     parser.add_argument("--source-root", type=Path, required=True)
     args = parser.parse_args()
 
-    source_git = args.source_git_root.resolve(strict=True)
-    source_root = args.source_root.resolve(strict=True)
+    # Preserve the user-supplied path until every ancestor is checked.
+    # Resolving first would erase evidence that an input traversed a symlink.
+    source_git = resolve_path_without_symlinks(
+        args.source_git_root,
+        "source Git checkout",
+    )
+    source_root = resolve_path_without_symlinks(
+        args.source_root,
+        "source root",
+    )
     source_sha = validate_full_commit_sha(os.environ["SFRA_SOURCE_SHA"], "source SHA")
     code_sha = validate_full_commit_sha(os.environ["SFRA_CODE_SHA"], "code SHA")
     run_id = os.environ["SFRA_RUN_ID"]
