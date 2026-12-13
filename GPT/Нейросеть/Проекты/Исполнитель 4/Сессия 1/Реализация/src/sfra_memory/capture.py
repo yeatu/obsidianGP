@@ -13,6 +13,7 @@ import os
 from pathlib import Path
 import re
 import sqlite3
+import stat
 import unicodedata
 import tempfile
 from typing import Any
@@ -615,6 +616,17 @@ def preview_computation_artifact_batch(
     }
 
 
+def _capture_capture_stat_signature(info: os.stat_result) -> tuple[int, int, int, int, int, int]:
+    return (
+        info.st_dev,
+        info.st_ino,
+        info.st_mode,
+        info.st_size,
+        info.st_mtime_ns,
+        info.st_ctime_ns,
+    )
+
+
 def _check_no_symlink_components(path: Path) -> None:
     absolute = path.absolute()
     for parent in (absolute, *absolute.parents):
@@ -652,7 +664,7 @@ def _read_existing_payload_bounded(path: Path, expected: bytes) -> bytes:
         if (
             not stat.S_ISREG(before.st_mode)
             or before.st_size != expected_size
-            or _stat_signature(before) != _stat_signature(before_path)
+            or _capture_stat_signature(before) != _capture_stat_signature(before_path)
         ):
             raise CaptureError("existing content-addressed payload changed before reading")
 
@@ -671,8 +683,8 @@ def _read_existing_payload_bounded(path: Path, expected: bytes) -> bytes:
         except OSError:
             raise CaptureError("existing content-addressed payload changed while reading") from None
         if (
-            _stat_signature(before) != _stat_signature(after)
-            or _stat_signature(after) != _stat_signature(after_path)
+            _capture_stat_signature(before) != _capture_stat_signature(after)
+            or _capture_stat_signature(after) != _capture_stat_signature(after_path)
         ):
             raise CaptureError("existing content-addressed payload changed while reading")
         return bytes(data)
