@@ -155,4 +155,5 @@ def install_reader_event_ledger(
         "event_id": last_event_id,
         "event_sha256": last_event_sha,
     }
+    catalogue["updated_at"] = entries[-1][0]["created_at"]
     port.files["memory/v1/catalogue/current.json"] = canonical_json_bytes(catalogue)
