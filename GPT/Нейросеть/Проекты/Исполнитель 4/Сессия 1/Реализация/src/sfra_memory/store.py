@@ -755,11 +755,12 @@ class MemoryStore:
                         head,
                         digest,
                     ),
-                    before_sequence=(
-                        replay_reference[0]
+                    prior_reference=(
+                        lineage.get_assignment_reference(assignment["assignment_id"])
                         if replay_reference is not None
-                        else next_sequence
+                        else None
                     ),
+                    use_prior_reference=replay_reference is not None,
                 )
 
             has_predecessor = assignment.get("supersedes") is not None
