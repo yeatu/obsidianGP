@@ -965,3 +965,26 @@ def test_capture_digest_reference_deduplication_is_linear_for_unhashable_str_sub
 
     assert [str(item) for item in result] == [str(item) for item in unique]
     assert CountingDigest.comparisons < len(values)
+
+
+def test_capture_digest_refs_returns_builtin_strings_before_canonical_validation() -> None:
+    class HostileDigest(str):
+        __hash__ = None
+
+        def __eq__(self, other: object) -> bool:
+            raise AssertionError("caller-defined digest equality must not run")
+
+        def __ne__(self, other: object) -> bool:
+            raise AssertionError("caller-defined digest inequality must not run")
+
+    raw = "sha256:" + "a" * 64
+    values = [HostileDigest(raw), HostileDigest(raw)]
+
+    result = _digest_refs(values, "interaction_refs")
+
+    assert len(result) == 1
+    assert type(result[0]) is str
+    assert result[0] == raw
+    assert canonical_json_bytes({"interaction_refs": result}) == (
+        b'{"interaction_refs":["' + raw.encode("ascii") + b'"]}'
+    )

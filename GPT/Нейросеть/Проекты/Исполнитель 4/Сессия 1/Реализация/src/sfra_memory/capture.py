@@ -245,7 +245,7 @@ def _digest_refs(values: Sequence[str], label: str) -> list[str]:
         digest_key = str.encode(value, "ascii")
         if digest_key not in seen:
             seen.add(digest_key)
-            result.append(value)
+            result.append(digest_key.decode("ascii"))
     return result
 
 
