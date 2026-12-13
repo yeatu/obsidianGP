@@ -6993,3 +6993,91 @@ def test_v3_typed_assignment_accepts_hash_of_prior_immutable_entity_revision() -
     assert audited.event_count == audited.verified_event_count == 3
     assert audited.facet_assignment_events_verified == 1
     assert audited.orphan_facet_assignment_reference_count == 0
+
+
+def test_v3_public_auditor_rejects_typed_target_hash_from_another_revision(monkeypatch) -> None:
+    from sfra_memory.event_ledger import (
+        EventLedgerStreamAuditError,
+        audit_event_ledger_stream,
+    )
+
+    port = _candidate_port()
+    taxonomy_sha = _seed_v3_assignment_environment(port)
+    _install_candidate_knowledge_schema(port)
+    snapshot = port.snapshots[port.head]
+
+    taxonomy_path = "memory/v1/taxonomy/core-v1.json"
+    taxonomy = json.loads(snapshot[taxonomy_path])
+    facet = next(item for item in taxonomy["facets"] if item.get("facet_id") == "artifact.kind")
+    facet["applies_to"] = sorted(set(facet["applies_to"]) | {"entity"})
+    taxonomy_bytes = canonical_json_bytes(taxonomy)
+    taxonomy_sha = content_digest(taxonomy_bytes)
+    snapshot[taxonomy_path] = taxonomy_bytes
+
+    catalogue_path = "memory/v1/catalogue/current.json"
+    catalogue = json.loads(snapshot[catalogue_path])
+    catalogue["taxonomy"]["sha256"] = taxonomy_sha
+    snapshot[catalogue_path] = canonical_json_bytes(catalogue)
+
+    assignment_schema_path = "memory/v1/schemas/facet-assignment.schema.json"
+    assignment_schema = json.loads(snapshot[assignment_schema_path])
+    assignment_schema["properties"]["target"]["properties"]["target_type"] = {
+        "enum": ["artifact", "entity"]
+    }
+    snapshot[assignment_schema_path] = canonical_json_bytes(assignment_schema)
+
+    store = MemoryStore(port)
+    entity = _candidate_entity_record(
+        "sfra",
+        "person",
+        "fixture/auditor-wrong-target-revision",
+        "Synthetic auditor exact-hash target",
+    )
+    appended_entity = store.append_record_v3(
+        entity,
+        record_kind="knowledge_record",
+        event_id="store-v3-auditor-exact-hash-entity",
+        actor_type="system",
+        actor_id="synthetic-v3-test",
+        created_at=entity["created_at"],
+        target_type="entity",
+    )
+
+    assignment = _v3_assignment_with_taxonomy(
+        taxonomy_sha,
+        created_at="2026-12-13T00:08:00Z",
+    )
+    assignment["target"].update({
+        "target_type": "entity",
+        "target_id": entity["body"]["entity"]["entity_id"],
+        "content_hash": "sha256:" + "f" * 64,
+    })
+    assignment["assignment_id"] = logical_record_id(assignment, "assignment_id")
+
+    # Bypass only the Store membership guard to model a previously persisted,
+    # corrupted legacy snapshot. The independent EventLedger Auditor must
+    # still bind the supplied digest to the prior immutable Registry object.
+    monkeypatch.setattr(
+        store,
+        "_validate_candidate_entity_registry_append",
+        lambda *_args, **_kwargs: None,
+    )
+    appended_assignment = store.append_record_v3(
+        **_v3_assignment_args(
+            assignment,
+            "store-v3-auditor-wrong-exact-hash-assignment",
+        )
+    )
+
+    with pytest.raises(
+        EventLedgerStreamAuditError,
+        match="facet assignment entity target content hash does not match a prior Entity Registry revision",
+    ):
+        audit_event_ledger_stream(
+            port,
+            appended_assignment.commit_sha,
+            page_size=1,
+        )
+
+    assert appended_assignment.sequence == appended_entity.sequence + 1
+    assert port.head == appended_assignment.commit_sha
