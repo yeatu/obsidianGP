@@ -1277,7 +1277,7 @@ def test_capture_mapping_preflights_multibyte_string_value_before_copy(
             source_binding=_source_binding(),
             producer={
                 "component": "fixture",
-                "version": UntrustedUnicode("é" * 40),
+                "version": UntrustedUnicode("é" * 20),
             },
             payload_bytes=b"small payload",
             media_type="application/octet-stream",
