@@ -79,11 +79,16 @@ def _source_inventory(
                     if not entry.is_file(follow_symlinks=False):
                         raise ValueError("source tree contains a non-regular entry")
                     if path.suffix.lower() == ".md":
+                        if len(raw_paths) >= MAX_MARKDOWN_DOCUMENTS:
+                            raise ValueError("source tree exceeds the Markdown document limit")
                         raw_paths.append(path)
                 except OSError as exc:
                     raise ValueError("source tree changed during safe enumeration") from exc
     else:
-        raw_paths = [Path(item) for item in markdown_files]
+        for item in markdown_files:
+            if len(raw_paths) >= MAX_MARKDOWN_DOCUMENTS:
+                raise ValueError("source tree exceeds the Markdown document limit")
+            raw_paths.append(Path(item))
 
     if len(raw_paths) > MAX_MARKDOWN_DOCUMENTS:
         raise ValueError("source tree exceeds the Markdown document limit")
