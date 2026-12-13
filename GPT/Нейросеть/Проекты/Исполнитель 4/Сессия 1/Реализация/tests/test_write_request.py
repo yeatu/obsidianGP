@@ -601,6 +601,37 @@ def test_sensitive_value_scanner_still_rejects_secrets_in_deep_nested_values() -
     with pytest.raises(MemoryWriteRequestError, match="credential-like field"):
         _scan_sensitive_value(root)
 
+def test_regular_file_reader_fails_closed_without_race_safe_open_capabilities(
+    tmp_path,
+    monkeypatch,
+) -> None:
+    import sfra_memory.write_request as write_request_module
+
+    root = tmp_path / "checked"
+    root.mkdir()
+    target = root / "payload.bin"
+    target.write_bytes(b"safe")
+
+    opened = False
+    original_open = write_request_module.os.open
+
+    def observe_open(*args, **kwargs):
+        nonlocal opened
+        opened = True
+        return original_open(*args, **kwargs)
+
+    monkeypatch.setattr(write_request_module, "_SUPPORTS_OPEN_DIR_FD", False)
+    monkeypatch.setattr(write_request_module.os, "open", observe_open)
+
+    with pytest.raises(
+        MemoryWriteRequestError,
+        match="cannot be opened safely on this platform",
+    ):
+        write_request_module._read_regular_file(target, root, max_bytes=16)
+
+    assert opened is False
+
+
 def test_regular_file_reader_rejects_growth_after_size_preflight(tmp_path, monkeypatch) -> None:
     import sfra_memory.write_request as write_request_module
 

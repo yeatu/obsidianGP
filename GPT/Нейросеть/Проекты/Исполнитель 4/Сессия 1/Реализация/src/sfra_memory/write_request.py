@@ -17,7 +17,10 @@ from .store import AppendResult, MemoryStore
 MAX_REQUEST_BYTES = 512 * 1024
 MAX_PAYLOAD_BYTES = 20 * 1024 * 1024
 _SUPPORTS_OPEN_DIR_FD = (
-    os.name == "posix" and os.open in getattr(os, "supports_dir_fd", set())
+    os.name == "posix"
+    and os.open in getattr(os, "supports_dir_fd", set())
+    and bool(getattr(os, "O_NOFOLLOW", 0))
+    and bool(getattr(os, "O_DIRECTORY", 0))
 )
 _REQUEST_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 _PAYLOAD_PATH_RE = re.compile(r"^payloads/[0-9a-f]{64}\.bin$")
@@ -89,6 +92,13 @@ class MemoryWriteRequestError(ValueError):
 
 
 def _read_regular_file(path: Path, root: Path, *, max_bytes: int) -> bytes:
+    # There is no safe path-based fallback: without fd-relative traversal and
+    # both no-follow flags, a checked path can be swapped for a symlink before
+    # open. Fail before opening any file.
+    if not _SUPPORTS_OPEN_DIR_FD:
+        raise MemoryWriteRequestError(
+            "inbox input cannot be opened safely on this platform"
+        )
     root_abs = root.absolute()
     root_resolved = root.resolve(strict=True)
     for parent in (root_abs, *root_abs.parents):
@@ -115,34 +125,25 @@ def _read_regular_file(path: Path, root: Path, *, max_bytes: int) -> bytes:
     # On POSIX, pin the root and each child directory with openat/O_NOFOLLOW.
     # This prevents a checked parent directory from being swapped for a
     # symlink after the lexical/realpath checks and before the file is opened.
-    directory_flags = (
-        os.O_RDONLY
-        | getattr(os, "O_BINARY", 0)
-        | getattr(os, "O_DIRECTORY", 0)
-        | getattr(os, "O_NOFOLLOW", 0)
-    )
-    file_flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
-    supports_dir_fd = _SUPPORTS_OPEN_DIR_FD
+    directory_flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | os.O_DIRECTORY | os.O_NOFOLLOW
+    file_flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | os.O_NOFOLLOW
     root_descriptor = None
     owned_parent_descriptor = None
     descriptor = None
     try:
-        if supports_dir_fd:
-            root_descriptor = os.open(root_abs.anchor, directory_flags)
-            for part in root_abs.parts[1:]:
-                next_descriptor = os.open(part, directory_flags, dir_fd=root_descriptor)
-                os.close(root_descriptor)
-                root_descriptor = next_descriptor
-            current_directory = root_descriptor
-            for part in relative.parts[:-1]:
-                next_descriptor = os.open(part, directory_flags, dir_fd=current_directory)
-                if owned_parent_descriptor is not None:
-                    os.close(owned_parent_descriptor)
-                owned_parent_descriptor = next_descriptor
-                current_directory = next_descriptor
-            descriptor = os.open(relative.parts[-1], file_flags, dir_fd=current_directory)
-        else:
-            descriptor = os.open(resolved, file_flags)
+        root_descriptor = os.open(root_abs.anchor, directory_flags)
+        for part in root_abs.parts[1:]:
+            next_descriptor = os.open(part, directory_flags, dir_fd=root_descriptor)
+            os.close(root_descriptor)
+            root_descriptor = next_descriptor
+        current_directory = root_descriptor
+        for part in relative.parts[:-1]:
+            next_descriptor = os.open(part, directory_flags, dir_fd=current_directory)
+            if owned_parent_descriptor is not None:
+                os.close(owned_parent_descriptor)
+            owned_parent_descriptor = next_descriptor
+            current_directory = next_descriptor
+        descriptor = os.open(relative.parts[-1], file_flags, dir_fd=current_directory)
 
         before = os.fstat(descriptor)
         if not stat.S_ISREG(before.st_mode):
