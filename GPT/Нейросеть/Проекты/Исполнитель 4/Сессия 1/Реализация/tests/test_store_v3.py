@@ -7138,28 +7138,22 @@ def test_v3_streaming_encoder_preflights_object_member_count_before_keys_materia
 
     monkeypatch.setattr(store_module, "_MAX_ARTIFACT_BYTES", 256)
     entry = TrackedKeysDict({f"field-{index}": 0 for index in range(64)})
-    port = _candidate_port()
-    original_head = port.head
-    interaction = sample_interaction(content="")
-    interaction["entries"] = [entry]
 
+    # Exercise the bounded encoder directly. High-level Interaction writes
+    # intentionally accept only built-in JSON containers, while this low-level
+    # path retains base-storage traversal for dict subclasses.
     with pytest.raises(
         MemoryStoreError,
         match="interaction transcript exceeds the configured total size limit",
     ):
-        MemoryStore(port).append_interaction_record_v3(
-            interaction,
-            event_id="store-v3-object-member-preflight",
-            actor_type="user",
-            actor_id="synthetic-test",
-            created_at=interaction["created_at"],
+        list(
+            store_module._iter_canonical_json_bytes(
+                entry,
+                maximum_bytes=store_module._MAX_ARTIFACT_BYTES,
+            )
         )
 
     assert entry.keys_called is False
-    assert port.head == original_head
-    assert port.commits == 0
-    assert len(port.snapshots) == 1
-
 
 def test_v3_streaming_encoder_matches_canonical_json_for_deep_valid_values() -> None:
     from sfra_memory import store as store_module
