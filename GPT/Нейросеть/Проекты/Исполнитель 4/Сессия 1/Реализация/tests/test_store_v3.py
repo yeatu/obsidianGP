@@ -11830,14 +11830,17 @@ def test_v3_store_assignment_predecessor_reads_scale_linearly_with_long_successo
 
     assignment_object_paths: set[str] = set()
     assignment_object_reads: list[str] = []
-    original_read_file = port.read_file
+    # The candidate port's exact-read capability is read_file_streaming;
+    # _read_exact_candidate_file prefers that method over read_file. Count at
+    # the capability actually used by Store, not only at the legacy fallback.
+    original_streaming_read = port.read_file_streaming
 
     def count_assignment_object_reads(commit_sha: str, path: str):
         if path in assignment_object_paths:
             assignment_object_reads.append(path)
-        return original_read_file(commit_sha, path)
+        return original_streaming_read(commit_sha, path)
 
-    port.read_file = count_assignment_object_reads
+    port.read_file_streaming = count_assignment_object_reads
 
     def created_at(sequence: int) -> str:
         return f"2026-12-13T04:{sequence // 60:02d}:{sequence % 60:02d}Z"
