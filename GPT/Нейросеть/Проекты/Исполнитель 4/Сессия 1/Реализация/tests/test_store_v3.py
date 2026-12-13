@@ -11318,3 +11318,46 @@ def test_v3_direct_record_append_rejects_logical_id_overhead_at_blob_boundary() 
     assert port.head == original_head
     assert port.commits == 0
     assert len(port.snapshots) == 1
+
+def test_v3_direct_record_append_rejects_nested_mutation_between_id_and_serialization(monkeypatch) -> None:
+    import sfra_memory.event_ledger_v3_store as v3_writer
+
+    port = _candidate_port()
+    original_head = port.head
+    record = sample_interaction(content="")
+    record["synthetic_extension"] = {"value": "before"}
+    original_serializer = v3_writer.canonical_json_bytes
+    mutation_seen = False
+
+    def mutate_before_serialization(value):
+        nonlocal mutation_seen
+        if (
+            isinstance(value, dict)
+            and "interaction_id" in value
+            and value.get("synthetic_extension", {}).get("value") == "before"
+            and not mutation_seen
+        ):
+            value["synthetic_extension"]["value"] = "after"
+            mutation_seen = True
+        return original_serializer(value)
+
+    monkeypatch.setattr(v3_writer, "canonical_json_bytes", mutate_before_serialization)
+
+    with pytest.raises(
+        MemoryStoreError,
+        match="record changed during canonical serialization",
+    ):
+        MemoryStore(port).append_record_v3(
+            record,
+            record_kind="interaction_record",
+            event_id="store-v3-record-mutated-between-id-and-object-serialization",
+            actor_type="user",
+            actor_id="synthetic-test",
+            created_at=record["created_at"],
+            target_type="interaction",
+        )
+
+    assert mutation_seen is True
+    assert port.head == original_head
+    assert port.commits == 0
+    assert len(port.snapshots) == 1
