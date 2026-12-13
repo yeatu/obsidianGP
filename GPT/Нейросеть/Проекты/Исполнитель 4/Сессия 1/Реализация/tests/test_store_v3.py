@@ -2901,6 +2901,126 @@ def test_v3_store_assignment_is_visible_to_public_reader_facet_query_at_exact_co
     }
 
 
+def test_v3_reader_rejects_unverified_supersession_before_facet_suppression(
+    monkeypatch,
+) -> None:
+    from sfra_memory.reader import MemoryReadError, MemoryReader
+
+    port = _candidate_port()
+    taxonomy_sha = _seed_v3_assignment_environment(port)
+    store = MemoryStore(port)
+
+    source_commit = "a" * 40
+    artifact_created_at = "2026-12-13T03:10:00Z"
+    artifact = {
+        "format": "sfra.computation-artifact.v1",
+        "schema_version": 1,
+        "artifact_kind": "b1_context_pack",
+        "created_at": artifact_created_at,
+        "source_binding": {
+            "repository": "yeatu/obsidianGP",
+            "branch": "main",
+            "commit_sha": source_commit,
+            "scope": "ГП/",
+        },
+        "producer": {"component": "B1", "version": "1.0", "schema_version": 1},
+        "payload": {"media_type": "application/octet-stream"},
+    }
+    artifact_payload = b"synthetic assignment target for unverified successor"
+    appended_artifact = store.append_artifact_payload_v3(
+        artifact,
+        artifact_payload,
+        event_id="store-v3-reader-unverified-successor-artifact",
+        actor_type="system",
+        actor_id="synthetic-reader-test",
+        created_at=artifact_created_at,
+    )
+    persisted_artifact = json.loads(
+        port.snapshots[appended_artifact.commit_sha][appended_artifact.object_path]
+    )
+
+    proposal = _v3_assignment_with_taxonomy(
+        taxonomy_sha,
+        created_at="2026-12-13T03:11:00Z",
+    )
+    proposal["target"].update({
+        "target_id": appended_artifact.logical_id,
+        "content_hash": persisted_artifact["payload"]["sha256"],
+        "source_commit_sha": source_commit,
+    })
+    proposal["assignment_id"] = logical_record_id(proposal, "assignment_id")
+    appended_proposal = store.append_record_v3(
+        **_v3_assignment_args(
+            proposal,
+            "store-v3-reader-unverified-successor-proposal",
+        )
+    )
+
+    valid_reader = MemoryReader(port)
+    valid_result = valid_reader.query_memory_records(
+        [{"facet_id": "artifact.kind", "value": "artifact.kind.one"}],
+        states=("proposed",),
+        families=("artifacts",),
+        limit=10,
+        commit_sha=appended_proposal.commit_sha,
+    )
+    assert valid_result["total_matches"] == 1
+    assert valid_result["results"][0]["object_sha256"] == appended_artifact.object_sha256
+
+    # Bypass only the Store's semantic transition guard to model a corrupted
+    # historical candidate snapshot. Schema, canonical object identity,
+    # EventRecord classification and lineage indexes remain real. The owner
+    # identity in the immutable EventRecord deliberately disagrees with the
+    # reviewer claimed by the supersession payload.
+    monkeypatch.setattr(
+        store,
+        "_validate_candidate_facet_assignment_append",
+        lambda *_args, **_kwargs: True,
+    )
+    review_time = "2026-12-13T03:12:00Z"
+    invalid_successor = dict(proposal)
+    invalid_successor.update({
+        "state": "superseded",
+        "origin": "reviewer",
+        "created_at": review_time,
+        "supersedes": proposal["assignment_id"],
+        "review": {
+            "reviewer": "synthetic-owner",
+            "reviewed_at": review_time,
+            "outcome": "rejected",
+        },
+    })
+    invalid_successor["assignment_id"] = logical_record_id(
+        invalid_successor,
+        "assignment_id",
+    )
+    corrupted = store.append_record_v3(
+        **_v3_assignment_args(
+            invalid_successor,
+            "store-v3-reader-unverified-successor-supersession",
+            actor_type="user",
+            actor_id="different-owner",
+        )
+    )
+    assert corrupted.sequence == appended_proposal.sequence + 1
+    assert corrupted.commit_sha == port.head
+
+    # The Reader must not treat a bare, schema-valid supersedes edge as
+    # authority to hide the original assignment. It validates every exact
+    # EventRecord and owner-review transition before enabling suppression.
+    with pytest.raises(
+        MemoryReadError,
+        match="candidate facet-assignment successor lacks valid provenance or transition semantics",
+    ):
+        MemoryReader(port).query_memory_records(
+            [{"facet_id": "artifact.kind", "value": "artifact.kind.one"}],
+            states=("confirmed",),
+            families=("artifacts",),
+            limit=10,
+            commit_sha=corrupted.commit_sha,
+        )
+
+
 def test_v3_store_rejects_deeply_nested_chunked_interaction_before_commit() -> None:
     record = sample_interaction(content="")
     depth = 10_000
