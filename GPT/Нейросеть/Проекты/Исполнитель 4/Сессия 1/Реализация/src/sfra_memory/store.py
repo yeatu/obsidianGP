@@ -283,8 +283,8 @@ def _iter_canonical_json_bytes(
                         "interaction transcript exceeds the configured total size limit"
                     )
             keys = list(dict.keys(item))
-            if any(type(key) is not str for key in keys):
-                raise CanonicalizationError("object keys must be plain strings")
+            if any(not isinstance(key, str) for key in keys):
+                raise CanonicalizationError("object has a non-string key")
             try:
                 keys.sort()
             except TypeError:
