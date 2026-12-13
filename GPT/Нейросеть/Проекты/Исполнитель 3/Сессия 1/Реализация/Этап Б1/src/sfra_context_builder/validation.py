@@ -431,25 +431,51 @@ def has_literal_task_marker(raw_text: str, markers: Sequence[str]) -> bool:
         if html_tag_match:
             tag = html_tag_match.group(1).lower()
             if tag in _RAW_HTML_BLOCK_TAGS:
-                events, incomplete = _html_tag_events(line, tag)
-                if incomplete:
+                events, incomplete_tag = _html_tag_tokens(line)
+                if incomplete_tag is not None and incomplete_tag[0] == tag:
                     html_pending_tag = (tag, line, True)
                     continue
                 depth = 0
-                for is_closing, is_self_closing in events:
-                    if is_closing:
-                        depth -= 1
-                    elif (
-                        not is_self_closing
-                        and (
-                            tag not in _RAW_TEXT_HTML_TAGS
-                            or depth == 0
-                        )
+                nested_raw_text_tag: str | None = None
+                for event_tag, is_closing, is_self_closing in events:
+                    if tag in _RAW_TEXT_HTML_TAGS:
+                        if event_tag != tag:
+                            continue
+                        if is_closing:
+                            depth -= 1
+                        elif not is_self_closing and depth == 0:
+                            depth += 1
+                        continue
+                    if nested_raw_text_tag is not None:
+                        if event_tag == nested_raw_text_tag and is_closing:
+                            nested_raw_text_tag = None
+                        continue
+                    if (
+                        event_tag in _RAW_TEXT_HTML_TAGS
+                        and event_tag != tag
+                        and not is_closing
+                        and not is_self_closing
                     ):
-                        depth += 1
+                        nested_raw_text_tag = event_tag
+                        continue
+                    if event_tag == tag:
+                        if is_closing:
+                            depth -= 1
+                        elif not is_self_closing:
+                            depth += 1
                 if depth > 0:
                     html_block_tag = tag
                     html_block_depth = depth
+                    html_nested_raw_text_tag = nested_raw_text_tag
+                    if (
+                        incomplete_tag is not None
+                        and incomplete_tag[0] in _RAW_TEXT_HTML_TAGS
+                        and not incomplete_tag[1]
+                    ):
+                        html_pending_nested_raw_tag = (
+                            incomplete_tag[0],
+                            line[incomplete_tag[2]:],
+                        )
                 continue
 
         indent = len(line) - len(line.lstrip(" "))
