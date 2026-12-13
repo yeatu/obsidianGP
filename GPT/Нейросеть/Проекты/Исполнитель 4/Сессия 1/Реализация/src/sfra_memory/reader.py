@@ -900,12 +900,25 @@ class MemoryReader:
         self,
         head: str,
         expected_assignment_count: int,
-    ) -> dict[str, Any]:
+    ) -> dict[str, Any] | None:
         """Open exact EventLedger and facet-lineage indexes for transition provenance."""
         if type(expected_assignment_count) is not int or expected_assignment_count < 1:
             raise MemoryReadError("candidate assignment provenance count is invalid")
 
         event_head_raw = self._read_exact_file(head, EVENT_LEDGER_HEAD_PATH)
+        if event_head_raw is None:
+            # Older candidate-v2 snapshots predate both append-only provenance
+            # sidecars. They remain readable only through the legacy path for
+            # non-transition assignments; a dangling lineage sidecar is corruption.
+            lineage_head_raw = self._read_exact_file(
+                head,
+                FACET_ASSIGNMENT_LINEAGE_HEAD_PATH,
+            )
+            if lineage_head_raw is not None:
+                raise MemoryReadError(
+                    "candidate facet-assignment lineage HEAD exists without an EventLedger HEAD"
+                )
+            return None
         if not isinstance(event_head_raw, bytes) or not event_head_raw or len(event_head_raw) > MAX_BLOB_BYTES:
             raise MemoryReadError("candidate facet assignments have no valid EventLedger HEAD")
         event_head = self._json_object(event_head_raw, "EventLedger HEAD")
@@ -1835,6 +1848,72 @@ class MemoryReader:
             return []
 
         provenance = self._load_candidate_assignment_event_context(head, len(digests))
+        if provenance is None:
+            # Compatibility for catalogue-v2 snapshots written before the
+            # EventLedger/lineage sidecars existed. Such snapshots cannot prove
+            # predecessor edges, so only standalone proposals are admissible.
+            legacy_prior: list[Mapping[str, Any]] = []
+            legacy_result: list[tuple[str, dict[str, Any]]] = []
+            legacy_assignment_ids: set[str] = set()
+            for digest in digests:
+                assignment = self._load_v2_catalogue_object(
+                    head,
+                    digest,
+                    label="v2 facet assignment object",
+                )
+                if (
+                    assignment.get("format") != "sfra.facet-assignment.v1"
+                    or type(assignment.get("schema_version")) is not int
+                    or assignment.get("schema_version") != 1
+                    or assignment.get("assignment_id") != logical_record_id(assignment, "assignment_id")
+                ):
+                    raise MemoryReadError(
+                        "v2 facet assignment canonical identity or schema is invalid"
+                    )
+                target = assignment.get("target")
+                if (
+                    not isinstance(target, Mapping)
+                    or not isinstance(target.get("target_type"), str)
+                    or not target.get("target_type")
+                    or not isinstance(target.get("target_id"), str)
+                    or not target.get("target_id")
+                ):
+                    raise MemoryReadError("v2 facet assignment target identity is malformed")
+                if (
+                    assignment.get("state") != "proposed"
+                    or assignment.get("supersedes") is not None
+                    or assignment.get("review") is not None
+                ):
+                    raise MemoryReadError(
+                        "legacy candidate facet assignments without EventLedger and lineage provenance cannot validate transition semantics"
+                    )
+                try:
+                    validate_facet_assignment(
+                        assignment,
+                        taxonomy,
+                        existing_assignments=legacy_prior,
+                    )
+                except FacetValidationError:
+                    raise MemoryReadError(
+                        "v2 facet assignment does not validate against its exact taxonomy"
+                    ) from None
+                legacy_prior.append(assignment)
+                legacy_result.append((digest, assignment))
+                legacy_assignment_ids.add(assignment["assignment_id"])
+
+            self._validated_assignment_successor_ids[head] = frozenset()
+            self._taxonomy_compatible_assignment_ids[head] = frozenset(
+                legacy_assignment_ids
+            )
+            while len(self._validated_assignment_successor_ids) > 8:
+                self._validated_assignment_successor_ids.pop(
+                    next(iter(self._validated_assignment_successor_ids))
+                )
+            while len(self._taxonomy_compatible_assignment_ids) > 8:
+                self._taxonomy_compatible_assignment_ids.pop(
+                    next(iter(self._taxonomy_compatible_assignment_ids))
+                )
+            return legacy_result
 
         # The catalogue family is a B+ mapping keyed by object digest. Its
         # lexicographic page order is unrelated to EventLedger append order.

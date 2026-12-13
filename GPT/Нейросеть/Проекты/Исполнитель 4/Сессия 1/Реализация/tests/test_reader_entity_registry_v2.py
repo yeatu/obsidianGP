@@ -708,3 +708,37 @@ def test_v2_query_knowledge_records_keeps_legacy_typed_assignment_on_latest_revi
     by_record_id = {item["record"]["record_id"]: item for item in selected}
     assert by_record_id[original["record_id"]]["facet_assignments"] == []
     assert by_record_id[latest["record_id"]]["facet_assignments"] == [assignment]
+
+
+@pytest.mark.parametrize(
+    ("state", "supersedes"),
+    [
+        ("proposed", "sha256:" + "a" * 64),
+        ("superseded", "sha256:" + "a" * 64),
+    ],
+)
+def test_legacy_v2_reader_fails_closed_on_assignment_transitions_without_sidecars(
+    state: str,
+    supersedes: str,
+) -> None:
+    record = _entity_record(
+        "fixture/content-hash/legacy-transition",
+        "Synthetic legacy transition target",
+    )
+    assignment = _assignment(record["body"]["entity"]["entity_id"])
+    assignment["state"] = state
+    assignment["supersedes"] = supersedes
+    assignment["assignment_id"] = logical_record_id(assignment, "assignment_id")
+
+    port = _registry_port([record], [assignment])
+    catalogue = json.loads(port.files[CATALOGUE_PATH])
+
+    with pytest.raises(
+        MemoryReadError,
+        match="without EventLedger and lineage provenance cannot validate transition semantics",
+    ):
+        MemoryReader(port)._list_knowledge_records_from_snapshot(
+            COMMIT,
+            catalogue,
+        )
+
