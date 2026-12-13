@@ -295,3 +295,16 @@ def test_literal_task_marker_ignores_multiline_raw_html_opening_tags_and_nested_
 def test_literal_task_marker_recognizes_task_after_multiline_self_closing_raw_tag():
     raw = '<div\n data-example="self closing"\n />\n- [ ] visible after self-closing tag'
     assert has_literal_task_marker(raw, ("- [ ]",)) is True
+
+
+
+def test_literal_task_marker_ignores_same_name_start_tags_inside_raw_text_elements():
+    markers = ("- [ ]",)
+    for tag in ("script", "style", "textarea", "title", "iframe", "noframes"):
+        raw = (
+            f"<{tag}>\n"
+            f'const example = "<{tag}>";\n'
+            f"</{tag}>\n"
+            "- [ ] visible after raw-text close"
+        )
+        assert has_literal_task_marker(raw, markers) is True, tag

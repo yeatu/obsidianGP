@@ -111,6 +111,13 @@ _RAW_HTML_BLOCK_TAGS = frozenset({
 })
 
 
+_RAW_TEXT_HTML_TAGS = frozenset({
+    # HTML raw-text/RCDATA elements do not parse same-name start tags
+    # inside their contents. Only the matching end tag can close the block.
+    "script", "style", "textarea", "title", "iframe", "noframes",
+})
+
+
 def _html_tag_events(
     line: str,
     tag_name: str,
@@ -210,7 +217,13 @@ def has_literal_task_marker(raw_text: str, markers: Sequence[str]) -> bool:
             for is_closing, is_self_closing in events:
                 if is_closing:
                     depth -= 1
-                elif not is_self_closing:
+                elif (
+                    not is_self_closing
+                    and (
+                        pending_tag not in _RAW_TEXT_HTML_TAGS
+                        or depth == 0
+                    )
+                ):
                     depth += 1
             if opens_new_block:
                 if depth > 0:
@@ -259,7 +272,15 @@ def has_literal_task_marker(raw_text: str, markers: Sequence[str]) -> bool:
             for is_closing, is_self_closing in events:
                 if is_closing:
                     html_block_depth -= 1
-                elif not is_self_closing:
+                elif (
+                    not is_self_closing
+                    and (
+                        html_block_tag not in _RAW_TEXT_HTML_TAGS
+                        or html_block_depth == 0
+                    )
+                ):
+                    # In raw-text/RCDATA elements, a same-name start tag in
+                    # the contents is text, not a nested HTML element.
                     html_block_depth += 1
             if html_block_depth <= 0:
                 html_block_tag = None
@@ -333,7 +354,13 @@ def has_literal_task_marker(raw_text: str, markers: Sequence[str]) -> bool:
                 for is_closing, is_self_closing in events:
                     if is_closing:
                         depth -= 1
-                    elif not is_self_closing:
+                    elif (
+                        not is_self_closing
+                        and (
+                            tag not in _RAW_TEXT_HTML_TAGS
+                            or depth == 0
+                        )
+                    ):
                         depth += 1
                 if depth > 0:
                     html_block_tag = tag
