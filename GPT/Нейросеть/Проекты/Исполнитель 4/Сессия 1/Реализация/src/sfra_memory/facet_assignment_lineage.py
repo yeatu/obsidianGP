@@ -594,6 +594,14 @@ class FacetAssignmentLineageIndex:
         replacements = tree._insert(tree.root, key, value)
         return replacements[0] if len(replacements) == 1 else tree._store_internal(replacements)
 
+    @staticmethod
+    def _replacement_value_root(
+        tree: PersistentBPlusTree,
+        key: str,
+        value: str,
+    ) -> NodeRef:
+        return tree._replace(tree.root, key, value)
+
     def append_assignment_event(
         self,
         *,
@@ -734,10 +742,9 @@ class FacetAssignmentLineageIndex:
             else:
                 new_roots.append(self.reviewed_successors.root)
 
-            if (
-                cardinality_group_key is not None
-                and self.cardinality_groups.get(cardinality_group_key) is None
-            ):
+            if cardinality_group_key is None:
+                new_roots.append(self.cardinality_groups.root)
+            elif self.cardinality_groups.get(cardinality_group_key) is None:
                 new_roots.append(
                     self._replacement_root(
                         self.cardinality_groups,
@@ -746,10 +753,16 @@ class FacetAssignmentLineageIndex:
                     )
                 )
             else:
-                # The v1-compatible cardinality root remains the first
-                # representative. Later group transitions are resolved through
-                # the bounded single-successor lineage index.
-                new_roots.append(self.cardinality_groups.root)
+                # New writes keep the cardinality root at the current leaf.
+                # Legacy sidecar-v1 roots that still point to the first record
+                # are read compatibly and normalized by this first new append.
+                new_roots.append(
+                    self._replacement_value_root(
+                        self.cardinality_groups,
+                        cardinality_group_key,
+                        reference_sha,
+                    )
+                )
         except Exception:
             for tree in reversed(started):
                 tree._rollback_transaction()
