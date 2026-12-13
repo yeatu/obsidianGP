@@ -70,7 +70,7 @@ The v1 and v2 descriptor validators require exact field sets, key-algorithm iden
 
 ## Digest-less historical assignments
 
-A historical assignment whose taxonomy reference has no `taxonomy_sha256` cannot be rebound to a different taxonomy version by ID/version or EventLedger position alone. Cross-version successor validation therefore fails closed unless the predecessor and every parent snapshot are identified by their exact immutable digests. This preserves old schema readability without treating an unverifiable historical taxonomy as a compatible ancestor. Any backfill of missing snapshot identities requires a separately reviewed, exact-snapshot migration.
+A historical assignment whose taxonomy reference has no `taxonomy_sha256` cannot be rebound to a different taxonomy version by ID/version or EventLedger position alone. Cross-version successor validation therefore fails closed unless the predecessor and every parent snapshot are identified by their exact immutable digests. This preserves old schema readability without treating an unverifiable historical taxonomy as a compatible ancestor. Any backfill of missing snapshot identities requires a separately reviewed, exact-snapshot migration. Although the compatibility schema permits this field to be absent or `null`, the candidate V3 Store rejects every new append unless the assignment pins the exact current catalogue taxonomy digest. This prevents the writer from creating records that the V3 Reader/Auditor must reject.
 
 ## Cardinality replay and bounded reads
 
