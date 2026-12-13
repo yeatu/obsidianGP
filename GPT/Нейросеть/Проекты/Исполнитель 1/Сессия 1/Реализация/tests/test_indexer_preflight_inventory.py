@@ -164,3 +164,28 @@ def test_source_address_indexer_rejects_file_replacement_after_inventory_preflig
         _index_source_address(vault, tmp_path / "sidecar", [note])
 
     assert mutated is True
+
+def test_source_address_indexer_fails_closed_when_directory_enumeration_is_denied(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    vault = tmp_path / "ГП"
+    vault.mkdir()
+    original_scandir = indexer.os.scandir
+
+    def denied(path):
+        if Path(path) == vault:
+            raise PermissionError("synthetic enumeration denial")
+        return original_scandir(path)
+
+    monkeypatch.setattr(indexer.os, "scandir", denied)
+
+    with pytest.raises(ValueError, match="source tree could not be inspected safely"):
+        index_vault(
+            vault,
+            tmp_path / "sidecar",
+            node_id_strategy="source-address-v1",
+            source_identity="github:yeatu/obsidianGP@main:ГП",
+        )
+
+    assert not (tmp_path / "sidecar").exists()
