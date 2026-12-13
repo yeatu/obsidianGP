@@ -1,15 +1,17 @@
 """Candidate-only atomic Store append integration for EventLedger v3.
 
-This module deliberately supports only interaction and computation-artifact
-records. It leaves the existing v1 Store and candidate v2 writer unchanged.
-A populated v2 EventLedger is read-only to this writer: no implicit migration
-or reinterpretation is attempted.
+Knowledge, Interaction, Computation Artifact and facet-assignment records
+share the four-family catalogue. Entity/Relation writes reuse the bounded
+exact-commit Entity Registry validator. The EventLedger and assignment lineage
+sidecar are updated in the same immutable commit; the v1 and v2 writers remain
+unchanged, with no implicit migration or reinterpretation.
 """
 from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass
 import codecs
+import hashlib
 import json
 import re
 from importlib.resources import files as resource_files
@@ -17,7 +19,7 @@ from typing import Any
 
 from jsonschema import Draft202012Validator, FormatChecker, SchemaError, ValidationError
 
-from .canonical import canonical_json_bytes, content_digest, logical_record_id
+from .canonical import CanonicalizationError, canonical_json_bytes, content_digest, logical_record_id
 from .catalogue_index import CatalogueIndexError, CatalogueIndexPair
 from .event_ledger import (
     EVENT_LEDGER_HEAD_PATH,
@@ -50,7 +52,15 @@ from .github_gitdata import (
     MEMORY_BRANCH,
     MEMORY_ROOT,
 )
-from .facet_assignment_lineage import FACET_ASSIGNMENT_LINEAGE_HEAD_PATH
+from .facet_assignment_lineage import (
+    FACET_ASSIGNMENT_LINEAGE_HEAD_PATH,
+    FacetAssignmentLineageError,
+    FacetAssignmentLineageIndex,
+    build_facet_assignment_lineage_head,
+    cardinality_group_key_for_assignment,
+    facet_assignment_lineage_node_path,
+    facet_assignment_lineage_root_path,
+)
 from .payload_chunks import SHA256_PREFIX_2_V1
 
 _SHA256_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
@@ -63,6 +73,14 @@ _FAMILY_NAMES = {
     "computation_artifacts",
 }
 _KIND_METADATA = {
+    "knowledge_record": (
+        "record_id",
+        "knowledge-record.schema.json",
+        "knowledge_records",
+        "knowledge_record_added",
+        None,
+        None,
+    ),
     "interaction_record": (
         "interaction_id",
         "interaction-record.schema.json",
@@ -79,9 +97,18 @@ _KIND_METADATA = {
         "artifact",
         "artifacts",
     ),
+    "facet_assignment": (
+        "assignment_id",
+        "facet-assignment.schema.json",
+        "facet_assignments",
+        "facet_assignment_proposed",
+        "facet_assignment",
+        None,
+    ),
 }
 _CATALOGUE_PATH = f"{MEMORY_ROOT}catalogue/current.json"
 _LEGACY_HEAD_PATH = f"{MEMORY_ROOT}ledger/HEAD.json"
+_MAX_V3_INPUT_MAPPING_ITEMS = 50_000
 
 
 @dataclass(frozen=True, slots=True)
@@ -315,8 +342,9 @@ class _CanonicalInteractionEntriesProjector:
     are never materialized.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, validate_entry: Any | None = None) -> None:
         self._utf8 = codecs.getincrementaldecoder("utf-8")("strict")
+        self._validate_entry = validate_entry
         self._decoder = json.JSONDecoder()
         self._entry_parts: list[str] = []
         self._object_depth = 0
@@ -481,6 +509,8 @@ class _CanonicalInteractionEntriesProjector:
                     raise _CanonicalInteractionEntriesError(
                         "transcript entry is not canonical JSON"
                     )
+                if self._validate_entry is not None:
+                    self._validate_entry(item)
                 if item.get("entry_type") == "decision":
                     self.has_decisions = True
                 self._entry_parts.clear()
@@ -499,20 +529,65 @@ def _prepare_payload(
     record_kind: str,
     supplied: Mapping[str, Any],
     additional_objects: Mapping[str, bytes] | None,
+    *,
+    record_schema_validator: Any | None = None,
 ) -> _PreparedPayload:
     from .store import MemoryStoreError
 
     namespace = _KIND_METADATA[record_kind][5]
     if additional_objects is not None and not isinstance(additional_objects, Mapping):
         raise MemoryStoreError("additional_objects must be a path-to-bytes mapping")
-    extras = dict(additional_objects or {})
-    if len(extras) > 50_000:
-        raise MemoryStoreError("additional payload object set exceeds its hard item limit")
-    for path, chunk in extras.items():
-        if not isinstance(path, str) or not isinstance(chunk, bytes) or not chunk:
-            raise MemoryStoreError("additional payload chunks must map canonical paths to non-empty bytes")
-        if len(chunk) > MAX_BLOB_BYTES:
-            raise MemoryStoreError("additional payload chunk exceeds the single-blob size limit")
+    # Enforce the item ceiling while traversing the caller-controlled Mapping.
+    # Do not materialize an unbounded dict before checking its size.
+    extras: dict[str, bytes] = {}
+    if additional_objects is not None:
+        try:
+            # Bypass caller overrides on dict subclasses. For other Mapping
+            # implementations, preserve bounded protocol iteration.
+            if isinstance(additional_objects, dict):
+                iterator = iter(dict.items(additional_objects))
+                is_builtin_dict = True
+            else:
+                iterator = iter(additional_objects)
+                is_builtin_dict = False
+            for item in iterator:
+                if len(extras) >= _MAX_V3_INPUT_MAPPING_ITEMS:
+                    raise MemoryStoreError(
+                        "additional payload object set exceeds its hard item limit"
+                    )
+                if is_builtin_dict:
+                    path, chunk = item
+                else:
+                    path = item
+                    chunk = additional_objects[path]
+                if not isinstance(path, str):
+                    raise MemoryStoreError(
+                        "additional payload chunks must map canonical paths to non-empty bytes"
+                    )
+                # Normalize str subclasses to their builtin string value.
+                # Their custom hash/equality may otherwise let two identical
+                # textual paths coexist in the caller's Mapping and evade the
+                # duplicate-path check.
+                canonical_path = str.__str__(path)
+                if canonical_path in extras:
+                    raise MemoryStoreError(
+                        "additional payload object mapping contains a duplicate path"
+                    )
+                if type(chunk) is not bytes or not chunk:
+                    raise MemoryStoreError(
+                        "additional payload chunks must map canonical paths to non-empty bytes"
+                    )
+                if len(chunk) > MAX_BLOB_BYTES:
+                    raise MemoryStoreError(
+                        "additional payload chunk exceeds the single-blob size limit"
+                    )
+                extras[canonical_path] = chunk
+        except MemoryStoreError:
+            raise
+        except Exception:
+            raise MemoryStoreError(
+                "additional payload object mapping could not be enumerated safely"
+            ) from None
 
     manifest_key = "transcript_payload" if record_kind == "interaction_record" else "payload"
     manifest_value = supplied.get(manifest_key)
@@ -614,8 +689,45 @@ def _prepare_payload(
             "additional payload chunks must exactly match new or byte-identical reused manifest locations"
         )
 
+    interaction_entry_validator = None
+    if record_kind == "interaction_record":
+        record_definition = getattr(record_schema_validator, "schema", None)
+        entry_schema = (
+            record_definition.get("properties", {})
+            .get("entries", {})
+            .get("items")
+            if isinstance(record_definition, Mapping)
+            else None
+        )
+        if (
+            not isinstance(entry_schema, Mapping)
+            or not callable(getattr(record_schema_validator, "evolve", None))
+        ):
+            raise MemoryStoreError(
+                "chunked interaction transcript has no exact-commit entries.items schema"
+            )
+        # The complete record has already passed this same exact-commit
+        # validator. Reuse only its validated entry subschema for each
+        # streamed object, avoiding repeated validation/copying of unrelated
+        # top-level arrays such as decisions, questions and intents.
+        interaction_entry_validator = record_schema_validator.evolve(
+            schema=entry_schema
+        )
+
+    def validate_interaction_entry(item: Mapping[str, Any]) -> None:
+        if interaction_entry_validator is None:
+            raise MemoryStoreError(
+                "chunked interaction transcript has no exact-commit entries.items validator"
+            )
+        try:
+            interaction_entry_validator.validate(item)
+        except ValidationError:
+            raise MemoryStoreError(
+                "chunked interaction transcript entry does not satisfy the exact-commit interaction schema"
+            ) from None
+
     transcript_projector = (
-        _CanonicalInteractionEntriesProjector()
+        _CanonicalInteractionEntriesProjector(validate_interaction_entry)
         if record_kind == "interaction_record"
         else None
     )
@@ -629,14 +741,24 @@ def _prepare_payload(
                 raise MemoryStoreError(
                     "additional payload bytes conflict with the immutable indexed chunk"
                 )
-        if transcript_projector is not None and isinstance(chunk, bytes):
-            transcript_projector.feed(chunk)
         return chunk
+
+    def project_verified_manifest_part(part: Any, chunk: bytes) -> None:
+        # Project only after the manifest verifier has confirmed this exact
+        # part's declared size and SHA-256. The aggregate digest is still
+        # checked before the prepared payload can reach any commit planning.
+        if transcript_projector is not None:
+            transcript_projector.feed(chunk)
 
     try:
         verify_payload_chunk_manifest(
             parsed,
             read_part=read_manifest_part,
+            on_verified_part=(
+                project_verified_manifest_part
+                if transcript_projector is not None
+                else None
+            ),
         )
         if transcript_projector is not None:
             transcript_projector.finish()
@@ -674,16 +796,23 @@ def append_record_v3(
     target_type: str,
     additional_objects: Mapping[str, bytes] | None = None,
 ):
-    """Append one interaction or artifact to a candidate v3 EventLedger atomically.
+    """Append one supported record to a candidate v3 EventLedger atomically.
 
-    A single expected-head commit contains the object, event, payload chunks,
-    immutable location descriptors, v3 four-root index, EventLedger HEAD and
-    updated catalogue. The current v1 path and v2 writer are not modified.
+    Knowledge, Interaction, Computation Artifact and facet-assignment records
+    share the four-family catalogue. Entity/Relation knowledge writes reuse the
+    bounded exact-commit Entity Registry validator. A single expected-head
+    commit contains the object, EventRecord, applicable payload chunks,
+    immutable location descriptors, catalogue index, EventLedger HEAD and
+    assignment-lineage sidecar anchor. The current v1 and v2 writers are not
+    modified.
     """
     from .store import (
         AppendResult,
         IdempotencyConflict,
+        MemorySchemaError,
         MemoryStoreError,
+        _bounded_canonical_json_bytes,
+        _iter_canonical_json_bytes,
     )
 
     if (
@@ -695,8 +824,10 @@ def append_record_v3(
             "the explicit synthetic candidate capability; the configured real GitHub adapter "
             "targets the authoritative sfra-memory branch"
         )
-    if record_kind not in {"interaction_record", "computation_artifact"}:
-        raise ValueError("candidate v3 Store supports interaction_record and computation_artifact only")
+    if record_kind not in {"knowledge_record", "interaction_record", "computation_artifact", "facet_assignment"}:
+        raise ValueError(
+            "candidate v3 Store supports knowledge_record, interaction_record, computation_artifact and facet_assignment"
+        )
     if not isinstance(event_id, str) or not _EVENT_ID_RE.fullmatch(event_id):
         raise ValueError("event_id must be a stable 1-128 character idempotency key")
     if (
@@ -709,20 +840,116 @@ def append_record_v3(
     if not isinstance(record, Mapping):
         raise ValueError("record must be a mapping")
     expected_target = _KIND_METADATA[record_kind][4]
-    if target_type != expected_target:
+    if not isinstance(target_type, str) or not target_type:
+        raise ValueError("target_type is required")
+    if expected_target is not None and target_type != expected_target:
         raise ValueError(f"{record_kind} events require target_type={expected_target!r}")
     if not isinstance(created_at, str):
         raise ValueError("created_at must be an ISO-8601 string")
     store._parse_time(created_at)
 
     id_field, schema_name, catalogue_key, default_event_type, _target, _namespace = _KIND_METADATA[record_kind]
-    supplied = dict(record)
-    computed_id = logical_record_id(supplied, id_field)
-    existing_id = supplied.get(id_field)
-    if existing_id is not None and existing_id != computed_id:
-        raise IdempotencyConflict("supplied logical ID does not match the record content")
-    supplied[id_field] = computed_id
-    object_bytes = canonical_json_bytes(supplied)
+    supplied: dict[str, Any] = {}
+    try:
+        # Public callers may supply custom Mapping implementations whose
+        # __len__ is inaccurate or whose iterator is very large. Bound the
+        # traversal before copying top-level entries.
+        if isinstance(record, dict):
+            iterator = iter(dict.items(record))
+            is_builtin_dict = True
+        else:
+            iterator = iter(record)
+            is_builtin_dict = False
+        for item in iterator:
+            if len(supplied) >= _MAX_V3_INPUT_MAPPING_ITEMS:
+                raise MemoryStoreError(
+                    "record exceeds the configured object member-count limit"
+                )
+            if is_builtin_dict:
+                key, item_value = item
+            else:
+                key = item
+                item_value = record[key]
+            if not isinstance(key, str):
+                raise MemoryStoreError(
+                    "record mapping has a non-string or duplicate top-level key"
+                )
+            canonical_key = str.__str__(key)
+            if canonical_key in supplied:
+                raise MemoryStoreError(
+                    "record mapping has a non-string or duplicate top-level key"
+                )
+            supplied[canonical_key] = item_value
+    except MemoryStoreError:
+        raise
+    except Exception:
+        raise MemoryStoreError(
+            "record mapping could not be enumerated safely"
+        ) from None
+    if (
+        record_kind == "knowledge_record"
+        and supplied.get("record_kind") in {"entity", "relation"}
+        and target_type != supplied.get("record_kind")
+    ):
+        raise ValueError("entity/relation knowledge events require a matching target_type")
+    try:
+        # Compute the logical ID incrementally under the same Blob ceiling.
+        # Do not call logical_record_id(), which materializes an unbounded byte string.
+        unsigned_record = {
+            key: value for key, value in supplied.items() if key != id_field
+        }
+        identity_digest = hashlib.sha256()
+        for fragment in _iter_canonical_json_bytes(
+            unsigned_record,
+            maximum_bytes=MAX_BLOB_BYTES,
+            maximum_bytes_error="record exceeds the single-object size limit",
+        ):
+            identity_digest.update(fragment)
+        computed_id = "sha256:" + identity_digest.hexdigest()
+
+        existing_id = supplied.get(id_field)
+        if existing_id is not None and existing_id != computed_id:
+            raise IdempotencyConflict("supplied logical ID does not match the record content")
+        supplied[id_field] = computed_id
+
+        # Serialize in bounded fragments; retain no more than one Git Blob.
+        object_buffer = bytearray()
+        for fragment in _iter_canonical_json_bytes(
+            supplied,
+            maximum_bytes=MAX_BLOB_BYTES,
+            maximum_bytes_error="record exceeds the single-object size limit",
+        ):
+            object_buffer.extend(fragment)
+        object_bytes = bytes(object_buffer)
+
+        # Re-derive the ID from the exact immutable bytes. This detects nested
+        # mutation between the identity and object serialization passes.
+        serialized_record = json.loads(object_bytes.decode("utf-8"))
+        serialized_unsigned = {
+            key: value for key, value in serialized_record.items() if key != id_field
+        }
+        serialized_digest = hashlib.sha256()
+        for fragment in _iter_canonical_json_bytes(
+            serialized_unsigned,
+            maximum_bytes=MAX_BLOB_BYTES,
+            maximum_bytes_error="record exceeds the single-object size limit",
+        ):
+            serialized_digest.update(fragment)
+        serialized_id = "sha256:" + serialized_digest.hexdigest()
+        if serialized_record.get(id_field) != serialized_id or serialized_id != computed_id:
+            raise MemoryStoreError("record changed during canonical serialization")
+        # Validate and plan only against a detached snapshot parsed from the
+        # exact bytes. The caller may still mutate its original nested objects.
+        supplied = serialized_record
+    except (
+        CanonicalizationError,
+        json.JSONDecodeError,
+        RecursionError,
+        UnicodeDecodeError,
+    ):
+        raise MemoryStoreError(
+            "record cannot be canonically serialized within the configured bounds"
+        ) from None
     if not object_bytes or len(object_bytes) > MAX_BLOB_BYTES:
         raise MemoryStoreError("record exceeds the single-object size limit")
     object_sha = content_digest(object_bytes)
@@ -730,7 +957,24 @@ def append_record_v3(
 
     for _attempt in range(store.max_retries):
         head = store.port.branch_head(MEMORY_BRANCH)
-        store._schema_validate(head, schema_name, supplied)
+        record_schema = store._schema_validate(
+            head,
+            schema_name,
+            supplied,
+            validate_facet_semantics=(record_kind != "facet_assignment"),
+        )
+        if record_kind == "facet_assignment":
+            assignment_state = supplied.get("state")
+            if assignment_state == "superseded":
+                raise MemorySchemaError(
+                    "candidate v3 Store does not yet support superseded assignment records; "
+                    "the public Auditor only accepts explicit confirmed/rejected/disputed review successors"
+                )
+            if assignment_state == "proposed" and supplied.get("supersedes") is not None:
+                raise MemorySchemaError(
+                    "candidate v3 proposed assignments cannot carry a supersedes predecessor; "
+                    "predecessor edges are reserved for explicit confirmed/rejected/disputed review successors"
+                )
         catalogue_raw = _read_exact(store, head, _CATALOGUE_PATH)
         if not isinstance(catalogue_raw, bytes):
             raise MemoryStoreError("candidate v2 catalogue is missing")
@@ -747,35 +991,99 @@ def append_record_v3(
         ):
             raise MemoryStoreError("candidate v3 writer requires an exact canonical v2 catalogue")
         _validate_catalogue(catalogue)
-        if _read_exact(store, head, FACET_ASSIGNMENT_LINEAGE_HEAD_PATH) is not None:
-            raise MemoryStoreError(
-                "candidate v3 Store slice does not yet update the facet-assignment lineage sidecar"
-            )
 
         writer = _load_v3_writer(store, head, catalogue)
         if writer.event_count != catalogue["generation"]:
             raise MemoryStoreError("candidate catalogue generation and v3 EventLedger count diverged")
 
+        family_indexes = catalogue.get("catalogue_indexes")
+        if not isinstance(family_indexes, Mapping) or set(family_indexes) != _FAMILY_NAMES:
+            raise MemoryStoreError("candidate v3 catalogue family roots are missing or malformed")
+        assignment_pointer = family_indexes.get("facet_assignments")
+        if (
+            not isinstance(assignment_pointer, Mapping)
+            or type(assignment_pointer.get("count")) is not int
+            or assignment_pointer["count"] < 0
+        ):
+            raise MemoryStoreError("candidate v3 facet-assignment catalogue pointer is malformed")
+
         try:
-            payload = _prepare_payload(
-                store,
+            lineage_index = store._load_candidate_facet_assignment_lineage(
                 head,
-                writer,
-                record_kind,
-                supplied,
-                additional_objects,
+                writer._pair,
+                incoming_record_kind=record_kind,
             )
         except MemoryStoreError:
             raise
-        except (PayloadChunkManifestError, PayloadChunkLocationObjectError) as exc:
-            raise MemoryStoreError(f"candidate v3 payload preparation failed: {exc}") from None
+        if lineage_index is None:
+            if assignment_pointer["count"] != 0:
+                raise MemoryStoreError(
+                    "candidate facet-assignment catalogue entries exist without their required lineage sidecar"
+                )
+            if (
+                writer.event_count
+                and store._candidate_event_history_has_facet_assignments(head, writer._pair)
+            ):
+                raise MemoryStoreError(
+                    "candidate assignment EventLedger history exists without its required lineage sidecar"
+                )
+            # Establish the empty sidecar atomically on the first ordinary V3
+            # append too. Otherwise every later Interaction/Artifact append
+            # would rescan the complete EventRecord history while the sidecar
+            # remains absent, producing cumulative O(N^2) preflight reads.
+            try:
+                lineage_index = FacetAssignmentLineageIndex.create_empty(commit_sha=head)
+            except FacetAssignmentLineageError as exc:
+                raise MemoryStoreError(
+                    f"candidate facet-assignment lineage bootstrap failed: {exc}"
+                ) from None
+        elif lineage_index.assignment_id_count != assignment_pointer["count"]:
+            raise MemoryStoreError(
+                "candidate facet-assignment lineage ID count disagrees with the catalogue family count"
+            )
 
-        event_type = (
-            "decision_recorded"
-            if record_kind == "interaction_record"
-            and (bool(supplied.get("decisions")) or payload.has_decisions)
-            else default_event_type
-        )
+        if record_kind in {"knowledge_record", "facet_assignment"}:
+            if additional_objects:
+                raise MemoryStoreError(
+                    f"{record_kind} records cannot add payload chunk objects"
+                )
+            payload = _PreparedPayload(
+                namespace="knowledge" if record_kind == "knowledge_record" else "assignments",
+                manifest=None,
+                location_refs=(),
+                updates={},
+            )
+        else:
+            try:
+                payload = _prepare_payload(
+                    store,
+                    head,
+                    writer,
+                    record_kind,
+                    supplied,
+                    additional_objects,
+                    record_schema_validator=(
+                        record_schema if record_kind == "interaction_record" else None
+                    ),
+                )
+            except MemoryStoreError:
+                raise
+            except (PayloadChunkManifestError, PayloadChunkLocationObjectError) as exc:
+                raise MemoryStoreError(f"candidate v3 payload preparation failed: {exc}") from None
+
+        if record_kind == "facet_assignment":
+            event_type = (
+                "facet_assignment_proposed"
+                if supplied.get("state") == "proposed"
+                else "facet_assignment_reviewed"
+            )
+        else:
+            event_type = (
+                "decision_recorded"
+                if record_kind == "interaction_record"
+                and (bool(supplied.get("decisions")) or payload.has_decisions)
+                else default_event_type
+            )
 
         index_pair, old_pointer, _old_root_path, old_root_bytes = _catalogue_index(
             store,
@@ -822,6 +1130,22 @@ def append_record_v3(
             except EventLedgerV3WriterError as exc:
                 raise MemoryStoreError(f"idempotent v3 EventLedger validation failed: {exc}") from None
 
+            assignment_lineage_reference = None
+            if record_kind == "facet_assignment":
+                if lineage_index is None:
+                    raise MemoryStoreError("idempotent facet-assignment event has no lineage sidecar")
+                try:
+                    assignment_lineage_reference = lineage_index.verify_assignment_event(
+                        sequence=prior_event["sequence"],
+                        event_sha256=prior_event_sha,
+                        assignment_sha256=object_sha,
+                        assignment_id=computed_id,
+                    )
+                except FacetAssignmentLineageError as exc:
+                    raise MemoryStoreError(
+                        f"idempotent v3 facet-assignment lineage validation failed: {exc}"
+                    ) from None
+
             if (
                 _read_exact(store, head, object_path) != object_bytes
                 or _read_exact(store, head, event_payload_object_path(object_sha)) != object_bytes
@@ -832,6 +1156,83 @@ def append_record_v3(
                     raise MemoryStoreError("idempotent v3 event is missing its catalogue membership entry")
             except CatalogueIndexError as exc:
                 raise MemoryStoreError(f"idempotent v3 catalogue index verification failed: {exc}") from exc
+            if (
+                record_kind == "knowledge_record"
+                and supplied.get("record_kind") in {"entity", "relation"}
+            ):
+                # An exact event/object replay is not sufficient when the
+                # current descendant's Entity Registry is damaged. Reconcile
+                # the typed stable target against this exact current catalogue
+                # before reporting the replay as successful.
+                knowledge_record_kind = supplied["record_kind"]
+                knowledge_body = supplied.get("body")
+                typed_record = (
+                    knowledge_body.get(knowledge_record_kind)
+                    if isinstance(knowledge_body, Mapping)
+                    else None
+                )
+                target_id_field = f"{knowledge_record_kind}_id"
+                target_id = (
+                    typed_record.get(target_id_field)
+                    if isinstance(typed_record, Mapping)
+                    else None
+                )
+                if not isinstance(target_id, str) or not target_id:
+                    raise MemoryStoreError(
+                        "idempotent knowledge record typed target identity is missing"
+                    )
+                store._validate_candidate_entity_registry_append(
+                    head,
+                    index_pair,
+                    old_pointer["count"],
+                    None,
+                    lambda exact_head, path: _read_exact(store, exact_head, path),
+                    expected_target={
+                        "target_type": knowledge_record_kind,
+                        "target_id": target_id,
+                    },
+                )
+
+            if record_kind == "facet_assignment":
+                if lineage_index is None or assignment_lineage_reference is None:
+                    raise MemoryStoreError("idempotent facet-assignment replay has no verified lineage reference")
+                knowledge_index_pair = None
+                knowledge_record_count = None
+                assignment_target = supplied.get("target")
+                if (
+                    isinstance(assignment_target, Mapping)
+                    and assignment_target.get("target_type") in {"entity", "relation"}
+                ):
+                    (
+                        knowledge_index_pair,
+                        knowledge_pointer,
+                        _knowledge_root_path,
+                        _knowledge_root_bytes,
+                    ) = _catalogue_index(
+                        store,
+                        head,
+                        catalogue,
+                        "knowledge_records",
+                    )
+                    knowledge_record_count = knowledge_pointer["count"]
+                store._validate_candidate_facet_assignment_append(
+                    head,
+                    catalogue,
+                    lineage_index,
+                    supplied,
+                    actor_type=actor_type,
+                    actor_id=actor_id,
+                    event_created_at=created_at,
+                    next_sequence=assignment_lineage_reference.sequence,
+                    knowledge_index_pair=knowledge_index_pair,
+                    knowledge_record_count=knowledge_record_count,
+                    replay_reference=(
+                        assignment_lineage_reference.sequence,
+                        assignment_lineage_reference.event_sha256,
+                        assignment_lineage_reference.assignment_sha256,
+                    ),
+                )
+
             return AppendResult(
                 branch=MEMORY_BRANCH,
                 commit_sha=head,
@@ -844,7 +1245,54 @@ def append_record_v3(
                 idempotent_replay=True,
             )
 
+        if (
+            record_kind == "knowledge_record"
+            and supplied.get("record_kind") in {"entity", "relation"}
+        ):
+            store._validate_candidate_entity_registry_append(
+                head,
+                index_pair,
+                old_pointer["count"],
+                supplied,
+                lambda exact_head, path: _read_exact(store, exact_head, path),
+            )
+
         sequence = writer.event_count + 1
+        facet_assignment_cardinality_one = None
+        if record_kind == "facet_assignment":
+            if lineage_index is None:
+                raise MemoryStoreError("candidate facet assignment cannot append without its lineage sidecar")
+            knowledge_index_pair = None
+            knowledge_record_count = None
+            assignment_target = supplied.get("target")
+            if (
+                isinstance(assignment_target, Mapping)
+                and assignment_target.get("target_type") in {"entity", "relation"}
+            ):
+                (
+                    knowledge_index_pair,
+                    knowledge_pointer,
+                    _knowledge_root_path,
+                    _knowledge_root_bytes,
+                ) = _catalogue_index(
+                    store,
+                    head,
+                    catalogue,
+                    "knowledge_records",
+                )
+                knowledge_record_count = knowledge_pointer["count"]
+            facet_assignment_cardinality_one = store._validate_candidate_facet_assignment_append(
+                head,
+                catalogue,
+                lineage_index,
+                supplied,
+                actor_type=actor_type,
+                actor_id=actor_id,
+                event_created_at=created_at,
+                next_sequence=sequence,
+                knowledge_index_pair=knowledge_index_pair,
+                knowledge_record_count=knowledge_record_count,
+            )
         try:
             previous_event_sha = writer.tail_event_sha256
         except EventLedgerV3WriterError as exc:
@@ -862,7 +1310,11 @@ def append_record_v3(
             "previous_event_sha256": previous_event_sha,
             "metadata": {"record_kind": record_kind},
         }
-        event_bytes = canonical_json_bytes(event)
+        event_bytes = _bounded_canonical_json_bytes(
+            event,
+            maximum_bytes=MAX_BLOB_BYTES,
+            maximum_bytes_error="event record exceeds the configured object size limit",
+        )
         event_sha = content_digest(event_bytes)
         try:
             if not writer.append_event(
@@ -873,6 +1325,29 @@ def append_record_v3(
                 raise MemoryStoreError("new v3 event unexpectedly resolved as an idempotent replay")
         except EventLedgerV3WriterError as exc:
             raise MemoryStoreError(f"candidate v3 EventLedger append planning failed: {exc}") from None
+
+        if record_kind == "facet_assignment":
+            try:
+                predecessor_id = supplied.get("supersedes")
+                cardinality_group_key = cardinality_group_key_for_assignment(
+                    supplied,
+                    cardinality_one=bool(facet_assignment_cardinality_one),
+                )
+                if not lineage_index.append_assignment_event(
+                    sequence=sequence,
+                    event_sha256=event_sha,
+                    assignment_sha256=object_sha,
+                    assignment_id=computed_id,
+                    predecessor_assignment_id=predecessor_id,
+                    cardinality_group_key=cardinality_group_key,
+                ):
+                    raise MemoryStoreError(
+                        "new v3 facet-assignment event unexpectedly resolved as an exact lineage replay"
+                    )
+            except FacetAssignmentLineageError as exc:
+                raise MemoryStoreError(
+                    f"candidate v3 facet-assignment lineage append failed: {exc}"
+                ) from None
 
         try:
             index_changed = index_pair.append(object_sha)
@@ -931,8 +1406,37 @@ def append_record_v3(
         updates[event_record_path(event_sha)] = event_bytes
         updates[event_payload_object_path(object_sha)] = object_bytes
         updates[object_path] = object_bytes
-        updates[EVENT_LEDGER_HEAD_PATH] = canonical_json_bytes(event_head)
-        updates[_CATALOGUE_PATH] = canonical_json_bytes(catalogue)
+        updates[EVENT_LEDGER_HEAD_PATH] = _bounded_canonical_json_bytes(
+            event_head,
+            maximum_bytes=MAX_BLOB_BYTES,
+            maximum_bytes_error="event-ledger HEAD exceeds the configured object size limit",
+        )
+        updates[_CATALOGUE_PATH] = _bounded_canonical_json_bytes(
+            catalogue,
+            maximum_bytes=MAX_BLOB_BYTES,
+            maximum_bytes_error="catalogue snapshot exceeds the configured object size limit",
+        )
+
+        if lineage_index is not None:
+            try:
+                lineage_root_bytes = lineage_index.root_descriptor()
+                lineage_root_sha = content_digest(lineage_root_bytes)
+                lineage_root_path = facet_assignment_lineage_root_path(lineage_root_sha)
+                updates[lineage_root_path] = lineage_root_bytes
+                updates.update({
+                    facet_assignment_lineage_node_path(digest): raw
+                    for digest, raw in lineage_index.created_nodes.items()
+                })
+                updates.update(lineage_index.reference_blobs)
+                updates[FACET_ASSIGNMENT_LINEAGE_HEAD_PATH] = build_facet_assignment_lineage_head(
+                    event_count=sequence,
+                    event_ledger_root_sha256=root_sha,
+                    lineage_root_bytes=lineage_root_bytes,
+                )
+            except FacetAssignmentLineageError as exc:
+                raise MemoryStoreError(
+                    f"candidate v3 facet-assignment lineage commit planning failed: {exc}"
+                ) from None
 
         if index_changed:
             updates[new_catalogue_root_path] = new_catalogue_root
@@ -944,7 +1448,11 @@ def append_record_v3(
                     continue
                 updates[node_path] = node_bytes
 
-        mutable_paths = {EVENT_LEDGER_HEAD_PATH, _CATALOGUE_PATH}
+        mutable_paths = {
+            EVENT_LEDGER_HEAD_PATH,
+            _CATALOGUE_PATH,
+            FACET_ASSIGNMENT_LINEAGE_HEAD_PATH,
+        }
         for update_path, update_bytes in tuple(updates.items()):
             if (
                 not isinstance(update_path, str)
