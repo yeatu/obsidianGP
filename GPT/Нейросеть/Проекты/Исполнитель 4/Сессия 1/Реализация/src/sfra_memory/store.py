@@ -3031,13 +3031,15 @@ class MemoryStore:
         if any(type(entry) is not dict for entry in entries):
             raise ValueError("interaction entries must contain objects")
         try:
-            entries_bytes = canonical_json_bytes(entries)
+            entries_bytes = _bounded_canonical_json_bytes(
+                entries,
+                maximum_bytes=_MAX_ARTIFACT_BYTES,
+                maximum_bytes_error="interaction transcript exceeds the configured total size limit",
+            )
         except (RecursionError, ValueError):
             raise MemoryStoreError(
                 "interaction transcript cannot be canonically serialized within the configured bounds"
             ) from None
-        if len(entries_bytes) > _MAX_ARTIFACT_BYTES:
-            raise MemoryStoreError("interaction transcript exceeds the configured total size limit")
 
         extra_objects: dict[str, bytes] = {}
         if len(entries_bytes) > _MAX_INLINE_INTERACTION_BYTES:
