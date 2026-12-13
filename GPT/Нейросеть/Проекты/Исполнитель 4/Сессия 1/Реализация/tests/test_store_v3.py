@@ -11376,3 +11376,63 @@ def test_v3_reader_rejects_unproven_supersession_before_consuming_confirmed_assi
             commit_sha=appended_successor.commit_sha,
         )
 
+
+
+def test_v3_lineage_audit_reads_long_cardinality_chain_linearly() -> None:
+    from sfra_memory.event_ledger import audit_event_ledger_stream
+
+    port = _candidate_port()
+    taxonomy_sha = _seed_v3_assignment_environment(port)
+    store = MemoryStore(port)
+
+    assignments = []
+    results = []
+    predecessor_id = None
+    chain_length = 48
+    for sequence in range(chain_length):
+        assignment = _v3_assignment_with_taxonomy(
+            taxonomy_sha,
+            value="artifact.kind.linear-chain",
+            origin="model",
+            created_at=f"2026-12-13T06:{sequence // 60:02d}:{sequence % 60:02d}Z",
+            supersedes=predecessor_id,
+        )
+        result = store.append_record_v3(
+            **_v3_assignment_args(
+                assignment,
+                f"store-v3-lineage-linear-chain-{sequence:03d}",
+                actor_type="assistant",
+                actor_id="synthetic-model",
+            )
+        )
+        assignments.append(assignment)
+        results.append(result)
+        predecessor_id = assignment["assignment_id"]
+
+    assignment_object_paths = {result.object_path for result in results}
+    assert len(assignment_object_paths) == chain_length
+    original_read_file = port.read_file
+    assignment_object_reads: list[str] = []
+
+    def track_assignment_object_reads(commit_sha, object_path):
+        if object_path in assignment_object_paths:
+            assignment_object_reads.append(object_path)
+        return original_read_file(commit_sha, object_path)
+
+    port.read_file = track_assignment_object_reads
+    audit = audit_event_ledger_stream(
+        port,
+        results[-1].commit_sha,
+        page_size=8,
+        scan_orphan_facet_assignment_references=True,
+    )
+
+    assert audit.complete is True
+    assert audit.event_count == audit.verified_event_count == chain_length
+    assert audit.facet_assignment_events_verified == chain_length
+    assert set(assignment_object_reads) == assignment_object_paths
+    # The event payload replay and the immediately preceding assignment
+    # validation are linear. A full predecessor walk for every event would
+    # exceed this aggregate bound by orders of magnitude at this chain length.
+    assert len(assignment_object_reads) <= 5 * chain_length
+
