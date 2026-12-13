@@ -268,3 +268,30 @@ def test_literal_task_marker_does_not_treat_unquoted_attribute_slash_as_self_clo
         raw_text + "\n- [ ] outside the raw HTML block",
         ("- [ ] ",),
     )
+
+
+
+def test_literal_task_marker_ignores_multiline_raw_html_opening_tags_and_nested_same_tag():
+    markers = ("- [ ]",)
+    opening = '<div\n data-example="multiline opener">\n'
+    nested = (
+        '<div>\n'
+        '  <div\n'
+        '    data-example="nested multiline opener">\n'
+        '- [ ] hidden inside nested raw HTML\n'
+        '  </div>\n'
+        '</div>\n'
+    )
+    assert has_literal_task_marker(
+        opening + "- [ ] hidden before opener closes\n</div>",
+        markers,
+    ) is False
+    assert has_literal_task_marker(
+        opening + nested + "- [ ] visible after outer close",
+        markers,
+    ) is True
+
+
+def test_literal_task_marker_recognizes_task_after_multiline_self_closing_raw_tag():
+    raw = '<div\n data-example="self closing"\n />\n- [ ] visible after self-closing tag'
+    assert has_literal_task_marker(raw, ("- [ ]",)) is True

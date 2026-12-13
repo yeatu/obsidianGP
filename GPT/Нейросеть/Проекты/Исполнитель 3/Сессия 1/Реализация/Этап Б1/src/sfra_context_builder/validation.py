@@ -111,11 +111,15 @@ _RAW_HTML_BLOCK_TAGS = frozenset({
 })
 
 
-def _html_tag_events(line: str, tag_name: str) -> list[tuple[bool, bool]]:
+def _html_tag_events(
+    line: str,
+    tag_name: str,
+) -> tuple[list[tuple[bool, bool]], bool]:
     """Return matching HTML tag events without reading tag-like attribute text."""
     events: list[tuple[bool, bool]] = []
     cursor = 0
     target = tag_name.casefold()
+    incomplete = False
     while cursor < len(line):
         start = line.find("<", cursor)
         if start < 0:
@@ -138,6 +142,10 @@ def _html_tag_events(line: str, tag_name: str) -> list[tuple[bool, bool]]:
             continue
         name = line[name_start:position].casefold()
         name_end = position
+        if position >= len(line):
+            if name == target:
+                incomplete = True
+            break
         if position < len(line) and not (
             line[position].isspace() or line[position] in {"/", ">"}
         ):
@@ -156,6 +164,8 @@ def _html_tag_events(line: str, tag_name: str) -> list[tuple[bool, bool]]:
                 break
             position += 1
         if position >= len(line):
+            if name == target:
+                incomplete = True
             break
 
         if name == target:
@@ -171,7 +181,7 @@ def _html_tag_events(line: str, tag_name: str) -> list[tuple[bool, bool]]:
             )
             events.append((closing, self_closing))
         cursor = position + 1
-    return events
+    return events, incomplete
 
 
 def has_literal_task_marker(raw_text: str, markers: Sequence[str]) -> bool:
@@ -183,7 +193,36 @@ def has_literal_task_marker(raw_text: str, markers: Sequence[str]) -> bool:
     html_comment = False
     html_block_tag: str | None = None
     html_block_depth = 0
+    # A raw block tag may span several physical lines through quoted or
+    # unquoted attributes. Keep only the unfinished tag text, never treat
+    # task-like lines inside the unfinished opener as Markdown.
+    html_pending_tag: tuple[str, str, bool] | None = None
     for line in re.split(r"\r\n|\r|\n", raw_text):
+        if html_pending_tag is not None:
+            pending_tag, pending_text, opens_new_block = html_pending_tag
+            combined = pending_text + "\n" + line
+            events, incomplete = _html_tag_events(combined, pending_tag)
+            if incomplete:
+                html_pending_tag = (pending_tag, combined, opens_new_block)
+                continue
+            html_pending_tag = None
+            depth = 0 if opens_new_block else html_block_depth
+            for is_closing, is_self_closing in events:
+                if is_closing:
+                    depth -= 1
+                elif not is_self_closing:
+                    depth += 1
+            if opens_new_block:
+                if depth > 0:
+                    html_block_tag = pending_tag
+                    html_block_depth = depth
+            else:
+                html_block_depth = depth
+                if html_block_depth <= 0:
+                    html_block_tag = None
+                    html_block_depth = 0
+            continue
+
         if html_block_tag is not None:
             # Raw HTML blocks are not Markdown task lists. Track nested instances
             # of the active tag, and strip comments before looking for a close so
@@ -211,9 +250,13 @@ def has_literal_task_marker(raw_text: str, markers: Sequence[str]) -> bool:
                 cursor = comment_end + 3
             html_comment = in_container_comment
             visible_line = "".join(visible_parts)
-            for is_closing, is_self_closing in _html_tag_events(
+            events, incomplete = _html_tag_events(
                 visible_line, html_block_tag
-            ):
+            )
+            if incomplete:
+                html_pending_tag = (html_block_tag, visible_line, False)
+                continue
+            for is_closing, is_self_closing in events:
                 if is_closing:
                     html_block_depth -= 1
                 elif not is_self_closing:
@@ -282,8 +325,12 @@ def has_literal_task_marker(raw_text: str, markers: Sequence[str]) -> bool:
         if html_tag_match:
             tag = html_tag_match.group(1).lower()
             if tag in _RAW_HTML_BLOCK_TAGS:
+                events, incomplete = _html_tag_events(line, tag)
+                if incomplete:
+                    html_pending_tag = (tag, line, True)
+                    continue
                 depth = 0
-                for is_closing, is_self_closing in _html_tag_events(line, tag):
+                for is_closing, is_self_closing in events:
                     if is_closing:
                         depth -= 1
                     elif not is_self_closing:
