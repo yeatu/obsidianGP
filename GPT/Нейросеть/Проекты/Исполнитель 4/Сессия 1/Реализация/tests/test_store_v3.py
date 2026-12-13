@@ -1417,7 +1417,7 @@ def test_v3_store_normalizes_writer_adapter_errors(monkeypatch, failure_point):
 
     monkeypatch.setattr(EventLedgerV3IndexWriter, failure_point, fail)
 
-    with pytest.raises(MemoryStoreError, match="candidate v3"):
+    with pytest.raises(MemoryStoreError, match="candidate facet assignment failed"):
         store.append_record_v3(
             **_append_args(f"store-v3-writer-error-{failure_point}", record, chunks)
         )
@@ -5363,7 +5363,7 @@ def test_v3_store_rejects_unsupported_assignment_predecessor_edges_before_commit
         # bypass the active cardinality-one predecessor.
         invalid["value"] = "artifact.kind.two"
     invalid["assignment_id"] = logical_record_id(invalid, "assignment_id")
-    with pytest.raises(MemorySchemaError, match="candidate v3"):
+    with pytest.raises(MemorySchemaError, match="candidate facet assignment failed"):
         store.append_record_v3(
             **_v3_assignment_args(
                 invalid,
@@ -12211,7 +12211,7 @@ def test_v3_taxonomy_replay_rejects_missing_reviewed_successor_lineage(monkeypat
     )
     with pytest.raises(
         MemoryStoreError,
-        match="candidate facet-assignment lineage replay failed: reviewed assignment is not the exact unique successor indexed for its predecessor",
+        match="candidate facet-assignment lineage replay failed: facet assignment is not the exact unique successor indexed for its predecessor",
     ):
         _preflight_taxonomy_snapshot_event_references(
             store,
@@ -12282,7 +12282,7 @@ def test_taxonomy_replay_requires_cardinality_one_representative(monkeypatch) ->
     )
     with pytest.raises(
         MemoryStoreError,
-        match="candidate facet-assignment lineage replay failed: cardinality-one assignment has no prior indexed representative",
+        match="candidate cardinality root does not point to the first or latest lineage reference",
     ):
         _preflight_taxonomy_snapshot_event_references(
             store,
@@ -12363,7 +12363,7 @@ def test_taxonomy_replay_rejects_missing_reviewed_successor_lineage(monkeypatch)
     )
     with pytest.raises(
         MemoryStoreError,
-        match="candidate facet-assignment lineage replay failed: reviewed assignment is not the exact unique successor indexed for its predecessor",
+        match="candidate facet-assignment lineage replay failed: facet assignment is not the exact unique successor indexed for its predecessor",
     ):
         _preflight_taxonomy_snapshot_event_references(
             store,
@@ -13601,7 +13601,7 @@ def test_v3_reader_rejects_unlinked_same_value_cardinality_assignment() -> None:
     current_taxonomy = reader._load_current_taxonomy(head, current_catalogue)
     with pytest.raises(
         MemoryReadError,
-        match="candidate cardinality-one assignment does not continue its exact group predecessor",
+        match="candidate cardinality-one assignment must continue its exact predecessor",
     ):
         reader._candidate_v2_facet_assignments(
             head,
