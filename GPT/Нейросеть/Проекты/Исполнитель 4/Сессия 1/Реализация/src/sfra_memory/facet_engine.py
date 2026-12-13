@@ -73,7 +73,9 @@ def validate_taxonomy(taxonomy: Mapping[str, Any]) -> None:
             raise FacetValidationError(f"controlled facet {facet_id} has no values")
         for value_id, item in local_values.items():
             parent_value = item.get("parent_value_id")
-            if parent_value is not None and parent_value not in local_values:
+            if parent_value is not None and (
+                not isinstance(parent_value, str) or parent_value not in local_values
+            ):
                 raise FacetValidationError(f"value {value_id} references an unknown parent value")
         _assert_acyclic(
             {key: item.get("parent_value_id") for key, item in local_values.items()},
@@ -82,7 +84,9 @@ def validate_taxonomy(taxonomy: Mapping[str, Any]) -> None:
 
     for facet_id, facet in facets.items():
         parent = facet.get("parent_id")
-        if parent is not None and parent not in facets:
+        if parent is not None and (
+            not isinstance(parent, str) or parent not in facets
+        ):
             raise FacetValidationError(f"facet {facet_id} references an unknown parent")
     _assert_acyclic(
         {facet_id: facet.get("parent_id") for facet_id, facet in facets.items()},

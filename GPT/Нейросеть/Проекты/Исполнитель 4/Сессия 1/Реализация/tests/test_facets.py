@@ -90,6 +90,18 @@ def test_taxonomy_rejects_parent_cycles():
         validate_taxonomy(value)
 
 
+def test_taxonomy_rejects_unhashable_parent_references():
+    invalid_facet_parent = taxonomy()
+    invalid_facet_parent["facets"][1]["parent_id"] = ["subject"]
+    with pytest.raises(FacetValidationError, match="unknown parent"):
+        validate_taxonomy(invalid_facet_parent)
+
+    invalid_value_parent = taxonomy()
+    invalid_value_parent["facets"][0]["values"][0]["parent_value_id"] = {"id": "person"}
+    with pytest.raises(FacetValidationError, match="unknown parent value"):
+        validate_taxonomy(invalid_value_parent)
+
+
 def test_taxonomy_validates_deep_parent_chain_without_python_recursion():
     value = taxonomy()
     depth = 2_500
