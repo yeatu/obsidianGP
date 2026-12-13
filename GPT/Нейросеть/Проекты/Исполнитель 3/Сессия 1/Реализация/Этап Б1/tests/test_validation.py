@@ -454,3 +454,48 @@ def test_literal_task_marker_handles_multiline_unclosed_nested_raw_text_attribut
         raw_text + "\n- [ ] visible after outer close",
         ("- [ ]",),
     )
+
+
+def test_literal_task_marker_does_not_close_outer_html_block_on_comment_after_nested_raw_text_close():
+    raw_text = (
+        "<div>\n"
+        "<script>\n"
+        "const value = 1;\n"
+        "</script><!-- </div> -->\n"
+        "- [ ] remains inside the outer HTML block\n"
+        "</div>"
+    )
+
+    assert not has_literal_task_marker(raw_text, ("- [ ]",))
+    assert has_literal_task_marker(
+        raw_text + "\n- [ ] visible after outer close",
+        ("- [ ]",),
+    )
+
+
+def test_literal_task_marker_does_not_close_outer_html_block_on_comment_after_pending_raw_text_close():
+    raw_text = (
+        "<div>\n"
+        "<script>\n"
+        "const value = 1;\n"
+        "</script\n"
+        "><!-- </div> -->\n"
+        "- [ ] remains inside the outer HTML block\n"
+        "</div>"
+    )
+
+    assert not has_literal_task_marker(raw_text, ("- [ ]",))
+    assert has_literal_task_marker(
+        raw_text + "\n- [ ] visible after outer close",
+        ("- [ ]",),
+    )
+
+
+def test_literal_task_marker_still_recognizes_outer_close_after_nested_raw_text_on_same_line():
+    raw_text = (
+        "<div>\n"
+        "<script>const value = 1;</script></div>\n"
+        "- [ ] visible after outer close"
+    )
+
+    assert has_literal_task_marker(raw_text, ("- [ ]",))
