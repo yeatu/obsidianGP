@@ -1216,3 +1216,70 @@ def test_capture_mapping_rejects_oversized_key_before_value_lookup(
         _source_binding(supplied)
 
     assert supplied.lookups == []
+
+
+def test_capture_mapping_preflights_multibyte_key_bytes_before_value_lookup(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from collections.abc import Mapping
+    import sfra_memory.capture as capture_module
+    from sfra_memory.capture import _source_binding
+
+    monkeypatch.setattr(capture_module, "MAX_REQUEST_BYTES", 16)
+
+    class UntrustedMapping(Mapping):
+        def __init__(self) -> None:
+            self.lookups = 0
+
+        def __iter__(self):
+            # Seven two-byte code points fit the code-point lower bound but
+            # exceed the UTF-8 key budget once quotes are included.
+            yield "é" * 7
+
+        def __len__(self) -> int:
+            return 1
+
+        def __getitem__(self, key):
+            self.lookups += 1
+            raise AssertionError("oversized UTF-8 key must fail before value lookup")
+
+    supplied = UntrustedMapping()
+    with pytest.raises(
+        CaptureError,
+        match="source_binding exceeds the configured size limit",
+    ):
+        _source_binding(supplied)
+
+    assert supplied.lookups == 0
+
+
+def test_capture_mapping_preflights_multibyte_string_value_before_copy(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sfra_memory.capture as capture_module
+
+    monkeypatch.setattr(capture_module, "MAX_REQUEST_BYTES", 64)
+
+    class UntrustedUnicode(str):
+        def __len__(self) -> int:
+            raise AssertionError("caller __len__ must not run")
+
+        def __iter__(self):
+            raise AssertionError("caller __iter__ must not run")
+
+    with pytest.raises(
+        CaptureError,
+        match="producer exceeds the configured size limit",
+    ):
+        build_computation_artifact_request(
+            request_id="capture-multibyte-value-preflight",
+            artifact_kind="other",
+            source_binding=_source_binding(),
+            producer={
+                "component": "fixture",
+                "version": UntrustedUnicode("é" * 40),
+            },
+            payload_bytes=b"small payload",
+            media_type="application/octet-stream",
+            created_at="2026-12-09T18:00:00Z",
+        )
