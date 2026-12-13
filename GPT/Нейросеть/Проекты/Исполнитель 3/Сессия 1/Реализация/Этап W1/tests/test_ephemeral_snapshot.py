@@ -65,6 +65,37 @@ def _build(tmp_path: Path):
     return checkout, source, source_sha, result
 
 
+def test_builder_reuses_the_callers_preflight_inventory_for_both_e1_builds(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+):
+    import sfra_indexer
+
+    checkout, source, source_sha = _source_checkout(tmp_path)
+    inventory = (source / "персонажи" / "Ариана.md",)
+    original_index_vault = sfra_indexer.index_vault
+    observed = []
+
+    def capture_inventory(*args, **kwargs):
+        observed.append(tuple(kwargs["markdown_files"]))
+        return original_index_vault(*args, **kwargs)
+
+    monkeypatch.setattr(sfra_indexer, "index_vault", capture_inventory)
+    built = build_ephemeral_pinned_snapshot(
+        vault_git_root=checkout,
+        vault_root=source,
+        workspace_root=tmp_path / "runner-temp",
+        source_commit_sha=source_sha,
+        workflow_run_id="synthetic-inventory-reuse",
+        markdown_files=inventory,
+    )
+
+    assert observed == [inventory]
+    assert built.index_result.documents_seen == 1
+    assert built.index_result.documents_indexed == 1
+    built.snapshot.verify_current()
+
+
 def test_builds_exact_ephemeral_e1_sidecar_and_binds_existing_e3_snapshot(tmp_path: Path):
     checkout, source, source_sha, built = _build(tmp_path)
 
