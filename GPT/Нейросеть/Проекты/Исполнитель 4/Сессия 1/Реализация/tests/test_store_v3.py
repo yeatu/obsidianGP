@@ -682,6 +682,12 @@ def test_v3_store_bootstraps_and_commits_object_chunks_descriptors_and_four_root
     assert len(port.snapshots) == 2
     snapshot = port.snapshots[result.commit_sha]
     assert result.object_path in snapshot
+    stored_record = json.loads(snapshot[result.object_path])
+    assert stored_record["interaction_id"] == logical_record_id(
+        stored_record,
+        "interaction_id",
+    )
+    assert snapshot[result.object_path] == canonical_json_bytes(stored_record)
     assert result.object_path == (
         f"memory/v1/objects/sha256/{result.object_sha256.split(':', 1)[1]}.json"
     )
