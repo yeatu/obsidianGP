@@ -338,3 +338,78 @@ def filter_candidates_by_facets(
         if include and not excluded:
             selected.append(candidate)
     return selected
+
+
+def validate_assignment_reopen_transition(
+    assignment: Mapping[str, Any],
+    existing_assignments: Iterable[Mapping[str, Any]],
+    *,
+    actor_type: str,
+    actor_id: str,
+    event_created_at: str,
+    taxonomy_continuity_validated: bool = False,
+) -> None:
+    """Require a proposal successor to continue one exact assignment lineage.
+
+    A repeated same-value proposal links to the current active assignment so
+    cardinality-one history remains a single bounded chain. After a rejected
+    or superseded terminal record, a new proposal may reopen the same slot with
+    a different value. In both cases the append-only predecessor edge is exact.
+    """
+    if type(taxonomy_continuity_validated) is not bool:
+        raise FacetValidationError("taxonomy continuity proof marker must be boolean")
+
+    assignment = _mapping(assignment, "successor proposal")
+    if assignment.get("state") != "proposed" or assignment.get("supersedes") is None:
+        return
+
+    predecessor_id = assignment.get("supersedes")
+    if (
+        not isinstance(predecessor_id, str)
+        or not predecessor_id.startswith("sha256:")
+        or len(predecessor_id) != 71
+        or any(ch not in "0123456789abcdef" for ch in predecessor_id[7:])
+        or actor_type not in {"user", "assistant", "system", "tool"}
+        or not isinstance(actor_id, str)
+        or not actor_id
+        or assignment.get("created_at") != event_created_at
+        or assignment.get("origin") not in {"user", "model", "rule", "importer"}
+        or assignment.get("review") is not None
+    ):
+        raise FacetValidationError(
+            "successor facet proposal has invalid predecessor or proposal provenance"
+        )
+
+    prior = [
+        item for item in existing_assignments
+        if isinstance(item, Mapping)
+    ]
+    parent = next(
+        (item for item in prior if item.get("assignment_id") == predecessor_id),
+        None,
+    )
+    if parent is None or parent.get("state") not in {
+        "proposed", "confirmed", "disputed", "rejected", "superseded",
+    }:
+        raise FacetValidationError(
+            "successor proposal must reference an existing earlier assignment"
+        )
+    if (
+        parent.get("target") != assignment.get("target")
+        or (parent.get("taxonomy") != assignment.get("taxonomy") and not taxonomy_continuity_validated)
+        or parent.get("facet_id") != assignment.get("facet_id")
+    ):
+        raise FacetValidationError(
+            "successor proposal must preserve the predecessor target, taxonomy and facet"
+        )
+    if (
+        parent.get("state") in {"proposed", "confirmed", "disputed"}
+        and parent.get("value") != assignment.get("value")
+    ):
+        raise FacetValidationError(
+            "successor proposal cannot change an active cardinality-one value"
+        )
+    if any(item.get("supersedes") == predecessor_id for item in prior):
+        raise FacetValidationError(
+            "an assignment can have only one successor"
+        )
