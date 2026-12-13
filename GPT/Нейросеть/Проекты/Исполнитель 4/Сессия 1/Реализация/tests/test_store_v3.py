@@ -11901,9 +11901,7 @@ def test_v3_store_assignment_predecessor_reads_scale_linearly_with_long_successo
         )
     )
     results = [first_result]
-    assignment_object_paths.add(
-        event_payload_object_path(first_result.object_sha256)
-    )
+    assignment_object_paths.add(first_result.object_path)
 
     for sequence in range(1, assignment_count):
         current = _v3_assignment_with_taxonomy(
@@ -11923,7 +11921,7 @@ def test_v3_store_assignment_predecessor_reads_scale_linearly_with_long_successo
             )
         )
         results.append(result)
-        assignment_object_paths.add(event_payload_object_path(result.object_sha256))
+        assignment_object_paths.add(result.object_path)
         previous = current
 
     assert len(assignment_object_paths) == assignment_count
