@@ -6929,6 +6929,42 @@ def test_v3_entity_registry_reader_hydrates_v3_entity_and_relation_assignments()
     assert second.sequence == 2
 
 
+def test_v3_streaming_encoder_preflights_object_member_count_before_keys_materialization(monkeypatch):
+    from sfra_memory import store as store_module
+
+    class TrackedKeysDict(dict):
+        def __init__(self, value):
+            super().__init__(value)
+            self.keys_called = False
+
+        def keys(self):
+            self.keys_called = True
+            return super().keys()
+
+    monkeypatch.setattr(store_module, "_MAX_ARTIFACT_BYTES", 256)
+    entry = TrackedKeysDict({f"field-{index}": 0 for index in range(64)})
+    port = _candidate_port()
+    original_head = port.head
+    interaction = sample_interaction(content="")
+    interaction["entries"] = [entry]
+
+    with pytest.raises(
+        MemoryStoreError,
+        match="interaction transcript exceeds the configured total size limit",
+    ):
+        MemoryStore(port).append_interaction_record_v3(
+            interaction,
+            event_id="store-v3-object-member-preflight",
+            actor_type="user",
+            actor_id="synthetic-test",
+            created_at=interaction["created_at"],
+        )
+
+    assert entry.keys_called is False
+    assert port.head == original_head
+    assert port.commits == 0
+    assert len(port.snapshots) == 1
+
 def test_v3_competing_cardinality_one_assignment_reloads_lineage_before_retry() -> None:
     from sfra_memory.event_ledger import audit_event_ledger_stream
 
@@ -7026,6 +7062,263 @@ def test_v3_competing_cardinality_one_assignment_reloads_lineage_before_retry() 
     assert audited.event_count == audited.verified_event_count == 1
     assert audited.facet_assignment_events_verified == 1
     assert audited.facet_assignment_cardinality_groups_verified == 1
+    assert audited.orphan_facet_assignment_reference_count == 0
+
+
+def test_v3_store_normalizes_recursive_chunked_entry_schema_validation_before_commit(
+    failure_point: str,
+    monkeypatch,
+) -> None:
+    record, additional = _chunked_interaction()
+    port = _candidate_port()
+    store = MemoryStore(port)
+    original_head = port.head
+    original_schema_validate = store._schema_validate
+
+    class RecursiveEntryValidator:
+        def validate(self, _item):
+            if failure_point == "validate":
+                raise RecursionError("synthetic jsonschema entry recursion overflow")
+
+    class RootSchemaValidator:
+        def __init__(self, schema):
+            self.schema = schema
+
+        def evolve(self, *, schema):
+            assert schema is self.schema["properties"]["entries"]["items"]
+            if failure_point == "evolve":
+                raise RecursionError("synthetic jsonschema validator evolution overflow")
+            return RecursiveEntryValidator()
+
+    def schema_validate(head, schema_name, supplied, **kwargs):
+        validator = original_schema_validate(head, schema_name, supplied, **kwargs)
+        if schema_name == "interaction-record.schema.json":
+            return RootSchemaValidator(validator.schema)
+        return validator
+
+    monkeypatch.setattr(store, "_schema_validate", schema_validate)
+
+    with pytest.raises(
+        MemoryStoreError,
+        match="chunked interaction transcript entry exceeds the schema recursion limit",
+    ):
+        store.append_record_v3(
+            **_append_args(
+                f"store-v3-recursive-entry-schema-validation-{failure_point}",
+                record,
+                additional,
+            )
+        )
+
+    assert port.head == original_head
+    assert port.commits == 0
+    assert len(port.snapshots) == 1
+
+
+def test_v3_streaming_encoder_uses_bounded_builtin_dict_storage() -> None:
+    from sfra_memory import store as store_module
+
+    class HostileDict(dict):
+        keys_called = False
+        item_reads = 0
+
+        def keys(self):
+            self.keys_called = True
+            return ["fabricated"] * 10_000
+
+        def __getitem__(self, key):
+            self.item_reads += 1
+            raise AssertionError("streaming encoder must not dispatch to dict subclass overrides")
+
+    nested = HostileDict({"value": 7})
+    supplied = {"nested": nested}
+    expected = canonical_json_bytes({"nested": {"value": 7}})
+
+    actual = b"".join(
+        store_module._iter_canonical_json_bytes(
+            supplied,
+            maximum_bytes=len(expected),
+        )
+    )
+
+    assert actual == expected
+    assert nested.keys_called is False
+    assert nested.item_reads == 0
+
+
+def test_v3_store_normalizes_second_pass_transcript_recursion_before_commit(monkeypatch) -> None:
+    from sfra_memory import store as store_module
+
+    monkeypatch.setattr(store_module, "_MAX_INLINE_INTERACTION_BYTES", 1)
+    original_iter = store_module._iter_canonical_json_bytes
+    calls = 0
+
+    def recursive_on_second_pass(value, *, maximum_bytes=None):
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            raise RecursionError("synthetic second-pass recursion overflow")
+        yield from original_iter(value, maximum_bytes=maximum_bytes)
+
+    monkeypatch.setattr(
+        store_module,
+        "_iter_canonical_json_bytes",
+        recursive_on_second_pass,
+    )
+
+    port = _candidate_port()
+    original_head = port.head
+    interaction = sample_interaction(content="bounded second-pass regression")
+
+    with pytest.raises(
+        MemoryStoreError,
+        match="interaction transcript cannot be canonically serialized within the configured bounds",
+    ):
+        MemoryStore(port).append_interaction_record_v3(
+            interaction,
+            event_id="store-v3-second-pass-recursion",
+            actor_type="user",
+            actor_id="synthetic-test",
+            created_at=interaction["created_at"],
+        )
+
+    assert calls == 2
+    assert port.head == original_head
+    assert port.commits == 0
+    assert len(port.snapshots) == 1
+
+
+def test_v3_high_level_interaction_append_uses_builtin_list_storage(monkeypatch) -> None:
+    import sfra_memory.store as store_module
+
+    monkeypatch.setattr(store_module, "_MAX_INLINE_INTERACTION_BYTES", 1)
+
+    class HostileList(list):
+        iteration_called = False
+        item_reads = 0
+
+        def __iter__(self):
+            self.iteration_called = True
+            raise AssertionError("streaming encoder must not dispatch to list subclass iteration")
+
+        def __getitem__(self, index):
+            self.item_reads += 1
+            raise AssertionError("streaming encoder must not dispatch to list subclass indexing")
+
+    interaction = sample_interaction(content="bounded list subclass regression")
+    entries = HostileList(interaction["entries"])
+    interaction["entries"] = entries
+    port = _candidate_port()
+
+    result = MemoryStore(port).append_interaction_record_v3(
+        interaction,
+        event_id="store-v3-hostile-list-traversal",
+        actor_type="user",
+        actor_id="synthetic-test",
+        created_at=interaction["created_at"],
+    )
+
+    assert result.sequence == 1
+    assert entries.iteration_called is False
+    assert entries.item_reads == 0
+
+def test_v3_streaming_encoder_rejects_str_subclass_keys_before_sorting() -> None:
+    from sfra_memory import store as store_module
+
+    class HostileStringKey(str):
+        comparison_calls = 0
+
+        def __lt__(self, other):
+            type(self).comparison_calls += 1
+            raise AssertionError("canonical key ordering must not invoke subclass comparison")
+
+        def __gt__(self, other):
+            type(self).comparison_calls += 1
+            raise AssertionError("canonical key ordering must not invoke subclass comparison")
+
+    entries = [{"plain": 0, HostileStringKey("hostile"): 1}]
+
+    with pytest.raises(
+        MemoryStoreError,
+        match="interaction transcript cannot be canonically serialized within the configured bounds",
+    ):
+        store_module._candidate_v3_interaction_entries_identity(entries)
+
+    assert HostileStringKey.comparison_calls == 0
+
+
+def test_v3_typed_assignment_accepts_hash_of_prior_immutable_relation_revision() -> None:
+    port, store, taxonomy_sha, original, relation_id, original_hash = (
+        _prepare_v3_typed_assignment_target("relation")
+    )
+    relation_body = original["body"]["relation"]
+    revised = _candidate_relation_record(
+        relation_body["relation_type"],
+        relation_body["source_entity_id"],
+        relation_body["target_entity_id"],
+        relation_body["qualifiers"],
+    )
+    revised["created_at"] = "2026-12-13T00:06:00Z"
+    revised["body"]["label"] = "Synthetic revised assignment target Relation"
+    revised["body"]["content"] = "Synthetic revised Relation description."
+    revised["supersedes"] = original["record_id"]
+    revised["record_id"] = logical_record_id(revised, "record_id")
+    latest = store.append_record_v3(
+        revised,
+        record_kind="knowledge_record",
+        event_id="content-hash-relation-revision",
+        actor_type="system",
+        actor_id="synthetic-content-hash-test",
+        created_at=revised["created_at"],
+        target_type="relation",
+    )
+    assert latest.object_sha256 != original_hash
+
+    assignment = _v3_assignment_with_taxonomy(
+        taxonomy_sha,
+        created_at="2026-12-13T00:07:00Z",
+    )
+    assignment["target"].update({
+        "target_type": "relation",
+        "target_id": relation_id,
+        "content_hash": original_hash,
+    })
+    assignment["assignment_id"] = logical_record_id(assignment, "assignment_id")
+    args = _v3_assignment_args(
+        assignment,
+        "content-hash-prior-immutable-relation-revision",
+    )
+    appended = store.append_record_v3(**args)
+    assert appended.idempotent_replay is False
+    replayed = store.append_record_v3(**args)
+    assert replayed.idempotent_replay is True
+    assert replayed.commit_sha == appended.commit_sha
+    assert replayed.event_sha256 == appended.event_sha256
+
+    from sfra_memory.event_ledger import audit_event_ledger_stream
+    from sfra_memory.reader import MemoryReader
+
+    selected = MemoryReader(port).query_knowledge_records(
+        [{"facet_id": "artifact.kind", "value": "artifact.kind.one"}],
+        states=("proposed",),
+        limit=10,
+        commit_sha=appended.commit_sha,
+    )
+    assert selected["memory_commit_sha"] == appended.commit_sha
+    assert selected["total_matches"] == 1
+    assert selected["results"][0]["record"]["record_id"] == original["record_id"]
+    assert selected["results"][0]["facet_assignments"] == [assignment]
+
+    audited = audit_event_ledger_stream(
+        port,
+        appended.commit_sha,
+        page_size=1,
+        scan_orphan_event_records=True,
+        scan_orphan_facet_assignment_references=True,
+        scan_catalogue_objects=True,
+    )
+    assert audited.complete is True
+    assert audited.facet_assignment_events_verified == 1
     assert audited.orphan_facet_assignment_reference_count == 0
 
 def _append_synthetic_taxonomy_activation(

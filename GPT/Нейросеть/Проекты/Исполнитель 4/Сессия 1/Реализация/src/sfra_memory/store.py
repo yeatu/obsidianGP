@@ -210,9 +210,22 @@ def _iter_canonical_json_bytes(
                 raise CanonicalizationError("non-finite or unsupported numeric value") from None
             yield emit(encoded.encode("ascii"))
         elif isinstance(item, dict):
-            keys = list(item.keys())
-            if any(not isinstance(key, str) for key in keys):
-                raise CanonicalizationError("object has a non-string key")
+            if maximum_bytes is not None:
+                # A non-empty canonical object with N distinct string keys
+                # needs at least 6*N bytes: quoted keys, colons, one-byte
+                # minimum values, commas and outer braces. Reject before
+                # allocating/sorting the separate keys list.
+                member_count = dict.__len__(item)
+                minimum_object_bytes = 2 if member_count == 0 else 6 * member_count
+                if minimum_object_bytes > maximum_bytes - emitted_bytes:
+                    raise MemoryStoreError(
+                        "interaction transcript exceeds the configured total size limit"
+                    )
+            # Iterate the built-in dict storage directly. Calling overridden
+            # keys() on a dict subclass can fabricate an unbounded key list.
+            keys = list(dict.keys(item))
+            if any(type(key) is not str for key in keys):
+                raise CanonicalizationError("object keys must be plain strings")
             try:
                 keys.sort()
             except TypeError:
@@ -223,14 +236,23 @@ def _iter_canonical_json_bytes(
                     yield emit(b",")
                 yield from encode_string(key)
                 yield emit(b":")
-                yield from encode(item[key])
+                yield from encode(dict.__getitem__(item, key))
             yield emit(b"}")
-        elif isinstance(item, (list, tuple)):
+        elif isinstance(item, list):
+            item_count = list.__len__(item)
             yield emit(b"[")
-            for index, child in enumerate(item):
+            for index in range(item_count):
                 if index:
                     yield emit(b",")
-                yield from encode(child)
+                yield from encode(list.__getitem__(item, index))
+            yield emit(b"]")
+        elif isinstance(item, tuple):
+            item_count = tuple.__len__(item)
+            yield emit(b"[")
+            for index in range(item_count):
+                if index:
+                    yield emit(b",")
+                yield from encode(tuple.__getitem__(item, index))
             yield emit(b"]")
         else:
             raise CanonicalizationError("value cannot be encoded as canonical JSON")
@@ -280,16 +302,27 @@ def _build_candidate_v3_interaction_manifest(
     parts: list[PayloadChunkManifestPart] = []
     additional_objects: dict[str, bytes] = {}
 
+    def next_fragment() -> bytes | None:
+        try:
+            return next(fragments)
+        except StopIteration:
+            return None
+        except MemoryStoreError:
+            raise
+        except (RecursionError, TypeError, ValueError, UnicodeError):
+            raise MemoryStoreError(
+                "interaction transcript cannot be canonically serialized within the configured bounds"
+            ) from None
+
     for chunk_length in lengths:
         chunk_buffer = bytearray()
         while len(chunk_buffer) < chunk_length:
             if pending_offset >= len(pending):
-                try:
-                    pending = next(fragments)
-                except StopIteration:
+                pending = next_fragment()
+                if pending is None:
                     raise MemoryStoreError(
                         "interaction transcript changed while bounded chunks were being built"
-                    ) from None
+                    )
                 pending_offset = 0
             take = min(chunk_length - len(chunk_buffer), len(pending) - pending_offset)
             chunk_buffer.extend(pending[pending_offset : pending_offset + take])
@@ -321,7 +354,7 @@ def _build_candidate_v3_interaction_manifest(
         raise MemoryStoreError(
             "interaction transcript changed while bounded chunks were being built"
         )
-    if pending_offset < len(pending) or next(fragments, None) is not None:
+    if pending_offset < len(pending) or next_fragment() is not None:
         raise MemoryStoreError(
             "interaction transcript changed while bounded chunks were being built"
         )
@@ -2874,7 +2907,10 @@ class MemoryStore:
         entries = interaction.get("entries")
         if not isinstance(entries, list):
             raise ValueError("interaction entries must be a list")
-        if any(not isinstance(entry, dict) for entry in entries):
+        if any(
+            not isinstance(entry, dict)
+            for entry in list.__iter__(entries)
+        ):
             raise ValueError("interaction entries must contain objects")
         if "transcript_payload" in interaction:
             raise ValueError("high-level interaction V3 append accepts inline entries, not a prebuilt manifest")

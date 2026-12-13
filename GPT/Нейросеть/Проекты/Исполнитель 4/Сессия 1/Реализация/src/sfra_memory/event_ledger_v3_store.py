@@ -690,9 +690,14 @@ def _prepare_payload(
         # validator. Reuse only its validated entry subschema for each
         # streamed object, avoiding repeated validation/copying of unrelated
         # top-level arrays such as decisions, questions and intents.
-        interaction_entry_validator = record_schema_validator.evolve(
-            schema=entry_schema
-        )
+        try:
+            interaction_entry_validator = record_schema_validator.evolve(
+                schema=entry_schema
+            )
+        except RecursionError:
+            raise MemoryStoreError(
+                "chunked interaction transcript entry exceeds the schema recursion limit"
+            ) from None
 
     def validate_interaction_entry(item: Mapping[str, Any]) -> None:
         if interaction_entry_validator is None:
@@ -704,6 +709,10 @@ def _prepare_payload(
         except ValidationError:
             raise MemoryStoreError(
                 "chunked interaction transcript entry does not satisfy the exact-commit interaction schema"
+            ) from None
+        except RecursionError:
+            raise MemoryStoreError(
+                "chunked interaction transcript entry exceeds the schema recursion limit"
             ) from None
 
     transcript_projector = (
