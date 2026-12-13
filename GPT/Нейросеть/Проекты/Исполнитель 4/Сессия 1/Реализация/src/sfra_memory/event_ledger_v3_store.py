@@ -847,11 +847,16 @@ def append_record_v3(
                 raise MemoryStoreError(
                     "record exceeds the configured object member-count limit"
                 )
-            if not isinstance(key, str) or key in supplied:
+            if not isinstance(key, str):
                 raise MemoryStoreError(
                     "record mapping has a non-string or duplicate top-level key"
                 )
-            supplied[key] = record[key]
+            canonical_key = str.__str__(key)
+            if canonical_key in supplied:
+                raise MemoryStoreError(
+                    "record mapping has a non-string or duplicate top-level key"
+                )
+            supplied[canonical_key] = record[key]
     except MemoryStoreError:
         raise
     except Exception:
