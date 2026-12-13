@@ -13754,10 +13754,15 @@ def test_v3_reader_validates_historical_assignments_against_exact_taxonomy_ances
         "taxonomy_sha256": proposed.object_sha256,
     }
 
-    # The public listing is deliberately scoped to the current exact
-    # taxonomy version, so the v1 record is validated but not misrepresented
-    # as a v2 classification.
-    assert reader.list_facet_assignments(commit_sha=activated.commit_sha) == []
+    # The public listing is scoped by logical taxonomy version. The v1
+    # record remains validated history but is not presented as a v2 result;
+    # the v2 review assignment remains valid because activation preserves its
+    # exact reviewed snapshot semantics.
+    current_assignments = reader.list_facet_assignments(
+        commit_sha=activated.commit_sha,
+    )
+    assert len(current_assignments) == 1
+    assert current_assignments[0]["record"]["assignment_id"] == review_assignment["assignment_id"]
 
     audited = audit_event_ledger_stream(
         port,
