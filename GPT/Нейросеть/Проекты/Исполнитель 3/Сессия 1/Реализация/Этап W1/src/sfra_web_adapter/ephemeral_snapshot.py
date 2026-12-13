@@ -278,7 +278,7 @@ def build_ephemeral_pinned_snapshot(
     workspace_root: str | Path,
     source_commit_sha: str,
     workflow_run_id: str | int,
-    markdown_files: Sequence[str | Path] | None = None,
+    markdown_files: Iterable[str | Path] | None = None,
 ) -> EphemeralSnapshotBuild:
     """Build a temporary E1 index and bind it through the existing E3 V1 verifier.
 
