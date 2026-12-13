@@ -4808,6 +4808,55 @@ def test_v1_v2_record_writers_bound_nested_json_before_materialization(
     assert len(port.snapshots) == 1
 
 
+@pytest.mark.parametrize(
+    ("writer_name", "error_type", "error_match"),
+    [
+        (
+            "append_interaction_record",
+            ValueError,
+            "record exceeds the configured JSON byte limit",
+        ),
+        (
+            "append_interaction_record_v2",
+            MemoryStoreError,
+            "interaction transcript cannot be canonically serialized",
+        ),
+    ],
+)
+def test_v1_v2_interaction_writers_bound_copy_before_late_entry_validation(
+    monkeypatch,
+    writer_name: str,
+    error_type: type[Exception],
+    error_match: str,
+) -> None:
+    import sfra_memory.store as store_module
+
+    monkeypatch.setattr(store_module, "_MAX_ARTIFACT_BYTES", 128)
+    monkeypatch.setattr(store_module, "MAX_BLOB_BYTES", 128)
+    port = FakeGitDataPort()
+    original_head = port.head
+    record = {
+        "created_at": "2026-12-13T12:00:00Z",
+        "entries": [
+            {"content": "x" * 512},
+            "later invalid non-object entry",
+        ],
+    }
+
+    with pytest.raises(error_type, match=error_match):
+        getattr(MemoryStore(port), writer_name)(
+            record,
+            event_id=f"bounded-copy-before-late-invalid-{writer_name}",
+            actor_type="user",
+            actor_id="synthetic-test",
+            created_at=record["created_at"],
+        )
+
+    assert port.head == original_head
+    assert port.commits == 0
+    assert len(port.snapshots) == 1
+
+
 @pytest.mark.parametrize("writer_name", ["append_interaction_record", "append_interaction_record_v2"])
 def test_v1_v2_interaction_writers_bound_transcripts_before_materialization(
     monkeypatch,
