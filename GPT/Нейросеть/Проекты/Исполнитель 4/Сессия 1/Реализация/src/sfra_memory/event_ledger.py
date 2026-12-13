@@ -49,6 +49,7 @@ from .facet_engine import (
     validate_assignment_reopen_transition,
     validate_assignment_review_transition,
     validate_assignment_supersession_transition,
+    validate_assignment_taxonomy_lineage,
     validate_facet_assignment,
     validate_taxonomy,
     validate_taxonomy_activation_preserves_review_snapshot,
@@ -2665,6 +2666,7 @@ def audit_event_ledger_stream(
             timeline_facet_index_digest = timeline_taxonomy_digest
         return timeline_facet_index.get(facet_id)
     taxonomy_snapshot_paths: set[str] = set()
+    taxonomy_snapshots_by_digest: dict[str, Mapping[str, Any]] = {}
     taxonomy_snapshots_verified = 0
     taxonomy_snapshot_file_count: int | None = None
     orphan_taxonomy_snapshot_count: int | None = None
@@ -2818,6 +2820,7 @@ def audit_event_ledger_stream(
             )
         timeline_taxonomy = initial
         timeline_taxonomy_digest = content_digest(initial_bytes)
+        taxonomy_snapshots_by_digest[timeline_taxonomy_digest] = initial
         timeline_taxonomy_path = TAXONOMY_INITIAL_PATH
         taxonomy_snapshot_paths.add(TAXONOMY_INITIAL_PATH)
         taxonomy_snapshots_verified = 1
@@ -2953,6 +2956,7 @@ def audit_event_ledger_stream(
                     version,
                     status,
                 )
+                taxonomy_snapshots_by_digest[payload_sha] = snapshot
                 target = event.get("target")
                 if (
                     not isinstance(target, Mapping)
@@ -3318,6 +3322,36 @@ def audit_event_ledger_stream(
                             predecessor_reference.assignment_sha256,
                             expected_assignment_id=predecessor_id,
                         )
+                        taxonomy_continuity_validated = False
+                        if predecessor.get("taxonomy") != payload_record.get("taxonomy"):
+                            def load_taxonomy_snapshot(
+                                taxonomy_id: str,
+                                version: int,
+                                digest: str,
+                            ) -> Mapping[str, Any]:
+                                snapshot = taxonomy_snapshots_by_digest.get(digest)
+                                if (
+                                    not isinstance(snapshot, Mapping)
+                                    or snapshot.get("taxonomy_id") != taxonomy_id
+                                    or snapshot.get("version") != version
+                                ):
+                                    raise FacetValidationError(
+                                        "predecessor taxonomy snapshot was not verified earlier in the event stream"
+                                    )
+                                return snapshot
+
+                            try:
+                                taxonomy_continuity_validated = validate_assignment_taxonomy_lineage(
+                                    predecessor,
+                                    payload_record,
+                                    timeline_taxonomy,
+                                    current_taxonomy_sha256=timeline_taxonomy_digest,
+                                    load_taxonomy_snapshot=load_taxonomy_snapshot,
+                                )
+                            except FacetValidationError as exc:
+                                raise EventLedgerStreamAuditError(
+                                    f"facet-assignment successor event {sequence} crosses incompatible taxonomy definitions: {exc}"
+                                ) from exc
                         actor = event.get("actor")
                         if not isinstance(actor, Mapping):
                             raise EventLedgerStreamAuditError(
@@ -3336,6 +3370,7 @@ def audit_event_ledger_stream(
                                 actor_type=actor.get("actor_type"),
                                 actor_id=actor.get("actor_id"),
                                 event_created_at=event.get("created_at"),
+                                taxonomy_continuity_validated=taxonomy_continuity_validated,
                             )
                         except FacetValidationError as exc:
                             raise EventLedgerStreamAuditError(
