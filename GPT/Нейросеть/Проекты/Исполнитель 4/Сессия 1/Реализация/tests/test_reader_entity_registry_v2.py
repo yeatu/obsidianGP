@@ -649,25 +649,62 @@ def test_v2_entity_registry_rejects_mismatched_typed_revision_content_hash(
         reader.list_entity_registry(commit_sha=COMMIT)
 
 
-def test_v2_query_knowledge_records_keeps_legacy_entity_assignment_on_latest_revision() -> None:
-    original = _entity_record(
-        "fixture/content-hash/legacy-query-entity",
-        "Synthetic Entity v1",
-    )
-    latest = _entity_record(
-        "fixture/content-hash/legacy-query-entity",
-        "Synthetic Entity v2",
-        supersedes=original["record_id"],
-    )
-    assignment = _assignment(original["body"]["entity"]["entity_id"])
-    port = _registry_port([original, latest], [assignment])
-    catalogue = json.loads(port.files[CATALOGUE_PATH])
+@pytest.mark.parametrize("target_type", ["entity", "relation"])
+def test_v2_query_knowledge_records_keeps_legacy_typed_assignment_on_latest_revision(
+    target_type: str,
+) -> None:
+    if target_type == "entity":
+        original = _entity_record(
+            "fixture/content-hash/legacy-query-entity",
+            "Synthetic Entity v1",
+        )
+        latest = _entity_record(
+            "fixture/content-hash/legacy-query-entity",
+            "Synthetic Entity v2",
+            supersedes=original["record_id"],
+        )
+        target_id = original["body"]["entity"]["entity_id"]
+        records = [original, latest]
+        assignment = _assignment(target_id)
+    else:
+        left = _entity_record(
+            "fixture/content-hash/legacy-query-relation-left",
+            "Synthetic Relation Left",
+        )
+        right = _entity_record(
+            "fixture/content-hash/legacy-query-relation-right",
+            "Synthetic Relation Right",
+        )
+        original = _relation_record(
+            "member_of",
+            left["body"]["entity"]["entity_id"],
+            right["body"]["entity"]["entity_id"],
+        )
+        latest = _relation_record(
+            "member_of",
+            left["body"]["entity"]["entity_id"],
+            right["body"]["entity"]["entity_id"],
+        )
+        latest["body"]["label"] = "Synthetic revised membership relation"
+        latest["body"]["content"] = "Synthetic revised relation description."
+        latest["supersedes"] = original["record_id"]
+        latest["record_id"] = logical_record_id(latest, "record_id")
+        target_id = original["body"]["relation"]["relation_id"]
+        records = [left, right, original, latest]
+        assignment = _assignment(
+            target_id,
+            target_type="relation",
+            facet_id="relation.kind",
+            value="membership",
+        )
 
-    records = MemoryReader(port)._list_knowledge_records_from_snapshot(
+    port = _registry_port(records, [assignment])
+    catalogue = json.loads(port.files[CATALOGUE_PATH])
+    selected = MemoryReader(port)._list_knowledge_records_from_snapshot(
         COMMIT,
         catalogue,
     )
 
-    by_record_id = {item["record"]["record_id"]: item for item in records}
+    by_record_id = {item["record"]["record_id"]: item for item in selected}
     assert by_record_id[original["record_id"]]["facet_assignments"] == []
     assert by_record_id[latest["record_id"]]["facet_assignments"] == [assignment]
