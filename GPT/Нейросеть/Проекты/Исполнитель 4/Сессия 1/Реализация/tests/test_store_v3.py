@@ -7012,3 +7012,38 @@ def test_v3_store_normalizes_second_pass_transcript_recursion_before_commit(monk
     assert port.head == original_head
     assert port.commits == 0
     assert len(port.snapshots) == 1
+
+
+def test_v3_high_level_interaction_append_uses_builtin_list_storage(monkeypatch) -> None:
+    import sfra_memory.store as store_module
+
+    monkeypatch.setattr(store_module, "_MAX_INLINE_INTERACTION_BYTES", 1)
+
+    class HostileList(list):
+        iteration_called = False
+        item_reads = 0
+
+        def __iter__(self):
+            self.iteration_called = True
+            raise AssertionError("streaming encoder must not dispatch to list subclass iteration")
+
+        def __getitem__(self, index):
+            self.item_reads += 1
+            raise AssertionError("streaming encoder must not dispatch to list subclass indexing")
+
+    interaction = sample_interaction(content="bounded list subclass regression")
+    entries = HostileList(interaction["entries"])
+    interaction["entries"] = entries
+    port = _candidate_port()
+
+    result = MemoryStore(port).append_interaction_record_v3(
+        interaction,
+        event_id="store-v3-hostile-list-traversal",
+        actor_type="user",
+        actor_id="synthetic-test",
+        created_at=interaction["created_at"],
+    )
+
+    assert result.sequence == 1
+    assert entries.iteration_called is False
+    assert entries.item_reads == 0
