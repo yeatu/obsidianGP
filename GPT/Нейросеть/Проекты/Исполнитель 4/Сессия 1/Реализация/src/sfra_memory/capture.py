@@ -59,8 +59,16 @@ def _copy_capture_mapping(value: Mapping[str, Any], *, label: str) -> dict[str, 
     from .store import _copy_bounded_json_value, _copy_bounded_write_mapping
 
     try:
-        copied = _copy_bounded_write_mapping(value, label=label)
-        normalized = _copy_bounded_json_value(copied, label=label)
+        copied = _copy_bounded_write_mapping(
+            value,
+            label=label,
+            maximum_key_bytes=MAX_REQUEST_BYTES - 1,
+        )
+        normalized = _copy_bounded_json_value(
+            copied,
+            label=label,
+            maximum_bytes=MAX_REQUEST_BYTES - 1,
+        )
         if type(normalized) is not dict:
             raise ValueError("capture metadata must normalize to an object")
         return normalized
@@ -78,7 +86,11 @@ def _bounded_capture_json_payload(
     from .store import _copy_bounded_json_value, _iter_canonical_json_bytes
 
     try:
-        copied = _copy_bounded_json_value(value, label=label)
+        copied = _copy_bounded_json_value(
+            value,
+            label=label,
+            maximum_bytes=maximum_bytes,
+        )
         if type(copied) is not dict:
             raise ValueError("capture payload must normalize to an object")
         output = bytearray()

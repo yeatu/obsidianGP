@@ -1132,3 +1132,72 @@ def test_capture_builder_rejects_non_string_scalar_contract_fields(
 
     with pytest.raises(CaptureError, match=message):
         build_computation_artifact_request(**arguments)
+
+
+def test_capture_mapping_preflights_metadata_bytes_before_copy() -> None:
+    from sfra_memory.capture import _source_binding
+
+    oversized = "x" * (MAX_PAYLOAD_BYTES + 1)
+    with pytest.raises(CaptureError, match="source_binding is not a safe bounded mapping"):
+        _source_binding({
+            "repository": "yeatu/obsidianGP",
+            "branch": "main",
+            "commit_sha": "a" * 40,
+            "scope": "ГП/",
+            "snapshot_id": oversized,
+        })
+
+
+def test_bounded_capture_payload_preflights_bytes_before_canonical_serialization(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sfra_memory.store as store_module
+    from sfra_memory.capture import _bounded_capture_json_payload
+
+    def unexpected_serialization(*_args, **_kwargs):
+        raise AssertionError("oversized capture payload must fail during bounded copy")
+
+    monkeypatch.setattr(store_module, "_iter_canonical_json_bytes", unexpected_serialization)
+
+    with pytest.raises(
+        CaptureError,
+        match="B1 Context Pack is invalid or exceeds the configured payload limits",
+    ):
+        _bounded_capture_json_payload(
+            {"schema_version": "sfra.context_pack.v1", "text": "x" * 128},
+            label="B1 Context Pack",
+            maximum_bytes=64,
+        )
+
+
+def test_capture_mapping_rejects_oversized_key_before_value_lookup() -> None:
+    from collections.abc import Mapping
+    from sfra_memory.capture import _source_binding
+
+    class OversizedKey(str):
+        def __eq__(self, other: object) -> bool:
+            raise AssertionError("oversized key must be rejected before equality")
+
+    class UntrustedMapping(Mapping):
+        def __init__(self) -> None:
+            self.lookups: list[str] = []
+            self.key = OversizedKey("k" * 128)
+
+        def __iter__(self):
+            yield self.key
+
+        def __len__(self) -> int:
+            return 1
+
+        def __getitem__(self, key):
+            self.lookups.append(key)
+            raise AssertionError("oversized key must fail before value lookup")
+
+    supplied = UntrustedMapping()
+    with pytest.raises(
+        CaptureError,
+        match="source_binding is not a safe bounded mapping",
+    ):
+        _source_binding(supplied)
+
+    assert supplied.lookups == []
