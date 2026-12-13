@@ -776,3 +776,37 @@ def test_legacy_v2_reader_rejects_unindexed_assignment_successor_transition() ->
             commit_sha=COMMIT,
         )
 
+def test_legacy_v2_reader_rejects_unindexed_superseded_state() -> None:
+    entity = _entity_record(
+        "fixture/legacy-v2/unindexed-superseded-state",
+        "Synthetic legacy-v2 superseded target",
+    )
+    target_id = entity["body"]["entity"]["entity_id"]
+    predecessor = _assignment(target_id)
+    superseded = _assignment(target_id)
+    superseded.update({
+        "state": "superseded",
+        "origin": "reviewer",
+        "created_at": "2026-12-11T00:00:02Z",
+        "supersedes": predecessor["assignment_id"],
+        "review": {
+            "reviewer": "synthetic-owner",
+            "reviewed_at": "2026-12-11T00:00:02Z",
+            "outcome": "rejected",
+        },
+    })
+    superseded["assignment_id"] = logical_record_id(superseded, "assignment_id")
+
+    port = _registry_port([entity], [predecessor, superseded])
+    _strip_event_ledger(port)
+    with pytest.raises(
+        MemoryReadError,
+        match="legacy candidate-v2 assignment transitions require exact EventLedger and lineage anchors",
+    ):
+        MemoryReader(port).query_knowledge_records(
+            [{"facet_id": "entity.kind", "value": "person"}],
+            states=("proposed",),
+            limit=10,
+            commit_sha=COMMIT,
+        )
+
