@@ -18,7 +18,7 @@ from typing import Any
 
 from jsonschema import Draft202012Validator, FormatChecker, SchemaError, ValidationError
 
-from .canonical import canonical_json_bytes, content_digest, logical_record_id
+from .canonical import CanonicalizationError, canonical_json_bytes, content_digest, logical_record_id
 from .audit_contract import (
     MAX_AUDIT_EVENT_WORK_PAGES_PER_INVOCATION,
     MAX_EVENT_LEDGER_V3_MANIFEST_PART_REFERENCES,
@@ -851,12 +851,17 @@ def append_record_v3(
 
     id_field, schema_name, catalogue_key, default_event_type, _target, _namespace = _KIND_METADATA[record_kind]
     supplied = dict(record)
-    computed_id = logical_record_id(supplied, id_field)
-    existing_id = supplied.get(id_field)
-    if existing_id is not None and existing_id != computed_id:
-        raise IdempotencyConflict("supplied logical ID does not match the record content")
-    supplied[id_field] = computed_id
-    object_bytes = canonical_json_bytes(supplied)
+    try:
+        computed_id = logical_record_id(supplied, id_field)
+        existing_id = supplied.get(id_field)
+        if existing_id is not None and existing_id != computed_id:
+            raise IdempotencyConflict("supplied logical ID does not match the record content")
+        supplied[id_field] = computed_id
+        object_bytes = canonical_json_bytes(supplied)
+    except CanonicalizationError:
+        raise MemoryStoreError(
+            "record cannot be canonically serialized within the configured bounds"
+        ) from None
     if not object_bytes or len(object_bytes) > MAX_BLOB_BYTES:
         raise MemoryStoreError("record exceeds the single-object size limit")
     object_sha = content_digest(object_bytes)
