@@ -365,3 +365,10 @@ def test_list_markdown_files_uses_stable_case_sensitive_tiebreak(tmp_path: Path)
         "A.md",
         "a.md",
     ]
+
+
+def test_list_markdown_files_rejects_missing_source_root(tmp_path: Path) -> None:
+    source_root = tmp_path / "missing" / "ГП"
+
+    with pytest.raises(PilotFailure, match="source root cannot be resolved safely"):
+        list_markdown_files(source_root)
