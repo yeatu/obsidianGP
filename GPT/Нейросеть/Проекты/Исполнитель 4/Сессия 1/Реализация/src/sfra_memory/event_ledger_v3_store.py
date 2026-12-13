@@ -19,14 +19,21 @@ from typing import Any
 from jsonschema import Draft202012Validator, FormatChecker, SchemaError, ValidationError
 
 from .canonical import canonical_json_bytes, content_digest, logical_record_id
+from .audit_contract import MAX_AUDIT_EVENT_WORK_PAGES_PER_INVOCATION
 from .catalogue_index import CatalogueIndexError, CatalogueIndexPair
 from .event_ledger import (
     EVENT_LEDGER_HEAD_PATH,
+    MAX_TAXONOMY_SNAPSHOTS,
+    TAXONOMY_INITIAL_PATH,
+    TAXONOMY_EVENT_TYPES,
+    _TAXONOMY_SNAPSHOT_RE,
+    _validated_event_record,
     event_id_key,
     event_ledger_root_path,
     event_payload_object_path,
     event_record_path,
 )
+from .facet_engine import FacetValidationError, validate_taxonomy_activation_preserves_review_snapshot
 from .event_ledger_v3_writer_index import (
     EventLedgerV3IndexWriter,
     EventLedgerV3WriterError,
@@ -173,7 +180,13 @@ def _empty_legacy_head(store: Any, head: str, catalogue: Mapping[str, Any]) -> N
         )
 
 
-def _load_v3_writer(store: Any, head: str, catalogue: Mapping[str, Any]) -> EventLedgerV3IndexWriter:
+def _load_v3_writer(
+    store: Any,
+    head: str,
+    catalogue: Mapping[str, Any],
+    *,
+    max_event_count: int | None = None,
+) -> EventLedgerV3IndexWriter:
     from .store import MemoryStoreError
 
     raw_head = _read_exact(store, head, EVENT_LEDGER_HEAD_PATH)
@@ -223,6 +236,15 @@ def _load_v3_writer(store: Any, head: str, catalogue: Mapping[str, Any]) -> Even
         )
     ):
         raise MemoryStoreError("candidate EventLedger HEAD is malformed or inconsistent")
+
+    if max_event_count is not None:
+        if type(max_event_count) is not int or max_event_count < 0:
+            raise ValueError("max_event_count must be a non-negative integer")
+        if event_count > max_event_count:
+            raise MemoryStoreError(
+                "candidate taxonomy EventLedger replay exceeds the public Auditor "
+                f"work-page limit of {max_event_count} EventRecords"
+            )
 
     root_bytes = _read_exact(store, head, ledger_head["root_path"])
     if not isinstance(root_bytes, bytes) or content_digest(root_bytes) != root_sha:
@@ -1350,3 +1372,988 @@ def append_record_v3(
         )
 
     raise BranchConflict("memory branch changed during each bounded candidate v3 write attempt")
+
+
+def _preflight_taxonomy_snapshot_event_references(
+    store: Any,
+    commit_sha: str,
+    writer: EventLedgerV3IndexWriter,
+) -> tuple[set[str], dict[str, Any], str, str]:
+    """Resolve the bounded taxonomy inventory from exact EventRecord references.
+
+    EventLedger has no taxonomy-event secondary index, so this streams its
+    ordered digest root and hydrates one EventRecord at a time. B+ node caches
+    are cleared as traversal advances. Only taxonomy snapshot paths are
+    retained; the public Auditor caps that set at 1,000 entries.
+
+    This atomic Store operation has no continuation cursor. It therefore
+    treats each EventRecord as one work unit and rejects histories above the
+    public Auditor's 100,000-work-page ceiling before reading any EventRecord.
+    """
+    from .store import MemoryStoreError
+
+    if writer.commit_sha != commit_sha:
+        raise MemoryStoreError(
+            "candidate taxonomy EventLedger writer is not pinned to the exact commit"
+        )
+    indexed_event_count = writer.event_count
+    if indexed_event_count > MAX_AUDIT_EVENT_WORK_PAGES_PER_INVOCATION:
+        raise MemoryStoreError(
+            "candidate taxonomy EventLedger replay exceeds the public Auditor "
+            f"work-page limit of {MAX_AUDIT_EVENT_WORK_PAGES_PER_INVOCATION} EventRecords"
+        )
+    read_only_writer: EventLedgerV3IndexWriter | None = None
+    if indexed_event_count == 0:
+        # Empty candidate ledgers have no persisted root. Their in-memory
+        # bootstrap nodes are not part of this immutable commit and must not
+        # be re-opened as if they were persisted data.
+        if writer.root_sha256 is not None:
+            raise MemoryStoreError(
+                "empty candidate taxonomy EventLedger unexpectedly has a persisted root"
+            )
+        indexed_tail_event_sha = None
+        ordered_events = ()
+    else:
+        # Reopen only the root blob that is actually anchored by the exact
+        # immutable commit. Serializing the mutable writer here would turn
+        # its in-memory tree view into an unpersisted synthetic snapshot.
+        root_sha = writer.root_sha256
+        if not isinstance(root_sha, str) or not _SHA256_RE.fullmatch(root_sha):
+            raise MemoryStoreError(
+                "non-empty candidate taxonomy EventLedger is missing its persisted root anchor"
+            )
+        root_bytes = _read_exact(
+            store,
+            commit_sha,
+            event_ledger_root_path(root_sha),
+        )
+        if (
+            not isinstance(root_bytes, bytes)
+            or not root_bytes
+            or content_digest(root_bytes) != root_sha
+        ):
+            raise MemoryStoreError(
+                "candidate taxonomy EventLedger persisted root is missing or corrupt at its exact commit"
+            )
+        try:
+            read_only_writer = EventLedgerV3IndexWriter.from_root_descriptor(
+                store.port,
+                commit_sha,
+                root_bytes,
+            )
+            if (
+                read_only_writer.event_count != indexed_event_count
+                or read_only_writer.root_sha256 != root_sha
+            ):
+                raise EventLedgerV3WriterError(
+                    "persisted EventLedger root does not match the exact writer anchor"
+                )
+            indexed_tail_event_sha = read_only_writer.tail_event_sha256
+            ordered_events = read_only_writer._pair.ordered.iter_items(
+                clear_cache_after_node=True
+            )
+        except EventLedgerV3WriterError as exc:
+            raise MemoryStoreError(
+                f"candidate taxonomy EventLedger read-only traversal could not open its persisted exact root: {exc}"
+            ) from None
+
+    initial_bytes = _read_exact(store, commit_sha, TAXONOMY_INITIAL_PATH)
+    if (
+        not isinstance(initial_bytes, bytes)
+        or not initial_bytes
+        or len(initial_bytes) > MAX_BLOB_BYTES
+    ):
+        raise MemoryStoreError(
+            "candidate taxonomy history is missing its canonical initial core-v1 snapshot"
+        )
+    timeline_taxonomy = _parse_object(
+        store,
+        initial_bytes,
+        "candidate initial taxonomy snapshot",
+    )
+    store._validate_taxonomy_snapshot(commit_sha, timeline_taxonomy)
+    if (
+        timeline_taxonomy.get("taxonomy_id") != "sfra.core"
+        or type(timeline_taxonomy.get("version")) is not int
+        or timeline_taxonomy.get("version") != 1
+        or timeline_taxonomy.get("status") != "draft"
+        or timeline_taxonomy.get("parent_taxonomy") is not None
+    ):
+        raise MemoryStoreError(
+            "candidate initial taxonomy snapshot is not the canonical sfra.core v1 draft"
+        )
+
+    timeline_digest = content_digest(initial_bytes)
+    timeline_path = TAXONOMY_INITIAL_PATH
+    referenced_paths = {TAXONOMY_INITIAL_PATH}
+    previous_event_sha: str | None = None
+    expected_sequence = 1
+    try:
+        for ordered_index, event_sha in ordered_events:
+            if (
+                type(ordered_index) is not int
+                or ordered_index != expected_sequence - 1
+                or not isinstance(event_sha, str)
+                or not _SHA256_RE.fullmatch(event_sha)
+            ):
+                raise MemoryStoreError(
+                    "candidate taxonomy EventLedger ordered references are not contiguous"
+                )
+            event_bytes = _read_exact(
+                store,
+                commit_sha,
+                event_record_path(event_sha),
+            )
+            if (
+                not isinstance(event_bytes, bytes)
+                or not event_bytes
+                or len(event_bytes) > MAX_BLOB_BYTES
+                or content_digest(event_bytes) != event_sha
+            ):
+                raise MemoryStoreError(
+                    "candidate taxonomy EventRecord is missing or corrupt at its exact digest path"
+                )
+            event = _validated_event_record(event_bytes)
+            try:
+                read_only_writer.verify_event(
+                    event["event_id"],
+                    event_sha,
+                    expected_sequence,
+                )
+            except EventLedgerV3WriterError:
+                raise MemoryStoreError(
+                    "candidate taxonomy EventRecord does not match all ordered, ID and digest roots"
+                ) from None
+            finally:
+                for tree in (
+                    read_only_writer._pair.ordered,
+                    read_only_writer._pair.event_ids,
+                    read_only_writer._pair.event_digests,
+                ):
+                    tree.nodes.clear()
+                    tree.refs.clear()
+            if (
+                event.get("sequence") != expected_sequence
+                or event.get("previous_event_sha256") != previous_event_sha
+            ):
+                raise MemoryStoreError(
+                    "candidate taxonomy EventLedger EventRecord sequence/hash chain is inconsistent"
+                )
+
+            event_type = event.get("event_type")
+            if event_type in TAXONOMY_EVENT_TYPES:
+                metadata = event.get("metadata")
+                status = (
+                    "review"
+                    if event_type == "facet_taxonomy_proposed"
+                    else "active"
+                )
+                required_metadata = {
+                    "status",
+                    "taxonomy_id",
+                    "taxonomy_path",
+                    "version",
+                }
+                if event_type == "facet_taxonomy_activated":
+                    required_metadata.update({"reviewer", "reviewed_at"})
+                taxonomy_id = metadata.get("taxonomy_id")
+                version = metadata.get("version")
+                payload_sha = event.get("payload_sha256")
+                taxonomy_path = metadata.get("taxonomy_path")
+                if (
+                    set(metadata) != required_metadata
+                    or metadata.get("status") != status
+                    or not isinstance(taxonomy_id, str)
+                    or not re.fullmatch(
+                        r"[a-z0-9][a-z0-9._-]{0,127}",
+                        taxonomy_id,
+                    )
+                    or type(version) is not int
+                    or version < 1
+                    or not isinstance(payload_sha, str)
+                    or not _SHA256_RE.fullmatch(payload_sha)
+                    or not isinstance(taxonomy_path, str)
+                    or event.get("target") != {
+                        "target_type": "facet_taxonomy",
+                        "target_id": f"{taxonomy_id}@v{version}",
+                    }
+                ):
+                    raise MemoryStoreError(
+                        "candidate taxonomy EventRecord metadata or target is malformed"
+                    )
+                path_match = _TAXONOMY_SNAPSHOT_RE.fullmatch(taxonomy_path)
+                if (
+                    path_match is None
+                    or path_match.group(1) != taxonomy_id
+                    or int(path_match.group(2)) != version
+                    or path_match.group(3) != status
+                    or path_match.group(4) != payload_sha.split(":", 1)[1]
+                ):
+                    raise MemoryStoreError(
+                        "candidate taxonomy EventRecord does not bind its canonical snapshot path and digest"
+                    )
+                if taxonomy_path in referenced_paths:
+                    raise MemoryStoreError(
+                        "candidate taxonomy EventLedger reuses an immutable snapshot path"
+                    )
+                if len(referenced_paths) >= MAX_TAXONOMY_SNAPSHOTS:
+                    raise MemoryStoreError(
+                        "candidate taxonomy history exceeds the public Auditor snapshot limit"
+                    )
+
+                snapshot_bytes = _read_exact(store, commit_sha, taxonomy_path)
+                payload_bytes = _read_exact(
+                    store,
+                    commit_sha,
+                    event_payload_object_path(payload_sha),
+                )
+                if (
+                    not isinstance(snapshot_bytes, bytes)
+                    or not snapshot_bytes
+                    or len(snapshot_bytes) > MAX_BLOB_BYTES
+                    or content_digest(snapshot_bytes) != payload_sha
+                    or payload_bytes != snapshot_bytes
+                ):
+                    raise MemoryStoreError(
+                        "EventRecord-referenced taxonomy snapshot is missing, corrupt or inconsistent with its payload object"
+                    )
+                snapshot = _parse_object(
+                    store,
+                    snapshot_bytes,
+                    "EventRecord-referenced taxonomy snapshot",
+                )
+                store._validate_taxonomy_snapshot(commit_sha, snapshot)
+                actor = event.get("actor")
+                if (
+                    snapshot.get("taxonomy_id") != taxonomy_id
+                    or type(snapshot.get("version")) is not int
+                    or snapshot.get("version") != version
+                    or snapshot.get("status") != status
+                    or not isinstance(actor, Mapping)
+                    or actor.get("actor_type") != "user"
+                    or not isinstance(actor.get("actor_id"), str)
+                    or not actor.get("actor_id")
+                ):
+                    raise MemoryStoreError(
+                        "EventRecord-referenced taxonomy snapshot identity is inconsistent"
+                    )
+
+                if event_type == "facet_taxonomy_proposed":
+                    parent = snapshot.get("parent_taxonomy")
+                    prior_status = timeline_taxonomy.get("status")
+                    if (
+                        snapshot.get("created_at") != event.get("created_at")
+                        or snapshot.get("review") is not None
+                        or prior_status not in {"draft", "active"}
+                        or taxonomy_id != timeline_taxonomy.get("taxonomy_id")
+                        or version != timeline_taxonomy.get("version") + 1
+                        or not isinstance(parent, Mapping)
+                        or parent.get("taxonomy_id") != timeline_taxonomy.get("taxonomy_id")
+                        or parent.get("version") != timeline_taxonomy.get("version")
+                        or parent.get("sha256") != timeline_digest
+                    ):
+                        raise MemoryStoreError(
+                            "proposed taxonomy snapshot does not extend its exact preceding EventRecord timeline"
+                        )
+                else:
+                    prior_parent = timeline_taxonomy.get("parent_taxonomy")
+                    new_parent = snapshot.get("parent_taxonomy")
+                    review = snapshot.get("review")
+                    reviewer = metadata.get("reviewer")
+                    reviewed_at = metadata.get("reviewed_at")
+                    if (
+                        timeline_taxonomy.get("status") != "review"
+                        or taxonomy_id != timeline_taxonomy.get("taxonomy_id")
+                        or version != timeline_taxonomy.get("version")
+                        or not isinstance(prior_parent, Mapping)
+                        or not isinstance(new_parent, Mapping)
+                        or dict(prior_parent) != dict(new_parent)
+                        or not isinstance(reviewer, str)
+                        or not reviewer
+                        or actor.get("actor_id") != reviewer
+                        or not isinstance(reviewed_at, str)
+                        or reviewed_at != event.get("created_at")
+                        or not isinstance(review, Mapping)
+                        or review.get("reviewer") != reviewer
+                        or review.get("reviewed_at") != reviewed_at
+                        or review.get("outcome") != "approved"
+                    ):
+                        raise MemoryStoreError(
+                            "activated taxonomy snapshot does not review its exact preceding proposal"
+                        )
+                    try:
+                        validate_taxonomy_activation_preserves_review_snapshot(
+                            timeline_taxonomy,
+                            snapshot,
+                        )
+                    except FacetValidationError:
+                        raise MemoryStoreError(
+                            "activated taxonomy snapshot changed the exact reviewed taxonomy"
+                        ) from None
+
+                referenced_paths.add(taxonomy_path)
+                timeline_taxonomy = snapshot
+                timeline_path = taxonomy_path
+                timeline_digest = payload_sha
+
+            previous_event_sha = event_sha
+            expected_sequence += 1
+    except MemoryStoreError:
+        raise
+    except Exception:
+        raise MemoryStoreError(
+            "candidate taxonomy EventLedger references could not be verified at the exact commit"
+        ) from None
+
+    if (
+        expected_sequence != indexed_event_count + 1
+        or previous_event_sha != indexed_tail_event_sha
+    ):
+        raise MemoryStoreError(
+            "candidate taxonomy EventLedger traversal did not reconcile with its exact indexed tail"
+        )
+    return referenced_paths, timeline_taxonomy, timeline_path, timeline_digest
+
+
+def _preflight_taxonomy_snapshot_capacity(
+    store: Any,
+    commit_sha: str,
+    *,
+    expected_paths: set[str] | None = None,
+    current_taxonomy: Mapping[str, Any] | None = None,
+    reserve_next_snapshot: bool = True,
+) -> int:
+    """Reconcile the exact taxonomy inventory with EventRecord references and Auditor bounds.
+
+    The canonical core-v1 snapshot is part of the 1,000-item history limit.
+    When supplied, expected_paths binds every physical snapshot to the paths
+    resolved from the exact EventLedger EventRecords. current_taxonomy checks
+    that the path identities form a valid final Auditor timeline, including a
+    review-state proposal during idempotent replay. reserve_next_snapshot is
+    true for a new proposal and false when validating an already-committed replay.
+    """
+    from .store import MemoryStoreError
+
+    prefix = f"{MEMORY_ROOT}taxonomy/"
+    if expected_paths is not None and (
+        not isinstance(expected_paths, set)
+        or any(
+            not isinstance(path, str) or not path.startswith(prefix)
+            for path in expected_paths
+        )
+        or TAXONOMY_INITIAL_PATH not in expected_paths
+        or len(expected_paths) > MAX_TAXONOMY_SNAPSHOTS
+    ):
+        raise MemoryStoreError(
+            "candidate taxonomy EventRecord reference set is malformed or outside the Auditor bound"
+        )
+
+    expected_identities: set[tuple[str, int, str]] | None = None
+    if current_taxonomy is not None:
+        try:
+            expected_count = _current_taxonomy_snapshot_count_for_auditor(current_taxonomy)
+        except ValueError as exc:
+            raise MemoryStoreError(
+                f"candidate taxonomy history cannot be reconciled by the public Auditor: {exc}"
+            ) from None
+        # A new proposal needs one free slot; replay validation does not.
+        if expected_count > MAX_TAXONOMY_SNAPSHOTS or (
+            reserve_next_snapshot and expected_count >= MAX_TAXONOMY_SNAPSHOTS
+        ):
+            raise MemoryStoreError(
+                "candidate taxonomy history has reached the 1,000 snapshot Auditor limit"
+            )
+        taxonomy_id = current_taxonomy.get("taxonomy_id")
+        if taxonomy_id != "sfra.core":
+            raise MemoryStoreError(
+                "candidate taxonomy snapshot inventory does not match the exact Auditor timeline"
+            )
+        version = current_taxonomy["version"]
+        status = current_taxonomy.get("status")
+        expected_identities = {("sfra.core", 1, "draft")}
+        for historical_version in range(2, version):
+            expected_identities.add((taxonomy_id, historical_version, "review"))
+            expected_identities.add((taxonomy_id, historical_version, "active"))
+        if status in {"review", "active"}:
+            expected_identities.add((taxonomy_id, version, "review"))
+            if status == "active":
+                expected_identities.add((taxonomy_id, version, "active"))
+        if len(expected_identities) != expected_count:
+            raise MemoryStoreError(
+                "candidate taxonomy snapshot inventory does not match the exact Auditor timeline"
+            )
+
+    path_iterator = getattr(store.port, "iter_paths", None)
+    if not callable(path_iterator):
+        raise MemoryStoreError(
+            "candidate taxonomy proposal requires bounded exact-commit taxonomy path iteration"
+        )
+    try:
+        paths = iter(path_iterator(commit_sha, prefix))
+    except Exception:
+        raise MemoryStoreError(
+            "candidate taxonomy snapshot inventory could not be opened at the exact commit"
+        ) from None
+
+    snapshot_count = 0
+    initial_snapshot_seen = False
+    observed_paths: set[str] = set()
+    observed_identities: set[tuple[str, int, str]] = set()
+    while True:
+        try:
+            path = next(paths)
+        except StopIteration:
+            break
+        except Exception:
+            raise MemoryStoreError(
+                "candidate taxonomy snapshot inventory failed during exact-commit enumeration"
+            ) from None
+        if not isinstance(path, str) or not path.startswith(prefix):
+            raise MemoryStoreError(
+                "candidate taxonomy inventory returned a path outside its exact prefix"
+            )
+        if path in observed_paths:
+            raise MemoryStoreError(
+                "candidate taxonomy inventory returned a duplicate exact path"
+            )
+        observed_paths.add(path)
+        snapshot_count += 1
+
+        if path == TAXONOMY_INITIAL_PATH:
+            initial_snapshot_seen = True
+            identity = ("sfra.core", 1, "draft")
+        else:
+            match = _TAXONOMY_SNAPSHOT_RE.fullmatch(path)
+            if match is None:
+                raise MemoryStoreError(
+                    "candidate taxonomy snapshot inventory does not match the exact Auditor timeline"
+                )
+            identity = (match.group(1), int(match.group(2)), match.group(3))
+        if identity in observed_identities:
+            raise MemoryStoreError(
+                "candidate taxonomy snapshot inventory does not match the exact Auditor timeline"
+            )
+        observed_identities.add(identity)
+
+        if snapshot_count > MAX_TAXONOMY_SNAPSHOTS or (
+            reserve_next_snapshot and snapshot_count >= MAX_TAXONOMY_SNAPSHOTS
+        ):
+            raise MemoryStoreError(
+                "candidate taxonomy history has reached the 1,000 snapshot Auditor limit"
+            )
+
+    if not initial_snapshot_seen:
+        raise MemoryStoreError(
+            "candidate taxonomy history is missing its canonical initial core-v1 snapshot"
+        )
+    if expected_identities is not None and observed_identities != expected_identities:
+        raise MemoryStoreError(
+            "candidate taxonomy snapshot inventory does not match the exact Auditor timeline"
+        )
+    if expected_paths is not None and observed_paths != expected_paths:
+        raise MemoryStoreError(
+            "candidate taxonomy snapshot inventory does not match the exact Auditor timeline"
+        )
+    return snapshot_count
+
+
+def _current_taxonomy_snapshot_count_for_auditor(
+    current_taxonomy: Mapping[str, Any],
+) -> int:
+    """Derive the physical snapshot count for an auditable final timeline.
+
+    The canonical v1 draft contributes one initial snapshot. Each completed
+    version contributes a review proposal and an activation snapshot. A
+    current review-state proposal contributes only its review snapshot; a
+    current active version contributes both snapshots. Review states are valid
+    for read-only replay validation, but remain invalid writable parents for a
+    new proposal (that restriction is enforced by the Store write path).
+    """
+    version = current_taxonomy.get("version")
+    status = current_taxonomy.get("status")
+    if type(version) is not int or version < 1:
+        raise ValueError("current taxonomy version is invalid")
+    if status == "draft" and version == 1:
+        return 1
+    if status == "review" and version >= 2:
+        return (2 * version) - 2
+    if status == "active" and version >= 2:
+        return (2 * version) - 1
+    raise ValueError(
+        "current taxonomy state does not describe an auditable proposal timeline"
+    )
+
+
+def propose_taxonomy_v3(
+    store: Any,
+    taxonomy: Mapping[str, Any],
+    *,
+    event_id: str,
+    actor_type: str,
+    actor_id: str,
+    created_at: str,
+):
+    """Append one review-state taxonomy proposal to an explicitly enabled synthetic V3 store.
+
+    This operation does not activate a taxonomy. It commits the immutable
+    review snapshot, its EventLedger payload object and EventRecord, catalogue
+    taxonomy pointer, V3 EventLedger roots/HEAD, and refreshed assignment
+    lineage anchor in one expected-head update.
+    """
+    from .store import AppendResult, IdempotencyConflict, MemoryStoreError
+
+    if (
+        isinstance(store.port, GitHubGitDataPort)
+        or getattr(store.port, "candidate_v3_write_enabled", False) is not True
+    ):
+        raise MemoryStoreError(
+            "candidate v3 taxonomy proposals are disabled for GitHubGitDataPort "
+            "and for ports without the explicit synthetic candidate capability"
+        )
+    if not isinstance(taxonomy, Mapping):
+        raise ValueError("taxonomy must be a mapping")
+    if not isinstance(event_id, str) or not _EVENT_ID_RE.fullmatch(event_id):
+        raise ValueError("event_id must be a stable 1-128 character idempotency key")
+    if actor_type != "user" or not isinstance(actor_id, str) or not actor_id:
+        raise ValueError("taxonomy proposals require an authenticated user actor")
+    if not isinstance(created_at, str):
+        raise ValueError("created_at must be an ISO-8601 string")
+    store._parse_time(created_at)
+
+    candidate = dict(taxonomy)
+    if candidate.get("status") != "review" or candidate.get("review") is not None:
+        raise MemoryStoreError(
+            "a proposed taxonomy must be in review state without a review decision"
+        )
+    if candidate.get("created_at") != created_at:
+        raise MemoryStoreError(
+            "taxonomy created_at must equal the proposal event timestamp"
+        )
+    taxonomy_id = candidate.get("taxonomy_id")
+    if not isinstance(taxonomy_id, str) or not re.fullmatch(
+        r"[a-z0-9][a-z0-9._-]{0,127}", taxonomy_id
+    ):
+        raise MemoryStoreError("taxonomy_id is not a safe stable identifier")
+    version = candidate.get("version")
+    if type(version) is not int or version < 1:
+        raise MemoryStoreError("taxonomy version must be a positive integer")
+
+    for _attempt in range(store.max_retries):
+        head = store.port.branch_head(MEMORY_BRANCH)
+        try:
+            catalogue_raw = _read_exact(store, head, _CATALOGUE_PATH)
+            if not isinstance(catalogue_raw, bytes):
+                raise MemoryStoreError("candidate v3 catalogue is missing")
+            catalogue = _parse_object(store, catalogue_raw, "candidate v3 catalogue")
+            _validate_catalogue(catalogue)
+            if catalogue.get("format") != "sfra.memory.catalogue.v2":
+                raise MemoryStoreError("candidate v3 taxonomy proposals require a v2 catalogue")
+
+            writer = _load_v3_writer(
+                store,
+                head,
+                catalogue,
+                max_event_count=MAX_AUDIT_EVENT_WORK_PAGES_PER_INVOCATION,
+            )
+            if writer.event_count != catalogue.get("generation"):
+                raise MemoryStoreError(
+                    "candidate catalogue generation and v3 EventLedger count diverged"
+                )
+
+            family_indexes = catalogue.get("catalogue_indexes")
+            if not isinstance(family_indexes, Mapping) or set(family_indexes) != _FAMILY_NAMES:
+                raise MemoryStoreError("candidate v3 catalogue family roots are missing or malformed")
+            assignment_pointer = family_indexes.get("facet_assignments")
+            if (
+                not isinstance(assignment_pointer, Mapping)
+                or type(assignment_pointer.get("count")) is not int
+                or assignment_pointer["count"] < 0
+            ):
+                raise MemoryStoreError(
+                    "candidate v3 facet-assignment catalogue pointer is malformed"
+                )
+
+            # Ask the existing bootstrap path to reject any assignment history
+            # without a sidecar, or to open the exact sidecar if one exists.
+            lineage_index = store._load_candidate_facet_assignment_lineage(
+                head,
+                writer._pair,
+                incoming_record_kind="facet_assignment",
+            )
+            if lineage_index is None:
+                raise MemoryStoreError(
+                    "candidate taxonomy proposal cannot proceed without a lineage anchor"
+                )
+            if lineage_index.assignment_id_count != assignment_pointer["count"]:
+                raise MemoryStoreError(
+                    "candidate facet-assignment lineage ID count disagrees with the catalogue family count"
+                )
+
+            store._validate_taxonomy_snapshot(head, candidate)
+            taxonomy_bytes = canonical_json_bytes(candidate)
+            if not taxonomy_bytes or len(taxonomy_bytes) > MAX_BLOB_BYTES:
+                raise MemoryStoreError(
+                    "taxonomy snapshot exceeds the configured Git blob size limit"
+                )
+            taxonomy_digest = content_digest(taxonomy_bytes)
+            taxonomy_path = (
+                f"{MEMORY_ROOT}taxonomy/{taxonomy_id}-v{version}-review-"
+                f"{taxonomy_digest.split(':', 1)[1]}.json"
+            )
+
+            try:
+                prior_event_sha = writer.event_digest_for_id(event_id)
+            except EventLedgerV3WriterError as exc:
+                raise MemoryStoreError(
+                    f"candidate v3 taxonomy event-ID lookup failed: {exc}"
+                ) from None
+            if prior_event_sha is not None:
+                prior_event_bytes = _read_exact(
+                    store,
+                    head,
+                    event_record_path(prior_event_sha),
+                )
+                if (
+                    not isinstance(prior_event_bytes, bytes)
+                    or content_digest(prior_event_bytes) != prior_event_sha
+                ):
+                    raise MemoryStoreError(
+                        "idempotent v3 taxonomy EventRecord is missing or corrupt"
+                    )
+                prior_event = _parse_object(
+                    store,
+                    prior_event_bytes,
+                    "existing v3 taxonomy EventRecord",
+                )
+                expected_metadata = {
+                    "taxonomy_id": taxonomy_id,
+                    "version": version,
+                    "status": "review",
+                    "taxonomy_path": taxonomy_path,
+                }
+                if (
+                    canonical_json_bytes(prior_event) != prior_event_bytes
+                    or prior_event.get("format") != "sfra.memory.event.v1"
+                    or type(prior_event.get("schema_version")) is not int
+                    or prior_event.get("schema_version") != 1
+                    or prior_event.get("event_id") != event_id
+                    or type(prior_event.get("sequence")) is not int
+                    or prior_event.get("sequence") < 1
+                    or prior_event.get("event_type") != "facet_taxonomy_proposed"
+                    or prior_event.get("created_at") != created_at
+                    or prior_event.get("actor") != {
+                        "actor_type": actor_type,
+                        "actor_id": actor_id,
+                    }
+                    or prior_event.get("target") != {
+                        "target_type": "facet_taxonomy",
+                        "target_id": f"{taxonomy_id}@v{version}",
+                    }
+                    or prior_event.get("payload_sha256") != taxonomy_digest
+                    or prior_event.get("metadata") != expected_metadata
+                ):
+                    raise IdempotencyConflict(
+                        "taxonomy event_id already belongs to a different transition"
+                    )
+                try:
+                    writer.verify_event(
+                        event_id,
+                        prior_event_sha,
+                        prior_event["sequence"],
+                    )
+                    if writer.append_event(event_id, prior_event_sha):
+                        raise MemoryStoreError(
+                            "existing taxonomy EventRecord unexpectedly appended during replay validation"
+                        )
+                except EventLedgerV3WriterError as exc:
+                    raise MemoryStoreError(
+                        f"idempotent v3 taxonomy EventLedger validation failed: {exc}"
+                    ) from None
+
+                if (
+                    _read_exact(store, head, taxonomy_path) != taxonomy_bytes
+                    or _read_exact(
+                        store,
+                        head,
+                        event_payload_object_path(taxonomy_digest),
+                    ) != taxonomy_bytes
+                ):
+                    raise MemoryStoreError(
+                        "idempotent v3 taxonomy proposal points to a missing or inconsistent snapshot"
+                    )
+                # A replay on a descendant must not bless a damaged historical
+                # taxonomy timeline merely because this proposal's own snapshot
+                # and EventRecord remain intact. Re-run the bounded exact-commit
+                # replay and bind the final state to the current catalogue pointer.
+                (
+                    referenced_snapshot_paths,
+                    replayed_taxonomy,
+                    replayed_taxonomy_path,
+                    replayed_taxonomy_digest,
+                ) = _preflight_taxonomy_snapshot_event_references(
+                    store,
+                    head,
+                    writer,
+                )
+                current_ref = store._taxonomy_ref(catalogue)
+                current_taxonomy_bytes = _read_exact(
+                    store,
+                    head,
+                    current_ref["path"],
+                )
+                if (
+                    not isinstance(current_taxonomy_bytes, bytes)
+                    or content_digest(current_taxonomy_bytes) != replayed_taxonomy_digest
+                    or replayed_taxonomy.get("taxonomy_id") != current_ref.get("taxonomy_id")
+                    or replayed_taxonomy.get("version") != current_ref.get("version")
+                    or replayed_taxonomy.get("status") != current_ref.get("status")
+                    or replayed_taxonomy_path != current_ref.get("path")
+                    or replayed_taxonomy_digest != current_ref.get("sha256")
+                ):
+                    raise MemoryStoreError(
+                        "candidate catalogue taxonomy pointer does not match the final exact EventRecord replay state"
+                    )
+                _preflight_taxonomy_snapshot_capacity(
+                    store,
+                    head,
+                    expected_paths=referenced_snapshot_paths,
+                    current_taxonomy=replayed_taxonomy,
+                    reserve_next_snapshot=False,
+                )
+                return AppendResult(
+                    branch=MEMORY_BRANCH,
+                    commit_sha=head,
+                    logical_id=taxonomy_digest,
+                    object_sha256=taxonomy_digest,
+                    object_path=taxonomy_path,
+                    event_id=event_id,
+                    event_sha256=prior_event_sha,
+                    sequence=prior_event["sequence"],
+                    idempotent_replay=True,
+                )
+
+            current_ref = store._taxonomy_ref(catalogue)
+            current_taxonomy = store._read_current_taxonomy(head, current_ref)
+            current_taxonomy_bytes = _read_exact(store, head, current_ref["path"])
+            if not isinstance(current_taxonomy_bytes, bytes):
+                raise MemoryStoreError("current taxonomy snapshot is missing")
+            current_taxonomy_digest = content_digest(current_taxonomy_bytes)
+            parent_ref = candidate.get("parent_taxonomy")
+            if (
+                current_taxonomy.get("status") not in {"draft", "active"}
+                or taxonomy_id != current_ref.get("taxonomy_id")
+                or version != current_ref.get("version") + 1
+                or not isinstance(parent_ref, Mapping)
+                or parent_ref.get("taxonomy_id") != current_ref.get("taxonomy_id")
+                or parent_ref.get("version") != current_ref.get("version")
+                or parent_ref.get("sha256") != current_taxonomy_digest
+            ):
+                raise MemoryStoreError(
+                    "taxonomy proposal must extend the exact current taxonomy snapshot by one version"
+                )
+            if (
+                current_ref.get("sha256") is not None
+                and current_ref.get("sha256") != current_taxonomy_digest
+            ):
+                raise MemoryStoreError(
+                    "current taxonomy snapshot digest does not match the candidate catalogue"
+                )
+
+            try:
+                expected_snapshot_count = _current_taxonomy_snapshot_count_for_auditor(
+                    current_taxonomy
+                )
+            except ValueError as exc:
+                raise MemoryStoreError(
+                    f"candidate taxonomy history cannot be reconciled by the public Auditor: {exc}"
+                ) from None
+            (
+                referenced_snapshot_paths,
+                replayed_taxonomy,
+                replayed_taxonomy_path,
+                replayed_taxonomy_digest,
+            ) = _preflight_taxonomy_snapshot_event_references(
+                store,
+                head,
+                writer,
+            )
+            if (
+                replayed_taxonomy.get("taxonomy_id") != current_ref.get("taxonomy_id")
+                or replayed_taxonomy.get("version") != current_ref.get("version")
+                or replayed_taxonomy.get("status") != current_ref.get("status")
+                or replayed_taxonomy_path != current_ref.get("path")
+                or replayed_taxonomy_digest != current_taxonomy_digest
+            ):
+                raise MemoryStoreError(
+                    "candidate catalogue taxonomy pointer does not match the final exact EventRecord replay state"
+                )
+            if len(referenced_snapshot_paths) != expected_snapshot_count:
+                raise MemoryStoreError(
+                    "candidate taxonomy EventRecord references do not match the exact Auditor timeline"
+                )
+            observed_snapshot_count = _preflight_taxonomy_snapshot_capacity(
+                store,
+                head,
+                expected_paths=referenced_snapshot_paths,
+                current_taxonomy=current_taxonomy,
+            )
+            if observed_snapshot_count != expected_snapshot_count:
+                raise MemoryStoreError(
+                    "candidate taxonomy snapshot inventory does not match the exact Auditor timeline"
+                )
+            if expected_snapshot_count >= MAX_TAXONOMY_SNAPSHOTS:
+                raise MemoryStoreError(
+                    "candidate taxonomy snapshot history has reached the public Auditor limit"
+                )
+
+            sequence = writer.event_count + 1
+            previous_event_sha = writer.tail_event_sha256
+            event_metadata = {
+                "taxonomy_id": taxonomy_id,
+                "version": version,
+                "status": "review",
+                "taxonomy_path": taxonomy_path,
+            }
+            event = {
+                "format": "sfra.memory.event.v1",
+                "schema_version": 1,
+                "event_id": event_id,
+                "sequence": sequence,
+                "event_type": "facet_taxonomy_proposed",
+                "created_at": created_at,
+                "actor": {
+                    "actor_type": actor_type,
+                    "actor_id": actor_id,
+                },
+                "target": {
+                    "target_type": "facet_taxonomy",
+                    "target_id": f"{taxonomy_id}@v{version}",
+                },
+                "payload_sha256": taxonomy_digest,
+                "previous_event_sha256": previous_event_sha,
+                "metadata": event_metadata,
+            }
+            event_bytes = canonical_json_bytes(event)
+            event_sha = content_digest(event_bytes)
+            try:
+                if not writer.append_event(event_id, event_sha):
+                    raise MemoryStoreError(
+                        "new v3 taxonomy event unexpectedly resolved as an idempotent replay"
+                    )
+                root_bytes = writer.root_descriptor()
+                pending_updates = writer.pending_updates()
+            except EventLedgerV3WriterError as exc:
+                raise MemoryStoreError(
+                    f"candidate v3 taxonomy EventLedger planning failed: {exc}"
+                ) from None
+
+            root_sha = content_digest(root_bytes)
+            root_path = event_ledger_root_path(root_sha)
+            event_head = {
+                "event_count": sequence,
+                "event_id_key": event_id_key(event_id),
+                "event_sha256": event_sha,
+                "format": "sfra.memory.event-ledger-head.v2",
+                "previous_event_sha256": previous_event_sha,
+                "root_path": root_path,
+                "root_sha256": root_sha,
+                "schema_version": 2,
+                "sequence": sequence,
+            }
+
+            next_catalogue = dict(catalogue)
+            next_catalogue["taxonomy"] = {
+                "taxonomy_id": taxonomy_id,
+                "version": version,
+                "path": taxonomy_path,
+                "sha256": taxonomy_digest,
+                "status": "review",
+            }
+            next_catalogue["generation"] = sequence
+            next_catalogue["event_head"] = {
+                "sequence": sequence,
+                "event_id": event_id,
+                "event_sha256": event_sha,
+            }
+            next_catalogue["updated_at"] = created_at
+
+            try:
+                lineage_root_bytes = lineage_index.root_descriptor()
+                lineage_root_sha = content_digest(lineage_root_bytes)
+                lineage_root_path = facet_assignment_lineage_root_path(
+                    lineage_root_sha
+                )
+                updates = dict(pending_updates)
+                updates.update({
+                    event_record_path(event_sha): event_bytes,
+                    event_payload_object_path(taxonomy_digest): taxonomy_bytes,
+                    taxonomy_path: taxonomy_bytes,
+                    EVENT_LEDGER_HEAD_PATH: canonical_json_bytes(event_head),
+                    _CATALOGUE_PATH: canonical_json_bytes(next_catalogue),
+                    lineage_root_path: lineage_root_bytes,
+                })
+                updates.update({
+                    facet_assignment_lineage_node_path(digest): raw
+                    for digest, raw in lineage_index.created_nodes.items()
+                })
+                updates.update(lineage_index.reference_blobs)
+                updates[FACET_ASSIGNMENT_LINEAGE_HEAD_PATH] = (
+                    build_facet_assignment_lineage_head(
+                        event_count=sequence,
+                        event_ledger_root_sha256=root_sha,
+                        lineage_root_bytes=lineage_root_bytes,
+                    )
+                )
+            except FacetAssignmentLineageError as exc:
+                raise MemoryStoreError(
+                    f"candidate taxonomy lineage-anchor planning failed: {exc}"
+                ) from None
+
+            mutable_paths = {
+                EVENT_LEDGER_HEAD_PATH,
+                _CATALOGUE_PATH,
+                FACET_ASSIGNMENT_LINEAGE_HEAD_PATH,
+            }
+            for update_path, update_bytes in tuple(updates.items()):
+                if (
+                    not isinstance(update_path, str)
+                    or not isinstance(update_bytes, bytes)
+                    or not update_bytes
+                    or len(update_bytes) > MAX_BLOB_BYTES
+                ):
+                    raise MemoryStoreError(
+                        "candidate taxonomy atomic update contains an invalid or oversized blob"
+                    )
+                if update_path in mutable_paths:
+                    continue
+                existing = _read_exact(store, head, update_path)
+                if existing is not None:
+                    if existing != update_bytes:
+                        raise MemoryStoreError(
+                            "candidate taxonomy content-addressed path collision"
+                        )
+                    del updates[update_path]
+
+            commit_sha = store.port.commit_files(
+                updates,
+                expected_head=head,
+                message=f"SFRA taxonomy v3: proposed {taxonomy_id} v{version}",
+                branch=MEMORY_BRANCH,
+            )
+            return AppendResult(
+                branch=MEMORY_BRANCH,
+                commit_sha=commit_sha,
+                logical_id=taxonomy_digest,
+                object_sha256=taxonomy_digest,
+                object_path=taxonomy_path,
+                event_id=event_id,
+                event_sha256=event_sha,
+                sequence=sequence,
+                idempotent_replay=False,
+            )
+        except BranchConflict:
+            continue
+
+    raise BranchConflict(
+        "taxonomy proposal lost each bounded candidate V3 update attempt"
+    )
