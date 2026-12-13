@@ -1878,6 +1878,13 @@ class MemoryReader:
                     raise MemoryReadError(
                         "v2 facet assignment target identity is malformed"
                     )
+                if (
+                    assignment.get("state") != "proposed"
+                    or assignment.get("supersedes") is not None
+                ):
+                    raise MemoryReadError(
+                        "legacy candidate-v2 assignment transitions require exact EventLedger and lineage anchors"
+                    )
                 try:
                     validate_facet_assignment(
                         assignment,
