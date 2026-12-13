@@ -3018,6 +3018,16 @@ def audit_event_ledger_stream(
                     raise EventLedgerStreamAuditError(
                         f"event record {sequence} payload object is invalid: {exc}"
                     ) from exc
+                if record_kind == "facet_assignment":
+                    expected_assignment_event_type = (
+                        "facet_assignment_proposed"
+                        if payload_record.get("state") == "proposed"
+                        else "facet_assignment_reviewed"
+                    )
+                    if event_type != expected_assignment_event_type:
+                        raise EventLedgerStreamAuditError(
+                            "facet-assignment event type does not match its assignment state"
+                        )
                 expected_format, id_field = _EVENT_RECORD_ID_FIELDS[record_kind]
                 target = event.get("target")
                 logical_id = payload_record.get(id_field)
