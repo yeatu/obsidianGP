@@ -9559,3 +9559,138 @@ def test_taxonomy_activation_snapshot_comparison_rejects_json_type_coercion() ->
                 reviewed,
                 active,
             )
+
+
+@pytest.mark.parametrize(
+    ("payload_damage", "expected_error"),
+    [
+        (
+            "missing-chunk",
+            "candidate exact-commit payload chunk is missing, corrupt or inconsistent with its location",
+        ),
+        (
+            "missing-descriptor",
+            "candidate payload location map/descriptor is invalid",
+        ),
+    ],
+)
+def test_v3_taxonomy_proposal_replays_chunked_artifact_payload_map_and_blobs_before_commit(
+    payload_damage: str,
+    expected_error: str,
+) -> None:
+    port = _candidate_port()
+    initial_taxonomy_sha = _seed_v3_assignment_environment(port)
+    store = MemoryStore(port)
+    created_at = "2026-12-13T05:30:00Z"
+    artifact = {
+        "format": "sfra.computation-artifact.v1",
+        "schema_version": 1,
+        "artifact_kind": "b1_context_pack",
+        "created_at": created_at,
+        "source_binding": {
+            "repository": "yeatu/obsidianGP",
+            "branch": "main",
+            "commit_sha": "a" * 40,
+            "scope": "ГП/",
+        },
+        "producer": {
+            "component": "taxonomy-artifact-replay-test",
+            "version": "1.0",
+            "schema_version": 1,
+        },
+        "payload": {"media_type": "application/octet-stream"},
+    }
+    artifact_bytes = b"artifact replay integrity " + (b"A" * 300_000)
+    appended = store.append_artifact_payload_v3(
+        artifact,
+        artifact_bytes,
+        event_id=f"store-v3-taxonomy-artifact-chunk-replay-{payload_damage}",
+        actor_type="system",
+        actor_id="synthetic-reviewer",
+        created_at=created_at,
+    )
+
+    event_raw = port.read_file(
+        appended.commit_sha,
+        event_record_path(appended.event_sha256),
+    )
+    assert event_raw is not None
+    event = json.loads(event_raw)
+    payload_raw = port.read_file(
+        appended.commit_sha,
+        event_payload_object_path(event["payload_sha256"]),
+    )
+    assert payload_raw is not None
+    payload_record = json.loads(payload_raw)
+    manifest = payload_record["payload"]
+    assert manifest["parts"]
+    part = manifest["parts"][0]
+
+    catalogue_raw = port.read_file(
+        appended.commit_sha,
+        "memory/v1/catalogue/current.json",
+    )
+    assert catalogue_raw is not None
+    writer = _load_v3_writer(
+        store,
+        appended.commit_sha,
+        json.loads(catalogue_raw),
+    )
+    descriptor_sha = writer.location_descriptor_sha256(
+        "artifacts",
+        part["sha256"],
+    )
+    assert descriptor_sha is not None
+    descriptor_path = payload_chunk_location_object_path(descriptor_sha)
+
+    if payload_damage == "missing-chunk":
+        damaged_head = port.commit_files(
+            {},
+            expected_head=appended.commit_sha,
+            message="synthetic descendant missing an indexed Artifact payload chunk",
+            remove_paths=(part["path"],),
+        )
+        assert port.read_file(damaged_head, part["path"]) is None
+    else:
+        damaged_head = port.commit_files(
+            {descriptor_path: b'{"corrupt":true}'},
+            expected_head=appended.commit_sha,
+            message="synthetic descendant with a corrupt Artifact location descriptor",
+        )
+        assert port.read_file(damaged_head, descriptor_path) == b'{"corrupt":true}'
+
+    assert damaged_head != appended.commit_sha
+    before_commits = port.commits
+    before_snapshots = len(port.snapshots)
+    initial_raw = port.read_file(
+        damaged_head,
+        "memory/v1/taxonomy/core-v1.json",
+    )
+    assert initial_raw is not None
+    proposal_time = "2026-12-13T05:31:00Z"
+    proposal = json.loads(initial_raw)
+    proposal.update({
+        "version": 2,
+        "status": "review",
+        "created_at": proposal_time,
+        "parent_taxonomy": {
+            "taxonomy_id": "sfra.core",
+            "version": 1,
+            "sha256": initial_taxonomy_sha,
+        },
+        "description": "Synthetic proposal after chunked Artifact payload corruption.",
+        "review": None,
+    })
+
+    with pytest.raises(MemoryStoreError, match=expected_error):
+        store.propose_taxonomy_v3(
+            proposal,
+            event_id=f"store-v3-taxonomy-artifact-chunk-replay-proposal-{payload_damage}",
+            actor_type="user",
+            actor_id="synthetic-reviewer",
+            created_at=proposal_time,
+        )
+
+    assert port.head == damaged_head
+    assert port.commits == before_commits
+    assert len(port.snapshots) == before_snapshots
