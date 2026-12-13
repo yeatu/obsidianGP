@@ -1842,6 +1842,10 @@ def _preflight_taxonomy_snapshot_event_references(
 
     timeline_digest = content_digest(initial_bytes)
     timeline_path = TAXONOMY_INITIAL_PATH
+    taxonomy_snapshots_by_digest: dict[str, Mapping[str, Any]] = {
+        timeline_digest: timeline_taxonomy,
+    }
+    taxonomy_digest_aliases: dict[str, str] = {}
     referenced_paths = {TAXONOMY_INITIAL_PATH}
     previous_event_sha: str | None = None
     expected_sequence = 1
@@ -2070,7 +2074,9 @@ def _preflight_taxonomy_snapshot_event_references(
                         raise MemoryStoreError(
                             "activated taxonomy snapshot changed the exact reviewed taxonomy"
                         ) from None
+                    taxonomy_digest_aliases[timeline_digest] = payload_sha
 
+                taxonomy_snapshots_by_digest[payload_sha] = snapshot
                 referenced_paths.add(taxonomy_path)
                 timeline_taxonomy = snapshot
                 timeline_path = taxonomy_path
@@ -2237,6 +2243,8 @@ def _preflight_taxonomy_snapshot_event_references(
                                 actor_type=actor.get("actor_type"),
                                 actor_id=actor.get("actor_id"),
                                 event_created_at=event.get("created_at"),
+                                taxonomy_snapshots=taxonomy_snapshots_by_digest,
+                                taxonomy_digest_aliases=taxonomy_digest_aliases,
                             )
                             if (
                                 lineage_index.get_reviewed_successor_reference(
