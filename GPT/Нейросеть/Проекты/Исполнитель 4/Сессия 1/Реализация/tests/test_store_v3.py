@@ -7623,3 +7623,35 @@ def test_v3_streaming_transcript_keeps_recursion_error_normalized(
     assert port.head == original_head
     assert port.commits == 0
     assert len(port.snapshots) == 1
+
+
+
+
+def test_v3_streaming_encoder_preflights_aggregate_key_bytes_before_sorting(monkeypatch):
+    from sfra_memory import store as store_module
+
+    monkeypatch.setattr(store_module, "_MAX_ARTIFACT_BYTES", 256)
+    # A single large plain-string key exceeds the transcript byte ceiling
+    # before its value is visited or the object key list is sorted.
+    entry = {"k" * 1024: 0}
+    port = _candidate_port()
+    original_head = port.head
+    interaction = sample_interaction(content="")
+    interaction["entries"] = [entry]
+
+    with pytest.raises(
+        MemoryStoreError,
+        match="interaction transcript exceeds the configured total size limit",
+    ):
+        MemoryStore(port).append_interaction_record_v3(
+            interaction,
+            event_id="store-v3-object-key-byte-preflight",
+            actor_type="user",
+            actor_id="synthetic-test",
+            created_at=interaction["created_at"],
+        )
+
+    assert port.head == original_head
+    assert port.commits == 0
+    assert len(port.snapshots) == 1
+

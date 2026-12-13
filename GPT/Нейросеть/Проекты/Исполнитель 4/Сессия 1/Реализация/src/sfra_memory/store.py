@@ -316,19 +316,61 @@ def _iter_canonical_json_bytes(
                 raise CanonicalizationError("circular JSON container reference")
             active_containers.add(identity)
             if maximum_bytes is not None:
-                # A non-empty canonical object with N distinct string keys
-                # needs at least 6*N bytes: quoted keys, colons, one-byte
-                # minimum values, commas and outer braces. Reject before
-                # allocating/sorting the separate keys list.
+                # Before allocating or sorting the key list, reject using the
+                # exact JSON punctuation lower bound plus the raw code-point
+                # lengths of the keys. UTF-8 escaping can only make keys
+                # larger, never smaller, so an over-budget object is rejected
+                # without a potentially expensive lexicographic sort.
+                remaining_bytes = maximum_bytes - emitted_bytes
                 member_count = dict.__len__(item)
-                minimum_object_bytes = 2 if member_count == 0 else 6 * member_count
-                if minimum_object_bytes > maximum_bytes - emitted_bytes:
+                minimum_object_bytes = (
+                    2 if member_count == 0 else 1 + 5 * member_count
+                )
+                if minimum_object_bytes > remaining_bytes:
                     raise MemoryStoreError(
                         "interaction transcript exceeds the configured total size limit"
+                    )
+                observed_members = 0
+                try:
+                    for key in dict.keys(item):
+                        if type(key) is not str:
+                            raise CanonicalizationError(
+                                "object keys must be plain strings"
+                            )
+                        minimum_object_bytes += str.__len__(key)
+                        if minimum_object_bytes > remaining_bytes:
+                            raise MemoryStoreError(
+                                "interaction transcript exceeds the configured total size limit"
+                            )
+                        observed_members += 1
+                except RuntimeError:
+                    raise _CanonicalJSONContainerMutationError(
+                        "object changed size during canonical JSON preflight"
+                    ) from None
+                if observed_members != member_count or dict.__len__(item) != member_count:
+                    raise _CanonicalJSONContainerMutationError(
+                        "object changed size during canonical JSON preflight"
                     )
             keys = list(dict.keys(item))
             if any(type(key) is not str for key in keys):
                 raise CanonicalizationError("object keys must be plain strings")
+            if maximum_bytes is not None:
+                # Recheck the materialized snapshot in case the caller mutated
+                # the dictionary between the non-materializing preflight and
+                # the key-list construction.
+                if len(keys) != member_count or dict.__len__(item) != member_count:
+                    raise _CanonicalJSONContainerMutationError(
+                        "object changed size during canonical JSON preflight"
+                    )
+                materialized_minimum = (
+                    2 if not keys else 1 + 5 * len(keys)
+                )
+                for key in keys:
+                    materialized_minimum += str.__len__(key)
+                    if materialized_minimum > remaining_bytes:
+                        raise MemoryStoreError(
+                            "interaction transcript exceeds the configured total size limit"
+                        )
             try:
                 keys.sort()
             except TypeError:
