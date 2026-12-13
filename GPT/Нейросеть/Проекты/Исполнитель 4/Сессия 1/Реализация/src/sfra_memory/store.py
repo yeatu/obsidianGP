@@ -378,6 +378,36 @@ def _iter_canonical_json_bytes(
         else:
             raise CanonicalizationError("value cannot be encoded as canonical JSON")
 
+_MAX_V3_HIGH_LEVEL_INPUT_MAPPING_ITEMS = 50_000
+
+
+def _copy_v3_high_level_record_mapping(
+    record: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Copy a caller-supplied V3 record mapping under a fixed member ceiling."""
+    if not isinstance(record, Mapping):
+        raise MemoryStoreError("candidate v3 record must be a mapping")
+    copied: dict[str, Any] = {}
+    try:
+        for key in record:
+            if len(copied) >= _MAX_V3_HIGH_LEVEL_INPUT_MAPPING_ITEMS:
+                raise MemoryStoreError(
+                    "record exceeds the configured object member-count limit"
+                )
+            if not isinstance(key, str) or key in copied:
+                raise MemoryStoreError(
+                    "record mapping has a non-string or duplicate top-level key"
+                )
+            copied[key] = record[key]
+    except MemoryStoreError:
+        raise
+    except Exception:
+        raise MemoryStoreError(
+            "record mapping could not be enumerated safely"
+        ) from None
+    return copied
+
+
 def _candidate_v3_interaction_entries_identity(
     entries: list[dict[str, Any]],
 ) -> tuple[int, str]:
@@ -1456,7 +1486,7 @@ class MemoryStore:
         created_at: str,
     ) -> AppendResult:
         """Persist an interaction, externalizing large full transcripts into immutable chunks."""
-        interaction = dict(record)
+        interaction = _copy_v3_high_level_record_mapping(record)
         entries = interaction.get("entries")
         if not isinstance(entries, list):
             raise ValueError("interaction entries must be a list")
@@ -1514,7 +1544,7 @@ class MemoryStore:
         if len(payload) > _MAX_ARTIFACT_BYTES:
             raise MemoryStoreError("artifact payload exceeds the configured total size limit")
 
-        artifact = dict(record)
+        artifact = _copy_v3_high_level_record_mapping(record)
         payload_meta = artifact.get("payload")
         if not isinstance(payload_meta, Mapping):
             raise ValueError("artifact payload metadata must be an object")
