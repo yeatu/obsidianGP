@@ -13629,6 +13629,7 @@ def test_v3_writer_rejects_unhashable_knowledge_record_kind_without_type_error()
     assert port.commits == before_commits
 
 def test_v3_reader_validates_historical_assignments_against_exact_taxonomy_ancestors() -> None:
+    from sfra_memory.event_ledger import audit_event_ledger_stream
     from sfra_memory.reader import MemoryReader
 
     port = _candidate_port()
