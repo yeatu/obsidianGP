@@ -68,6 +68,26 @@ def test_build_request_rejects_unpinned_source_and_invalid_artifact_kind():
         )
 
 
+def test_write_to_inbox_rejects_dangling_symlink_root(tmp_path: Path) -> None:
+    real_root = tmp_path / "real-inbox"
+    dangling = tmp_path / "dangling-inbox"
+    dangling.symlink_to(real_root, target_is_directory=True)
+
+    request = build_computation_artifact_request(
+        request_id="dangling-inbox-root",
+        artifact_kind="other",
+        source_binding=_binding(),
+        producer={"component": "fixture", "version": "1"},
+        payload_bytes=b"synthetic",
+        media_type="application/octet-stream",
+    )
+
+    with pytest.raises(CaptureError, match="must not contain symlinks"):
+        write_computation_artifact_to_inbox(dangling, request, b"synthetic")
+
+    assert not real_root.exists()
+
+
 def test_write_to_inbox_is_append_only_and_reuses_exact_payload(tmp_path):
     payload = b"same payload"
     root = tmp_path / "inbox" / "v1"
