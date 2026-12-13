@@ -239,12 +239,21 @@ def _iter_canonical_json_bytes(
                 yield emit(b":")
                 yield from encode(dict.__getitem__(item, key))
             yield emit(b"}")
-        elif isinstance(item, (list, tuple)):
+        elif isinstance(item, list):
+            item_count = list.__len__(item)
             yield emit(b"[")
-            for index, child in enumerate(item):
+            for index in range(item_count):
                 if index:
                     yield emit(b",")
-                yield from encode(child)
+                yield from encode(list.__getitem__(item, index))
+            yield emit(b"]")
+        elif isinstance(item, tuple):
+            item_count = tuple.__len__(item)
+            yield emit(b"[")
+            for index in range(item_count):
+                if index:
+                    yield emit(b",")
+                yield from encode(tuple.__getitem__(item, index))
             yield emit(b"]")
         else:
             raise CanonicalizationError("value cannot be encoded as canonical JSON")
@@ -2874,7 +2883,10 @@ class MemoryStore:
         entries = interaction.get("entries")
         if not isinstance(entries, list):
             raise ValueError("interaction entries must be a list")
-        if any(not isinstance(entry, dict) for entry in entries):
+        if any(
+            not isinstance(entry, dict)
+            for entry in list.__iter__(entries)
+        ):
             raise ValueError("interaction entries must contain objects")
         if "transcript_payload" in interaction:
             raise ValueError("high-level interaction V3 append accepts inline entries, not a prebuilt manifest")
