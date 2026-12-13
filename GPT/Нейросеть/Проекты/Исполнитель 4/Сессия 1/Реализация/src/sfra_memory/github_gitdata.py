@@ -946,7 +946,7 @@ class GitHubGitDataPort:
             raise BranchConflict("memory branch changed before commit construction")
         for path, content in updates.items():
             self._validate_memory_path(path)
-            if not isinstance(content, bytes) or not content:
+            if type(content) is not bytes or not content:
                 raise ValueError("Git blobs must be non-empty bytes")
             if len(content) > MAX_BLOB_BYTES:
                 raise ValueError("memory blob exceeds the configured size limit")
