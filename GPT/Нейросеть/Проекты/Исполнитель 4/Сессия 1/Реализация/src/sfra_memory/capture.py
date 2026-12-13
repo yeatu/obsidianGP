@@ -454,8 +454,12 @@ def preview_computation_artifact(
         raise CaptureError("payload_bytes must be non-empty bytes")
     if len(payload_bytes) > MAX_PAYLOAD_BYTES:
         raise CaptureError("payload exceeds the configured memory writer size limit")
+    normalized, request_bytes = _bounded_capture_json(
+        request,
+        label="write request",
+        maximum_bytes=MAX_REQUEST_BYTES - 1,
+    )
     try:
-        normalized = dict(request)
         Draft202012Validator(
             _schema(),
             format_checker=FormatChecker(),
@@ -496,13 +500,6 @@ def preview_computation_artifact(
         or payload_ref.get("path") != f"payloads/{actual_digest.split(':', 1)[1]}.bin"
     ):
         raise CaptureError("payload bytes do not match the content-addressed request reference")
-
-    try:
-        request_bytes = canonical_json_bytes(normalized)
-    except (TypeError, ValueError, UnicodeError):
-        raise CaptureError("write request cannot be represented as canonical JSON") from None
-    if len(request_bytes) + 1 > MAX_REQUEST_BYTES:
-        raise CaptureError("write request exceeds the configured size limit")
 
     source_binding = {
         key: binding[key]
@@ -609,10 +606,15 @@ def write_computation_artifact_to_inbox(
     payload_bytes: bytes,
 ) -> tuple[Path, Path]:
     """Append a request and payload locally; never overwrite an existing request."""
-    report = preview_computation_artifact(request, payload_bytes)
+    normalized_request, request_bytes = _bounded_capture_json(
+        request,
+        label="write request",
+        maximum_bytes=MAX_REQUEST_BYTES - 1,
+    )
+    report = preview_computation_artifact(normalized_request, payload_bytes)
     request_id = report["request_id"]
     digest = report["payload"]["sha256"]
-    payload_ref = request["payload_ref"]
+    payload_ref = normalized_request["payload_ref"]
     root = Path(inbox_root).expanduser()
     _check_no_symlink_components(root)
     root.mkdir(parents=True, exist_ok=True)
@@ -639,9 +641,7 @@ def write_computation_artifact_to_inbox(
             raise CaptureError("existing content-addressed payload does not match")
     else:
         _write_new_file(payload_path, payload_bytes)
-    request_bytes = canonical_json_bytes(dict(request)) + b"\n"
-    if len(request_bytes) > MAX_REQUEST_BYTES:
-        raise CaptureError("write request exceeds the configured size limit")
+    request_bytes += b"\n"
     _write_new_file(request_path, request_bytes)
     return request_path, payload_path
 
