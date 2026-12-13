@@ -184,6 +184,11 @@ def _reject_symlink_components(
 ) -> None:
     """Reject symlinks anywhere in a path before resolving its components."""
     try:
+        if ".." in path.parts:
+            raise EphemeralSnapshotError(
+                f"{label} contains a parent traversal component",
+                diagnostic_code=diagnostic_code,
+            )
         candidate = path.absolute()
         for component in (candidate, *candidate.parents):
             if component.is_symlink():
