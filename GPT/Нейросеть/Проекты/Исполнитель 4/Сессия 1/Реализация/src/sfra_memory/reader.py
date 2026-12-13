@@ -1895,9 +1895,9 @@ class MemoryReader:
                         taxonomy,
                         existing_assignments=legacy_prior,
                     )
-                except FacetValidationError:
+                except (FacetValidationError, FacetAssignmentLineageError):
                     raise MemoryReadError(
-                        "v2 facet assignment does not validate against its exact taxonomy"
+                        "legacy v2 facet assignment does not validate against its exact taxonomy or lineage"
                     ) from None
                 legacy_prior.append(assignment)
                 legacy_result.append((digest, assignment))
@@ -2208,9 +2208,9 @@ class MemoryReader:
                     event_time_taxonomy,
                     existing_assignments=cardinality_context,
                 )
-            except FacetValidationError:
+            except (FacetValidationError, FacetAssignmentLineageError):
                 raise MemoryReadError(
-                    "v2 facet assignment does not validate against its exact taxonomy"
+                    "v2 facet assignment does not validate against its exact taxonomy or lineage"
                 ) from None
 
             has_successor_edge = self._validate_candidate_assignment_event(
