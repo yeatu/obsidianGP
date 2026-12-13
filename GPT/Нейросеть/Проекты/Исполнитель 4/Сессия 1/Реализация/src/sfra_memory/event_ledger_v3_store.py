@@ -1442,10 +1442,6 @@ def _validate_non_taxonomy_event_payload_reference(
         ) from None
 
     if record_kind == "facet_assignment":
-        if payload_record.get("state") == "superseded":
-            raise MemoryStoreError(
-                "superseded facet-assignment transitions are not supported by the V3 lineage contract"
-            )
         expected_assignment_event_type = (
             "facet_assignment_proposed"
             if payload_record.get("state") == "proposed"
