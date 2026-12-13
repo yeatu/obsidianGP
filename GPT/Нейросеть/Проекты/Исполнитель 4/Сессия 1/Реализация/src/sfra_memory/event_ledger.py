@@ -3209,6 +3209,7 @@ def audit_event_ledger_stream(
                                 load_assignment=lambda digest: read_assignment_object(digest),
                                 prior_reference=prior_reference,
                                 use_prior_reference=True,
+                                event_sequence=sequence,
                             )
                             if prior_reference is None:
                                 cardinality_first_references[group_key] = assignment_reference
