@@ -5153,3 +5153,20 @@ def test_record_writers_reject_overlong_additional_object_path_before_value_look
 
 @pytest.mark.parametrize("writer_version", ["v1", "v2"])
 @pytest.mark.parametrize("operation", ["interaction", "artifact"])
+
+def test_additional_object_mapping_allows_multiple_bounded_canonical_paths() -> None:
+    from sfra_memory.store import _copy_bounded_write_mapping
+
+    paths = {
+        f"memory/v1/artifacts/chunks/{digest}.bin": b"chunk"
+        for digest in ("0" * 64, "1" * 64)
+    }
+    copied = _copy_bounded_write_mapping(
+        paths,
+        label="additional objects",
+        maximum_items=2,
+        maximum_key_bytes=200,
+        maximum_key_bytes_per_entry=100,
+    )
+    assert copied == paths
+

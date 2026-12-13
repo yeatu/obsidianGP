@@ -197,6 +197,7 @@ def _copy_bounded_write_mapping(
     label: str,
     maximum_items: int | None = None,
     maximum_key_bytes: int | None = None,
+    maximum_key_bytes_per_entry: int | None = None,
 ) -> dict[str, Any]:
     """Copy an untrusted write Mapping with hard item and optional key-byte ceilings."""
     if not isinstance(value, Mapping):
@@ -208,6 +209,13 @@ def _copy_bounded_write_mapping(
         type(maximum_key_bytes) is not int or maximum_key_bytes < 0
     ):
         raise ValueError("maximum_key_bytes must be a non-negative integer or None")
+    if maximum_key_bytes_per_entry is not None and (
+        type(maximum_key_bytes_per_entry) is not int
+        or maximum_key_bytes_per_entry < 0
+    ):
+        raise ValueError(
+            "maximum_key_bytes_per_entry must be a non-negative integer or None"
+        )
     copied: dict[str, Any] = {}
     copied_key_bytes = 0
     try:
@@ -226,12 +234,20 @@ def _copy_bounded_write_mapping(
                 key, item_value = entry, None
             if not isinstance(key, str):
                 raise ValueError(f"{label} contains a non-string or duplicate key")
+            remaining_aggregate = (
+                None if maximum_key_bytes is None
+                else maximum_key_bytes - copied_key_bytes
+            )
+            effective_key_limit = (
+                maximum_key_bytes_per_entry
+                if remaining_aggregate is None
+                else remaining_aggregate
+                if maximum_key_bytes_per_entry is None
+                else min(remaining_aggregate, maximum_key_bytes_per_entry)
+            )
             key_bytes = _bounded_json_string_bytes(
                 key,
-                maximum_bytes=(
-                    None if maximum_key_bytes is None
-                    else maximum_key_bytes - copied_key_bytes
-                ),
+                maximum_bytes=effective_key_limit,
                 label=f"{label} key",
             )
             if maximum_key_bytes is not None:
@@ -2599,7 +2615,8 @@ class MemoryStore:
             _copy_bounded_write_mapping(
                 additional_objects,
                 label="additional objects",
-                maximum_key_bytes=100,
+                maximum_key_bytes=_MAX_WRITE_MAPPING_ITEMS * 100,
+                maximum_key_bytes_per_entry=100,
             )
             if additional_objects is not None
             else {}
@@ -2870,7 +2887,8 @@ class MemoryStore:
             _copy_bounded_write_mapping(
                 additional_objects,
                 label="additional objects",
-                maximum_key_bytes=100,
+                maximum_key_bytes=_MAX_WRITE_MAPPING_ITEMS * 100,
+                maximum_key_bytes_per_entry=100,
             )
             if additional_objects is not None
             else {}
