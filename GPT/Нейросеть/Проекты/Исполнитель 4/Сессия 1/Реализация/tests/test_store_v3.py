@@ -11257,6 +11257,75 @@ def test_v3_store_allows_exact_historical_assignment_duplicate_after_successor()
     assert audit.facet_assignment_reviews_verified == 1
     assert audit.orphan_facet_assignment_reference_count == 0
 
+def test_v3_auditor_accepts_repeated_successor_event_without_duplicate_lineage_edge() -> None:
+    from sfra_memory.event_ledger import audit_event_ledger_stream
+
+    port = _candidate_port()
+    taxonomy_sha = _seed_v3_assignment_environment(port)
+    store = MemoryStore(port)
+
+    proposal = _v3_assignment_with_taxonomy(
+        taxonomy_sha,
+        value="artifact.kind.one",
+        created_at="2026-12-13T04:40:00Z",
+    )
+    first = store.append_record_v3(
+        **_v3_assignment_args(
+            proposal,
+            "store-v3-duplicate-successor-audit-proposal",
+        )
+    )
+
+    review_time = "2026-12-13T04:41:00Z"
+    rejected = dict(proposal)
+    rejected.update({
+        "state": "rejected",
+        "origin": "reviewer",
+        "created_at": review_time,
+        "supersedes": proposal["assignment_id"],
+        "review": {
+            "reviewer": "synthetic-owner",
+            "reviewed_at": review_time,
+            "outcome": "rejected",
+        },
+    })
+    rejected["assignment_id"] = logical_record_id(rejected, "assignment_id")
+    first_successor = store.append_record_v3(
+        **_v3_assignment_args(
+            rejected,
+            "store-v3-duplicate-successor-audit-first-review",
+            actor_type="user",
+            actor_id="synthetic-owner",
+        )
+    )
+    duplicate_successor = store.append_record_v3(
+        **_v3_assignment_args(
+            rejected,
+            "store-v3-duplicate-successor-audit-second-review-event",
+            actor_type="user",
+            actor_id="synthetic-owner",
+        )
+    )
+
+    assert [first.sequence, first_successor.sequence, duplicate_successor.sequence] == [1, 2, 3]
+    assert duplicate_successor.idempotent_replay is False
+    assert duplicate_successor.object_sha256 == first_successor.object_sha256
+
+    audit = audit_event_ledger_stream(
+        port,
+        duplicate_successor.commit_sha,
+        page_size=1,
+        scan_orphan_event_records=True,
+        scan_orphan_facet_assignment_references=True,
+        scan_catalogue_objects=True,
+    )
+    assert audit.complete is True
+    assert audit.event_count == audit.verified_event_count == 3
+    assert audit.facet_assignment_events_verified == 3
+    assert audit.facet_assignment_reviews_verified == 1
+    assert audit.orphan_facet_assignment_reference_count == 0
+
+
 def test_authoritative_sfra_memory_assignment_schema_fixture_is_pinned_and_accepts_supersession() -> None:
     from pathlib import Path
     from jsonschema import Draft202012Validator, FormatChecker, ValidationError
