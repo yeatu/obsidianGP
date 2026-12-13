@@ -832,6 +832,44 @@ def test_regular_file_reader_normalizes_missing_or_dangling_root(
         write_request_module._read_regular_file(target, root, max_bytes=1024)
 
 
+@pytest.mark.parametrize("symlink_parent", [False, True])
+def test_regular_file_reader_rejects_root_symlink_before_resolution(
+    tmp_path,
+    monkeypatch,
+    symlink_parent: bool,
+) -> None:
+    from sfra_memory import write_request as write_request_module
+
+    actual_parent = tmp_path / "actual"
+    actual_root = actual_parent / "inbox"
+    actual_root.mkdir(parents=True)
+    target = actual_root / "request.json"
+    target.write_bytes(b"safe")
+
+    if symlink_parent:
+        root_parent = tmp_path / "parent-link"
+        root_parent.symlink_to(actual_parent, target_is_directory=True)
+        root = root_parent / "inbox"
+    else:
+        root = tmp_path / "root-link"
+        root.symlink_to(actual_root, target_is_directory=True)
+
+    def forbidden_resolve(_path, *args, **kwargs):
+        raise AssertionError("a symlinked root must be rejected before resolve()")
+
+    monkeypatch.setattr(write_request_module.Path, "resolve", forbidden_resolve)
+
+    with pytest.raises(
+        MemoryWriteRequestError,
+        match="inbox root path must not contain symlinks",
+    ):
+        write_request_module._read_regular_file(
+            root / "request.json",
+            root,
+            max_bytes=1024,
+        )
+
+
 def test_regular_file_reader_normalizes_value_error_from_openat(tmp_path, monkeypatch) -> None:
     from sfra_memory import write_request as write_request_module
 
