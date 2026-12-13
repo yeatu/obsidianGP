@@ -315,6 +315,32 @@ def test_b1_context_pack_is_bounded_before_producer_validation(
     assert validator_calls == []
 
 
+def test_capture_builder_normalizes_short_string_subclasses_before_parsing() -> None:
+    class HostileString(str):
+        def __len__(self):
+            raise AssertionError("overridden __len__ must not run")
+
+        def __hash__(self):
+            raise AssertionError("overridden __hash__ must not run")
+
+        def replace(self, *_args, **_kwargs):
+            raise AssertionError("overridden replace must not run")
+
+    request = build_computation_artifact_request(
+        request_id=HostileString("bounded-string-input"),
+        artifact_kind=HostileString("other"),
+        source_binding=_binding(),
+        producer={"component": "fixture", "version": "1"},
+        payload_bytes=b"synthetic",
+        media_type=HostileString("application/octet-stream"),
+        created_at=HostileString("2026-12-14T00:00:00Z"),
+    )
+
+    assert request["request_id"] == "bounded-string-input"
+    assert request["record"]["artifact_kind"] == "other"
+    assert request["record"]["created_at"] == "2026-12-14T00:00:00Z"
+
+
 def test_node_refs_normalizes_string_subclasses_before_deduplication() -> None:
     from sfra_memory.capture import _node_refs
 
