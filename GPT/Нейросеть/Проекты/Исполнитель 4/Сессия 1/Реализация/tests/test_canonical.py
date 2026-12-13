@@ -156,11 +156,11 @@ def test_canonical_json_checks_underlying_string_not_overridden_inequality() -> 
         def __ne__(self, _other):
             return False
 
-    value = {"label": MisleadingComparisonString("e\\u0301")}
+    value = {"label": MisleadingComparisonString("e\u0301")}
 
     with pytest.raises(
         CanonicalizationError,
-        match=r"\\$\\.label must use Unicode NFC normalization",
+        match=r"\$\.label must use Unicode NFC normalization",
     ):
         canonical_json_bytes(value)
 
@@ -175,5 +175,5 @@ def test_canonical_json_bypasses_string_subclass_iteration_during_preflight() ->
 
     value = {"label": HostileIterationString("café")}
 
-    assert canonical_json_bytes(value) == b'{"label":"caf\\xc3\\xa9"}'
+    assert canonical_json_bytes(value) == b'{"label":"caf\xc3\xa9"}'
     assert HostileIterationString.iteration_calls == 0
