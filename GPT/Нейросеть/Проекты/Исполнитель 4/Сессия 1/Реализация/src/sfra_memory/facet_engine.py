@@ -549,13 +549,28 @@ def filter_candidates_by_facets(
             else frozenset({query_facet})
         )
         wanted_value = query.get("value")
+        assignment_by_id = {
+            item.get("assignment_id"): item
+            for item in assignments
+            if isinstance(item.get("assignment_id"), str)
+        }
         consumed_assignment_ids = {
-            item.get("supersedes")
+            predecessor_id
             for item in assignments
             if (
                 item.get("assignment_id") in validated_successors
                 and isinstance(item.get("supersedes"), str)
+                and not (
+                    # A proposal is not an owner review decision. Keep an
+                    # existing confirmed/disputed assertion effective until
+                    # its proposed successor is actually reviewed; otherwise
+                    # pending model output could silently remove a search hit.
+                    item.get("state") == "proposed"
+                    and assignment_by_id.get(item.get("supersedes"), {}).get("state")
+                    in {"confirmed", "disputed"}
+                )
             )
+            for predecessor_id in (item.get("supersedes"),)
         }
         return any(
             (
