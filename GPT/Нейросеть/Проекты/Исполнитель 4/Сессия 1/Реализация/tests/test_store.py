@@ -3646,3 +3646,35 @@ def test_store_json_object_normalizes_parser_bounds(raw: bytes) -> None:
         match="synthetic store object is not valid UTF-8 JSON or exceeds parser bounds",
     ):
         MemoryStore._json_object(raw, "synthetic store object")
+
+
+def test_store_schema_validation_normalizes_recursive_schema_walker_failures(
+    monkeypatch,
+) -> None:
+    import sfra_memory.store as store_module
+
+    port = FakeGitDataPort()
+    store = MemoryStore(port)
+
+    def fail_check_schema(*_args, **_kwargs):
+        raise RecursionError("synthetic JSON Schema recursion overflow")
+
+    monkeypatch.setattr(
+        store_module.Draft202012Validator,
+        "check_schema",
+        fail_check_schema,
+    )
+    before_head = port.head
+    before_commits = port.commits
+    before_snapshots = len(port.snapshots)
+
+    with pytest.raises(MemorySchemaError, match="RecursionError"):
+        store._schema_validate(
+            port.head,
+            "interaction-record.schema.json",
+            {},
+        )
+
+    assert port.head == before_head
+    assert port.commits == before_commits
+    assert len(port.snapshots) == before_snapshots
