@@ -419,3 +419,41 @@ def test_batch_preview_rejects_an_invalid_member_without_emitting_a_report():
             (valid_request, valid_payload),
             (invalid_request, b"tampered"),
         ])
+
+
+@pytest.mark.parametrize(
+    "manifest_raw",
+    [
+        pytest.param(
+            b'{"value":' + b"[" * 1500 + b"0" + b"]" * 1500 + b"}",
+            id="excessive-nesting",
+        ),
+        pytest.param(
+            b'{"value":' + b"9" * 5000 + b"}",
+            id="integer-string-limit",
+        ),
+        pytest.param(
+            b'{"format_version":1,"format_version":1}',
+            id="duplicate-json-key",
+        ),
+    ],
+)
+def test_e1_snapshot_adapter_normalizes_manifest_json_parser_bounds(
+    tmp_path,
+    manifest_raw: bytes,
+) -> None:
+    state = tmp_path / "state"
+    state.mkdir()
+    (state / "manifest.json").write_bytes(manifest_raw)
+    (state / "structure.sqlite3").write_bytes(b"synthetic sqlite snapshot")
+
+    with pytest.raises(
+        CaptureError,
+        match="E1 manifest is not valid UTF-8 JSON or exceeds parser bounds",
+    ):
+        build_e1_index_snapshot_request(
+            request_id="capture-e1-parser-bound",
+            state_dir=tmp_path,
+            source_binding=_source_binding(),
+            verify_state=lambda _root: {},
+        )
