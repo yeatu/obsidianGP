@@ -1053,8 +1053,19 @@ def validate_cardinality_one_assignment(
         raise FacetAssignmentLineageError("cardinality representative object is invalid")
     prior_id = prior.get("assignment_id")
     prior_state = prior.get("state")
+    current_id = assignment.get("assignment_id")
     current_state = assignment.get("state")
     predecessor_id = assignment.get("supersedes")
+
+    # The sidecar permits the same immutable assignment object to be referenced
+    # by more than one distinct EventRecord. Such an exact duplicate is not a
+    # successor transition and must not invent a self-predecessor edge.
+    if isinstance(current_id, str) and prior_id == current_id:
+        if prior.get("value") != assignment.get("value") or prior_state != current_state:
+            raise FacetAssignmentLineageConflict(
+                "repeated assignment ID does not preserve its immutable cardinality payload"
+            )
+        return
 
     if prior_state in {"rejected", "superseded"}:
         if current_state != "proposed" or predecessor_id != prior_id:
