@@ -4945,7 +4945,7 @@ def test_v3_lineage_bootstrap_rejects_histories_over_work_limit_before_event_rea
 
     with pytest.raises(
         MemoryStoreError,
-        match="100,000-item EventRecord work limit",
+        match=f"{MAX_AUDIT_ITEMS_PER_INVOCATION:,}-item EventRecord work limit",
     ):
         store._candidate_event_history_has_facet_assignments(port.head, _OverLimitPair())
 
@@ -5110,6 +5110,7 @@ def test_v3_store_normalizes_chunked_entry_canonicalization_recursion_before_com
     assert len(port.snapshots) == 1
 
 
+@pytest.mark.parametrize("state", ["superseded", "proposed"])
 def test_v3_store_rejects_unsupported_assignment_predecessor_edges_before_commit(
     state: str,
 ) -> None:
@@ -5162,6 +5163,15 @@ def test_v3_store_rejects_unsupported_assignment_predecessor_edges_before_commit
     assert after_lineage.get_reviewed_successor_reference(proposal["assignment_id"]) is None
 
 
+@pytest.mark.parametrize(
+    "stale_field",
+    [
+        "event_count",
+        "assignment_event_count",
+        "event_ledger_root_sha256",
+        "lineage_root_content",
+    ],
+)
 def test_v3_store_rejects_lineage_sidecar_not_anchored_to_exact_event_ledger_head(
     stale_field: str,
 ) -> None:
@@ -6929,42 +6939,6 @@ def test_v3_entity_registry_reader_hydrates_v3_entity_and_relation_assignments()
     assert second.sequence == 2
 
 
-def test_v3_streaming_encoder_preflights_object_member_count_before_keys_materialization(monkeypatch):
-    from sfra_memory import store as store_module
-
-    class TrackedKeysDict(dict):
-        def __init__(self, value):
-            super().__init__(value)
-            self.keys_called = False
-
-        def keys(self):
-            self.keys_called = True
-            return super().keys()
-
-    monkeypatch.setattr(store_module, "_MAX_ARTIFACT_BYTES", 256)
-    entry = TrackedKeysDict({f"field-{index}": 0 for index in range(64)})
-    port = _candidate_port()
-    original_head = port.head
-    interaction = sample_interaction(content="")
-    interaction["entries"] = [entry]
-
-    with pytest.raises(
-        MemoryStoreError,
-        match="interaction transcript exceeds the configured total size limit",
-    ):
-        MemoryStore(port).append_interaction_record_v3(
-            interaction,
-            event_id="store-v3-object-member-preflight",
-            actor_type="user",
-            actor_id="synthetic-test",
-            created_at=interaction["created_at"],
-        )
-
-    assert entry.keys_called is False
-    assert port.head == original_head
-    assert port.commits == 0
-    assert len(port.snapshots) == 1
-
 def test_v3_competing_cardinality_one_assignment_reloads_lineage_before_retry() -> None:
     from sfra_memory.event_ledger import audit_event_ledger_stream
 
@@ -7063,3 +7037,40 @@ def test_v3_competing_cardinality_one_assignment_reloads_lineage_before_retry() 
     assert audited.facet_assignment_events_verified == 1
     assert audited.facet_assignment_cardinality_groups_verified == 1
     assert audited.orphan_facet_assignment_reference_count == 0
+
+
+def test_v3_streaming_encoder_preflights_object_member_count_before_keys_materialization(monkeypatch):
+    from sfra_memory import store as store_module
+
+    class TrackedKeysDict(dict):
+        def __init__(self, value):
+            super().__init__(value)
+            self.keys_called = False
+
+        def keys(self):
+            self.keys_called = True
+            return super().keys()
+
+    monkeypatch.setattr(store_module, "_MAX_ARTIFACT_BYTES", 256)
+    entry = TrackedKeysDict({f"field-{index}": 0 for index in range(64)})
+    port = _candidate_port()
+    original_head = port.head
+    interaction = sample_interaction(content="")
+    interaction["entries"] = [entry]
+
+    with pytest.raises(
+        MemoryStoreError,
+        match="interaction transcript exceeds the configured total size limit",
+    ):
+        MemoryStore(port).append_interaction_record_v3(
+            interaction,
+            event_id="store-v3-object-member-preflight",
+            actor_type="user",
+            actor_id="synthetic-test",
+            created_at=interaction["created_at"],
+        )
+
+    assert entry.keys_called is False
+    assert port.head == original_head
+    assert port.commits == 0
+    assert len(port.snapshots) == 1
