@@ -1565,9 +1565,6 @@ def test_high_level_v1_v2_wrappers_reject_duplicate_canonical_record_keys(
     assert port.commits == 0
 
 @pytest.mark.parametrize("writer_version", ["v1", "v2"])
-
-
-@pytest.mark.parametrize("writer_version", ["v1", "v2"])
 @pytest.mark.parametrize("entry_shape", ["list-subclass", "dict-subclass"])
 def test_high_level_v1_v2_interaction_rejects_transcript_container_subclasses(
     writer_version: str,
@@ -1614,6 +1611,7 @@ def test_high_level_v1_v2_interaction_rejects_transcript_container_subclasses(
     assert port.head == original_head
     assert port.commits == 0
 
+@pytest.mark.parametrize("writer_version", ["v1", "v2"])
 def test_high_level_v1_v2_artifact_wrappers_bound_payload_metadata_mapping(
     monkeypatch,
     writer_version: str,
