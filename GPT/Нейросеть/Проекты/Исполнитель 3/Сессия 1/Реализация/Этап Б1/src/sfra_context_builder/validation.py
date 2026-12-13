@@ -99,6 +99,98 @@ def _relative_path_tuple(value: Any, name: str) -> tuple[str, ...]:
     return paths
 
 
+_RAW_HTML_BLOCK_TAGS = frozenset({
+    "pre", "code", "script", "style", "textarea",
+    "address", "article", "aside", "blockquote", "body", "caption",
+    "center", "colgroup", "dd", "details", "dialog", "dir", "div", "dl",
+    "dt", "fieldset", "figcaption", "figure", "footer", "form", "frameset",
+    "h1", "h2", "h3", "h4", "h5", "h6", "head", "header", "iframe",
+    "legend", "li", "main", "menu", "menuitem", "nav", "noframes", "ol",
+    "optgroup", "option", "p", "search", "section", "summary", "table",
+    "tbody", "td", "tfoot", "th", "thead", "title", "tr", "ul",
+})
+
+
+_RAW_TEXT_HTML_TAGS = frozenset({
+    # HTML raw-text/RCDATA elements do not parse same-name start tags
+    # inside their contents. Only the matching end tag can close the block.
+    "script", "style", "textarea", "title", "iframe", "noframes",
+})
+
+
+def _html_tag_events(
+    line: str,
+    tag_name: str,
+) -> tuple[list[tuple[bool, bool]], bool]:
+    """Return matching HTML tag events without reading tag-like attribute text."""
+    events: list[tuple[bool, bool]] = []
+    cursor = 0
+    target = tag_name.casefold()
+    incomplete = False
+    while cursor < len(line):
+        start = line.find("<", cursor)
+        if start < 0:
+            break
+        position = start + 1
+        if position >= len(line) or line[position] in {"!", "?"}:
+            cursor = position + 1
+            continue
+
+        closing = line[position] == "/"
+        if closing:
+            position += 1
+        name_start = position
+        while position < len(line) and (
+            line[position].isalnum() or line[position] in {":", "-", ".", "_"}
+        ):
+            position += 1
+        if position == name_start:
+            cursor = start + 1
+            continue
+        name = line[name_start:position].casefold()
+        name_end = position
+        if position >= len(line):
+            if name == target:
+                incomplete = True
+            break
+        if position < len(line) and not (
+            line[position].isspace() or line[position] in {"/", ">"}
+        ):
+            cursor = start + 1
+            continue
+
+        quote: str | None = None
+        while position < len(line):
+            character = line[position]
+            if quote is not None:
+                if character == quote:
+                    quote = None
+            elif character in {"'", '"'}:
+                quote = character
+            elif character == ">":
+                break
+            position += 1
+        if position >= len(line):
+            if name == target:
+                incomplete = True
+            break
+
+        if name == target:
+            # The slash immediately before '>' denotes a self-closing start tag.
+            trailing = line[name_end:position].rstrip()
+            self_closing = (
+                not closing
+                and trailing.endswith("/")
+                and (
+                    len(trailing) == 1
+                    or trailing[-2].isspace()
+                )
+            )
+            events.append((closing, self_closing))
+        cursor = position + 1
+    return events, incomplete
+
+
 def has_literal_task_marker(raw_text: str, markers: Sequence[str]) -> bool:
     """Match standalone task-marker lines, never prose, quotes or code samples."""
     if not isinstance(raw_text, str) or not markers:
@@ -106,14 +198,52 @@ def has_literal_task_marker(raw_text: str, markers: Sequence[str]) -> bool:
     fence_char: str | None = None
     fence_length = 0
     html_comment = False
-    html_code_tag: str | None = None
+    html_block_tag: str | None = None
+    html_block_depth = 0
+    # A raw block tag may span several physical lines through quoted or
+    # unquoted attributes. Keep only the unfinished tag text, never treat
+    # task-like lines inside the unfinished opener as Markdown.
+    html_pending_tag: tuple[str, str, bool] | None = None
     for line in re.split(r"\r\n|\r|\n", raw_text):
-        if html_code_tag is not None:
-            closing_line = line
-            if html_code_tag in {"pre", "code", "blockquote"}:
-                # These HTML containers can contain real HTML comments. A
-                # closing-tag spelling inside such a comment is not a container
-                # terminator and must not expose later example task markers.
+        if html_pending_tag is not None:
+            pending_tag, pending_text, opens_new_block = html_pending_tag
+            combined = pending_text + "\n" + line
+            events, incomplete = _html_tag_events(combined, pending_tag)
+            if incomplete:
+                html_pending_tag = (pending_tag, combined, opens_new_block)
+                continue
+            html_pending_tag = None
+            depth = 0 if opens_new_block else html_block_depth
+            for is_closing, is_self_closing in events:
+                if is_closing:
+                    depth -= 1
+                elif (
+                    not is_self_closing
+                    and (
+                        pending_tag not in _RAW_TEXT_HTML_TAGS
+                        or depth == 0
+                    )
+                ):
+                    depth += 1
+            if opens_new_block:
+                if depth > 0:
+                    html_block_tag = pending_tag
+                    html_block_depth = depth
+            else:
+                html_block_depth = depth
+                if html_block_depth <= 0:
+                    html_block_tag = None
+                    html_block_depth = 0
+            continue
+
+        if html_block_tag is not None:
+            # Raw HTML blocks are not Markdown task lists. In ordinary block
+            # containers, comments hide tag-looking text such as <!-- </div> -->.
+            # Raw-text/RCDATA elements do not parse HTML comments in their
+            # contents, so their matching end tag must remain visible.
+            if html_block_tag in _RAW_TEXT_HTML_TAGS:
+                visible_line = line
+            else:
                 visible_parts: list[str] = []
                 cursor = 0
                 in_container_comment = html_comment
@@ -136,9 +266,29 @@ def has_literal_task_marker(raw_text: str, markers: Sequence[str]) -> bool:
                         break
                     cursor = comment_end + 3
                 html_comment = in_container_comment
-                closing_line = "".join(visible_parts)
-            if re.search(fr"</{html_code_tag}\s*>", closing_line, flags=re.IGNORECASE):
-                html_code_tag = None
+                visible_line = "".join(visible_parts)
+            events, incomplete = _html_tag_events(
+                visible_line, html_block_tag
+            )
+            if incomplete:
+                html_pending_tag = (html_block_tag, visible_line, False)
+                continue
+            for is_closing, is_self_closing in events:
+                if is_closing:
+                    html_block_depth -= 1
+                elif (
+                    not is_self_closing
+                    and (
+                        html_block_tag not in _RAW_TEXT_HTML_TAGS
+                        or html_block_depth == 0
+                    )
+                ):
+                    # In raw-text/RCDATA elements, a same-name start tag in
+                    # the contents is text, not a nested HTML element.
+                    html_block_depth += 1
+            if html_block_depth <= 0:
+                html_block_tag = None
+                html_block_depth = 0
             continue
 
         # A multiline HTML comment is opaque to Markdown. Consume it before
@@ -191,17 +341,35 @@ def has_literal_task_marker(raw_text: str, markers: Sequence[str]) -> bool:
             continue
         line = "".join(visible_parts)
 
-        # Raw HTML code/quote containers are not active Markdown task lists.
+        # Common raw HTML block containers are not active Markdown task lists.
         html_tag_match = re.match(
-            r"^ {0,3}<(pre|code|script|style|textarea|blockquote)\b[^>]*>",
+            r"^ {0,3}<([a-z][a-z0-9:.-]*)\b",
             line,
             flags=re.IGNORECASE,
         )
         if html_tag_match:
-            tag = html_tag_match.group(1)
-            if not re.search(fr"</{tag}\s*>", line, flags=re.IGNORECASE):
-                html_code_tag = tag.lower()
-            continue
+            tag = html_tag_match.group(1).lower()
+            if tag in _RAW_HTML_BLOCK_TAGS:
+                events, incomplete = _html_tag_events(line, tag)
+                if incomplete:
+                    html_pending_tag = (tag, line, True)
+                    continue
+                depth = 0
+                for is_closing, is_self_closing in events:
+                    if is_closing:
+                        depth -= 1
+                    elif (
+                        not is_self_closing
+                        and (
+                            tag not in _RAW_TEXT_HTML_TAGS
+                            or depth == 0
+                        )
+                    ):
+                        depth += 1
+                if depth > 0:
+                    html_block_tag = tag
+                    html_block_depth = depth
+                continue
 
         indent = len(line) - len(line.lstrip(" "))
         if indent > 3:
