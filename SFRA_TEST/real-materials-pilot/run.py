@@ -19,6 +19,10 @@ class PilotFailure(RuntimeError):
 
 
 _FULL_COMMIT_SHA_RE = re.compile(r"[0-9a-f]{40}")
+_MAX_SOURCE_TREE_ENTRIES = 500_000
+_MAX_MARKDOWN_DOCUMENTS = 100_000
+_MAX_MARKDOWN_DOCUMENT_BYTES = 32 * 1024 * 1024
+_MAX_TOTAL_MARKDOWN_BYTES = 2 * 1024 * 1024 * 1024
 
 
 def validate_full_commit_sha(value: str, label: str) -> str:
@@ -62,33 +66,56 @@ def list_markdown_files(vault_root: Path) -> list[Path]:
 
     pending = [root]
     markdown_files: list[Path] = []
+    entry_count = 0
+    total_markdown_bytes = 0
     while pending:
         directory = pending.pop()
         try:
+            entries = []
             with os.scandir(directory) as scan:
-                entries = sorted(scan, key=lambda entry: (entry.name.casefold(), entry.name))
-                for entry in entries:
-                    path = Path(entry.path)
-                    relative = path.relative_to(root).as_posix()
-                    try:
-                        if entry.is_symlink():
-                            raise PilotFailure(
-                                "source tree contains a symbolic link: " + relative
-                            )
-                        if entry.is_dir(follow_symlinks=False):
-                            pending.append(path)
-                        elif entry.is_file(follow_symlinks=False):
-                            if path.suffix.lower() == ".md":
-                                markdown_files.append(path)
-                        else:
-                            raise PilotFailure(
-                                "source tree contains a non-regular filesystem entry: "
-                                + relative
-                            )
-                    except OSError:
+                for entry in scan:
+                    entry_count += 1
+                    if entry_count > _MAX_SOURCE_TREE_ENTRIES:
+                        raise PilotFailure("source tree exceeds the configured entry limit")
+                    entries.append(entry)
+            entries.sort(key=lambda entry: (entry.name.casefold(), entry.name))
+            for entry in entries:
+                path = Path(entry.path)
+                relative = path.relative_to(root).as_posix()
+                try:
+                    if entry.is_symlink():
                         raise PilotFailure(
-                            "source tree changed during safe enumeration: " + relative
-                        ) from None
+                            "source tree contains a symbolic link: " + relative
+                        )
+                    if entry.is_dir(follow_symlinks=False):
+                        pending.append(path)
+                    elif entry.is_file(follow_symlinks=False):
+                        if path.suffix.lower() == ".md":
+                            info = entry.stat(follow_symlinks=False)
+                            if info.st_size > _MAX_MARKDOWN_DOCUMENT_BYTES:
+                                raise PilotFailure(
+                                    "Markdown document exceeds the configured byte limit: "
+                                    + relative
+                                )
+                            markdown_files.append(path)
+                            if len(markdown_files) > _MAX_MARKDOWN_DOCUMENTS:
+                                raise PilotFailure(
+                                    "source tree exceeds the Markdown document limit"
+                                )
+                            total_markdown_bytes += info.st_size
+                            if total_markdown_bytes > _MAX_TOTAL_MARKDOWN_BYTES:
+                                raise PilotFailure(
+                                    "source tree exceeds the configured Markdown byte limit"
+                                )
+                    else:
+                        raise PilotFailure(
+                            "source tree contains a non-regular filesystem entry: "
+                            + relative
+                        )
+                except OSError:
+                    raise PilotFailure(
+                        "source tree changed during safe enumeration: " + relative
+                    ) from None
         except OSError:
             raise PilotFailure("source tree cannot be safely enumerated") from None
 
@@ -618,7 +645,7 @@ def run_w1_offline_cases(specs, snapshot, runtime, second_runtime, worker_commit
 
 def scan_node_id_collisions(vault_root, markdown_files=None):
     from collections import Counter
-    from sfra_indexer import parse_markdown, read_markdown_file, source_address_node_ids
+    from sfra_indexer import parse_markdown, read_vault_markdown_file, source_address_node_ids
     from sfra_indexer.identity import deterministic_node_id
 
     namespace = "github:yeatu/obsidianGP@main:ГП"
@@ -630,7 +657,10 @@ def scan_node_id_collisions(vault_root, markdown_files=None):
     final_ids = set()
     for source_file in markdown_files:
         relative_path = source_file.relative_to(vault_root).as_posix()
-        parsed = parse_markdown(read_markdown_file(source_file), relative_path)
+        parsed = parse_markdown(
+            read_vault_markdown_file(vault_root, relative_path),
+            relative_path,
+        )
         nodes = list(parsed.iter_nodes())
         base_ids = {
             node.local_key: deterministic_node_id(namespace, node)
@@ -758,11 +788,13 @@ def main():
             vault_git_root=source_git, vault_root=source_root,
             workspace_root=root / "build-a", source_commit_sha=source_sha,
             workflow_run_id=run_id + "-a",
+            markdown_files=markdown_files,
         )
         second = build_ephemeral_pinned_snapshot(
             vault_git_root=source_git, vault_root=source_root,
             workspace_root=root / "build-b", source_commit_sha=source_sha,
             workflow_run_id=run_id + "-b",
+            markdown_files=markdown_files,
         )
         snapshot, snapshot2 = first.snapshot, second.snapshot
         snapshot.verify_current()

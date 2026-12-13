@@ -4,9 +4,26 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import hashlib
+import os
 from pathlib import Path
 import sqlite3
+import stat
+from typing import Iterable
 
+from .cloud_index_verifier import (
+    MAX_MARKDOWN_DOCUMENTS,
+    MAX_MARKDOWN_DOCUMENT_BYTES,
+    MAX_TOTAL_MARKDOWN_BYTES,
+    MAX_SOURCE_TREE_ENTRIES,
+    MAX_SOURCE_PATH_CHARS,
+)
+from .lookup import (
+    _check_fd_path,
+    _open_beneath,
+    _open_canonical_root,
+    _safe_source_components,
+    _stat_signature,
+)
 from .parser import parse_markdown
 from .storage import connect_database, mark_document_deleted, save_parsed_document
 
@@ -22,10 +39,251 @@ class IndexResult:
     empty_documents: int
 
 
-def read_markdown_file(path: Path) -> str:
-    """Read UTF-8 while preserving LF/CRLF instead of universal-newline conversion."""
-    with path.open("r", encoding="utf-8", newline="") as handle:
-        return handle.read()
+@dataclass(frozen=True, slots=True)
+class _SourceFile:
+    path: Path
+    relative_path: str
+    stat_info: os.stat_result
+
+
+def _source_inventory(
+    vault: Path,
+    markdown_files: Iterable[str | Path] | None,
+) -> tuple[_SourceFile, ...]:
+    """Validate a pinned Markdown inventory and preflight its resource envelope."""
+    raw_paths: list[Path] = []
+    if markdown_files is None:
+        entries = 0
+        pending = [vault]
+        while pending:
+            directory = pending.pop()
+            children = []
+            try:
+                with os.scandir(directory) as scan:
+                    for entry in scan:
+                        entries += 1
+                        if entries > MAX_SOURCE_TREE_ENTRIES:
+                            raise ValueError("source tree exceeds the configured entry limit")
+                        children.append(entry)
+            except OSError as exc:
+                raise ValueError("source tree could not be inspected safely") from exc
+            children.sort(key=lambda entry: (entry.name.casefold(), entry.name))
+            for entry in children:
+                path = Path(entry.path)
+                try:
+                    if entry.is_symlink():
+                        raise ValueError("source tree contains a symbolic link")
+                    if entry.is_dir(follow_symlinks=False):
+                        pending.append(path)
+                        continue
+                    if not entry.is_file(follow_symlinks=False):
+                        raise ValueError("source tree contains a non-regular entry")
+                    if path.suffix.lower() == ".md":
+                        if len(raw_paths) >= MAX_MARKDOWN_DOCUMENTS:
+                            raise ValueError("source tree exceeds the Markdown document limit")
+                        raw_paths.append(path)
+                except OSError as exc:
+                    raise ValueError("source tree changed during safe enumeration") from exc
+    else:
+        for item in markdown_files:
+            if len(raw_paths) >= MAX_MARKDOWN_DOCUMENTS:
+                raise ValueError("source tree exceeds the Markdown document limit")
+            raw_paths.append(Path(item))
+
+    if len(raw_paths) > MAX_MARKDOWN_DOCUMENTS:
+        raise ValueError("source tree exceeds the Markdown document limit")
+
+    result: list[_SourceFile] = []
+    seen: set[str] = set()
+    total_bytes = 0
+    for supplied_path in raw_paths:
+        if ".." in supplied_path.parts:
+            raise ValueError("Markdown inventory path contains parent traversal")
+        path = supplied_path if supplied_path.is_absolute() else vault / supplied_path
+        path = path.absolute()
+        try:
+            relative = path.relative_to(vault)
+        except ValueError as exc:
+            raise ValueError("Markdown inventory contains a path outside the pinned Vault") from exc
+        if (
+            not relative.parts
+            or any(part in {"", ".", ".."} for part in relative.parts)
+            or len(relative.as_posix()) > MAX_SOURCE_PATH_CHARS
+            or path.suffix.lower() != ".md"
+        ):
+            raise ValueError("Markdown inventory contains a non-canonical source path")
+        relative_path = relative.as_posix()
+        if relative_path in seen:
+            raise ValueError("Markdown inventory contains a duplicate source path")
+        seen.add(relative_path)
+
+        parent = vault
+        try:
+            for component in relative.parts[:-1]:
+                parent = parent / component
+                parent_info = parent.lstat()
+                if stat.S_ISLNK(parent_info.st_mode) or not stat.S_ISDIR(parent_info.st_mode):
+                    raise ValueError("Markdown inventory traverses an unsafe directory")
+            info = path.lstat()
+        except OSError as exc:
+            raise ValueError("Markdown inventory contains a missing or unreadable file") from exc
+        if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
+            raise ValueError("Markdown inventory contains a non-regular source file")
+        if info.st_size > MAX_MARKDOWN_DOCUMENT_BYTES:
+            raise ValueError("Markdown document exceeds the configured byte limit")
+        total_bytes += info.st_size
+        if total_bytes > MAX_TOTAL_MARKDOWN_BYTES:
+            raise ValueError("source tree exceeds the configured Markdown byte limit")
+        result.append(_SourceFile(path, relative_path, info))
+
+    result.sort(key=lambda item: (item.relative_path.casefold(), item.relative_path))
+    return tuple(result)
+
+
+def _read_source_markdown(
+    vault: Path,
+    root_fd: int,
+    source_file: _SourceFile,
+) -> str:
+    """Read a preflighted source file through a pinned root with no symlink traversal."""
+    descriptor: int | None = None
+    try:
+        components = _safe_source_components(source_file.relative_path)
+        descriptor = _open_beneath(root_fd, components)
+        before = os.fstat(descriptor)
+        if not stat.S_ISREG(before.st_mode):
+            raise ValueError("source Markdown file is no longer regular")
+        if _stat_signature(before) != _stat_signature(source_file.stat_info):
+            raise ValueError("source Markdown file changed after inventory preflight")
+        if before.st_size > MAX_MARKDOWN_DOCUMENT_BYTES:
+            raise ValueError("Markdown document exceeds the configured byte limit")
+        _check_fd_path(descriptor, vault)
+
+        chunks: list[bytes] = []
+        total = 0
+        while True:
+            chunk = os.read(
+                descriptor,
+                min(1024 * 1024, MAX_MARKDOWN_DOCUMENT_BYTES + 1 - total),
+            )
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > MAX_MARKDOWN_DOCUMENT_BYTES:
+                raise ValueError("Markdown document exceeds the configured byte limit")
+            chunks.append(chunk)
+
+        after = os.fstat(descriptor)
+        if _stat_signature(before) != _stat_signature(after) or total != after.st_size:
+            raise ValueError("source Markdown file changed while it was read")
+        _check_fd_path(descriptor, vault)
+
+        verify_fd = _open_beneath(root_fd, components)
+        try:
+            verified = os.fstat(verify_fd)
+            if _stat_signature(verified) != _stat_signature(after):
+                raise ValueError("source Markdown path changed while it was read")
+        finally:
+            os.close(verify_fd)
+        return b"".join(chunks).decode("utf-8", errors="strict")
+    except Exception as exc:
+        raise ValueError("source Markdown file could not be read safely") from exc
+    finally:
+        if descriptor is not None:
+            os.close(descriptor)
+
+
+def read_vault_markdown_file(
+    vault_path: str | Path,
+    source_path: str | Path,
+) -> str:
+    """Read one Markdown file beneath a canonical Vault root without following symlinks."""
+    raw_vault = Path(vault_path).expanduser()
+    if ".." in raw_vault.parts:
+        raise ValueError("source Vault path must not contain parent traversal")
+    vault_candidate = raw_vault.absolute()
+    for component in (vault_candidate, *vault_candidate.parents):
+        if component.is_symlink():
+            raise ValueError("source Vault path contains a symbolic link")
+    vault = vault_candidate.resolve(strict=True)
+    inventory = _source_inventory(vault, (source_path,))
+    if len(inventory) != 1:
+        raise ValueError("exactly one Markdown source path is required")
+    root_fd = _open_canonical_root(vault)
+    try:
+        return _read_source_markdown(vault, root_fd, inventory[0])
+    finally:
+        os.close(root_fd)
+
+
+def read_markdown_file(
+    path: Path,
+    *,
+    max_bytes: int | None = None,
+) -> str:
+    """Read UTF-8 while preserving line endings.
+
+    With no limit, retain the legacy CLI/indexer behavior. Callers handling
+    untrusted or preflighted source inventories can opt into a bounded,
+    no-follow read by supplying max_bytes.
+    """
+    path = Path(path)
+    if max_bytes is None:
+        with path.open("r", encoding="utf-8", newline="") as handle:
+            return handle.read()
+    if isinstance(max_bytes, bool) or not isinstance(max_bytes, int) or max_bytes < 0:
+        raise ValueError("max_bytes must be a non-negative integer")
+
+    descriptor: int | None = None
+    try:
+        before_path = path.lstat()
+        if not stat.S_ISREG(before_path.st_mode):
+            raise ValueError("Markdown source must be a regular file")
+        if before_path.st_size > max_bytes:
+            raise ValueError("Markdown document exceeds the configured byte limit")
+        flags = (
+            os.O_RDONLY
+            | getattr(os, "O_NOFOLLOW", 0)
+            | getattr(os, "O_CLOEXEC", 0)
+            | getattr(os, "O_NONBLOCK", 0)
+            | getattr(os, "O_BINARY", 0)
+        )
+        descriptor = os.open(path, flags)
+        before = os.fstat(descriptor)
+        if (
+            not stat.S_ISREG(before.st_mode)
+            or _stat_signature(before) != _stat_signature(before_path)
+        ):
+            raise ValueError("Markdown source changed before it was read")
+        if before.st_size > max_bytes:
+            raise ValueError("Markdown document exceeds the configured byte limit")
+
+        chunks: list[bytes] = []
+        total = 0
+        while True:
+            chunk = os.read(
+                descriptor,
+                min(1024 * 1024, max_bytes + 1 - total),
+            )
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > max_bytes:
+                raise ValueError("Markdown document exceeds the configured byte limit")
+            chunks.append(chunk)
+
+        after = os.fstat(descriptor)
+        after_path = path.lstat()
+        if (
+            _stat_signature(before) != _stat_signature(after)
+            or _stat_signature(after) != _stat_signature(after_path)
+            or total != after.st_size
+        ):
+            raise ValueError("Markdown source changed while it was read")
+        return b"".join(chunks).decode("utf-8", errors="strict")
+    finally:
+        if descriptor is not None:
+            os.close(descriptor)
 
 
 def _file_hash(source: str) -> str:
@@ -38,6 +296,7 @@ def index_vault(
     *,
     node_id_strategy: str = "incremental-uuid4-v1",
     source_identity: str | None = None,
+    markdown_files: Iterable[str | Path] | None = None,
 ) -> IndexResult:
     """Index Markdown files into an external SQLite sidecar.
 
@@ -53,7 +312,21 @@ def index_vault(
         or source_identity.strip() != source_identity
     ):
         raise ValueError("source-address-v1 requires canonical source_identity")
-    vault = Path(vault_path).expanduser().resolve()
+    raw_vault = Path(vault_path).expanduser()
+    if node_id_strategy == "source-address-v1":
+        if ".." in raw_vault.parts:
+            raise ValueError("source Vault path must not contain parent traversal")
+        vault_candidate = raw_vault.absolute()
+        for component in (vault_candidate, *vault_candidate.parents):
+            if component.is_symlink():
+                raise ValueError("source Vault path contains a symbolic link")
+        vault = vault_candidate.resolve(strict=True)
+        source_inventory = _source_inventory(vault, markdown_files)
+    else:
+        if markdown_files is not None:
+            raise ValueError("markdown_files is supported only for source-address-v1")
+        vault = raw_vault.resolve()
+        source_inventory = None
     destination = Path(index_dir).expanduser().resolve()
     if not vault.is_dir():
         raise NotADirectoryError(f"Vault directory does not exist: {vault}")
@@ -66,7 +339,10 @@ def index_vault(
     documents_seen = documents_indexed = documents_skipped = 0
     nodes_saved = passages_saved = empty_documents = 0
     active_paths: set[str] = set()
+    source_root_fd: int | None = None
     try:
+        if source_inventory is not None:
+            source_root_fd = _open_canonical_root(vault)
         existing_documents = {
             row["source_path"]: row
             for row in connection.execute(
@@ -76,15 +352,31 @@ def index_vault(
         if node_id_strategy == "source-address-v1" and existing_documents:
             raise ValueError("source-address-v1 requires a fresh E1 index directory")
 
-        markdown_files = sorted(
-            (item for item in vault.rglob("*") if item.is_file() and item.suffix.lower() == ".md"),
-            key=lambda item: item.as_posix().casefold(),
+        files_to_index = (
+            source_inventory
+            if source_inventory is not None
+            else tuple(
+                _SourceFile(path, path.relative_to(vault).as_posix(), path.lstat())
+                for path in sorted(
+                    (item for item in vault.rglob("*") if item.is_file() and item.suffix.lower() == ".md"),
+                    key=lambda item: (item.relative_to(vault).as_posix().casefold(), item.relative_to(vault).as_posix()),
+                )
+            )
         )
+        total_source_bytes = 0
 
-        for path in markdown_files:
-            relative_path = path.relative_to(vault).as_posix()
+        for item in files_to_index:
+            path = item.path
+            relative_path = item.relative_path
             active_paths.add(relative_path)
-            source = read_markdown_file(path)
+            if source_inventory is not None:
+                assert source_root_fd is not None
+                source = _read_source_markdown(vault, source_root_fd, item)
+                total_source_bytes += item.stat_info.st_size
+                if total_source_bytes > MAX_TOTAL_MARKDOWN_BYTES:
+                    raise ValueError("source tree exceeds the configured Markdown byte limit")
+            else:
+                source = read_markdown_file(path)
             source_hash = _file_hash(source)
             documents_seen += 1
 
@@ -125,6 +417,8 @@ def index_vault(
         connection.commit()
     finally:
         connection.close()
+        if source_root_fd is not None:
+            os.close(source_root_fd)
 
     return IndexResult(
         database_path=str(db_path),

@@ -38,6 +38,53 @@ def test_list_markdown_files_rejects_nested_directory_symlink(tmp_path: Path) ->
         list_markdown_files(source_root)
 
 
+def test_list_markdown_files_preflights_document_size_before_content_read(
+    monkeypatch,
+    tmp_path: Path,
+) -> None:
+    source_root = tmp_path / "ГП"
+    source_root.mkdir()
+    (source_root / "oversized.md").write_bytes(b"x" * 9)
+    monkeypatch.setitem(_RUNNER_NAMESPACE, "_MAX_MARKDOWN_DOCUMENT_BYTES", 8)
+
+    with pytest.raises(PilotFailure, match="configured byte limit"):
+        list_markdown_files(source_root)
+
+
+def test_list_markdown_files_stops_directory_scan_at_entry_budget(
+    monkeypatch,
+    tmp_path: Path,
+) -> None:
+    source_root = tmp_path / "ГП"
+    source_root.mkdir()
+    consumed: list[int] = []
+
+    class FakeEntry:
+        def __init__(self, index: int) -> None:
+            self.name = f"entry-{index}"
+            self.path = str(source_root / self.name)
+
+    class FakeScan:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def __iter__(self):
+            for index in range(10):
+                consumed.append(index)
+                yield FakeEntry(index)
+
+    monkeypatch.setitem(_RUNNER_NAMESPACE, "_MAX_SOURCE_TREE_ENTRIES", 2)
+    monkeypatch.setattr(_RUNNER_NAMESPACE["os"], "scandir", lambda _path: FakeScan())
+
+    with pytest.raises(PilotFailure, match="configured entry limit"):
+        list_markdown_files(source_root)
+
+    assert consumed == [0, 1, 2]
+
+
 def test_validate_full_commit_sha_accepts_only_full_lowercase_sha() -> None:
     valid = "0123456789abcdef0123456789abcdef01234567"
     assert validate_full_commit_sha(valid, "source SHA") == valid

@@ -65,6 +65,202 @@ def _build(tmp_path: Path):
     return checkout, source, source_sha, result
 
 
+def test_builder_reuses_the_callers_preflight_inventory_for_both_e1_builds(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+):
+    import sfra_indexer
+
+    checkout, source, source_sha = _source_checkout(tmp_path)
+    inventory = (source / "персонажи" / "Ариана.md",)
+    original_index_vault = sfra_indexer.index_vault
+    observed = []
+
+    def capture_inventory(*args, **kwargs):
+        observed.append(tuple(kwargs["markdown_files"]))
+        return original_index_vault(*args, **kwargs)
+
+    monkeypatch.setattr(sfra_indexer, "index_vault", capture_inventory)
+    first = build_ephemeral_pinned_snapshot(
+        vault_git_root=checkout,
+        vault_root=source,
+        workspace_root=tmp_path / "runner-one",
+        source_commit_sha=source_sha,
+        workflow_run_id="synthetic-inventory-reuse-a",
+        markdown_files=inventory,
+    )
+    second = build_ephemeral_pinned_snapshot(
+        vault_git_root=checkout,
+        vault_root=source,
+        workspace_root=tmp_path / "runner-two",
+        source_commit_sha=source_sha,
+        workflow_run_id="synthetic-inventory-reuse-b",
+        markdown_files=inventory,
+    )
+
+    assert observed == [inventory, inventory]
+    assert first.index_result.documents_seen == second.index_result.documents_seen == 1
+    assert first.index_result.documents_indexed == second.index_result.documents_indexed == 1
+    first.snapshot.verify_current()
+    second.snapshot.verify_current()
+
+
+def test_builder_fails_closed_when_source_directory_cannot_be_enumerated(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+):
+    import sfra_web_adapter.ephemeral_snapshot as module
+
+    checkout, source, source_sha = _source_checkout(tmp_path)
+    original_scandir = module.os.scandir
+
+    def denied(path):
+        if Path(path) == source:
+            raise PermissionError("synthetic enumeration denial")
+        return original_scandir(path)
+
+    monkeypatch.setattr(module.os, "scandir", denied)
+    workspace = tmp_path / "runner-denied"
+
+    with pytest.raises(EphemeralSnapshotError, match="could not be inspected"):
+        build_ephemeral_pinned_snapshot(
+            vault_git_root=checkout,
+            vault_root=source,
+            workspace_root=workspace,
+            source_commit_sha=source_sha,
+            workflow_run_id="synthetic-enumeration-denial",
+        )
+
+    assert not workspace.exists()
+
+
+def test_builder_rejects_incomplete_caller_inventory_before_workspace_creation(
+    tmp_path: Path,
+):
+    checkout, source, source_sha = _source_checkout(tmp_path)
+    workspace = tmp_path / "runner-incomplete"
+
+    with pytest.raises(
+        EphemeralSnapshotError,
+        match="differs from the pinned source tree",
+    ):
+        build_ephemeral_pinned_snapshot(
+            vault_git_root=checkout,
+            vault_root=source,
+            workspace_root=workspace,
+            source_commit_sha=source_sha,
+            workflow_run_id="synthetic-incomplete-inventory",
+            markdown_files=(),
+        )
+
+    assert not workspace.exists()
+
+
+def test_builder_enforces_entry_limit_before_materializing_directory_listing(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+):
+    import sfra_web_adapter.ephemeral_snapshot as module
+
+    checkout, source, source_sha = _source_checkout(tmp_path)
+    consumed: list[int] = []
+
+    class FakeEntry:
+        def __init__(self, index: int) -> None:
+            self.name = f"entry-{index}"
+            self.path = str(source / self.name)
+
+    class FakeScan:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def __iter__(self):
+            for index in range(10):
+                consumed.append(index)
+                yield FakeEntry(index)
+
+    monkeypatch.setattr(module, "_MAX_SOURCE_TREE_ENTRIES", 2)
+    monkeypatch.setattr(module.os, "scandir", lambda _path: FakeScan())
+    workspace = tmp_path / "runner-entry-limit"
+
+    with pytest.raises(
+        EphemeralSnapshotError,
+        match="configured entry limit",
+    ):
+        build_ephemeral_pinned_snapshot(
+            vault_git_root=checkout,
+            vault_root=source,
+            workspace_root=workspace,
+            source_commit_sha=source_sha,
+            workflow_run_id="synthetic-entry-limit",
+        )
+
+    assert consumed == [0, 1, 2]
+    assert not workspace.exists()
+
+
+def test_builder_preflights_markdown_byte_limit_before_workspace_creation(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+):
+    import sfra_web_adapter.ephemeral_snapshot as module
+
+    checkout, source, source_sha = _source_checkout(tmp_path)
+    monkeypatch.setattr(module, "_MAX_MARKDOWN_DOCUMENT_BYTES", 1)
+    workspace = tmp_path / "runner-markdown-size"
+
+    with pytest.raises(
+        EphemeralSnapshotError,
+        match="Markdown document exceeds",
+    ):
+        build_ephemeral_pinned_snapshot(
+            vault_git_root=checkout,
+            vault_root=source,
+            workspace_root=workspace,
+            source_commit_sha=source_sha,
+            workflow_run_id="synthetic-markdown-size",
+        )
+
+    assert not workspace.exists()
+
+
+def test_builder_bounds_caller_inventory_iteration_before_workspace_creation(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+):
+    import sfra_web_adapter.ephemeral_snapshot as module
+
+    checkout, source, source_sha = _source_checkout(tmp_path)
+    consumed: list[int] = []
+
+    def oversized_inventory():
+        for index in range(10):
+            consumed.append(index)
+            yield source / f"note-{index}.md"
+
+    monkeypatch.setattr(module, "_MAX_MARKDOWN_DOCUMENTS", 2)
+    workspace = tmp_path / "runner-inventory-limit"
+
+    with pytest.raises(
+        EphemeralSnapshotError,
+        match="inventory exceeds the document limit",
+    ):
+        build_ephemeral_pinned_snapshot(
+            vault_git_root=checkout,
+            vault_root=source,
+            workspace_root=workspace,
+            source_commit_sha=source_sha,
+            workflow_run_id="synthetic-inventory-limit",
+            markdown_files=oversized_inventory(),
+        )
+
+    assert consumed == [0, 1, 2]
+    assert not workspace.exists()
+
+
 def test_builds_exact_ephemeral_e1_sidecar_and_binds_existing_e3_snapshot(tmp_path: Path):
     checkout, source, source_sha, built = _build(tmp_path)
 
@@ -1612,6 +1808,26 @@ def test_source_root_symlink_has_a_safe_code(tmp_path: Path):
         )
 
     assert captured.value.diagnostic_code == "EPHEMERAL_SOURCE_ROOT_ERROR"
+
+
+def test_source_root_symlink_parent_is_rejected_before_resolution(tmp_path: Path):
+    checkout, source, source_sha = _source_checkout(tmp_path)
+    linked_parent = tmp_path / "linked-checkout"
+    linked_parent.symlink_to(checkout, target_is_directory=True)
+    source_through_link = linked_parent / "ГП"
+    workspace = tmp_path / "runner-symlink-parent"
+
+    with pytest.raises(EphemeralSnapshotError) as captured:
+        build_ephemeral_pinned_snapshot(
+            vault_git_root=checkout,
+            vault_root=source_through_link,
+            workspace_root=workspace,
+            source_commit_sha=source_sha,
+            workflow_run_id="synthetic-source-parent-symlink",
+        )
+
+    assert captured.value.diagnostic_code == "EPHEMERAL_SOURCE_ROOT_ERROR"
+    assert not workspace.exists()
 
 
 def test_source_special_file_has_a_safe_code(tmp_path: Path):
