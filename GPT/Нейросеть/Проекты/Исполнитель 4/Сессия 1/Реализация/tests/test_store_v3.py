@@ -7649,3 +7649,549 @@ def test_v3_streaming_encoder_preflights_aggregate_key_bytes_before_sorting(monk
     assert port.commits == 0
     assert len(port.snapshots) == 1
 
+
+def test_v3_streaming_transcript_rejects_same_cardinality_mutation_between_passes(
+    mutation_pass: int,
+    mutation_kind: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from sfra_memory import store as store_module
+
+    monkeypatch.setattr(store_module, "_MAX_INLINE_INTERACTION_BYTES", 1)
+    original_iter = store_module._iter_canonical_json_bytes
+    calls = 0
+
+    interaction = sample_interaction(content="same-cardinality mutation regression")
+    original_speaker = interaction["entries"][0]["speaker_id"]
+    replacement_speaker = "x" * len(original_speaker)
+    assert replacement_speaker != original_speaker
+
+    def mutate_same_cardinality(entries: list[dict[str, object]]) -> None:
+        if mutation_kind == "mapping-value":
+            entries[0]["speaker_id"] = replacement_speaker
+            return
+        replacement_entry = dict(entries[0])
+        replacement_entry["speaker_id"] = replacement_speaker
+        entries[0] = replacement_entry
+
+    def mutate_during_selected_pass(value, *, maximum_bytes=None, **kwargs):
+        nonlocal calls
+        calls += 1
+        iterator = original_iter(
+            value,
+            maximum_bytes=maximum_bytes,
+            **kwargs,
+        )
+        if calls != mutation_pass:
+            yield from iterator
+            return
+
+        if mutation_pass == 1:
+            # Finish the measured serialization using the original value,
+            # then mutate the caller-owned input before chunk construction.
+            # Cardinality is unchanged, so only the second-pass aggregate
+            # digest comparison can reject this race.
+            yield from iterator
+            mutate_same_cardinality(value)
+            return
+
+        # The second pass has already captured the top-level list length.
+        yield next(iterator)
+        if mutation_kind == "mapping-value":
+            # The first transcript entry's mapping key snapshot has also
+            # been captured, but its values have not yet been emitted.
+            yield next(iterator)
+        mutate_same_cardinality(value)
+        yield from iterator
+
+    monkeypatch.setattr(
+        store_module,
+        "_iter_canonical_json_bytes",
+        mutate_during_selected_pass,
+    )
+
+    port = _candidate_port()
+    original_head = port.head
+    original_commits = port.commits
+
+    with pytest.raises(
+        MemoryStoreError,
+        match="interaction transcript changed while bounded chunks were being built",
+    ):
+        MemoryStore(port).append_interaction_record_v3(
+            interaction,
+            event_id=f"store-v3-same-cardinality-mutation-{mutation_pass}-{mutation_kind}",
+            actor_type="user",
+            actor_id="synthetic-test",
+            created_at=interaction["created_at"],
+        )
+
+    assert calls == 2
+    assert interaction["entries"][0]["speaker_id"] == replacement_speaker
+    assert port.head == original_head
+    assert port.commits == original_commits == 0
+    assert len(port.snapshots) == 1
+
+
+def test_v3_streaming_encoder_matches_canonical_json_for_deep_valid_values() -> None:
+    from sfra_memory import store as store_module
+
+    nested: dict[str, object] = {"leaf": "canonical"}
+    for index in range(3000):
+        nested = {"level": index, "nested": nested}
+
+    value = [{"entry_type": "message", "nested": nested}]
+
+    # canonical_json_bytes deliberately normalizes Python's recursive
+    # json.dumps depth failure. Build the reference bytes iteratively so this
+    # regression exercises a 3,000-level value without asking the recursive
+    # serializer to encode the same structure.
+    expected = bytearray(b'[{"entry_type":"message","nested":')
+    for index in range(3000):
+        expected.extend(b'{"level":')
+        expected.extend(str(index).encode("ascii"))
+        expected.extend(b',"nested":')
+    expected.extend(b'{"leaf":"canonical"}')
+    expected.extend(b"}" * 3000)
+    expected.extend(b"}]")
+
+    actual = b"".join(
+        store_module._iter_canonical_json_bytes(
+            value,
+            maximum_bytes=len(expected),
+        )
+    )
+    assert actual == bytes(expected)
+
+
+def test_v3_streaming_encoder_rejects_cyclic_builtin_containers_without_walking_to_size_cap() -> None:
+    from sfra_memory import store as store_module
+    from sfra_memory.canonical import CanonicalizationError
+
+    cyclic: dict[str, object] = {}
+    cyclic["self"] = cyclic
+
+    with pytest.raises(CanonicalizationError, match="circular JSON container reference"):
+        list(store_module._iter_canonical_json_bytes(cyclic, maximum_bytes=20 * 1024 * 1024))
+
+@pytest.mark.parametrize("failure_point", ["evolve", "validate"])
+def test_v3_store_normalizes_recursive_chunked_entry_schema_validation_before_commit(
+    failure_point: str,
+    monkeypatch,
+) -> None:
+    record, additional = _chunked_interaction()
+    port = _candidate_port()
+    store = MemoryStore(port)
+    original_head = port.head
+    original_schema_validate = store._schema_validate
+
+    class RecursiveEntryValidator:
+        def validate(self, _item):
+            if failure_point == "validate":
+                raise RecursionError("synthetic jsonschema entry recursion overflow")
+
+    class RootSchemaValidator:
+        def __init__(self, schema):
+            self.schema = schema
+
+        def evolve(self, *, schema):
+            assert schema is self.schema["properties"]["entries"]["items"]
+            if failure_point == "evolve":
+                raise RecursionError("synthetic jsonschema validator evolution overflow")
+            return RecursiveEntryValidator()
+
+    def schema_validate(head, schema_name, supplied, **kwargs):
+        validator = original_schema_validate(head, schema_name, supplied, **kwargs)
+        if schema_name == "interaction-record.schema.json":
+            return RootSchemaValidator(validator.schema)
+        return validator
+
+    monkeypatch.setattr(store, "_schema_validate", schema_validate)
+
+    with pytest.raises(
+        MemoryStoreError,
+        match="chunked interaction transcript entry exceeds the schema recursion limit",
+    ):
+        store.append_record_v3(
+            **_append_args(
+                f"store-v3-recursive-entry-schema-validation-{failure_point}",
+                record,
+                additional,
+            )
+        )
+
+    assert port.head == original_head
+    assert port.commits == 0
+    assert len(port.snapshots) == 1
+
+def test_v3_streaming_encoder_uses_bounded_builtin_dict_storage() -> None:
+    from sfra_memory import store as store_module
+
+    class HostileDict(dict):
+        keys_called = False
+        item_reads = 0
+
+        def keys(self):
+            self.keys_called = True
+            return ["fabricated"] * 10_000
+
+        def __getitem__(self, key):
+            self.item_reads += 1
+            raise AssertionError("streaming encoder must not dispatch to dict subclass overrides")
+
+    nested = HostileDict({"value": 7})
+    supplied = {"nested": nested}
+    expected = canonical_json_bytes({"nested": {"value": 7}})
+
+    actual = b"".join(
+        store_module._iter_canonical_json_bytes(
+            supplied,
+            maximum_bytes=len(expected),
+        )
+    )
+
+    assert actual == expected
+    assert nested.keys_called is False
+    assert nested.item_reads == 0
+
+def test_v3_store_normalizes_second_pass_transcript_recursion_before_commit(monkeypatch) -> None:
+    from sfra_memory import store as store_module
+
+    monkeypatch.setattr(store_module, "_MAX_INLINE_INTERACTION_BYTES", 1)
+    original_iter = store_module._iter_canonical_json_bytes
+    calls = 0
+
+    def recursive_on_second_pass(
+        value,
+        *,
+        maximum_bytes=None,
+        require_builtin_containers=False,
+    ):
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            raise RecursionError("synthetic second-pass recursion overflow")
+        yield from original_iter(
+            value,
+            maximum_bytes=maximum_bytes,
+            require_builtin_containers=require_builtin_containers,
+        )
+
+    monkeypatch.setattr(
+        store_module,
+        "_iter_canonical_json_bytes",
+        recursive_on_second_pass,
+    )
+
+    port = _candidate_port()
+    original_head = port.head
+    interaction = sample_interaction(content="bounded second-pass regression")
+
+    with pytest.raises(
+        MemoryStoreError,
+        match="interaction transcript cannot be canonically serialized within the configured bounds",
+    ):
+        MemoryStore(port).append_interaction_record_v3(
+            interaction,
+            event_id="store-v3-second-pass-recursion",
+            actor_type="user",
+            actor_id="synthetic-test",
+            created_at=interaction["created_at"],
+        )
+
+    assert calls == 2
+    assert port.head == original_head
+    assert port.commits == 0
+    assert len(port.snapshots) == 1
+
+@pytest.mark.parametrize(
+    "inline_threshold",
+    [1, 1024 * 1024],
+    ids=["chunked-path", "inline-path"],
+)
+@pytest.mark.parametrize(
+    "container_location",
+    [
+        "entries-list",
+        "entry-object",
+        "nested-attachments-list",
+        "nested-attachment-object",
+    ],
+)
+def test_v3_interaction_container_subclasses_are_rejected_consistently(
+    monkeypatch: pytest.MonkeyPatch,
+    inline_threshold: int,
+    container_location: str,
+) -> None:
+    import sfra_memory.store as store_module
+
+    monkeypatch.setattr(
+        store_module,
+        "_MAX_INLINE_INTERACTION_BYTES",
+        inline_threshold,
+    )
+
+    class HostileList(list):
+        iteration_calls = 0
+
+        def __iter__(self):
+            type(self).iteration_calls += 1
+            raise AssertionError("container validation must not dispatch to list subclass iteration")
+
+        def __getitem__(self, index):
+            raise AssertionError("container validation must not dispatch to list subclass indexing")
+
+    class HostileDict(dict):
+        iteration_calls = 0
+
+        def __iter__(self):
+            type(self).iteration_calls += 1
+            raise AssertionError("container validation must not dispatch to dict subclass iteration")
+
+        def items(self):
+            raise AssertionError("container validation must not dispatch to dict subclass items")
+
+    interaction = sample_interaction(content="bounded subclass parity")
+    entry = dict(interaction["entries"][0])
+    if container_location == "entries-list":
+        interaction["entries"] = HostileList(interaction["entries"])
+    elif container_location == "entry-object":
+        interaction["entries"] = [HostileDict(entry)]
+    elif container_location == "nested-attachments-list":
+        entry["attachments"] = HostileList([
+            {"media_type": "image/png", "reference": "attachment:synthetic"}
+        ])
+        interaction["entries"] = [entry]
+    else:
+        entry["attachments"] = [HostileDict({
+            "media_type": "image/png",
+            "reference": "attachment:synthetic",
+        })]
+        interaction["entries"] = [entry]
+
+    port = _candidate_port()
+    original_head = port.head
+    with pytest.raises(
+        MemoryStoreError,
+        match="interaction transcript cannot be canonically serialized within the configured bounds",
+    ):
+        MemoryStore(port).append_interaction_record_v3(
+            interaction,
+            event_id=f"store-v3-container-subclass-{inline_threshold}-{container_location}",
+            actor_type="user",
+            actor_id="synthetic-test",
+            created_at=interaction["created_at"],
+        )
+
+    assert HostileList.iteration_calls == 0
+    assert HostileDict.iteration_calls == 0
+    assert port.head == original_head
+    assert port.commits == 0
+    assert len(port.snapshots) == 1
+
+
+def test_v3_streaming_encoder_rejects_str_subclass_keys_before_sorting() -> None:
+    from sfra_memory import store as store_module
+
+    class HostileStringKey(str):
+        comparison_calls = 0
+
+        def __lt__(self, other):
+            type(self).comparison_calls += 1
+            raise AssertionError("canonical key ordering must not invoke subclass comparison")
+
+        def __gt__(self, other):
+            type(self).comparison_calls += 1
+            raise AssertionError("canonical key ordering must not invoke subclass comparison")
+
+    entries = [{"plain": 0, HostileStringKey("hostile"): 1}]
+
+    with pytest.raises(
+        MemoryStoreError,
+        match="interaction transcript cannot be canonically serialized within the configured bounds",
+    ):
+        store_module._candidate_v3_interaction_entries_identity(entries)
+
+    assert HostileStringKey.comparison_calls == 0
+
+
+def test_v3_streaming_encoder_rejects_excessive_container_nesting() -> None:
+    from sfra_memory.canonical import (
+        CanonicalizationError,
+        _MAX_CANONICAL_JSON_NESTING_DEPTH,
+    )
+    from sfra_memory.store import _iter_canonical_json_bytes
+
+    value: list[object] = []
+    cursor = value
+    for _ in range(_MAX_CANONICAL_JSON_NESTING_DEPTH):
+        child: list[object] = []
+        cursor.append(child)
+        cursor = child
+
+    with pytest.raises(
+        CanonicalizationError,
+        match="maximum JSON nesting depth",
+    ):
+        for _fragment in _iter_canonical_json_bytes(value):
+            pass
+
+
+@pytest.mark.parametrize(
+    "pass_number",
+    [1, 2],
+    ids=["size-and-digest-pass", "chunk-build-pass"],
+)
+@pytest.mark.parametrize(
+    "mutation_kind",
+    [
+        "mapping-delete",
+        "sequence-shrink",
+        "mapping-add",
+        "sequence-append",
+        "mapping-replace",
+    ],
+    ids=[
+        "mapping-key-deletion",
+        "sequence-shrink",
+        "mapping-key-addition",
+        "sequence-append",
+        "same-size-mapping-key-replacement-after-read",
+    ],
+)
+def test_v3_streaming_transcript_normalizes_concurrent_container_mutation_before_commit(
+    pass_number: int,
+    mutation_kind: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from sfra_memory import store as store_module
+
+    if pass_number == 2:
+        monkeypatch.setattr(store_module, "_MAX_INLINE_INTERACTION_BYTES", 1)
+
+    original_iter = store_module._iter_canonical_json_bytes
+    calls = 0
+
+    def mutate_during_selected_pass(value, *, maximum_bytes=None, require_builtin_containers=False):
+        nonlocal calls
+        calls += 1
+        iterator = original_iter(
+            value,
+            maximum_bytes=maximum_bytes,
+            require_builtin_containers=require_builtin_containers,
+        )
+        if calls != pass_number:
+            yield from iterator
+            return
+
+        # The first fragment is the entries array opener. For mappings, the
+        # second fragment arrives after the key snapshot; for lists, the
+        # opener is emitted after the initial item count has been captured.
+        yield next(iterator)
+        if mutation_kind == "mapping-replace":
+            # "attachments" is the first sorted key and is serialized before
+            # this mutation. Replacing it with a new key keeps dict.__len__
+            # unchanged, so the finalizer must compare the original key set,
+            # not only its count.
+            for fragment in iterator:
+                yield fragment
+                if fragment == b"]":
+                    value[0].pop("attachments")
+                    value[0]["zz_replacement"] = []
+                    break
+            else:
+                raise AssertionError("attachments value was not serialized")
+        elif mutation_kind.startswith("mapping-"):
+            yield next(iterator)
+            if mutation_kind == "mapping-delete":
+                value[0].pop("speaker_id")
+            else:
+                value[0]["late_field"] = "added after key snapshot"
+        elif mutation_kind == "sequence-shrink":
+            value.clear()
+        else:
+            value.append(dict(value[0]))
+        yield from iterator
+
+    monkeypatch.setattr(
+        store_module,
+        "_iter_canonical_json_bytes",
+        mutate_during_selected_pass,
+    )
+
+    port = _candidate_port()
+    original_head = port.head
+    interaction = sample_interaction(content="bounded transcript mutation regression")
+    if mutation_kind == "mapping-replace":
+        interaction["entries"][0]["attachments"] = []
+
+    expected_error = (
+        "interaction transcript changed while bounded size and digest were being measured"
+        if pass_number == 1
+        else "interaction transcript changed while bounded chunks were being built"
+    )
+    with pytest.raises(MemoryStoreError, match=expected_error):
+        MemoryStore(port).append_interaction_record_v3(
+            interaction,
+            event_id=f"store-v3-transcript-mutation-{pass_number}-{mutation_kind}",
+            actor_type="user",
+            actor_id="synthetic-test",
+            created_at=interaction["created_at"],
+        )
+
+    assert calls == pass_number
+    assert port.head == original_head
+    assert port.commits == 0
+    assert len(port.snapshots) == 1
+
+
+@pytest.mark.parametrize("pass_number", [1, 2], ids=["size-and-digest-pass", "chunk-build-pass"])
+def test_v3_streaming_transcript_keeps_recursion_error_normalized(
+    pass_number: int,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from sfra_memory import store as store_module
+
+    if pass_number == 2:
+        monkeypatch.setattr(store_module, "_MAX_INLINE_INTERACTION_BYTES", 1)
+
+    original_iter = store_module._iter_canonical_json_bytes
+    calls = 0
+
+    def fail_selected_pass(value, *, maximum_bytes=None, require_builtin_containers=False):
+        nonlocal calls
+        calls += 1
+        if calls == pass_number:
+            raise RecursionError("synthetic bounded transcript recursion overflow")
+        yield from original_iter(
+            value,
+            maximum_bytes=maximum_bytes,
+            require_builtin_containers=require_builtin_containers,
+        )
+
+    monkeypatch.setattr(
+        store_module,
+        "_iter_canonical_json_bytes",
+        fail_selected_pass,
+    )
+
+    port = _candidate_port()
+    original_head = port.head
+    interaction = sample_interaction(content="bounded transcript recursion regression")
+
+    with pytest.raises(
+        MemoryStoreError,
+        match="interaction transcript cannot be canonically serialized within the configured bounds",
+    ):
+        MemoryStore(port).append_interaction_record_v3(
+            interaction,
+            event_id=f"store-v3-transcript-recursion-{pass_number}",
+            actor_type="user",
+            actor_id="synthetic-test",
+            created_at=interaction["created_at"],
+        )
+
+    assert calls == pass_number
+    assert port.head == original_head
+    assert port.commits == 0
+    assert len(port.snapshots) == 1
