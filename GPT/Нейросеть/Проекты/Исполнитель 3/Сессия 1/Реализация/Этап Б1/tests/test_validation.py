@@ -379,3 +379,20 @@ def test_literal_task_marker_handles_multiline_nested_raw_text_opening_attribute
         raw_text + "\n- [ ] visible after outer close",
         ("- [ ]",),
     )
+
+
+def test_literal_task_marker_clears_nested_raw_text_state_after_pending_outer_close():
+    raw_text = (
+        "<div><script></script></div\n"
+        ">\n"
+        "- [ ] visible after pending outer close\n"
+        "<div>\n"
+        "- [ ] hidden in the next HTML block\n"
+        "</div>"
+    )
+
+    assert has_literal_task_marker(raw_text, ("- [ ]",))
+    assert not has_literal_task_marker(
+        raw_text.replace("- [ ] visible after pending outer close\n", ""),
+        ("- [ ]",),
+    )
