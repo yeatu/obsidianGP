@@ -826,6 +826,31 @@ def append_record_v3(
     object_bytes = canonical_json_bytes(supplied)
     if not object_bytes or len(object_bytes) > MAX_BLOB_BYTES:
         raise MemoryStoreError("record exceeds the single-object size limit")
+    try:
+        # Validate identity against the exact bytes that will be persisted.
+        # The input may contain nested caller-owned mutable containers; a
+        # concurrent change between logical_record_id() and serialization
+        # must not leave a stale logical ID attached to a different object.
+        serialized_record = _parse_object(
+            store,
+            object_bytes,
+            "candidate v3 immutable record snapshot",
+        )
+        serialized_id = logical_record_id(serialized_record, id_field)
+    except (TypeError, ValueError, RecursionError):
+        raise MemoryStoreError(
+            "candidate v3 immutable record snapshot cannot be revalidated"
+        ) from None
+    if (
+        serialized_record.get(id_field) != computed_id
+        or serialized_id != computed_id
+    ):
+        raise MemoryStoreError(
+            "record changed while its logical ID and canonical object bytes were being prepared"
+        )
+    # All later schema/semantic validation must consume the same immutable
+    # value represented by object_bytes, not the original mutable input tree.
+    supplied = serialized_record
     object_sha = content_digest(object_bytes)
     object_path = f"{MEMORY_ROOT}objects/sha256/{object_sha.split(':', 1)[1]}.json"
 
