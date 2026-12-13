@@ -30,7 +30,7 @@
 | [#1068](https://github.com/yeatu/obsidianGP/pull/1068) reviewed superseded / reopen transitions | `80e6ebab7b03f2e099bb4d3085c6b884b3e88107` | #1064 `dc35fe1a5180395d86c56d7e49d8d3157d2ec09e` | Foundation #49168829372 queued; Producer #49168829354 queued | Open, Draft |
 | [#1108](https://github.com/yeatu/obsidianGP/pull/1108) bounded transcript / capture hardening | `4501ac11b2dfcb75f50bbfa88e5566063202dce0` | #1064 `dc35fe1a5180395d86c56d7e49d8d3157d2ec09e` | Producer #49165139948 SUCCESS; Foundation #49165139910 CANCELLED | Open, Draft |
 | [#1116](https://github.com/yeatu/obsidianGP/pull/1116) normalize inbox root-resolution failures | `8b0bfdf680d9f60c040da70fc45cbd2f3b997862` | #1108 `4501ac11b2dfcb75f50bbfa88e5566063202dce0` | Foundation #49167747275 in progress; Producer #49167747234 queued | Open, Draft |
-| [#1117](https://github.com/yeatu/obsidianGP/pull/1117) bounded caller mapping allocation | `4472c485b9c91364cbc97fd2496b953b4ecab48d` | #1018 `1d1eb9c9121188be311f53c21ca5c70d4e6c02c9` | Foundation #49168832619 queued; Producer #49168832670 queued | Open, Draft |
+| [#1117](https://github.com/yeatu/obsidianGP/pull/1117) bounded caller mapping allocation | `4472c485b9c91364cbc97fd2496b953b4ecab48d` | #1018 `1d1eb9c9121188be311f53c21ca5c70d4e6c02c9` | Foundation #49168832619 queued; Producer #49168832670 SUCCESS | Open, Draft |
 
 #1116 adds a small fail-closed correction to #1108: missing inbox roots, dangling root symlinks and path-resolution symlink loops are normalized to `MemoryWriteRequestError`, with synthetic regression tests. Do not count queued checks as passing.
 
@@ -45,7 +45,7 @@ PR #1068 preserves the legacy catalogue-backed V2 Reader path only for non-trans
 ### Read-only pilot workflow
 
 - [#1115](https://github.com/yeatu/obsidianGP/pull/1115) removes per-run administrator SHA variables in favor of the standing owner authorization. It retains same-repository / `main` dispatch restrictions, explicit `confirm_read_only=true`, full source SHA validation, exact code SHA pinning, sparse checkout of `ГП/`, `contents: read`, and temporary-only derived artifacts.
-- Current HEAD `06322d7c5a2f119bdf3e3b58ec6632f56ffa74b8`; exact-head run #49168466279 is queued. Older PR-event results on previous SHAs are not transferable. No manual pilot execution is claimed; the PR remains open and the code change is not integrated into `main`.
+- Current HEAD `06322d7c5a2f119bdf3e3b58ec6632f56ffa74b8`; exact-head run #49168466279 is queued. On that `pull_request` event, `real-materials-pilot` is **SKIPPED** as designed; only a same-repository `workflow_dispatch` can enter the read-only pilot job. No manual pilot execution is claimed; the PR remains open and the code change is not integrated into `main`.
 
 ### Safety and integration gates
 
