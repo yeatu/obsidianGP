@@ -147,6 +147,35 @@ jobs:
           E2_TESTS="GPT/Нейросеть/Проекты/Исполнитель 2/Сессия 1/Реализация/source/tests/test_search_index.py"
           python -m pytest -q "$E2_TESTS" -k "partial_fallback_keeps_unique_full_name_anchor_in_32_document_index or partial_fallback_rejects_exact_name_above_rare_anchor_threshold or partial_fallback_does_not_promote_unique_title_case_word_without_full_name or unique_name_anchor_suppresses_unrelated_exact_group_candidates or partial_fallback_keeps_unique_name_when_other_exact_terms_hit_unrelated_documents"
 
+      - name: Verify source SHA belongs to canonical main history
+        if: github.event_name == 'workflow_dispatch'
+        uses: actions/github-script@v7
+        env:
+          SOURCE_SHA: ${{ inputs.source_sha }}
+        with:
+          script: |
+            const sourceSha = process.env.SOURCE_SHA;
+            const { data } = await github.request(
+              "GET /repos/{owner}/{repo}/compare/{base}...{head}",
+              {
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                base: sourceSha,
+                head: "main",
+              },
+            );
+            if (
+              !["ahead", "identical"].includes(data.status) ||
+              data.behind_by !== 0 ||
+              data.base_commit?.sha !== sourceSha
+            ) {
+              core.setFailed(
+                "source_sha must be a commit reachable from canonical main",
+              );
+              return;
+            }
+            core.info(`CANONICAL_SOURCE_SHA=VERIFIED ${sourceSha}`);
+
       - name: Check out canonical source at the exact source SHA
         uses: actions/checkout@v4
         with:
