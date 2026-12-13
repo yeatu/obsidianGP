@@ -278,16 +278,28 @@ def _iter_canonical_json_bytes(
                 raise CanonicalizationError("circular JSON container reference")
             active_containers.add(identity)
             if maximum_bytes is not None:
-                # A non-empty canonical object with N distinct string keys
-                # needs at least 6*N bytes: quoted keys, colons, one-byte
-                # minimum values, commas and outer braces. Reject before
-                # allocating/sorting the separate keys list.
+                # Before materializing the sorted key list, compute a lower
+                # bound for the complete object from builtin key lengths:
+                # braces + quoted keys + colons + one-byte values + commas.
+                # This rejects both very wide objects and a single huge key
+                # before list(dict.keys(...)) allocates another reference array.
                 member_count = dict.__len__(item)
-                minimum_object_bytes = 2 if member_count == 0 else 6 * member_count
-                if minimum_object_bytes > maximum_bytes - emitted_bytes:
+                remaining_bytes = maximum_bytes - emitted_bytes
+                minimum_object_bytes = (
+                    2 if member_count == 0 else 1 + 5 * member_count
+                )
+                if minimum_object_bytes > remaining_bytes:
                     raise MemoryStoreError(
                         "interaction transcript exceeds the configured total size limit"
                     )
+                for key in dict.keys(item):
+                    if not isinstance(key, str):
+                        raise CanonicalizationError("object has a non-string key")
+                    minimum_object_bytes += str.__len__(key)
+                    if minimum_object_bytes > remaining_bytes:
+                        raise MemoryStoreError(
+                            "interaction transcript exceeds the configured total size limit"
+                        )
             keys = list(dict.keys(item))
             if any(not isinstance(key, str) for key in keys):
                 raise CanonicalizationError("object has a non-string key")
