@@ -513,6 +513,46 @@ class PersistentBPlusTree:
         self.root = self._planned_root(key, value)
         return self.root.sha256 != before
 
+    def _replace(self, ref: NodeRef, key: int | str, value: str) -> list[NodeRef]:
+        """Path-copy one existing mapping value without changing tree cardinality."""
+        node = self._load(ref)
+        if node["leaf"]:
+            if self.kind == "membership":
+                raise CatalogueIndexError("replace is supported only by mapping indexes")
+            entries = node["entries"]
+            keys = [item[0] for item in entries]
+            at = bisect.bisect_left(keys, key)
+            if at >= len(entries) or entries[at][0] != key:
+                raise CatalogueIndexError("mapping replacement key does not exist")
+            if entries[at][1] == value:
+                return [ref]
+            updated = entries[:]
+            updated[at] = [key, value]
+            return [self._store_leaf(updated)]
+
+        children = [
+            NodeRef(item["sha256"], item["min"], item["max"], item["count"])
+            for item in node["children"]
+        ]
+        maxima = [child.maximum for child in children]
+        at = bisect.bisect_left(maxima, key)
+        if at == len(children) or key < children[at].minimum:
+            raise CatalogueIndexError("mapping replacement key does not exist")
+        replacement = self._replace(children[at], key, value)
+        updated_children = children[:at] + replacement + children[at + 1:]
+        return [self._store_internal(updated_children)]
+
+    def replace(self, key: str, value: str) -> bool:
+        """Replace an existing mapping value by path-copy; never insert a new key."""
+        if self.kind != "mapping":
+            raise CatalogueIndexError("replace is supported only by mapping indexes")
+        _validate_ref(key)
+        _validate_ref(value)
+        before = self.root.sha256
+        replacements = self._replace(self.root, key, value)
+        self.root = replacements[0]
+        return self.root.sha256 != before
+
     def get(self, key: int | str) -> str | None:
         if self.kind == "ordered":
             if type(key) is not int or key < 0:
