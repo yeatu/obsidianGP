@@ -902,3 +902,44 @@ def test_write_to_inbox_rejects_symlinked_existing_payload(
 
     assert outside.read_bytes() == payload
     assert not (inbox / "requests" / "symlinked-existing-payload.json").exists()
+
+
+def test_batch_preview_caps_custom_sequence_without_trusting_its_length(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from collections.abc import Sequence as SequenceABC
+    import sfra_memory.capture as capture_module
+
+    class UnboundedSequence(SequenceABC):
+        def __init__(self) -> None:
+            self.reads = 0
+            self.length_calls = 0
+
+        def __len__(self) -> int:
+            self.length_calls += 1
+            return 1
+
+        def __getitem__(self, index: int):
+            if index < 0:
+                raise IndexError
+            self.reads += 1
+            return (index, b"x")
+
+    def preview_stub(request, payload):
+        return {
+            "request_id": f"request-{request}",
+            "artifact_kind": "other",
+            "payload": {"byte_size": len(payload)},
+        }
+
+    monkeypatch.setattr(capture_module, "preview_computation_artifact", preview_stub)
+    artifacts = UnboundedSequence()
+
+    with pytest.raises(
+        capture_module.CaptureError,
+        match="artifact batch must contain between 1 and 100 items",
+    ):
+        capture_module.preview_computation_artifact_batch(artifacts)
+
+    assert artifacts.length_calls == 0
+    assert artifacts.reads == 101

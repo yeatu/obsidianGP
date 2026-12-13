@@ -574,20 +574,54 @@ def preview_computation_artifact_batch(
     """Validate a bounded set of computation artifacts without writing or networking."""
     if isinstance(artifacts, (str, bytes)) or not isinstance(artifacts, Sequence):
         raise CaptureError("artifacts must be a sequence")
-    if not 1 <= len(artifacts) <= 100:
-        raise CaptureError("artifact batch must contain between 1 and 100 items")
+    try:
+        # Bypass list/tuple subclass iteration hooks. For other Sequence
+        # implementations, iteration is bounded below and never trusts __len__.
+        if isinstance(artifacts, list):
+            iterator = iter(list.__iter__(artifacts))
+        elif isinstance(artifacts, tuple):
+            iterator = iter(tuple.__iter__(artifacts))
+        else:
+            iterator = iter(artifacts)
+    except Exception:
+        raise CaptureError("artifact batch could not be enumerated safely") from None
 
     reports: list[dict[str, Any]] = []
     request_ids: set[str] = set()
     total_payload_bytes = 0
     counts: dict[str, int] = {}
-    for index, item in enumerate(artifacts):
-        if (
-            not isinstance(item, (tuple, list))
-            or len(item) != 2
-        ):
-            raise CaptureError(f"artifact batch item {index} must contain a request and payload")
-        request, payload = item
+    for index in range(101):
+        try:
+            item = next(iterator)
+        except StopIteration:
+            break
+        except Exception:
+            raise CaptureError("artifact batch could not be enumerated safely") from None
+
+        if index >= 100:
+            raise CaptureError("artifact batch must contain between 1 and 100 items")
+
+        # Do not call caller-overridden __len__ or __iter__ on tuple/list
+        # subclasses supplied as batch members.
+        if isinstance(item, tuple):
+            if tuple.__len__(item) != 2:
+                raise CaptureError(
+                    f"artifact batch item {index} must contain a request and payload"
+                )
+            request = tuple.__getitem__(item, 0)
+            payload = tuple.__getitem__(item, 1)
+        elif isinstance(item, list):
+            if list.__len__(item) != 2:
+                raise CaptureError(
+                    f"artifact batch item {index} must contain a request and payload"
+                )
+            request = list.__getitem__(item, 0)
+            payload = list.__getitem__(item, 1)
+        else:
+            raise CaptureError(
+                f"artifact batch item {index} must contain a request and payload"
+            )
+
         report = preview_computation_artifact(request, payload)
         request_id = report["request_id"]
         if request_id in request_ids:
@@ -597,6 +631,9 @@ def preview_computation_artifact_batch(
         total_payload_bytes += report["payload"]["byte_size"]
         artifact_kind = report["artifact_kind"]
         counts[artifact_kind] = counts.get(artifact_kind, 0) + 1
+
+    if not reports:
+        raise CaptureError("artifact batch must contain between 1 and 100 items")
 
     reports, canonical_items = _bounded_capture_json(
         reports,
@@ -614,8 +651,6 @@ def preview_computation_artifact_batch(
         "inbox_modified": False,
         "network_accessed": False,
     }
-
-
 def _capture_stat_signature(info: os.stat_result) -> tuple[int, int, int, int, int, int]:
     return (
         info.st_dev,
