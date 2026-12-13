@@ -223,7 +223,7 @@ def test_bounded_capture_json_accounts_for_json_escaping_before_encoding(
         match="configured JSON byte limit",
     ):
         capture_module._bounded_capture_json(
-            {"value": "\\x01" * 4},
+            {"value": chr(1) * 4},
             label="synthetic report",
             maximum_bytes=capture_module.MAX_PAYLOAD_BYTES,
         )
