@@ -8467,23 +8467,20 @@ def test_v3_taxonomy_activation_rejects_review_history_that_cannot_fit_auditor_b
     before_commits = port.commits
     before_snapshots = len(port.snapshots)
     monkeypatch.setattr(v3_module, "MAX_TAXONOMY_SNAPSHOTS", 2)
-    try:
-        with pytest.raises(
-            MemoryStoreError,
-            match="candidate taxonomy history has reached the 1,000 snapshot Auditor limit",
-        ):
-            store.activate_taxonomy_v3(
-                taxonomy_id="sfra.core",
-                version=2,
-                reviewer="synthetic-reviewer",
-                reviewed_at="2026-12-13T01:31:00Z",
-                event_id="store-v3-taxonomy-activation-capacity",
-                actor_type="user",
-                actor_id="synthetic-reviewer",
-                created_at="2026-12-13T01:31:00Z",
-            )
-    finally:
-        pass
+    with pytest.raises(
+        MemoryStoreError,
+        match="candidate taxonomy history has reached the 1,000 snapshot Auditor limit",
+    ):
+        store.activate_taxonomy_v3(
+            taxonomy_id="sfra.core",
+            version=2,
+            reviewer="synthetic-reviewer",
+            reviewed_at="2026-12-13T01:31:00Z",
+            event_id="store-v3-taxonomy-activation-capacity",
+            actor_type="user",
+            actor_id="synthetic-reviewer",
+            created_at="2026-12-13T01:31:00Z",
+        )
     assert port.head == before_head
     assert port.commits == before_commits
     assert len(port.snapshots) == before_snapshots
