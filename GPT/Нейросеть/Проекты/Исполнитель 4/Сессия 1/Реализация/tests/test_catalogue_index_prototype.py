@@ -952,3 +952,45 @@ def test_bplus_point_lookup_rejects_malformed_key_before_loading_root(
     monkeypatch.setattr(tree, "_load", unexpected_load)
     with pytest.raises(CatalogueIndexError, match=message):
         tree.get(invalid_key)  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        pytest.param(
+            b'{"value":' + b"[" * 1500 + b"0" + b"]" * 1500 + b"}",
+            id="excessive-nesting",
+        ),
+        pytest.param(
+            b'{"value":' + b"9" * 5000 + b"}",
+            id="integer-string-limit",
+        ),
+    ],
+)
+def test_catalogue_index_strict_json_normalizes_parser_bounds(raw: bytes) -> None:
+    with pytest.raises(
+        CatalogueIndexError,
+        match="synthetic index is not valid unambiguous UTF-8 JSON or exceeds parser bounds",
+    ):
+        import sfra_memory.catalogue_index as catalogue_index
+
+        catalogue_index._strict_json_object(raw, "synthetic index")
+
+
+def test_catalogue_index_strict_json_normalizes_canonical_serialization_recursion(
+    monkeypatch,
+) -> None:
+    import sfra_memory.catalogue_index as catalogue_index
+
+    def fail_canonicalize(_value):
+        raise RecursionError("synthetic canonical serialization depth overflow")
+
+    monkeypatch.setattr(catalogue_index, "canonical_json_bytes", fail_canonicalize)
+    with pytest.raises(
+        CatalogueIndexError,
+        match="synthetic index exceeds canonical JSON serialization bounds",
+    ):
+        catalogue_index._strict_json_object(
+            b'{"value":1}',
+            "synthetic index",
+        )
