@@ -11452,6 +11452,62 @@ def test_v3_reader_rejects_unproven_supersession_before_consuming_confirmed_assi
     assert valid_result["results"] == []
     assert valid_result["total_matches"] == 0
 
+    # A proposal may reopen the cardinality-one slot after the owner has
+    # explicitly superseded the previous assignment.
+    reopened_at = "2026-12-13T05:05:00Z"
+    reopened = dict(superseded)
+    reopened.update({
+        "state": "proposed",
+        "origin": "model",
+        "created_at": reopened_at,
+        "value": "artifact.kind.reopened",
+        "supersedes": superseded["assignment_id"],
+        "review": None,
+    })
+    reopened["assignment_id"] = logical_record_id(reopened, "assignment_id")
+    appended_reopen = store.append_record_v3(
+        **_v3_assignment_args(
+            reopened,
+            "store-v3-reader-successor-provenance-reopen",
+            actor_type="assistant",
+            actor_id="synthetic-model",
+        )
+    )
+    reopened_result = MemoryReader(port).query_memory_records(
+        [{"facet_id": "artifact.kind", "value": "artifact.kind.reopened"}],
+        states=("proposed",),
+        families=("artifacts",),
+        limit=10,
+        commit_sha=appended_reopen.commit_sha,
+    )
+    assert reopened_result["total_matches"] == 1
+
+    # A sidecar-v1 reader can authenticate legacy review decisions, but its
+    # old counter semantics cannot authorize proposal-continuation edges.
+    legacy_reader = MemoryReader(port)
+    original_load_context = legacy_reader._load_candidate_assignment_event_context
+
+    def load_legacy_lineage_context(head, expected_assignment_count):
+        context = original_load_context(head, expected_assignment_count)
+        return {**context, "supports_reopen": False}
+
+    monkeypatch.setattr(
+        legacy_reader,
+        "_load_candidate_assignment_event_context",
+        load_legacy_lineage_context,
+    )
+    with pytest.raises(
+        MemoryReadError,
+        match="legacy facet-assignment lineage v1 cannot authorise proposal continuation edges",
+    ):
+        legacy_reader.query_memory_records(
+            [{"facet_id": "artifact.kind", "value": "artifact.kind.reopened"}],
+            states=("proposed",),
+            families=("artifacts",),
+            limit=10,
+            commit_sha=appended_reopen.commit_sha,
+        )
+
     # Tamper only with the exact EventRecord actor delivered to the Reader.
     # The assignment and lineage bytes remain intact, so the public query
     # must reject unauthenticated provenance before predecessor suppression.
