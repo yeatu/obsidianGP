@@ -207,6 +207,10 @@ def _iter_canonical_json_bytes(
         if task_kind == "dict-next":
             _kind, mapping, keys, index, depth = task
             if index >= len(keys):
+                if dict.__len__(mapping) != len(keys):
+                    raise RuntimeError(
+                        "object changed size during canonical JSON serialization"
+                    )
                 active_containers.remove(id(mapping))
                 yield emit(b"}")
                 continue
@@ -222,6 +226,13 @@ def _iter_canonical_json_bytes(
         if task_kind == "sequence-next":
             _kind, sequence, index, sequence_kind, item_count, depth = task
             if index >= item_count:
+                if (
+                    sequence_kind == "list"
+                    and list.__len__(sequence) != item_count
+                ):
+                    raise RuntimeError(
+                        "array changed size during canonical JSON serialization"
+                    )
                 active_containers.remove(id(sequence))
                 yield emit(b"]")
                 continue
@@ -377,7 +388,15 @@ def _candidate_v3_interaction_entries_identity(
             digest.update(fragment)
     except MemoryStoreError:
         raise
-    except (CanonicalizationError, RecursionError, TypeError, ValueError, UnicodeError):
+    except RecursionError:
+        raise MemoryStoreError(
+            "interaction transcript cannot be canonically serialized within the configured bounds"
+        ) from None
+    except (KeyError, IndexError, RuntimeError):
+        raise MemoryStoreError(
+            "interaction transcript changed while bounded size and digest were being measured"
+        ) from None
+    except (CanonicalizationError, TypeError, ValueError, UnicodeError):
         raise MemoryStoreError(
             "interaction transcript cannot be canonically serialized within the configured bounds"
         ) from None
@@ -411,7 +430,15 @@ def _build_candidate_v3_interaction_manifest(
             return None
         except MemoryStoreError:
             raise
-        except (RecursionError, TypeError, ValueError, UnicodeError):
+        except RecursionError:
+            raise MemoryStoreError(
+                "interaction transcript cannot be canonically serialized within the configured bounds"
+            ) from None
+        except (KeyError, IndexError, RuntimeError):
+            raise MemoryStoreError(
+                "interaction transcript changed while bounded chunks were being built"
+            ) from None
+        except (TypeError, ValueError, UnicodeError):
             raise MemoryStoreError(
                 "interaction transcript cannot be canonically serialized within the configured bounds"
             ) from None
