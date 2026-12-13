@@ -156,6 +156,10 @@ def _copy_bounded_write_mapping(
 
 
 _MAX_WRITE_JSON_DEPTH = 64
+# The iterative streaming encoder has the same input nesting contract as the
+# bounded value-copy stage. Keep one source of truth so the two checks cannot
+# drift or leave the encoder with an undefined depth guard.
+_MAX_STREAMING_JSON_DEPTH = _MAX_WRITE_JSON_DEPTH
 
 
 def _copy_bounded_json_value(value: Any, *, label: str) -> Any:
