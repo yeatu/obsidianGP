@@ -1536,7 +1536,7 @@ class MemoryStore:
         created_at: str,
     ) -> AppendResult:
         """Persist an artifact manifest and immutable payload chunks atomically."""
-        if not isinstance(payload, bytes) or not payload:
+        if type(payload) is not bytes or not payload:
             raise ValueError("artifact payload must be non-empty bytes")
         if len(payload) > _MAX_ARTIFACT_BYTES:
             raise MemoryStoreError("artifact payload exceeds the configured total size limit")
