@@ -6932,3 +6932,34 @@ def test_v3_store_normalizes_recursive_chunked_entry_schema_validation_before_co
     assert port.head == original_head
     assert port.commits == 0
     assert len(port.snapshots) == 1
+
+
+def test_v3_streaming_encoder_uses_bounded_builtin_dict_storage() -> None:
+    from sfra_memory import store as store_module
+
+    class HostileDict(dict):
+        keys_called = False
+        item_reads = 0
+
+        def keys(self):
+            self.keys_called = True
+            return ["fabricated"] * 10_000
+
+        def __getitem__(self, key):
+            self.item_reads += 1
+            raise AssertionError("streaming encoder must not dispatch to dict subclass overrides")
+
+    nested = HostileDict({"value": 7})
+    supplied = {"nested": nested}
+    expected = canonical_json_bytes({"nested": {"value": 7}})
+
+    actual = b"".join(
+        store_module._iter_canonical_json_bytes(
+            supplied,
+            maximum_bytes=len(expected),
+        )
+    )
+
+    assert actual == expected
+    assert nested.keys_called is False
+    assert nested.item_reads == 0
