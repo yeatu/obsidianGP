@@ -22,6 +22,7 @@ from sfra_memory.facet_assignment_lineage import (
     facet_assignment_sequence_key,
     validate_cardinality_one_assignment,
     validate_facet_assignment_lineage_head,
+    validate_facet_assignment_lineage_version_pair,
 )
 
 
@@ -753,3 +754,70 @@ def test_v2_successor_edge_and_review_decision_counts_read_and_upgrade_v1() -> N
     )
     assert upgraded_reader.successor_edge_count == 2
     assert upgraded_reader.reviewed_successor_count == 1
+
+@pytest.mark.parametrize(
+    ("head_format", "head_version", "root_format", "root_version", "valid"),
+    [
+        (
+            "sfra.memory.facet-assignment-lineage-head.v1",
+            1,
+            "sfra.memory.facet-assignment-lineage-index.v1",
+            1,
+            True,
+        ),
+        (
+            "sfra.memory.facet-assignment-lineage-head.v2",
+            2,
+            "sfra.memory.facet-assignment-lineage-index.v2",
+            2,
+            True,
+        ),
+        (
+            "sfra.memory.facet-assignment-lineage-head.v1",
+            1,
+            "sfra.memory.facet-assignment-lineage-index.v2",
+            2,
+            False,
+        ),
+        (
+            "sfra.memory.facet-assignment-lineage-head.v2",
+            2,
+            "sfra.memory.facet-assignment-lineage-index.v1",
+            1,
+            False,
+        ),
+        (
+            "sfra.memory.facet-assignment-lineage-head.v1",
+            True,
+            "sfra.memory.facet-assignment-lineage-index.v1",
+            1,
+            False,
+        ),
+        (
+            "sfra.memory.facet-assignment-lineage-head.v2",
+            2,
+            "sfra.memory.facet-assignment-lineage-index.v2",
+            2.0,
+            False,
+        ),
+    ],
+)
+def test_lineage_head_and_root_schema_versions_must_match(
+    head_format: str,
+    head_version: int,
+    root_format: str,
+    root_version: int,
+    valid: bool,
+) -> None:
+    head = {"format": head_format, "schema_version": head_version}
+    root = {"format": root_format, "schema_version": root_version}
+    raw_root = canonical_json_bytes(root)
+
+    if valid:
+        assert validate_facet_assignment_lineage_version_pair(head, raw_root) == root
+    else:
+        with pytest.raises(
+            FacetAssignmentLineageError,
+            match="HEAD and root schema versions do not match",
+        ):
+            validate_facet_assignment_lineage_version_pair(head, raw_root)
