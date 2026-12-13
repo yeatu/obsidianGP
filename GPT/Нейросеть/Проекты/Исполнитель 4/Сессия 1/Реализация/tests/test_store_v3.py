@@ -11191,7 +11191,7 @@ def test_v3_streaming_auditor_reads_cardinality_assignment_objects_linearly_acro
             review={
                 "reviewer": "synthetic-owner",
                 "reviewed_at": supersession_time,
-                "outcome": "superseded",
+                "outcome": "rejected",
             },
         )
         superseded_result = store.append_record_v3(
@@ -11254,8 +11254,6 @@ def test_v3_streaming_auditor_reads_cardinality_assignment_objects_linearly_acro
     # resolved a bounded number of times. Restarting the chain walk for every
     # page would exceed this linear ceiling by a wide margin.
     assert len(assignment_object_reads) <= 4 * len(results) + 8
-
-
 def test_v3_auditor_shared_api_get_budget_scales_linearly_with_assignment_chain() -> None:
     from sfra_memory.event_ledger import audit_event_ledger_stream
 
