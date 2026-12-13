@@ -1021,6 +1021,40 @@ def validate_cardinality_one_assignment(
     ):
         raise FacetAssignmentLineageError("cardinality event sequence is invalid")
 
+    # A repeated EventRecord may reference an assignment object that is no
+    # longer the current cardinality-chain leaf. The assignment-ID root keeps
+    # its first immutable reference, so recognize exact historical duplicates
+    # before comparing the candidate with the current leaf. Do not take this
+    # shortcut for the original event being audited/replayed at its own sequence.
+    current_id = assignment.get("assignment_id")
+    if before_sequence is not None and isinstance(current_id, str):
+        existing_reference = index.get_assignment_reference(current_id)
+        if existing_reference is not None:
+            if existing_reference.sequence > before_sequence:
+                raise FacetAssignmentLineageError(
+                    "assignment ID lineage points to a future cardinality event"
+                )
+            if existing_reference.sequence < before_sequence:
+                existing = load_assignment(existing_reference.assignment_sha256)
+                if not isinstance(existing, Mapping):
+                    raise FacetAssignmentLineageError(
+                        "repeated assignment ID object is invalid"
+                    )
+                try:
+                    exact_duplicate = (
+                        canonical_json_bytes(existing)
+                        == canonical_json_bytes(assignment)
+                    )
+                except (TypeError, ValueError, RecursionError) as exc:
+                    raise FacetAssignmentLineageError(
+                        "repeated assignment ID payload cannot be compared"
+                    ) from exc
+                if not exact_duplicate:
+                    raise FacetAssignmentLineageConflict(
+                        "repeated assignment ID does not preserve its immutable cardinality payload"
+                    )
+                return
+
     reference = index.get_cardinality_representative(group_key)
     if reference is None:
         return
