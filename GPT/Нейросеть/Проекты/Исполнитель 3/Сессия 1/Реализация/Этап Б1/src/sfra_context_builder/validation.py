@@ -124,7 +124,7 @@ def _html_tag_tokens(
     """Return ordered HTML tag tokens, respecting quoted attributes."""
     events: list[tuple[str, bool, bool]] = []
     cursor = 0
-    incomplete: tuple[str, bool] | None = None
+    incomplete: tuple[str, bool, int] | None = None
     while cursor < len(line):
         start = line.find("<", cursor)
         if start < 0:
@@ -164,7 +164,7 @@ def _html_tag_tokens(
                 break
             position += 1
         if position >= len(line):
-            incomplete = (name, closing)
+            incomplete = (name, closing, start)
             break
         trailing = line[name_end:position].rstrip()
         self_closing = (
