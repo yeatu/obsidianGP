@@ -9460,6 +9460,7 @@ def test_taxonomy_activation_snapshot_comparison_rejects_json_type_coercion() ->
             "schema_version": 1,
             "taxonomy_id": "sfra.core",
             "version": 2,
+            "created_at": "2026-12-13T00:00:00Z",
             "status": "review",
             "review": None,
             "extension": {"typed_value": reviewed_value},
@@ -9907,10 +9908,22 @@ def test_v3_taxonomy_proposal_replays_existing_interaction_event_before_commit(m
     monkeypatch.setattr(EventLedgerPayloadChunkIndex, "resolve", track_resolve)
     monkeypatch.setattr(EventLedgerPayloadChunkIndex, "clear_cache", track_clear_cache)
 
-    assert port.read_file(
+    lineage_head_raw = port.read_file(
         appended.commit_sha,
         FACET_ASSIGNMENT_LINEAGE_HEAD_PATH,
-    ) is None
+    )
+    assert lineage_head_raw is not None
+    lineage_head = json.loads(lineage_head_raw)
+    event_head = json.loads(
+        port.read_file(appended.commit_sha, EVENT_LEDGER_HEAD_PATH)
+    )
+    assert lineage_head["event_count"] == event_head["event_count"] == 1
+    assert lineage_head["assignment_event_count"] == 0
+    assert lineage_head["event_ledger_root_sha256"] == event_head["root_sha256"]
+    lineage_root = json.loads(
+        port.read_file(appended.commit_sha, lineage_head["lineage_root_path"])
+    )
+    assert lineage_root["assignment_event_count"] == 0
 
     def unexpected_assignment_history_scan(*_args, **_kwargs):
         pytest.fail(
@@ -10597,7 +10610,8 @@ def test_v3_taxonomy_activation_replans_after_competing_event_append() -> None:
     assert interaction.sequence == proposed.sequence + 1
     assert activated.sequence == interaction.sequence + 1
     assert activated.commit_sha == port.head
-    assert race["commit_attempts"] == 2
+    # Count all calls: stale activation, nested competing interaction, retried activation.
+    assert race["commit_attempts"] == 3
     assert port.commits == 3
     assert port.force_used is False
 
