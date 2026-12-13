@@ -741,8 +741,9 @@ def test_v2_query_knowledge_records_keeps_legacy_typed_assignment_on_latest_revi
 
     port = _registry_port(records, [assignment])
     _strip_event_ledger(port)
+    reader = MemoryReader(port)
     catalogue = json.loads(port.files[CATALOGUE_PATH])
-    selected = MemoryReader(port)._list_knowledge_records_from_snapshot(
+    selected = reader._list_knowledge_records_from_snapshot(
         COMMIT,
         catalogue,
     )
@@ -750,6 +751,25 @@ def test_v2_query_knowledge_records_keeps_legacy_typed_assignment_on_latest_revi
     by_record_id = {item["record"]["record_id"]: item for item in selected}
     assert by_record_id[original["record_id"]]["facet_assignments"] == []
     assert by_record_id[latest["record_id"]]["facet_assignments"] == [assignment]
+
+    # Exercise the public query path against the same genuinely pre-lineage
+    # V2 snapshot. Legacy assignments remain queryable, but only on the
+    # matching latest typed Registry revision.
+    facet_filter = (
+        {"facet_id": "entity.kind", "value": "person"}
+        if target_type == "entity"
+        else {"facet_id": "relation.kind", "value": "membership"}
+    )
+    result = reader.query_knowledge_records(
+        [facet_filter],
+        states=("proposed",),
+        limit=10,
+        commit_sha=COMMIT,
+    )
+    assert result["total_matches"] == 1
+    assert len(result["results"]) == 1
+    assert result["results"][0]["record"]["record_id"] == latest["record_id"]
+    assert result["results"][0]["facet_assignments"] == [assignment]
 
 def test_legacy_v2_reader_rejects_unindexed_assignment_successor_transition() -> None:
     entity = _entity_record(
