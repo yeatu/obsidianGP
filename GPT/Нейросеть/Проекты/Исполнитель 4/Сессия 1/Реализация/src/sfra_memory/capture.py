@@ -573,7 +573,11 @@ def preview_computation_artifact_batch(
         artifact_kind = report["artifact_kind"]
         counts[artifact_kind] = counts.get(artifact_kind, 0) + 1
 
-    canonical_items = canonical_json_bytes(reports)
+    reports, canonical_items = _bounded_capture_json(
+        reports,
+        label="capture preview batch",
+        maximum_bytes=MAX_REQUEST_BYTES,
+    )
     return {
         "format": "sfra.memory.capture-preview-batch.v1",
         "artifact_count": len(reports),
