@@ -1103,6 +1103,59 @@ def validate_facet_assignment_lineage_head(
 
 
 
+
+
+
+def validate_facet_assignment_lineage_version_pair(
+    head: Mapping[str, Any],
+    root_bytes: bytes,
+) -> dict[str, Any]:
+    """Require the sidecar HEAD and root descriptors to use the same schema generation."""
+    if not isinstance(head, Mapping):
+        raise FacetAssignmentLineageError("facet-assignment lineage HEAD/root version pair is invalid")
+    if not isinstance(root_bytes, bytes) or not root_bytes or len(root_bytes) > MAX_BLOB_BYTES:
+        raise FacetAssignmentLineageError("facet-assignment lineage root is empty or oversized")
+
+    root = _strict_json_object(root_bytes, "facet-assignment lineage root")
+    head_format = head.get("format")
+    head_version = head.get("schema_version")
+    root_format = root.get("format")
+    root_version = root.get("schema_version")
+
+    supported_pairs = (
+        (
+            FACET_ASSIGNMENT_LINEAGE_HEAD_FORMAT_V1,
+            1,
+            FACET_ASSIGNMENT_LINEAGE_FORMAT_V1,
+            1,
+        ),
+        (
+            FACET_ASSIGNMENT_LINEAGE_HEAD_FORMAT,
+            2,
+            FACET_ASSIGNMENT_LINEAGE_FORMAT,
+            2,
+        ),
+    )
+    if not any(
+        head_format == expected_head_format
+        and type(head_version) is int
+        and head_version == expected_head_version
+        and root_format == expected_root_format
+        and type(root_version) is int
+        and root_version == expected_root_version
+        for (
+            expected_head_format,
+            expected_head_version,
+            expected_root_format,
+            expected_root_version,
+        ) in supported_pairs
+    ):
+        raise FacetAssignmentLineageError(
+            "facet-assignment lineage HEAD and root schema versions do not match"
+        )
+    return root
+
+
 def validate_cardinality_one_assignment(
     index: FacetAssignmentLineageIndex,
     assignment: Mapping[str, Any],
