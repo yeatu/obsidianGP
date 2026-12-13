@@ -720,3 +720,23 @@ def test_regular_file_reader_rejects_parent_directory_symlink_swap(tmp_path, mon
         )
 
     assert swapped is True
+
+def test_regular_file_reader_fails_closed_without_safe_directory_descriptors(tmp_path, monkeypatch) -> None:
+    import sfra_memory.write_request as write_request_module
+
+    root = tmp_path / "checked"
+    root.mkdir()
+    target = root / "payload.bin"
+    target.write_bytes(b"synthetic")
+
+    def unexpected_open(*_args, **_kwargs):
+        pytest.fail("path-based fallback must not open an inbox file")
+
+    monkeypatch.setattr(write_request_module, "_SUPPORTS_OPEN_DIR_FD", False)
+    monkeypatch.setattr(write_request_module.os, "open", unexpected_open)
+
+    with pytest.raises(
+        MemoryWriteRequestError,
+        match="inbox input cannot be opened safely on this platform",
+    ):
+        write_request_module._read_regular_file(target, root, max_bytes=16)
