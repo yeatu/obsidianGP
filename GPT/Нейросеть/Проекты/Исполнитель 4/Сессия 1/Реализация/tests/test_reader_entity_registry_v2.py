@@ -244,7 +244,7 @@ def _registry_port(records, assignments=(), *, bad_object_digest=False):
     from _reader_event_ledger_fixture import install_reader_event_ledger
 
     event_entries = [
-        (record, "knowledge_record", "knowledge_record_added", "knowledge", record["record_id"])
+        (record, "knowledge_record", "knowledge_record_added", record["record_kind"], record["record_id"])
         for record in records
     ]
     event_entries.extend(
