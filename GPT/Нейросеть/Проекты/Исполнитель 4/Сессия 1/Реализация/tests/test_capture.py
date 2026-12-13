@@ -295,6 +295,34 @@ def test_b1_context_pack_is_bounded_before_producer_validation(
     assert validator_calls == []
 
 
+def test_node_refs_normalizes_string_subclasses_before_deduplication() -> None:
+    from sfra_memory.capture import _node_refs
+
+    class HostileHashString(str):
+        def __hash__(self):
+            raise AssertionError("caller-controlled string hashing must not run")
+
+    digest = "sha256:" + "a" * 64
+    refs = _node_refs([
+        {"node_id": HostileHashString("node-1"), "content_hash": HostileHashString(digest)},
+        {"node_id": "node-1", "content_hash": digest},
+    ])
+
+    assert refs == [{"node_id": "node-1", "content_hash": digest}]
+
+
+def test_digest_refs_preflight_oversized_values_before_regex_validation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sfra_memory.capture as capture_module
+
+    monkeypatch.setattr(capture_module, "MAX_REQUEST_BYTES", 64)
+    oversized = "sha256:" + ("a" * 128)
+
+    with pytest.raises(CaptureError, match="configured JSON byte limit"):
+        capture_module._digest_refs([oversized], "interaction_refs")
+
+
 def test_e2_retrieval_result_rejects_failed_integrity():
     report = {"runtime": "one-shot-memory", "integrity": {"ok": False}, "search": {"results": []}}
     with pytest.raises(CaptureError, match="integrity"):
