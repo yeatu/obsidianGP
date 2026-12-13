@@ -231,3 +231,6 @@ def test_manual_dispatch_requires_admin_authorization_for_exact_source_and_code_
     assert "SFRA_W1_READONLY_PILOT_AUTHORIZED_SOURCE_SHA" in readme
     assert "SFRA_W1_READONLY_PILOT_AUTHORIZED_CODE_SHA" in readme
     assert "the real-materials job is skipped; no" in readme
+    assert "They are a reusable authorization for this exact source/code pair" in readme
+    assert "delete or clear both" in readme
+    assert "verify that a subsequent manual dispatch is skipped" in readme
