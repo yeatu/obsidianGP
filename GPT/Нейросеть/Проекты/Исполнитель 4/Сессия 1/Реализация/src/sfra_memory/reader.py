@@ -45,6 +45,7 @@ from .facet_assignment_lineage import (
     FACET_ASSIGNMENT_LINEAGE_NODE_PATH_PREFIX,
     FacetAssignmentLineageError,
     FacetAssignmentLineageReference,
+    cardinality_group_key_for_assignment,
     facet_assignment_id_key,
     facet_assignment_lineage_reference_path,
     facet_assignment_predecessor_key,
@@ -1440,9 +1441,20 @@ class MemoryReader:
         # keeps Python-side replay linear instead of repeatedly scanning or
         # copying the entire history for every successor.
         prior_by_id: dict[str, Mapping[str, Any]] = {}
+        prior_digest_by_id: dict[str, str] = {}
+        # Separate the current active representative (value conflicts) from
+        # the latest distinct EventRecord (lineage continuity through terminal states).
         active_cardinality_representatives: dict[
             tuple[str, str, str],
             Mapping[str, Any],
+        ] = {}
+        latest_cardinality_assignment_by_group: dict[
+            tuple[str, str, str],
+            Mapping[str, Any],
+        ] = {}
+        latest_cardinality_index_key_by_group: dict[
+            tuple[str, str, str],
+            str,
         ] = {}
         cardinality_one_facets = {
             item.get("facet_id")
@@ -1455,7 +1467,16 @@ class MemoryReader:
         observed_reviews = 0
         for sequence, digest, assignment, reference, event in staged:
             target = assignment["target"]
+            assignment_id = assignment["assignment_id"]
+            prior_digest = prior_digest_by_id.get(assignment_id)
+            is_historical_duplicate = prior_digest is not None
+            if is_historical_duplicate and prior_digest != digest:
+                raise MemoryReadError(
+                    "candidate facet-assignment ID is bound to multiple immutable objects"
+                )
+
             cardinality_key = None
+            cardinality_index_key = None
             cardinality_context: tuple[Mapping[str, Any], ...] = ()
             facet_id = assignment.get("facet_id")
             if isinstance(facet_id, str) and facet_id in cardinality_one_facets:
@@ -1464,11 +1485,37 @@ class MemoryReader:
                     target["target_type"],
                     target["target_id"],
                 )
-                active_representative = active_cardinality_representatives.get(
-                    cardinality_key
-                )
-                if active_representative is not None:
-                    cardinality_context = (active_representative,)
+                if not is_historical_duplicate:
+                    prior_group_event = latest_cardinality_assignment_by_group.get(
+                        cardinality_key
+                    )
+                    predecessor_id_for_group = assignment.get("supersedes")
+                    if prior_group_event is None:
+                        if (
+                            assignment.get("state") != "proposed"
+                            or predecessor_id_for_group is not None
+                        ):
+                            raise MemoryReadError(
+                                "candidate first cardinality-one assignment must be an unlinked proposal"
+                            )
+                    elif predecessor_id_for_group != prior_group_event.get("assignment_id"):
+                        raise MemoryReadError(
+                            "candidate cardinality-one assignment does not continue its exact group predecessor"
+                        )
+                    active_representative = active_cardinality_representatives.get(
+                        cardinality_key
+                    )
+                    if active_representative is not None:
+                        cardinality_context = (active_representative,)
+                    try:
+                        cardinality_index_key = cardinality_group_key_for_assignment(
+                            assignment,
+                            cardinality_one=True,
+                        )
+                    except FacetAssignmentLineageError:
+                        raise MemoryReadError(
+                            "candidate cardinality-one assignment has a malformed group identity"
+                        ) from None
             try:
                 validate_facet_assignment(
                     assignment,
@@ -1536,14 +1583,37 @@ class MemoryReader:
                     active_cardinality_representatives.pop(cardinality_key, None)
             if assignment.get("state") in {"confirmed", "rejected", "disputed", "superseded"}:
                 observed_reviews += 1
-            if (
-                cardinality_key is not None
-                and assignment.get("state") in {"proposed", "confirmed", "disputed"}
-            ):
-                active_cardinality_representatives[cardinality_key] = assignment
+            if cardinality_key is not None and not is_historical_duplicate:
+                latest_cardinality_assignment_by_group[cardinality_key] = assignment
+                if cardinality_index_key is None:
+                    raise MemoryReadError(
+                        "candidate cardinality-one assignment has no canonical lineage group key"
+                    )
+                latest_cardinality_index_key_by_group[cardinality_key] = cardinality_index_key
+                if assignment.get("state") in {"proposed", "confirmed", "disputed"}:
+                    active_cardinality_representatives[cardinality_key] = assignment
 
-            prior_by_id[assignment["assignment_id"]] = assignment
+            if not is_historical_duplicate:
+                prior_by_id[assignment_id] = assignment
+                prior_digest_by_id[assignment_id] = digest
             result.append((digest, assignment))
+
+        if provenance["supports_reopen"] is True:
+            cardinality_index = provenance["cardinality_index"]
+            for group_key, latest_assignment in latest_cardinality_assignment_by_group.items():
+                expected_reference_sha = provenance["assignment_id_index"].get(
+                    facet_assignment_id_key(latest_assignment["assignment_id"])
+                )
+                observed_reference_sha = cardinality_index.get(
+                    latest_cardinality_index_key_by_group[group_key]
+                )
+                if (
+                    not isinstance(expected_reference_sha, str)
+                    or observed_reference_sha != expected_reference_sha
+                ):
+                    raise MemoryReadError(
+                        "candidate cardinality root does not match the final exact EventRecord replay state"
+                    )
 
         if (
             observed_edges != provenance["successor_edge_count"]

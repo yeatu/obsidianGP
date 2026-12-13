@@ -13219,3 +13219,81 @@ def test_v3_writer_rejects_nested_record_mutation_between_identity_and_serializa
     assert port.head == original_head
     assert port.commits == original_commits == 0
     assert len(port.snapshots) == 1
+
+def test_v3_reader_rejects_unlinked_same_value_cardinality_assignment() -> None:
+    from sfra_memory.reader import MemoryReadError, MemoryReader
+
+    port = _candidate_port()
+    taxonomy_sha = _seed_v3_assignment_environment(port)
+    taxonomy_path = "memory/v1/taxonomy/core-v1.json"
+    taxonomy = json.loads(port.read_file(port.head, taxonomy_path))
+    facet = next(
+        item for item in taxonomy["facets"]
+        if item.get("facet_id") == "artifact.kind"
+    )
+    facet["cardinality"] = "one"
+    taxonomy_bytes = canonical_json_bytes(taxonomy)
+    taxonomy_sha = content_digest(taxonomy_bytes)
+    port.snapshots[port.head][taxonomy_path] = taxonomy_bytes
+    catalogue_path = "memory/v1/catalogue/current.json"
+    catalogue = json.loads(port.read_file(port.head, catalogue_path))
+    catalogue["taxonomy"]["sha256"] = taxonomy_sha
+    port.snapshots[port.head][catalogue_path] = canonical_json_bytes(catalogue)
+
+    store = MemoryStore(port)
+    first = _v3_assignment_with_taxonomy(
+        taxonomy_sha,
+        state="proposed",
+        origin="model",
+        value="artifact.kind.one",
+        created_at="2026-12-13T04:55:00Z",
+    )
+    first_result = store.append_record_v3(
+        **_v3_assignment_args(
+            first,
+            "store-v3-reader-cardinality-unlinked-first",
+            actor_type="assistant",
+            actor_id="synthetic-model",
+        )
+    )
+
+    # Bypass only the candidate Store's semantic predecessor guard to create a
+    # schema-valid, indexed EventRecord that skips the active group's tail.
+    # Its value is deliberately identical, so cardinality conflict checks
+    # alone are not sufficient to detect the broken lineage.
+    store._validate_candidate_facet_assignment_append = (
+        lambda *_args, **_kwargs: True
+    )
+    unlinked = _v3_assignment_with_taxonomy(
+        taxonomy_sha,
+        state="proposed",
+        origin="model",
+        value="artifact.kind.one",
+        created_at="2026-12-13T04:56:00Z",
+    )
+    assert unlinked["supersedes"] is None
+    second_result = store.append_record_v3(
+        **_v3_assignment_args(
+            unlinked,
+            "store-v3-reader-cardinality-unlinked-second",
+            actor_type="assistant",
+            actor_id="synthetic-model",
+        )
+    )
+    assert second_result.sequence == first_result.sequence + 1
+
+    reader = MemoryReader(port)
+    head, current_catalogue = reader._snapshot(
+        second_result.commit_sha,
+        allow_v2=True,
+    )
+    current_taxonomy = reader._load_current_taxonomy(head, current_catalogue)
+    with pytest.raises(
+        MemoryReadError,
+        match="candidate cardinality-one assignment does not continue its exact group predecessor",
+    ):
+        reader._candidate_v2_facet_assignments(
+            head,
+            current_catalogue,
+            current_taxonomy,
+        )
