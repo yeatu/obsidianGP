@@ -559,7 +559,7 @@ def _prepare_payload(
                     path, chunk = item
                 else:
                     path = item
-                    chunk = additional_objects[path]
+                    chunk = None
                 if not isinstance(path, str):
                     raise MemoryStoreError(
                         "additional payload chunks must map canonical paths to non-empty bytes"
@@ -573,6 +573,8 @@ def _prepare_payload(
                     raise MemoryStoreError(
                         "additional payload object mapping contains a duplicate path"
                     )
+                if not is_builtin_dict:
+                    chunk = additional_objects[path]
                 if type(chunk) is not bytes or not chunk:
                     raise MemoryStoreError(
                         "additional payload chunks must map canonical paths to non-empty bytes"
@@ -812,6 +814,7 @@ def append_record_v3(
         MemorySchemaError,
         MemoryStoreError,
         _bounded_canonical_json_bytes,
+        _iter_bounded_canonical_json_bytes,
         _iter_canonical_json_bytes,
     )
 
@@ -899,7 +902,7 @@ def append_record_v3(
             key: value for key, value in supplied.items() if key != id_field
         }
         identity_digest = hashlib.sha256()
-        for fragment in _iter_canonical_json_bytes(
+        for fragment in _iter_bounded_canonical_json_bytes(
             unsigned_record,
             maximum_bytes=MAX_BLOB_BYTES,
             maximum_bytes_error="record exceeds the single-object size limit",
@@ -914,7 +917,7 @@ def append_record_v3(
 
         # Serialize in bounded fragments; retain no more than one Git Blob.
         object_buffer = bytearray()
-        for fragment in _iter_canonical_json_bytes(
+        for fragment in _iter_bounded_canonical_json_bytes(
             supplied,
             maximum_bytes=MAX_BLOB_BYTES,
             maximum_bytes_error="record exceeds the single-object size limit",
@@ -929,7 +932,7 @@ def append_record_v3(
             key: value for key, value in serialized_record.items() if key != id_field
         }
         serialized_digest = hashlib.sha256()
-        for fragment in _iter_canonical_json_bytes(
+        for fragment in _iter_bounded_canonical_json_bytes(
             serialized_unsigned,
             maximum_bytes=MAX_BLOB_BYTES,
             maximum_bytes_error="record exceeds the single-object size limit",
