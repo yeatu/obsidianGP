@@ -184,8 +184,13 @@ def parse_payload_chunk_location_value(
         raise PayloadChunkPathError("payload chunk location value is empty or oversized")
     try:
         parsed = json.loads(value, object_pairs_hook=_unique_object)
-    except (UnicodeError, json.JSONDecodeError, RecursionError):
-        raise PayloadChunkPathError("payload chunk location is not valid unambiguous JSON") from None
+    except PayloadChunkPathError:
+        # Keep duplicate-key diagnostics from the object-pairs hook intact.
+        raise
+    except (UnicodeError, json.JSONDecodeError, RecursionError, ValueError):
+        raise PayloadChunkPathError(
+            "payload chunk location is not valid unambiguous JSON or exceeds parser bounds"
+        ) from None
     if (
         not isinstance(parsed, dict)
         or set(parsed) != {"format", "path", "path_scheme", "sha256"}
