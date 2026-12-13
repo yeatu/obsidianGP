@@ -7215,4 +7215,33 @@ def test_v3_high_level_record_mapping_rejects_empty_key_after_budget_is_exhauste
     # Even an empty next key still needs five structural bytes.
     assert record.read_keys == [first_key]
 
+def test_v3_high_level_record_mapping_rejects_non_nfc_keys_before_value_lookup() -> None:
+    from collections.abc import Mapping
+    import sfra_memory.store as store_module
+
+    decomposed_key = "e\\u0301"
+
+    class NonCanonicalKeys(Mapping):
+        def __init__(self) -> None:
+            self.read_keys: list[str] = []
+
+        def __iter__(self):
+            yield decomposed_key
+
+        def __len__(self) -> int:
+            return 1
+
+        def __getitem__(self, key: str) -> str:
+            self.read_keys.append(key)
+            return "synthetic"
+
+    record = NonCanonicalKeys()
+    with pytest.raises(
+        MemoryStoreError,
+        match="non-canonical top-level key",
+    ):
+        store_module._copy_v3_high_level_record_mapping(record)
+
+    assert record.read_keys == []
+
 
