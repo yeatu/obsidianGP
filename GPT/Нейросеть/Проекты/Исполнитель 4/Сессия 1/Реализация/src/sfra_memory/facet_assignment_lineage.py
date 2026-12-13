@@ -1066,6 +1066,23 @@ def validate_cardinality_one_assignment(
                     )
                 return
 
+    # A repeated immutable assignment ID may appear in multiple EventRecords.
+    # It is an exact duplicate reference, not a new cardinality transition; it
+    # must not be forced to link to the current group leaf or roll the root back.
+    current_assignment_id = assignment.get("assignment_id")
+    if isinstance(current_assignment_id, str):
+        existing_reference = index.get_assignment_reference(current_assignment_id)
+        if existing_reference is not None:
+            existing = load_assignment(existing_reference.assignment_sha256)
+            if (
+                not isinstance(existing, Mapping)
+                or canonical_json_bytes(existing) != canonical_json_bytes(dict(assignment))
+            ):
+                raise FacetAssignmentLineageConflict(
+                    "repeated assignment ID does not preserve its exact immutable payload"
+                )
+            return
+
     if use_prior_reference:
         reference = prior_reference
     else:
