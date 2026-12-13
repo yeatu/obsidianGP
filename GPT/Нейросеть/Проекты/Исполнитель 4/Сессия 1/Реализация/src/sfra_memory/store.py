@@ -5,13 +5,20 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import datetime
 from importlib.resources import files as resource_files
+import hashlib
 import json
 import re
+from collections.abc import Iterable
 from typing import Any, Mapping, Protocol
 
 from jsonschema import Draft202012Validator, FormatChecker, SchemaError, ValidationError
 
-from .canonical import canonical_json_bytes, content_digest, logical_record_id
+from .canonical import (
+    canonical_json_bytes,
+    content_digest,
+    iter_canonical_json_bytes,
+    logical_record_id,
+)
 from .catalogue_index import (
     CatalogueIndexError,
     CatalogueIndexPair,
@@ -132,6 +139,99 @@ def _candidate_v3_chunk_lengths(total_bytes: int) -> tuple[int, ...]:
     ):
         raise MemoryStoreError("candidate v3 payload chunk partition is outside its hard bounds")
     return tuple(lengths)
+
+
+def _build_candidate_v3_payload_manifest_from_stream(
+    byte_chunks: Iterable[bytes],
+    *,
+    total_bytes: int,
+    namespace: str,
+    media_type: str,
+    expected_media_type: str | None = None,
+) -> tuple[dict[str, Any], dict[str, bytes]]:
+    """Build V3 chunk updates from bounded byte fragments without joining them."""
+    lengths = _candidate_v3_chunk_lengths(total_bytes)
+    parts: list[PayloadChunkManifestPart] = []
+    additional_objects: dict[str, bytes] = {}
+    aggregate = hashlib.sha256()
+    observed_total = 0
+    length_index = 0
+    current_length = lengths[0]
+    buffer = bytearray()
+
+    for fragment in byte_chunks:
+        if not isinstance(fragment, bytes):
+            raise MemoryStoreError("streaming payload encoder yielded a non-bytes fragment")
+        if not fragment:
+            continue
+        next_total = observed_total + len(fragment)
+        if next_total > total_bytes:
+            raise MemoryStoreError("streaming payload encoder exceeded its measured byte size")
+        observed_total = next_total
+        aggregate.update(fragment)
+        offset = 0
+        while offset < len(fragment):
+            available = current_length - len(buffer)
+            take = min(available, len(fragment) - offset)
+            buffer.extend(fragment[offset : offset + take])
+            offset += take
+            if len(buffer) != current_length:
+                continue
+
+            chunk = bytes(buffer)
+            buffer.clear()
+            chunk_digest = content_digest(chunk)
+            try:
+                chunk_path = payload_chunk_path(
+                    namespace,
+                    chunk_digest,
+                    SHA256_PREFIX_2_V1,
+                )
+            except PayloadChunkPathError as exc:
+                raise MemoryStoreError(
+                    f"candidate v3 payload chunk path is invalid: {exc}"
+                ) from None
+            if chunk_path in additional_objects:
+                raise MemoryStoreError(
+                    "candidate v3 payload contains a duplicate digest/path"
+                )
+            additional_objects[chunk_path] = chunk
+            parts.append(
+                PayloadChunkManifestPart(
+                    path=chunk_path,
+                    sha256=chunk_digest,
+                    byte_size=len(chunk),
+                    path_scheme=SHA256_PREFIX_2_V1,
+                )
+            )
+            length_index += 1
+            if length_index < len(lengths):
+                current_length = lengths[length_index]
+
+    if (
+        observed_total != total_bytes
+        or buffer
+        or length_index != len(lengths)
+    ):
+        raise MemoryStoreError(
+            "streaming payload encoder output changed after its bounded size preflight"
+        )
+
+    aggregate_digest = "sha256:" + aggregate.hexdigest()
+    try:
+        manifest = build_payload_chunk_manifest_v2(
+            namespace=namespace,
+            media_type=media_type,
+            sha256=aggregate_digest,
+            byte_size=observed_total,
+            parts=parts,
+            expected_media_type=expected_media_type,
+        )
+    except PayloadChunkManifestError as exc:
+        raise MemoryStoreError(
+            f"candidate v3 payload manifest construction failed: {exc}"
+        ) from None
+    return manifest, additional_objects
 
 
 def _build_candidate_v3_payload_manifest(
@@ -2387,23 +2487,37 @@ class MemoryStore:
         if "transcript_payload" in interaction:
             raise ValueError("high-level interaction V3 append accepts inline entries, not a prebuilt manifest")
 
+        total_bytes = 0
         try:
-            entries_bytes = canonical_json_bytes(entries)
-        except (RecursionError, ValueError):
+            for fragment in iter_canonical_json_bytes(entries):
+                total_bytes += len(fragment)
+                if total_bytes > _MAX_ARTIFACT_BYTES:
+                    raise MemoryStoreError(
+                        "interaction transcript exceeds the configured total size limit"
+                    )
+        except MemoryStoreError:
+            raise
+        except (RecursionError, TypeError, ValueError, UnicodeError):
             raise MemoryStoreError(
                 "interaction transcript cannot be canonically serialized within the configured bounds"
             ) from None
-        if len(entries_bytes) > _MAX_ARTIFACT_BYTES:
-            raise MemoryStoreError("interaction transcript exceeds the configured total size limit")
 
         additional_objects: dict[str, bytes] = {}
-        if len(entries_bytes) > _MAX_INLINE_INTERACTION_BYTES:
-            manifest, additional_objects = _build_candidate_v3_payload_manifest(
-                entries_bytes,
-                namespace="interactions",
-                media_type="application/vnd.sfra.interaction-entries+json",
-                expected_media_type="application/vnd.sfra.interaction-entries+json",
-            )
+        if total_bytes > _MAX_INLINE_INTERACTION_BYTES:
+            try:
+                manifest, additional_objects = _build_candidate_v3_payload_manifest_from_stream(
+                    iter_canonical_json_bytes(entries),
+                    total_bytes=total_bytes,
+                    namespace="interactions",
+                    media_type="application/vnd.sfra.interaction-entries+json",
+                    expected_media_type="application/vnd.sfra.interaction-entries+json",
+                )
+            except MemoryStoreError:
+                raise
+            except (RecursionError, TypeError, ValueError, UnicodeError):
+                raise MemoryStoreError(
+                    "interaction transcript cannot be canonically serialized within the configured bounds"
+                ) from None
             interaction["entries"] = []
             interaction["transcript_payload"] = manifest
 
