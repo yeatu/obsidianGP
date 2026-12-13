@@ -4348,8 +4348,8 @@ def test_v3_typed_assignment_accepts_hash_of_prior_immutable_entity_revision() -
 @pytest.mark.parametrize("target_type", ["entity", "relation"])
 @pytest.mark.parametrize(
     "hash_case",
-    ["missing", "null", "mismatched"],
-    ids=["legacy-absent-hash", "legacy-null-hash", "mismatched-hash"],
+    ["missing", "null", "mismatched", "valid"],
+    ids=["legacy-absent-hash", "legacy-null-hash", "mismatched-hash", "valid-entity-relation-revision"],
 )
 def test_v3_auditor_preserves_legacy_optional_target_hash_and_rejects_mismatch(
     target_type: str,
@@ -4376,6 +4376,8 @@ def test_v3_auditor_preserves_legacy_optional_target_hash_and_rejects_mismatch(
         assignment["target"]["content_hash"] = "sha256:" + ("f" * 64)
     elif hash_case == "null":
         assignment["target"]["content_hash"] = None
+    elif hash_case == "valid":
+        assignment["target"]["content_hash"] = correct_hash
     else:
         assignment["target"].pop("content_hash", None)
     assignment["assignment_id"] = logical_record_id(assignment, "assignment_id")
