@@ -14,6 +14,7 @@ from typing import Any
 
 from jsonschema import Draft202012Validator, FormatChecker, SchemaError, ValidationError
 
+from .audit_contract import MAX_AUDIT_ITEMS_PER_INVOCATION
 from .canonical import canonical_json_bytes, content_digest, logical_record_id
 from .payload_chunk_manifest import (
     PayloadChunkManifestError,
@@ -22,12 +23,18 @@ from .payload_chunk_manifest import (
 )
 from .event_ledger import (
     EVENT_LEDGER_HEAD_PATH,
+    MAX_TAXONOMY_SNAPSHOTS,
+    TAXONOMY_EVENT_TYPES,
+    TAXONOMY_INITIAL_PATH,
+    TAXONOMY_SCHEMA_PATH,
     EventLedgerIndexError,
     EventLedgerIndexPair,
+    _TAXONOMY_SNAPSHOT_RE,
     _node_ref,
     _validated_event_record,
     event_id_key,
     event_ledger_root_path,
+    event_payload_object_path,
     event_record_path,
 )
 from .event_ledger_payload_index import EventLedgerPayloadChunkIndex, EventLedgerPayloadIndexError
@@ -61,6 +68,7 @@ from .facet_engine import (
     validate_assignment_supersession_transition,
     validate_facet_assignment,
     validate_taxonomy,
+    validate_taxonomy_activation_preserves_review_snapshot,
 )
 from .github_gitdata import MEMORY_BRANCH, MEMORY_ROOT, MAX_BLOB_BYTES
 from .store import GitDataPort
@@ -350,6 +358,13 @@ class MemoryReader:
         # consume their predecessors during facet filtering. This cache is pinned
         # to immutable commit SHAs and kept to the same small snapshot bound.
         self._validated_assignment_successor_ids: dict[str, frozenset[str]] = {}
+        # A compact exact-commit timeline: (first sequence, snapshot digest,
+        # path, taxonomy ID, version, status). Taxonomy contents are loaded
+        # lazily as the assignment stream advances through those revisions.
+        self._taxonomy_timeline_cache: dict[
+            str,
+            tuple[tuple[int, str, str, str, int, str], ...],
+        ] = {}
 
     def _remember_snapshot(self, head: str, catalogue: Mapping[str, Any]) -> None:
         catalogue_format = catalogue.get("format")
@@ -1347,6 +1362,366 @@ class MemoryReader:
         except FacetValidationError:
             raise MemoryReadError("candidate facet-assignment successor lacks valid provenance or transition semantics") from None
         return predecessor_id is not None
+
+    def _candidate_assignment_taxonomy_timeline(
+        self,
+        head: str,
+        catalogue: Mapping[str, Any],
+        provenance: Mapping[str, Any],
+        assignment_events_by_sequence: Mapping[int, Mapping[str, Any]],
+    ) -> tuple[tuple[int, str, str, str, int, str], ...]:
+        """Replay the bounded exact EventLedger taxonomy timeline once per commit.
+
+        Assignment objects are append-only and may span several taxonomy
+        revisions. The current catalogue pointer alone is not sufficient to
+        validate historical assignments: the exact taxonomy active at each
+        assignment EventRecord sequence is authoritative. This bounded pass
+        reads the event index once, reuses already-staged assignment EventRecords,
+        and caches only compact snapshot references (never an unbounded payload
+        or EventRecord history).
+        """
+        cached = self._taxonomy_timeline_cache.get(head)
+        if cached is not None:
+            return cached
+
+        event_count = provenance.get("event_count")
+        if (
+            type(event_count) is not int
+            or event_count < 0
+            or event_count > MAX_AUDIT_ITEMS_PER_INVOCATION
+        ):
+            raise MemoryReadError(
+                "candidate taxonomy timeline exceeds the bounded EventLedger replay limit"
+            )
+        event_index = provenance.get("event_index")
+        pair = getattr(event_index, "_pair", event_index)
+        if (
+            event_index is None
+            or not isinstance(pair, EventLedgerIndexPair)
+            or pair.event_count != event_count
+        ):
+            raise MemoryReadError("candidate taxonomy timeline has no exact EventLedger index")
+
+        schema_raw = self._read_exact_file(head, TAXONOMY_SCHEMA_PATH)
+        if not isinstance(schema_raw, bytes) or not schema_raw or len(schema_raw) > MAX_BLOB_BYTES:
+            raise MemoryReadError("candidate taxonomy schema is missing or oversized")
+        try:
+            schema = self._json_object(schema_raw, "candidate taxonomy schema")
+            Draft202012Validator.check_schema(schema)
+            schema_validator = Draft202012Validator(
+                schema,
+                format_checker=FormatChecker(),
+            )
+        except (SchemaError, TypeError, ValueError):
+            raise MemoryReadError("candidate taxonomy schema is invalid") from None
+
+        initial_raw = self._read_exact_file(head, TAXONOMY_INITIAL_PATH)
+        if (
+            not isinstance(initial_raw, bytes)
+            or not initial_raw
+            or len(initial_raw) > MAX_BLOB_BYTES
+        ):
+            raise MemoryReadError("candidate initial taxonomy snapshot is missing or oversized")
+        try:
+            initial = self._json_object(initial_raw, "candidate initial taxonomy snapshot")
+            if canonical_json_bytes(initial) != initial_raw:
+                raise ValueError("initial taxonomy is not canonical")
+            schema_validator.validate(initial)
+            validate_taxonomy(initial)
+        except (SchemaError, ValidationError, FacetValidationError, TypeError, ValueError):
+            raise MemoryReadError("candidate initial taxonomy snapshot failed schema validation") from None
+        if (
+            not isinstance(initial.get("taxonomy_id"), str)
+            or not initial.get("taxonomy_id")
+            or type(initial.get("version")) is not int
+            or initial["version"] != 1
+            or initial.get("status") not in {"draft", "active"}
+            or initial.get("parent_taxonomy") is not None
+        ):
+            raise MemoryReadError("candidate initial taxonomy snapshot identity is invalid")
+
+        current_taxonomy = initial
+        current_digest = content_digest(initial_raw)
+        current_path = TAXONOMY_INITIAL_PATH
+        timeline: list[tuple[int, str, str, str, int, str]] = [
+            (
+                1,
+                current_digest,
+                current_path,
+                current_taxonomy["taxonomy_id"],
+                current_taxonomy["version"],
+                current_taxonomy["status"],
+            )
+        ]
+        previous_event_sha: str | None = None
+        seen_taxonomy_paths = {TAXONOMY_INITIAL_PATH}
+        taxonomy_snapshot_count = 1
+
+        for sequence in range(1, event_count + 1):
+            try:
+                event_sha = pair.ordered.get(sequence - 1)
+            except (CatalogueIndexError, EventLedgerIndexError, TypeError, ValueError):
+                raise MemoryReadError("candidate taxonomy timeline ordered EventLedger lookup failed") from None
+            if not isinstance(event_sha, str) or not _SHA256_RE.fullmatch(event_sha):
+                raise MemoryReadError("candidate taxonomy timeline contains an invalid event digest")
+
+            event = assignment_events_by_sequence.get(sequence)
+            if event is None:
+                event_raw = self._read_exact_file(head, event_record_path(event_sha))
+                if (
+                    not isinstance(event_raw, bytes)
+                    or not event_raw
+                    or len(event_raw) > MAX_BLOB_BYTES
+                    or content_digest(event_raw) != event_sha
+                ):
+                    raise MemoryReadError(
+                        f"candidate taxonomy timeline EventRecord {sequence} is missing or corrupt"
+                    )
+                try:
+                    event = _validated_event_record(event_raw)
+                except EventLedgerIndexError:
+                    raise MemoryReadError(
+                        f"candidate taxonomy timeline EventRecord {sequence} is malformed"
+                    ) from None
+
+            metadata = event.get("metadata")
+            if (
+                event.get("sequence") != sequence
+                or event.get("previous_event_sha256") != previous_event_sha
+                or not isinstance(metadata, Mapping)
+            ):
+                raise MemoryReadError(
+                    f"candidate taxonomy timeline EventRecord {sequence} breaks its exact sequence/hash chain"
+                )
+            try:
+                pair._verify_event_mapping_roots(
+                    event_id_key(event["event_id"]),
+                    event_sha,
+                    sequence,
+                )
+            except (EventLedgerIndexError, CatalogueIndexError, KeyError, TypeError, ValueError):
+                raise MemoryReadError(
+                    f"candidate taxonomy timeline EventRecord {sequence} disagrees with EventLedger indexes"
+                ) from None
+
+            event_type = event.get("event_type")
+            if event_type in TAXONOMY_EVENT_TYPES:
+                taxonomy_id = metadata.get("taxonomy_id")
+                version = metadata.get("version")
+                status = (
+                    "review"
+                    if event_type == "facet_taxonomy_proposed"
+                    else "active"
+                )
+                expected_metadata = {"status", "taxonomy_id", "taxonomy_path", "version"}
+                if event_type == "facet_taxonomy_activated":
+                    expected_metadata.update({"reviewer", "reviewed_at"})
+                payload_sha = event.get("payload_sha256")
+                snapshot_path = metadata.get("taxonomy_path")
+                match = (
+                    _TAXONOMY_SNAPSHOT_RE.fullmatch(snapshot_path)
+                    if isinstance(snapshot_path, str)
+                    else None
+                )
+                if (
+                    set(metadata) != expected_metadata
+                    or not isinstance(taxonomy_id, str)
+                    or not taxonomy_id
+                    or type(version) is not int
+                    or version < 1
+                    or metadata.get("status") != status
+                    or not isinstance(payload_sha, str)
+                    or not _SHA256_RE.fullmatch(payload_sha)
+                    or match is None
+                    or match.group(1) != taxonomy_id
+                    or int(match.group(2)) != version
+                    or match.group(3) != status
+                    or match.group(4) != payload_sha.split(":", 1)[1]
+                    or snapshot_path in seen_taxonomy_paths
+                ):
+                    raise MemoryReadError(
+                        f"candidate taxonomy EventRecord {sequence} metadata/path is invalid"
+                    )
+
+                snapshot_raw = self._read_exact_file(head, snapshot_path)
+                payload_raw = self._read_exact_file(
+                    head,
+                    event_payload_object_path(payload_sha),
+                )
+                if (
+                    not isinstance(snapshot_raw, bytes)
+                    or not snapshot_raw
+                    or len(snapshot_raw) > MAX_BLOB_BYTES
+                    or content_digest(snapshot_raw) != payload_sha
+                    or payload_raw != snapshot_raw
+                ):
+                    raise MemoryReadError(
+                        f"candidate taxonomy EventRecord {sequence} snapshot/payload identity is invalid"
+                    )
+                try:
+                    snapshot = self._json_object(snapshot_raw, "candidate taxonomy event snapshot")
+                    if canonical_json_bytes(snapshot) != snapshot_raw:
+                        raise ValueError("taxonomy event snapshot is not canonical")
+                    schema_validator.validate(snapshot)
+                    validate_taxonomy(snapshot)
+                except (SchemaError, ValidationError, FacetValidationError, TypeError, ValueError):
+                    raise MemoryReadError(
+                        f"candidate taxonomy EventRecord {sequence} snapshot failed schema validation"
+                    ) from None
+                if (
+                    snapshot.get("taxonomy_id") != taxonomy_id
+                    or snapshot.get("version") != version
+                    or snapshot.get("status") != status
+                    or event.get("target") != {
+                        "target_type": "facet_taxonomy",
+                        "target_id": f"{taxonomy_id}@v{version}",
+                    }
+                ):
+                    raise MemoryReadError(
+                        f"candidate taxonomy EventRecord {sequence} snapshot/target identity is inconsistent"
+                    )
+
+                actor = event.get("actor")
+                if not isinstance(actor, Mapping):
+                    raise MemoryReadError(
+                        f"candidate taxonomy EventRecord {sequence} actor identity is malformed"
+                    )
+                if event_type == "facet_taxonomy_proposed":
+                    parent = snapshot.get("parent_taxonomy")
+                    if (
+                        actor.get("actor_type") != "user"
+                        or not isinstance(actor.get("actor_id"), str)
+                        or not actor.get("actor_id")
+                        or snapshot.get("created_at") != event.get("created_at")
+                        or snapshot.get("review") is not None
+                        or not isinstance(parent, Mapping)
+                        or current_taxonomy.get("status") not in {"draft", "active"}
+                        or taxonomy_id != current_taxonomy.get("taxonomy_id")
+                        or version != current_taxonomy.get("version") + 1
+                        or parent.get("taxonomy_id") != current_taxonomy.get("taxonomy_id")
+                        or parent.get("version") != current_taxonomy.get("version")
+                        or parent.get("sha256") != current_digest
+                    ):
+                        raise MemoryReadError(
+                            "candidate taxonomy proposal does not extend the exact preceding snapshot"
+                        )
+                else:
+                    prior_parent = current_taxonomy.get("parent_taxonomy")
+                    new_parent = snapshot.get("parent_taxonomy")
+                    reviewer = metadata.get("reviewer")
+                    reviewed_at = metadata.get("reviewed_at")
+                    review = snapshot.get("review")
+                    if (
+                        actor.get("actor_type") != "user"
+                        or not isinstance(reviewer, str)
+                        or not reviewer
+                        or actor.get("actor_id") != reviewer
+                        or not isinstance(reviewed_at, str)
+                        or reviewed_at != event.get("created_at")
+                        or current_taxonomy.get("status") != "review"
+                        or taxonomy_id != current_taxonomy.get("taxonomy_id")
+                        or version != current_taxonomy.get("version")
+                        or not isinstance(prior_parent, Mapping)
+                        or not isinstance(new_parent, Mapping)
+                        or dict(prior_parent) != dict(new_parent)
+                        or not isinstance(review, Mapping)
+                        or review.get("reviewer") != reviewer
+                        or review.get("reviewed_at") != reviewed_at
+                        or review.get("outcome") != "approved"
+                    ):
+                        raise MemoryReadError(
+                            "candidate taxonomy activation does not review the exact preceding proposal"
+                        )
+                    try:
+                        validate_taxonomy_activation_preserves_review_snapshot(
+                            current_taxonomy,
+                            snapshot,
+                        )
+                    except FacetValidationError:
+                        raise MemoryReadError(
+                            "candidate taxonomy activation changed the exact reviewed snapshot"
+                        ) from None
+
+                current_taxonomy = snapshot
+                current_digest = payload_sha
+                current_path = snapshot_path
+                seen_taxonomy_paths.add(snapshot_path)
+                taxonomy_snapshot_count += 1
+                if taxonomy_snapshot_count > MAX_TAXONOMY_SNAPSHOTS:
+                    raise MemoryReadError(
+                        "candidate taxonomy timeline exceeds the bounded snapshot limit"
+                    )
+                timeline.append(
+                    (
+                        sequence + 1,
+                        current_digest,
+                        current_path,
+                        current_taxonomy["taxonomy_id"],
+                        current_taxonomy["version"],
+                        current_taxonomy["status"],
+                    )
+                )
+
+            previous_event_sha = event_sha
+            if sequence % MAX_PAGE_ENTRIES == 0:
+                for tree in (
+                    pair.ordered,
+                    pair.event_ids,
+                    pair.event_digests,
+                ):
+                    tree.nodes.clear()
+                    tree.refs.clear()
+
+        current_ref = catalogue.get("taxonomy")
+        if (
+            not isinstance(current_ref, Mapping)
+            or current_ref.get("taxonomy_id") != current_taxonomy.get("taxonomy_id")
+            or current_ref.get("version") != current_taxonomy.get("version")
+            or current_ref.get("path") != current_path
+            or current_ref.get("sha256") != current_digest
+            or current_ref.get("status") != current_taxonomy.get("status")
+        ):
+            raise MemoryReadError(
+                "candidate EventLedger taxonomy timeline does not match the exact catalogue pointer"
+            )
+
+        result = tuple(timeline)
+        self._taxonomy_timeline_cache[head] = result
+        while len(self._taxonomy_timeline_cache) > 8:
+            self._taxonomy_timeline_cache.pop(next(iter(self._taxonomy_timeline_cache)))
+        return result
+
+    def _load_candidate_taxonomy_timeline_snapshot(
+        self,
+        head: str,
+        entry: tuple[int, str, str, str, int, str],
+        schema_validator: Draft202012Validator,
+    ) -> dict[str, Any]:
+        """Load the digest-pinned taxonomy snapshot named by one timeline entry."""
+        _start_sequence, digest, path, taxonomy_id, version, status = entry
+        raw = self._read_exact_file(head, path)
+        if (
+            not isinstance(raw, bytes)
+            or not raw
+            or len(raw) > MAX_BLOB_BYTES
+            or content_digest(raw) != digest
+        ):
+            raise MemoryReadError("candidate event-time taxonomy snapshot is missing or corrupt")
+        try:
+            taxonomy = self._json_object(raw, "candidate event-time taxonomy")
+            if canonical_json_bytes(taxonomy) != raw:
+                raise ValueError("event-time taxonomy is not canonical")
+            schema_validator.validate(taxonomy)
+            validate_taxonomy(taxonomy)
+        except (SchemaError, ValidationError, FacetValidationError, TypeError, ValueError):
+            raise MemoryReadError("candidate event-time taxonomy failed schema validation") from None
+        if (
+            taxonomy.get("taxonomy_id") != taxonomy_id
+            or taxonomy.get("version") != version
+            or taxonomy.get("status") != status
+        ):
+            raise MemoryReadError("candidate event-time taxonomy identity disagrees with its timeline entry")
+        return taxonomy
 
     def _candidate_v2_facet_assignments(
         self,
