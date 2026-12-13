@@ -313,56 +313,69 @@ class PersistentBPlusTree:
                 minimum, maximum = (0, 0) if self.kind == "ordered" else ("", "")
                 if ref.count != 0:
                     raise CatalogueIndexError("empty index leaf has a nonzero parent count")
-            actual = NodeRef(ref.sha256, minimum, maximum, len(entries))
+            actual_count = len(entries)
         else:
             children_json = value["children"]
             if not isinstance(children_json, list) or not 2 <= len(children_json) <= self.fanout:
                 raise CatalogueIndexError("index internal node fanout is invalid")
-            children: list[NodeRef] = []
             total = 0
+            minimum: int | str | None = None
+            previous_maximum: int | str | None = None
+            maximum: int | str | None = None
             for item in children_json:
                 if not isinstance(item, dict) or set(item) != {"count", "max", "min", "sha256"}:
                     raise CatalogueIndexError("index child descriptor is malformed")
-                child = NodeRef(item["sha256"], item["min"], item["max"], item["count"])
+                child_sha = item["sha256"]
+                child_minimum = item["min"]
+                child_maximum = item["max"]
+                child_count = item["count"]
                 if (
-                    not isinstance(child.sha256, str)
-                    or not SHA256_REF_RE.fullmatch(child.sha256)
-                    or type(child.count) is not int
-                    or child.count < 1
+                    not isinstance(child_sha, str)
+                    or not SHA256_REF_RE.fullmatch(child_sha)
+                    or type(child_count) is not int
+                    or child_count < 1
                 ):
                     raise CatalogueIndexError("index child identity/count is invalid")
                 if self.kind == "ordered":
                     if (
-                        type(child.minimum) is not int
-                        or type(child.maximum) is not int
-                        or child.minimum < 0
-                        or child.maximum < child.minimum
-                        or child.count != child.maximum - child.minimum + 1
+                        type(child_minimum) is not int
+                        or type(child_maximum) is not int
+                        or child_minimum < 0
+                        or child_maximum < child_minimum
+                        or child_count != child_maximum - child_minimum + 1
                     ):
                         raise CatalogueIndexError(
                             "ordered child count/range descriptor is invalid or non-contiguous"
                         )
                 else:
                     if (
-                        not isinstance(child.minimum, str)
-                        or not isinstance(child.maximum, str)
-                        or not SHA256_REF_RE.fullmatch(child.minimum)
-                        or not SHA256_REF_RE.fullmatch(child.maximum)
-                        or child.minimum > child.maximum
+                        not isinstance(child_minimum, str)
+                        or not isinstance(child_maximum, str)
+                        or not SHA256_REF_RE.fullmatch(child_minimum)
+                        or not SHA256_REF_RE.fullmatch(child_maximum)
+                        or child_minimum > child_maximum
                     ):
                         raise CatalogueIndexError(f"{self.kind} child range descriptor is invalid")
-                if children:
-                    previous_child = children[-1]
+                if previous_maximum is not None:
                     if self.kind == "ordered":
-                        if previous_child.maximum + 1 != child.minimum:
+                        if previous_maximum + 1 != child_minimum:
                             raise CatalogueIndexError("ordered child ranges are not contiguous")
-                    elif previous_child.maximum >= child.minimum:
+                    elif previous_maximum >= child_minimum:
                         raise CatalogueIndexError("membership child ranges overlap")
-                children.append(child)
-                total += child.count
-            actual = NodeRef(ref.sha256, children[0].minimum, children[-1].maximum, total)
+                if minimum is None:
+                    minimum = child_minimum
+                previous_maximum = child_maximum
+                maximum = child_maximum
+                total += child_count
+            if minimum is None or maximum is None:
+                raise CatalogueIndexError("index internal node has no child range")
+            actual_count = total
 
-        if actual != ref:
+        if (
+            actual_count != ref.count
+            or minimum != ref.minimum
+            or maximum != ref.maximum
+        ):
             raise CatalogueIndexError("index node descriptor count/range mismatch")
         self.refs[ref.sha256] = ref
         return value
@@ -501,25 +514,54 @@ class PersistentBPlusTree:
         return self.root.sha256 != before
 
     def get(self, key: int | str) -> str | None:
+        if self.kind == "ordered":
+            if type(key) is not int or key < 0:
+                raise CatalogueIndexError(
+                    "ordered index keys must be non-negative integer sequences"
+                )
+        else:
+            _validate_ref(key)
+
         ref = self.root
         while True:
             node = self._load(ref)
             if node["leaf"]:
                 entries = node["entries"]
-                keys = entries if self.kind == "membership" else [item[0] for item in entries]
-                at = bisect.bisect_left(keys, key)
-                if at < len(keys) and keys[at] == key:
-                    return entries[at] if self.kind == "membership" else entries[at][1]
+                if self.kind == "membership":
+                    at = bisect.bisect_left(entries, key)
+                    if at < len(entries) and entries[at] == key:
+                        return entries[at]
+                else:
+                    # Leaf entries are canonical two-item JSON lists. Search
+                    # directly with a one-item list prefix instead of
+                    # allocating a second list containing every leaf key.
+                    at = bisect.bisect_left(entries, [key])
+                    if at < len(entries) and entries[at][0] == key:
+                        return entries[at][1]
                 return None
-            children = [
-                NodeRef(item["sha256"], item["min"], item["max"], item["count"])
-                for item in node["children"]
-            ]
-            maxima = [child.maximum for child in children]
-            at = bisect.bisect_left(maxima, key)
-            if at == len(children) or key < children[at].minimum:
+
+            # Child descriptors are already sorted by their maximum key.
+            # Binary-search them in place and materialize only the selected
+            # NodeRef. Building a NodeRef for every sibling and a second
+            # maxima array made each random lookup allocate O(fanout) objects.
+            children = node["children"]
+            low = 0
+            high = len(children)
+            while low < high:
+                middle = (low + high) // 2
+                if children[middle]["max"] < key:
+                    low = middle + 1
+                else:
+                    high = middle
+            if low == len(children) or key < children[low]["min"]:
                 return None
-            ref = children[at]
+            child = children[low]
+            ref = NodeRef(
+                child["sha256"],
+                child["min"],
+                child["max"],
+                child["count"],
+            )
 
     def iter_items(
         self,

@@ -18,7 +18,12 @@ from .github_gitdata import GitDataError, GitHubGitDataPort
 from .store import MemoryStore, MemoryStoreError
 from .auditor import MemoryAuditError, MemoryAuditor
 from .audit_contract import MAX_AUDIT_ITEMS_PER_INVOCATION
-from .event_ledger import EventLedgerStreamAuditError, audit_event_ledger_stream
+from .event_ledger import (
+    DEFAULT_EVENT_LEDGER_AUDIT_API_GETS,
+    MAX_EVENT_LEDGER_AUDIT_API_GETS,
+    EventLedgerStreamAuditError,
+    audit_event_ledger_stream,
+)
 from .historical_index_audit import (
     DEFAULT_HISTORICAL_INDEX_AUDIT_API_GETS,
     HistoricalIndexAuditError,
@@ -92,6 +97,16 @@ def _parser() -> argparse.ArgumentParser:
         "--max-phase-items-per-invocation",
         type=int,
         help="maximum new items in the selected terminal inventory phase; requires finite --max-work-pages",
+    )
+    event_audit.add_argument(
+        "--max-api-gets",
+        type=int,
+        default=DEFAULT_EVENT_LEDGER_AUDIT_API_GETS,
+        help=(
+            "maximum GitHub commit/tree/blob GET attempts in this invocation "
+            f"(default: {DEFAULT_EVENT_LEDGER_AUDIT_API_GETS}, "
+            f"maximum: {MAX_EVENT_LEDGER_AUDIT_API_GETS})"
+        ),
     )
 
     historical_audit = commands.add_parser(
@@ -1471,6 +1486,7 @@ def main(argv: list[str] | None = None) -> int:
                 max_work_pages=args.max_work_pages,
                 max_items_per_invocation=args.max_items_per_invocation,
                 max_phase_items_per_invocation=args.max_phase_items_per_invocation,
+                max_api_gets=args.max_api_gets,
             )
         except (EventLedgerStreamAuditError, GitDataError, OSError, ValueError) as exc:
             detail = str(exc) if isinstance(

@@ -295,6 +295,27 @@ def _sample_interaction(content, *, sequence=1):
     }
 
 
+@pytest.mark.parametrize(
+    "invalid_commit_sha",
+    ["", False, 0, [], {}, "not-a-git-sha"],
+    ids=["empty-string", "false", "zero", "empty-list", "empty-mapping", "malformed-string"],
+)
+def test_explicit_invalid_commit_sha_is_rejected_before_branch_or_snapshot_lookup(
+    invalid_commit_sha: object,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    port = AuditPort()
+
+    def unexpected_lookup(*_args, **_kwargs):
+        raise AssertionError("invalid explicit commit must not trigger a fallback lookup")
+
+    monkeypatch.setattr(port, "branch_head", unexpected_lookup)
+    monkeypatch.setattr(port, "list_paths", unexpected_lookup)
+
+    with pytest.raises(MemoryAuditError, match="commit SHA is invalid"):
+        MemoryAuditor(port).audit(commit_sha=invalid_commit_sha)  # type: ignore[arg-type]
+
+
 def test_auditor_accepts_exact_empty_bootstrap_snapshot():
     port = AuditPort()
     report = MemoryAuditor(port).audit()
