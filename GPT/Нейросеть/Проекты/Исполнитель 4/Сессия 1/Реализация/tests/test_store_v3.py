@@ -3563,6 +3563,7 @@ def test_v3_reader_attaches_relation_facet_assignment_and_rejects_missing_relati
     assignment["target"].update({
         "target_type": "relation",
         "target_id": relation["body"]["relation"]["relation_id"],
+        "content_hash": appended_relation.object_sha256,
     })
     assignment["assignment_id"] = logical_record_id(assignment, "assignment_id")
     appended_assignment = store.append_record_v3(
@@ -4143,6 +4144,7 @@ def test_v3_assignment_idempotent_replay_revalidates_current_entity_registry() -
     assignment["target"].update({
         "target_type": "entity",
         "target_id": entity["body"]["entity"]["entity_id"],
+        "content_hash": target_result.object_sha256,
     })
     assignment["assignment_id"] = logical_record_id(assignment, "assignment_id")
     assignment_args = _v3_assignment_args(
@@ -5111,6 +5113,7 @@ def test_v3_store_normalizes_chunked_entry_canonicalization_recursion_before_com
 
 
 @pytest.mark.parametrize("state", ["superseded", "proposed"])
+@pytest.mark.parametrize("state", ["superseded", "proposed"])
 def test_v3_store_rejects_unsupported_assignment_predecessor_edges_before_commit(
     state: str,
 ) -> None:
@@ -5163,6 +5166,15 @@ def test_v3_store_rejects_unsupported_assignment_predecessor_edges_before_commit
     assert after_lineage.get_reviewed_successor_reference(proposal["assignment_id"]) is None
 
 
+@pytest.mark.parametrize(
+    "stale_field",
+    [
+        "event_count",
+        "assignment_event_count",
+        "event_ledger_root_sha256",
+        "lineage_root_content",
+    ],
+)
 @pytest.mark.parametrize(
     "stale_field",
     [
@@ -7010,7 +7022,10 @@ def test_v3_competing_cardinality_one_assignment_reloads_lineage_before_retry() 
     assert event_head["sequence"] == 1
     assert lineage_head["event_count"] == 1
     assert lineage_head["assignment_event_count"] == 1
-    assert lineage_head["cardinality_group_count"] == 1
+    lineage_root = json.loads(
+        final_snapshot[lineage_head["lineage_root_path"]]
+    )
+    assert lineage_root["cardinality_group_count"] == 1
     assert lineage_head["event_ledger_root_sha256"] == event_head["root_sha256"]
 
     losing_object_sha = content_digest(canonical_json_bytes(losing_assignment))
