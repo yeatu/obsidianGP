@@ -1259,6 +1259,24 @@ def test_bounded_json_copy_counts_nested_keys_and_values_in_one_utf8_budget(
         store_module._copy_bounded_json_value(value, label="record")
 
 
+def test_bounded_json_copy_bounds_integer_subclass_before_materialization(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sfra_memory.store as store_module
+
+    class CallerInteger(int):
+        pass
+
+    monkeypatch.setattr(store_module, "_MAX_WRITE_JSON_NUMBER_BYTES", 3)
+    value = {"sequence": [CallerInteger(10**20)]}
+
+    with pytest.raises(
+        ValueError,
+        match="exceeds the configured JSON integer byte limit",
+    ):
+        store_module._copy_bounded_json_value(value, label="record")
+
+
 def test_bounded_json_copy_rejects_circular_containers() -> None:
     import sfra_memory.store as store_module
 
