@@ -435,3 +435,22 @@ def test_literal_task_marker_tracks_multiline_nested_raw_text_opening_in_outer_o
         raw_text + "\n- [ ] visible after outer close",
         ("- [ ]",),
     )
+
+
+
+def test_literal_task_marker_handles_multiline_unclosed_nested_raw_text_attributes_inside_html_block():
+    raw_text = (
+        "<div>\n"
+        '<script data-example="quoted outer close follows </div>\n'
+        '">\n'
+        'const value = "still inside script";\n'
+        "</script>\n"
+        "- [ ] remains inside the outer HTML block\n"
+        "</div>"
+    )
+
+    assert not has_literal_task_marker(raw_text, ("- [ ]",))
+    assert has_literal_task_marker(
+        raw_text + "\n- [ ] visible after outer close",
+        ("- [ ]",),
+    )
