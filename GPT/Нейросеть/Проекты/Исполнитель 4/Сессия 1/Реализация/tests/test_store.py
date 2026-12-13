@@ -1625,7 +1625,7 @@ def test_record_writers_reject_overlong_additional_object_path_before_value_look
         "additional_objects": additional,
     }
 
-    with pytest.raises(ValueError, match="key exceeds the configured byte limit"):
+    with pytest.raises(ValueError, match="key exceeds the configured JSON byte limit"):
         if writer_version == "v1":
             store.append_record(**arguments)
         else:
