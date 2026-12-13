@@ -10076,6 +10076,7 @@ def test_v3_taxonomy_proposal_replays_cardinality_one_assignment_lineage(monkeyp
         taxonomy_sha,
         value="artifact.kind.two",
         created_at="2026-12-13T02:01:00Z",
+        supersedes=first["assignment_id"],
     )
     second_result = store.append_record_v3(
         **_v3_assignment_args(second, "store-v3-cardinality-preflight-second")
