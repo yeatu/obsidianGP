@@ -723,6 +723,40 @@ _MAX_V3_HIGH_LEVEL_INPUT_MAPPING_ITEMS = 50_000
 _MAX_V3_HIGH_LEVEL_RECORD_FIELDS = 256
 
 
+def _bounded_utf8_key_bytes(value: str, maximum_bytes: int) -> int:
+    """Count UTF-8 bytes without allocating an encoded copy or invoking str overrides."""
+    if not isinstance(value, str):
+        raise MemoryStoreError("record mapping has a non-string or duplicate top-level key")
+    if type(maximum_bytes) is not int or maximum_bytes < 0:
+        raise MemoryStoreError("record exceeds the single-object size limit")
+    total_bytes = 0
+    try:
+        for character in str.__iter__(value):
+            codepoint = ord(character)
+            if 0xD800 <= codepoint <= 0xDFFF:
+                raise MemoryStoreError(
+                    "record mapping contains a non-canonical top-level key"
+                )
+            if codepoint <= 0x7F:
+                character_bytes = 1
+            elif codepoint <= 0x7FF:
+                character_bytes = 2
+            elif codepoint <= 0xFFFF:
+                character_bytes = 3
+            else:
+                character_bytes = 4
+            if character_bytes > maximum_bytes - total_bytes:
+                raise MemoryStoreError("record exceeds the single-object size limit")
+            total_bytes += character_bytes
+    except MemoryStoreError:
+        raise
+    except Exception:
+        raise MemoryStoreError(
+            "record mapping contains a non-canonical top-level key"
+        ) from None
+    return total_bytes
+
+
 def _copy_v3_high_level_record_mapping(
     record: Mapping[str, Any],
     *,
@@ -737,6 +771,7 @@ def _copy_v3_high_level_record_mapping(
         else maximum_items
     )
     copied: dict[str, Any] = {}
+    minimum_object_bytes = 1
     try:
         if isinstance(record, dict):
             iterator = iter(dict.items(record))
@@ -758,11 +793,25 @@ def _copy_v3_high_level_record_mapping(
                 raise MemoryStoreError(
                     "record mapping has a non-string or duplicate top-level key"
                 )
-            canonical_key = str.__str__(key)
+            key_byte_limit = MAX_BLOB_BYTES - minimum_object_bytes - 5
+            key_bytes = _bounded_utf8_key_bytes(key, key_byte_limit)
+            try:
+                canonical_key = str.encode(key, "utf-8", "strict").decode("utf-8")
+            except UnicodeError:
+                raise MemoryStoreError(
+                    "record mapping contains a non-canonical top-level key"
+                ) from None
+            if not unicodedata.is_normalized("NFC", canonical_key):
+                raise MemoryStoreError(
+                    "record mapping contains a non-canonical top-level key"
+                )
             if canonical_key in copied:
                 raise MemoryStoreError(
                     "record mapping has a non-string or duplicate top-level key"
                 )
+            minimum_object_bytes += 5 + key_bytes
+            if minimum_object_bytes > MAX_BLOB_BYTES:
+                raise MemoryStoreError("record exceeds the single-object size limit")
             if not is_builtin_dict:
                 item_value = record[key]
             copied[canonical_key] = item_value
