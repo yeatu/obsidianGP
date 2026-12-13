@@ -408,3 +408,38 @@ def test_candidate_stream_audit_rejects_entity_forward_supersedes_reference():
 
     with pytest.raises(EventLedgerStreamAuditError, match="Entity Registry revision/endpoint audit failed"):
         audit_event_ledger_stream(port, port.head, page_size=1)
+
+
+def test_stream_audit_binds_typed_assignments_to_exact_immutable_revision_digests():
+    entity = entity_record("stream-exact-digest", "Synthetic exact-digest entity")
+    digest = "sha256:" + "a" * 64
+    audit = EntityRegistryStreamAudit()
+    audit.add_knowledge_record(entity, object_sha256=digest)
+
+    assert audit.contains_entity(entity["body"]["entity"]["entity_id"])
+    assert audit.contains_target_revision(
+        "entity",
+        entity["body"]["entity"]["entity_id"],
+        digest,
+    )
+    assert not audit.contains_target_revision(
+        "entity",
+        entity["body"]["entity"]["entity_id"],
+        "sha256:" + "b" * 64,
+    )
+    assert not audit.contains_target_revision(
+        "relation",
+        entity["body"]["entity"]["entity_id"],
+        digest,
+    )
+
+
+def test_stream_audit_rejects_malformed_typed_revision_digest():
+    entity = entity_record("stream-bad-exact-digest", "Synthetic bad digest")
+    audit = EntityRegistryStreamAudit()
+
+    with pytest.raises(
+        EntityRegistryStreamAuditError,
+        match="object digest is malformed",
+    ):
+        audit.add_knowledge_record(entity, object_sha256="not-a-sha256")
