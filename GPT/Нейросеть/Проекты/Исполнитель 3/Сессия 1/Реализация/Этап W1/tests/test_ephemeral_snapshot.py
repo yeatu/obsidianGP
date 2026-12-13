@@ -105,6 +105,57 @@ def test_builder_reuses_the_callers_preflight_inventory_for_both_e1_builds(
     second.snapshot.verify_current()
 
 
+def test_builder_fails_closed_when_source_directory_cannot_be_enumerated(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+):
+    import sfra_web_adapter.ephemeral_snapshot as module
+
+    checkout, source, source_sha = _source_checkout(tmp_path)
+    original_scandir = module.os.scandir
+
+    def denied(path):
+        if Path(path) == source:
+            raise PermissionError("synthetic enumeration denial")
+        return original_scandir(path)
+
+    monkeypatch.setattr(module.os, "scandir", denied)
+    workspace = tmp_path / "runner-denied"
+
+    with pytest.raises(EphemeralSnapshotError, match="could not be inspected"):
+        build_ephemeral_pinned_snapshot(
+            vault_git_root=checkout,
+            vault_root=source,
+            workspace_root=workspace,
+            source_commit_sha=source_sha,
+            workflow_run_id="synthetic-enumeration-denial",
+        )
+
+    assert not workspace.exists()
+
+
+def test_builder_rejects_incomplete_caller_inventory_before_workspace_creation(
+    tmp_path: Path,
+):
+    checkout, source, source_sha = _source_checkout(tmp_path)
+    workspace = tmp_path / "runner-incomplete"
+
+    with pytest.raises(
+        EphemeralSnapshotError,
+        match="differs from the pinned source tree",
+    ):
+        build_ephemeral_pinned_snapshot(
+            vault_git_root=checkout,
+            vault_root=source,
+            workspace_root=workspace,
+            source_commit_sha=source_sha,
+            workflow_run_id="synthetic-incomplete-inventory",
+            markdown_files=(),
+        )
+
+    assert not workspace.exists()
+
+
 def test_builds_exact_ephemeral_e1_sidecar_and_binds_existing_e3_snapshot(tmp_path: Path):
     checkout, source, source_sha, built = _build(tmp_path)
 
