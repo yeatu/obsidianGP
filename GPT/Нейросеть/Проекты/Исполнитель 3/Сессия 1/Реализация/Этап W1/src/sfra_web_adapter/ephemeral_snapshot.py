@@ -108,24 +108,24 @@ def _validate_source_tree(vault_root: Path) -> tuple[Path, ...]:
     pending = [vault_root]
     while pending:
         directory = pending.pop()
+        children = []
         try:
             with os.scandir(directory) as scan:
-                children = sorted(
-                    scan,
-                    key=lambda entry: (entry.name.casefold(), entry.name),
-                )
+                for entry in scan:
+                    entry_count += 1
+                    if entry_count > _MAX_SOURCE_TREE_ENTRIES:
+                        raise EphemeralSnapshotError(
+                            "The pinned source tree exceeds the configured entry limit",
+                            diagnostic_code="EPHEMERAL_SOURCE_TREE_IO_ERROR",
+                        )
+                    children.append(entry)
         except OSError as exc:
             raise EphemeralSnapshotError(
                 "The pinned source tree could not be inspected",
                 diagnostic_code="EPHEMERAL_SOURCE_TREE_IO_ERROR",
             ) from exc
+        children.sort(key=lambda entry: (entry.name.casefold(), entry.name))
         for entry in children:
-            entry_count += 1
-            if entry_count > _MAX_SOURCE_TREE_ENTRIES:
-                raise EphemeralSnapshotError(
-                    "The pinned source tree exceeds the configured entry limit",
-                    diagnostic_code="EPHEMERAL_SOURCE_TREE_IO_ERROR",
-                )
             path = Path(entry.path)
             try:
                 if entry.is_symlink():
