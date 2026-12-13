@@ -3259,6 +3259,8 @@ def audit_event_ledger_stream(
                             "facet-assignment event references a facet absent from its event-time taxonomy"
                         )
                     cardinality_one = facet.get("cardinality") == "one"
+                    group_key = None
+                    prior_reference = None
                     try:
                         group_key = cardinality_group_key_for_assignment(
                             payload_record,
@@ -3266,24 +3268,9 @@ def audit_event_ledger_stream(
                         )
                         if group_key is not None:
                             prior_reference = cardinality_current_references.get(group_key)
-                            validate_cardinality_one_assignment(
-                                lineage,
-                                payload_record,
-                                cardinality_one=True,
-                                load_assignment=lambda digest: read_assignment_object(digest),
-                                prior_reference=prior_reference,
-                                use_prior_reference=True,
-                                event_sequence=sequence,
-                            )
-                            if prior_reference is None:
-                                cardinality_first_references[group_key] = assignment_reference
-                                facet_assignment_cardinality_groups_verified += 1
-                                cardinality_current_references[group_key] = assignment_reference
-                            elif first_id_reference.sequence == sequence:
-                                cardinality_current_references[group_key] = assignment_reference
                     except FacetAssignmentLineageError as exc:
                         raise EventLedgerStreamAuditError(
-                            f"facet-assignment event {sequence} cardinality lineage failed: {exc}"
+                            f"facet-assignment event {sequence} cardinality identity failed: {exc}"
                         ) from exc
 
                     assignment_target = payload_record.get("target")
@@ -3326,6 +3313,7 @@ def audit_event_ledger_stream(
 
                     assignment_state = payload_record.get("state")
                     predecessor_id = payload_record.get("supersedes")
+                    taxonomy_continuity_validated = False
                     if predecessor_id is not None:
                         predecessor_reference = lineage.get_assignment_reference(predecessor_id)
                         if (
@@ -3339,7 +3327,6 @@ def audit_event_ledger_stream(
                             predecessor_reference.assignment_sha256,
                             expected_assignment_id=predecessor_id,
                         )
-                        taxonomy_continuity_validated = False
                         if predecessor.get("taxonomy") != payload_record.get("taxonomy"):
                             def load_taxonomy_snapshot(
                                 taxonomy_id: str,
@@ -3397,7 +3384,31 @@ def audit_event_ledger_stream(
                             raise EventLedgerStreamAuditError(
                                 "facet assignment is not the exact unique successor indexed for its predecessor"
                             )
-                        # Preserve the public review metric: it counts
+
+                    try:
+                        if group_key is not None:
+                            validate_cardinality_one_assignment(
+                                lineage,
+                                payload_record,
+                                cardinality_one=True,
+                                load_assignment=lambda digest: read_assignment_object(digest),
+                                prior_reference=prior_reference,
+                                use_prior_reference=True,
+                                event_sequence=sequence,
+                                taxonomy_continuity_validated=taxonomy_continuity_validated,
+                            )
+                            if prior_reference is None:
+                                cardinality_first_references[group_key] = assignment_reference
+                                facet_assignment_cardinality_groups_verified += 1
+                                cardinality_current_references[group_key] = assignment_reference
+                            elif first_id_reference.sequence == sequence:
+                                cardinality_current_references[group_key] = assignment_reference
+                    except FacetAssignmentLineageError as exc:
+                        raise EventLedgerStreamAuditError(
+                            f"facet-assignment event {sequence} cardinality lineage failed: {exc}"
+                        ) from exc
+
+                    # Preserve the public review metric: it counts
                         # owner decisions, including supersession markers.
                         # Proposal continuations are tracked separately for
                         # exact successor-root reconciliation.
