@@ -2346,6 +2346,47 @@ def test_v3_store_appends_assignment_proposal_review_and_refreshes_lineage_ancho
         "computation_artifacts": 0,
     }
 
+    # A legitimate taxonomy proposal must replay both the original proposal
+    # and its rejected review successor without rejecting valid lineage.
+    taxonomy_proposal = json.loads(
+        port.read_file(reviewed.commit_sha, "memory/v1/taxonomy/core-v1.json")
+    )
+    taxonomy_proposal.update({
+        "version": 2,
+        "status": "review",
+        "created_at": "2026-12-09T10:16:00Z",
+        "parent_taxonomy": {
+            "taxonomy_id": "sfra.core",
+            "version": 1,
+            "sha256": taxonomy_sha,
+        },
+        "description": "Synthetic taxonomy proposal over a valid reviewed assignment history.",
+        "review": None,
+    })
+    taxonomy_result = store.propose_taxonomy_v3(
+        taxonomy_proposal,
+        event_id="store-v3-taxonomy-after-assignment-review",
+        actor_type="user",
+        actor_id="synthetic-reviewer",
+        created_at="2026-12-09T10:16:00Z",
+    )
+    assert taxonomy_result.sequence == 4
+    assert taxonomy_result.idempotent_replay is False
+
+    audited_after_taxonomy = audit_event_ledger_stream(
+        port,
+        taxonomy_result.commit_sha,
+        page_size=1,
+        scan_orphan_event_records=True,
+        scan_orphan_facet_assignment_references=True,
+        scan_catalogue_objects=True,
+    )
+    assert audited_after_taxonomy.complete is True
+    assert audited_after_taxonomy.event_count == 4
+    assert audited_after_taxonomy.facet_assignment_events_verified == 2
+    assert audited_after_taxonomy.facet_assignment_reviews_verified == 1
+    assert audited_after_taxonomy.facet_assignment_cardinality_groups_verified == 1
+    assert audited_after_taxonomy.orphan_facet_assignment_reference_count == 0
 
 def test_v3_store_bootstraps_empty_lineage_sidecar_once_for_legacy_ordinary_history() -> None:
     port = _candidate_port()
@@ -11678,3 +11719,314 @@ def test_v3_reader_rejects_event_head_tail_digest_mismatch_before_assignment_rea
         match="EventLedger HEAD tail digest disagrees with its ordered index",
     ):
         MemoryReader(port).list_facet_assignments(commit_sha=appended.commit_sha)
+
+
+
+def test_v3_public_auditor_rejects_relation_before_later_endpoint_entity(
+    monkeypatch,
+) -> None:
+    from sfra_memory.event_ledger import (
+        EventLedgerStreamAuditError,
+        audit_event_ledger_stream,
+    )
+
+    port = _candidate_port()
+    _install_candidate_knowledge_schema(port)
+    store = MemoryStore(port)
+
+    entity_a = _candidate_entity_record(
+        "sfra",
+        "person",
+        "fixture/person/auditor-relation-order-a",
+        "Synthetic relation-order endpoint A",
+    )
+    entity_b = _candidate_entity_record(
+        "sfra",
+        "person",
+        "fixture/person/auditor-relation-order-b",
+        "Synthetic relation-order endpoint B",
+    )
+
+    def append_knowledge(record, event_id, target_type):
+        return store.append_record_v3(
+            record,
+            record_kind="knowledge_record",
+            event_id=event_id,
+            actor_type="system",
+            actor_id="synthetic-v3-test",
+            created_at=record["created_at"],
+            target_type=target_type,
+        )
+
+    first = append_knowledge(
+        entity_a,
+        "auditor-relation-order-entity-a",
+        "entity",
+    )
+    relation = _candidate_relation_record(
+        "supports",
+        entity_a["body"]["entity"]["entity_id"],
+        entity_b["body"]["entity"]["entity_id"],
+        {"scope": "synthetic-relation-order-regression"},
+    )
+
+    # Simulate a tampered historical append path that omitted the Store's
+    # endpoint-membership guard. The public Auditor must independently reject
+    # the relation even though its target Entity appears later in the final
+    # snapshot, after the relation event.
+    monkeypatch.setattr(
+        store,
+        "_validate_candidate_entity_registry_append",
+        lambda *_args, **_kwargs: None,
+    )
+    relation_result = append_knowledge(
+        relation,
+        "auditor-relation-order-before-entity-b",
+        "relation",
+    )
+    later_entity = append_knowledge(
+        entity_b,
+        "auditor-relation-order-entity-b",
+        "entity",
+    )
+
+    assert (first.sequence, relation_result.sequence, later_entity.sequence) == (1, 2, 3)
+    with pytest.raises(
+        EventLedgerStreamAuditError,
+        match="relation endpoint entities must appear earlier in the EventLedger",
+    ):
+        audit_event_ledger_stream(
+            port,
+            later_entity.commit_sha,
+            page_size=1,
+        )
+
+
+
+def test_v3_taxonomy_replay_rejects_missing_reviewed_successor_lineage(monkeypatch) -> None:
+    from sfra_memory.event_ledger_v3_store import (
+        _preflight_taxonomy_snapshot_event_references,
+    )
+
+    port = _candidate_port()
+    taxonomy_sha = _seed_v3_assignment_environment(port)
+    store = MemoryStore(port)
+    proposal = _v3_assignment_with_taxonomy(
+        taxonomy_sha,
+        created_at="2026-12-13T00:02:00Z",
+    )
+    store.append_record_v3(
+        **_v3_assignment_args(proposal, "taxonomy-lineage-review-proposal")
+    )
+
+    review_time = "2026-12-13T00:03:00Z"
+    review = dict(proposal)
+    review.update({
+        "state": "rejected",
+        "origin": "reviewer",
+        "created_at": review_time,
+        "supersedes": proposal["assignment_id"],
+        "review": {
+            "reviewer": "owner",
+            "reviewed_at": review_time,
+            "outcome": "rejected",
+        },
+    })
+    review["assignment_id"] = logical_record_id(review, "assignment_id")
+    reviewed = store.append_record_v3(
+        **_v3_assignment_args(
+            review,
+            "taxonomy-lineage-review-decision",
+            actor_type="user",
+            actor_id="owner",
+        )
+    )
+
+    catalogue_bytes = port.read_file(
+        reviewed.commit_sha,
+        "memory/v1/catalogue/current.json",
+    )
+    assert catalogue_bytes is not None
+    writer = _load_v3_writer(
+        store,
+        reviewed.commit_sha,
+        json.loads(catalogue_bytes),
+    )
+    assert _preflight_taxonomy_snapshot_event_references(
+        store,
+        reviewed.commit_sha,
+        writer,
+    )[3] == taxonomy_sha
+
+    original = FacetAssignmentLineageIndex.get_reviewed_successor_reference
+
+    def missing_successor(self, predecessor_assignment_id):
+        assert original(self, predecessor_assignment_id) is not None
+        return None
+
+    monkeypatch.setattr(
+        FacetAssignmentLineageIndex,
+        "get_reviewed_successor_reference",
+        missing_successor,
+    )
+    with pytest.raises(
+        MemoryStoreError,
+        match="candidate facet-assignment lineage replay failed: reviewed assignment is not the exact unique successor indexed for its predecessor",
+    ):
+        _preflight_taxonomy_snapshot_event_references(
+            store,
+            reviewed.commit_sha,
+            writer,
+        )
+
+
+
+def test_taxonomy_replay_requires_cardinality_one_representative(monkeypatch) -> None:
+    from sfra_memory.event_ledger_v3_store import (
+        _preflight_taxonomy_snapshot_event_references,
+    )
+
+    port = _candidate_port()
+    taxonomy_sha = _seed_v3_assignment_environment(port)
+    snapshot = port.snapshots[port.head]
+    taxonomy_path = "memory/v1/taxonomy/core-v1.json"
+    taxonomy = json.loads(snapshot[taxonomy_path])
+    facet = next(
+        item for item in taxonomy["facets"]
+        if item.get("facet_id") == "artifact.kind"
+    )
+    facet["cardinality"] = "one"
+    taxonomy_bytes = canonical_json_bytes(taxonomy)
+    taxonomy_sha = content_digest(taxonomy_bytes)
+    snapshot[taxonomy_path] = taxonomy_bytes
+    catalogue_path = "memory/v1/catalogue/current.json"
+    catalogue = json.loads(snapshot[catalogue_path])
+    catalogue["taxonomy"]["sha256"] = taxonomy_sha
+    snapshot[catalogue_path] = canonical_json_bytes(catalogue)
+
+    store = MemoryStore(port)
+    assignment = _v3_assignment_with_taxonomy(
+        taxonomy_sha,
+        created_at="2026-12-13T00:02:00Z",
+    )
+    appended = store.append_record_v3(
+        **_v3_assignment_args(assignment, "taxonomy-lineage-cardinality-proposal")
+    )
+    catalogue_bytes = port.read_file(
+        appended.commit_sha,
+        "memory/v1/catalogue/current.json",
+    )
+    assert catalogue_bytes is not None
+    writer = _load_v3_writer(
+        store,
+        appended.commit_sha,
+        json.loads(catalogue_bytes),
+    )
+    assert _preflight_taxonomy_snapshot_event_references(
+        store,
+        appended.commit_sha,
+        writer,
+    )[3] == taxonomy_sha
+
+    # A complete exact sidecar must first replay successfully.
+    assert _preflight_taxonomy_snapshot_event_references(
+        store,
+        appended.commit_sha,
+        writer,
+    )[3] == taxonomy_sha
+
+    monkeypatch.setattr(
+        FacetAssignmentLineageIndex,
+        "get_cardinality_representative",
+        lambda self, group_key: None,
+    )
+    with pytest.raises(
+        MemoryStoreError,
+        match="candidate facet-assignment lineage replay failed: cardinality-one assignment has no prior indexed representative",
+    ):
+        _preflight_taxonomy_snapshot_event_references(
+            store,
+            appended.commit_sha,
+            writer,
+        )
+
+
+
+def test_taxonomy_replay_rejects_missing_reviewed_successor_lineage(monkeypatch) -> None:
+    from sfra_memory.event_ledger_v3_store import (
+        _preflight_taxonomy_snapshot_event_references,
+    )
+
+    port = _candidate_port()
+    taxonomy_sha = _seed_v3_assignment_environment(port)
+    store = MemoryStore(port)
+    proposal = _v3_assignment_with_taxonomy(
+        taxonomy_sha,
+        created_at="2026-12-13T00:02:00Z",
+    )
+    proposed = store.append_record_v3(
+        **_v3_assignment_args(proposal, "taxonomy-lineage-review-proposal")
+    )
+
+    review_time = "2026-12-13T00:03:00Z"
+    review = dict(proposal)
+    review.update({
+        "state": "rejected",
+        "origin": "reviewer",
+        "created_at": review_time,
+        "supersedes": proposal["assignment_id"],
+        "review": {
+            "reviewer": "owner",
+            "reviewed_at": review_time,
+            "outcome": "rejected",
+        },
+    })
+    review["assignment_id"] = logical_record_id(review, "assignment_id")
+    reviewed = store.append_record_v3(
+        **_v3_assignment_args(
+            review,
+            "taxonomy-lineage-review-decision",
+            actor_type="user",
+            actor_id="owner",
+        )
+    )
+
+    catalogue_bytes = port.read_file(
+        reviewed.commit_sha,
+        "memory/v1/catalogue/current.json",
+    )
+    assert catalogue_bytes is not None
+    writer = _load_v3_writer(
+        store,
+        reviewed.commit_sha,
+        json.loads(catalogue_bytes),
+    )
+    replayed = _preflight_taxonomy_snapshot_event_references(
+        store,
+        reviewed.commit_sha,
+        writer,
+    )
+    assert replayed[3] == taxonomy_sha
+
+    original = FacetAssignmentLineageIndex.get_reviewed_successor_reference
+
+    def missing_successor(self, predecessor_assignment_id):
+        # Preserve the exact pinned sidecar object while modelling one damaged
+        # reviewed-successor lookup, the relation the public Auditor requires.
+        original(self, predecessor_assignment_id)
+        return None
+
+    monkeypatch.setattr(
+        FacetAssignmentLineageIndex,
+        "get_reviewed_successor_reference",
+        missing_successor,
+    )
+    with pytest.raises(
+        MemoryStoreError,
+        match="candidate facet-assignment lineage replay failed: reviewed assignment is not the exact unique successor indexed for its predecessor",
+    ):
+        _preflight_taxonomy_snapshot_event_references(
+            store,
+            reviewed.commit_sha,
+            writer,
+        )
