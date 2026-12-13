@@ -261,6 +261,20 @@ def _registry_port(records, assignments=(), *, bad_object_digest=False):
     return port
 
 
+def _strip_event_ledger(port: ExactCommitRegistryPort) -> None:
+    """Turn a v2 fixture into a genuine pre-lineage catalogue snapshot."""
+    for path in tuple(port.files):
+        if (
+            path.startswith("memory/v1/ledger/v2/")
+            or path.startswith("memory/v1/ledger/facet-assignment-lineage/v1/")
+            or path == "memory/v1/schemas/facet-taxonomy.schema.json"
+        ):
+            del port.files[path]
+    catalogue = json.loads(port.files[CATALOGUE_PATH])
+    catalogue["event_head"] = None
+    port.files[CATALOGUE_PATH] = canonical_json_bytes(catalogue)
+
+
 def test_v2_entity_registry_lists_revisions_resolves_aliases_and_reads_relations_at_exact_commit():
     ada_v1 = _entity_record(
         "fixture/person/ada",
@@ -726,6 +740,7 @@ def test_v2_query_knowledge_records_keeps_legacy_typed_assignment_on_latest_revi
         )
 
     port = _registry_port(records, [assignment])
+    _strip_event_ledger(port)
     catalogue = json.loads(port.files[CATALOGUE_PATH])
     selected = MemoryReader(port)._list_knowledge_records_from_snapshot(
         COMMIT,
@@ -749,6 +764,7 @@ def test_legacy_v2_reader_rejects_unindexed_assignment_successor_transition() ->
     successor["assignment_id"] = logical_record_id(successor, "assignment_id")
 
     port = _registry_port([entity], [predecessor, successor])
+    _strip_event_ledger(port)
     with pytest.raises(
         MemoryReadError,
         match="legacy candidate-v2 assignment transitions require exact EventLedger and lineage anchors",
