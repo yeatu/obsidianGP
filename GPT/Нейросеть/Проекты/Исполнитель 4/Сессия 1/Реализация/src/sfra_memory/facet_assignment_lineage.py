@@ -1291,6 +1291,48 @@ def validate_cardinality_one_assignment(
     current_state = assignment.get("state")
     predecessor_id = assignment.get("supersedes")
 
+    # Taxonomy revisions are independent assignment domains. A first proposal
+    # under a strictly newer revision starts a fresh cardinality leaf without
+    # an implicit cross-version predecessor edge. Existing assignment objects
+    # and their EventRecord references remain immutable and auditable; callers
+    # must validate the new taxonomy against the exact event-time snapshot.
+    prior_taxonomy = prior.get("taxonomy")
+    current_taxonomy = assignment.get("taxonomy")
+    if prior_taxonomy != current_taxonomy:
+        prior_taxonomy_id = (
+            prior_taxonomy.get("taxonomy_id")
+            if isinstance(prior_taxonomy, Mapping)
+            else None
+        )
+        current_taxonomy_id = (
+            current_taxonomy.get("taxonomy_id")
+            if isinstance(current_taxonomy, Mapping)
+            else None
+        )
+        prior_taxonomy_version = (
+            prior_taxonomy.get("version")
+            if isinstance(prior_taxonomy, Mapping)
+            else None
+        )
+        current_taxonomy_version = (
+            current_taxonomy.get("version")
+            if isinstance(current_taxonomy, Mapping)
+            else None
+        )
+        if (
+            prior_taxonomy_id == current_taxonomy_id
+            and isinstance(prior_taxonomy_id, str)
+            and type(prior_taxonomy_version) is int
+            and type(current_taxonomy_version) is int
+            and current_taxonomy_version > prior_taxonomy_version
+            and current_state == "proposed"
+            and predecessor_id is None
+        ):
+            return
+        raise FacetAssignmentLineageConflict(
+            "taxonomy-version changes require a new unlinked proposal in a newer revision"
+        )
+
     # The sidecar permits the same immutable assignment object to be referenced
     # by more than one distinct EventRecord. Such an exact duplicate is not a
     # successor transition and must not invent a self-predecessor edge.
