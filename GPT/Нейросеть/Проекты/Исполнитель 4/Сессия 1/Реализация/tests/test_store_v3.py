@@ -9170,13 +9170,16 @@ def test_v3_taxonomy_payload_preflight_rejects_event_type_and_target_mismatch(
 
     # First prove the persisted, untampered envelope and payload pass the same
     # exact-commit helper used by taxonomy proposal replay.
-    validated = _validate_non_taxonomy_event_payload_reference(
+    validated, manifest_references = _validate_non_taxonomy_event_payload_reference(
         store,
         appended.commit_sha,
         event,
         timeline_taxonomy=taxonomy,
         timeline_taxonomy_digest=content_digest(taxonomy_bytes),
+        payload_index=None,
+        max_manifest_part_references=100_000,
     )
+    assert manifest_references == 0
     assert validated["format"] == "sfra.interaction-record.v1"
     assert validated["interaction_id"] == event["target"]["target_id"]
 
@@ -9195,6 +9198,199 @@ def test_v3_taxonomy_payload_preflight_rejects_event_type_and_target_mismatch(
             event,
             timeline_taxonomy=taxonomy,
             timeline_taxonomy_digest=content_digest(taxonomy_bytes),
+            payload_index=None,
+            max_manifest_part_references=100_000,
+        )
+
+
+@pytest.mark.parametrize(
+    ("payload_damage", "expected_error"),
+    [
+        (
+            "missing-chunk",
+            "candidate exact-commit payload chunk is missing, corrupt or inconsistent with its location",
+        ),
+        (
+            "missing-descriptor",
+            "candidate payload location map/descriptor is invalid",
+        ),
+    ],
+)
+def test_v3_taxonomy_proposal_replays_chunked_payload_map_and_blobs_before_commit(
+    payload_damage: str,
+    expected_error: str,
+) -> None:
+    port = _candidate_port()
+    initial_taxonomy_sha = _seed_v3_assignment_environment(port)
+    store = MemoryStore(port)
+    interaction = sample_interaction(content="x" * 300_000)
+
+    appended = store.append_interaction_record_v3(
+        interaction,
+        event_id=f"store-v3-taxonomy-chunk-replay-{payload_damage}",
+        actor_type="user",
+        actor_id="synthetic-reviewer",
+        created_at=interaction["created_at"],
+    )
+    event_raw = port.read_file(
+        appended.commit_sha,
+        event_record_path(appended.event_sha256),
+    )
+    assert event_raw is not None
+    event = json.loads(event_raw)
+    payload_raw = port.read_file(
+        appended.commit_sha,
+        event_payload_object_path(event["payload_sha256"]),
+    )
+    assert payload_raw is not None
+    payload_record = json.loads(payload_raw)
+    manifest = payload_record["transcript_payload"]
+    assert manifest["parts"]
+    part = manifest["parts"][0]
+
+    catalogue_raw = port.read_file(
+        appended.commit_sha,
+        "memory/v1/catalogue/current.json",
+    )
+    assert catalogue_raw is not None
+    writer = _load_v3_writer(
+        store,
+        appended.commit_sha,
+        json.loads(catalogue_raw),
+    )
+    descriptor_sha = writer.location_descriptor_sha256(
+        "interactions",
+        part["sha256"],
+    )
+    assert descriptor_sha is not None
+    descriptor_path = payload_chunk_location_object_path(descriptor_sha)
+
+    if payload_damage == "missing-chunk":
+        damaged_head = port.commit_files(
+            {},
+            expected_head=appended.commit_sha,
+            message="synthetic descendant missing an indexed interaction chunk",
+            remove_paths=(part["path"],),
+        )
+        assert port.read_file(damaged_head, part["path"]) is None
+    else:
+        damaged_head = port.commit_files(
+            {descriptor_path: b'{"corrupt":true}'},
+            expected_head=appended.commit_sha,
+            message="synthetic descendant with a corrupt interaction location descriptor",
+        )
+        assert port.read_file(damaged_head, descriptor_path) == b'{"corrupt":true}'
+
+    assert damaged_head != appended.commit_sha
+    before_commits = port.commits
+    before_snapshots = len(port.snapshots)
+    initial_raw = port.read_file(
+        damaged_head,
+        "memory/v1/taxonomy/core-v1.json",
+    )
+    assert initial_raw is not None
+    proposal_time = "2026-12-13T05:10:00Z"
+    proposal = json.loads(initial_raw)
+    proposal.update({
+        "version": 2,
+        "status": "review",
+        "created_at": proposal_time,
+        "parent_taxonomy": {
+            "taxonomy_id": "sfra.core",
+            "version": 1,
+            "sha256": initial_taxonomy_sha,
+        },
+        "description": "Synthetic proposal after chunked payload corruption.",
+        "review": None,
+    })
+
+    with pytest.raises(MemoryStoreError, match=expected_error):
+        store.propose_taxonomy_v3(
+            proposal,
+            event_id=f"store-v3-taxonomy-chunk-replay-proposal-{payload_damage}",
+            actor_type="user",
+            actor_id="synthetic-reviewer",
+            created_at=proposal_time,
+        )
+
+    assert port.head == damaged_head
+    assert port.commits == before_commits
+    assert len(port.snapshots) == before_snapshots
+
+
+def test_v3_taxonomy_payload_preflight_applies_one_manifest_part_budget_across_history(
+    monkeypatch,
+) -> None:
+    from sfra_memory.event_ledger_v3_store import (
+        _validate_non_taxonomy_event_payload_reference,
+    )
+
+    port = _candidate_port()
+    _seed_v3_assignment_environment(port)
+    store = MemoryStore(port)
+    interaction = sample_interaction(content="x" * 300_000)
+    appended = store.append_interaction_record_v3(
+        interaction,
+        event_id="store-v3-taxonomy-manifest-part-budget",
+        actor_type="user",
+        actor_id="synthetic-reviewer",
+        created_at=interaction["created_at"],
+    )
+    event_raw = port.read_file(
+        appended.commit_sha,
+        event_record_path(appended.event_sha256),
+    )
+    assert event_raw is not None
+    event = json.loads(event_raw)
+    payload_raw = port.read_file(
+        appended.commit_sha,
+        event_payload_object_path(event["payload_sha256"]),
+    )
+    assert payload_raw is not None
+    payload_record = json.loads(payload_raw)
+    assert payload_record["transcript_payload"]["parts"]
+
+    # The helper must reject the occurrence count before resolving descriptors
+    # or reading chunk blobs when the invocation has no remaining part budget.
+    catalogue_raw = port.read_file(
+        appended.commit_sha,
+        "memory/v1/catalogue/current.json",
+    )
+    assert catalogue_raw is not None
+    writer = _load_v3_writer(
+        store,
+        appended.commit_sha,
+        json.loads(catalogue_raw),
+    )
+    root_bytes = port.read_file(
+        appended.commit_sha,
+        event_ledger_root_path(writer.root_sha256),
+    )
+    assert root_bytes is not None
+    payload_index = EventLedgerPayloadChunkIndex.from_root_descriptor(
+        port,
+        appended.commit_sha,
+        root_bytes,
+    )
+
+    def unexpected_resolve(*_args, **_kwargs):
+        raise AssertionError("payload descriptor resolution must not run after work-budget rejection")
+
+    monkeypatch.setattr(payload_index, "resolve", unexpected_resolve)
+    taxonomy_bytes = port.read_file(
+        appended.commit_sha,
+        "memory/v1/taxonomy/core-v1.json",
+    )
+    assert taxonomy_bytes is not None
+    with pytest.raises(MemoryStoreError, match="manifest-part reference limit"):
+        _validate_non_taxonomy_event_payload_reference(
+            store,
+            appended.commit_sha,
+            event,
+            timeline_taxonomy=json.loads(taxonomy_bytes),
+            timeline_taxonomy_digest=content_digest(taxonomy_bytes),
+            payload_index=payload_index,
+            max_manifest_part_references=0,
         )
 
 
