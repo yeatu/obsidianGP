@@ -811,6 +811,7 @@ def append_record_v3(
         IdempotencyConflict,
         MemorySchemaError,
         MemoryStoreError,
+        _bounded_canonical_json_bytes,
         _iter_canonical_json_bytes,
     )
 
@@ -1309,7 +1310,11 @@ def append_record_v3(
             "previous_event_sha256": previous_event_sha,
             "metadata": {"record_kind": record_kind},
         }
-        event_bytes = canonical_json_bytes(event)
+        event_bytes = _bounded_canonical_json_bytes(
+            event,
+            maximum_bytes=MAX_BLOB_BYTES,
+            maximum_bytes_error="event record exceeds the configured object size limit",
+        )
         event_sha = content_digest(event_bytes)
         try:
             if not writer.append_event(
@@ -1401,8 +1406,16 @@ def append_record_v3(
         updates[event_record_path(event_sha)] = event_bytes
         updates[event_payload_object_path(object_sha)] = object_bytes
         updates[object_path] = object_bytes
-        updates[EVENT_LEDGER_HEAD_PATH] = canonical_json_bytes(event_head)
-        updates[_CATALOGUE_PATH] = canonical_json_bytes(catalogue)
+        updates[EVENT_LEDGER_HEAD_PATH] = _bounded_canonical_json_bytes(
+            event_head,
+            maximum_bytes=MAX_BLOB_BYTES,
+            maximum_bytes_error="event-ledger HEAD exceeds the configured object size limit",
+        )
+        updates[_CATALOGUE_PATH] = _bounded_canonical_json_bytes(
+            catalogue,
+            maximum_bytes=MAX_BLOB_BYTES,
+            maximum_bytes_error="catalogue snapshot exceeds the configured object size limit",
+        )
 
         if lineage_index is not None:
             try:

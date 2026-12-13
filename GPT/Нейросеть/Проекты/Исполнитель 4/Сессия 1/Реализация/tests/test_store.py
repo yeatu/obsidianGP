@@ -278,6 +278,39 @@ def test_append_record_writes_object_event_head_and_catalogue_atomically():
     assert result.object_sha256 in catalogue["interaction_records"]
 
 
+
+@pytest.mark.parametrize("writer_name", ["append_record", "append_record_v2"])
+def test_v1_v2_writers_bound_event_record_before_canonical_materialization(
+    monkeypatch,
+    writer_name: str,
+) -> None:
+    import sfra_memory.store as store_module
+
+    monkeypatch.setattr(store_module, "MAX_BLOB_BYTES", 2048)
+    port = FakeGitDataPort() if writer_name == "append_record" else make_v2_fake_port()
+    store = MemoryStore(port)
+    original_head = port.head
+
+    with pytest.raises(
+        MemoryStoreError,
+        match="event record exceeds the configured object size limit",
+    ):
+        getattr(store, writer_name)(
+            sample_interaction(),
+            record_kind="interaction_record",
+            event_id=f"oversized-event-{writer_name}",
+            actor_type="user",
+            actor_id="synthetic-" + ("x" * 4096),
+            created_at="2026-12-09T12:00:00Z",
+            target_type="interaction",
+        )
+
+    assert port.head == original_head
+    assert port.commits == 0
+    assert len(port.snapshots) == 1
+
+
+
 def test_replaying_same_idempotency_key_is_safe_and_does_not_add_a_commit():
     port = FakeGitDataPort()
     store = MemoryStore(port)

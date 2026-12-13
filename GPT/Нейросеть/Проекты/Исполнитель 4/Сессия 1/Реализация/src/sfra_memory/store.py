@@ -1548,7 +1548,11 @@ class MemoryStore:
             "previous_event_sha256": previous_event_sha,
             "metadata": metadata,
         }
-        event_bytes = canonical_json_bytes(event)
+        event_bytes = _bounded_canonical_json_bytes(
+                event,
+                maximum_bytes=MAX_BLOB_BYTES,
+                maximum_bytes_error="event record exceeds the configured object size limit",
+            )
         event_sha = content_digest(event_bytes)
         head_data = {
             "format": "sfra.memory.event-head.v1",
@@ -1576,8 +1580,16 @@ class MemoryStore:
         updates = {
             taxonomy_path: taxonomy_bytes,
             event_path: event_bytes,
-            f"{MEMORY_ROOT}ledger/HEAD.json": canonical_json_bytes(head_data),
-            f"{MEMORY_ROOT}catalogue/current.json": canonical_json_bytes(next_catalogue),
+            f"{MEMORY_ROOT}ledger/HEAD.json": _bounded_canonical_json_bytes(
+                    head_data,
+                    maximum_bytes=MAX_BLOB_BYTES,
+                    maximum_bytes_error="event-ledger HEAD exceeds the configured object size limit",
+                ),
+            f"{MEMORY_ROOT}catalogue/current.json": _bounded_canonical_json_bytes(
+                next_catalogue,
+                maximum_bytes=MAX_BLOB_BYTES,
+                maximum_bytes_error="catalogue snapshot exceeds the configured object size limit",
+            ),
         }
         existing = self.port.read_file(head, taxonomy_path)
         if existing is not None and existing != taxonomy_bytes:
@@ -2357,7 +2369,11 @@ class MemoryStore:
                 "previous_event_sha256": previous_event_sha,
                 "metadata": {"record_kind": record_kind},
             }
-            event_bytes = canonical_json_bytes(event)
+            event_bytes = _bounded_canonical_json_bytes(
+                event,
+                maximum_bytes=MAX_BLOB_BYTES,
+                maximum_bytes_error="event record exceeds the configured object size limit",
+            )
             event_sha = content_digest(event_bytes)
             head_data = {
                 "format": "sfra.memory.event-head.v1",
@@ -2382,8 +2398,16 @@ class MemoryStore:
             updates.update({
                 object_path: object_bytes,
                 event_path: event_bytes,
-                ledger_path: canonical_json_bytes(head_data),
-                catalogue_path: canonical_json_bytes(catalogue),
+                ledger_path: _bounded_canonical_json_bytes(
+                    head_data,
+                    maximum_bytes=MAX_BLOB_BYTES,
+                    maximum_bytes_error="event-ledger HEAD exceeds the configured object size limit",
+                ),
+                catalogue_path: _bounded_canonical_json_bytes(
+                    catalogue,
+                    maximum_bytes=MAX_BLOB_BYTES,
+                    maximum_bytes_error="catalogue snapshot exceeds the configured object size limit",
+                ),
             })
             try:
                 commit_sha = self.port.commit_files(
@@ -3048,7 +3072,11 @@ class MemoryStore:
                 "previous_event_sha256": previous_event_sha,
                 "metadata": {"record_kind": record_kind},
             }
-            event_bytes = canonical_json_bytes(event)
+            event_bytes = _bounded_canonical_json_bytes(
+                event,
+                maximum_bytes=MAX_BLOB_BYTES,
+                maximum_bytes_error="event record exceeds the configured object size limit",
+            )
 
             new_chunk_blobs: dict[str, bytes] = {}
             for chunk_path, chunk_bytes in extra_objects.items():
@@ -3107,7 +3135,11 @@ class MemoryStore:
 
             updates = dict(event_plan.updates)
             updates[object_path] = object_bytes
-            updates[catalogue_path] = canonical_json_bytes(catalogue)
+            updates[catalogue_path] = _bounded_canonical_json_bytes(
+                    catalogue,
+                    maximum_bytes=MAX_BLOB_BYTES,
+                    maximum_bytes_error="catalogue snapshot exceeds the configured object size limit",
+                )
 
             if index_changed:
                 updates[new_root_path] = new_root_bytes

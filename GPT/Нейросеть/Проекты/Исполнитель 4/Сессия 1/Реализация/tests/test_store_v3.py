@@ -808,6 +808,34 @@ def test_v3_store_bounds_caller_payload_mapping_before_copying():
     assert len(port.snapshots) == 1
 
 
+
+def test_v3_store_bounds_event_record_before_canonical_materialization(monkeypatch) -> None:
+    import sfra_memory.event_ledger_v3_store as v3_store_module
+
+    monkeypatch.setattr(v3_store_module, "MAX_BLOB_BYTES", 2048)
+    port = _candidate_port()
+    store = MemoryStore(port)
+    original_head = port.head
+
+    with pytest.raises(
+        MemoryStoreError,
+        match="event record exceeds the configured object size limit",
+    ):
+        store.append_record_v3(
+            sample_interaction(),
+            record_kind="interaction_record",
+            event_id="v3-oversized-event-record",
+            actor_type="user",
+            actor_id="synthetic-" + ("x" * 4096),
+            created_at="2026-12-09T12:00:00Z",
+            target_type="interaction",
+        )
+
+    assert port.head == original_head
+    assert port.commits == 0
+    assert len(port.snapshots) == 1
+
+
 def test_v3_store_appends_third_event_using_the_exact_penultimate_digest():
     port = _candidate_port()
     store = MemoryStore(port)
