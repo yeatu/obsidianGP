@@ -3029,7 +3029,7 @@ class MemoryStore:
         created_at: str,
     ) -> AppendResult:
         """Persist a candidate V3 computation artifact and its payload chunks."""
-        if not isinstance(payload, bytes) or not payload:
+        if type(payload) is not bytes or not payload:
             raise ValueError("artifact payload must be non-empty bytes")
         if len(payload) > _MAX_ARTIFACT_BYTES:
             raise MemoryStoreError("artifact payload exceeds the configured total size limit")
