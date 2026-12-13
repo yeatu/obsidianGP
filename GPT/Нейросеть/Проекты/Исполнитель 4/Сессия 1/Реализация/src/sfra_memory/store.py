@@ -394,11 +394,20 @@ def _copy_v3_high_level_record_mapping(
                 raise MemoryStoreError(
                     "record exceeds the configured object member-count limit"
                 )
-            if not isinstance(key, str) or key in copied:
+            if not isinstance(key, str):
                 raise MemoryStoreError(
                     "record mapping has a non-string or duplicate top-level key"
                 )
-            copied[key] = record[key]
+            # Normalize str subclasses with the builtin implementation before
+            # duplicate detection. A hostile subclass can override __hash__ and
+            # __eq__ so two keys with identical JSON text occupy distinct dict
+            # slots unless the copy uses the exact serialized string value.
+            canonical_key = str.__str__(key)
+            if canonical_key in copied:
+                raise MemoryStoreError(
+                    "record mapping has a non-string or duplicate top-level key"
+                )
+            copied[canonical_key] = record[key]
     except MemoryStoreError:
         raise
     except Exception:
