@@ -736,6 +736,8 @@ def _copy_v3_high_level_record_mapping(
             # lower bound includes braces, quotes, colons, commas and one-byte
             # minimum values for every member.
             key_byte_limit = MAX_BLOB_BYTES - minimum_object_bytes - 5
+            if key_byte_limit < 0:
+                raise MemoryStoreError("record exceeds the single-object size limit")
             key_bytes = _bounded_utf8_key_bytes(key, key_byte_limit)
             minimum_object_bytes += 5 + key_bytes
             try:
