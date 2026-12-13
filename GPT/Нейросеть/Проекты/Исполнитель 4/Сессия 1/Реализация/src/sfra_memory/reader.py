@@ -1420,7 +1420,12 @@ class MemoryReader:
                 or not target.get("target_id")
             ):
                 raise MemoryReadError("v2 facet assignment target identity is malformed")
-            facet_definition = facet_definitions.get(assignment.get("facet_id"))
+            raw_facet_id = assignment.get("facet_id")
+            facet_definition = (
+                facet_definitions.get(raw_facet_id)
+                if isinstance(raw_facet_id, str)
+                else None
+            )
             cardinality_group: tuple[str, str, str] | None = None
             existing_cardinality_context: tuple[Mapping[str, Any], ...] = ()
             if (
