@@ -752,9 +752,16 @@ def write_computation_artifact_to_inbox(
     if relative.is_absolute() or relative.parts != ("payloads", payload_path.name):
         raise CaptureError("payload path is outside the content-addressed inbox layout")
     if payload_path.exists() or payload_path.is_symlink():
-        if payload_path.is_symlink():
-            raise CaptureError("existing content-addressed payload does not match")
-        existing_payload = _read_existing_payload_bounded(payload_path, payload_bytes)
+        try:
+            existing_payload = _read_regular_file(
+                payload_path,
+                root,
+                max_bytes=len(payload_bytes),
+            )
+        except MemoryWriteRequestError:
+            raise CaptureError(
+                "existing content-addressed payload is unsafe or does not match"
+            ) from None
         if existing_payload != payload_bytes:
             raise CaptureError("existing content-addressed payload does not match")
     else:
