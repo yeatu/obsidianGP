@@ -229,7 +229,7 @@ def test_manual_dispatch_uses_standing_owner_authorization_without_per_sha_admin
     source_step = workflow[source_checkout:workflow.index(
         "- name: Verify pinned code and source checkouts", source_checkout
     )]
-    assert "sparse-checkout: |\\n            ГП/" in source_step
+    assert "sparse-checkout: |\n            ГП/" in source_step
     assert "permissions: {}" in workflow
     assert "contents: read" in workflow
     assert "issues: write" not in workflow
