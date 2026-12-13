@@ -1584,8 +1584,10 @@ class MemoryStore:
         """Persist an interaction, externalizing large full transcripts into immutable chunks."""
         interaction = _copy_bounded_write_mapping(record, label="record")
         entries = interaction.get("entries")
-        if not isinstance(entries, list):
+        if type(entries) is not list:
             raise ValueError("interaction entries must be a list")
+        if any(type(entry) is not dict for entry in entries):
+            raise ValueError("interaction entries must contain objects")
         entries_bytes = canonical_json_bytes(entries)
         if len(entries_bytes) > _MAX_ARTIFACT_BYTES:
             raise MemoryStoreError("interaction transcript exceeds the configured total size limit")
