@@ -279,4 +279,30 @@ def test_rooted_markdown_reader_preserves_line_endings_and_rejects_outside_paths
     with pytest.raises(ValueError, match="outside the pinned Vault"):
         indexer.read_vault_markdown_file(vault, outside)
 
+def test_source_address_indexer_bounds_caller_inventory_iteration(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    vault = tmp_path / "ГП"
+    vault.mkdir()
+    consumed: list[int] = []
 
+    def oversized_inventory():
+        for index in range(10):
+            consumed.append(index)
+            yield f"note-{index}.md"
+
+    monkeypatch.setattr(indexer, "MAX_MARKDOWN_DOCUMENTS", 2)
+    sidecar = tmp_path / "sidecar"
+
+    with pytest.raises(ValueError, match="Markdown document limit"):
+        index_vault(
+            vault,
+            sidecar,
+            node_id_strategy="source-address-v1",
+            source_identity="github:yeatu/obsidianGP@main:ГП",
+            markdown_files=oversized_inventory(),
+        )
+
+    assert consumed == [0, 1, 2]
+    assert not sidecar.exists()
