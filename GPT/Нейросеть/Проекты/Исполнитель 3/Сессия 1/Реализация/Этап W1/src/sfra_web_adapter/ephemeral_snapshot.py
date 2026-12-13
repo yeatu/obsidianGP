@@ -176,21 +176,50 @@ def _validate_source_tree(vault_root: Path) -> tuple[Path, ...]:
     return tuple(markdown_files)
 
 
+def _reject_symlink_components(
+    path: Path,
+    *,
+    label: str,
+    diagnostic_code: str,
+) -> None:
+    """Reject symlinks anywhere in a path before resolving its components."""
+    try:
+        candidate = path.absolute()
+        for component in (candidate, *candidate.parents):
+            if component.is_symlink():
+                raise EphemeralSnapshotError(
+                    f"{label} contains a symbolic link",
+                    diagnostic_code=diagnostic_code,
+                )
+    except EphemeralSnapshotError:
+        raise
+    except (OSError, RuntimeError):
+        raise EphemeralSnapshotError(
+            f"{label} cannot be inspected safely",
+            diagnostic_code=diagnostic_code,
+        ) from None
+
+
 def _validate_checkout(
     vault_git_root: Path,
     vault_root: Path,
     expected_sha: str,
 ) -> tuple[Path, ...]:
-    if vault_git_root.is_symlink() or not vault_git_root.is_dir():
+    _reject_symlink_components(
+        vault_git_root,
+        label="The source Git checkout path",
+        diagnostic_code="EPHEMERAL_SOURCE_CHECKOUT_PATH_ERROR",
+    )
+    if not vault_git_root.is_dir():
         raise EphemeralSnapshotError(
             "The source Git checkout is unavailable",
             diagnostic_code="EPHEMERAL_SOURCE_CHECKOUT_PATH_ERROR",
         )
-    if vault_root.is_symlink():
-        raise EphemeralSnapshotError(
-            "The pinned ГП source root is a symlink",
-            diagnostic_code="EPHEMERAL_SOURCE_ROOT_ERROR",
-        )
+    _reject_symlink_components(
+        vault_root,
+        label="The pinned ГП source path",
+        diagnostic_code="EPHEMERAL_SOURCE_ROOT_ERROR",
+    )
     try:
         checkout = vault_git_root.resolve(strict=True)
         source = vault_root.resolve(strict=True)
