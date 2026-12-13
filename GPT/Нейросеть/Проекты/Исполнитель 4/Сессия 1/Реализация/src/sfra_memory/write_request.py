@@ -16,12 +16,28 @@ from .store import AppendResult, MemoryStore
 
 MAX_REQUEST_BYTES = 512 * 1024
 MAX_PAYLOAD_BYTES = 20 * 1024 * 1024
-_SUPPORTS_OPEN_DIR_FD = (
-    os.name == "posix"
-    and os.open in getattr(os, "supports_dir_fd", set())
-    and bool(getattr(os, "O_NOFOLLOW", 0))
-    and bool(getattr(os, "O_DIRECTORY", 0))
-)
+def _supports_open_dir_fd(os_module: Any = os) -> bool:
+    """Return whether fd-relative traversal can reject symlinks at every step."""
+    open_function = getattr(os_module, "open", None)
+    supported_dir_fd = getattr(os_module, "supports_dir_fd", ())
+    no_follow_flag = getattr(os_module, "O_NOFOLLOW", None)
+    directory_flag = getattr(os_module, "O_DIRECTORY", None)
+    try:
+        supports_dir_fd = open_function in supported_dir_fd
+    except TypeError:
+        supports_dir_fd = False
+    return (
+        getattr(os_module, "name", None) == "posix"
+        and callable(open_function)
+        and supports_dir_fd
+        and isinstance(no_follow_flag, int)
+        and no_follow_flag != 0
+        and isinstance(directory_flag, int)
+        and directory_flag != 0
+    )
+
+
+_SUPPORTS_OPEN_DIR_FD = _supports_open_dir_fd()
 _REQUEST_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 _PAYLOAD_PATH_RE = re.compile(r"^payloads/[0-9a-f]{64}\.bin$")
 
