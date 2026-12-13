@@ -22,6 +22,7 @@ from .payload_chunk_manifest import (
 )
 from .event_ledger import (
     EVENT_LEDGER_HEAD_PATH,
+    TAXONOMY_INITIAL_PATH,
     EventLedgerIndexError,
     EventLedgerIndexPair,
     _node_ref,
@@ -1382,6 +1383,19 @@ class MemoryReader:
             return []
 
         provenance = self._load_candidate_assignment_event_context(head, len(digests))
+        taxonomy_snapshots = self._load_candidate_taxonomy_ancestry(
+            head,
+            catalogue,
+            taxonomy,
+        )
+        cardinality_one_facets_by_digest = {
+            digest: frozenset(
+                item.get("facet_id")
+                for item in snapshot.get("facets", [])
+                if isinstance(item, Mapping) and item.get("cardinality") == "one"
+            )
+            for digest, snapshot in taxonomy_snapshots.items()
+        }
 
         # The catalogue family is a B+ mapping keyed by object digest. Its
         # lexicographic page order is unrelated to EventLedger append order.
@@ -1456,11 +1470,6 @@ class MemoryReader:
             tuple[str, str, str],
             str,
         ] = {}
-        cardinality_one_facets = {
-            item.get("facet_id")
-            for item in taxonomy.get("facets", [])
-            if isinstance(item, Mapping) and item.get("cardinality") == "one"
-        }
         result: list[tuple[str, dict[str, Any]]] = []
         validated_successors: set[str] = set()
         observed_edges = 0
@@ -1475,11 +1484,19 @@ class MemoryReader:
                     "candidate facet-assignment ID is bound to multiple immutable objects"
                 )
 
+            assignment_taxonomy = self._candidate_assignment_taxonomy(
+                assignment,
+                taxonomy_snapshots,
+            )
+            assignment_taxonomy_digest = assignment["taxonomy"]["taxonomy_sha256"]
             cardinality_key = None
             cardinality_index_key = None
             cardinality_context: tuple[Mapping[str, Any], ...] = ()
             facet_id = assignment.get("facet_id")
-            if isinstance(facet_id, str) and facet_id in cardinality_one_facets:
+            if (
+                isinstance(facet_id, str)
+                and facet_id in cardinality_one_facets_by_digest[assignment_taxonomy_digest]
+            ):
                 cardinality_key = (
                     facet_id,
                     target["target_type"],
@@ -1519,12 +1536,12 @@ class MemoryReader:
             try:
                 validate_facet_assignment(
                     assignment,
-                    taxonomy,
+                    assignment_taxonomy,
                     existing_assignments=cardinality_context,
                 )
             except FacetValidationError:
                 raise MemoryReadError(
-                    "v2 facet assignment does not validate against its exact taxonomy"
+                    "v2 facet assignment does not validate against its exact historical taxonomy"
                 ) from None
 
             predecessor_id = assignment.get("supersedes")
@@ -1669,6 +1686,151 @@ class MemoryReader:
             validate_taxonomy(taxonomy)
         except FacetValidationError:
             raise MemoryReadError("current facet taxonomy failed structural validation") from None
+        return taxonomy
+
+    def _load_candidate_taxonomy_ancestry(
+        self,
+        head: str,
+        catalogue: Mapping[str, Any],
+        current_taxonomy: Mapping[str, Any],
+    ) -> dict[str, dict[str, Any]]:
+        """Load the exact current taxonomy and its immutable active ancestors.
+
+        Candidate V3 assignment history is append-only. A later active
+        taxonomy cannot be used to validate an older assignment: the
+        assignment must be checked against the exact taxonomy digest it
+        names. The current snapshot's parent links provide a bounded,
+        content-addressed ancestry proof without trusting arbitrary historical
+        files in the taxonomy directory.
+        """
+        taxonomy_ref = catalogue.get("taxonomy")
+        if not isinstance(taxonomy_ref, Mapping):
+            raise MemoryReadError("candidate catalogue taxonomy reference is invalid")
+        current_id = taxonomy_ref.get("taxonomy_id")
+        current_version = taxonomy_ref.get("version")
+        current_digest = taxonomy_ref.get("sha256")
+        if (
+            not isinstance(current_id, str)
+            or not current_id
+            or type(current_version) is not int
+            or current_version < 1
+            or not isinstance(current_digest, str)
+            or not _SHA256_RE.fullmatch(current_digest)
+            or current_taxonomy.get("taxonomy_id") != current_id
+            or current_taxonomy.get("version") != current_version
+        ):
+            raise MemoryReadError("candidate current taxonomy identity or digest is invalid")
+
+        try:
+            current_bytes = canonical_json_bytes(dict(current_taxonomy))
+        except (TypeError, ValueError, RecursionError):
+            raise MemoryReadError("candidate current taxonomy cannot be canonically verified") from None
+        current_path = taxonomy_ref.get("path")
+        stored_current_bytes = (
+            self._read_exact_file(head, current_path)
+            if isinstance(current_path, str)
+            else None
+        )
+        if (
+            not isinstance(stored_current_bytes, bytes)
+            or stored_current_bytes != current_bytes
+            or content_digest(stored_current_bytes) != current_digest
+        ):
+            raise MemoryReadError("candidate current taxonomy bytes do not match the exact catalogue snapshot")
+
+        snapshots: dict[str, dict[str, Any]] = {
+            current_digest: dict(current_taxonomy),
+        }
+        child = dict(current_taxonomy)
+        for _ in range(1_000):
+            child_version = child.get("version")
+            child_id = child.get("taxonomy_id")
+            if type(child_version) is not int or child_version < 1 or child_id != current_id:
+                raise MemoryReadError("candidate taxonomy ancestry contains an invalid child identity")
+            if child_version == 1:
+                if child.get("parent_taxonomy") is not None:
+                    raise MemoryReadError("initial candidate taxonomy must not have a parent snapshot")
+                return snapshots
+
+            parent_ref = child.get("parent_taxonomy")
+            if (
+                not isinstance(parent_ref, Mapping)
+                or set(parent_ref) != {"taxonomy_id", "version", "sha256"}
+                or parent_ref.get("taxonomy_id") != current_id
+                or type(parent_ref.get("version")) is not int
+                or parent_ref.get("version") != child_version - 1
+                or not isinstance(parent_ref.get("sha256"), str)
+                or not _SHA256_RE.fullmatch(parent_ref["sha256"])
+            ):
+                raise MemoryReadError("candidate taxonomy ancestry parent reference is invalid")
+
+            parent_version = parent_ref["version"]
+            parent_digest = parent_ref["sha256"]
+            if parent_version == 1:
+                parent_path = TAXONOMY_INITIAL_PATH
+            else:
+                parent_path = (
+                    f"{MEMORY_ROOT}taxonomy/{current_id}-v{parent_version}-active-"
+                    f"{parent_digest.split(':', 1)[1]}.json"
+                )
+            parent_raw = self._read_exact_file(head, parent_path)
+            if (
+                not isinstance(parent_raw, bytes)
+                or not parent_raw
+                or content_digest(parent_raw) != parent_digest
+            ):
+                raise MemoryReadError("candidate historical taxonomy ancestor is missing or has a digest mismatch")
+            parent = self._json_object(parent_raw, "historical facet taxonomy")
+            try:
+                canonical_parent = canonical_json_bytes(parent)
+            except (TypeError, ValueError, RecursionError):
+                raise MemoryReadError("candidate historical taxonomy ancestor is not canonicalizable") from None
+            if canonical_parent != parent_raw:
+                raise MemoryReadError("candidate historical taxonomy ancestor is not canonical JSON")
+            if (
+                parent.get("taxonomy_id") != current_id
+                or parent.get("version") != parent_version
+                or (
+                    parent_version > 1
+                    and parent.get("status") != "active"
+                )
+                or (
+                    parent_version == 1
+                    and parent.get("status") not in {"draft", "active"}
+                )
+            ):
+                raise MemoryReadError("candidate historical taxonomy ancestor identity or status is invalid")
+            try:
+                validate_taxonomy(parent)
+            except FacetValidationError:
+                raise MemoryReadError("candidate historical taxonomy ancestor failed structural validation") from None
+            if parent_digest in snapshots:
+                raise MemoryReadError("candidate taxonomy ancestry contains a repeated snapshot digest")
+            snapshots[parent_digest] = parent
+            child = parent
+
+        raise MemoryReadError("candidate taxonomy ancestry exceeds its bounded history limit")
+
+    @staticmethod
+    def _candidate_assignment_taxonomy(
+        assignment: Mapping[str, Any],
+        taxonomy_snapshots: Mapping[str, Mapping[str, Any]],
+    ) -> Mapping[str, Any]:
+        """Resolve an assignment only to the exact taxonomy in current ancestry."""
+        reference = assignment.get("taxonomy")
+        if not isinstance(reference, Mapping):
+            raise MemoryReadError("candidate facet assignment taxonomy reference is malformed")
+        digest = reference.get("taxonomy_sha256")
+        taxonomy = taxonomy_snapshots.get(digest) if isinstance(digest, str) else None
+        if (
+            not isinstance(taxonomy, Mapping)
+            or reference.get("taxonomy_id") != taxonomy.get("taxonomy_id")
+            or type(reference.get("version")) is not int
+            or reference.get("version") != taxonomy.get("version")
+        ):
+            raise MemoryReadError(
+                "candidate facet assignment does not reference an exact ancestor of the current taxonomy"
+            )
         return taxonomy
 
     def get_taxonomy_snapshot(
