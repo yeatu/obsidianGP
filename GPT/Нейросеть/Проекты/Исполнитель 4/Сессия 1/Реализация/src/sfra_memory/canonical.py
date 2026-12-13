@@ -39,12 +39,12 @@ def _iter_canonical_string_bytes(value: str):
     """Yield one JSON string without allocating its complete escaped form."""
     escapes = {
         '"': r'\"',
-        "\\": r"\\\\",
-        "\b": r"\\b",
-        "\f": r"\\f",
-        "\n": r"\\n",
-        "\r": r"\\r",
-        "\t": r"\\t",
+        "\\": r"\\",
+        "\b": r"\b",
+        "\f": r"\f",
+        "\n": r"\n",
+        "\r": r"\r",
+        "\t": r"\t",
     }
     yield b'"'
     buffer: list[str] = []
