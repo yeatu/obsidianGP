@@ -3265,7 +3265,10 @@ def audit_event_ledger_stream(
 
                     assignment_state = payload_record.get("state")
                     predecessor_id = payload_record.get("supersedes")
-                    if predecessor_id is not None:
+                    if (
+                        first_id_reference.sequence == sequence
+                        and predecessor_id is not None
+                    ):
                         predecessor_reference = lineage.get_assignment_reference(predecessor_id)
                         if (
                             predecessor_reference is None
