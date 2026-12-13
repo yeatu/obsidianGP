@@ -37,6 +37,7 @@ _STRING_CHUNK_CHARACTERS = 1024
 
 def _iter_canonical_string_bytes(value: str):
     """Yield one JSON string without allocating its complete escaped form."""
+    _check_unicode(value)
     escapes = {
         '"': r'\"',
         "\\": r"\\",
@@ -79,8 +80,13 @@ def _iter_canonical_value_bytes(value: Any):
         yield from _iter_canonical_string_bytes(value)
         return
     if isinstance(value, dict):
+        items = list(value.items())
+        for key, _item in items:
+            if not isinstance(key, str):
+                raise CanonicalizationError("$ has a non-string object key")
+            _check_unicode(key)
         yield b"{"
-        for index, (key, item) in enumerate(sorted(value.items())):
+        for index, (key, item) in enumerate(sorted(items)):
             if index:
                 yield b","
             yield from _iter_canonical_string_bytes(key)
@@ -97,6 +103,9 @@ def _iter_canonical_value_bytes(value: Any):
         yield b"]"
         return
 
+    # Preserve the canonicalizer's Unicode checks for custom Mapping/Sequence
+    # implementations before falling through to JSON's supported scalar types.
+    _check_unicode(value)
     # JSON's scalar encoder supplies the exact CPython formatting for integers
     # and finite floats, and fails closed for unsupported values and NaN/Inf.
     yield json.dumps(
@@ -115,7 +124,6 @@ def iter_canonical_json_bytes(value: Any):
     String escaping is chunked so one very large transcript entry does not
     become a second full-size UTF-8/JSON allocation just to measure or split it.
     """
-    _check_unicode(value)
     try:
         yield from _iter_canonical_value_bytes(value)
     except (TypeError, ValueError, UnicodeEncodeError) as exc:
