@@ -851,17 +851,17 @@ def append_record_v3(
     # All later schema/semantic validation must consume the same immutable
     # value represented by object_bytes, not the original mutable input tree.
     supplied = serialized_record
-    if (
-        record_kind == "knowledge_record"
-        and supplied.get("record_kind") in {"entity", "relation"}
-        and target_type != supplied.get("record_kind")
-    ):
-        # Knowledge schemas may also contain non-Registry record kinds whose
-        # EventRecord target is selected by the caller. Revalidate only the
-        # typed Entity/Relation discriminator that the early guard consumes.
-        raise MemoryStoreError(
-            "candidate v3 EventRecord target type disagrees with immutable knowledge record snapshot"
+    if record_kind == "knowledge_record":
+        snapshot_record_kind = supplied.get("record_kind")
+        snapshot_target_type = (
+            snapshot_record_kind
+            if snapshot_record_kind in {"entity", "relation"}
+            else expected_target
         )
+        if target_type != snapshot_target_type:
+            raise MemoryStoreError(
+                "candidate v3 EventRecord target type disagrees with immutable knowledge record snapshot"
+            )
     object_sha = content_digest(object_bytes)
     object_path = f"{MEMORY_ROOT}objects/sha256/{object_sha.split(':', 1)[1]}.json"
 
