@@ -246,3 +246,10 @@ def test_literal_task_marker_tracks_adjacent_same_tag_blocks_on_one_line():
         adjacent.replace("- [ ] visible after both blocks", ""),
         ("- [ ] ",),
     )
+
+
+@pytest.mark.parametrize("opening", ["<div />", "<div></div>", "<DIV/>"])
+def test_literal_task_marker_does_not_keep_closed_html_blocks_active(opening):
+    from sfra_context_builder.validation import has_literal_task_marker
+
+    assert has_literal_task_marker(opening + "\\n- [ ] real Markdown task", ("- [ ] ",))
