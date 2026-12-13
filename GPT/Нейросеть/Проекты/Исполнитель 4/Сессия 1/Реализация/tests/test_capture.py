@@ -568,3 +568,56 @@ def test_e2_snapshot_adapter_preflights_size_and_exact_bytes_type_before_sqlite(
             source_binding=_source_binding(),
             producer_version="synthetic",
         )
+
+
+def test_e1_snapshot_adapter_verifies_and_bundles_only_the_captured_bytes(
+    tmp_path: Path,
+) -> None:
+    state = tmp_path / "state"
+    state.mkdir()
+    database = b"captured sqlite snapshot bytes"
+    manifest = {
+        "format_version": 1,
+        "database": "state/structure.sqlite3",
+        "database_sha256": content_digest(database),
+        "sqlite_schema_version": 2,
+        "source_repository": "yeatu/obsidianGP",
+        "vault_ref": "executor-1/session",
+        "vault_commit_sha": "b" * 40,
+        "indexer_version": "0.2.0",
+    }
+    manifest_bytes = json.dumps(manifest, sort_keys=True).encode("utf-8")
+    (state / "manifest.json").write_bytes(manifest_bytes)
+    (state / "structure.sqlite3").write_bytes(database)
+    verifier_roots: list[Path] = []
+
+    def verify_snapshot(verification_root: Path):
+        verifier_roots.append(verification_root)
+        assert verification_root != tmp_path
+        assert (
+            verification_root / "state" / "manifest.json"
+        ).read_bytes() == manifest_bytes
+        assert (
+            verification_root / "state" / "structure.sqlite3"
+        ).read_bytes() == database
+
+        # Mutate the caller-owned files while verification runs. The returned
+        # archive must still contain only the exact bytes captured at preflight.
+        (state / "manifest.json").write_bytes(b"replacement manifest")
+        (state / "structure.sqlite3").write_bytes(b"replacement database")
+        return manifest
+
+    request, payload = build_e1_index_snapshot_request(
+        request_id="capture-e1-private-verifier-snapshot",
+        state_dir=tmp_path,
+        source_binding=_source_binding(),
+        verify_state=verify_snapshot,
+        created_at="2026-12-09T18:00:00Z",
+    )
+
+    assert len(verifier_roots) == 1
+    assert not verifier_roots[0].exists()
+    with ZipFile(io.BytesIO(payload)) as archive:
+        assert archive.read("state/manifest.json") == manifest_bytes
+        assert archive.read("state/structure.sqlite3") == database
+    assert request["record"]["source_binding"]["snapshot_id"] == content_digest(database)

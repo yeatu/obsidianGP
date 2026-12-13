@@ -469,7 +469,21 @@ def build_e1_index_snapshot_request(
         raise CaptureError(
             "E1 manifest is not valid UTF-8 JSON or exceeds parser bounds"
         ) from None
-    verified = verify_state(root)
+    # Verify only the exact bounded bytes captured above. Reopening the
+    # caller-owned state directory here would allow a path replacement between
+    # preflight and verification, so the verifier receives a private snapshot.
+    try:
+        with tempfile.TemporaryDirectory(prefix="sfra-e1-verify-") as verification_dir:
+            verification_root = Path(verification_dir)
+            verification_state = verification_root / "state"
+            verification_state.mkdir()
+            (verification_state / "manifest.json").write_bytes(manifest_bytes)
+            (verification_state / "structure.sqlite3").write_bytes(database_bytes)
+            verified = verify_state(verification_root)
+    except OSError:
+        raise CaptureError(
+            "bounded E1 verification snapshot could not be prepared"
+        ) from None
     if not isinstance(verified, Mapping):
         raise CaptureError("E1 verifier did not return a manifest mapping")
     if not isinstance(manifest, dict) or dict(verified) != manifest:
