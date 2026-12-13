@@ -6509,6 +6509,101 @@ def test_v3_direct_record_append_bounds_custom_mapping_before_lookup(monkeypatch
     assert len(port.snapshots) == 1
 
 
+def test_v3_direct_record_append_rejects_overlong_key_before_value_lookup(
+    monkeypatch,
+) -> None:
+    from collections.abc import Mapping
+    import sfra_memory.event_ledger_v3_store as writer_module
+
+    monkeypatch.setattr(writer_module, "_MAX_V3_INPUT_MAPPING_KEY_CHARS", 32)
+
+    class OversizedKey(str):
+        def __len__(self):
+            raise AssertionError("caller-overridden __len__ must not run")
+
+    class OversizedRecord(Mapping):
+        def __init__(self) -> None:
+            self.read_keys: list[str] = []
+
+        def __iter__(self):
+            yield OversizedKey("k" * 33)
+
+        def __len__(self) -> int:
+            return 1
+
+        def __getitem__(self, key: str) -> int:
+            self.read_keys.append(key)
+            raise AssertionError("value lookup must follow key-size preflight")
+
+    record = OversizedRecord()
+    port = _candidate_port()
+    original_head = port.head
+
+    with pytest.raises(
+        MemoryStoreError,
+        match="record exceeds the configured object member-key size limit",
+    ):
+        MemoryStore(port).append_record_v3(
+            record,
+            record_kind="interaction_record",
+            event_id="store-v3-overlong-record-key-before-value-lookup",
+            actor_type="user",
+            actor_id="synthetic-test",
+            created_at="2026-12-13T12:00:00Z",
+            target_type="interaction",
+        )
+
+    assert record.read_keys == []
+    assert port.head == original_head
+    assert port.commits == 0
+
+
+def test_v3_direct_record_append_bounds_aggregate_key_copies_before_lookup(
+    monkeypatch,
+) -> None:
+    from collections.abc import Mapping
+    import sfra_memory.event_ledger_v3_store as writer_module
+
+    monkeypatch.setattr(writer_module, "_MAX_V3_INPUT_MAPPING_KEY_CHARS", 32)
+
+    class OversizedRecord(Mapping):
+        def __init__(self) -> None:
+            self.read_keys: list[str] = []
+
+        def __iter__(self):
+            yield "a" * 20
+            yield "b" * 13
+
+        def __len__(self) -> int:
+            return 2
+
+        def __getitem__(self, key: str) -> int:
+            self.read_keys.append(key)
+            return 1
+
+    record = OversizedRecord()
+    port = _candidate_port()
+    original_head = port.head
+
+    with pytest.raises(
+        MemoryStoreError,
+        match="record exceeds the configured object member-key size limit",
+    ):
+        MemoryStore(port).append_record_v3(
+            record,
+            record_kind="interaction_record",
+            event_id="store-v3-aggregate-record-keys-before-value-lookup",
+            actor_type="user",
+            actor_id="synthetic-test",
+            created_at="2026-12-13T12:00:00Z",
+            target_type="interaction",
+        )
+
+    assert record.read_keys == ["a" * 20]
+    assert port.head == original_head
+    assert port.commits == 0
+
+
 def test_v3_payload_preparation_bounds_custom_additional_objects_mapping(
     monkeypatch,
 ) -> None:
