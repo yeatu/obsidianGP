@@ -831,6 +831,7 @@ def test_regular_file_reader_normalizes_missing_or_dangling_root(
     ):
         write_request_module._read_regular_file(target, root, max_bytes=1024)
 
+
 def test_regular_file_reader_normalizes_symlink_loop_root(tmp_path) -> None:
     from sfra_memory import write_request as write_request_module
 
