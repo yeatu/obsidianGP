@@ -558,9 +558,7 @@ def test_v2_entity_registry_accepts_exact_hash_of_prior_typed_revision(
         stable_id = original["body"]["entity"]["entity_id"]
         records = [original, latest]
         assignment = _assignment(stable_id)
-        result_accessor = lambda reader: reader.list_entity_registry(commit_sha=COMMIT)[
-            "entities"
-        ][0]["facet_assignments"]
+        projection_key = "entities"
     else:
         left = _entity_record("fixture/content-hash/relation-left", "Synthetic Left")
         right = _entity_record("fixture/content-hash/relation-right", "Synthetic Right")
@@ -582,19 +580,20 @@ def test_v2_entity_registry_accepts_exact_hash_of_prior_typed_revision(
             facet_id="relation.kind",
             value="membership",
         )
-        result_accessor = lambda reader: reader.list_entity_relations(
-            left["body"]["entity"]["entity_id"],
-            direction="outgoing",
-            commit_sha=COMMIT,
-        )["relations"][0]["facet_assignments"]
+        projection_key = "relations"
 
     assignment["target"]["content_hash"] = content_digest(canonical_json_bytes(original))
     assignment["assignment_id"] = logical_record_id(assignment, "assignment_id")
     reader = MemoryReader(_registry_port(records, [assignment]))
-    assert result_accessor(reader) == [assignment]
+    snapshot = reader._entity_registry_snapshot(COMMIT)
+
+    original_item = snapshot["item_by_record_id"][original["record_id"]]
+    latest_item = snapshot["item_by_record_id"][latest["record_id"]]
+    assert original_item["facet_assignments"] == [assignment]
+    assert latest_item["facet_assignments"] == []
+    assert snapshot["registry"][projection_key][stable_id]["record_id"] == latest["record_id"]
 
 
-@pytest.mark.parametrize("target_type", ["entity", "relation"])
 def test_v2_entity_registry_rejects_mismatched_typed_revision_content_hash(
     target_type: str,
 ) -> None:
