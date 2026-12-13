@@ -14,7 +14,7 @@ TAXONOMY_INITIAL_PATH = "memory/v1/taxonomy/core-v1.json"
 _TAXONOMY_ID_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,127}$")
 _SHA256_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
 _TAXONOMY_SNAPSHOT_RE = re.compile(
-    r"^memory/v1/taxonomy/([a-z0-9][a-z0-9._-]{0,127})-v([1-9][0-9]*)-(review|active)-([0-9a-f]{64})\\.json$"
+    r"^memory/v1/taxonomy/([a-z0-9][a-z0-9._-]{0,127})-v([1-9][0-9]*)-(review|active)-([0-9a-f]{64})\.json$"
 )
 
 

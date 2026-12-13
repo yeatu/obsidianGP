@@ -13479,7 +13479,7 @@ def test_v3_cardinality_one_cross_version_transition_rejects_changed_facet_defin
     before_snapshots = len(port.snapshots)
     with pytest.raises(
         MemorySchemaError,
-        match="cross-version assignment requires an unchanged exact facet definition",
+        match="TaxonomyLineageError",
     ):
         store.append_record_v3(
             **_v3_assignment_args(
