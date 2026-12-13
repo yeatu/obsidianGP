@@ -317,9 +317,6 @@ def has_literal_task_marker(raw_text: str, markers: Sequence[str]) -> bool:
                         html_block_depth += 1
             else:
                 events, incomplete_tag = _html_tag_tokens(visible_line)
-                if incomplete_tag is not None and incomplete_tag[0] == html_block_tag:
-                    html_pending_tag = (html_block_tag, visible_line, False)
-                    continue
                 for tag_name, is_closing, is_self_closing in events:
                     if html_nested_raw_text_tag is not None:
                         if tag_name == html_nested_raw_text_tag and is_closing:
@@ -338,15 +335,37 @@ def has_literal_task_marker(raw_text: str, markers: Sequence[str]) -> bool:
                             html_block_depth -= 1
                         elif not is_self_closing:
                             html_block_depth += 1
-                if (
-                    incomplete_tag is not None
-                    and incomplete_tag[0] in _RAW_TEXT_HTML_TAGS
-                ):
-                    html_pending_nested_raw_tag = (
-                        incomplete_tag[0],
-                        visible_line[incomplete_tag[2]:],
-                    )
-                    continue
+                if incomplete_tag is not None:
+                    incomplete_name, incomplete_closing, incomplete_start = incomplete_tag
+                    incomplete_fragment = visible_line[incomplete_start:]
+                    if html_nested_raw_text_tag is not None:
+                        if (
+                            incomplete_name == html_nested_raw_text_tag
+                            and incomplete_closing
+                        ):
+                            html_pending_nested_raw_tag = (
+                                incomplete_name,
+                                incomplete_fragment,
+                            )
+                        # Any other unfinished tag-looking text is opaque while
+                        # a nested raw-text/RCDATA element is active.
+                        continue
+                    if incomplete_name == html_block_tag:
+                        html_pending_tag = (
+                            html_block_tag,
+                            incomplete_fragment,
+                            False,
+                        )
+                        continue
+                    if (
+                        incomplete_name in _RAW_TEXT_HTML_TAGS
+                        and not incomplete_closing
+                    ):
+                        html_pending_nested_raw_tag = (
+                            incomplete_name,
+                            incomplete_fragment,
+                        )
+                        continue
             if html_block_depth <= 0:
                 html_block_tag = None
                 html_block_depth = 0
