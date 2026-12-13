@@ -70,3 +70,41 @@ def test_canonical_json_detects_cycles_after_iterative_preflight() -> None:
         match="cannot be encoded as canonical UTF-8 JSON",
     ):
         canonical_json_bytes(root)
+
+
+
+def test_canonical_json_deep_valid_value_uses_memory_linear_in_depth() -> None:
+    import tracemalloc
+
+    from sfra_memory.canonical import _check_unicode
+
+    root: dict[str, object] = {}
+    current = root
+    for _ in range(2000):
+        child: dict[str, object] = {}
+        current["nested"] = child
+        current = child
+    current["leaf"] = "valid NFC text"
+
+    # Exclude the caller-owned input graph; measure only the preflight walker.
+    tracemalloc.start()
+    try:
+        _check_unicode(root)
+        _current, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+
+    # Retaining a rendered path per depth requires >14 MiB at this depth.
+    # Linked path segments and iterator frames should stay comfortably below
+    # this fixed regression ceiling.
+    assert peak < 6 * 1024 * 1024
+
+
+def test_canonical_json_unicode_failure_preserves_nested_path_diagnostic() -> None:
+    value = {"outer": [{"label": "e\\u0301"}]}
+
+    with pytest.raises(
+        CanonicalizationError,
+        match=r"\\$\\.outer\\[0\\]\\.label must use Unicode NFC normalization",
+    ):
+        canonical_json_bytes(value)
