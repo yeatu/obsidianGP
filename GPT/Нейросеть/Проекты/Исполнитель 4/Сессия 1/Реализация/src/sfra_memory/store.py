@@ -3097,6 +3097,10 @@ class MemoryStore:
                 additional_objects=additional_objects,
             )
         except CanonicalizationError:
+            # The streaming preflight is iterative, but the complete record
+            # identity/schema boundary still has a bounded canonical encoder.
+            # Normalize deep or otherwise unrepresentable interaction records
+            # at the public Store API before any commit can be planned.
             raise MemoryStoreError(
                 "interaction transcript cannot be canonically serialized within the configured bounds"
             ) from None
