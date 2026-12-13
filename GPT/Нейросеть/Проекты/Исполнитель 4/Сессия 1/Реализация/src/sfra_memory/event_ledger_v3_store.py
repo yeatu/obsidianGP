@@ -874,16 +874,11 @@ def append_record_v3(
             raise IdempotencyConflict("supplied logical ID does not match the record content")
         supplied[id_field] = computed_id
 
-        # The object itself is at most MAX_BLOB_BYTES. Joining its fragments
-        # therefore has a hard upper bound and preserves the exact canonical
-        # byte representation used by Readers and Auditors.
-        object_bytes = b"".join(
-            _iter_canonical_json_bytes(
-                supplied,
-                maximum_bytes=MAX_BLOB_BYTES,
-                maximum_bytes_error="record exceeds the single-object size limit",
-            )
-        )
+        # The unsigned record has already passed a streaming byte preflight,
+        # so this canonical materialization is bounded by MAX_BLOB_BYTES plus
+        # the fixed logical-ID field. Keep the shared serializer here to retain
+        # its exact historical depth and byte semantics for Readers/Auditors.
+        object_bytes = canonical_json_bytes(supplied)
     except CanonicalizationError:
         raise MemoryStoreError(
             "record cannot be canonically serialized within the configured bounds"
