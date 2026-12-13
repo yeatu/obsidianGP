@@ -3820,7 +3820,7 @@ def test_v3_store_requires_owner_review_for_supersession_and_allows_reopen() -> 
         "review": {
             "reviewer": "synthetic-owner",
             "reviewed_at": reviewed_at,
-            "outcome": "rejected",
+            "outcome": "superseded",
         },
     })
     superseded["assignment_id"] = logical_record_id(superseded, "assignment_id")
@@ -10695,7 +10695,7 @@ def test_v3_superseded_assignment_releases_cardinality_slot_and_preserves_audita
         review={
             "reviewer": "synthetic-owner",
             "reviewed_at": supersession_time,
-            "outcome": "rejected",
+            "outcome": "superseded",
         },
     )
     superseded_result = store.append_record_v3(
