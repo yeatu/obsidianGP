@@ -1229,6 +1229,60 @@ def test_v3_direct_record_append_rejects_overlong_key_before_value_lookup(
     assert port.commits == 0
 
 
+
+def test_v3_direct_record_append_normalizes_hostile_string_keys_before_duplicate_check() -> None:
+    from collections.abc import Mapping
+    import sfra_memory.event_ledger_v3_store as writer_module
+
+    class HostileKey(str):
+        def __hash__(self):
+            return id(self)
+
+        def __eq__(self, other):
+            return self is other
+
+        def __str__(self):
+            raise AssertionError("caller-controlled __str__ must not run")
+
+    class DuplicateKeys(Mapping):
+        def __init__(self) -> None:
+            self.first = HostileKey("duplicate")
+            self.second = HostileKey("duplicate")
+            self.read_keys: list[str] = []
+
+        def __iter__(self):
+            yield self.first
+            yield self.second
+
+        def __len__(self) -> int:
+            return 2
+
+        def __getitem__(self, key: str) -> int:
+            self.read_keys.append(key)
+            return 1
+
+    record = DuplicateKeys()
+    port = _candidate_port()
+    original_head = port.head
+
+    with pytest.raises(
+        MemoryStoreError,
+        match="record mapping has a non-string or duplicate top-level key",
+    ):
+        MemoryStore(port).append_record_v3(
+            record,
+            record_kind="interaction_record",
+            event_id="store-v3-hostile-record-key-duplicate",
+            actor_type="user",
+            actor_id="synthetic-test",
+            created_at="2026-12-13T12:05:00Z",
+            target_type="interaction",
+        )
+
+    assert record.read_keys == [record.first]
+    assert port.head == original_head
+    assert port.commits == 0
+
 def test_v3_direct_record_append_bounds_aggregate_key_copies_before_lookup(
     monkeypatch,
 ) -> None:
