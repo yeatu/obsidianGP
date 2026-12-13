@@ -4331,6 +4331,82 @@ def test_v3_new_typed_assignment_requires_exact_registry_revision_hash(
     assert len(port.snapshots) == before_snapshots
 
 
+
+
+def test_v3_typed_assignment_accepts_hash_of_prior_immutable_relation_revision() -> None:
+    port, store, taxonomy_sha, original, relation_id, original_hash = (
+        _prepare_v3_typed_assignment_target("relation")
+    )
+    relation_body = original["body"]["relation"]
+    revised = _candidate_relation_record(
+        relation_body["relation_type"],
+        relation_body["source_entity_id"],
+        relation_body["target_entity_id"],
+        relation_body["qualifiers"],
+    )
+    revised["created_at"] = "2026-12-13T00:06:00Z"
+    revised["body"]["label"] = "Synthetic revised assignment target Relation"
+    revised["body"]["content"] = "Synthetic revised Relation description."
+    revised["supersedes"] = original["record_id"]
+    revised["record_id"] = logical_record_id(revised, "record_id")
+    latest = store.append_record_v3(
+        revised,
+        record_kind="knowledge_record",
+        event_id="content-hash-relation-revision",
+        actor_type="system",
+        actor_id="synthetic-content-hash-test",
+        created_at=revised["created_at"],
+        target_type="relation",
+    )
+    assert latest.object_sha256 != original_hash
+
+    assignment = _v3_assignment_with_taxonomy(
+        taxonomy_sha,
+        created_at="2026-12-13T00:07:00Z",
+    )
+    assignment["target"].update({
+        "target_type": "relation",
+        "target_id": relation_id,
+        "content_hash": original_hash,
+    })
+    assignment["assignment_id"] = logical_record_id(assignment, "assignment_id")
+    args = _v3_assignment_args(
+        assignment,
+        "content-hash-prior-immutable-relation-revision",
+    )
+    appended = store.append_record_v3(**args)
+    assert appended.idempotent_replay is False
+    replayed = store.append_record_v3(**args)
+    assert replayed.idempotent_replay is True
+    assert replayed.commit_sha == appended.commit_sha
+    assert replayed.event_sha256 == appended.event_sha256
+
+    from sfra_memory.event_ledger import audit_event_ledger_stream
+    from sfra_memory.reader import MemoryReader
+
+    selected = MemoryReader(port).query_knowledge_records(
+        [{"facet_id": "artifact.kind", "value": "artifact.kind.one"}],
+        states=("proposed",),
+        limit=10,
+        commit_sha=appended.commit_sha,
+    )
+    assert selected["memory_commit_sha"] == appended.commit_sha
+    assert selected["total_matches"] == 1
+    assert selected["results"][0]["record"]["record_id"] == original["record_id"]
+    assert selected["results"][0]["facet_assignments"] == [assignment]
+
+    audited = audit_event_ledger_stream(
+        port,
+        appended.commit_sha,
+        page_size=1,
+        scan_orphan_event_records=True,
+        scan_orphan_facet_assignment_references=True,
+        scan_catalogue_objects=True,
+    )
+    assert audited.complete is True
+    assert audited.facet_assignment_events_verified == 1
+    assert audited.orphan_facet_assignment_reference_count == 0
+
 def test_v3_typed_assignment_accepts_hash_of_prior_immutable_entity_revision() -> None:
     port, store, taxonomy_sha, original, entity_id, original_hash = (
         _prepare_v3_typed_assignment_target("entity")
@@ -6889,8 +6965,106 @@ def test_v3_streaming_encoder_preflights_object_member_count_before_keys_materia
     assert port.commits == 0
     assert len(port.snapshots) == 1
 
+def test_v3_competing_cardinality_one_assignment_reloads_lineage_before_retry() -> None:
+    from sfra_memory.event_ledger import audit_event_ledger_stream
 
-@pytest.mark.parametrize("failure_point", ["evolve", "validate"])
+    port = _candidate_port()
+    taxonomy_sha = _seed_v3_assignment_environment(port)
+    first_store = MemoryStore(port)
+
+    losing_assignment = _v3_assignment_with_taxonomy(
+        taxonomy_sha,
+        value="artifact.kind.one",
+        created_at="2026-12-13T04:20:00Z",
+    )
+    winning_assignment = _v3_assignment_with_taxonomy(
+        taxonomy_sha,
+        value="artifact.kind.two",
+        created_at="2026-12-13T04:20:01Z",
+    )
+    losing_event_id = "store-v3-cardinality-race-loser"
+    winning_event_id = "store-v3-cardinality-race-winner"
+
+    original_commit_files = port.commit_files
+    race = {"pending": True, "winner": None, "commit_attempts": 0}
+
+    def competing_commit_files(updates, *, expected_head, message, branch=BRANCH):
+        race["commit_attempts"] += 1
+        if race["pending"]:
+            race["pending"] = False
+            # The competing writer reads the same pre-assignment HEAD and wins
+            # the first immutable commit. It writes a different value in the
+            # same target/facet cardinality-one group.
+            race["winner"] = MemoryStore(port).append_record_v3(
+                **_v3_assignment_args(
+                    winning_assignment,
+                    winning_event_id,
+                )
+            )
+        return original_commit_files(
+            updates,
+            expected_head=expected_head,
+            message=message,
+            branch=branch,
+        )
+
+    port.commit_files = competing_commit_files
+    with pytest.raises(
+        MemorySchemaError,
+        match="candidate facet assignment failed taxonomy, cardinality or review validation",
+    ):
+        first_store.append_record_v3(
+            **_v3_assignment_args(
+                losing_assignment,
+                losing_event_id,
+            )
+        )
+
+    winner = race["winner"]
+    assert winner is not None
+    assert winner.sequence == 1
+    assert winner.commit_sha == port.head
+    assert race["commit_attempts"] == 2  # stale loser, successful nested winner
+    assert port.commits == 1
+    assert len(port.snapshots) == 2
+    assert port.force_used is False
+
+    final_snapshot = port.snapshots[winner.commit_sha]
+    event_head = json.loads(final_snapshot[EVENT_LEDGER_HEAD_PATH])
+    lineage_head = json.loads(final_snapshot[FACET_ASSIGNMENT_LINEAGE_HEAD_PATH])
+    assert event_head["event_count"] == 1
+    assert event_head["sequence"] == 1
+    assert lineage_head["event_count"] == 1
+    assert lineage_head["assignment_event_count"] == 1
+    assert lineage_head["cardinality_group_count"] == 1
+    assert lineage_head["event_ledger_root_sha256"] == event_head["root_sha256"]
+
+    losing_object_sha = content_digest(canonical_json_bytes(losing_assignment))
+    losing_object_path = (
+        "memory/v1/objects/sha256/"
+        + losing_object_sha.split(":", 1)[1]
+        + ".json"
+    )
+    assert port.read_file(winner.commit_sha, losing_object_path) is None
+    assert port.read_file(winner.commit_sha, winner.object_path) == canonical_json_bytes(
+        winning_assignment
+    )
+
+    audited = audit_event_ledger_stream(
+        port,
+        winner.commit_sha,
+        page_size=1,
+        scan_orphan_event_records=True,
+        scan_orphan_facet_assignment_references=True,
+        scan_catalogue_objects=True,
+    )
+    assert audited.complete is True
+    assert audited.event_count == audited.verified_event_count == 1
+    assert audited.facet_assignment_events_verified == 1
+    assert audited.facet_assignment_cardinality_groups_verified == 1
+    assert audited.orphan_facet_assignment_reference_count == 0
+
+
 def test_v3_store_normalizes_recursive_chunked_entry_schema_validation_before_commit(
     failure_point: str,
     monkeypatch,

@@ -221,13 +221,10 @@ def _iter_canonical_json_bytes(
                     raise MemoryStoreError(
                         "interaction transcript exceeds the configured total size limit"
                     )
-            # Iterate the bounded built-in dict storage directly. Calling an
-            # overridden keys()/__getitem__ on a dict subclass could fabricate
-            # an arbitrarily large key list after the member-count preflight.
+            # Iterate the built-in dict storage directly. Calling overridden
+            # keys() on a dict subclass can fabricate an unbounded key list.
             keys = list(dict.keys(item))
             if any(type(key) is not str for key in keys):
-                # String subclasses can override rich comparisons; sorting them
-                # would execute caller code during canonical serialization.
                 raise CanonicalizationError("object keys must be plain strings")
             try:
                 keys.sort()
