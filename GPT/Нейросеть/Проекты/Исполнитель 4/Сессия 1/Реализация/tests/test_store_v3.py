@@ -4357,12 +4357,6 @@ def test_v3_typed_assignment_accepts_hash_of_prior_immutable_entity_revision() -
     assert audited.orphan_facet_assignment_reference_count == 0
 
 
-@pytest.mark.parametrize("target_type", ["entity", "relation"])
-@pytest.mark.parametrize(
-    "hash_case",
-    ["missing", "null", "mismatched"],
-    ids=["legacy-absent-hash", "legacy-null-hash", "mismatched-hash"],
-)
 def test_v3_typed_relation_assignment_accepts_hash_of_prior_immutable_revision() -> None:
     port, store, taxonomy_sha, original, relation_id, original_hash = (
         _prepare_v3_typed_assignment_target("relation")
@@ -4433,6 +4427,12 @@ def test_v3_typed_relation_assignment_accepts_hash_of_prior_immutable_revision()
     assert audited.orphan_facet_assignment_reference_count == 0
 
 
+@pytest.mark.parametrize("target_type", ["entity", "relation"])
+@pytest.mark.parametrize(
+    "hash_case",
+    ["missing", "null", "mismatched"],
+    ids=["legacy-absent-hash", "legacy-null-hash", "mismatched-hash"],
+)
 def test_v3_reader_binds_typed_registry_assignments_to_exact_revision(
     target_type: str,
     hash_case: str,
