@@ -2941,16 +2941,25 @@ class MemoryStore:
             interaction["entries"] = []
             interaction["transcript_payload"] = manifest
 
-        return self.append_record_v3(
-            interaction,
-            record_kind="interaction_record",
-            event_id=event_id,
-            actor_type=actor_type,
-            actor_id=actor_id,
-            created_at=created_at,
-            target_type="interaction",
-            additional_objects=additional_objects,
-        )
+        try:
+            return self.append_record_v3(
+                interaction,
+                record_kind="interaction_record",
+                event_id=event_id,
+                actor_type=actor_type,
+                actor_id=actor_id,
+                created_at=created_at,
+                target_type="interaction",
+                additional_objects=additional_objects,
+            )
+        except CanonicalizationError:
+            # The streaming preflight is iterative, but the complete record
+            # identity/schema boundary still has a bounded canonical encoder.
+            # Normalize deep or otherwise unrepresentable interaction records
+            # at the public Store API before any commit can be planned.
+            raise MemoryStoreError(
+                "interaction transcript cannot be canonically serialized within the configured bounds"
+            ) from None
 
     def append_artifact_payload_v3(
         self,
