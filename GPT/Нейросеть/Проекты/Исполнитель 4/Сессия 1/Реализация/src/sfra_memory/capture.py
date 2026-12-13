@@ -1001,6 +1001,8 @@ def _write_new_file(
             or path_info.st_size != len(content)
         ):
             raise CaptureError("new inbox file changed while being written")
+        if created_identity is None:
+            raise CaptureError("new inbox file identity could not be verified")
         return created_identity
     except FileExistsError:
         raise CaptureError("inbox file already exists; inbox is append-only") from None
@@ -1061,6 +1063,8 @@ def write_computation_artifact_to_inbox(
             "payloads",
             create=True,
         )
+        assert requests_descriptor is not None
+        assert payloads_descriptor is not None
 
         try:
             os.stat(
