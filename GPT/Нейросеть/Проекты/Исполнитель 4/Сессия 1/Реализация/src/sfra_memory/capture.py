@@ -776,6 +776,8 @@ def _open_directory_child(
                 follow_symlinks=False,
             )
 
+        if stat.S_ISLNK(before.st_mode):
+            raise CaptureError("inbox path must not contain symlinks")
         if not stat.S_ISDIR(before.st_mode):
             raise CaptureError("inbox directory is not a regular directory")
 
