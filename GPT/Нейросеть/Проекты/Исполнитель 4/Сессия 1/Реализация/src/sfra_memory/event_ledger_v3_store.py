@@ -542,12 +542,24 @@ def _prepare_payload(
     extras: dict[str, bytes] = {}
     if additional_objects is not None:
         try:
-            iterator = iter(additional_objects)
-            for path in iterator:
+            # Bypass caller overrides on dict subclasses. For other Mapping
+            # implementations, preserve bounded protocol iteration.
+            if isinstance(additional_objects, dict):
+                iterator = iter(dict.items(additional_objects))
+                is_builtin_dict = True
+            else:
+                iterator = iter(additional_objects)
+                is_builtin_dict = False
+            for item in iterator:
                 if len(extras) >= _MAX_V3_INPUT_MAPPING_ITEMS:
                     raise MemoryStoreError(
                         "additional payload object set exceeds its hard item limit"
                     )
+                if is_builtin_dict:
+                    path, chunk = item
+                else:
+                    path = item
+                    chunk = additional_objects[path]
                 if not isinstance(path, str):
                     raise MemoryStoreError(
                         "additional payload chunks must map canonical paths to non-empty bytes"
@@ -561,7 +573,6 @@ def _prepare_payload(
                     raise MemoryStoreError(
                         "additional payload object mapping contains a duplicate path"
                     )
-                chunk = additional_objects[path]
                 if type(chunk) is not bytes or not chunk:
                     raise MemoryStoreError(
                         "additional payload chunks must map canonical paths to non-empty bytes"
@@ -842,11 +853,22 @@ def append_record_v3(
         # Public callers may supply custom Mapping implementations whose
         # __len__ is inaccurate or whose iterator is very large. Bound the
         # traversal before copying top-level entries.
-        for key in record:
+        if isinstance(record, dict):
+            iterator = iter(dict.items(record))
+            is_builtin_dict = True
+        else:
+            iterator = iter(record)
+            is_builtin_dict = False
+        for item in iterator:
             if len(supplied) >= _MAX_V3_INPUT_MAPPING_ITEMS:
                 raise MemoryStoreError(
                     "record exceeds the configured object member-count limit"
                 )
+            if is_builtin_dict:
+                key, item_value = item
+            else:
+                key = item
+                item_value = record[key]
             if not isinstance(key, str):
                 raise MemoryStoreError(
                     "record mapping has a non-string or duplicate top-level key"
@@ -856,7 +878,7 @@ def append_record_v3(
                 raise MemoryStoreError(
                     "record mapping has a non-string or duplicate top-level key"
                 )
-            supplied[canonical_key] = record[key]
+            supplied[canonical_key] = item_value
     except MemoryStoreError:
         raise
     except Exception:
