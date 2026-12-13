@@ -4565,3 +4565,42 @@ def test_v3_lineage_bootstrap_normalizes_corrupt_index_nodes_to_memory_store_err
     assert len(port.snapshots) == before_snapshots
     assert port.read_file(legacy_head, missing_child_path) is not None
     assert port.read_file(descendant, missing_child_path) is None
+
+
+def test_v3_store_normalizes_chunked_entry_canonicalization_recursion_before_commit(monkeypatch) -> None:
+    from sfra_memory import event_ledger_v3_store as v3_store_module
+
+    record, additional = _chunked_interaction()
+    port = _candidate_port()
+    original_head = port.head
+    original_canonical = v3_store_module.canonical_json_bytes
+
+    def fail_canonicalize_message(value):
+        if isinstance(value, dict) and value.get("entry_type") == "message":
+            raise RecursionError("synthetic canonical serialization depth overflow")
+        return original_canonical(value)
+
+    # JSON decoding of the entry succeeds. Force only the subsequent canonical
+    # serialization step to overflow so this covers the second recursion site
+    # independently from the existing 10,000-level raw_decode regression.
+    monkeypatch.setattr(
+        v3_store_module,
+        "canonical_json_bytes",
+        fail_canonicalize_message,
+    )
+
+    with pytest.raises(
+        MemoryStoreError,
+        match="chunked interaction transcript is not canonical JSON entries",
+    ):
+        MemoryStore(port).append_record_v3(
+            **_append_args(
+                "store-v3-canonicalization-recursion",
+                record,
+                additional,
+            )
+        )
+
+    assert port.head == original_head
+    assert port.commits == 0
+    assert len(port.snapshots) == 1
