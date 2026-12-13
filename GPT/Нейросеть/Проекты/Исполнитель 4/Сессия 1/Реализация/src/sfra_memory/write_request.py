@@ -134,6 +134,12 @@ def _read_regular_file(path: Path, root: Path, *, max_bytes: int) -> bytes:
             raise MemoryWriteRequestError(
                 "inbox input is outside the configured root"
             ) from None
+        if not relative.parts or any(
+            component in {"", ".", ".."} for component in relative.parts
+        ):
+            raise MemoryWriteRequestError(
+                "inbox input path contains an unsafe component"
+            )
         current = root_abs
         for part in relative.parts:
             current = current / part
