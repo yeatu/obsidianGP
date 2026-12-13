@@ -698,6 +698,39 @@ def test_openat_capability_accepts_complete_race_safe_posix_support() -> None:
     assert write_request_module._supports_open_dir_fd(platform) is True
 
 
+def test_regular_file_reader_rejects_parent_traversal_that_reenters_root(
+    tmp_path,
+    monkeypatch,
+) -> None:
+    import sfra_memory.write_request as write_request_module
+
+    root = tmp_path / "checked"
+    root.mkdir()
+    target = root / "payload.bin"
+    target.write_bytes(b"safe")
+    traversal = root / ".." / root.name / "payload.bin"
+    opened: list[object] = []
+    original_open = write_request_module.os.open
+
+    def observe_open(path, flags, *args, **kwargs):
+        opened.append(path)
+        return original_open(path, flags, *args, **kwargs)
+
+    monkeypatch.setattr(write_request_module.os, "open", observe_open)
+
+    with pytest.raises(
+        MemoryWriteRequestError,
+        match="inbox input path contains an unsafe component",
+    ):
+        write_request_module._read_regular_file(
+            traversal,
+            root,
+            max_bytes=16,
+        )
+
+    assert opened == []
+
+
 def test_regular_file_reader_normalizes_value_error_from_openat(
     tmp_path,
     monkeypatch,
