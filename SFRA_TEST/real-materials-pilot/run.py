@@ -43,7 +43,10 @@ def sha256_text(value: str) -> str:
 
 def list_markdown_files(vault_root: Path) -> list[Path]:
     """Enumerate Markdown files without following symlinks or special files."""
-    root_candidate = vault_root.absolute()
+    try:
+        root_candidate = vault_root.absolute()
+    except (OSError, RuntimeError):
+        raise PilotFailure("source root cannot be resolved safely") from None
     for component in (root_candidate, *root_candidate.parents):
         try:
             if component.is_symlink():
