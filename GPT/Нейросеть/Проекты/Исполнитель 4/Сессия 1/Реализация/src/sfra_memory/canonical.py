@@ -75,12 +75,15 @@ def _check_unicode(value: Any, path: str = "$") -> None:
             continue
 
         if isinstance(current, str):
-            if current != unicodedata.normalize("NFC", current):
+            if not unicodedata.is_normalized("NFC", current):
                 location = _format_unicode_path(current_path)
                 raise CanonicalizationError(
                     f"{location} must use Unicode NFC normalization"
                 )
-            if any(unicodedata.category(char) == "Cs" for char in current):
+            if any(
+                unicodedata.category(char) == "Cs"
+                for char in str.__iter__(current)
+            ):
                 location = _format_unicode_path(current_path)
                 raise CanonicalizationError(
                     f"{location} contains an unpaired surrogate"
