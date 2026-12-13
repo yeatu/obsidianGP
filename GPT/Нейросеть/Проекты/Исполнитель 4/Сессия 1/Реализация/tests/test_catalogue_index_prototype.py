@@ -933,7 +933,10 @@ def test_bplus_item_iterator_can_clear_each_node_without_changing_default_cache_
     [
         pytest.param("ordered", True, "ordered index keys", id="ordered-bool-is-not-int-sequence"),
         pytest.param("ordered", "1", "ordered index keys", id="ordered-string-is-not-int-sequence"),
+        pytest.param("ordered", -1, "ordered index keys", id="ordered-negative-sequence"),
+        pytest.param("ordered", 1.5, "ordered index keys", id="ordered-float-is-not-int-sequence"),
         pytest.param("mapping", 1, "full sha256", id="mapping-rejects-integer-key"),
+        pytest.param("mapping", None, "full sha256", id="mapping-rejects-none-key"),
         pytest.param("membership", False, "full sha256", id="membership-rejects-bool-key"),
         pytest.param("mapping", "not-a-digest", "full sha256", id="mapping-rejects-malformed-digest"),
     ],
@@ -952,3 +955,118 @@ def test_bplus_point_lookup_rejects_malformed_key_before_loading_root(
     monkeypatch.setattr(tree, "_load", unexpected_load)
     with pytest.raises(CatalogueIndexError, match=message):
         tree.get(invalid_key)  # type: ignore[arg-type]
+
+
+def test_persisted_point_lookup_rejects_malformed_child_descriptors_before_child_refs(
+    kind: str,
+    corruption: str,
+    message: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sfra_memory.catalogue_index as catalogue_index
+
+    keys = sorted(digest_for(number) for number in range(513))
+    if kind == "ordered":
+        source_tree = PersistentBPlusTree.bulk_load(
+            "ordered",
+            enumerate(digest_for(10_000 + position) for position in range(len(keys))),
+            leaf_capacity=8,
+            fanout=8,
+        )
+    elif kind == "membership":
+        source_tree = PersistentBPlusTree.bulk_load(
+            "membership",
+            ((key, key) for key in keys),
+            leaf_capacity=8,
+            fanout=8,
+        )
+    else:
+        source_tree = PersistentBPlusTree.bulk_load(
+            "mapping",
+            (
+                (key, digest_for(20_000 + position))
+                for position, key in enumerate(keys)
+            ),
+            leaf_capacity=8,
+            fanout=8,
+        )
+
+    root_node = json.loads(source_tree.nodes[source_tree.root.sha256])
+    children = root_node["children"]
+    assert len(children) >= 2
+    first = children[0]
+    second = children[1]
+
+    if corruption == "child_sha":
+        first["sha256"] = "sha256:not-a-valid-digest"
+    elif corruption == "child_count_bool":
+        first["count"] = True
+    elif corruption == "ordered_min_type":
+        first["min"] = str(first["min"])
+    elif corruption == "ordered_count_mismatch":
+        first["count"] += 1
+    elif corruption == "ordered_gap":
+        second["min"] = first["max"] + 2
+        second["count"] = second["max"] - second["min"] + 1
+    elif corruption == "ordered_max_before_min":
+        first["max"] = first["min"] - 1
+    elif corruption == "child_count_zero":
+        first["count"] = 0
+    elif corruption == "mapping_min_invalid":
+        first["min"] = "sha256:" + ("z" * 64)
+    elif corruption == "membership_max_invalid":
+        first["max"] = "sha256:" + ("z" * 64)
+    elif corruption == "extra_field":
+        first["unexpected"] = True
+    elif corruption == "one_child":
+        root_node["children"] = [first]
+    elif corruption == "fanout_overflow":
+        root_node["children"] = children + [
+            dict(first) for _ in range(source_tree.fanout - len(children) + 1)
+        ]
+    elif corruption == "overlap":
+        second["min"] = first["max"]
+    else:
+        raise AssertionError(f"unhandled synthetic descriptor corruption: {corruption}")
+
+    raw_root = canonical_json_bytes(root_node)
+    root_digest = content_digest(raw_root)
+    root_ref = NodeRef(
+        root_digest,
+        source_tree.root.minimum,
+        source_tree.root.maximum,
+        source_tree.root.count,
+    )
+    root_path = INDEX_NODE_PATH_PREFIX + root_digest.split(":", 1)[1] + ".json"
+    port = InMemoryPinnedReadPort({root_path: raw_root})
+    commit_sha = "c" * 40
+
+    original_node_ref = catalogue_index.NodeRef
+    constructed_refs: list[str] = []
+
+    def track_node_ref(sha256, minimum, maximum, count):
+        constructed_refs.append(sha256)
+        return original_node_ref(sha256, minimum, maximum, count)
+
+    monkeypatch.setattr(catalogue_index, "NodeRef", track_node_ref)
+    with pytest.raises(CatalogueIndexError, match=message):
+        PersistentBPlusTree.from_persisted_root(
+            kind,
+            root_ref,
+            leaf_capacity=source_tree.leaf_capacity,
+            fanout=source_tree.fanout,
+            port=port,
+            commit_sha=commit_sha,
+            node_path_prefix=INDEX_NODE_PATH_PREFIX,
+            node_path_sharded=False,
+        )
+
+    # Descriptor validation must finish from the root blob itself. It cannot
+    # construct a temporary NodeRef for every sibling or hydrate any child.
+    assert constructed_refs == []
+    assert port.calls == [
+        (
+            commit_sha,
+            root_path,
+        )
+    ]
