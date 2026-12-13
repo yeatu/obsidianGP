@@ -135,7 +135,52 @@ class FakeGitDataPort:
                         "capture_mode": {"enum": ["full_transcript","structured","summary","decision_log","mixed"]},
                         "created_at": {"type": "string", "format":"date-time"},
                         "participants": {"type":"array", "minItems":1},
-                        "entries": {"type":"array"},
+                        "entries": {
+                            "type": "array",
+                            "items": {
+                                "type": "object",
+                                "additionalProperties": False,
+                                "required": ["entry_id", "entry_type", "created_at", "content"],
+                                "properties": {
+                                    "entry_id": {"type": "string"},
+                                    "entry_type": {
+                                        "enum": [
+                                            "message", "summary", "decision", "open_question",
+                                            "intent", "constraint", "correction", "tool_event",
+                                            "attachment_ref"
+                                        ]
+                                    },
+                                    "created_at": {"type": "string", "format": "date-time"},
+                                    "speaker_id": {"type": ["string", "null"]},
+                                    "content": {"type": "string"},
+                                    "content_format": {
+                                        "enum": ["plain_text", "markdown", "json", "reference"]
+                                    },
+                                    "reply_to": {"type": ["string", "null"]},
+                                    "attachments": {
+                                        "type": "array",
+                                        "items": {
+                                            "type": "object",
+                                            "additionalProperties": False,
+                                            "required": ["media_type", "reference"],
+                                            "properties": {
+                                                "media_type": {"type": "string"},
+                                                "reference": {"type": "string"},
+                                                "sha256": {
+                                                    "type": ["string", "null"],
+                                                    "pattern": "^sha256:[0-9a-f]{64}$"
+                                                },
+                                                "byte_size": {
+                                                    "type": ["integer", "null"],
+                                                    "minimum": 0
+                                                }
+                                            }
+                                        }
+                                    },
+                                    "tags": {"type": "array", "items": {"type": "string"}}
+                                }
+                            }
+                        },
                         "state": {"enum":["open","closed","superseded","archived"]},
                         "interaction_id": {"type":"string"}
                     }
@@ -1003,14 +1048,27 @@ def test_exact_idempotent_replay_does_not_require_revalidating_immutable_schema(
         target_type="interaction",
     )
     first = store.append_record(**args)
-    del port.snapshots[port.head][SCHEMA]
+    original_schema = port.read_file(first.commit_sha, SCHEMA)
+    assert original_schema is not None
+    schema_less_commit = port.commit_files(
+        {},
+        expected_head=first.commit_sha,
+        message="synthetic descendant missing replay schema",
+        branch=BRANCH,
+        remove_paths=(SCHEMA,),
+    )
+    assert schema_less_commit != first.commit_sha
+    assert port.read_file(first.commit_sha, SCHEMA) == original_schema
+    assert port.read_file(schema_less_commit, SCHEMA) is None
 
     replay = store.append_record(**args)
 
     assert first.idempotent_replay is False
     assert replay.idempotent_replay is True
     assert replay.object_sha256 == first.object_sha256
-    assert len(port.snapshots) == 2
+    assert port.head == schema_less_commit
+    assert port.commits == 2
+    assert len(port.snapshots) == 3
 
 
 
@@ -2070,9 +2128,19 @@ def test_v2_writer_detects_a_corrupt_current_event_tail_before_append():
         created_at="2026-12-09T12:00:00Z",
         target_type="interaction",
     )
-    current_head = json.loads(port.snapshots[port.head][EVENT_LEDGER_HEAD_PATH])
+    current_head = json.loads(port.read_file(first.commit_sha, EVENT_LEDGER_HEAD_PATH))
     tail_path = event_record_path(current_head["event_sha256"])
-    port.snapshots[port.head][tail_path] += b" "
+    original_tail = port.read_file(first.commit_sha, tail_path)
+    assert original_tail is not None
+    corrupt_descendant = port.commit_files(
+        {tail_path: original_tail + b" "},
+        expected_head=first.commit_sha,
+        message="synthetic descendant with corrupt EventRecord tail",
+        branch=BRANCH,
+    )
+    assert corrupt_descendant != first.commit_sha
+    assert port.read_file(first.commit_sha, tail_path) == original_tail
+    assert port.read_file(corrupt_descendant, tail_path) == original_tail + b" "
     with pytest.raises(MemoryStoreError, match="missing or corrupt tail event"):
         store.append_record_v2(
             sample_interaction("next turn"),
@@ -2083,8 +2151,9 @@ def test_v2_writer_detects_a_corrupt_current_event_tail_before_append():
             created_at="2026-12-09T12:01:00Z",
             target_type="interaction",
         )
-    assert port.head == first.commit_sha
-    assert len(port.snapshots) == 2
+    assert port.head == corrupt_descendant
+    assert port.commits == 2
+    assert len(port.snapshots) == 3
 
 
 
@@ -2458,3 +2527,192 @@ def test_v2_high_level_interaction_normalizes_canonicalization_value_errors_befo
     assert port.head == original_head
     assert port.commits == 0
     assert len(port.snapshots) == 1
+
+
+def test_v2_store_validates_entity_and_relation_facet_targets_on_exact_knowledge_root() -> None:
+    port = make_v2_fake_port()
+    _install_candidate_knowledge_schema(port)
+    taxonomy_sha = seed_candidate_assignment_environment(port)
+    snapshot = port.snapshots[port.head]
+
+    taxonomy_path = "memory/v1/taxonomy/core-v1.json"
+    taxonomy = json.loads(snapshot[taxonomy_path])
+    taxonomy["facets"][0]["applies_to"] = ["artifact", "entity", "relation"]
+    taxonomy_raw = canonical_json_bytes(taxonomy)
+    taxonomy_sha = content_digest(taxonomy_raw)
+    snapshot[taxonomy_path] = taxonomy_raw
+    catalogue = json.loads(snapshot[CATALOGUE])
+    catalogue["taxonomy"]["sha256"] = taxonomy_sha
+    snapshot[CATALOGUE] = canonical_json_bytes(catalogue)
+
+    assignment_schema_path = "memory/v1/schemas/facet-assignment.schema.json"
+    assignment_schema = json.loads(snapshot[assignment_schema_path])
+    target_schema = assignment_schema["properties"]["target"]
+    target_schema["required"] = ["target_type", "target_id"]
+    target_schema["properties"]["target_type"] = {
+        "enum": ["artifact", "entity", "relation"]
+    }
+    snapshot[assignment_schema_path] = canonical_json_bytes(assignment_schema)
+
+    store = MemoryStore(port)
+    entity_a = _candidate_entity_record(
+        "sfra", "person", "fixture/person/v2-facet-target-a", "V2 target A"
+    )
+    entity_b = _candidate_entity_record(
+        "sfra", "person", "fixture/person/v2-facet-target-b", "V2 target B"
+    )
+    _append_candidate_entity_record(store, entity_a, "v2-target-entity-a", "entity")
+    _append_candidate_entity_record(store, entity_b, "v2-target-entity-b", "entity")
+
+    relation = _candidate_relation_record(
+        "supports",
+        entity_a["body"]["entity"]["entity_id"],
+        entity_b["body"]["entity"]["entity_id"],
+        {"scope": "v2-facet-target"},
+    )
+    _append_candidate_entity_record(store, relation, "v2-target-relation", "relation")
+
+    def assignment_for(target_type: str, target_id: str, created_at: str) -> dict:
+        value = make_candidate_assignment(created_at=created_at)
+        value["target"] = {
+            "target_type": target_type,
+            "target_id": target_id,
+        }
+        value["taxonomy"]["taxonomy_sha256"] = taxonomy_sha
+        value["assignment_id"] = logical_record_id(value, "assignment_id")
+        return value
+
+    entity_assignment = assignment_for(
+        "entity",
+        entity_a["body"]["entity"]["entity_id"],
+        "2026-12-09T12:10:00Z",
+    )
+    entity_result = store.append_record_v2(
+        entity_assignment,
+        record_kind="facet_assignment",
+        event_id="v2-valid-entity-facet-target",
+        actor_type="assistant",
+        actor_id="model",
+        created_at=entity_assignment["created_at"],
+        target_type="facet_assignment",
+    )
+
+    relation_assignment = assignment_for(
+        "relation",
+        relation["body"]["relation"]["relation_id"],
+        "2026-12-09T12:11:00Z",
+    )
+    relation_result = store.append_record_v2(
+        relation_assignment,
+        record_kind="facet_assignment",
+        event_id="v2-valid-relation-facet-target",
+        actor_type="assistant",
+        actor_id="model",
+        created_at=relation_assignment["created_at"],
+        target_type="facet_assignment",
+    )
+
+    before_head = port.head
+    before_commits = port.commits
+    before_snapshots = len(port.snapshots)
+
+    for target_type, missing_target_id, event_id, timestamp in (
+        ("entity", "ent:" + "f" * 64, "v2-missing-entity-facet-target", "2026-12-09T12:12:00Z"),
+        ("relation", "rel:" + "f" * 64, "v2-missing-relation-facet-target", "2026-12-09T12:13:00Z"),
+    ):
+        orphan = assignment_for(target_type, missing_target_id, timestamp)
+        with pytest.raises(MemoryStoreError, match="candidate facet assignment .* target is missing"):
+            store.append_record_v2(
+                orphan,
+                record_kind="facet_assignment",
+                event_id=event_id,
+                actor_type="assistant",
+                actor_id="model",
+                created_at=timestamp,
+                target_type="facet_assignment",
+            )
+        assert port.head == before_head
+        assert port.commits == before_commits
+        assert len(port.snapshots) == before_snapshots
+
+    assert entity_result.sequence == 4
+    assert relation_result.sequence == 5
+    assert port.head == relation_result.commit_sha
+
+
+def test_v2_writer_rejects_unreconciled_assignment_predecessor_shapes_before_commit() -> None:
+    port = make_v2_fake_port()
+    taxonomy_sha = seed_candidate_assignment_environment(port)
+    store = MemoryStore(port)
+
+    proposal = make_candidate_assignment()
+    proposal["taxonomy"]["taxonomy_sha256"] = taxonomy_sha
+    proposal["assignment_id"] = logical_record_id(proposal, "assignment_id")
+    first = store.append_record_v2(
+        proposal,
+        record_kind="facet_assignment",
+        event_id="v2-lineage-predecessor-root",
+        actor_type="assistant",
+        actor_id="model",
+        created_at=proposal["created_at"],
+        target_type="facet_assignment",
+    )
+    before_head = port.head
+    before_commits = port.commits
+    before_snapshots = len(port.snapshots)
+
+    proposed_child = dict(proposal)
+    proposed_child.update({
+        "state": "proposed",
+        "origin": "model",
+        "created_at": "2026-12-09T10:01:00Z",
+        "supersedes": proposal["assignment_id"],
+        "review": None,
+    })
+    proposed_child["assignment_id"] = logical_record_id(
+        proposed_child,
+        "assignment_id",
+    )
+    with pytest.raises(
+        MemorySchemaError,
+        match="candidate facet assignment failed",
+    ):
+        store.append_record_v2(
+            proposed_child,
+            record_kind="facet_assignment",
+            event_id="v2-proposed-assignment-with-predecessor",
+            actor_type="assistant",
+            actor_id="model",
+            created_at=proposed_child["created_at"],
+            target_type="facet_assignment",
+        )
+
+    superseded_child = dict(proposal)
+    superseded_child.update({
+        "state": "superseded",
+        "origin": "model",
+        "created_at": "2026-12-09T10:02:00Z",
+        "supersedes": proposal["assignment_id"],
+        "review": None,
+    })
+    superseded_child["assignment_id"] = logical_record_id(
+        superseded_child,
+        "assignment_id",
+    )
+    with pytest.raises(
+        MemorySchemaError,
+        match="candidate facet assignment failed",
+    ):
+        store.append_record_v2(
+            superseded_child,
+            record_kind="facet_assignment",
+            event_id="v2-superseded-assignment-with-predecessor",
+            actor_type="assistant",
+            actor_id="model",
+            created_at=superseded_child["created_at"],
+            target_type="facet_assignment",
+        )
+
+    assert port.head == before_head == first.commit_sha
+    assert port.commits == before_commits == 1
+    assert len(port.snapshots) == before_snapshots == 2
