@@ -11493,6 +11493,43 @@ def test_v3_reader_fails_closed_on_catalogued_assignment_without_event_lineage(
         )
     )
 
+    # Keep the catalogue and lineage assignment counts equal: the synthetic
+    # tamper replaces a second legitimate catalogue digest with an unindexed
+    # successor object, rather than merely appending an extra list entry.
+    second_artifact = dict(artifact)
+    second_artifact["created_at"] = "2026-12-13T04:50:30Z"
+    appended_second_artifact = store.append_artifact_payload_v3(
+        second_artifact,
+        artifact_payload,
+        event_id=f"reader-forged-successor-second-artifact-{query_api}",
+        actor_type="system",
+        actor_id="synthetic-test",
+        created_at=second_artifact["created_at"],
+    )
+    second_persisted_artifact = json.loads(
+        port.snapshots[appended_second_artifact.commit_sha][appended_second_artifact.object_path]
+    )
+    unrelated = _v3_assignment_with_taxonomy(
+        taxonomy_sha,
+        value="artifact.kind.one",
+        origin="rule",
+        created_at="2026-12-13T04:51:30Z",
+    )
+    unrelated["target"].update({
+        "target_id": appended_second_artifact.logical_id,
+        "content_hash": second_persisted_artifact["payload"]["sha256"],
+        "source_commit_sha": source_commit,
+    })
+    unrelated["assignment_id"] = logical_record_id(unrelated, "assignment_id")
+    appended_unrelated = store.append_record_v3(
+        **_v3_assignment_args(
+            unrelated,
+            f"reader-forged-successor-unrelated-{query_api}",
+            actor_type="system",
+            actor_id="synthetic-rule",
+        )
+    )
+
     # This schema-valid owner-marker-shaped object is not in the EventLedger
     # nor in the lineage roots. Inject it into the exact snapshot and bypass
     # only the catalogue family page so Reader exercises the object it would
@@ -11513,7 +11550,7 @@ def test_v3_reader_fails_closed_on_catalogued_assignment_without_event_lineage(
     forged_bytes = canonical_json_bytes(forged)
     forged_digest = content_digest(forged_bytes)
     forged_path = f"memory/v1/objects/sha256/{forged_digest.split(':', 1)[1]}.json"
-    port.snapshots[appended_parent.commit_sha][forged_path] = forged_bytes
+    port.snapshots[appended_unrelated.commit_sha][forged_path] = forged_bytes
 
     reader = MemoryReader(port)
     original_family_digests = reader._catalogue_family_digests
@@ -11526,7 +11563,11 @@ def test_v3_reader_fails_closed_on_catalogued_assignment_without_event_lineage(
             maximum=maximum,
         )
         if family == "facet_assignments":
-            return [*digests, forged_digest]
+            assert digests == [
+                appended_parent.object_sha256,
+                appended_unrelated.object_sha256,
+            ]
+            return [digests[0], forged_digest]
         return digests
 
     monkeypatch.setattr(
@@ -11542,7 +11583,7 @@ def test_v3_reader_fails_closed_on_catalogued_assignment_without_event_lineage(
                 required_facets,
                 states=("proposed", "superseded"),
                 limit=10,
-                commit_sha=appended_parent.commit_sha,
+                commit_sha=appended_unrelated.commit_sha,
             )
         else:
             reader.query_memory_records(
@@ -11550,12 +11591,12 @@ def test_v3_reader_fails_closed_on_catalogued_assignment_without_event_lineage(
                 states=("proposed", "superseded"),
                 families=("knowledge",),
                 limit=10,
-                commit_sha=appended_parent.commit_sha,
+                commit_sha=appended_unrelated.commit_sha,
             )
 
     # No public query may turn an unindexed supersedes marker into a
     # suppression edge for the exact, persisted predecessor.
     assert parent["assignment_id"] not in reader._validated_assignment_successor_ids.get(
-        appended_parent.commit_sha,
+        appended_unrelated.commit_sha,
         frozenset(),
     )
