@@ -107,6 +107,7 @@ _KIND_METADATA = {
 }
 _CATALOGUE_PATH = f"{MEMORY_ROOT}catalogue/current.json"
 _LEGACY_HEAD_PATH = f"{MEMORY_ROOT}ledger/HEAD.json"
+_MAX_V3_INPUT_MAPPING_ITEMS = 50_000
 
 
 @dataclass(frozen=True, slots=True)
@@ -535,14 +536,41 @@ def _prepare_payload(
     namespace = _KIND_METADATA[record_kind][5]
     if additional_objects is not None and not isinstance(additional_objects, Mapping):
         raise MemoryStoreError("additional_objects must be a path-to-bytes mapping")
-    extras = dict(additional_objects or {})
-    if len(extras) > 50_000:
-        raise MemoryStoreError("additional payload object set exceeds its hard item limit")
-    for path, chunk in extras.items():
-        if not isinstance(path, str) or not isinstance(chunk, bytes) or not chunk:
-            raise MemoryStoreError("additional payload chunks must map canonical paths to non-empty bytes")
-        if len(chunk) > MAX_BLOB_BYTES:
-            raise MemoryStoreError("additional payload chunk exceeds the single-blob size limit")
+    # Enforce the item ceiling while traversing the caller-controlled Mapping.
+    # Do not materialize an unbounded dict before checking its size.
+    extras: dict[str, bytes] = {}
+    if additional_objects is not None:
+        try:
+            iterator = iter(additional_objects)
+            for path in iterator:
+                if len(extras) >= _MAX_V3_INPUT_MAPPING_ITEMS:
+                    raise MemoryStoreError(
+                        "additional payload object set exceeds its hard item limit"
+                    )
+                if not isinstance(path, str):
+                    raise MemoryStoreError(
+                        "additional payload chunks must map canonical paths to non-empty bytes"
+                    )
+                chunk = additional_objects[path]
+                if not isinstance(chunk, bytes) or not chunk:
+                    raise MemoryStoreError(
+                        "additional payload chunks must map canonical paths to non-empty bytes"
+                    )
+                if len(chunk) > MAX_BLOB_BYTES:
+                    raise MemoryStoreError(
+                        "additional payload chunk exceeds the single-blob size limit"
+                    )
+                if path in extras:
+                    raise MemoryStoreError(
+                        "additional payload object mapping contains a duplicate path"
+                    )
+                extras[path] = chunk
+        except MemoryStoreError:
+            raise
+        except Exception:
+            raise MemoryStoreError(
+                "additional payload object mapping could not be enumerated safely"
+            ) from None
 
     manifest_key = "transcript_payload" if record_kind == "interaction_record" else "payload"
     manifest_value = supplied.get(manifest_key)
@@ -808,7 +836,27 @@ def append_record_v3(
     store._parse_time(created_at)
 
     id_field, schema_name, catalogue_key, default_event_type, _target, _namespace = _KIND_METADATA[record_kind]
-    supplied = dict(record)
+    supplied: dict[str, Any] = {}
+    try:
+        # Public callers may supply custom Mapping implementations whose
+        # __len__ is inaccurate or whose iterator is very large. Bound the
+        # traversal before copying top-level entries.
+        for key in record:
+            if len(supplied) >= _MAX_V3_INPUT_MAPPING_ITEMS:
+                raise MemoryStoreError(
+                    "record exceeds the configured object member-count limit"
+                )
+            if not isinstance(key, str) or key in supplied:
+                raise MemoryStoreError(
+                    "record mapping has a non-string or duplicate top-level key"
+                )
+            supplied[key] = record[key]
+    except MemoryStoreError:
+        raise
+    except Exception:
+        raise MemoryStoreError(
+            "record mapping could not be enumerated safely"
+        ) from None
     computed_id = logical_record_id(supplied, id_field)
     existing_id = supplied.get(id_field)
     if existing_id is not None and existing_id != computed_id:
