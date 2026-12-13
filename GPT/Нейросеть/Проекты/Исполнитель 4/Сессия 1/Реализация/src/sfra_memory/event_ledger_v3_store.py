@@ -827,12 +827,6 @@ def append_record_v3(
         raise ValueError("target_type is required")
     if expected_target is not None and target_type != expected_target:
         raise ValueError(f"{record_kind} events require target_type={expected_target!r}")
-    if (
-        record_kind == "knowledge_record"
-        and record.get("record_kind") in {"entity", "relation"}
-        and target_type != record.get("record_kind")
-    ):
-        raise ValueError("entity/relation knowledge events require a matching target_type")
     if not isinstance(created_at, str):
         raise ValueError("created_at must be an ISO-8601 string")
     store._parse_time(created_at)
@@ -859,6 +853,12 @@ def append_record_v3(
         raise MemoryStoreError(
             "record mapping could not be enumerated safely"
         ) from None
+    if (
+        record_kind == "knowledge_record"
+        and supplied.get("record_kind") in {"entity", "relation"}
+        and target_type != supplied.get("record_kind")
+    ):
+        raise ValueError("entity/relation knowledge events require a matching target_type")
     try:
         # Compute the logical ID incrementally under the same Blob ceiling.
         # Do not call logical_record_id(), which materializes an unbounded byte string.
