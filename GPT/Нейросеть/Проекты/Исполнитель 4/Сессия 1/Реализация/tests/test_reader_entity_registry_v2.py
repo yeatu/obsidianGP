@@ -13,7 +13,7 @@ from sfra_memory.reader import MemoryReadError, MemoryReader
 BRANCH = "sfra-memory"
 COMMIT = "c" * 40
 CATALOGUE_PATH = "memory/v1/catalogue/current.json"
-TAXONOMY_PATH = "memory/v1/taxonomy/core-v2-review.json"
+TAXONOMY_PATH = "memory/v1/taxonomy/core-v1.json"
 FAMILIES = (
     "knowledge_records",
     "interaction_records",
@@ -107,8 +107,16 @@ def _taxonomy():
         "format": "sfra.facet-taxonomy.v1",
         "schema_version": 1,
         "taxonomy_id": "sfra.core",
-        "version": 2,
-        "status": "review",
+        "version": 1,
+        "status": "active",
+        "created_at": "2026-12-11T00:00:00Z",
+        "parent_taxonomy": None,
+        "description": "Synthetic genesis taxonomy for candidate V2 Entity Registry fixtures.",
+        "review": {
+            "reviewer": "owner",
+            "reviewed_at": "2026-12-11T00:00:00Z",
+            "outcome": "approved",
+        },
         "facets": [{
             "facet_id": "entity.kind",
             "parent_id": None,
@@ -166,6 +174,10 @@ def _assignment(entity_id: str, *, target_type: str = "entity", facet_id: str = 
 
 def _registry_port(records, assignments=(), *, bad_object_digest=False):
     port = ExactCommitRegistryPort()
+    taxonomy = _taxonomy()
+    taxonomy_bytes = canonical_json_bytes(taxonomy)
+    taxonomy_sha = content_digest(taxonomy_bytes)
+    port.files[TAXONOMY_PATH] = taxonomy_bytes
     record_digests: list[str] = []
     for record in records:
         raw = canonical_json_bytes(record)
@@ -176,6 +188,8 @@ def _registry_port(records, assignments=(), *, bad_object_digest=False):
 
     assignment_digests: list[str] = []
     for assignment in assignments:
+        assignment["taxonomy"]["taxonomy_sha256"] = taxonomy_sha
+        assignment["assignment_id"] = logical_record_id(assignment, "assignment_id")
         raw = canonical_json_bytes(assignment)
         digest = content_digest(raw)
         assignment_digests.append(digest)
@@ -209,10 +223,6 @@ def _registry_port(records, assignments=(), *, bad_object_digest=False):
                     INDEX_NODE_PATH_PREFIX + node_digest.split(":", 1)[1] + ".json"
                 ] = node_bytes
 
-    taxonomy = _taxonomy()
-    taxonomy_bytes = canonical_json_bytes(taxonomy)
-    taxonomy_sha = content_digest(taxonomy_bytes)
-    port.files[TAXONOMY_PATH] = taxonomy_bytes
     port.files[CATALOGUE_PATH] = canonical_json_bytes({
         "format": "sfra.memory.catalogue.v2",
         "schema_version": 2,
@@ -231,6 +241,23 @@ def _registry_port(records, assignments=(), *, bad_object_digest=False):
         "event_head": None,
         "updated_at": None,
     })
+    from _reader_event_ledger_fixture import install_reader_event_ledger
+
+    event_entries = [
+        (record, "knowledge_record", "knowledge_record_added", "knowledge", record["record_id"])
+        for record in records
+    ]
+    event_entries.extend(
+        (
+            assignment,
+            "facet_assignment",
+            "facet_assignment_proposed",
+            "facet_assignment",
+            assignment["assignment_id"],
+        )
+        for assignment in assignments
+    )
+    install_reader_event_ledger(port, taxonomy, event_entries)
     return port
 
 
