@@ -120,6 +120,18 @@ def _read_regular_file(path: Path, root: Path, *, max_bytes: int) -> bytes:
         )
 
     try:
+        # Inspect the supplied path parts before absolute() normalizes them.
+        # In particular, root/../root/file must not silently collapse into a
+        # benign-looking path before descriptor-relative traversal begins.
+        if ".." in root.parts:
+            raise MemoryWriteRequestError(
+                "inbox root path contains an unsafe component"
+            )
+        candidate = path if path.is_absolute() else Path.cwd() / path
+        if ".." in candidate.parts:
+            raise MemoryWriteRequestError(
+                "inbox input path contains an unsafe component"
+            )
         root_abs = root.absolute()
         for parent in (root_abs, *root_abs.parents):
             if parent.is_symlink():
@@ -130,7 +142,6 @@ def _read_regular_file(path: Path, root: Path, *, max_bytes: int) -> bytes:
         if not stat.S_ISDIR(root_info.st_mode):
             raise MemoryWriteRequestError("inbox root is not a directory")
         root_resolved = root.resolve(strict=True)
-        candidate = path if path.is_absolute() else Path.cwd() / path
         try:
             relative = candidate.absolute().relative_to(root_abs)
         except ValueError:
