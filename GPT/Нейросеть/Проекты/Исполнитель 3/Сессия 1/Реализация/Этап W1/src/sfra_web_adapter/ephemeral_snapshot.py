@@ -238,7 +238,7 @@ def _tracked_markdown_inventory(vault_git_root: Path) -> frozenset[str]:
 
     prefix = os.fsencode(_SOURCE_DIRECTORY) + b"/"
     tracked_markdown: set[str] = set()
-    for raw_path in result.stdout.split(b"\\0"):
+    for raw_path in result.stdout.split(bytes((0,))):
         if not raw_path:
             continue
         if not raw_path.startswith(prefix):
