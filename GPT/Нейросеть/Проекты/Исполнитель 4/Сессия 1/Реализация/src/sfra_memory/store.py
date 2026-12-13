@@ -921,6 +921,7 @@ class MemoryStore:
         knowledge_record_count: int | None = None,
         replay_reference: tuple[int, str, str] | None = None,
         require_target_content_hash: bool = False,
+        allow_proposal_continuation: bool = False,
     ) -> bool:
         """Validate one candidate assignment through bounded sidecar point reads, never a v1 list scan."""
         try:
@@ -971,29 +972,17 @@ class MemoryStore:
                 raise FacetValidationError("assignment facet does not exist in the current taxonomy")
             cardinality_one = facet.get("cardinality") == "one"
 
-            if cardinality_one:
-                validate_cardinality_one_assignment(
-                    lineage,
-                    assignment,
-                    cardinality_one=True,
-                    load_assignment=lambda digest: self._read_candidate_assignment_object(
-                        head,
-                        digest,
-                    ),
-                    prior_reference=(
-                        lineage.get_assignment_reference(assignment["assignment_id"])
-                        if replay_reference is not None
-                        else None
-                    ),
-                    use_prior_reference=replay_reference is not None,
-                    event_sequence=(
-                        replay_reference[0]
-                        if replay_reference is not None
-                        else next_sequence
-                    ),
+            has_predecessor = assignment.get("supersedes") is not None
+            if (
+                assignment.get("state") == "proposed"
+                and has_predecessor
+                and not allow_proposal_continuation
+            ):
+                raise FacetValidationError(
+                    "candidate v2 facet assignments cannot continue a predecessor proposal"
                 )
 
-            has_predecessor = assignment.get("supersedes") is not None
+            taxonomy_continuity_validated = False
             if (
                 assignment.get("state") in {"confirmed", "rejected", "disputed", "superseded"}
                 or (assignment.get("state") == "proposed" and has_predecessor)
@@ -1009,7 +998,6 @@ class MemoryStore:
                     predecessor_ref.assignment_sha256,
                     expected_assignment_id=predecessor_id,
                 )
-                taxonomy_continuity_validated = False
                 if predecessor.get("taxonomy") != assignment.get("taxonomy"):
                     current_taxonomy_sha256 = current_taxonomy_ref.get("sha256")
                     assignment_taxonomy_ref = assignment.get("taxonomy")
@@ -1089,6 +1077,29 @@ class MemoryStore:
                     actor_type=actor_type,
                     actor_id=actor_id,
                     event_created_at=event_created_at,
+                    taxonomy_continuity_validated=taxonomy_continuity_validated,
+                )
+
+            if cardinality_one:
+                validate_cardinality_one_assignment(
+                    lineage,
+                    assignment,
+                    cardinality_one=True,
+                    load_assignment=lambda digest: self._read_candidate_assignment_object(
+                        head,
+                        digest,
+                    ),
+                    prior_reference=(
+                        lineage.get_assignment_reference(assignment["assignment_id"])
+                        if replay_reference is not None
+                        else None
+                    ),
+                    use_prior_reference=replay_reference is not None,
+                    event_sequence=(
+                        replay_reference[0]
+                        if replay_reference is not None
+                        else next_sequence
+                    ),
                     taxonomy_continuity_validated=taxonomy_continuity_validated,
                 )
             return cardinality_one
