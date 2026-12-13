@@ -874,11 +874,18 @@ def append_record_v3(
             raise IdempotencyConflict("supplied logical ID does not match the record content")
         supplied[id_field] = computed_id
 
-        # The unsigned record has already passed a streaming byte preflight,
-        # so this canonical materialization is bounded by MAX_BLOB_BYTES plus
-        # the fixed logical-ID field. Keep the shared serializer here to retain
-        # its exact historical depth and byte semantics for Readers/Auditors.
-        object_bytes = canonical_json_bytes(supplied)
+        # The caller may mutate nested containers after the identity pass.
+        # Materialize the final object through the same streaming encoder and
+        # enforce the Blob ceiling while bytes are produced, not after an
+        # unbounded canonical_json_bytes() allocation has already happened.
+        object_buffer = bytearray()
+        for fragment in _iter_canonical_json_bytes(
+            supplied,
+            maximum_bytes=MAX_BLOB_BYTES,
+            maximum_bytes_error="record exceeds the single-object size limit",
+        ):
+            object_buffer.extend(fragment)
+        object_bytes = bytes(object_buffer)
 
         # The caller may mutate nested containers between the streaming ID
         # preflight and final materialization. Re-derive the ID from the exact
