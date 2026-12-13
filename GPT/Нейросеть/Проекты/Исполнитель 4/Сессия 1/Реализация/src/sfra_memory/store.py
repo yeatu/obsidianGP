@@ -2511,7 +2511,11 @@ class MemoryStore:
         object_path = f"{MEMORY_ROOT}objects/sha256/{object_sha.split(':', 1)[1]}.json"
         event_path = f"{MEMORY_ROOT}events/{event_id}.json"
         extra_objects = (
-            _copy_bounded_write_mapping(additional_objects, label="additional objects")
+            _copy_bounded_write_mapping(
+                additional_objects,
+                label="additional objects",
+                maximum_key_bytes=100,
+            )
             if additional_objects is not None
             else {}
         )
@@ -2778,7 +2782,11 @@ class MemoryStore:
         if additional_objects is not None and not isinstance(additional_objects, Mapping):
             raise ValueError("additional_objects must be a path-to-bytes mapping")
         extra_objects = (
-            _copy_bounded_write_mapping(additional_objects, label="additional objects")
+            _copy_bounded_write_mapping(
+                additional_objects,
+                label="additional objects",
+                maximum_key_bytes=100,
+            )
             if additional_objects is not None
             else {}
         )
