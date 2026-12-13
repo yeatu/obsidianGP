@@ -4945,7 +4945,7 @@ def test_v3_lineage_bootstrap_rejects_histories_over_work_limit_before_event_rea
 
     with pytest.raises(
         MemoryStoreError,
-        match="100,000-item EventRecord work limit",
+        match=f"{MAX_AUDIT_ITEMS_PER_INVOCATION:,}-item EventRecord work limit",
     ):
         store._candidate_event_history_has_facet_assignments(port.head, _OverLimitPair())
 
@@ -5110,6 +5110,7 @@ def test_v3_store_normalizes_chunked_entry_canonicalization_recursion_before_com
     assert len(port.snapshots) == 1
 
 
+@pytest.mark.parametrize("state", ["superseded", "proposed"])
 def test_v3_store_rejects_unsupported_assignment_predecessor_edges_before_commit(
     state: str,
 ) -> None:
@@ -5162,6 +5163,15 @@ def test_v3_store_rejects_unsupported_assignment_predecessor_edges_before_commit
     assert after_lineage.get_reviewed_successor_reference(proposal["assignment_id"]) is None
 
 
+@pytest.mark.parametrize(
+    "stale_field",
+    [
+        "event_count",
+        "assignment_event_count",
+        "event_ledger_root_sha256",
+        "lineage_root_content",
+    ],
+)
 def test_v3_store_rejects_lineage_sidecar_not_anchored_to_exact_event_ledger_head(
     stale_field: str,
 ) -> None:
