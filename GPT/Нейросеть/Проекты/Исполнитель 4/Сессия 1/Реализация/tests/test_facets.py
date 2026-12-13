@@ -225,6 +225,11 @@ def test_facet_filter_returns_only_the_current_leaf_after_successor_transitions(
     terminal_marker["assignment_id"] = "sha256:" + "e" * 64
     terminal_marker["supersedes"] = terminal_parent["assignment_id"]
 
+    validated_successors = {
+        superseded_marker["assignment_id"],
+        reopened_proposal["assignment_id"],
+        terminal_marker["assignment_id"],
+    }
     candidates = [
         {
             "id": "reopened",
@@ -245,6 +250,7 @@ def test_facet_filter_returns_only_the_current_leaf_after_successor_transitions(
         candidates,
         query,
         states=("confirmed",),
+        validated_successor_assignment_ids=validated_successors,
     ) == []
     assert [
         item["id"]
@@ -252,6 +258,7 @@ def test_facet_filter_returns_only_the_current_leaf_after_successor_transitions(
             candidates,
             query,
             states=("superseded",),
+            validated_successor_assignment_ids=validated_successors,
         )
     ] == ["terminal"]
     assert [
@@ -260,5 +267,28 @@ def test_facet_filter_returns_only_the_current_leaf_after_successor_transitions(
             candidates,
             query,
             states=("proposed",),
+            validated_successor_assignment_ids=validated_successors,
         )
     ] == ["reopened"]
+
+
+
+
+def test_facet_filter_does_not_trust_unverified_supersedes_edges() -> None:
+    confirmed = assignment(state="confirmed")
+    confirmed["assignment_id"] = "sha256:" + "a" * 64
+    forged_successor = assignment(state="superseded")
+    forged_successor["assignment_id"] = "sha256:" + "b" * 64
+    forged_successor["supersedes"] = confirmed["assignment_id"]
+
+    candidates = [{
+        "id": "candidate",
+        "facet_assignments": [confirmed, forged_successor],
+    }]
+    selected = filter_candidates_by_facets(
+        candidates,
+        [{"facet_id": "subject", "value": "person"}],
+        states=("confirmed",),
+    )
+    # A raw successor-shaped record cannot suppress a confirmed ancestor.
+    assert [item["id"] for item in selected] == ["candidate"]
