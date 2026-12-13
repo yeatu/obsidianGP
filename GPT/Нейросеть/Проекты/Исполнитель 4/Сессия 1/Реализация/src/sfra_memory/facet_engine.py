@@ -272,6 +272,238 @@ def validate_facet_assignment(
                 raise FacetValidationError("single-cardinality facet already has a different active value")
 
 
+def _facet_taxonomy_compatibility_projection(
+    taxonomy: Mapping[str, Any],
+    facet_id: str,
+) -> dict[str, Any]:
+    """Return the meaning-bearing definition of one stable facet."""
+    raw_facets = taxonomy.get("facets")
+    if not isinstance(raw_facets, list):
+        raise FacetValidationError("taxonomy facet history is malformed")
+    matches = [
+        item for item in raw_facets
+        if isinstance(item, Mapping) and item.get("facet_id") == facet_id
+    ]
+    if len(matches) != 1:
+        raise FacetValidationError(
+            "stable facet is missing or ambiguous in a taxonomy ancestor"
+        )
+    facet = matches[0]
+    applies_to = facet.get("applies_to")
+    if (
+        not isinstance(applies_to, list)
+        or not applies_to
+        or any(not isinstance(item, str) or not item for item in applies_to)
+        or len(set(applies_to)) != len(applies_to)
+    ):
+        raise FacetValidationError("facet applicability is malformed in taxonomy history")
+
+    projection = {
+        key: value
+        for key, value in facet.items()
+        if key not in {"label", "definition", "values", "applies_to"}
+    }
+    projection["applies_to"] = sorted(applies_to)
+
+    raw_values = facet.get("values")
+    if not isinstance(raw_values, list):
+        raise FacetValidationError("facet values are malformed in taxonomy history")
+    if facet.get("value_type") != "controlled":
+        projection["values"] = raw_values
+        return projection
+
+    value_map: dict[str, Mapping[str, Any]] = {}
+    for raw_value in raw_values:
+        if not isinstance(raw_value, Mapping):
+            raise FacetValidationError("controlled facet value is malformed in taxonomy history")
+        value_id = raw_value.get("value_id")
+        if not isinstance(value_id, str) or not value_id or value_id in value_map:
+            raise FacetValidationError("controlled facet value IDs are malformed or duplicated")
+        value_map[value_id] = raw_value
+    projection["values"] = {
+        value_id: {
+            key: value
+            for key, value in raw_value.items()
+            if key != "label"
+        }
+        for value_id, raw_value in sorted(value_map.items())
+    }
+    return projection
+
+
+def _assert_facet_taxonomy_compatible(
+    previous_taxonomy: Mapping[str, Any],
+    current_taxonomy: Mapping[str, Any],
+    facet_id: str,
+) -> None:
+    previous = _facet_taxonomy_compatibility_projection(previous_taxonomy, facet_id)
+    current = _facet_taxonomy_compatibility_projection(current_taxonomy, facet_id)
+    previous_values = previous.get("values")
+    current_values = current.get("values")
+    if isinstance(previous_values, dict) and isinstance(current_values, dict):
+        for value_id, value_definition in previous_values.items():
+            current_definition = current_values.get(value_id)
+            if (
+                current_definition is None
+                or canonical_json_bytes(current_definition)
+                != canonical_json_bytes(value_definition)
+            ):
+                raise FacetValidationError(
+                    "taxonomy evolution removed or redefined an existing controlled value"
+                )
+        previous_semantics = {key: value for key, value in previous.items() if key != "values"}
+        current_semantics = {key: value for key, value in current.items() if key != "values"}
+        if canonical_json_bytes(previous_semantics) != canonical_json_bytes(current_semantics):
+            raise FacetValidationError("taxonomy evolution changed the meaning of a stable facet")
+        return
+    if canonical_json_bytes(previous) != canonical_json_bytes(current):
+        raise FacetValidationError("taxonomy evolution changed the meaning of a stable facet")
+
+
+def validate_assignment_taxonomy_transition(
+    predecessor: Mapping[str, Any],
+    assignment: Mapping[str, Any],
+    *,
+    taxonomy_snapshots: Mapping[str, Mapping[str, Any]] | None = None,
+    taxonomy_digest_aliases: Mapping[str, str] | None = None,
+) -> None:
+    """Prove that a successor taxonomy is an exact compatible descendant."""
+    predecessor = _mapping(predecessor, "predecessor assignment")
+    assignment = _mapping(assignment, "successor assignment")
+    previous_ref = _mapping(predecessor.get("taxonomy"), "predecessor taxonomy reference")
+    current_ref = _mapping(assignment.get("taxonomy"), "successor taxonomy reference")
+
+    def valid_digest(value: Any) -> bool:
+        return (
+            isinstance(value, str)
+            and len(value) == 71
+            and value.startswith("sha256:")
+            and all(character in "0123456789abcdef" for character in value[7:])
+        )
+
+    previous_id = previous_ref.get("taxonomy_id")
+    current_id = current_ref.get("taxonomy_id")
+    previous_version = previous_ref.get("version")
+    current_version = current_ref.get("version")
+    previous_digest = previous_ref.get("taxonomy_sha256")
+    current_digest = current_ref.get("taxonomy_sha256")
+    if (
+        not isinstance(previous_id, str)
+        or not previous_id
+        or previous_id != current_id
+        or type(previous_version) is not int
+        or previous_version < 1
+        or type(current_version) is not int
+        or current_version < previous_version
+        or not valid_digest(previous_digest)
+        or not valid_digest(current_digest)
+    ):
+        raise FacetValidationError("assignment successor taxonomy identity or digest is invalid")
+
+    if taxonomy_snapshots is None:
+        if dict(previous_ref) != dict(current_ref):
+            raise FacetValidationError(
+                "cross-version assignment transition requires exact taxonomy ancestry"
+            )
+        return
+
+    aliases = taxonomy_digest_aliases or {}
+
+    def resolve_alias(digest: str) -> str:
+        visited: set[str] = set()
+        current = digest
+        while current in aliases:
+            if current in visited:
+                raise FacetValidationError("taxonomy digest alias chain contains a cycle")
+            visited.add(current)
+            next_digest = aliases[current]
+            if not valid_digest(next_digest):
+                raise FacetValidationError("taxonomy digest alias is malformed")
+            current = next_digest
+        return current
+
+    previous_effective = resolve_alias(previous_digest)
+    current_effective = resolve_alias(current_digest)
+    previous_taxonomy = taxonomy_snapshots.get(previous_effective)
+    current_taxonomy = taxonomy_snapshots.get(current_effective)
+    if (
+        not isinstance(previous_taxonomy, Mapping)
+        or not isinstance(current_taxonomy, Mapping)
+    ):
+        raise FacetValidationError(
+            "assignment successor taxonomy is absent from the exact EventLedger history"
+        )
+    if (
+        previous_taxonomy.get("taxonomy_id") != previous_id
+        or previous_taxonomy.get("version") != previous_version
+        or current_taxonomy.get("taxonomy_id") != current_id
+        or current_taxonomy.get("version") != current_version
+    ):
+        raise FacetValidationError(
+            "assignment successor taxonomy snapshot identity disagrees with its reference"
+        )
+
+    facet_id = assignment.get("facet_id")
+    if not isinstance(facet_id, str) or not facet_id:
+        raise FacetValidationError("assignment successor facet identity is invalid")
+
+    if previous_effective == current_effective:
+        _assert_facet_taxonomy_compatible(previous_taxonomy, current_taxonomy, facet_id)
+        return
+    if current_version <= previous_version:
+        raise FacetValidationError(
+            "same-version assignment transition does not resolve to one approved taxonomy snapshot"
+        )
+
+    child_digest = current_effective
+    child_taxonomy: Mapping[str, Any] = current_taxonomy
+    visited: set[str] = set()
+    for _step in range(1_000):
+        if child_digest in visited:
+            raise FacetValidationError("taxonomy parent chain contains a digest cycle")
+        visited.add(child_digest)
+        parent_ref = _mapping(child_taxonomy.get("parent_taxonomy"), "taxonomy parent reference")
+        parent_id = parent_ref.get("taxonomy_id")
+        parent_version = parent_ref.get("version")
+        parent_digest = parent_ref.get("sha256")
+        if (
+            parent_id != current_id
+            or type(parent_version) is not int
+            or parent_version != child_taxonomy.get("version") - 1
+            or not valid_digest(parent_digest)
+        ):
+            raise FacetValidationError(
+                "taxonomy parent chain is not a contiguous exact-version history"
+            )
+        parent_taxonomy = taxonomy_snapshots.get(parent_digest)
+        if not isinstance(parent_taxonomy, Mapping):
+            raise FacetValidationError(
+                "taxonomy parent snapshot is absent from the exact EventLedger history"
+            )
+        if (
+            parent_taxonomy.get("taxonomy_id") != parent_id
+            or parent_taxonomy.get("version") != parent_version
+        ):
+            raise FacetValidationError(
+                "taxonomy parent snapshot identity disagrees with its immutable parent reference"
+            )
+        _assert_facet_taxonomy_compatible(parent_taxonomy, child_taxonomy, facet_id)
+        if parent_version == previous_version:
+            if resolve_alias(parent_digest) != previous_effective:
+                raise FacetValidationError(
+                    "predecessor taxonomy is not the exact ancestor of the successor taxonomy"
+                )
+            return
+        if parent_version < previous_version:
+            break
+        child_digest = parent_digest
+        child_taxonomy = parent_taxonomy
+
+    raise FacetValidationError(
+        "successor taxonomy ancestry does not reach the predecessor exact version"
+    )
+
+
 def validate_assignment_review_transition(
     assignment: Mapping[str, Any],
     existing_assignments: Iterable[Mapping[str, Any]],
@@ -279,6 +511,8 @@ def validate_assignment_review_transition(
     actor_type: str,
     actor_id: str,
     event_created_at: str,
+    taxonomy_snapshots: Mapping[str, Mapping[str, Any]] | None = None,
+    taxonomy_digest_aliases: Mapping[str, str] | None = None,
 ) -> None:
     """Require reviewed states to be an authenticated, single-child transition from a proposal.
 
@@ -321,6 +555,12 @@ def validate_assignment_review_transition(
     )
     if parent is None:
         raise FacetValidationError("facet review must supersede an existing proposed assignment")
+    validate_assignment_taxonomy_transition(
+        parent,
+        assignment,
+        taxonomy_snapshots=taxonomy_snapshots,
+        taxonomy_digest_aliases=taxonomy_digest_aliases,
+    )
     parent_target = parent.get("target")
     current_target = assignment.get("target")
     if (
@@ -329,7 +569,6 @@ def validate_assignment_review_transition(
         or not isinstance(parent_target, Mapping)
         or not isinstance(current_target, Mapping)
         or dict(parent_target) != dict(current_target)
-        or parent.get("taxonomy") != assignment.get("taxonomy")
         or parent.get("facet_id") != assignment.get("facet_id")
         or parent.get("value") != assignment.get("value")
     ):
@@ -347,6 +586,8 @@ def validate_assignment_supersession_transition(
     actor_type: str,
     actor_id: str,
     event_created_at: str,
+    taxonomy_snapshots: Mapping[str, Mapping[str, Any]] | None = None,
+    taxonomy_digest_aliases: Mapping[str, str] | None = None,
 ) -> None:
     """Require an authenticated owner marker that retires one exact assignment.
 
@@ -396,6 +637,12 @@ def validate_assignment_supersession_transition(
         raise FacetValidationError(
             "facet supersession must reference an existing earlier assignment"
         )
+    validate_assignment_taxonomy_transition(
+        parent,
+        assignment,
+        taxonomy_snapshots=taxonomy_snapshots,
+        taxonomy_digest_aliases=taxonomy_digest_aliases,
+    )
     parent_target = parent.get("target")
     current_target = assignment.get("target")
     if (
@@ -403,7 +650,6 @@ def validate_assignment_supersession_transition(
         or not isinstance(parent_target, Mapping)
         or not isinstance(current_target, Mapping)
         or dict(parent_target) != dict(current_target)
-        or parent.get("taxonomy") != assignment.get("taxonomy")
         or parent.get("facet_id") != assignment.get("facet_id")
         or parent.get("value") != assignment.get("value")
     ):
@@ -424,6 +670,8 @@ def validate_assignment_reopen_transition(
     actor_type: str,
     actor_id: str,
     event_created_at: str,
+    taxonomy_snapshots: Mapping[str, Mapping[str, Any]] | None = None,
+    taxonomy_digest_aliases: Mapping[str, str] | None = None,
 ) -> None:
     """Require a proposal successor to continue one exact assignment lineage.
 
@@ -467,9 +715,14 @@ def validate_assignment_reopen_transition(
         raise FacetValidationError(
             "successor proposal must reference an existing earlier assignment"
         )
+    validate_assignment_taxonomy_transition(
+        parent,
+        assignment,
+        taxonomy_snapshots=taxonomy_snapshots,
+        taxonomy_digest_aliases=taxonomy_digest_aliases,
+    )
     if (
         parent.get("target") != assignment.get("target")
-        or parent.get("taxonomy") != assignment.get("taxonomy")
         or parent.get("facet_id") != assignment.get("facet_id")
     ):
         raise FacetValidationError(
