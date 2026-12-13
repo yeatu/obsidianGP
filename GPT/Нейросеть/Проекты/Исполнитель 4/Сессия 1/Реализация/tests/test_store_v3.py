@@ -7132,35 +7132,41 @@ def test_v3_competing_cardinality_one_assignment_reloads_lineage_before_retry() 
 
 
 def test_v3_streaming_encoder_preflights_object_member_count_before_keys_materialization(monkeypatch):
+    import builtins
+
     from sfra_memory import store as store_module
 
-    class TrackedKeysDict(dict):
-        def __init__(self, value):
-            super().__init__(value)
-            self.keys_called = False
-
-        def keys(self):
-            self.keys_called = True
-            return super().keys()
-
     monkeypatch.setattr(store_module, "_MAX_ARTIFACT_BYTES", 256)
-    entry = TrackedKeysDict({f"field-{index}": 0 for index in range(64)})
+    value = {f"field-{index}": 0 for index in range(64)}
+    key_list_materializations = 0
+    original_list = builtins.list
 
-    # Exercise the bounded encoder directly. High-level Interaction writes
-    # intentionally accept only built-in JSON containers, while this low-level
-    # path retains base-storage traversal for dict subclasses.
+    def track_key_list_materialization(iterable=()):
+        nonlocal key_list_materializations
+        if type(iterable).__name__ == "dict_keys":
+            key_list_materializations += 1
+            raise AssertionError("object keys were materialized before size rejection")
+        return original_list(iterable)
+
+    monkeypatch.setattr(
+        store_module,
+        "list",
+        track_key_list_materialization,
+        raising=False,
+    )
+
     with pytest.raises(
         MemoryStoreError,
         match="interaction transcript exceeds the configured total size limit",
     ):
-        list(
+        original_list(
             store_module._iter_canonical_json_bytes(
-                entry,
+                value,
                 maximum_bytes=store_module._MAX_ARTIFACT_BYTES,
             )
         )
 
-    assert entry.keys_called is False
+    assert key_list_materializations == 0
 
 def test_v3_streaming_encoder_matches_independent_canonical_bytes_for_deep_valid_values() -> None:
     from sfra_memory import store as store_module
