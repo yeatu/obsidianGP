@@ -6851,3 +6851,40 @@ def test_v3_entity_registry_reader_hydrates_v3_entity_and_relation_assignments()
     }
     assert first.sequence == 1
     assert second.sequence == 2
+
+
+def test_v3_streaming_encoder_preflights_object_member_count_before_keys_materialization(monkeypatch):
+    from sfra_memory import store as store_module
+
+    class TrackedKeysDict(dict):
+        def __init__(self, value):
+            super().__init__(value)
+            self.keys_called = False
+
+        def keys(self):
+            self.keys_called = True
+            return super().keys()
+
+    monkeypatch.setattr(store_module, "_MAX_ARTIFACT_BYTES", 256)
+    entry = TrackedKeysDict({f"field-{index}": 0 for index in range(64)})
+    port = _candidate_port()
+    original_head = port.head
+    interaction = sample_interaction(content="")
+    interaction["entries"] = [entry]
+
+    with pytest.raises(
+        MemoryStoreError,
+        match="interaction transcript exceeds the configured total size limit",
+    ):
+        MemoryStore(port).append_interaction_record_v3(
+            interaction,
+            event_id="store-v3-object-member-preflight",
+            actor_type="user",
+            actor_id="synthetic-test",
+            created_at=interaction["created_at"],
+        )
+
+    assert entry.keys_called is False
+    assert port.head == original_head
+    assert port.commits == 0
+    assert len(port.snapshots) == 1

@@ -210,6 +210,17 @@ def _iter_canonical_json_bytes(
                 raise CanonicalizationError("non-finite or unsupported numeric value") from None
             yield emit(encoded.encode("ascii"))
         elif isinstance(item, dict):
+            if maximum_bytes is not None:
+                # A non-empty canonical object with N distinct string keys
+                # needs at least 6*N bytes: quoted keys, colons, one-byte
+                # minimum values, commas and outer braces. Reject before
+                # allocating/sorting the separate keys list.
+                member_count = dict.__len__(item)
+                minimum_object_bytes = 2 if member_count == 0 else 6 * member_count
+                if minimum_object_bytes > maximum_bytes - emitted_bytes:
+                    raise MemoryStoreError(
+                        "interaction transcript exceeds the configured total size limit"
+                    )
             keys = list(item.keys())
             if any(not isinstance(key, str) for key in keys):
                 raise CanonicalizationError("object has a non-string key")
