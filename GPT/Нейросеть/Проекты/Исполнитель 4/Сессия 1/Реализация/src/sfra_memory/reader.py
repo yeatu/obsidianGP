@@ -2106,6 +2106,35 @@ class MemoryReader:
                     "candidate facet-assignment ID is bound to multiple immutable objects"
                 )
 
+            # Resolve the predecessor and exact taxonomy transition before
+            # deciding whether the cardinality group continues or starts a new
+            # independent chain on a newer taxonomy revision.
+            predecessor_id = assignment.get("supersedes")
+            predecessor = (
+                prior_by_id.get(predecessor_id)
+                if isinstance(predecessor_id, str)
+                else None
+            )
+            if predecessor_id is not None and predecessor is None:
+                raise MemoryReadError(
+                    "candidate facet-assignment predecessor is absent from the earlier exact EventLedger sequence"
+                )
+            transition_context = () if predecessor is None else (predecessor,)
+            taxonomy_continuity_validated = False
+            if predecessor is not None and predecessor.get("taxonomy") != assignment.get("taxonomy"):
+                try:
+                    taxonomy_continuity_validated = validate_assignment_taxonomy_lineage(
+                        predecessor,
+                        assignment,
+                        event_time_taxonomy,
+                        current_taxonomy_sha256=event_time_taxonomy_entry[1],
+                        load_taxonomy_snapshot=load_taxonomy_snapshot,
+                    )
+                except FacetValidationError:
+                    raise MemoryReadError(
+                        "candidate facet-assignment successor crosses incompatible taxonomy definitions"
+                    ) from None
+
             cardinality_key = None
             cardinality_index_key = None
             cardinality_context: tuple[Mapping[str, Any], ...] = ()
@@ -2136,15 +2165,34 @@ class MemoryReader:
                             raise MemoryReadError(
                                 "candidate first cardinality-one assignment must be an unlinked proposal"
                             )
-                    elif predecessor_id_for_group != prior_group_event.get("assignment_id"):
-                        raise MemoryReadError(
-                            "candidate cardinality-one assignment must continue its exact predecessor across taxonomy versions"
+                    else:
+                        prior_taxonomy = prior_group_event.get("taxonomy")
+                        current_taxonomy = assignment.get("taxonomy")
+                        starts_new_taxonomy_chain = (
+                            predecessor_id_for_group is None
+                            and assignment.get("state") == "proposed"
+                            and isinstance(prior_taxonomy, Mapping)
+                            and isinstance(current_taxonomy, Mapping)
+                            and prior_taxonomy.get("taxonomy_id")
+                            == current_taxonomy.get("taxonomy_id")
+                            and type(prior_taxonomy.get("version")) is int
+                            and type(current_taxonomy.get("version")) is int
+                            and current_taxonomy.get("version")
+                            > prior_taxonomy.get("version")
                         )
-                    active_representative = active_cardinality_representatives.get(
-                        cardinality_key
-                    )
-                    if active_representative is not None:
-                        cardinality_context = (active_representative,)
+                        if (
+                            predecessor_id_for_group
+                            != prior_group_event.get("assignment_id")
+                            and not starts_new_taxonomy_chain
+                        ):
+                            raise MemoryReadError(
+                                "candidate cardinality-one assignment must continue its exact predecessor or start an unlinked proposal on a newer taxonomy version"
+                            )
+                        active_representative = active_cardinality_representatives.get(
+                            cardinality_key
+                        )
+                        if active_representative is not None and not starts_new_taxonomy_chain:
+                            cardinality_context = (active_representative,)
                     try:
                         cardinality_index_key = cardinality_group_key_for_assignment(
                             assignment,
@@ -2165,31 +2213,6 @@ class MemoryReader:
                     "v2 facet assignment does not validate against its exact taxonomy"
                 ) from None
 
-            predecessor_id = assignment.get("supersedes")
-            predecessor = (
-                prior_by_id.get(predecessor_id)
-                if isinstance(predecessor_id, str)
-                else None
-            )
-            if predecessor_id is not None and predecessor is None:
-                raise MemoryReadError(
-                    "candidate facet-assignment predecessor is absent from the earlier exact EventLedger sequence"
-                )
-            transition_context = () if predecessor is None else (predecessor,)
-            taxonomy_continuity_validated = False
-            if predecessor is not None and predecessor.get("taxonomy") != assignment.get("taxonomy"):
-                try:
-                    taxonomy_continuity_validated = validate_assignment_taxonomy_lineage(
-                        predecessor,
-                        assignment,
-                        event_time_taxonomy,
-                        current_taxonomy_sha256=event_time_taxonomy_entry[1],
-                        load_taxonomy_snapshot=load_taxonomy_snapshot,
-                    )
-                except FacetValidationError:
-                    raise MemoryReadError(
-                        "candidate facet-assignment successor crosses incompatible taxonomy definitions"
-                    ) from None
             has_successor_edge = self._validate_candidate_assignment_event(
                 assignment,
                 digest,
