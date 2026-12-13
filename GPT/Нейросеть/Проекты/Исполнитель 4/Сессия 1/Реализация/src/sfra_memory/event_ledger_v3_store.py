@@ -680,6 +680,10 @@ def _prepare_payload(
             raise MemoryStoreError(
                 "chunked interaction transcript entry does not satisfy the exact-commit interaction schema"
             ) from None
+        except RecursionError:
+            raise MemoryStoreError(
+                "chunked interaction transcript entry exceeds the schema recursion limit"
+            ) from None
 
     transcript_projector = (
         _CanonicalInteractionEntriesProjector(validate_interaction_entry)

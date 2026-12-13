@@ -5555,3 +5555,55 @@ def test_v3_high_level_artifact_writer_fast_forward_retry_preserves_payload_maps
         "facet_assignments": 0,
         "computation_artifacts": 2,
     }
+
+
+def test_v3_store_normalizes_recursion_error_from_chunked_entry_schema_before_commit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    record, additional = _chunked_interaction()
+    port = _candidate_port()
+    store = MemoryStore(port)
+    original_head = port.head
+    original_commits = port.commits
+    original_snapshots = len(port.snapshots)
+    original_schema_validate = store._schema_validate
+
+    class RecursionValidator:
+        def validate(self, _item) -> None:
+            raise RecursionError("private synthetic recursion sentinel")
+
+    class EntrySchemaValidator:
+        def __init__(self, schema) -> None:
+            self.schema = schema
+
+        def evolve(self, *, schema):
+            return RecursionValidator()
+
+    def schema_validate(head, schema_name, supplied, **kwargs):
+        validator = original_schema_validate(
+            head,
+            schema_name,
+            supplied,
+            **kwargs,
+        )
+        if schema_name == "interaction-record.schema.json":
+            return EntrySchemaValidator(validator.schema)
+        return validator
+
+    monkeypatch.setattr(store, "_schema_validate", schema_validate)
+
+    with pytest.raises(
+        MemoryStoreError,
+        match="chunked interaction transcript entry exceeds the schema recursion limit",
+    ):
+        store.append_record_v3(
+            **_append_args(
+                "store-v3-entry-schema-recursion-bound",
+                record,
+                additional,
+            )
+        )
+
+    assert port.head == original_head
+    assert port.commits == original_commits == 0
+    assert len(port.snapshots) == original_snapshots == 1
