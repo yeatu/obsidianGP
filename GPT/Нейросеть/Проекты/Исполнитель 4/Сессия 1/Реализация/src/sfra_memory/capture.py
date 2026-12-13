@@ -72,6 +72,10 @@ def _copy_capture_mapping(value: Mapping[str, Any], *, label: str) -> dict[str, 
         if type(normalized) is not dict:
             raise ValueError("capture metadata must normalize to an object")
         return normalized
+    except ValueError as exc:
+        if "exceeds the configured JSON byte limit" in str(exc):
+            raise CaptureError(f"{label} exceeds the configured size limit") from None
+        raise CaptureError(f"{label} is not a safe bounded mapping") from None
     except Exception:
         raise CaptureError(f"{label} is not a safe bounded mapping") from None
 
