@@ -1361,6 +1361,14 @@ class MemoryReader:
                 prior,
             )
             predecessor_id = assignment.get("supersedes")
+            if (
+                has_successor_edge
+                and assignment.get("state") == "proposed"
+                and provenance["supports_reopen"] is not True
+            ):
+                raise MemoryReadError(
+                    "legacy facet-assignment lineage v1 cannot authorise proposal continuation edges"
+                )
             if has_successor_edge:
                 observed_edges += 1
                 predecessor = prior_by_id.get(predecessor_id)

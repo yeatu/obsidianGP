@@ -23,7 +23,7 @@ from .audit_contract import (
     MAX_AUDIT_EVENT_WORK_PAGES_PER_INVOCATION,
     MAX_EVENT_LEDGER_V3_MANIFEST_PART_REFERENCES,
 )
-from .catalogue_index import CatalogueIndexError, CatalogueIndexPair
+from .catalogue_index import MAX_PAGE_ENTRIES, CatalogueIndexError, CatalogueIndexPair
 from .event_ledger import (
     EVENT_LEDGER_HEAD_PATH,
     FACET_ASSIGNMENT_SCHEMA_PATH,
@@ -1797,6 +1797,7 @@ def _preflight_taxonomy_snapshot_event_references(
     referenced_paths = {TAXONOMY_INITIAL_PATH}
     previous_event_sha: str | None = None
     expected_sequence = 1
+    replayed_event_count = 0
     facet_assignment_events_verified = 0
     facet_assignment_reviews_verified = 0
     facet_assignment_successor_edges_verified = 0
@@ -1847,14 +1848,6 @@ def _preflight_taxonomy_snapshot_event_references(
                 raise MemoryStoreError(
                     "candidate taxonomy EventRecord does not match all ordered, ID and digest roots"
                 ) from None
-            finally:
-                for tree in (
-                    read_only_writer._pair.ordered,
-                    read_only_writer._pair.event_ids,
-                    read_only_writer._pair.event_digests,
-                ):
-                    tree.nodes.clear()
-                    tree.refs.clear()
             if (
                 event.get("sequence") != expected_sequence
                 or event.get("previous_event_sha256") != previous_event_sha
@@ -2205,14 +2198,6 @@ def _preflight_taxonomy_snapshot_event_references(
                         ) from None
                     facet_assignment_events_verified += 1
                     last_facet_assignment_sequence = expected_sequence
-                    for tree in (
-                        lineage_index.assignment_sequences,
-                        lineage_index.assignment_ids,
-                        lineage_index.reviewed_successors,
-                        lineage_index.cardinality_groups,
-                    ):
-                        tree.nodes.clear()
-                        tree.refs.clear()
 
                     assignment_target = payload_record.get("target")
                     if not isinstance(assignment_target, Mapping):
@@ -2268,6 +2253,24 @@ def _preflight_taxonomy_snapshot_event_references(
 
             previous_event_sha = event_sha
             expected_sequence += 1
+            replayed_event_count += 1
+            if replayed_event_count % MAX_PAGE_ENTRIES == 0:
+                if read_only_writer is not None:
+                    for tree in (
+                        read_only_writer._pair.ordered,
+                        read_only_writer._pair.event_ids,
+                        read_only_writer._pair.event_digests,
+                    ):
+                        tree.nodes.clear()
+                        tree.refs.clear()
+                for tree in (
+                    lineage_index.assignment_sequences,
+                    lineage_index.assignment_ids,
+                    lineage_index.reviewed_successors,
+                    lineage_index.cardinality_groups,
+                ):
+                    tree.nodes.clear()
+                    tree.refs.clear()
     except MemoryStoreError:
         raise
     except Exception:

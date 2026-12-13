@@ -11600,3 +11600,85 @@ def test_v3_reader_fails_closed_on_catalogued_assignment_without_event_lineage(
         appended_unrelated.commit_sha,
         frozenset(),
     )
+
+
+
+def test_v3_reader_rejects_reopen_edges_when_only_legacy_lineage_v1_is_available(
+    monkeypatch,
+) -> None:
+    from sfra_memory.reader import MemoryReadError, MemoryReader
+
+    port = _candidate_port()
+    taxonomy_sha = _seed_v3_assignment_environment(port)
+    store = MemoryStore(port)
+
+    first = _v3_assignment_with_taxonomy(
+        taxonomy_sha,
+        created_at="2026-12-13T04:40:00Z",
+    )
+    store.append_record_v3(
+        **_v3_assignment_args(first, "reader-lineage-v1-first-proposal")
+    )
+
+    retired_at = "2026-12-13T04:41:00Z"
+    retired = _v3_assignment_with_taxonomy(
+        taxonomy_sha,
+        state="superseded",
+        origin="reviewer",
+        created_at=retired_at,
+        supersedes=first["assignment_id"],
+        review={
+            "reviewer": "synthetic-owner",
+            "reviewed_at": retired_at,
+            "outcome": "rejected",
+        },
+    )
+    store.append_record_v3(
+        **_v3_assignment_args(
+            retired,
+            "reader-lineage-v1-owner-retirement",
+            actor_type="user",
+            actor_id="synthetic-owner",
+        )
+    )
+
+    reopened = _v3_assignment_with_taxonomy(
+        taxonomy_sha,
+        state="proposed",
+        origin="model",
+        value="artifact.kind.two",
+        created_at="2026-12-13T04:42:00Z",
+        supersedes=retired["assignment_id"],
+    )
+    committed = store.append_record_v3(
+        **_v3_assignment_args(
+            reopened,
+            "reader-lineage-v1-reopen",
+            actor_type="assistant",
+            actor_id="synthetic-model",
+        )
+    )
+
+    reader = MemoryReader(port)
+    original_context_loader = reader._load_candidate_assignment_event_context
+
+    def emulate_legacy_v1_sidecar(head: str, expected_assignment_count: int):
+        context = original_context_loader(head, expected_assignment_count)
+        # v1 lineage roots encode reviewed successors only; they do not carry
+        # the distinct v2 proposal-continuation contract.
+        context["supports_reopen"] = False
+        return context
+
+    monkeypatch.setattr(
+        reader,
+        "_load_candidate_assignment_event_context",
+        emulate_legacy_v1_sidecar,
+    )
+    head, catalogue = reader._snapshot(committed.commit_sha, allow_v2=True)
+    taxonomy = reader._load_current_taxonomy(head, catalogue)
+    with pytest.raises(
+        MemoryReadError,
+        match="legacy facet-assignment lineage v1 cannot authorise proposal continuation edges",
+    ):
+        reader._candidate_v2_facet_assignments(head, catalogue, taxonomy)
+
