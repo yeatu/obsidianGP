@@ -9696,26 +9696,51 @@ def test_v3_taxonomy_proposal_replays_chunked_artifact_payload_map_and_blobs_bef
     assert len(port.snapshots) == before_snapshots
 
 
-def test_v3_taxonomy_proposal_replays_existing_interaction_event_before_commit() -> None:
+def test_v3_taxonomy_proposal_replays_existing_interaction_event_before_commit(monkeypatch) -> None:
+    from sfra_memory.event_ledger_payload_index import EventLedgerPayloadChunkIndex
     from sfra_memory.event_ledger_v3_store import (
         _load_v3_writer,
         _preflight_taxonomy_snapshot_event_references,
     )
+
     port = _candidate_port()
     initial_taxonomy_sha = _seed_v3_assignment_environment(port)
     store = MemoryStore(port)
 
-    interaction = sample_interaction(
-        content="valid non-taxonomy EventRecord must replay before taxonomy proposal"
-    )
+    interaction = sample_interaction(content="x" * 300_000)
     appended = store.append_interaction_record_v3(
         interaction,
-        event_id="store-v3-taxonomy-existing-interaction-replay",
+        event_id="store-v3-taxonomy-existing-chunked-interaction-replay",
         actor_type="user",
         actor_id="synthetic-reviewer",
         created_at=interaction["created_at"],
     )
     assert appended.commit_sha == port.head
+
+    cache_state_before_clear: list[tuple[int, int]] = []
+    cache_state_after_clear: list[tuple[int, int]] = []
+    resolve_cache_state: list[tuple[int, int]] = []
+    original_resolve = EventLedgerPayloadChunkIndex.resolve
+    original_clear_cache = EventLedgerPayloadChunkIndex.clear_cache
+
+    def track_resolve(self, *args, **kwargs):
+        result = original_resolve(self, *args, **kwargs)
+        resolve_cache_state.append(
+            (len(self._payload_chunks.nodes), len(self._payload_chunks.refs))
+        )
+        return result
+
+    def track_clear_cache(self):
+        cache_state_before_clear.append(
+            (len(self._payload_chunks.nodes), len(self._payload_chunks.refs))
+        )
+        original_clear_cache(self)
+        cache_state_after_clear.append(
+            (len(self._payload_chunks.nodes), len(self._payload_chunks.refs))
+        )
+
+    monkeypatch.setattr(EventLedgerPayloadChunkIndex, "resolve", track_resolve)
+    monkeypatch.setattr(EventLedgerPayloadChunkIndex, "clear_cache", track_clear_cache)
 
     initial_raw = port.read_file(
         appended.commit_sha,
@@ -9733,13 +9758,13 @@ def test_v3_taxonomy_proposal_replays_existing_interaction_event_before_commit()
             "version": 1,
             "sha256": initial_taxonomy_sha,
         },
-        "description": "Synthetic proposal after a valid Interaction EventRecord.",
+        "description": "Synthetic proposal after a valid chunked Interaction EventRecord.",
         "review": None,
     })
 
     proposed = store.propose_taxonomy_v3(
         proposal,
-        event_id="store-v3-taxonomy-proposal-after-interaction",
+        event_id="store-v3-taxonomy-proposal-after-chunked-interaction",
         actor_type="user",
         actor_id="synthetic-reviewer",
         created_at=proposal_time,
@@ -9748,12 +9773,18 @@ def test_v3_taxonomy_proposal_replays_existing_interaction_event_before_commit()
     assert proposed.commit_sha == port.head
     assert proposed.commit_sha != appended.commit_sha
     assert proposed.idempotent_replay is False
+    assert resolve_cache_state
+    assert any(nodes > 0 or refs > 0 for nodes, refs in resolve_cache_state)
+    assert cache_state_before_clear
+    assert all(state == (0, 0) for state in cache_state_after_clear)
+
     catalogue_raw = port.read_file(
         proposed.commit_sha,
         "memory/v1/catalogue/current.json",
     )
     assert catalogue_raw is not None
     writer = _load_v3_writer(store, proposed.commit_sha, json.loads(catalogue_raw))
+    clear_count_before_second_replay = len(cache_state_after_clear)
     (
         referenced_paths,
         replayed_taxonomy,
@@ -9764,6 +9795,7 @@ def test_v3_taxonomy_proposal_replays_existing_interaction_event_before_commit()
         proposed.commit_sha,
         writer,
     )
+    assert len(cache_state_after_clear) - clear_count_before_second_replay == writer.event_count
     assert len(referenced_paths) == 2
     assert replayed_taxonomy["version"] == 2
     assert replayed_taxonomy["status"] == "review"

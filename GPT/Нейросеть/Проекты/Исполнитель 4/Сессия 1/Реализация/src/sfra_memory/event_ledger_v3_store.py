@@ -2074,6 +2074,13 @@ def _preflight_taxonomy_snapshot_event_references(
                             f"candidate Entity Registry record failed identity/bounds validation: {exc}"
                         ) from None
 
+            # Proposal replay is atomic rather than page-resumable. Drop
+            # lazy payload-location B+ nodes after each EventRecord, matching
+            # the public Auditor's per-page cache discipline. Keep the cache
+            # warm for all parts in this one record's manifest, but never
+            # retain nodes across the full EventLedger history.
+            if payload_index is not None:
+                payload_index.clear_cache()
             previous_event_sha = event_sha
             expected_sequence += 1
     except MemoryStoreError:
