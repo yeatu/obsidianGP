@@ -2997,7 +2997,6 @@ def audit_event_ledger_stream(
                     raise EventLedgerStreamAuditError(
                         "event record_kind is missing or unsupported"
                     )
-
                 if event_type not in _EVENT_TYPES_BY_RECORD_KIND[record_kind]:
                     raise EventLedgerStreamAuditError(
                         "event type is inconsistent with its record kind"

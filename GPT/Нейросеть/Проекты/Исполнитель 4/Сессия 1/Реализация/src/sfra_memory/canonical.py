@@ -14,22 +14,56 @@ class CanonicalizationError(ValueError):
 
 
 def _check_unicode(value: Any, path: str = "$") -> None:
-    if isinstance(value, str):
-        if value != unicodedata.normalize("NFC", value):
-            raise CanonicalizationError(f"{path} must use Unicode NFC normalization")
-        if any(unicodedata.category(char) == "Cs" for char in value):
-            raise CanonicalizationError(f"{path} contains an unpaired surrogate")
-        return
-    if isinstance(value, Mapping):
-        for key, item in value.items():
+    """Validate nested strings and keys without consuming Python call-stack depth."""
+    pending: list[tuple[str, Any, str]] = [("value", value, path)]
+    visited_containers: set[int] = set()
+    while pending:
+        kind, current, current_path = pending.pop()
+        if kind == "mapping":
+            iterator = current
+            try:
+                key, item = next(iterator)
+            except StopIteration:
+                continue
+            pending.append(("mapping", iterator, current_path))
             if not isinstance(key, str):
-                raise CanonicalizationError(f"{path} has a non-string object key")
-            _check_unicode(key, f"{path}.<key>")
-            _check_unicode(item, f"{path}.{key}")
-        return
-    if isinstance(value, Sequence) and not isinstance(value, (bytes, bytearray, str)):
-        for index, item in enumerate(value):
-            _check_unicode(item, f"{path}[{index}]")
+                raise CanonicalizationError(
+                    f"{current_path} has a non-string object key"
+                )
+            pending.append(("value", item, f"{current_path}.{key}"))
+            pending.append(("value", key, f"{current_path}.<key>"))
+            continue
+        if kind == "sequence":
+            iterator = current
+            try:
+                index, item = next(iterator)
+            except StopIteration:
+                continue
+            pending.append(("sequence", iterator, current_path))
+            pending.append(("value", item, f"{current_path}[{index}]"))
+            continue
+
+        if isinstance(current, str):
+            if current != unicodedata.normalize("NFC", current):
+                raise CanonicalizationError(
+                    f"{current_path} must use Unicode NFC normalization"
+                )
+            if any(unicodedata.category(char) == "Cs" for char in current):
+                raise CanonicalizationError(
+                    f"{current_path} contains an unpaired surrogate"
+                )
+        elif isinstance(current, Mapping):
+            identity = id(current)
+            if identity not in visited_containers:
+                visited_containers.add(identity)
+                pending.append(("mapping", iter(current.items()), current_path))
+        elif isinstance(current, Sequence) and not isinstance(
+            current, (bytes, bytearray, str)
+        ):
+            identity = id(current)
+            if identity not in visited_containers:
+                visited_containers.add(identity)
+                pending.append(("sequence", iter(enumerate(current)), current_path))
 
 
 def canonical_json_bytes(value: Any) -> bytes:
@@ -43,7 +77,7 @@ def canonical_json_bytes(value: Any) -> bytes:
             sort_keys=True,
             separators=(",", ":"),
         ).encode("utf-8", errors="strict")
-    except (TypeError, ValueError, UnicodeEncodeError) as exc:
+    except (TypeError, ValueError, UnicodeEncodeError, RecursionError) as exc:
         raise CanonicalizationError("value cannot be encoded as canonical UTF-8 JSON") from exc
 
 
