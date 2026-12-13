@@ -108,6 +108,7 @@ def _iter_canonical_json_bytes(
     value: Any,
     *,
     maximum_bytes: int | None = None,
+    maximum_bytes_error: str = "interaction transcript exceeds the configured total size limit",
 ) -> Iterator[bytes]:
     """Yield canonical JSON fragments under an optional aggregate byte ceiling.
 
@@ -120,6 +121,8 @@ def _iter_canonical_json_bytes(
         type(maximum_bytes) is not int or maximum_bytes < 0
     ):
         raise ValueError("maximum_bytes must be a non-negative integer or None")
+    if not isinstance(maximum_bytes_error, str) or not maximum_bytes_error:
+        raise ValueError("maximum_bytes_error must be a non-empty string")
 
     emitted_bytes = 0
 
@@ -127,7 +130,7 @@ def _iter_canonical_json_bytes(
         nonlocal emitted_bytes
         if maximum_bytes is not None and len(fragment) > maximum_bytes - emitted_bytes:
             raise MemoryStoreError(
-                "interaction transcript exceeds the configured total size limit"
+                maximum_bytes_error
             )
         emitted_bytes += len(fragment)
         return fragment
@@ -142,7 +145,7 @@ def _iter_canonical_json_bytes(
         )
         if remaining_bytes is not None and str.__len__(text) + 2 > remaining_bytes:
             raise MemoryStoreError(
-                "interaction transcript exceeds the configured total size limit"
+                maximum_bytes_error
             )
         if not unicodedata.is_normalized("NFC", text):
             raise CanonicalizationError("string must use Unicode NFC normalization")
@@ -178,7 +181,83 @@ def _iter_canonical_json_bytes(
             yield emit("".join(fragments).encode("utf-8", errors="strict"))
         yield emit(b'"')
 
-    def encode(item: Any) -> Iterator[bytes]:
+    # Use an explicit task stack instead of recursive encoder generator frames.
+    # The shared canonical serializer supports deeper valid JSON than a chain of
+    # nested Python generator frames; this encoder must preserve the same domain.
+    pending: list[tuple[Any, ...]] = [("value", value, 0)]
+    active_containers: set[int] = set()
+    while pending:
+        task = pending.pop()
+        task_kind = task[0]
+
+        if task_kind == "emit":
+            yield emit(task[1])
+            continue
+
+        if task_kind == "string":
+            yield from encode_string(task[1])
+            continue
+
+        if task_kind == "dict-next":
+            _kind, mapping, keys, index, depth = task
+            if index >= len(keys):
+                if (
+                    dict.__len__(mapping) != len(keys)
+                    or any(
+                        not dict.__contains__(mapping, key)
+                        for key in keys
+                    )
+                ):
+                    raise CanonicalizationError(
+                        "object keys changed during canonical JSON serialization"
+                    )
+                active_containers.remove(id(mapping))
+                yield emit(b"}")
+                continue
+            key = keys[index]
+            if not dict.__contains__(mapping, key):
+                raise CanonicalizationError(
+                    "object keys changed during canonical JSON serialization"
+                )
+            pending.append(("dict-next", mapping, keys, index + 1, depth))
+            pending.append(("value", dict.__getitem__(mapping, key), depth + 1))
+            pending.append(("emit", b":"))
+            pending.append(("string", key))
+            if index:
+                pending.append(("emit", b","))
+            continue
+
+        if task_kind == "sequence-next":
+            _kind, sequence, index, sequence_kind, item_count, depth = task
+            if sequence_kind == "list" and list.__len__(sequence) != item_count:
+                raise CanonicalizationError(
+                    "array changed size during canonical JSON serialization"
+                )
+            if index >= item_count:
+                active_containers.remove(id(sequence))
+                yield emit(b"]")
+                continue
+            if sequence_kind == "list":
+                child = list.__getitem__(sequence, index)
+            else:
+                child = tuple.__getitem__(sequence, index)
+            pending.append((
+                "sequence-next",
+                sequence,
+                index + 1,
+                sequence_kind,
+                item_count,
+                depth,
+            ))
+            pending.append(("value", child, depth + 1))
+            if index:
+                pending.append(("emit", b","))
+            continue
+
+        if task_kind != "value":
+            raise AssertionError("unknown canonical JSON encoder task")
+
+        item, depth = task[1], task[2]
         if item is None:
             yield emit(b"null")
         elif item is True:
@@ -188,6 +267,24 @@ def _iter_canonical_json_bytes(
         elif isinstance(item, str):
             yield from encode_string(item)
         elif isinstance(item, int):
+            if maximum_bytes is not None:
+                # Convert no large integer to decimal before proving its output
+                # can fit in the remaining byte budget. For b-bit integers,
+                # 2**(b-1) is the smallest magnitude; the rational below is a
+                # conservative lower approximation of log10(2), so this
+                # estimate never rejects a value merely because it might fit.
+                bit_length = int.bit_length(item)
+                minimum_decimal_digits = (
+                    1
+                    if bit_length == 0
+                    else ((bit_length - 1) * 30102999566)
+                    // 100000000000
+                    + 1
+                )
+                if int.__lt__(item, 0) is True:
+                    minimum_decimal_digits += 1
+                if minimum_decimal_digits > maximum_bytes - emitted_bytes:
+                    raise MemoryStoreError(maximum_bytes_error)
             try:
                 encoded = json.dumps(
                     item,
@@ -210,32 +307,104 @@ def _iter_canonical_json_bytes(
                 raise CanonicalizationError("non-finite or unsupported numeric value") from None
             yield emit(encoded.encode("ascii"))
         elif isinstance(item, dict):
-            keys = list(item.keys())
+            if depth >= _MAX_STREAMING_JSON_DEPTH:
+                raise CanonicalizationError(
+                    "JSON nesting exceeds the configured streaming depth limit"
+                )
+            identity = id(item)
+            if identity in active_containers:
+                raise CanonicalizationError("circular JSON container reference")
+            active_containers.add(identity)
+            if maximum_bytes is not None:
+                # Before materializing the sorted key list, compute a lower
+                # bound for the complete object from builtin key lengths:
+                # braces + quoted keys + colons + one-byte values + commas.
+                # This rejects both very wide objects and a single huge key
+                # before list(dict.keys(...)) allocates another reference array.
+                member_count = dict.__len__(item)
+                remaining_bytes = maximum_bytes - emitted_bytes
+                minimum_object_bytes = (
+                    2 if member_count == 0 else 1 + 5 * member_count
+                )
+                if minimum_object_bytes > remaining_bytes:
+                    raise MemoryStoreError(
+                        maximum_bytes_error
+                    )
+                for key in dict.keys(item):
+                    if not isinstance(key, str):
+                        raise CanonicalizationError("object has a non-string key")
+                    minimum_object_bytes += str.__len__(key)
+                    if minimum_object_bytes > remaining_bytes:
+                        raise MemoryStoreError(
+                            maximum_bytes_error
+                        )
+            keys = list(dict.keys(item))
             if any(not isinstance(key, str) for key in keys):
                 raise CanonicalizationError("object has a non-string key")
             try:
-                keys.sort()
+                # A str subclass may override rich comparison. Sort by the
+                # builtin string value so caller-defined __lt__ cannot change
+                # the canonical key order.
+                keys.sort(key=str.__str__)
             except TypeError:
                 raise CanonicalizationError("object keys cannot be sorted canonically") from None
             yield emit(b"{")
-            for index, key in enumerate(keys):
-                if index:
-                    yield emit(b",")
-                yield from encode_string(key)
-                yield emit(b":")
-                yield from encode(item[key])
-            yield emit(b"}")
-        elif isinstance(item, (list, tuple)):
+            pending.append(("dict-next", item, keys, 0, depth))
+        elif isinstance(item, list):
+            if depth >= _MAX_STREAMING_JSON_DEPTH:
+                raise CanonicalizationError(
+                    "JSON nesting exceeds the configured streaming depth limit"
+                )
+            identity = id(item)
+            if identity in active_containers:
+                raise CanonicalizationError("circular JSON container reference")
+            active_containers.add(identity)
+            item_count = list.__len__(item)
             yield emit(b"[")
-            for index, child in enumerate(item):
-                if index:
-                    yield emit(b",")
-                yield from encode(child)
-            yield emit(b"]")
+            pending.append(("sequence-next", item, 0, "list", item_count, depth))
+        elif isinstance(item, tuple):
+            if depth >= _MAX_STREAMING_JSON_DEPTH:
+                raise CanonicalizationError(
+                    "JSON nesting exceeds the configured streaming depth limit"
+                )
+            identity = id(item)
+            if identity in active_containers:
+                raise CanonicalizationError("circular JSON container reference")
+            active_containers.add(identity)
+            item_count = tuple.__len__(item)
+            yield emit(b"[")
+            pending.append(("sequence-next", item, 0, "tuple", item_count, depth))
         else:
             raise CanonicalizationError("value cannot be encoded as canonical JSON")
 
-    yield from encode(value)
+_MAX_V3_HIGH_LEVEL_INPUT_MAPPING_ITEMS = 50_000
+
+
+def _copy_v3_high_level_record_mapping(
+    record: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Copy a caller-supplied V3 record mapping under a fixed member ceiling."""
+    if not isinstance(record, Mapping):
+        raise MemoryStoreError("candidate v3 record must be a mapping")
+    copied: dict[str, Any] = {}
+    try:
+        for key in record:
+            if len(copied) >= _MAX_V3_HIGH_LEVEL_INPUT_MAPPING_ITEMS:
+                raise MemoryStoreError(
+                    "record exceeds the configured object member-count limit"
+                )
+            if not isinstance(key, str) or key in copied:
+                raise MemoryStoreError(
+                    "record mapping has a non-string or duplicate top-level key"
+                )
+            copied[key] = record[key]
+    except MemoryStoreError:
+        raise
+    except Exception:
+        raise MemoryStoreError(
+            "record mapping could not be enumerated safely"
+        ) from None
+    return copied
 
 
 def _candidate_v3_interaction_entries_identity(
@@ -2811,7 +2980,7 @@ class MemoryStore:
         created_at: str,
     ) -> AppendResult:
         """Persist a candidate V3 interaction, externalizing large transcripts."""
-        interaction = dict(record)
+        interaction = _copy_v3_high_level_record_mapping(record)
         entries = interaction.get("entries")
         if not isinstance(entries, list):
             raise ValueError("interaction entries must be a list")
@@ -2861,7 +3030,7 @@ class MemoryStore:
         if len(payload) > _MAX_ARTIFACT_BYTES:
             raise MemoryStoreError("artifact payload exceeds the configured total size limit")
 
-        artifact = dict(record)
+        artifact = _copy_v3_high_level_record_mapping(record)
         payload_metadata = artifact.get("payload")
         if not isinstance(payload_metadata, Mapping):
             raise ValueError("artifact payload metadata must be an object")
