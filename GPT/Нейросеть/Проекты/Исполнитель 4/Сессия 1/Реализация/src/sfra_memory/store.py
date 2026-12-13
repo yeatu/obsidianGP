@@ -3100,8 +3100,12 @@ class MemoryStore:
         payload_metadata = artifact.get("payload")
         if not isinstance(payload_metadata, Mapping):
             raise ValueError("artifact payload metadata must be an object")
+        # The nested metadata is caller-controlled too. Copy it through the
+        # same bounded Mapping path before reading any field, rather than
+        # trusting an overridden Mapping.get() or an under-reported __len__.
+        payload_metadata = _copy_v3_high_level_record_mapping(payload_metadata)
         media_type = payload_metadata.get("media_type")
-        if not isinstance(media_type, str) or not media_type.strip():
+        if type(media_type) is not str or not media_type.strip():
             raise ValueError("artifact media_type is required")
 
         manifest, additional_objects = _build_candidate_v3_payload_manifest(

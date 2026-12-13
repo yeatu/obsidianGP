@@ -6538,3 +6538,134 @@ def test_v3_payload_preparation_rejects_duplicate_paths_before_second_value_look
     ]
 
 
+
+
+def test_v3_high_level_artifact_copies_nested_payload_metadata_before_lookup() -> None:
+    from collections.abc import Mapping
+
+    class UntrustedPayloadMetadata(Mapping):
+        def __iter__(self):
+            yield "media_type"
+
+        def __len__(self):
+            return 1
+
+        def __getitem__(self, key):
+            if key != "media_type":
+                raise KeyError(key)
+            return "application/octet-stream"
+
+        def get(self, key, default=None):
+            raise AssertionError(
+                "caller-controlled nested Mapping.get must not be invoked"
+            )
+
+    port = _candidate_port()
+    artifact = {
+        "format": "sfra.computation-artifact.v1",
+        "schema_version": 1,
+        "artifact_kind": "other",
+        "created_at": "2026-12-13T12:00:00Z",
+        "source_binding": {
+            "repository": "yeatu/obsidianGP",
+            "branch": "main",
+            "commit_sha": "a" * 40,
+            "scope": "synthetic/",
+        },
+        "producer": {
+            "component": "store-v3-test",
+            "version": "1.0",
+            "schema_version": 1,
+        },
+        "payload": UntrustedPayloadMetadata(),
+    }
+
+    result = MemoryStore(port).append_artifact_payload_v3(
+        artifact,
+        b"synthetic nested metadata payload",
+        event_id="store-v3-nested-artifact-payload-mapping",
+        actor_type="system",
+        actor_id="synthetic-test",
+        created_at=artifact["created_at"],
+    )
+
+    persisted = json.loads(port.read_file(result.commit_sha, result.object_path))
+    assert persisted["payload"]["media_type"] == "application/octet-stream"
+    assert result.commit_sha == port.head
+
+
+def test_v3_high_level_artifact_bounds_nested_payload_metadata_mapping(monkeypatch) -> None:
+    from collections.abc import Mapping
+    import sfra_memory.store as store_module
+
+    monkeypatch.setattr(store_module, "_MAX_V3_HIGH_LEVEL_INPUT_MAPPING_ITEMS", 3)
+
+    class OversizedPayloadMetadata(Mapping):
+        def __init__(self):
+            self.iterated = []
+            self.read = []
+            self.get_called = False
+
+        def __iter__(self):
+            for index in range(100):
+                key = "media_type" if index == 0 else f"extra-{index}"
+                self.iterated.append(key)
+                yield key
+
+        def __len__(self):
+            return 1
+
+        def __getitem__(self, key):
+            self.read.append(key)
+            return "application/octet-stream" if key == "media_type" else "ignored"
+
+        def get(self, key, default=None):
+            self.get_called = True
+            raise AssertionError("caller-controlled nested Mapping.get must not run")
+
+    metadata = OversizedPayloadMetadata()
+    port = _candidate_port()
+    original_head = port.head
+    artifact = {
+        "format": "sfra.computation-artifact.v1",
+        "schema_version": 1,
+        "artifact_kind": "other",
+        "created_at": "2026-12-13T12:00:00Z",
+        "source_binding": {
+            "repository": "yeatu/obsidianGP",
+            "branch": "main",
+            "commit_sha": "a" * 40,
+            "scope": "synthetic/",
+        },
+        "producer": {
+            "component": "store-v3-test",
+            "version": "1.0",
+            "schema_version": 1,
+        },
+        "payload": metadata,
+    }
+
+    with pytest.raises(
+        MemoryStoreError,
+        match="record exceeds the configured object member-count limit",
+    ):
+        MemoryStore(port).append_artifact_payload_v3(
+            artifact,
+            b"synthetic nested metadata payload",
+            event_id="store-v3-nested-artifact-payload-mapping-bound",
+            actor_type="system",
+            actor_id="synthetic-test",
+            created_at=artifact["created_at"],
+        )
+
+    assert metadata.iterated == [
+        "media_type",
+        "extra-1",
+        "extra-2",
+        "extra-3",
+    ]
+    assert metadata.read == ["media_type", "extra-1", "extra-2"]
+    assert metadata.get_called is False
+    assert port.head == original_head
+    assert port.commits == 0
+    assert len(port.snapshots) == 1
