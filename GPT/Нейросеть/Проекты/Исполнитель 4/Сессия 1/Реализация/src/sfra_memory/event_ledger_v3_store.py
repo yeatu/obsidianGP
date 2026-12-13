@@ -591,10 +591,13 @@ def _prepare_payload(
                     raise MemoryStoreError(
                         "additional payload object set exceeds its hard item limit"
                     )
-                if not isinstance(path, str):
+                if not isinstance(path, str) or str.__len__(path) > 128:
                     raise MemoryStoreError(
-                        "additional payload chunks must map canonical paths to non-empty bytes"
+                        "additional payload chunks must map bounded canonical paths to non-empty bytes"
                     )
+                # Canonical payload chunk paths are at most 106 code points.
+                # Reject longer caller strings before str.__str__ can create a
+                # full-size copy of an untrusted subclass.
                 # Use the exact builtin string value for path identity. str
                 # subclasses may override hashing/equality and otherwise make
                 # repeated textual paths appear distinct in a Python dict.
