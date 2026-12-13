@@ -1235,6 +1235,9 @@ def append_record_v3(
                     assignment_id=computed_id,
                     predecessor_assignment_id=predecessor_id,
                     cardinality_group_key=cardinality_group_key,
+                    review_decision=supplied.get("state") in {
+                        "confirmed", "rejected", "disputed", "superseded",
+                    },
                 ):
                     raise MemoryStoreError(
                         "new v3 facet-assignment event unexpectedly resolved as an exact lineage replay"
