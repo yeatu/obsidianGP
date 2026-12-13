@@ -11436,3 +11436,126 @@ def test_v3_lineage_audit_reads_long_cardinality_chain_linearly() -> None:
     # exceed this aggregate bound by orders of magnitude at this chain length.
     assert len(assignment_object_reads) <= 5 * chain_length
 
+@pytest.mark.parametrize("query_api", ("query_knowledge_records", "query_memory_records"))
+def test_v3_reader_fails_closed_on_catalogued_assignment_without_event_lineage(
+    monkeypatch,
+    query_api: str,
+) -> None:
+    from sfra_memory.reader import MemoryReadError, MemoryReader
+
+    port = _candidate_port()
+    taxonomy_sha = _seed_v3_assignment_environment(port)
+    store = MemoryStore(port)
+
+    source_commit = "a" * 40
+    artifact_created_at = "2026-12-13T04:50:00Z"
+    artifact = {
+        "format": "sfra.computation-artifact.v1",
+        "schema_version": 1,
+        "artifact_kind": "b1_context_pack",
+        "created_at": artifact_created_at,
+        "source_binding": {
+            "repository": "yeatu/obsidianGP",
+            "branch": "main",
+            "commit_sha": source_commit,
+            "scope": "ГП/",
+        },
+        "producer": {"component": "B1", "version": "1.0", "schema_version": 1},
+        "payload": {"media_type": "application/octet-stream"},
+    }
+    artifact_payload = b"synthetic object for Reader successor provenance" + (b"x" * 1024)
+    appended_artifact = store.append_artifact_payload_v3(
+        artifact,
+        artifact_payload,
+        event_id=f"reader-forged-successor-artifact-{query_api}",
+        actor_type="system",
+        actor_id="synthetic-test",
+        created_at=artifact_created_at,
+    )
+    persisted_artifact = json.loads(
+        port.snapshots[appended_artifact.commit_sha][appended_artifact.object_path]
+    )
+
+    parent = _v3_assignment_with_taxonomy(
+        taxonomy_sha,
+        created_at="2026-12-13T04:51:00Z",
+    )
+    parent["target"].update({
+        "target_id": appended_artifact.logical_id,
+        "content_hash": persisted_artifact["payload"]["sha256"],
+        "source_commit_sha": source_commit,
+    })
+    parent["assignment_id"] = logical_record_id(parent, "assignment_id")
+    appended_parent = store.append_record_v3(
+        **_v3_assignment_args(
+            parent,
+            f"reader-forged-successor-parent-{query_api}",
+        )
+    )
+
+    # This schema-valid owner-marker-shaped object is not in the EventLedger
+    # nor in the lineage roots. Inject it into the exact snapshot and bypass
+    # only the catalogue family page so Reader exercises the object it would
+    # receive from a corrupted catalogue index.
+    forged = dict(parent)
+    forged.update({
+        "state": "superseded",
+        "origin": "reviewer",
+        "created_at": "2026-12-13T04:52:00Z",
+        "supersedes": parent["assignment_id"],
+        "review": {
+            "reviewer": "synthetic-owner",
+            "reviewed_at": "2026-12-13T04:52:00Z",
+            "outcome": "rejected",
+        },
+    })
+    forged["assignment_id"] = logical_record_id(forged, "assignment_id")
+    forged_bytes = canonical_json_bytes(forged)
+    forged_digest = content_digest(forged_bytes)
+    forged_path = f"memory/v1/objects/sha256/{forged_digest.split(':', 1)[1]}.json"
+    port.snapshots[appended_parent.commit_sha][forged_path] = forged_bytes
+
+    reader = MemoryReader(port)
+    original_family_digests = reader._catalogue_family_digests
+
+    def include_unindexed_successor(head, catalogue, family, *, maximum):
+        digests = original_family_digests(
+            head,
+            catalogue,
+            family,
+            maximum=maximum,
+        )
+        if family == "facet_assignments":
+            return [*digests, forged_digest]
+        return digests
+
+    monkeypatch.setattr(
+        reader,
+        "_catalogue_family_digests",
+        include_unindexed_successor,
+    )
+
+    required_facets = [{"facet_id": "artifact.kind", "value": "artifact.kind.one"}]
+    with pytest.raises(MemoryReadError, match="lineage ID index|EventRecord"):
+        if query_api == "query_knowledge_records":
+            reader.query_knowledge_records(
+                required_facets,
+                states=("proposed", "superseded"),
+                limit=10,
+                commit_sha=appended_parent.commit_sha,
+            )
+        else:
+            reader.query_memory_records(
+                required_facets,
+                states=("proposed", "superseded"),
+                families=("knowledge",),
+                limit=10,
+                commit_sha=appended_parent.commit_sha,
+            )
+
+    # No public query may turn an unindexed supersedes marker into a
+    # suppression edge for the exact, persisted predecessor.
+    assert parent["assignment_id"] not in reader._validated_assignment_successor_ids.get(
+        appended_parent.commit_sha,
+        frozenset(),
+    )
