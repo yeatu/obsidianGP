@@ -11145,7 +11145,7 @@ def test_v3_high_level_interaction_normalizes_record_identity_recursion_before_c
 
     with pytest.raises(
         MemoryStoreError,
-        match="interaction transcript cannot be canonically serialized within the configured bounds",
+        match="record cannot be canonically serialized within the configured bounds",
     ):
         MemoryStore(port).append_interaction_record_v3(
             interaction,
@@ -11153,6 +11153,36 @@ def test_v3_high_level_interaction_normalizes_record_identity_recursion_before_c
             actor_type="user",
             actor_id="synthetic-test",
             created_at=interaction["created_at"],
+        )
+
+    assert port.head == original_head
+    assert port.commits == 0
+    assert len(port.snapshots) == 1
+
+def test_v3_direct_record_append_normalizes_record_identity_recursion_before_commit() -> None:
+    port = _candidate_port()
+    original_head = port.head
+    record = sample_interaction(content="")
+    nested: dict[str, object] = {"leaf": "synthetic"}
+    for _ in range(1_500):
+        nested = {"value": nested}
+    record["entries"] = [{
+        "entry_type": "message",
+        "nested": nested,
+    }]
+
+    with pytest.raises(
+        MemoryStoreError,
+        match="record cannot be canonically serialized within the configured bounds",
+    ):
+        MemoryStore(port).append_record_v3(
+            record,
+            record_kind="interaction_record",
+            event_id="store-v3-direct-record-identity-recursion-before-commit",
+            actor_type="user",
+            actor_id="synthetic-test",
+            created_at=record["created_at"],
+            target_type="interaction",
         )
 
     assert port.head == original_head
