@@ -10696,3 +10696,94 @@ def test_v3_superseded_assignment_releases_cardinality_slot_and_preserves_audita
     assert taxonomy_audit.facet_assignment_events_verified == 4
     assert taxonomy_audit.facet_assignment_reviews_verified == 1
     assert taxonomy_audit.orphan_facet_assignment_reference_count == 0
+
+
+def test_v3_store_allows_exact_historical_assignment_duplicate_after_successor() -> None:
+    from sfra_memory.event_ledger import audit_event_ledger_stream
+
+    port = _candidate_port()
+    taxonomy_sha = _seed_v3_assignment_environment(port)
+    store = MemoryStore(port)
+
+    proposal = _v3_assignment_with_taxonomy(
+        taxonomy_sha,
+        value="artifact.kind.duplicate-root",
+        created_at="2026-12-13T04:30:00Z",
+    )
+    first = store.append_record_v3(
+        **_v3_assignment_args(
+            proposal,
+            "store-v3-historical-duplicate-root-original",
+        )
+    )
+
+    review_time = "2026-12-13T04:31:00Z"
+    rejected = dict(proposal)
+    rejected.update({
+        "state": "rejected",
+        "origin": "reviewer",
+        "created_at": review_time,
+        "supersedes": proposal["assignment_id"],
+        "review": {
+            "reviewer": "synthetic-owner",
+            "reviewed_at": review_time,
+            "outcome": "rejected",
+        },
+    })
+    rejected["assignment_id"] = logical_record_id(rejected, "assignment_id")
+    reviewed = store.append_record_v3(
+        **_v3_assignment_args(
+            rejected,
+            "store-v3-historical-duplicate-root-review",
+            actor_type="user",
+            actor_id="synthetic-owner",
+        )
+    )
+
+    # A distinct EventRecord may reference the same immutable assignment ID
+    # after that assignment already has a successor. It is not a new
+    # cardinality transition and must not be compared with the current leaf.
+    duplicate = store.append_record_v3(
+        **_v3_assignment_args(
+            proposal,
+            "store-v3-historical-duplicate-root-later-event",
+        )
+    )
+    assert [first.sequence, reviewed.sequence, duplicate.sequence] == [1, 2, 3]
+    assert duplicate.idempotent_replay is False
+    assert duplicate.object_sha256 == first.object_sha256
+    assert duplicate.commit_sha == port.head
+
+    sidecar = json.loads(
+        port.read_file(
+            duplicate.commit_sha,
+            FACET_ASSIGNMENT_LINEAGE_HEAD_PATH,
+        )
+    )
+    lineage_root = port.read_file(
+        duplicate.commit_sha,
+        sidecar["lineage_root_path"],
+    )
+    lineage = FacetAssignmentLineageIndex.from_root_descriptor(
+        port,
+        duplicate.commit_sha,
+        lineage_root,
+    )
+    assert lineage.assignment_event_count == 3
+    assert lineage.assignment_id_count == 2
+    assert lineage.reviewed_successor_count == 1
+    assert lineage.cardinality_group_count == 1
+
+    audit = audit_event_ledger_stream(
+        port,
+        duplicate.commit_sha,
+        page_size=1,
+        scan_orphan_event_records=True,
+        scan_orphan_facet_assignment_references=True,
+        scan_catalogue_objects=True,
+    )
+    assert audit.complete is True
+    assert audit.event_count == audit.verified_event_count == 3
+    assert audit.facet_assignment_events_verified == 3
+    assert audit.facet_assignment_reviews_verified == 1
+    assert audit.orphan_facet_assignment_reference_count == 0
