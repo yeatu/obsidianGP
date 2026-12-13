@@ -1303,6 +1303,68 @@ def test_record_writers_bound_caller_controlled_additional_object_mappings(
     assert port.commits == 0
 
 
+@pytest.mark.parametrize("writer_version", ["v1", "v2"])
+def test_record_writers_reject_duplicate_serialized_additional_object_keys(
+    writer_version: str,
+) -> None:
+    from collections.abc import Mapping
+
+    class AdversarialPath(str):
+        __hash__ = object.__hash__
+
+        def __eq__(self, other):
+            return self is other
+
+    payload = b"synthetic duplicate-path payload"
+    digest = content_digest(payload).split(":", 1)[1]
+    path_text = f"memory/v1/interactions/chunks/{digest}.bin"
+    first = AdversarialPath(path_text)
+    second = AdversarialPath(path_text)
+
+    class DuplicatePathMapping(Mapping):
+        def __init__(self):
+            self.read_keys = []
+
+        def __iter__(self):
+            yield first
+            yield second
+
+        def __len__(self):
+            return 2
+
+        def __getitem__(self, key):
+            self.read_keys.append(key)
+            return payload
+
+    additional = DuplicatePathMapping()
+    port = FakeGitDataPort() if writer_version == "v1" else make_v2_fake_port()
+    original_head = port.head
+    store = MemoryStore(port)
+    arguments = {
+        "record": sample_interaction(),
+        "record_kind": "interaction_record",
+        "event_id": f"{writer_version}-duplicate-serialized-additional-paths",
+        "actor_type": "user",
+        "actor_id": "synthetic-test",
+        "created_at": "2026-12-11T12:00:00Z",
+        "target_type": "interaction",
+        "additional_objects": additional,
+    }
+
+    with pytest.raises(
+        ValueError,
+        match="additional objects contains a non-string or duplicate key",
+    ):
+        if writer_version == "v1":
+            store.append_record(**arguments)
+        else:
+            store.append_record_v2(**arguments)
+
+    assert additional.read_keys == [first]
+    assert port.head == original_head
+    assert port.commits == 0
+
+
 def make_v2_fake_port(port=None, *, sharded_catalogue_nodes=False):
     port = port or FakeGitDataPort()
     snapshot = port.snapshots[port.branch_head(BRANCH)]
