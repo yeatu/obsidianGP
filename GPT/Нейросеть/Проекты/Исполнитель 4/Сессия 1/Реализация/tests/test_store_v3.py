@@ -10856,6 +10856,15 @@ def test_v3_store_allows_exact_historical_assignment_duplicate_after_successor()
     assert lineage.reviewed_successor_count == 1
     assert lineage.cardinality_group_count == 1
 
+    group_key = cardinality_group_key_for_assignment(proposal, cardinality_one=True)
+    assert group_key is not None
+    cardinality_root_reference = lineage.get_cardinality_representative(group_key)
+    assert cardinality_root_reference is not None
+    # The repeated proposal is historical, not a new transition. The group
+    # root must remain on the rejection that consumed the first proposal.
+    assert cardinality_root_reference.sequence == reviewed.sequence
+    assert cardinality_root_reference.assignment_sha256 == reviewed.object_sha256
+
     audit = audit_event_ledger_stream(
         port,
         duplicate.commit_sha,
