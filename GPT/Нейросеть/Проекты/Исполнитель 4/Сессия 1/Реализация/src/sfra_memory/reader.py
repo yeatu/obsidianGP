@@ -1140,7 +1140,7 @@ class MemoryReader:
             set(lineage_root) != required_lineage
             or lineage_root.get("assignment_event_sequence_key") != "sha256(domain-separated-assignment-event-sequence-v1)"
             or lineage_root.get("assignment_id_key") != "sha256(domain-separated-assignment-id-v1)"
-            or successor_key_algorithm != "sha256(domain-separated-predecessor-assignment-id-v1)"
+            or successor_key_algorithm != "sha256(domain-separated-predecessor-id-v1)"
             or lineage_root.get("cardinality_group_key") != "sha256(domain-separated-target-type-target-id-facet-id-v1)"
             or lineage_root.get("reference_path") != "sha256-content-addressed-lineage-reference-v1"
             or type(assignment_event_count) is not int
