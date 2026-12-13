@@ -7473,3 +7473,51 @@ def test_v3_streaming_transcript_normalizes_concurrent_container_mutation_before
     assert port.head == original_head
     assert port.commits == 0
     assert len(port.snapshots) == 1
+
+
+@pytest.mark.parametrize("pass_number", [1, 2], ids=["size-and-digest-pass", "chunk-build-pass"])
+def test_v3_streaming_transcript_keeps_recursion_error_normalized(
+    pass_number: int,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from sfra_memory import store as store_module
+
+    if pass_number == 2:
+        monkeypatch.setattr(store_module, "_MAX_INLINE_INTERACTION_BYTES", 1)
+
+    original_iter = store_module._iter_canonical_json_bytes
+    calls = 0
+
+    def fail_selected_pass(value, *, maximum_bytes=None):
+        nonlocal calls
+        calls += 1
+        if calls == pass_number:
+            raise RecursionError("synthetic bounded transcript recursion overflow")
+        yield from original_iter(value, maximum_bytes=maximum_bytes)
+
+    monkeypatch.setattr(
+        store_module,
+        "_iter_canonical_json_bytes",
+        fail_selected_pass,
+    )
+
+    port = _candidate_port()
+    original_head = port.head
+    interaction = sample_interaction(content="bounded transcript recursion regression")
+
+    with pytest.raises(
+        MemoryStoreError,
+        match="interaction transcript cannot be canonically serialized within the configured bounds",
+    ):
+        MemoryStore(port).append_interaction_record_v3(
+            interaction,
+            event_id=f"store-v3-transcript-recursion-{pass_number}",
+            actor_type="user",
+            actor_id="synthetic-test",
+            created_at=interaction["created_at"],
+        )
+
+    assert calls == pass_number
+    assert port.head == original_head
+    assert port.commits == 0
+    assert len(port.snapshots) == 1
