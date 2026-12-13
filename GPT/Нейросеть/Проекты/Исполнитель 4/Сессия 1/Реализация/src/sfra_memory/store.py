@@ -3195,7 +3195,15 @@ class MemoryStore:
         created_at: str,
     ) -> AppendResult:
         """Persist an interaction and, when needed, its transcript chunks in v2."""
-        interaction = _copy_bounded_json_value(record, label="record")
+        try:
+            interaction = _copy_bounded_json_value(record, label="record")
+        except (RecursionError, TypeError, ValueError, UnicodeError):
+            # Normalize failures from the bounded input-copy stage to the same
+            # public V2 transcript error used by the canonical byte encoder.
+            # The rejected input has not been validated, planned, or committed.
+            raise MemoryStoreError(
+                "interaction transcript cannot be canonically serialized within the configured bounds"
+            ) from None
         entries = interaction.get("entries")
         if type(entries) is not list:
             raise ValueError("interaction entries must be a list")
