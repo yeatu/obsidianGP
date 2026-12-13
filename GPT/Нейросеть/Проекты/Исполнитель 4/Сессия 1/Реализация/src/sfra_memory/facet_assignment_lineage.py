@@ -594,15 +594,6 @@ class FacetAssignmentLineageIndex:
         replacements = tree._insert(tree.root, key, value)
         return replacements[0] if len(replacements) == 1 else tree._store_internal(replacements)
 
-    @staticmethod
-    def _replacement_value_root(
-        tree: PersistentBPlusTree,
-        key: str,
-        value: str,
-    ) -> NodeRef:
-        replacements = tree._replace(tree.root, key, value)
-        return replacements[0]
-
     def append_assignment_event(
         self,
         *,
@@ -743,9 +734,10 @@ class FacetAssignmentLineageIndex:
             else:
                 new_roots.append(self.reviewed_successors.root)
 
-            if cardinality_group_key is None:
-                new_roots.append(self.cardinality_groups.root)
-            elif self.cardinality_groups.get(cardinality_group_key) is None:
+            if (
+                cardinality_group_key is not None
+                and self.cardinality_groups.get(cardinality_group_key) is None
+            ):
                 new_roots.append(
                     self._replacement_root(
                         self.cardinality_groups,
@@ -754,16 +746,10 @@ class FacetAssignmentLineageIndex:
                     )
                 )
             else:
-                # The cardinality root is the latest transition for this group.
-                # It may therefore point to a rejection/supersession tombstone
-                # or to a later proposal that reopens the slot.
-                new_roots.append(
-                    self._replacement_value_root(
-                        self.cardinality_groups,
-                        cardinality_group_key,
-                        reference_sha,
-                    )
-                )
+                # The v1-compatible cardinality root remains the first
+                # representative. Later group transitions are resolved through
+                # the bounded single-successor lineage index.
+                new_roots.append(self.cardinality_groups.root)
         except Exception:
             for tree in reversed(started):
                 tree._rollback_transaction()
@@ -1003,12 +989,13 @@ def validate_cardinality_one_assignment(
     load_assignment: Callable[[str], Mapping[str, Any]],
     before_sequence: int | None = None,
 ) -> None:
-    """Preserve v1 target+facet grouping while following immutable successor history.
+    """Preserve v1 target+facet grouping and resolve the exact prior successor state.
 
-    The cardinality root points to the latest assignment transition for a group.
-    During append validation that is the current head; during a full historical
-    audit it may be later than the event under inspection. In the latter case,
-    walk the single-successor chain to resolve the exact predecessor state.
+    The cardinality root remains the first representative for sidecar-v1
+    compatibility. Every later assignment in that group links to its immediate
+    predecessor, allowing bounded point reads to follow the immutable chain.
+    During streaming audit, before_sequence selects the state immediately before
+    the event currently being replayed.
     """
     group_key = cardinality_group_key_for_assignment(
         assignment,
@@ -1032,6 +1019,15 @@ def validate_cardinality_one_assignment(
             raise FacetAssignmentLineageError(
                 "cardinality successor history exceeds the bounded transition limit"
             )
+        if before_sequence is not None and reference.sequence >= before_sequence:
+            # The first group event is the event under inspection or a later
+            # invalid root. There is no prior representative at this point.
+            if reference.sequence == before_sequence:
+                return
+            raise FacetAssignmentLineageError(
+                "cardinality root representative is later than the event under audit"
+            )
+
         prior = load_assignment(reference.assignment_sha256)
         if not isinstance(prior, Mapping):
             raise FacetAssignmentLineageError("cardinality representative object is invalid")
@@ -1039,37 +1035,16 @@ def validate_cardinality_one_assignment(
         if not isinstance(prior_id, str):
             raise FacetAssignmentLineageError("cardinality representative assignment ID is invalid")
 
-        if before_sequence is None or reference.sequence < before_sequence:
-            successor = index.get_reviewed_successor_reference(prior_id)
-            if (
-                before_sequence is not None
-                and successor is not None
-                and successor.sequence < before_sequence
-            ):
-                if successor.sequence <= reference.sequence:
-                    raise FacetAssignmentLineageError(
-                        "cardinality successor sequence is not strictly increasing"
-                    )
-                reference = successor
-                continue
+        successor = index.get_reviewed_successor_reference(prior_id)
+        if successor is None or (
+            before_sequence is not None and successor.sequence >= before_sequence
+        ):
             break
-
-        # The stored latest representative is this event or a future event.
-        # Resolve its predecessor before considering the event currently under
-        # audit. A first-ever group event has no predecessor and no prior slot.
-        predecessor_id = prior.get("supersedes")
-        if predecessor_id is None:
-            if reference.sequence == before_sequence:
-                return
+        if successor.sequence <= reference.sequence:
             raise FacetAssignmentLineageError(
-                "future cardinality representative is not linked to its predecessor"
+                "cardinality successor sequence is not strictly increasing"
             )
-        predecessor = index.get_assignment_reference(predecessor_id)
-        if predecessor is None or predecessor.sequence >= reference.sequence:
-            raise FacetAssignmentLineageError(
-                "cardinality representative predecessor is missing or not earlier"
-            )
-        reference = predecessor
+        reference = successor
 
     if reference is None:
         return
@@ -1078,7 +1053,6 @@ def validate_cardinality_one_assignment(
         raise FacetAssignmentLineageError("cardinality representative object is invalid")
     prior_id = prior.get("assignment_id")
     prior_state = prior.get("state")
-    current_id = assignment.get("assignment_id")
     current_state = assignment.get("state")
     predecessor_id = assignment.get("supersedes")
 
@@ -1094,18 +1068,15 @@ def validate_cardinality_one_assignment(
             "cardinality representative has an unsupported assignment state"
         )
 
-    if current_state in {"confirmed", "rejected", "disputed", "superseded"}:
-        if predecessor_id != prior_id or prior.get("value") != assignment.get("value"):
-            raise FacetAssignmentLineageConflict(
-                "single-cardinality review/supersession must preserve the current value and predecessor"
-            )
-        return
-
-    if current_state == "proposed" and predecessor_id is not None:
-        raise FacetAssignmentLineageConflict(
-            "a new proposal may supersede only a rejected or superseded cardinality predecessor"
+    if current_state not in {"proposed", "confirmed", "rejected", "disputed", "superseded"}:
+        raise FacetAssignmentLineageError(
+            "cardinality assignment state is unsupported"
         )
-    if prior_id != current_id and prior.get("value") != assignment.get("value"):
+    if predecessor_id != prior_id:
+        raise FacetAssignmentLineageConflict(
+            "single-cardinality assignment must link to the current group predecessor"
+        )
+    if prior.get("value") != assignment.get("value"):
         raise FacetAssignmentLineageConflict(
             "single-cardinality facet already has a different active value"
         )
