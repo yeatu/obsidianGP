@@ -278,6 +278,20 @@ def _copy_bounded_json_value(value: Any, *, label: str) -> Any:
         raise ValueError(f"{label} could not be normalized safely") from None
 
 
+def _preflight_bounded_interaction_mapping(
+    record: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Check interaction container types before recursive normalization."""
+    interaction = _copy_bounded_write_mapping(record, label="record")
+    entries = interaction.get("entries")
+    if type(entries) is not list:
+        raise ValueError("interaction entries must be a list")
+    for index in range(list.__len__(entries)):
+        if type(list.__getitem__(entries, index)) is not dict:
+            raise ValueError("interaction entries must contain objects")
+    return interaction
+
+
 def _iter_canonical_json_bytes(
     value: Any,
     *,
@@ -1816,7 +1830,8 @@ class MemoryStore:
         created_at: str,
     ) -> AppendResult:
         """Persist an interaction, externalizing large full transcripts into immutable chunks."""
-        interaction = _copy_bounded_json_value(record, label="record")
+        interaction_input = _preflight_bounded_interaction_mapping(record)
+        interaction = _copy_bounded_json_value(interaction_input, label="record")
         entries = interaction.get("entries")
         if type(entries) is not list:
             raise ValueError("interaction entries must be a list")
@@ -3203,8 +3218,9 @@ class MemoryStore:
         created_at: str,
     ) -> AppendResult:
         """Persist an interaction and, when needed, its transcript chunks in v2."""
+        interaction_input = _preflight_bounded_interaction_mapping(record)
         try:
-            interaction = _copy_bounded_json_value(record, label="record")
+            interaction = _copy_bounded_json_value(interaction_input, label="record")
         except (RecursionError, TypeError, ValueError, UnicodeError):
             # Normalize failures from the bounded input-copy stage to the same
             # public V2 transcript error used by the canonical byte encoder.
@@ -3375,7 +3391,7 @@ class MemoryStore:
         # ceiling.
         if type(entries) is not list:
             raise ValueError("interaction entries must be a list")
-        if any(not isinstance(entry, dict) for entry in entries):
+        if any(type(entry) is not dict for entry in entries):
             raise ValueError("interaction entries must contain objects")
         if "transcript_payload" in interaction:
             raise ValueError("high-level interaction V3 append accepts inline entries, not a prebuilt manifest")
