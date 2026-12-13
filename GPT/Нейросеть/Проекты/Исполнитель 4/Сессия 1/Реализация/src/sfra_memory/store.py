@@ -109,11 +109,44 @@ _MAX_WRITE_RECORD_FIELDS = 256
 _MAX_WRITE_JSON_ITEMS = 50_000
 
 
+def _bounded_json_string_bytes(
+    value: str,
+    *,
+    maximum_bytes: int | None,
+    label: str,
+) -> int:
+    """Return a safe UTF-8 lower bound for a quoted JSON string before copying."""
+    if maximum_bytes is None:
+        return str.__len__(value) + 2
+    if maximum_bytes < 2:
+        raise ValueError(f"{label} exceeds the configured byte limit")
+    if str.isascii(value):
+        size = str.__len__(value) + 2
+        if size > maximum_bytes:
+            raise ValueError(f"{label} exceeds the configured byte limit")
+        return size
+
+    size = 2  # JSON quotes
+    for character in str.__iter__(value):
+        codepoint = ord(character)
+        width = (
+            1 if codepoint <= 0x7F
+            else 2 if codepoint <= 0x7FF
+            else 3 if codepoint <= 0xFFFF
+            else 4
+        )
+        if width > maximum_bytes - size:
+            raise ValueError(f"{label} exceeds the configured byte limit")
+        size += width
+    return size
+
+
 def _copy_bounded_write_mapping(
     value: Mapping[str, Any],
     *,
     label: str,
     maximum_items: int | None = None,
+    maximum_key_bytes: int | None = None,
 ) -> dict[str, Any]:
     """Copy an untrusted write Mapping with a hard item ceiling.
 
@@ -126,7 +159,12 @@ def _copy_bounded_write_mapping(
     item_limit = _MAX_WRITE_MAPPING_ITEMS if maximum_items is None else maximum_items
     if type(item_limit) is not int or item_limit < 0:
         raise ValueError("maximum_items must be a non-negative integer")
+    if maximum_key_bytes is not None and (
+        type(maximum_key_bytes) is not int or maximum_key_bytes < 0
+    ):
+        raise ValueError("maximum_key_bytes must be a non-negative integer or None")
     copied: dict[str, Any] = {}
+    copied_key_bytes = 0
     try:
         # dict subclasses may override __iter__, __getitem__, items() and
         # __len__. Bypass those hooks with the builtin view; ordinary Mapping
@@ -149,6 +187,17 @@ def _copy_bounded_write_mapping(
                 item_value = None
             if not isinstance(key, str):
                 raise ValueError(f"{label} contains a non-string or duplicate key")
+            key_bytes = _bounded_json_string_bytes(
+                key,
+                maximum_bytes=(
+                    None
+                    if maximum_key_bytes is None
+                    else maximum_key_bytes - copied_key_bytes
+                ),
+                label=f"{label} key",
+            )
+            if maximum_key_bytes is not None:
+                copied_key_bytes += key_bytes
             canonical_key = str.__str__(key)
             if canonical_key in copied:
                 raise ValueError(f"{label} contains a non-string or duplicate key")
@@ -176,6 +225,7 @@ def _copy_bounded_record_mapping(
         value,
         label=label,
         maximum_items=maximum_items,
+        maximum_key_bytes=MAX_BLOB_BYTES,
     )
 
 
@@ -186,28 +236,71 @@ _MAX_WRITE_JSON_DEPTH = 64
 _MAX_STREAMING_JSON_DEPTH = _MAX_WRITE_JSON_DEPTH
 
 
-def _copy_bounded_json_value(value: Any, *, label: str) -> Any:
-    """Normalize caller-owned JSON data without trusting builtin subclasses.
+def _copy_bounded_json_value(
+    value: Any,
+    *,
+    label: str,
+    maximum_bytes: int | None = None,
+) -> Any:
+    """Normalize caller-owned JSON data under item, depth and byte preflight bounds.
 
-    Mapping members and sequence elements share one hard item budget. Builtin
-    container methods are used directly for subclasses so overridden
-    __iter__, __getitem__, __len__, items(), and get() hooks are not invoked.
+    String/key accounting uses the actual UTF-8 width (without JSON escape
+    expansion) as a conservative lower bound. Oversized inputs are rejected
+    before a caller-owned str subclass is copied into a builtin string. The
+    canonical streaming encoder still enforces the exact serialized ceiling.
     """
+    if maximum_bytes is not None and (
+        type(maximum_bytes) is not int or maximum_bytes < 0
+    ):
+        raise ValueError("maximum_bytes must be a non-negative integer or None")
+
     item_count = 0
+    lower_bound_bytes = 0
     active: set[int] = set()
+
+    def charge(amount: int) -> None:
+        nonlocal lower_bound_bytes
+        if maximum_bytes is None:
+            return
+        if amount > maximum_bytes - lower_bound_bytes:
+            raise ValueError(f"{label} exceeds the configured JSON byte limit")
+        lower_bound_bytes += amount
 
     def copy_item(item: Any, depth: int) -> Any:
         nonlocal item_count
         if depth > _MAX_WRITE_JSON_DEPTH:
             raise ValueError(f"{label} exceeds the configured JSON nesting limit")
 
-        if item is None or type(item) is bool:
+        if item is None:
+            charge(4)
+            return None
+        if type(item) is bool:
+            charge(4 if item else 5)
             return item
         if isinstance(item, str):
+            charge(_bounded_json_string_bytes(
+                item,
+                maximum_bytes=(
+                    None if maximum_bytes is None else maximum_bytes - lower_bound_bytes
+                ),
+                label=label,
+            ))
             return str.__str__(item)
         if isinstance(item, int):
+            bit_length = int.bit_length(item)
+            minimum_decimal_digits = (
+                1
+                if bit_length == 0
+                else ((bit_length - 1) * 30102999566) // 100000000000 + 1
+            )
+            if int.__lt__(item, 0) is True:
+                minimum_decimal_digits += 1
+            charge(minimum_decimal_digits)
             return int.__int__(item)
         if isinstance(item, float):
+            # A finite JSON number occupies at least one byte. The canonical
+            # streaming encoder enforces its exact representation afterwards.
+            charge(1)
             return float.__float__(item)
 
         if isinstance(item, Mapping):
@@ -216,6 +309,7 @@ def _copy_bounded_json_value(value: Any, *, label: str) -> Any:
                 raise ValueError(f"{label} contains a circular JSON mapping")
             active.add(identity)
             copied: dict[str, Any] = {}
+            charge(2)  # object braces
             try:
                 if isinstance(item, dict):
                     iterator = iter(dict.items(item))
@@ -223,12 +317,15 @@ def _copy_bounded_json_value(value: Any, *, label: str) -> Any:
                 else:
                     iterator = iter(item)
                     is_builtin_dict = False
+                member_index = 0
                 for entry in iterator:
                     item_count += 1
                     if item_count > _MAX_WRITE_JSON_ITEMS:
                         raise ValueError(
                             f"{label} exceeds the configured JSON item-count limit"
                         )
+                    if member_index:
+                        charge(1)  # comma
                     if is_builtin_dict:
                         key, child = entry
                     else:
@@ -238,14 +335,23 @@ def _copy_bounded_json_value(value: Any, *, label: str) -> Any:
                         raise ValueError(
                             f"{label} contains a non-string or duplicate key"
                         )
+                    charge(_bounded_json_string_bytes(
+                        key,
+                        maximum_bytes=(
+                            None if maximum_bytes is None else maximum_bytes - lower_bound_bytes
+                        ),
+                        label=label,
+                    ))
                     canonical_key = str.__str__(key)
                     if canonical_key in copied:
                         raise ValueError(
                             f"{label} contains a non-string or duplicate key"
                         )
+                    charge(1)  # colon
                     if not is_builtin_dict:
                         child = item[key]
                     copied[canonical_key] = copy_item(child, depth + 1)
+                    member_index += 1
             finally:
                 active.remove(identity)
             return copied
@@ -258,13 +364,24 @@ def _copy_bounded_json_value(value: Any, *, label: str) -> Any:
             try:
                 size = list.__len__(item)
                 result = []
+                charge(2)  # array brackets
                 for index in range(size):
+                    if list.__len__(item) != size:
+                        raise ValueError(
+                            f"{label} array changed size during JSON normalization"
+                        )
                     item_count += 1
                     if item_count > _MAX_WRITE_JSON_ITEMS:
                         raise ValueError(
                             f"{label} exceeds the configured JSON item-count limit"
                         )
+                    if index:
+                        charge(1)  # comma
                     result.append(copy_item(list.__getitem__(item, index), depth + 1))
+                if list.__len__(item) != size:
+                    raise ValueError(
+                        f"{label} array changed size during JSON normalization"
+                    )
                 return result
             finally:
                 active.remove(identity)
@@ -277,12 +394,15 @@ def _copy_bounded_json_value(value: Any, *, label: str) -> Any:
             try:
                 size = tuple.__len__(item)
                 result = []
+                charge(2)  # array brackets
                 for index in range(size):
                     item_count += 1
                     if item_count > _MAX_WRITE_JSON_ITEMS:
                         raise ValueError(
                             f"{label} exceeds the configured JSON item-count limit"
                         )
+                    if index:
+                        charge(1)
                     result.append(copy_item(tuple.__getitem__(item, index), depth + 1))
                 return tuple(result)
             finally:
@@ -1745,7 +1865,11 @@ class MemoryStore:
         if actor_type != "user" or not isinstance(actor_id, str) or not actor_id:
             raise ValueError("taxonomy proposals require an authenticated user actor")
         self._parse_time(created_at)
-        candidate = _copy_bounded_json_value(taxonomy, label="taxonomy")
+        candidate = _copy_bounded_json_value(
+            taxonomy,
+            label="taxonomy",
+            maximum_bytes=MAX_BLOB_BYTES,
+        )
         if candidate.get("status") != "review" or candidate.get("review") is not None:
             raise MemoryStoreError("a proposed taxonomy must be in review state without a review decision")
         if candidate.get("created_at") != created_at:
@@ -1930,7 +2054,11 @@ class MemoryStore:
             raise ValueError("interaction entries must be a list")
         if any(type(entry) is not dict for entry in entries):
             raise ValueError("interaction entries must contain objects")
-        interaction = _copy_bounded_json_value(raw_interaction, label="record")
+        interaction = _copy_bounded_json_value(
+            raw_interaction,
+            label="record",
+            maximum_bytes=_MAX_ARTIFACT_BYTES + MAX_BLOB_BYTES,
+        )
         # Serialize the normalized copy, not caller-owned nested values.
         # Nested Mapping inputs become ordinary JSON objects at this boundary.
         entries = interaction["entries"]
@@ -1994,12 +2122,20 @@ class MemoryStore:
         payload_meta = raw_artifact.get("payload")
         if not isinstance(payload_meta, Mapping):
             raise ValueError("artifact payload metadata must be an object")
-        payload_meta = _copy_bounded_write_mapping(payload_meta, label="payload metadata")
+        payload_meta = _copy_bounded_write_mapping(
+            payload_meta,
+            label="payload metadata",
+            maximum_key_bytes=MAX_BLOB_BYTES,
+        )
         media_type = payload_meta.get("media_type")
         if type(media_type) is not str or not media_type.strip():
             raise ValueError("artifact media_type is required")
         raw_artifact["payload"] = payload_meta
-        artifact = _copy_bounded_json_value(raw_artifact, label="record")
+        artifact = _copy_bounded_json_value(
+            raw_artifact,
+            label="record",
+            maximum_bytes=MAX_BLOB_BYTES,
+        )
 
         parts: list[dict[str, Any]] = []
         extra_objects: dict[str, bytes] = {}
@@ -2340,6 +2476,7 @@ class MemoryStore:
         record = _copy_bounded_json_value(
             _copy_bounded_record_mapping(record),
             label="record",
+            maximum_bytes=MAX_BLOB_BYTES,
         )
         if not isinstance(target_type, str) or not target_type:
             raise ValueError("target_type is required")
@@ -2597,6 +2734,7 @@ class MemoryStore:
         record = _copy_bounded_json_value(
             _copy_bounded_record_mapping(record),
             label="record",
+            maximum_bytes=MAX_BLOB_BYTES,
         )
         if not isinstance(target_type, str) or not target_type:
             raise ValueError("target_type is required")
@@ -3322,7 +3460,11 @@ class MemoryStore:
         if any(type(entry) is not dict for entry in entries):
             raise ValueError("interaction entries must contain objects")
         try:
-            interaction = _copy_bounded_json_value(raw_interaction, label="record")
+            interaction = _copy_bounded_json_value(
+            raw_interaction,
+            label="record",
+            maximum_bytes=_MAX_ARTIFACT_BYTES + MAX_BLOB_BYTES,
+        )
             # Serialize the normalized copy, not caller-owned nested values.
             # Nested Mapping inputs become ordinary JSON objects at this boundary.
             entries = interaction["entries"]
@@ -3389,12 +3531,20 @@ class MemoryStore:
         payload_meta = raw_artifact.get("payload")
         if not isinstance(payload_meta, Mapping):
             raise ValueError("artifact payload metadata must be an object")
-        payload_meta = _copy_bounded_write_mapping(payload_meta, label="payload metadata")
+        payload_meta = _copy_bounded_write_mapping(
+            payload_meta,
+            label="payload metadata",
+            maximum_key_bytes=MAX_BLOB_BYTES,
+        )
         media_type = payload_meta.get("media_type")
         if type(media_type) is not str or not media_type.strip():
             raise ValueError("artifact media_type is required")
         raw_artifact["payload"] = payload_meta
-        artifact = _copy_bounded_json_value(raw_artifact, label="record")
+        artifact = _copy_bounded_json_value(
+            raw_artifact,
+            label="record",
+            maximum_bytes=MAX_BLOB_BYTES,
+        )
 
         parts: list[dict[str, Any]] = []
         extra_objects: dict[str, bytes] = {}
