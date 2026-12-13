@@ -335,27 +335,33 @@ def test_v3_high_level_interaction_rejects_single_oversized_string_before_nfc_sc
     assert len(port.snapshots) == 1
 
 
-def test_v3_high_level_interaction_rejects_same_size_mutation_between_streaming_passes():
-    class MutatingEntry(dict):
-        def __init__(self, value):
-            super().__init__(value)
-            self.content_reads = 0
-
-        def __getitem__(self, key):
-            value = dict.__getitem__(self, key)
-            if key == "content":
-                self.content_reads += 1
-                if self.content_reads > 1:
-                    # Same encoded byte length, different transcript bytes.
-                    return "y" * len(value)
-            return value
+def test_v3_high_level_interaction_rejects_same_size_mutation_between_streaming_passes(monkeypatch):
+    from sfra_memory import store as store_module
 
     port = _candidate_port()
     original_head = port.head
     interaction = sample_interaction(content="")
     entry = dict(interaction["entries"][0])
     entry["content"] = "x" * 300_000
-    interaction["entries"] = [MutatingEntry(entry)]
+    entries = [entry]
+    interaction["entries"] = entries
+    original_encoder = store_module._iter_canonical_json_bytes
+    calls = 0
+
+    def mutate_real_entry_between_passes(value, **kwargs):
+        nonlocal calls
+        if value is entries:
+            calls += 1
+            if calls == 2:
+                # Mutate the actual builtin dict without changing encoded length.
+                entry["content"] = "y" * len(entry["content"])
+        yield from original_encoder(value, **kwargs)
+
+    monkeypatch.setattr(
+        store_module,
+        "_iter_canonical_json_bytes",
+        mutate_real_entry_between_passes,
+    )
 
     with pytest.raises(
         MemoryStoreError,
@@ -369,7 +375,8 @@ def test_v3_high_level_interaction_rejects_same_size_mutation_between_streaming_
             created_at=interaction["created_at"],
         )
 
-    assert interaction["entries"][0].content_reads == 2
+    assert calls == 2
+    assert entry["content"] == "y" * 300_000
     assert port.head == original_head
     assert port.commits == 0
     assert len(port.snapshots) == 1
@@ -2263,6 +2270,31 @@ def test_v3_candidate_payload_partitioner_rejects_invalid_total_sizes(total_byte
 
     with pytest.raises(MemoryStoreError, match="configured total limit"):
         _candidate_v3_chunk_lengths(total_bytes)
+
+
+def test_v3_high_level_interaction_stops_at_byte_limit_before_later_invalid_entry(monkeypatch):
+    monkeypatch.setattr("sfra_memory.store._MAX_ARTIFACT_BYTES", 256)
+    port = _candidate_port()
+    before = port.head
+    interaction = sample_interaction(content="")
+    interaction["entries"][0]["content"] = "x" * 512
+    interaction["entries"].append("later invalid entry")
+
+    with pytest.raises(
+        MemoryStoreError,
+        match="interaction transcript exceeds the configured total size limit",
+    ):
+        MemoryStore(port).append_interaction_record_v3(
+            interaction,
+            event_id="store-v3-stop-at-transcript-byte-limit",
+            actor_type="user",
+            actor_id="synthetic-test",
+            created_at=interaction["created_at"],
+        )
+
+    assert port.head == before
+    assert port.commits == 0
+    assert len(port.snapshots) == 1
 
 
 def test_v3_high_level_interaction_rejects_non_object_entry_before_commit() -> None:
@@ -6734,3 +6766,271 @@ def test_v3_high_level_artifact_bounds_nested_payload_metadata_mapping(monkeypat
     assert port.head == original_head
     assert port.commits == 0
     assert len(port.snapshots) == 1
+
+
+def test_v3_high_level_record_mapping_bounds_aggregate_utf8_key_bytes_before_lookup(monkeypatch) -> None:
+    from collections.abc import Mapping
+    import sfra_memory.store as store_module
+
+    monkeypatch.setattr(store_module, "MAX_BLOB_BYTES", 40)
+    first_key = "é" * 10
+    second_key = "b" * 10
+
+    class OversizedKeys(Mapping):
+        def __init__(self) -> None:
+            self.read_keys: list[str] = []
+
+        def __iter__(self):
+            yield first_key
+            yield second_key
+
+        def __len__(self) -> int:
+            return 1
+
+        def __getitem__(self, key: str) -> str:
+            self.read_keys.append(key)
+            return "synthetic"
+
+    record = OversizedKeys()
+    with pytest.raises(
+        MemoryStoreError,
+        match="record exceeds the single-object size limit",
+    ):
+        store_module._copy_v3_high_level_record_mapping(record)
+
+    assert record.read_keys == [first_key]
+
+
+def test_v3_high_level_record_mapping_rejects_non_nfc_key_before_lookup() -> None:
+    from collections.abc import Mapping
+    import sfra_memory.store as store_module
+
+    class NonCanonicalKeys(Mapping):
+        def __init__(self) -> None:
+            self.read_keys: list[str] = []
+
+        def __iter__(self):
+            yield "e\u0301"
+
+        def __len__(self) -> int:
+            return 1
+
+        def __getitem__(self, key: str) -> str:
+            self.read_keys.append(key)
+            return "synthetic"
+
+    record = NonCanonicalKeys()
+    with pytest.raises(
+        MemoryStoreError,
+        match="record mapping contains a non-canonical top-level key",
+    ):
+        store_module._copy_v3_high_level_record_mapping(record)
+
+    assert record.read_keys == []
+
+
+def test_v3_direct_record_mapping_bounds_aggregate_utf8_key_bytes_before_lookup(monkeypatch) -> None:
+    from collections.abc import Mapping
+    import sfra_memory.event_ledger_v3_store as writer_module
+
+    monkeypatch.setattr(writer_module, "MAX_BLOB_BYTES", 40)
+    first_key = "é" * 10
+    second_key = "b" * 10
+
+    class OversizedRecord(Mapping):
+        def __init__(self):
+            self.read_keys: list[str] = []
+
+        def __iter__(self):
+            yield first_key
+            yield second_key
+
+        def __len__(self):
+            return 1
+
+        def __getitem__(self, key):
+            self.read_keys.append(key)
+            return "synthetic"
+
+    record = OversizedRecord()
+    port = _candidate_port()
+    original_head = port.head
+    with pytest.raises(MemoryStoreError, match="record exceeds the single-object size limit"):
+        MemoryStore(port).append_record_v3(
+            record,
+            record_kind="interaction_record",
+            event_id="store-v3-utf8-key-preflight",
+            actor_type="user",
+            actor_id="synthetic-test",
+            created_at="2026-12-13T12:00:00Z",
+            target_type="interaction",
+        )
+
+    assert record.read_keys == [first_key]
+    assert port.head == original_head
+    assert port.commits == 0
+
+
+def test_v3_payload_preparation_rejects_overlong_path_before_value_lookup() -> None:
+    from collections.abc import Mapping
+    import sfra_memory.event_ledger_v3_store as writer_module
+
+    class OversizedPath(str):
+        def __len__(self):
+            raise AssertionError("caller-overridden __len__ must not run")
+
+    class OversizedObjects(Mapping):
+        def __init__(self):
+            self.read_paths: list[str] = []
+
+        def __iter__(self):
+            yield OversizedPath("x" * 107)
+
+        def __len__(self):
+            return 1
+
+        def __getitem__(self, path):
+            self.read_paths.append(path)
+            raise AssertionError("overlong path must fail before value lookup")
+
+    objects = OversizedObjects()
+    with pytest.raises(
+        MemoryStoreError,
+        match="additional payload chunks must map bounded canonical paths",
+    ):
+        writer_module._prepare_payload(
+            store=None,
+            head=HEAD_1,
+            writer=None,
+            record_kind="interaction_record",
+            supplied={},
+            additional_objects=objects,
+        )
+    assert objects.read_paths == []
+
+
+def test_v3_payload_preparation_rejects_noncanonical_path_before_value_lookup() -> None:
+    from collections.abc import Mapping
+    import sfra_memory.event_ledger_v3_store as writer_module
+
+    class NonCanonicalObjects(Mapping):
+        def __init__(self):
+            self.lookups: list[str] = []
+
+        def __iter__(self):
+            yield "memory/v1/interactions/chunks/not-canonical.bin"
+
+        def __len__(self):
+            return 1
+
+        def __getitem__(self, path):
+            self.lookups.append(path)
+            raise AssertionError("non-canonical path must fail before value lookup")
+
+    objects = NonCanonicalObjects()
+    with pytest.raises(
+        MemoryStoreError,
+        match="additional payload chunks must use canonical paths in their record namespace",
+    ):
+        writer_module._prepare_payload(
+            store=None,
+            head=HEAD_1,
+            writer=None,
+            record_kind="interaction_record",
+            supplied={},
+            additional_objects=objects,
+        )
+    assert objects.lookups == []
+
+
+def test_v3_payload_preparation_bounds_aggregate_additional_object_bytes(monkeypatch) -> None:
+    from collections.abc import Mapping
+    import sfra_memory.event_ledger_v3_store as writer_module
+
+    monkeypatch.setattr(writer_module, "_MAX_ARTIFACT_BYTES", 32)
+
+    class GeneratedChunks(Mapping):
+        def __init__(self):
+            self.read_paths: list[str] = []
+
+        def __iter__(self):
+            for index in range(3):
+                digest = f"{index:064x}"
+                yield (
+                    "memory/v1/interactions/chunks/sha256/"
+                    f"{digest[:2]}/{digest[2:]}.bin"
+                )
+
+        def __len__(self):
+            return 3
+
+        def __getitem__(self, path):
+            self.read_paths.append(path)
+            return b"x" * 20
+
+    chunks = GeneratedChunks()
+    with pytest.raises(
+        MemoryStoreError,
+        match="additional payload object set exceeds its aggregate byte limit",
+    ):
+        writer_module._prepare_payload(
+            store=None,
+            head=HEAD_1,
+            writer=None,
+            record_kind="interaction_record",
+            supplied={},
+            additional_objects=chunks,
+        )
+    assert len(chunks.read_paths) == 2
+
+
+def test_v3_payload_preparation_normalizes_string_subclass_paths_before_duplicate_check() -> None:
+    from collections.abc import Mapping
+    from sfra_memory.canonical import content_digest
+    from sfra_memory.event_ledger_v3_store import _prepare_payload
+    from sfra_memory.payload_chunks import SHA256_PREFIX_2_V1, payload_chunk_path
+
+    chunk = b"synthetic canonical payload chunk"
+    path_text = payload_chunk_path("interactions", content_digest(chunk), SHA256_PREFIX_2_V1)
+
+    class HostilePath(str):
+        def __hash__(self):
+            return id(self)
+
+        def __eq__(self, other):
+            return self is other
+
+        def __str__(self):
+            raise AssertionError("path subclass __str__ must not be invoked")
+
+    class DuplicateTextualPaths(Mapping):
+        def __init__(self):
+            self.first = HostilePath(path_text)
+            self.second = HostilePath(path_text)
+            self.lookups = []
+
+        def __iter__(self):
+            yield self.first
+            yield self.second
+
+        def __getitem__(self, key):
+            self.lookups.append(key)
+            return chunk
+
+        def __len__(self):
+            return 2
+
+    additional = DuplicateTextualPaths()
+    with pytest.raises(
+        MemoryStoreError,
+        match="additional payload object mapping contains a duplicate path",
+    ):
+        _prepare_payload(
+            store=None,
+            head=HEAD_1,
+            writer=None,
+            record_kind="interaction_record",
+            supplied={},
+            additional_objects=additional,
+        )
+    assert additional.lookups == [additional.first]
