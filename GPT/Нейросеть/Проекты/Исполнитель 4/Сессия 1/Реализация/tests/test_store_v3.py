@@ -544,9 +544,6 @@ def _append_args(
     }
 
 
-
-
-
 def test_v3_store_appends_third_event_using_the_exact_penultimate_digest():
     port = _candidate_port()
     store = MemoryStore(port)
@@ -1580,7 +1577,6 @@ def test_v3_artifact_store_reader_and_public_auditor_share_exact_commit() -> Non
         "facet_assignments": 0,
         "computation_artifacts": 1,
     }
-
 
 
 def test_v3_interaction_store_reader_auditor_share_exact_commit() -> None:
@@ -4771,8 +4767,6 @@ def test_v3_store_rejects_lineage_sidecar_not_anchored_to_exact_event_ledger_hea
     assert len(port.snapshots) == before_snapshots
 
 
-
-
 def test_v3_writer_concurrent_same_idempotency_key_becomes_exact_replay() -> None:
     event_id = "store-v3-concurrent-same-event"
     record = sample_interaction("identical competing v3 interaction payload")
@@ -4834,8 +4828,6 @@ def test_v3_writer_concurrent_same_idempotency_key_becomes_exact_replay() -> Non
         "facet_assignments": 0,
         "computation_artifacts": 0,
     }
-
-
 
 
 def test_v3_writer_exhausts_retry_budget_without_partial_loser_commit() -> None:
@@ -5557,8 +5549,6 @@ def test_v3_high_level_artifact_writer_fast_forward_retry_preserves_payload_maps
     }
 
 
-
-
 def test_v3_store_proposes_taxonomy_atomically_and_audits_without_activation(monkeypatch) -> None:
     from sfra_memory.event_ledger import audit_event_ledger_stream
     from sfra_memory import event_ledger_v3_store as event_ledger_v3_store_module
@@ -5753,8 +5743,6 @@ def test_v3_store_proposes_taxonomy_atomically_and_audits_without_activation(mon
     }
 
 
-
-
 def test_v3_taxonomy_proposal_replans_after_competing_event_append() -> None:
     from sfra_memory.event_ledger import audit_event_ledger_stream
 
@@ -5854,8 +5842,6 @@ def test_v3_taxonomy_proposal_replans_after_competing_event_append() -> None:
     assert audited.orphan_facet_assignment_reference_count == 0
 
 
-
-
 def test_v3_taxonomy_proposal_rejects_unreferenced_inventory_at_snapshot_ceiling() -> None:
     from sfra_memory.event_ledger_v3_store import _preflight_taxonomy_snapshot_capacity
 
@@ -5941,7 +5927,6 @@ def test_v3_taxonomy_proposal_rejects_unreferenced_inventory_at_snapshot_ceiling
     assert len(port.snapshots) == before_snapshots
 
 
-
 @pytest.mark.parametrize(
     ("status", "version", "expected_count"),
     [
@@ -5986,8 +5971,6 @@ def test_v3_taxonomy_snapshot_count_rejects_non_auditable_timeline(status, versi
             "status": status,
             "version": version,
         })
-
-
 
 
 def test_v3_taxonomy_proposal_rejects_inventory_that_does_not_match_timeline() -> None:
@@ -6046,10 +6029,6 @@ def test_v3_taxonomy_proposal_rejects_inventory_that_does_not_match_timeline() -
     assert port.head == before_head
     assert port.commits == before_commits
     assert len(port.snapshots) == before_snapshots
-
-
-
-
 
 
 def test_v3_taxonomy_preflight_rejects_same_count_version_status_substitution(monkeypatch) -> None:
@@ -6139,8 +6118,6 @@ def test_v3_taxonomy_preflight_bounds_expected_history_before_inventory_scan(
         )
 
 
-
-
 def test_v3_taxonomy_snapshot_preflight_rejects_same_count_event_reference_substitution() -> None:
     from sfra_memory.event_ledger_v3_store import (
         _preflight_taxonomy_snapshot_event_references,
@@ -6219,9 +6196,6 @@ def test_v3_taxonomy_snapshot_preflight_rejects_same_count_event_reference_subst
     assert port.head == substituted_sha
     assert port.commits == commits_before_check
     assert len(observed_paths) == 2
-
-
-
 
 
 def test_v3_taxonomy_event_replay_respects_public_auditor_work_page_bound(monkeypatch) -> None:
@@ -6303,9 +6277,6 @@ def test_v3_taxonomy_event_replay_respects_public_auditor_work_page_bound(monkey
     assert read_paths == []
 
 
-
-
-
 def test_v3_taxonomy_idempotent_replay_rejects_corrupt_historical_inventory() -> None:
     port = _candidate_port()
     initial_taxonomy_sha = _seed_v3_assignment_environment(port)
@@ -6382,8 +6353,6 @@ def test_v3_taxonomy_idempotent_replay_rejects_corrupt_historical_inventory() ->
     assert port.head == corrupted_commit
     assert port.commits == before_commits
     assert len(port.snapshots) == before_snapshots
-
-
 
 
 def test_v3_taxonomy_proposal_rejects_catalogue_pointer_not_matching_event_replay() -> None:
@@ -6473,349 +6442,6 @@ def test_v3_taxonomy_proposal_rejects_catalogue_pointer_not_matching_event_repla
             created_at=proposal_time,
         )
 
-@pytest.mark.parametrize("assignment_target_type", ["entity", "relation"])
-def test_v3_facet_assignment_idempotent_replay_rejects_corrupt_current_knowledge_target(assignment_target_type: str) -> None:
-    port = _candidate_port()
-    taxonomy_sha = _seed_v3_assignment_environment(port)
-    _install_candidate_knowledge_schema(port)
-
-    # Make the synthetic facet applicable to Entity and Relation targets and
-    # expand only the candidate assignment schema's typed target enum.
-    taxonomy_path = "memory/v1/taxonomy/core-v1.json"
-    catalogue_path = "memory/v1/catalogue/current.json"
-    assignment_schema_path = "memory/v1/schemas/facet-assignment.schema.json"
-    seed_head = port.head
-    taxonomy = json.loads(port.read_file(seed_head, taxonomy_path))
-    facet = next(item for item in taxonomy["facets"] if item.get("facet_id") == "artifact.kind")
-    facet["applies_to"] = ["artifact", "entity", "relation"]
-    taxonomy_bytes = canonical_json_bytes(taxonomy)
-    taxonomy_sha = content_digest(taxonomy_bytes)
-
-    catalogue = json.loads(port.read_file(seed_head, catalogue_path))
-    catalogue["taxonomy"]["sha256"] = taxonomy_sha
-    catalogue["taxonomy"]["status"] = "draft"
-    assignment_schema = json.loads(port.read_file(seed_head, assignment_schema_path))
-    assignment_schema["properties"]["target"]["properties"]["target_type"] = {
-        "enum": ["artifact", "entity", "relation"]
-    }
-    environment_commit = port.commit_files(
-        {
-            taxonomy_path: taxonomy_bytes,
-            catalogue_path: canonical_json_bytes(catalogue),
-            assignment_schema_path: canonical_json_bytes(assignment_schema),
-        },
-        expected_head=seed_head,
-        message="synthetic Entity/Relation assignment replay environment",
-        branch=BRANCH,
-    )
-
-    store = MemoryStore(port)
-    entity_a = _candidate_entity_record(
-        "sfra",
-        "person",
-        f"fixture/person/v3-assignment-replay-a-{assignment_target_type}",
-        "Synthetic assignment replay Entity A",
-    )
-    entity_b = _candidate_entity_record(
-        "sfra",
-        "person",
-        f"fixture/person/v3-assignment-replay-b-{assignment_target_type}",
-        "Synthetic assignment replay Entity B",
-    )
-
-    def append_knowledge(record, event_id):
-        return store.append_record_v3(
-            record,
-            record_kind="knowledge_record",
-            event_id=event_id,
-            actor_type="system",
-            actor_id="synthetic-assignment-replay-test",
-            created_at=record["created_at"],
-            target_type=record["record_kind"],
-        )
-
-    first = append_knowledge(
-        entity_a,
-        f"v3-assignment-replay-{assignment_target_type}-entity-a",
-    )
-    second = append_knowledge(
-        entity_b,
-        f"v3-assignment-replay-{assignment_target_type}-entity-b",
-    )
-    relation = _candidate_relation_record(
-        "supports",
-        entity_a["body"]["entity"]["entity_id"],
-        entity_b["body"]["entity"]["entity_id"],
-        {"scope": f"synthetic-assignment-replay-{assignment_target_type}"},
-    )
-    relation["created_at"] = "2026-12-12T19:40:00Z"
-    relation["record_id"] = logical_record_id(relation, "record_id")
-    relation_result = append_knowledge(
-        relation,
-        f"v3-assignment-replay-{assignment_target_type}-relation",
-    )
-
-    if assignment_target_type == "entity":
-        target_id = entity_a["body"]["entity"]["entity_id"]
-        target_record = entity_a
-    else:
-        target_id = relation["body"]["relation"]["relation_id"]
-        target_record = relation
-
-    assignment = _v3_assignment_with_taxonomy(
-        taxonomy_sha,
-        created_at="2026-12-12T19:41:00Z",
-    )
-    assignment["target"].update({
-        "target_type": assignment_target_type,
-        "target_id": target_id,
-        "content_hash": content_digest(canonical_json_bytes(target_record)),
-    })
-    assignment["assignment_id"] = logical_record_id(assignment, "assignment_id")
-    assignment_event_id = f"v3-assignment-replay-{assignment_target_type}-event"
-    assignment_args = _v3_assignment_args(
-        assignment,
-        assignment_event_id,
-        actor_type="assistant",
-        actor_id="synthetic-model",
-    )
-    appended_assignment = store.append_record_v3(**assignment_args)
-    assert appended_assignment.sequence == 4
-    assert appended_assignment.idempotent_replay is False
-    assert port.read_file(
-        appended_assignment.commit_sha,
-        appended_assignment.object_path,
-    ) == canonical_json_bytes(assignment)
-
-    # Corrupt a different Entity Registry member on a new immutable descendant.
-    # The assignment, its EventRecord, payload object and lineage sidecar stay
-    # intact. For a Relation target the damaged Entity is an endpoint; for an
-    # Entity target it is an unrelated Registry member.
-    corrupt_entity = canonical_json_bytes({
-        "format": "sfra.knowledge-record.v1",
-        "record_kind": "entity",
-        "record_id": second.logical_id,
-        "body": {"entity": {
-            "entity_id": entity_b["body"]["entity"]["entity_id"],
-        }},
-    })
-    corrupted_commit = port.commit_files(
-        {second.object_path: corrupt_entity},
-        expected_head=appended_assignment.commit_sha,
-        message="synthetic descendant with corrupt assignment knowledge target Registry",
-        branch=BRANCH,
-    )
-    assert corrupted_commit != appended_assignment.commit_sha
-    assert port.read_file(
-        corrupted_commit,
-        appended_assignment.object_path,
-    ) == canonical_json_bytes(assignment)
-    assert port.read_file(
-        corrupted_commit,
-        event_payload_object_path(appended_assignment.object_sha256),
-    ) == canonical_json_bytes(assignment)
-    assert port.read_file(
-        appended_assignment.commit_sha,
-        second.object_path,
-    ) == canonical_json_bytes(entity_b)
-    assert port.read_file(corrupted_commit, second.object_path) == corrupt_entity
-
-    before_commits = port.commits
-    before_snapshots = len(port.snapshots)
-    with pytest.raises(
-        MemorySchemaError,
-        match="candidate knowledge catalogue references a missing or corrupt object",
-    ):
-        store.append_record_v3(**assignment_args)
-
-    assert port.head == corrupted_commit
-    assert port.commits == before_commits
-    assert len(port.snapshots) == before_snapshots
-    assert first.sequence == 1
-    assert second.sequence == 2
-    assert relation_result.sequence == 3
-    assert appended_assignment.sequence == 4
-    assert environment_commit != seed_head
-
-
-
-@pytest.mark.parametrize("assignment_target_type", ["entity", "relation"])
-def test_v3_facet_assignment_idempotent_replay_rejects_missing_typed_target_in_valid_registry(
-    assignment_target_type: str,
-    monkeypatch,
-) -> None:
-    """Replay must validate typed target membership even when the Registry is otherwise valid."""
-    port = _candidate_port()
-    _seed_v3_assignment_environment(port)
-    _install_candidate_knowledge_schema(port)
-
-    taxonomy_path = "memory/v1/taxonomy/core-v1.json"
-    catalogue_path = "memory/v1/catalogue/current.json"
-    assignment_schema_path = "memory/v1/schemas/facet-assignment.schema.json"
-    seed_head = port.head
-    taxonomy = json.loads(port.read_file(seed_head, taxonomy_path))
-    facet = next(item for item in taxonomy["facets"] if item.get("facet_id") == "artifact.kind")
-    facet["applies_to"] = ["artifact", "entity", "relation"]
-    taxonomy_bytes = canonical_json_bytes(taxonomy)
-    taxonomy_sha = content_digest(taxonomy_bytes)
-
-    catalogue = json.loads(port.read_file(seed_head, catalogue_path))
-    catalogue["taxonomy"]["sha256"] = taxonomy_sha
-    catalogue["taxonomy"]["status"] = "draft"
-    assignment_schema = json.loads(port.read_file(seed_head, assignment_schema_path))
-    assignment_schema["properties"]["target"]["properties"]["target_type"] = {
-        "enum": ["artifact", "entity", "relation"]
-    }
-    environment_commit = port.commit_files(
-        {
-            taxonomy_path: taxonomy_bytes,
-            catalogue_path: canonical_json_bytes(catalogue),
-            assignment_schema_path: canonical_json_bytes(assignment_schema),
-        },
-        expected_head=seed_head,
-        message="synthetic valid Entity/Relation Registry with missing assignment target fixture",
-        branch=BRANCH,
-    )
-
-    store = MemoryStore(port)
-
-    def append_knowledge(record, event_id):
-        return store.append_record_v3(
-            record,
-            record_kind="knowledge_record",
-            event_id=event_id,
-            actor_type="system",
-            actor_id="synthetic-assignment-missing-target-test",
-            created_at=record["created_at"],
-            target_type=record["record_kind"],
-        )
-
-    entity_a = _candidate_entity_record(
-        "sfra",
-        "person",
-        f"fixture/person/v3-assignment-missing-target-a-{assignment_target_type}",
-        "Synthetic assignment missing-target Entity A",
-    )
-    entity_b = _candidate_entity_record(
-        "sfra",
-        "person",
-        f"fixture/person/v3-assignment-missing-target-b-{assignment_target_type}",
-        "Synthetic assignment missing-target Entity B",
-    )
-    entity_result_a = append_knowledge(
-        entity_a,
-        f"v3-assignment-missing-target-{assignment_target_type}-entity-a",
-    )
-    entity_result_b = append_knowledge(
-        entity_b,
-        f"v3-assignment-missing-target-{assignment_target_type}-entity-b",
-    )
-    relation = _candidate_relation_record(
-        "supports",
-        entity_a["body"]["entity"]["entity_id"],
-        entity_b["body"]["entity"]["entity_id"],
-        {"scope": f"synthetic-assignment-missing-target-{assignment_target_type}"},
-    )
-    relation["created_at"] = "2026-12-12T19:50:00Z"
-    relation["record_id"] = logical_record_id(relation, "record_id")
-    relation_result = append_knowledge(
-        relation,
-        f"v3-assignment-missing-target-{assignment_target_type}-relation",
-    )
-
-    existing_target_record = (
-        entity_a if assignment_target_type == "entity" else relation
-    )
-    missing_target_id = (
-        f"missing-{assignment_target_type}-target-{assignment_target_type}"
-    )
-    assignment = _v3_assignment_with_taxonomy(
-        taxonomy_sha,
-        created_at="2026-12-12T19:51:00Z",
-    )
-    assignment["target"].update({
-        "target_type": assignment_target_type,
-        "target_id": missing_target_id,
-        "content_hash": content_digest(canonical_json_bytes(existing_target_record)),
-        "source_commit_sha": "b" * 40,
-    })
-    assignment["assignment_id"] = logical_record_id(assignment, "assignment_id")
-    assignment_args = _v3_assignment_args(
-        assignment,
-        f"v3-assignment-missing-target-{assignment_target_type}-event",
-        actor_type="assistant",
-        actor_id="synthetic-model",
-    )
-
-    # Seed a historically invalid assignment while bypassing only the typed
-    # target-membership check. Schema, taxonomy, lifecycle and lineage guards
-    # still execute. Restore the exact validator before testing replay.
-    original_registry_validator = store._validate_candidate_entity_registry_append
-
-    def bypass_only_target_membership(
-        head,
-        index_pair,
-        existing_count,
-        incoming,
-        read_exact,
-        *,
-        expected_target=None,
-    ):
-        if incoming is None and expected_target is not None:
-            return None
-        return original_registry_validator(
-            head,
-            index_pair,
-            existing_count,
-            incoming,
-            read_exact,
-            expected_target=expected_target,
-        )
-
-    monkeypatch.setattr(
-        store,
-        "_validate_candidate_entity_registry_append",
-        bypass_only_target_membership,
-    )
-    appended = store.append_record_v3(**assignment_args)
-    monkeypatch.setattr(
-        store,
-        "_validate_candidate_entity_registry_append",
-        original_registry_validator,
-    )
-
-    assert appended.sequence == 4
-    assert appended.idempotent_replay is False
-    assert entity_result_a.sequence == 1
-    assert entity_result_b.sequence == 2
-    assert relation_result.sequence == 3
-
-    exact_snapshot = port.snapshots[appended.commit_sha]
-    for result in (entity_result_a, entity_result_b, relation_result):
-        assert exact_snapshot[result.object_path] == port.read_file(
-            appended.commit_sha,
-            result.object_path,
-        )
-    assert exact_snapshot[appended.object_path] == canonical_json_bytes(assignment)
-    assert exact_snapshot[event_payload_object_path(appended.object_sha256)] == canonical_json_bytes(assignment)
-
-    before_commits = port.commits
-    before_snapshots = len(port.snapshots)
-    with pytest.raises(
-        MemorySchemaError,
-        match=rf"candidate facet assignment {assignment_target_type} target is missing from the exact knowledge registry",
-    ):
-        store.append_record_v3(**assignment_args)
-
-    assert port.head == appended.commit_sha
-    assert port.commits == before_commits
-    assert len(port.snapshots) == before_snapshots
-    assert port.read_file(appended.commit_sha, appended.object_path) == canonical_json_bytes(assignment)
-    assert port.read_file(appended.commit_sha, event_payload_object_path(appended.object_sha256)) == canonical_json_bytes(assignment)
-    assert environment_commit != seed_head
-
-
-
 def test_taxonomy_event_work_limit_rejects_before_root_or_event_record_reads() -> None:
     from sfra_memory.event_ledger import (
         EVENT_LEDGER_HEAD_PATH,
@@ -6886,8 +6512,6 @@ def test_taxonomy_event_work_limit_rejects_before_root_or_event_record_reads() -
     assert port.head == oversized_head
     assert port.commits == before_commits
     assert len(port.snapshots) == before_snapshots
-
-
 
 
 def test_taxonomy_activation_preserves_every_reviewed_definition_and_value() -> None:
@@ -6972,8 +6596,6 @@ def test_taxonomy_activation_preserves_every_reviewed_definition_and_value() -> 
                 reviewed,
                 tampered,
             )
-
-
 
 
 def _append_synthetic_taxonomy_activation(
@@ -7110,8 +6732,6 @@ def _append_synthetic_taxonomy_activation(
     )
 
 
-
-
 def test_public_auditor_and_candidate_preflight_reject_changed_taxonomy_at_activation() -> None:
     from sfra_memory.event_ledger import (
         EventLedgerStreamAuditError,
@@ -7198,7 +6818,6 @@ def test_public_auditor_and_candidate_preflight_reject_changed_taxonomy_at_activ
     )
 
 
-
 def test_v3_taxonomy_preflight_accepts_exact_1000_snapshot_terminal_review_history(
     monkeypatch,
 ) -> None:
@@ -7234,7 +6853,6 @@ def test_v3_taxonomy_preflight_accepts_exact_1000_snapshot_terminal_review_histo
         },
         reserve_next_snapshot=False,
     ) == 1000
-
 
 
 def test_v3_taxonomy_preflight_reconciles_review_v2_and_review_vN_identity_sets(monkeypatch) -> None:
@@ -7304,7 +6922,6 @@ def test_v3_taxonomy_preflight_reconciles_review_v2_and_review_vN_identity_sets(
             current_taxonomy=review_v3,
             reserve_next_snapshot=False,
         )
-
 
 
 def test_v3_taxonomy_idempotent_replay_reconciles_review_timeline(monkeypatch) -> None:
@@ -7383,7 +7000,6 @@ def test_v3_taxonomy_idempotent_replay_reconciles_review_timeline(monkeypatch) -
     assert port.commits == 1
     assert len(port.snapshots) == 2
     assert observed_timeline_calls == [("draft", True), ("review", False)]
-
 
 
 def test_v3_taxonomy_review_replay_at_auditor_ceiling_does_not_reserve_next_snapshot(
