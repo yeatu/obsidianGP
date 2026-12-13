@@ -11657,12 +11657,40 @@ def test_v3_reader_rejects_unproven_supersession_before_consuming_confirmed_assi
         port.read_file(artifact_result.commit_sha, artifact_result.object_path)
     )
 
-    assignment_time = "2026-12-13T05:03:00Z"
+    proposal_time = "2026-12-13T05:03:00Z"
+    proposal = _v3_assignment_with_taxonomy(
+        activated.object_sha256,
+        state="proposed",
+        origin="model",
+        created_at=proposal_time,
+    )
+    proposal["taxonomy"].update({
+        "taxonomy_id": "sfra.core",
+        "version": 2,
+        "taxonomy_sha256": activated.object_sha256,
+    })
+    proposal["target"].update({
+        "target_id": artifact_result.logical_id,
+        "content_hash": persisted_artifact["payload"]["sha256"],
+        "source_commit_sha": source_commit,
+    })
+    proposal["assignment_id"] = logical_record_id(proposal, "assignment_id")
+    proposed = store.append_record_v3(
+        **_v3_assignment_args(
+            proposal,
+            "store-v3-reader-successor-provenance-proposal",
+            actor_type="assistant",
+            actor_id="synthetic-model",
+        )
+    )
+
+    assignment_time = "2026-12-13T05:03:30Z"
     assignment = _v3_assignment_with_taxonomy(
         activated.object_sha256,
         state="confirmed",
         origin="reviewer",
         created_at=assignment_time,
+        supersedes=proposal["assignment_id"],
         review={
             "reviewer": "synthetic-owner",
             "reviewed_at": assignment_time,
