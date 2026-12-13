@@ -230,4 +230,4 @@ def test_manual_dispatch_requires_admin_authorization_for_exact_source_and_code_
 
     assert "SFRA_W1_READONLY_PILOT_AUTHORIZED_SOURCE_SHA" in readme
     assert "SFRA_W1_READONLY_PILOT_AUTHORIZED_CODE_SHA" in readme
-    assert "Missing or stale values skip the real-materials job" in readme
+    assert "the real-materials job is skipped; no" in readme
