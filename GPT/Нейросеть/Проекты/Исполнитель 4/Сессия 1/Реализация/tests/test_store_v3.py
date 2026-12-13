@@ -7108,3 +7108,216 @@ def test_v3_streaming_encoder_rejects_cyclic_builtin_containers_without_walking_
 
     with pytest.raises(CanonicalizationError, match="circular JSON container reference"):
         list(store_module._iter_canonical_json_bytes(cyclic, maximum_bytes=20 * 1024 * 1024))
+
+
+@pytest.mark.parametrize("failure_point", ["evolve", "validate"])
+def test_v3_store_normalizes_recursive_chunked_entry_schema_validation_before_commit(
+    failure_point: str,
+    monkeypatch,
+) -> None:
+    record, additional = _chunked_interaction()
+    port = _candidate_port()
+    store = MemoryStore(port)
+    original_head = port.head
+    original_schema_validate = store._schema_validate
+
+    class RecursiveEntryValidator:
+        def validate(self, _item):
+            if failure_point == "validate":
+                raise RecursionError("synthetic jsonschema entry recursion overflow")
+
+    class RootSchemaValidator:
+        def __init__(self, schema):
+            self.schema = schema
+
+        def evolve(self, *, schema):
+            assert schema is self.schema["properties"]["entries"]["items"]
+            if failure_point == "evolve":
+                raise RecursionError("synthetic jsonschema validator evolution overflow")
+            return RecursiveEntryValidator()
+
+    def schema_validate(head, schema_name, supplied, **kwargs):
+        validator = original_schema_validate(head, schema_name, supplied, **kwargs)
+        if schema_name == "interaction-record.schema.json":
+            return RootSchemaValidator(validator.schema)
+        return validator
+
+    monkeypatch.setattr(store, "_schema_validate", schema_validate)
+
+    with pytest.raises(
+        MemoryStoreError,
+        match="chunked interaction transcript entry exceeds the schema recursion limit",
+    ):
+        store.append_record_v3(
+            **_append_args(
+                f"store-v3-recursive-entry-schema-validation-{failure_point}",
+                record,
+                additional,
+            )
+        )
+
+    assert port.head == original_head
+    assert port.commits == 0
+    assert len(port.snapshots) == 1
+
+
+def test_v3_streaming_encoder_uses_bounded_builtin_dict_storage() -> None:
+    from sfra_memory import store as store_module
+
+    class HostileDict(dict):
+        keys_called = False
+        item_reads = 0
+
+        def keys(self):
+            self.keys_called = True
+            return ["fabricated"] * 10_000
+
+        def __getitem__(self, key):
+            self.item_reads += 1
+            raise AssertionError("streaming encoder must not dispatch to dict subclass overrides")
+
+    nested = HostileDict({"value": 7})
+    supplied = {"nested": nested}
+    expected = canonical_json_bytes({"nested": {"value": 7}})
+
+    actual = b"".join(
+        store_module._iter_canonical_json_bytes(
+            supplied,
+            maximum_bytes=len(expected),
+        )
+    )
+
+    assert actual == expected
+    assert nested.keys_called is False
+    assert nested.item_reads == 0
+
+
+def test_v3_store_normalizes_second_pass_transcript_recursion_before_commit(monkeypatch) -> None:
+    from sfra_memory import store as store_module
+
+    monkeypatch.setattr(store_module, "_MAX_INLINE_INTERACTION_BYTES", 1)
+    original_iter = store_module._iter_canonical_json_bytes
+    calls = 0
+
+    def recursive_on_second_pass(value, *, maximum_bytes=None):
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            raise RecursionError("synthetic second-pass recursion overflow")
+        yield from original_iter(value, maximum_bytes=maximum_bytes)
+
+    monkeypatch.setattr(
+        store_module,
+        "_iter_canonical_json_bytes",
+        recursive_on_second_pass,
+    )
+
+    port = _candidate_port()
+    original_head = port.head
+    interaction = sample_interaction(content="bounded second-pass regression")
+
+    with pytest.raises(
+        MemoryStoreError,
+        match="interaction transcript cannot be canonically serialized within the configured bounds",
+    ):
+        MemoryStore(port).append_interaction_record_v3(
+            interaction,
+            event_id="store-v3-second-pass-recursion",
+            actor_type="user",
+            actor_id="synthetic-test",
+            created_at=interaction["created_at"],
+        )
+
+    assert calls == 2
+    assert port.head == original_head
+    assert port.commits == 0
+    assert len(port.snapshots) == 1
+
+
+def test_v3_high_level_interaction_append_uses_builtin_list_storage(monkeypatch) -> None:
+    import sfra_memory.store as store_module
+
+    monkeypatch.setattr(store_module, "_MAX_INLINE_INTERACTION_BYTES", 1)
+
+    class HostileList(list):
+        iteration_called = False
+        item_reads = 0
+
+        def __iter__(self):
+            self.iteration_called = True
+            raise AssertionError("streaming encoder must not dispatch to list subclass iteration")
+
+        def __getitem__(self, index):
+            self.item_reads += 1
+            raise AssertionError("streaming encoder must not dispatch to list subclass indexing")
+
+    interaction = sample_interaction(content="bounded list subclass regression")
+    entries = HostileList(interaction["entries"])
+    interaction["entries"] = entries
+    port = _candidate_port()
+
+    result = MemoryStore(port).append_interaction_record_v3(
+        interaction,
+        event_id="store-v3-hostile-list-traversal",
+        actor_type="user",
+        actor_id="synthetic-test",
+        created_at=interaction["created_at"],
+    )
+
+    assert result.sequence == 1
+    assert entries.iteration_called is False
+    assert entries.item_reads == 0
+
+
+def test_v3_streaming_encoder_rejects_str_subclass_keys_before_sorting() -> None:
+    from sfra_memory import store as store_module
+
+    class HostileStringKey(str):
+        comparison_calls = 0
+
+        def __lt__(self, other):
+            type(self).comparison_calls += 1
+            raise AssertionError("canonical key ordering must not invoke subclass comparison")
+
+        def __gt__(self, other):
+            type(self).comparison_calls += 1
+            raise AssertionError("canonical key ordering must not invoke subclass comparison")
+
+    entries = [{"plain": 0, HostileStringKey("hostile"): 1}]
+
+    with pytest.raises(
+        MemoryStoreError,
+        match="interaction transcript cannot be canonically serialized within the configured bounds",
+    ):
+        store_module._candidate_v3_interaction_entries_identity(entries)
+
+    assert HostileStringKey.comparison_calls == 0
+
+
+def test_v3_inline_interaction_append_rejects_hostile_list_without_iteration() -> None:
+    from sfra_memory.canonical import CanonicalizationError
+
+    class HostileList(list):
+        iteration_calls = 0
+
+        def __iter__(self):
+            type(self).iteration_calls += 1
+            raise AssertionError("event routing must not dispatch to list subclass iteration")
+
+    interaction = sample_interaction(content="bounded inline subclass regression")
+    entries = HostileList(interaction["entries"])
+    interaction["entries"] = entries
+    port = _candidate_port()
+
+    with pytest.raises(CanonicalizationError, match="built-in JSON array"):
+        MemoryStore(port).append_interaction_record_v3(
+            interaction,
+            event_id="store-v3-inline-hostile-list-routing",
+            actor_type="user",
+            actor_id="synthetic-test",
+            created_at=interaction["created_at"],
+        )
+
+    assert HostileList.iteration_calls == 0
+    assert port.commits == 0
+    assert len(port.snapshots) == 1

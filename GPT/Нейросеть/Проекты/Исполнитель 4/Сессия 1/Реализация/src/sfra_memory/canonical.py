@@ -5,7 +5,6 @@ from __future__ import annotations
 import hashlib
 import json
 import unicodedata
-from collections.abc import Mapping, Sequence
 from typing import Any
 
 
@@ -13,9 +12,35 @@ class CanonicalizationError(ValueError):
     """A value cannot be represented as canonical SFRA JSON."""
 
 
+_UNICODE_KEY_PATH_SEGMENT = object()
+
+
+def _format_unicode_path(path: Any) -> str:
+    """Render a linked path only when validation needs to report an error."""
+    segments: list[str] = []
+    while path is not None:
+        parent, segment = path
+        if (
+            isinstance(segment, tuple)
+            and len(segment) == 2
+            and segment[0] is _UNICODE_KEY_PATH_SEGMENT
+        ):
+            # Keep key objects by reference during a successful walk. Repeated
+            # large keys must not be copied once per nesting level.
+            key = segment[1]
+            segments.append("." + "".join(str.__iter__(key)))
+        else:
+            segments.append(segment)
+        path = parent
+    return "".join(reversed(segments))
+
+
 def _check_unicode(value: Any, path: str = "$") -> None:
-    """Validate nested strings and keys without consuming Python call-stack depth."""
-    pending: list[tuple[str, Any, str]] = [("value", value, path)]
+    """Validate nested strings and keys without recursion or quadratic path copies."""
+    # A linked (parent, segment) path keeps one small node per active traversal
+    # level. Storing the full rendered path on every pending frame made a deep
+    # but otherwise valid object consume O(depth²) temporary string memory.
+    pending: list[tuple[str, Any, Any]] = [("value", value, (None, path))]
     visited_containers: set[int] = set()
     while pending:
         kind, current, current_path = pending.pop()
@@ -26,12 +51,17 @@ def _check_unicode(value: Any, path: str = "$") -> None:
             except StopIteration:
                 continue
             pending.append(("mapping", iterator, current_path))
-            if not isinstance(key, str):
+            if type(key) is not str:
+                location = _format_unicode_path(current_path)
                 raise CanonicalizationError(
-                    f"{current_path} has a non-string object key"
+                    f"{location} object keys must be plain strings"
                 )
-            pending.append(("value", item, f"{current_path}.{key}"))
-            pending.append(("value", key, f"{current_path}.<key>"))
+            pending.append((
+                "value",
+                item,
+                (current_path, (_UNICODE_KEY_PATH_SEGMENT, key)),
+            ))
+            pending.append(("value", key, (current_path, ".<key>")))
             continue
         if kind == "sequence":
             iterator = current
@@ -40,30 +70,61 @@ def _check_unicode(value: Any, path: str = "$") -> None:
             except StopIteration:
                 continue
             pending.append(("sequence", iterator, current_path))
-            pending.append(("value", item, f"{current_path}[{index}]"))
+            pending.append(("value", item, (current_path, f"[{index}]")))
             continue
 
         if isinstance(current, str):
-            if current != unicodedata.normalize("NFC", current):
+            if not unicodedata.is_normalized("NFC", current):
+                location = _format_unicode_path(current_path)
                 raise CanonicalizationError(
-                    f"{current_path} must use Unicode NFC normalization"
+                    f"{location} must use Unicode NFC normalization"
                 )
-            if any(unicodedata.category(char) == "Cs" for char in current):
+            if any(
+                unicodedata.category(char) == "Cs"
+                for char in str.__iter__(current)
+            ):
+                location = _format_unicode_path(current_path)
                 raise CanonicalizationError(
-                    f"{current_path} contains an unpaired surrogate"
+                    f"{location} contains an unpaired surrogate"
                 )
-        elif isinstance(current, Mapping):
+        elif isinstance(current, dict):
+            if type(current) is not dict:
+                location = _format_unicode_path(current_path)
+                raise CanonicalizationError(
+                    f"{location} must use a built-in JSON object"
+                )
             identity = id(current)
             if identity not in visited_containers:
                 visited_containers.add(identity)
-                pending.append(("mapping", iter(current.items()), current_path))
-        elif isinstance(current, Sequence) and not isinstance(
-            current, (bytes, bytearray, str)
-        ):
+                pending.append(("mapping", iter(dict.items(current)), current_path))
+        elif isinstance(current, list):
+            if type(current) is not list:
+                location = _format_unicode_path(current_path)
+                raise CanonicalizationError(
+                    f"{location} must use a built-in JSON array"
+                )
             identity = id(current)
             if identity not in visited_containers:
                 visited_containers.add(identity)
-                pending.append(("sequence", iter(enumerate(current)), current_path))
+                pending.append((
+                    "sequence",
+                    iter(enumerate(list.__iter__(current))),
+                    current_path,
+                ))
+        elif isinstance(current, tuple):
+            if type(current) is not tuple:
+                location = _format_unicode_path(current_path)
+                raise CanonicalizationError(
+                    f"{location} must use a built-in JSON sequence"
+                )
+            identity = id(current)
+            if identity not in visited_containers:
+                visited_containers.add(identity)
+                pending.append((
+                    "sequence",
+                    iter(enumerate(tuple.__iter__(current))),
+                    current_path,
+                ))
 
 
 def canonical_json_bytes(value: Any) -> bytes:
@@ -87,9 +148,17 @@ def content_digest(payload: bytes) -> str:
     return "sha256:" + hashlib.sha256(payload).hexdigest()
 
 
-def logical_record_id(record: Mapping[str, Any], id_field: str) -> str:
-    """Hash record content without its self-referential logical ID field."""
-    if not isinstance(id_field, str) or not id_field:
-        raise ValueError("id_field must be a non-empty string")
-    unsigned = {key: value for key, value in record.items() if key != id_field}
+def logical_record_id(record: dict[str, Any], id_field: str) -> str:
+    """Hash a built-in JSON object without its self-referential logical ID field."""
+    if type(record) is not dict:
+        raise TypeError("record must be a built-in JSON object")
+    if type(id_field) is not str or not id_field:
+        raise ValueError("id_field must be a non-empty plain string")
+
+    unsigned: dict[str, Any] = {}
+    for key, value in dict.items(record):
+        if type(key) is not str:
+            raise CanonicalizationError("object keys must be plain strings")
+        if key != id_field:
+            unsigned[key] = value
     return content_digest(canonical_json_bytes(unsigned))
