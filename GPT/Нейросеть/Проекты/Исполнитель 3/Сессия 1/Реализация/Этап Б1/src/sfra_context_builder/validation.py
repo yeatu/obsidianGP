@@ -118,15 +118,13 @@ _RAW_TEXT_HTML_TAGS = frozenset({
 })
 
 
-def _html_tag_events(
+def _html_tag_tokens(
     line: str,
-    tag_name: str,
-) -> tuple[list[tuple[bool, bool]], bool]:
-    """Return matching HTML tag events without reading tag-like attribute text."""
-    events: list[tuple[bool, bool]] = []
+) -> tuple[list[tuple[str, bool, bool]], tuple[str, bool, int] | None]:
+    """Return ordered HTML tag tokens, respecting quoted attributes."""
+    events: list[tuple[str, bool, bool]] = []
     cursor = 0
-    target = tag_name.casefold()
-    incomplete = False
+    incomplete: tuple[str, bool] | None = None
     while cursor < len(line):
         start = line.find("<", cursor)
         if start < 0:
@@ -135,7 +133,6 @@ def _html_tag_events(
         if position >= len(line) or line[position] in {"!", "?"}:
             cursor = position + 1
             continue
-
         closing = line[position] == "/"
         if closing:
             position += 1
@@ -150,15 +147,11 @@ def _html_tag_events(
         name = line[name_start:position].casefold()
         name_end = position
         if position >= len(line):
-            if name == target:
-                incomplete = True
+            incomplete = (name, closing, start)
             break
-        if position < len(line) and not (
-            line[position].isspace() or line[position] in {"/", ">"}
-        ):
+        if not (line[position].isspace() or line[position] in {"/", ">"}):
             cursor = start + 1
             continue
-
         quote: str | None = None
         while position < len(line):
             character = line[position]
@@ -171,25 +164,30 @@ def _html_tag_events(
                 break
             position += 1
         if position >= len(line):
-            if name == target:
-                incomplete = True
+            incomplete = (name, closing)
             break
-
-        if name == target:
-            # The slash immediately before '>' denotes a self-closing start tag.
-            trailing = line[name_end:position].rstrip()
-            self_closing = (
-                not closing
-                and trailing.endswith("/")
-                and (
-                    len(trailing) == 1
-                    or trailing[-2].isspace()
-                )
-            )
-            events.append((closing, self_closing))
+        trailing = line[name_end:position].rstrip()
+        self_closing = (
+            not closing
+            and trailing.endswith("/")
+            and (len(trailing) == 1 or trailing[-2].isspace())
+        )
+        events.append((name, closing, self_closing))
         cursor = position + 1
     return events, incomplete
 
+
+def _html_tag_events(
+    line: str,
+    tag_name: str,
+) -> tuple[list[tuple[bool, bool]], bool]:
+    """Return matching HTML tag events without reading tag-like attribute text."""
+    tokens, incomplete = _html_tag_tokens(line)
+    target = tag_name.casefold()
+    return (
+        [(closing, self_closing) for name, closing, self_closing in tokens if name == target],
+        incomplete is not None and incomplete[0] == target,
+    )
 
 def has_literal_task_marker(raw_text: str, markers: Sequence[str]) -> bool:
     """Match standalone task-marker lines, never prose, quotes or code samples."""
@@ -200,11 +198,44 @@ def has_literal_task_marker(raw_text: str, markers: Sequence[str]) -> bool:
     html_comment = False
     html_block_tag: str | None = None
     html_block_depth = 0
+    html_nested_raw_text_tag: str | None = None
+    html_pending_nested_raw_tag: tuple[str, str] | None = None
     # A raw block tag may span several physical lines through quoted or
     # unquoted attributes. Keep only the unfinished tag text, never treat
     # task-like lines inside the unfinished opener as Markdown.
     html_pending_tag: tuple[str, str, bool] | None = None
     for line in re.split(r"\r\n|\r|\n", raw_text):
+        if html_pending_nested_raw_tag is not None:
+            pending_tag, pending_text = html_pending_nested_raw_tag
+            combined = pending_text + "\n" + line
+            events, incomplete = _html_tag_tokens(combined)
+            if incomplete is not None:
+                html_pending_nested_raw_tag = (pending_tag, combined)
+                continue
+            html_pending_nested_raw_tag = None
+            for tag_name, is_closing, is_self_closing in events:
+                if html_nested_raw_text_tag is not None:
+                    if tag_name == html_nested_raw_text_tag and is_closing:
+                        html_nested_raw_text_tag = None
+                    continue
+                if (
+                    tag_name in _RAW_TEXT_HTML_TAGS
+                    and tag_name != html_block_tag
+                    and not is_closing
+                    and not is_self_closing
+                ):
+                    html_nested_raw_text_tag = tag_name
+                    continue
+                if tag_name == html_block_tag:
+                    if is_closing:
+                        html_block_depth -= 1
+                    elif not is_self_closing:
+                        html_block_depth += 1
+            if html_block_depth <= 0:
+                html_block_tag = None
+                html_block_depth = 0
+                html_nested_raw_text_tag = None
+            continue
         if html_pending_tag is not None:
             pending_tag, pending_text, opens_new_block = html_pending_tag
             combined = pending_text + "\n" + line
@@ -234,14 +265,18 @@ def has_literal_task_marker(raw_text: str, markers: Sequence[str]) -> bool:
                 if html_block_depth <= 0:
                     html_block_tag = None
                     html_block_depth = 0
+                    html_nested_raw_text_tag = None
             continue
 
         if html_block_tag is not None:
             # Raw HTML blocks are not Markdown task lists. In ordinary block
             # containers, comments hide tag-looking text such as <!-- </div> -->.
-            # Raw-text/RCDATA elements do not parse HTML comments in their
-            # contents, so their matching end tag must remain visible.
-            if html_block_tag in _RAW_TEXT_HTML_TAGS:
+            # Raw-text/RCDATA elements do not parse comments and remain opaque
+            # until their matching end tag.
+            if (
+                html_block_tag in _RAW_TEXT_HTML_TAGS
+                or html_nested_raw_text_tag is not None
+            ):
                 visible_line = line
             else:
                 visible_parts: list[str] = []
@@ -267,28 +302,74 @@ def has_literal_task_marker(raw_text: str, markers: Sequence[str]) -> bool:
                     cursor = comment_end + 3
                 html_comment = in_container_comment
                 visible_line = "".join(visible_parts)
-            events, incomplete = _html_tag_events(
-                visible_line, html_block_tag
-            )
-            if incomplete:
-                html_pending_tag = (html_block_tag, visible_line, False)
-                continue
-            for is_closing, is_self_closing in events:
-                if is_closing:
-                    html_block_depth -= 1
-                elif (
-                    not is_self_closing
-                    and (
-                        html_block_tag not in _RAW_TEXT_HTML_TAGS
-                        or html_block_depth == 0
-                    )
-                ):
-                    # In raw-text/RCDATA elements, a same-name start tag in
-                    # the contents is text, not a nested HTML element.
-                    html_block_depth += 1
+
+            if html_block_tag in _RAW_TEXT_HTML_TAGS:
+                events, incomplete = _html_tag_events(
+                    visible_line, html_block_tag
+                )
+                if incomplete:
+                    html_pending_tag = (html_block_tag, visible_line, False)
+                    continue
+                for is_closing, is_self_closing in events:
+                    if is_closing:
+                        html_block_depth -= 1
+                    elif not is_self_closing and html_block_depth == 0:
+                        html_block_depth += 1
+            else:
+                events, incomplete_tag = _html_tag_tokens(visible_line)
+                for tag_name, is_closing, is_self_closing in events:
+                    if html_nested_raw_text_tag is not None:
+                        if tag_name == html_nested_raw_text_tag and is_closing:
+                            html_nested_raw_text_tag = None
+                        continue
+                    if (
+                        tag_name in _RAW_TEXT_HTML_TAGS
+                        and tag_name != html_block_tag
+                        and not is_closing
+                        and not is_self_closing
+                    ):
+                        html_nested_raw_text_tag = tag_name
+                        continue
+                    if tag_name == html_block_tag:
+                        if is_closing:
+                            html_block_depth -= 1
+                        elif not is_self_closing:
+                            html_block_depth += 1
+                if incomplete_tag is not None:
+                    incomplete_name, incomplete_closing, incomplete_start = incomplete_tag
+                    incomplete_fragment = visible_line[incomplete_start:]
+                    if html_nested_raw_text_tag is not None:
+                        if (
+                            incomplete_name == html_nested_raw_text_tag
+                            and incomplete_closing
+                        ):
+                            html_pending_nested_raw_tag = (
+                                incomplete_name,
+                                incomplete_fragment,
+                            )
+                        # Any other unfinished tag-looking text is opaque while
+                        # a nested raw-text/RCDATA element is active.
+                        continue
+                    if incomplete_name == html_block_tag:
+                        html_pending_tag = (
+                            html_block_tag,
+                            incomplete_fragment,
+                            False,
+                        )
+                        continue
+                    if (
+                        incomplete_name in _RAW_TEXT_HTML_TAGS
+                        and not incomplete_closing
+                    ):
+                        html_pending_nested_raw_tag = (
+                            incomplete_name,
+                            incomplete_fragment,
+                        )
+                        continue
             if html_block_depth <= 0:
                 html_block_tag = None
                 html_block_depth = 0
+                html_nested_raw_text_tag = None
             continue
 
         # A multiline HTML comment is opaque to Markdown. Consume it before
@@ -350,25 +431,51 @@ def has_literal_task_marker(raw_text: str, markers: Sequence[str]) -> bool:
         if html_tag_match:
             tag = html_tag_match.group(1).lower()
             if tag in _RAW_HTML_BLOCK_TAGS:
-                events, incomplete = _html_tag_events(line, tag)
-                if incomplete:
+                events, incomplete_tag = _html_tag_tokens(line)
+                if incomplete_tag is not None and incomplete_tag[0] == tag:
                     html_pending_tag = (tag, line, True)
                     continue
                 depth = 0
-                for is_closing, is_self_closing in events:
-                    if is_closing:
-                        depth -= 1
-                    elif (
-                        not is_self_closing
-                        and (
-                            tag not in _RAW_TEXT_HTML_TAGS
-                            or depth == 0
-                        )
+                nested_raw_text_tag: str | None = None
+                for event_tag, is_closing, is_self_closing in events:
+                    if tag in _RAW_TEXT_HTML_TAGS:
+                        if event_tag != tag:
+                            continue
+                        if is_closing:
+                            depth -= 1
+                        elif not is_self_closing and depth == 0:
+                            depth += 1
+                        continue
+                    if nested_raw_text_tag is not None:
+                        if event_tag == nested_raw_text_tag and is_closing:
+                            nested_raw_text_tag = None
+                        continue
+                    if (
+                        event_tag in _RAW_TEXT_HTML_TAGS
+                        and event_tag != tag
+                        and not is_closing
+                        and not is_self_closing
                     ):
-                        depth += 1
+                        nested_raw_text_tag = event_tag
+                        continue
+                    if event_tag == tag:
+                        if is_closing:
+                            depth -= 1
+                        elif not is_self_closing:
+                            depth += 1
                 if depth > 0:
                     html_block_tag = tag
                     html_block_depth = depth
+                    html_nested_raw_text_tag = nested_raw_text_tag
+                    if (
+                        incomplete_tag is not None
+                        and incomplete_tag[0] in _RAW_TEXT_HTML_TAGS
+                        and not incomplete_tag[1]
+                    ):
+                        html_pending_nested_raw_tag = (
+                            incomplete_tag[0],
+                            line[incomplete_tag[2]:],
+                        )
                 continue
 
         indent = len(line) - len(line.lstrip(" "))
