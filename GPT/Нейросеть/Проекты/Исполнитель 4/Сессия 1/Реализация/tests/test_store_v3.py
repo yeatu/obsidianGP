@@ -7323,7 +7323,7 @@ def test_v3_store_normalizes_second_pass_transcript_recursion_before_commit(monk
     assert port.commits == 0
     assert len(port.snapshots) == 1
 
-def test_v3_high_level_interaction_append_uses_builtin_list_storage(monkeypatch) -> None:
+def test_v3_high_level_interaction_rejects_hostile_list_before_chunking(monkeypatch) -> None:
     import sfra_memory.store as store_module
 
     monkeypatch.setattr(store_module, "_MAX_INLINE_INTERACTION_BYTES", 1)
@@ -7334,28 +7334,33 @@ def test_v3_high_level_interaction_append_uses_builtin_list_storage(monkeypatch)
 
         def __iter__(self):
             self.iteration_called = True
-            raise AssertionError("streaming encoder must not dispatch to list subclass iteration")
+            raise AssertionError("container validation must not dispatch to list subclass iteration")
 
         def __getitem__(self, index):
             self.item_reads += 1
-            raise AssertionError("streaming encoder must not dispatch to list subclass indexing")
+            raise AssertionError("container validation must not dispatch to list subclass indexing")
 
     interaction = sample_interaction(content="bounded list subclass regression")
     entries = HostileList(interaction["entries"])
     interaction["entries"] = entries
     port = _candidate_port()
 
-    result = MemoryStore(port).append_interaction_record_v3(
-        interaction,
-        event_id="store-v3-hostile-list-traversal",
-        actor_type="user",
-        actor_id="synthetic-test",
-        created_at=interaction["created_at"],
-    )
+    with pytest.raises(
+        MemoryStoreError,
+        match="interaction transcript cannot be canonically serialized within the configured bounds",
+    ):
+        MemoryStore(port).append_interaction_record_v3(
+            interaction,
+            event_id="store-v3-hostile-list-traversal",
+            actor_type="user",
+            actor_id="synthetic-test",
+            created_at=interaction["created_at"],
+        )
 
-    assert result.sequence == 1
     assert entries.iteration_called is False
     assert entries.item_reads == 0
+    assert port.commits == 0
+    assert len(port.snapshots) == 1
 
 def test_v3_streaming_encoder_rejects_str_subclass_keys_before_sorting() -> None:
     from sfra_memory import store as store_module
@@ -7382,8 +7387,6 @@ def test_v3_streaming_encoder_rejects_str_subclass_keys_before_sorting() -> None
     assert HostileStringKey.comparison_calls == 0
 
 def test_v3_inline_interaction_append_rejects_hostile_list_without_iteration() -> None:
-    from sfra_memory.canonical import CanonicalizationError
-
     class HostileList(list):
         iteration_calls = 0
 
@@ -7396,7 +7399,10 @@ def test_v3_inline_interaction_append_rejects_hostile_list_without_iteration() -
     interaction["entries"] = entries
     port = _candidate_port()
 
-    with pytest.raises(CanonicalizationError, match="built-in JSON array"):
+    with pytest.raises(
+        MemoryStoreError,
+        match="interaction transcript cannot be canonically serialized within the configured bounds",
+    ):
         MemoryStore(port).append_interaction_record_v3(
             interaction,
             event_id="store-v3-inline-hostile-list-routing",
@@ -7429,3 +7435,56 @@ def test_v3_streaming_encoder_rejects_excessive_container_nesting() -> None:
     ):
         for _fragment in _iter_canonical_json_bytes(value):
             pass
+
+
+
+@pytest.mark.parametrize(
+    "inline_threshold",
+    [1, 1024 * 1024],
+    ids=["chunked-threshold", "inline-threshold"],
+)
+def test_v3_high_level_interaction_rejects_nested_container_subclass_at_any_threshold(
+    inline_threshold: int,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sfra_memory.store as store_module
+
+    class HostileDict(dict):
+        keys_called = False
+        item_reads = 0
+
+        def keys(self):
+            self.keys_called = True
+            raise AssertionError("container validation must not dispatch to dict subclass keys")
+
+        def __getitem__(self, key):
+            self.item_reads += 1
+            raise AssertionError("container validation must not dispatch to dict subclass indexing")
+
+    interaction = sample_interaction(content="nested container subclass regression")
+    nested = HostileDict({"value": "synthetic"})
+    interaction["entries"][0]["metadata"] = nested
+    monkeypatch.setattr(
+        store_module,
+        "_MAX_INLINE_INTERACTION_BYTES",
+        inline_threshold,
+    )
+    port = _candidate_port()
+
+    with pytest.raises(
+        MemoryStoreError,
+        match="interaction transcript cannot be canonically serialized within the configured bounds",
+    ):
+        MemoryStore(port).append_interaction_record_v3(
+            interaction,
+            event_id=f"store-v3-hostile-nested-dict-{inline_threshold}",
+            actor_type="user",
+            actor_id="synthetic-test",
+            created_at=interaction["created_at"],
+        )
+
+    assert nested.keys_called is False
+    assert nested.item_reads == 0
+    assert port.commits == 0
+    assert len(port.snapshots) == 1
+
