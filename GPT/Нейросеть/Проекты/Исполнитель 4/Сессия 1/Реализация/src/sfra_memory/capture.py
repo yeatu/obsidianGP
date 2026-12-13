@@ -53,6 +53,8 @@ _MAX_CAPTURE_JSON_ITEMS = 50_000
 def _capture_string_json_size(value: str, remaining_bytes: int, label: str) -> int:
     """Measure canonical JSON bytes for a string without encoding a large copy."""
     size = 2
+    if size > remaining_bytes:
+        raise CaptureError(f"{label} exceeds the configured JSON byte limit")
     for character in str.__iter__(value):
         codepoint = ord(character)
         if 0xD800 <= codepoint <= 0xDFFF:
@@ -900,6 +902,12 @@ def build_b1_context_pack_request(
     if normalized_context_pack.get("schema_version") != "sfra.context_pack.v1":
         raise CaptureError("B1 Context Pack schema version is unsupported")
 
+    normalized_context_pack, payload = _bounded_capture_json(
+        normalized_context_pack,
+        label="B1 Context Pack",
+        maximum_bytes=MAX_PAYLOAD_BYTES,
+    )
+
     refs: list[dict[str, str]] = []
     for section, role in (("Included", "included"), ("Deferred", "deferred"), ("Known", "known")):
         entries = normalized_context_pack.get(section, [])
@@ -915,11 +923,6 @@ def build_b1_context_pack_request(
         for field, role in (("known_hash", "version_known"), ("current_hash", "version_current")):
             refs.append({"node_id": item.get("node_id"), "content_hash": item.get(field), "role": role})
 
-    _normalized_context_pack, payload = _bounded_capture_json(
-        normalized_context_pack,
-        label="B1 Context Pack",
-        maximum_bytes=MAX_PAYLOAD_BYTES,
-    )
     return build_computation_artifact_request(
         request_id=request_id,
         artifact_kind="b1_context_pack",
