@@ -210,6 +210,23 @@ def _bounded_utf8_string_size(value: str, maximum_bytes: int, label: str) -> int
             raise ValueError(f"{label} exceeds the configured JSON UTF-8 byte limit")
     return size
 
+_MAX_WRITE_JSON_NUMBER_BYTES = MAX_BLOB_BYTES
+
+
+def _bounded_integer_decimal_size(value: int, maximum_bytes: int, label: str) -> int:
+    """Estimate a lower bound on decimal output using bit_length only."""
+    bit_length = int.bit_length(value)
+    size = (
+        1
+        if bit_length == 0
+        else ((bit_length - 1) * 30102999566) // 100000000000 + 1
+    )
+    if int.__lt__(value, 0) is True:
+        size += 1
+    if size > maximum_bytes:
+        raise ValueError(f"{label} exceeds the configured JSON integer byte limit")
+    return size
+
 
 def _copy_bounded_json_value(value: Any, *, label: str) -> Any:
     """Normalize caller-owned JSON data without trusting builtin subclasses.
@@ -220,10 +237,11 @@ def _copy_bounded_json_value(value: Any, *, label: str) -> Any:
     """
     item_count = 0
     string_bytes = 0
+    integer_bytes = 0
     active: set[int] = set()
 
     def copy_item(item: Any, depth: int) -> Any:
-        nonlocal item_count, string_bytes
+        nonlocal item_count, string_bytes, integer_bytes
         if depth > _MAX_WRITE_JSON_DEPTH:
             raise ValueError(f"{label} exceeds the configured JSON nesting limit")
 
@@ -236,6 +254,10 @@ def _copy_bounded_json_value(value: Any, *, label: str) -> Any:
             # budget has been checked, including for hostile str subclasses.
             return str.__str__(item)
         if isinstance(item, int):
+            remaining = _MAX_WRITE_JSON_NUMBER_BYTES - integer_bytes
+            integer_bytes += _bounded_integer_decimal_size(item, remaining, label)
+            # Prove that the aggregate decimal representation is within the
+            # object budget before materializing an exact int from a subclass.
             return int.__int__(item)
         if isinstance(item, float):
             return float.__float__(item)
