@@ -4477,3 +4477,96 @@ def test_streaming_encoder_rejects_oversized_integer_before_decimal_materializat
         assert conversion_attempts == []
     finally:
         set_limit(previous_limit)
+
+
+@pytest.mark.parametrize("writer_name", ["append_record", "append_record_v2"])
+def test_v1_v2_record_writers_bound_nested_json_before_materialization(
+    monkeypatch,
+    writer_name: str,
+) -> None:
+    import sfra_memory.store as store_module
+    from sfra_memory.github_gitdata import MAX_BLOB_BYTES
+
+    port = FakeGitDataPort()
+    original_head = port.head
+    record = {
+        "format": "sfra.computation-artifact.v1",
+        "schema_version": 1,
+        "artifact_kind": "other",
+        "created_at": "2026-12-13T12:00:00Z",
+        "source_binding": {
+            "repository": "yeatu/obsidianGP",
+            "branch": "main",
+            "commit_sha": "a" * 40,
+            "scope": "synthetic/",
+        },
+        "producer": {
+            "component": "store-bounds-test",
+            "version": "1.0",
+            "schema_version": 1,
+        },
+        "payload": {"media_type": "application/octet-stream"},
+        "untrusted_nested_value": "x" * (MAX_BLOB_BYTES + 1),
+    }
+
+    def fail_materialization(*args, **kwargs):
+        raise AssertionError(
+            "oversized caller data must be rejected before canonical_json_bytes"
+        )
+
+    monkeypatch.setattr(store_module, "canonical_json_bytes", fail_materialization)
+
+    with pytest.raises(
+        MemoryStoreError,
+        match="record exceeds the single-object size limit",
+    ):
+        getattr(MemoryStore(port), writer_name)(
+            record,
+            record_kind="computation_artifact",
+            event_id=f"bounded-record-{writer_name}",
+            actor_type="system",
+            actor_id="synthetic-test",
+            created_at=record["created_at"],
+            target_type="artifact",
+        )
+
+    assert port.head == original_head
+    assert len(port.snapshots) == 1
+
+
+@pytest.mark.parametrize("writer_name", ["append_interaction_record", "append_interaction_record_v2"])
+def test_v1_v2_interaction_writers_bound_transcripts_before_materialization(
+    monkeypatch,
+    writer_name: str,
+) -> None:
+    import sfra_memory.store as store_module
+
+    monkeypatch.setattr(store_module, "_MAX_ARTIFACT_BYTES", 512)
+    port = FakeGitDataPort()
+    original_head = port.head
+    record = {
+        "created_at": "2026-12-13T12:00:00Z",
+        "entries": [{"content": "x" * 513}],
+    }
+
+    def fail_materialization(*args, **kwargs):
+        raise AssertionError(
+            "oversized transcript must be rejected before canonical_json_bytes"
+        )
+
+    monkeypatch.setattr(store_module, "canonical_json_bytes", fail_materialization)
+
+    with pytest.raises(
+        MemoryStoreError,
+        match="interaction transcript exceeds the configured total size limit",
+    ):
+        getattr(MemoryStore(port), writer_name)(
+            record,
+            event_id=f"bounded-transcript-{writer_name}",
+            actor_type="user",
+            actor_id="synthetic-test",
+            created_at=record["created_at"],
+        )
+
+    assert port.head == original_head
+    assert len(port.snapshots) == 1

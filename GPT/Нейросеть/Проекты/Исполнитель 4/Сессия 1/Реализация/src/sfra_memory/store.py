@@ -471,6 +471,76 @@ def _iter_canonical_json_bytes(
         else:
             raise CanonicalizationError("value cannot be encoded as canonical JSON")
 
+def _bounded_canonical_json_bytes(
+    value: Any,
+    *,
+    maximum_bytes: int,
+    maximum_bytes_error: str,
+) -> bytes:
+    """Materialize canonical JSON only after each fragment passes its byte ceiling."""
+    output = bytearray()
+    for fragment in _iter_canonical_json_bytes(
+        value,
+        maximum_bytes=maximum_bytes,
+        maximum_bytes_error=maximum_bytes_error,
+    ):
+        output.extend(fragment)
+    return bytes(output)
+
+
+def _prepare_bounded_record_payload(
+    record: dict[str, Any],
+    id_field: str,
+) -> tuple[dict[str, Any], str, bytes]:
+    """Derive a record ID and immutable payload under the single-Blob ceiling."""
+    maximum_bytes_error = "record exceeds the single-object size limit"
+    unsigned_record = {
+        key: value for key, value in record.items() if key != id_field
+    }
+    identity_digest = hashlib.sha256()
+    for fragment in _iter_canonical_json_bytes(
+        unsigned_record,
+        maximum_bytes=MAX_BLOB_BYTES,
+        maximum_bytes_error=maximum_bytes_error,
+    ):
+        identity_digest.update(fragment)
+    computed_id = "sha256:" + identity_digest.hexdigest()
+
+    existing_id = record.get(id_field)
+    if existing_id is not None and existing_id != computed_id:
+        raise IdempotencyConflict("supplied logical ID does not match the record content")
+    record[id_field] = computed_id
+
+    object_bytes = _bounded_canonical_json_bytes(
+        record,
+        maximum_bytes=MAX_BLOB_BYTES,
+        maximum_bytes_error=maximum_bytes_error,
+    )
+    try:
+        serialized_record = json.loads(object_bytes.decode("utf-8"))
+    except (json.JSONDecodeError, RecursionError, UnicodeDecodeError):
+        raise MemoryStoreError(
+            "record cannot be canonically serialized within the configured bounds"
+        ) from None
+    if type(serialized_record) is not dict:
+        raise MemoryStoreError("record did not serialize as a JSON object")
+
+    serialized_unsigned = {
+        key: value for key, value in serialized_record.items() if key != id_field
+    }
+    serialized_digest = hashlib.sha256()
+    for fragment in _iter_canonical_json_bytes(
+        serialized_unsigned,
+        maximum_bytes=MAX_BLOB_BYTES,
+        maximum_bytes_error=maximum_bytes_error,
+    ):
+        serialized_digest.update(fragment)
+    serialized_id = "sha256:" + serialized_digest.hexdigest()
+    if serialized_record.get(id_field) != serialized_id or serialized_id != computed_id:
+        raise MemoryStoreError("record changed during canonical serialization")
+    return serialized_record, computed_id, object_bytes
+
+
 _MAX_V3_HIGH_LEVEL_INPUT_MAPPING_ITEMS = 50_000
 
 
@@ -1588,9 +1658,11 @@ class MemoryStore:
             raise ValueError("interaction entries must be a list")
         if any(type(entry) is not dict for entry in entries):
             raise ValueError("interaction entries must contain objects")
-        entries_bytes = canonical_json_bytes(entries)
-        if len(entries_bytes) > _MAX_ARTIFACT_BYTES:
-            raise MemoryStoreError("interaction transcript exceeds the configured total size limit")
+        entries_bytes = _bounded_canonical_json_bytes(
+            entries,
+            maximum_bytes=_MAX_ARTIFACT_BYTES,
+            maximum_bytes_error="interaction transcript exceeds the configured total size limit",
+        )
 
         extra_objects: dict[str, bytes] = {}
         if len(entries_bytes) > _MAX_INLINE_INTERACTION_BYTES:
@@ -2012,15 +2084,10 @@ class MemoryStore:
         if event_type not in _EVENT_TYPES:
             raise ValueError("unsupported event type")
 
-        supplied = record
-        computed_logical_id = logical_record_id(supplied, id_field)
-        existing_id = supplied.get(id_field)
-        if existing_id is not None and existing_id != computed_logical_id:
-            raise IdempotencyConflict("supplied logical ID does not match the record content")
-        supplied[id_field] = computed_logical_id
-        object_bytes = canonical_json_bytes(supplied)
-        if len(object_bytes) > MAX_BLOB_BYTES:
-            raise MemoryStoreError("record exceeds the single-object size limit")
+        supplied, computed_logical_id, object_bytes = _prepare_bounded_record_payload(
+            record,
+            id_field,
+        )
         object_sha = content_digest(object_bytes)
         object_path = f"{MEMORY_ROOT}objects/sha256/{object_sha.split(':', 1)[1]}.json"
         event_path = f"{MEMORY_ROOT}events/{event_id}.json"
@@ -2266,15 +2333,10 @@ class MemoryStore:
         else:
             event_type = default_event_type
 
-        supplied = record
-        computed_logical_id = logical_record_id(supplied, id_field)
-        existing_id = supplied.get(id_field)
-        if existing_id is not None and existing_id != computed_logical_id:
-            raise IdempotencyConflict("supplied logical ID does not match the record content")
-        supplied[id_field] = computed_logical_id
-        object_bytes = canonical_json_bytes(supplied)
-        if len(object_bytes) > MAX_BLOB_BYTES:
-            raise MemoryStoreError("record exceeds the single-object size limit")
+        supplied, computed_logical_id, object_bytes = _prepare_bounded_record_payload(
+            record,
+            id_field,
+        )
         object_sha = content_digest(object_bytes)
         object_path = f"{MEMORY_ROOT}objects/sha256/{object_sha.split(':', 1)[1]}.json"
 
