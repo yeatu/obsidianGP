@@ -13,12 +13,25 @@ class CanonicalizationError(ValueError):
     """A value cannot be represented as canonical SFRA JSON."""
 
 
+_UNICODE_KEY_PATH_SEGMENT = object()
+
+
 def _format_unicode_path(path: Any) -> str:
     """Render a linked path only when validation needs to report an error."""
     segments: list[str] = []
     while path is not None:
         parent, segment = path
-        segments.append(segment)
+        if (
+            isinstance(segment, tuple)
+            and len(segment) == 2
+            and segment[0] is _UNICODE_KEY_PATH_SEGMENT
+        ):
+            # Keep key objects by reference during a successful walk. Repeated
+            # large keys must not be copied once per nesting level.
+            key = segment[1]
+            segments.append("." + "".join(str.__iter__(key)))
+        else:
+            segments.append(segment)
         path = parent
     return "".join(reversed(segments))
 
@@ -44,7 +57,11 @@ def _check_unicode(value: Any, path: str = "$") -> None:
                 raise CanonicalizationError(
                     f"{location} has a non-string object key"
                 )
-            pending.append(("value", item, (current_path, f".{key}")))
+            pending.append((
+                "value",
+                item,
+                (current_path, (_UNICODE_KEY_PATH_SEGMENT, key)),
+            ))
             pending.append(("value", key, (current_path, ".<key>")))
             continue
         if kind == "sequence":
