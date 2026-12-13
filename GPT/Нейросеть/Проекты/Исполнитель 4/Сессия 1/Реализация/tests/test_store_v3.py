@@ -8740,3 +8740,227 @@ def test_v3_taxonomy_proposal_rejects_missing_event_payload_blob_through_public_
     assert port.head == corrupted_commit
     assert port.commits == before_commits
     assert len(port.snapshots) == before_snapshots
+
+
+def test_v3_store_activates_exact_review_snapshot_atomically_and_replays_on_descendant() -> None:
+    from sfra_memory.event_ledger import audit_event_ledger_stream
+    from sfra_memory.event_ledger import event_record_path
+
+    port = _candidate_port()
+    initial_taxonomy_sha = _seed_v3_assignment_environment(port)
+    store = MemoryStore(port)
+    proposal_time = "2026-12-13T03:00:00Z"
+    proposal = json.loads(
+        port.read_file(port.head, "memory/v1/taxonomy/core-v1.json")
+    )
+    proposal.update({
+        "version": 2,
+        "status": "review",
+        "created_at": proposal_time,
+        "parent_taxonomy": {
+            "taxonomy_id": "sfra.core",
+            "version": 1,
+            "sha256": initial_taxonomy_sha,
+        },
+        "description": "Candidate V3 taxonomy proposal before explicit activation.",
+        "review": None,
+    })
+    proposed = store.propose_taxonomy_v3(
+        proposal,
+        event_id="store-v3-taxonomy-explicit-proposal",
+        actor_type="user",
+        actor_id="synthetic-reviewer",
+        created_at=proposal_time,
+    )
+    review_bytes = port.read_file(proposed.commit_sha, proposed.object_path)
+    assert review_bytes == canonical_json_bytes(proposal)
+
+    reviewed_at = "2026-12-13T03:05:00Z"
+    activation_args = {
+        "taxonomy_id": "sfra.core",
+        "version": 2,
+        "reviewer": "synthetic-reviewer",
+        "reviewed_at": reviewed_at,
+        "event_id": "store-v3-taxonomy-explicit-activation",
+        "actor_type": "user",
+        "actor_id": "synthetic-reviewer",
+        "created_at": reviewed_at,
+    }
+    activated = store.activate_taxonomy_v3(**activation_args)
+    assert activated.sequence == 2
+    assert activated.idempotent_replay is False
+    assert activated.commit_sha == port.head
+
+    expected_active = dict(proposal)
+    expected_active["status"] = "active"
+    expected_active["review"] = {
+        "reviewer": "synthetic-reviewer",
+        "reviewed_at": reviewed_at,
+        "outcome": "approved",
+    }
+    active_bytes = canonical_json_bytes(expected_active)
+    assert port.read_file(activated.commit_sha, activated.object_path) == active_bytes
+    assert content_digest(active_bytes) == activated.object_sha256
+
+    event = json.loads(
+        port.read_file(
+            activated.commit_sha,
+            event_record_path(activated.event_sha256),
+        )
+    )
+    assert event["event_type"] == "facet_taxonomy_activated"
+    assert event["actor"] == {
+        "actor_type": "user",
+        "actor_id": "synthetic-reviewer",
+    }
+    assert event["target"] == {
+        "target_type": "facet_taxonomy",
+        "target_id": "sfra.core@v2",
+    }
+    assert event["payload_sha256"] == activated.object_sha256
+    assert event["metadata"] == {
+        "taxonomy_id": "sfra.core",
+        "version": 2,
+        "status": "active",
+        "taxonomy_path": activated.object_path,
+        "reviewer": "synthetic-reviewer",
+        "reviewed_at": reviewed_at,
+    }
+
+    catalogue = json.loads(
+        port.read_file(activated.commit_sha, "memory/v1/catalogue/current.json")
+    )
+    assert catalogue["taxonomy"] == {
+        "taxonomy_id": "sfra.core",
+        "version": 2,
+        "path": activated.object_path,
+        "sha256": activated.object_sha256,
+        "status": "active",
+    }
+    sidecar = json.loads(
+        port.read_file(activated.commit_sha, FACET_ASSIGNMENT_LINEAGE_HEAD_PATH)
+    )
+    event_head = json.loads(
+        port.read_file(activated.commit_sha, EVENT_LEDGER_HEAD_PATH)
+    )
+    assert sidecar["event_count"] == 2
+    assert sidecar["assignment_event_count"] == 0
+    assert sidecar["event_ledger_root_sha256"] == event_head["root_sha256"]
+
+    snapshot_count_after_activation = len(port.snapshots)
+    first_replay = store.activate_taxonomy_v3(**activation_args)
+    assert first_replay.idempotent_replay is True
+    assert first_replay.commit_sha == activated.commit_sha
+    assert first_replay.event_sha256 == activated.event_sha256
+    assert len(port.snapshots) == snapshot_count_after_activation
+
+    # A descendant may already contain a later proposal. Replaying the earlier
+    # approval must still resolve by its immutable EventRecord, not by requiring
+    # the current catalogue pointer to remain on version 2.
+    next_time = "2026-12-13T03:10:00Z"
+    next_proposal = dict(expected_active)
+    next_proposal.update({
+        "version": 3,
+        "status": "review",
+        "created_at": next_time,
+        "parent_taxonomy": {
+            "taxonomy_id": "sfra.core",
+            "version": 2,
+            "sha256": activated.object_sha256,
+        },
+        "description": "Next candidate taxonomy proposal after version 2 activation.",
+        "review": None,
+    })
+    proposed_v3 = store.propose_taxonomy_v3(
+        next_proposal,
+        event_id="store-v3-taxonomy-explicit-proposal-v3",
+        actor_type="user",
+        actor_id="synthetic-reviewer",
+        created_at=next_time,
+    )
+    commits_before_descendant_replay = port.commits
+    descendant_replay = store.activate_taxonomy_v3(**activation_args)
+    assert descendant_replay.idempotent_replay is True
+    assert descendant_replay.commit_sha == proposed_v3.commit_sha
+    assert descendant_replay.event_sha256 == activated.event_sha256
+    assert port.commits == commits_before_descendant_replay
+
+    audited = audit_event_ledger_stream(
+        port,
+        proposed_v3.commit_sha,
+        page_size=1,
+        scan_orphan_event_records=True,
+        scan_orphan_taxonomy_snapshots=True,
+        scan_catalogue_objects=True,
+    )
+    assert audited.complete is True
+    assert audited.event_count == audited.verified_event_count == 3
+    assert audited.taxonomy_snapshots_verified == 4
+    assert audited.taxonomy_snapshot_file_count == 4
+    assert audited.orphan_taxonomy_snapshot_count == 0
+    assert audited.orphan_event_record_count == 0
+
+def test_v3_taxonomy_activation_rejects_actor_mismatch_and_wrong_current_version_before_commit() -> None:
+    port = _candidate_port()
+    initial_taxonomy_sha = _seed_v3_assignment_environment(port)
+    store = MemoryStore(port)
+    proposal_time = "2026-12-13T03:20:00Z"
+    proposal = json.loads(
+        port.read_file(port.head, "memory/v1/taxonomy/core-v1.json")
+    )
+    proposal.update({
+        "version": 2,
+        "status": "review",
+        "created_at": proposal_time,
+        "parent_taxonomy": {
+            "taxonomy_id": "sfra.core",
+            "version": 1,
+            "sha256": initial_taxonomy_sha,
+        },
+        "description": "Candidate V3 proposal used for activation input guards.",
+        "review": None,
+    })
+    store.propose_taxonomy_v3(
+        proposal,
+        event_id="store-v3-taxonomy-activation-input-proposal",
+        actor_type="user",
+        actor_id="synthetic-reviewer",
+        created_at=proposal_time,
+    )
+    before_head = port.head
+    before_commits = port.commits
+    before_snapshots = len(port.snapshots)
+
+    base_args = {
+        "taxonomy_id": "sfra.core",
+        "version": 2,
+        "reviewer": "synthetic-reviewer",
+        "reviewed_at": "2026-12-13T03:25:00Z",
+        "event_id": "store-v3-taxonomy-activation-invalid-input",
+        "actor_type": "user",
+        "actor_id": "different-actor",
+        "created_at": "2026-12-13T03:25:00Z",
+    }
+    with pytest.raises(ValueError, match="reviewer must match the authenticated actor"):
+        store.activate_taxonomy_v3(**base_args)
+
+    mismatched_time = dict(base_args)
+    mismatched_time["actor_id"] = "synthetic-reviewer"
+    mismatched_time["created_at"] = "2026-12-13T03:26:00Z"
+    with pytest.raises(ValueError, match="review timestamp must equal the activation event timestamp"):
+        store.activate_taxonomy_v3(**mismatched_time)
+
+    wrong_version = dict(base_args)
+    wrong_version["actor_id"] = "synthetic-reviewer"
+    wrong_version["version"] = 1
+    with pytest.raises(MemoryStoreError, match="only the exact current review taxonomy version can be activated"):
+        store.activate_taxonomy_v3(**wrong_version)
+
+    wrong_actor_type = dict(base_args)
+    wrong_actor_type["actor_type"] = "assistant"
+    with pytest.raises(ValueError, match="requires an identified human reviewer"):
+        store.activate_taxonomy_v3(**wrong_actor_type)
+
+    assert port.head == before_head
+    assert port.commits == before_commits
+    assert len(port.snapshots) == before_snapshots
