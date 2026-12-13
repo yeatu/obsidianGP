@@ -858,12 +858,11 @@ def _open_inbox_directory_chain(
         raise CaptureError("inbox root could not be opened safely") from None
 
 
-def _verify_directory_link(
+def _directory_link_matches(
     parent_descriptor: int,
     name: str,
     child_descriptor: int,
-) -> None:
-    """Ensure a pinned child directory is still reachable under its parent."""
+) -> bool:
     try:
         opened = os.fstat(child_descriptor)
         current = os.stat(
@@ -872,12 +871,33 @@ def _verify_directory_link(
             follow_symlinks=False,
         )
     except OSError:
-        raise CaptureError("inbox directory changed during capture") from None
-    if (
-        not stat.S_ISDIR(current.st_mode)
-        or _directory_identity(current) != _directory_identity(opened)
+        return False
+    return (
+        stat.S_ISDIR(current.st_mode)
+        and _directory_identity(current) == _directory_identity(opened)
+    )
+
+
+def _verify_directory_link(
+    parent_descriptor: int,
+    name: str,
+    child_descriptor: int,
+) -> None:
+    """Ensure a pinned child directory is still reachable under its parent."""
+    if not _directory_link_matches(
+        parent_descriptor,
+        name,
+        child_descriptor,
     ):
         raise CaptureError("inbox directory changed during capture")
+
+
+def _inbox_root_path_matches(root: Path, root_descriptor: int) -> bool:
+    try:
+        _verify_inbox_root_path(root, root_descriptor)
+    except CaptureError:
+        return False
+    return True
 
 
 def _verify_inbox_root_path(root: Path, root_descriptor: int) -> None:
@@ -920,7 +940,7 @@ def _write_new_file(
     parent_descriptor: int,
     name: str,
     content: bytes,
-) -> None:
+) -> tuple[int, int]:
     """Create a new regular file relative to a pinned directory descriptor."""
     if (
         not isinstance(name, str)
@@ -981,6 +1001,7 @@ def _write_new_file(
             or path_info.st_size != len(content)
         ):
             raise CaptureError("new inbox file changed while being written")
+        return created_identity
     except FileExistsError:
         raise CaptureError("inbox file already exists; inbox is append-only") from None
     except CaptureError:
@@ -1026,6 +1047,8 @@ def write_computation_artifact_to_inbox(
     payload_name = f"{digest.split(':', 1)[1]}.bin"
     request_path = root / "requests" / request_name
     payload_path = root / "payloads" / payload_name
+    created_payload_identity: tuple[int, int] | None = None
+    created_request_identity: tuple[int, int] | None = None
 
     try:
         requests_descriptor = _open_directory_child(
@@ -1071,7 +1094,7 @@ def write_computation_artifact_to_inbox(
                 "payloads",
                 payloads_descriptor,
             )
-            _write_new_file(
+            created_payload_identity = _write_new_file(
                 payloads_descriptor,
                 payload_name,
                 payload_bytes,
@@ -1107,7 +1130,7 @@ def write_computation_artifact_to_inbox(
             payloads_descriptor,
         )
         _verify_inbox_root_path(root, root_descriptor)
-        _write_new_file(
+        created_request_identity = _write_new_file(
             requests_descriptor,
             request_name,
             request_bytes + b"\n",
@@ -1124,6 +1147,44 @@ def write_computation_artifact_to_inbox(
         )
         _verify_inbox_root_path(root, root_descriptor)
         return request_path, payload_path
+    except CaptureError:
+        # If a pinned directory was detached or replaced during the write,
+        # remove only files created by this invocation from their original
+        # directory descriptors. Never unlink a replacement file by name.
+        root_is_current = _inbox_root_path_matches(root, root_descriptor)
+        if (
+            created_payload_identity is not None
+            and (
+                not root_is_current
+                or not _directory_link_matches(
+                    root_descriptor,
+                    "payloads",
+                    payloads_descriptor,
+                )
+            )
+        ):
+            _remove_created_file_if_owned(
+                payloads_descriptor,
+                payload_name,
+                created_payload_identity,
+            )
+        if (
+            created_request_identity is not None
+            and (
+                not root_is_current
+                or not _directory_link_matches(
+                    root_descriptor,
+                    "requests",
+                    requests_descriptor,
+                )
+            )
+        ):
+            _remove_created_file_if_owned(
+                requests_descriptor,
+                request_name,
+                created_request_identity,
+            )
+        raise
     finally:
         if payloads_descriptor is not None:
             os.close(payloads_descriptor)
