@@ -1148,7 +1148,7 @@ def test_capture_mapping_preflights_metadata_bytes_before_copy() -> None:
     from sfra_memory.capture import CaptureError, _source_binding
 
     oversized = "x" * (MAX_REQUEST_BYTES + 1)
-    with pytest.raises(CaptureError, match="source_binding is not a safe bounded mapping"):
+    with pytest.raises(CaptureError, match="source_binding exceeds the configured size limit"):
         _source_binding({
             "repository": "yeatu/obsidianGP",
             "branch": "main",
