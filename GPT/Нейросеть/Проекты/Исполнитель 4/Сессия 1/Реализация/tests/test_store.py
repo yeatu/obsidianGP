@@ -1050,6 +1050,55 @@ def test_e1_e2_b1_capture_adapters_round_trip_through_store_and_reader(tmp_path)
 
 
 
+
+def test_propose_taxonomy_bounds_caller_controlled_mapping(monkeypatch) -> None:
+    from collections.abc import Mapping
+    import sfra_memory.store as store_module
+
+    monkeypatch.setattr(store_module, "_MAX_WRITE_MAPPING_ITEMS", 3)
+
+    class OversizedTaxonomy(Mapping):
+        def __init__(self):
+            self.iterated = []
+            self.read = []
+
+        def __iter__(self):
+            for index in range(100):
+                key = f"field-{index}"
+                self.iterated.append(key)
+                yield key
+
+        def __len__(self):
+            return 1
+
+        def __getitem__(self, key):
+            self.read.append(key)
+            return "ignored"
+
+    taxonomy = OversizedTaxonomy()
+    port = FakeGitDataPort()
+    original_head = port.head
+
+    with pytest.raises(
+        ValueError,
+        match="taxonomy exceeds the configured object member-count limit",
+    ):
+        MemoryStore(port).propose_taxonomy(
+            taxonomy,
+            event_id="taxonomy-bounded-input-mapping",
+            actor_type="user",
+            actor_id="synthetic-test",
+            created_at="2026-12-13T12:00:00Z",
+        )
+
+    assert taxonomy.iterated == ["field-0", "field-1", "field-2", "field-3"]
+    assert taxonomy.read == ["field-0", "field-1", "field-2"]
+    assert port.head == original_head
+    assert port.commits == 0
+    assert len(port.snapshots) == 1
+
+
+
 def test_store_uses_object_digest_separately_from_logical_assignment_id():
     port = FakeGitDataPort()
     taxonomy = {
