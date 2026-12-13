@@ -1895,3 +1895,554 @@ def test_candidate_v3_chunked_interaction_restores_session_and_compact_context(m
         "entry_id": "decision-v3-1",
         "decision": "Keep the V3 decision in compact context.",
     }]
+
+
+@pytest.mark.parametrize(
+    "invalid_flag",
+    [None, 0, 1, "false", [], {}],
+    ids=["none", "zero", "one", "string-false", "list", "mapping"],
+)
+def test_restore_session_rejects_non_boolean_transcript_flag_before_snapshot(
+    invalid_flag: object,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    reader = MemoryReader(_v2_port(count=1))
+
+    def unexpected_snapshot(*_args, **_kwargs):
+        pytest.fail("invalid transcript flag must be rejected before snapshot reads")
+
+    monkeypatch.setattr(reader, "_snapshot", unexpected_snapshot)
+    with pytest.raises(ValueError, match="include_transcript must be a boolean"):
+        reader.restore_session(
+            "synthetic-session",
+            include_transcript=invalid_flag,  # type: ignore[arg-type]
+        )
+
+
+@pytest.mark.parametrize(
+    "invalid_flag",
+    [None, 0, 1, "false", [], {}],
+    ids=["none", "zero", "one", "string-false", "list", "mapping"],
+)
+def test_build_recent_context_rejects_non_boolean_transcript_flag_before_snapshot(
+    invalid_flag: object,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    reader = MemoryReader(_v2_port(count=1))
+
+    def unexpected_snapshot(*_args, **_kwargs):
+        pytest.fail("invalid transcript flag must be rejected before snapshot reads")
+
+    monkeypatch.setattr(reader, "_snapshot", unexpected_snapshot)
+    with pytest.raises(ValueError, match="include_transcripts must be a boolean"):
+        reader.build_recent_context(
+            include_transcripts=invalid_flag,  # type: ignore[arg-type]
+        )
+
+
+@pytest.mark.parametrize(
+    "invalid_states",
+    ["open", b"open", 1, {}, ["open", None], [""]],
+    ids=["string", "bytes", "integer", "mapping", "non-string-member", "empty-member"],
+)
+def test_build_recent_context_rejects_malformed_state_filter_before_snapshot(
+    invalid_states: object,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    reader = MemoryReader(_v2_port(count=1))
+
+    def unexpected_snapshot(*_args, **_kwargs):
+        pytest.fail("invalid states filter must be rejected before snapshot reads")
+
+    monkeypatch.setattr(reader, "_snapshot", unexpected_snapshot)
+    with pytest.raises(
+        ValueError,
+        match="states must be a sequence of non-empty strings or None",
+    ):
+        reader.build_recent_context(
+            states=invalid_states,  # type: ignore[arg-type]
+        )
+
+
+@pytest.mark.parametrize(
+    "invalid_states",
+    ["open", b"open", 1, {}, ["open", None], [""]],
+    ids=["string", "bytes", "integer", "mapping", "non-string-member", "empty-member"],
+)
+def test_list_interactions_rejects_malformed_state_filter_before_snapshot(
+    invalid_states: object,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    reader = MemoryReader(_v2_port(count=1))
+
+    def unexpected_snapshot(*_args, **_kwargs):
+        pytest.fail("invalid states filter must be rejected before snapshot reads")
+
+    monkeypatch.setattr(reader, "_snapshot", unexpected_snapshot)
+    with pytest.raises(
+        ValueError,
+        match="states must be a sequence of non-empty strings or None",
+    ):
+        reader.list_interactions(
+            states=invalid_states,  # type: ignore[arg-type]
+        )
+
+
+@pytest.mark.parametrize(
+    "invalid_session_id",
+    [1, [], {}, ""],
+    ids=["integer", "list", "mapping", "empty-string"],
+)
+def test_list_interactions_rejects_invalid_session_id_before_snapshot(
+    invalid_session_id: object,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    reader = MemoryReader(_v2_port(count=1))
+
+    def unexpected_snapshot(*_args, **_kwargs):
+        pytest.fail("invalid session_id must be rejected before snapshot reads")
+
+    monkeypatch.setattr(reader, "_snapshot", unexpected_snapshot)
+    with pytest.raises(ValueError, match="session_id must be a non-empty string or None"):
+        reader.list_interactions(
+            session_id=invalid_session_id,  # type: ignore[arg-type]
+        )
+
+
+@pytest.mark.parametrize(
+    "invalid_limit",
+    [True, False, 0, 1001, "10"],
+    ids=["true-is-not-int", "false-is-not-int", "zero", "above-maximum", "string"],
+)
+def test_list_interactions_rejects_invalid_limit_before_snapshot(
+    invalid_limit: object,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    reader = MemoryReader(_v2_port(count=1))
+
+    def unexpected_snapshot(*_args, **_kwargs):
+        pytest.fail("invalid limit must be rejected before snapshot reads")
+
+    monkeypatch.setattr(reader, "_snapshot", unexpected_snapshot)
+    with pytest.raises(ValueError, match="limit must be between 1 and 1000"):
+        reader.list_interactions(
+            limit=invalid_limit,  # type: ignore[arg-type]
+        )
+
+
+@pytest.mark.parametrize(
+    "invalid_limit",
+    [True, False, 0, 1001, "10"],
+    ids=["true-is-not-int", "false-is-not-int", "zero", "above-maximum", "string"],
+)
+@pytest.mark.parametrize("query_method", ["knowledge", "interactions"])
+def test_facet_query_apis_reject_invalid_limit_before_snapshot(
+    invalid_limit: object,
+    query_method: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    reader = MemoryReader(_v2_port(count=1))
+
+    def unexpected_snapshot(*_args, **_kwargs):
+        pytest.fail("invalid facet-query limit must be rejected before snapshot reads")
+
+    monkeypatch.setattr(reader, "_snapshot", unexpected_snapshot)
+    method = (
+        reader.query_knowledge_records
+        if query_method == "knowledge"
+        else reader.query_interactions
+    )
+    with pytest.raises(ValueError, match="limit must be between 1 and 1000"):
+        method(limit=invalid_limit)  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize(
+    "query_method",
+    ["knowledge", "interactions", "artifacts", "combined"],
+)
+@pytest.mark.parametrize(
+    ("argument_name", "invalid_value", "message"),
+    [
+        pytest.param("required_facets", "facet", "required_facets must be a sequence", id="required-string"),
+        pytest.param("required_facets", b"facet", "required_facets must be a sequence", id="required-bytes"),
+        pytest.param("required_facets", 1, "required_facets must be a sequence", id="required-integer"),
+        pytest.param("required_facets", [None], "required_facets must contain only facet mappings", id="required-bad-member"),
+        pytest.param("exclude", "facet", "exclude must be a sequence", id="exclude-string"),
+        pytest.param("exclude", {}, "exclude must be a sequence", id="exclude-mapping"),
+        pytest.param("exclude", [None], "exclude must contain only facet mappings", id="exclude-bad-member"),
+        pytest.param("mode", None, "mode must be 'all' or 'any'", id="mode-none"),
+        pytest.param("mode", [], "mode must be 'all' or 'any'", id="mode-list"),
+        pytest.param("mode", "invalid", "mode must be 'all' or 'any'", id="mode-unknown"),
+        pytest.param("include_descendants", "false", "include_descendants must be a boolean", id="descendants-string"),
+        pytest.param("include_descendants", 1, "include_descendants must be a boolean", id="descendants-int"),
+        pytest.param("include_descendants", None, "include_descendants must be a boolean", id="descendants-none"),
+        pytest.param("states", "confirmed", "states must be a sequence of non-empty strings", id="states-string"),
+        pytest.param("states", b"confirmed", "states must be a sequence of non-empty strings", id="states-bytes"),
+        pytest.param("states", None, "states must be a sequence of non-empty strings", id="states-none"),
+        pytest.param("states", 1, "states must be a sequence of non-empty strings", id="states-int"),
+        pytest.param("states", ["confirmed", None], "states must be a sequence of non-empty strings", id="states-bad-member"),
+        pytest.param("states", [""], "states must be a sequence of non-empty strings", id="states-empty-member"),
+        pytest.param("states", ["unknown"], "states contains an unsupported assignment status", id="states-unknown"),
+    ],
+)
+def test_facet_query_apis_reject_malformed_arguments_before_snapshot(
+    query_method: str,
+    argument_name: str,
+    invalid_value: object,
+    message: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    reader = MemoryReader(_v2_port(count=1))
+    valid_filter = ({"facet_id": "knowledge.kind", "value": "knowledge.kind.note"},)
+    kwargs: dict[str, object] = {
+        "required_facets": valid_filter,
+        "families": ("knowledge",),
+    }
+    kwargs[argument_name] = invalid_value
+
+    def unexpected_snapshot(*_args, **_kwargs):
+        pytest.fail("malformed facet-query argument must be rejected before snapshot reads")
+
+    monkeypatch.setattr(reader, "_snapshot", unexpected_snapshot)
+    if query_method == "knowledge":
+        call = lambda: reader.query_knowledge_records(**{
+            key: value for key, value in kwargs.items() if key != "families"
+        })  # type: ignore[arg-type]
+    elif query_method == "interactions":
+        call = lambda: reader.query_interactions(**{
+            key: value for key, value in kwargs.items() if key != "families"
+        })  # type: ignore[arg-type]
+    elif query_method == "artifacts":
+        call = lambda: reader.query_artifacts(**{
+            key: value for key, value in kwargs.items() if key != "families"
+        })  # type: ignore[arg-type]
+    else:
+        call = lambda: reader.query_memory_records(**kwargs)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match=message):
+        call()
+
+
+@pytest.mark.parametrize(
+    "query_method",
+    ["knowledge", "interactions", "artifacts", "combined"],
+)
+@pytest.mark.parametrize(
+    ("argument_name", "invalid_filter"),
+    [
+        pytest.param("required_facets", {}, id="required-missing-facet-id"),
+        pytest.param("required_facets", {"facet_id": ""}, id="required-empty-facet-id"),
+        pytest.param("required_facets", {"facet_id": None}, id="required-non-string-facet-id"),
+        pytest.param("required_facets", {"facet_id": 1}, id="required-integer-facet-id"),
+        pytest.param("exclude", {}, id="exclude-missing-facet-id"),
+        pytest.param("exclude", {"facet_id": ""}, id="exclude-empty-facet-id"),
+        pytest.param("exclude", {"facet_id": None}, id="exclude-non-string-facet-id"),
+        pytest.param("exclude", {"facet_id": 1}, id="exclude-integer-facet-id"),
+    ],
+)
+def test_facet_query_apis_reject_malformed_facet_mapping_before_snapshot(
+    query_method: str,
+    argument_name: str,
+    invalid_filter: object,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    reader = MemoryReader(_v2_port(count=1))
+    kwargs: dict[str, object] = {
+        "required_facets": ({"facet_id": "knowledge.kind", "value": "knowledge.kind.note"},),
+        "exclude": (),
+        "families": ("knowledge",),
+    }
+    kwargs[argument_name] = (invalid_filter,)
+
+    def unexpected_snapshot(*_args, **_kwargs):
+        pytest.fail("facet mappings without a non-empty facet_id must be rejected before snapshot reads")
+
+    monkeypatch.setattr(reader, "_snapshot", unexpected_snapshot)
+    if query_method == "knowledge":
+        call = lambda: reader.query_knowledge_records(**{
+            key: value for key, value in kwargs.items() if key != "families"
+        })  # type: ignore[arg-type]
+    elif query_method == "interactions":
+        call = lambda: reader.query_interactions(**{
+            key: value for key, value in kwargs.items() if key != "families"
+        })  # type: ignore[arg-type]
+    elif query_method == "artifacts":
+        call = lambda: reader.query_artifacts(**{
+            key: value for key, value in kwargs.items() if key != "families"
+        })  # type: ignore[arg-type]
+    else:
+        call = lambda: reader.query_memory_records(**kwargs)  # type: ignore[arg-type]
+
+    expected_label = argument_name
+    with pytest.raises(
+        ValueError,
+        match=rf"{expected_label} entries require a non-empty facet_id string",
+    ):
+        call()
+
+
+@pytest.mark.parametrize(
+    "invalid_limit",
+    [True, False, 0, 501, "10"],
+    ids=["true-is-not-int", "false-is-not-int", "zero", "above-maximum", "string"],
+)
+def test_query_artifacts_rejects_invalid_limit_before_snapshot(
+    invalid_limit: object,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    reader = MemoryReader(_v2_port(count=1))
+
+    def unexpected_snapshot(*_args, **_kwargs):
+        pytest.fail("invalid artifact query limit must be rejected before snapshot reads")
+
+    monkeypatch.setattr(reader, "_snapshot", unexpected_snapshot)
+    with pytest.raises(ValueError, match="limit must be an integer between 1 and 500"):
+        reader.query_artifacts(limit=invalid_limit)  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize("reader_method", ["list_interactions", "build_recent_context"])
+@pytest.mark.parametrize(
+    "invalid_states",
+    [("unknown",), ("open", "unknown")],
+    ids=["unknown-only", "mixed-known-and-unknown"],
+)
+def test_interaction_apis_reject_unsupported_states_before_snapshot(
+    reader_method: str,
+    invalid_states: tuple[str, ...],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    reader = MemoryReader(_v2_port(count=1))
+
+    def unexpected_snapshot(*_args, **_kwargs):
+        pytest.fail("unsupported interaction state must be rejected before snapshot reads")
+
+    monkeypatch.setattr(reader, "_snapshot", unexpected_snapshot)
+    with pytest.raises(ValueError, match="states contains an unsupported interaction state"):
+        if reader_method == "list_interactions":
+            reader.list_interactions(states=invalid_states)
+        else:
+            reader.build_recent_context(states=invalid_states)
+
+
+@pytest.mark.parametrize(
+    ("argument_name", "invalid_value", "message"),
+    [
+        pytest.param("artifact_kind", "unsupported_kind", "artifact_kind is not a supported computation artifact kind", id="artifact-kind"),
+        pytest.param("source_commit_sha", "main", "source_commit_sha must be a lowercase 40-character Git SHA", id="source-commit-sha"),
+        pytest.param("snapshot_id", "sha256:" + "a" * 63, "snapshot_id must be sha256:<64 lowercase hex>", id="snapshot-id"),
+        pytest.param("node_content_hash", "sha256:" + "G" * 64, "node_content_hash must be sha256:<64 lowercase hex>", id="node-content-hash"),
+        pytest.param("interaction_ref", "sha256:invalid", "interaction_ref must be sha256:<64 lowercase hex>", id="interaction-ref"),
+        pytest.param("source_repository", "", "source_repository must be a non-empty trimmed string", id="source-repository"),
+        pytest.param("source_branch", " main ", "source_branch must be a non-empty trimmed string", id="source-branch"),
+        pytest.param("source_scope", 1, "source_scope must be a non-empty trimmed string", id="source-scope"),
+        pytest.param("producer_component", [], "producer_component must be a non-empty trimmed string", id="producer-component"),
+        pytest.param("producer_version", "v1 ", "producer_version must be a non-empty trimmed string", id="producer_version"),
+        pytest.param("node_id", "  ", "node_id must be a non-empty trimmed string", id="node-id"),
+        pytest.param("node_role", True, "node_role must be a non-empty trimmed string", id="node-role"),
+    ],
+)
+def test_query_artifacts_rejects_invalid_selectors_before_snapshot(
+    argument_name: str,
+    invalid_value: object,
+    message: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    reader = MemoryReader(_v2_port(count=1))
+
+    def unexpected_snapshot(*_args, **_kwargs):
+        pytest.fail("invalid artifact selectors must be rejected before snapshot reads")
+
+    monkeypatch.setattr(reader, "_snapshot", unexpected_snapshot)
+    with pytest.raises(ValueError, match=message):
+        reader.query_artifacts(**{argument_name: invalid_value})  # type: ignore[arg-type]
+
+
+def test_query_artifacts_rejects_descendants_without_facet_filter_before_snapshot(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    reader = MemoryReader(_v2_port(count=1))
+
+    def unexpected_snapshot(*_args, **_kwargs):
+        pytest.fail("descendant mode without facet filters must fail before snapshot reads")
+
+    monkeypatch.setattr(reader, "_snapshot", unexpected_snapshot)
+    with pytest.raises(ValueError, match="include_descendants requires at least one facet filter"):
+        reader.query_artifacts(include_descendants=True)
+
+
+@pytest.mark.parametrize(
+    "invalid_limit",
+    [True, False, 0, 1001, "10"],
+    ids=["true-is-not-int", "false-is-not-int", "zero", "above-maximum", "string"],
+)
+def test_list_knowledge_records_rejects_invalid_limit_before_snapshot(
+    invalid_limit: object,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    reader = MemoryReader(_v2_port(count=1))
+
+    def unexpected_snapshot(*_args, **_kwargs):
+        pytest.fail("invalid knowledge-record limit must be rejected before snapshot reads")
+
+    monkeypatch.setattr(reader, "_snapshot", unexpected_snapshot)
+    with pytest.raises(ValueError, match="limit must be between 1 and 1000"):
+        reader.list_knowledge_records(limit=invalid_limit)  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize(
+    ("reader_method", "argument_name"),
+    [
+        ("load_interaction_transcript", "interaction_sha256"),
+        ("load_artifact_payload", "artifact_sha256"),
+    ],
+)
+@pytest.mark.parametrize(
+    "invalid_digest",
+    ["", None, False, 0, "sha256:" + "G" * 64, "sha256:" + "a" * 63],
+    ids=["empty", "none", "false", "zero", "uppercase-hex", "short-digest"],
+)
+def test_payload_readers_reject_invalid_object_digest_before_snapshot(
+    reader_method: str,
+    argument_name: str,
+    invalid_digest: object,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    reader = MemoryReader(_v2_port(count=1))
+
+    def unexpected_snapshot(*_args, **_kwargs):
+        pytest.fail("invalid object digest must be rejected before snapshot reads")
+
+    monkeypatch.setattr(reader, "_snapshot", unexpected_snapshot)
+    method = getattr(reader, reader_method)
+    with pytest.raises(
+        MemoryReadError,
+        match="object reference is not an exact SHA-256 identity",
+    ):
+        method(**{argument_name: invalid_digest})  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize(
+    ("argument_name", "invalid_value", "message"),
+    [
+        pytest.param("target_id", [], "target_id must be a non-empty trimmed string or None", id="target-id-list"),
+        pytest.param("target_id", "", "target_id must be a non-empty trimmed string or None", id="target-id-empty"),
+        pytest.param("target_id", " target ", "target_id must be a non-empty trimmed string or None", id="target-id-untrimmed"),
+        pytest.param("states", "confirmed", "states must be a sequence of non-empty strings", id="states-string"),
+        pytest.param("states", 1, "states must be a sequence of non-empty strings", id="states-integer"),
+        pytest.param("states", ["confirmed", "invalid"], "states contains an unsupported assignment status", id="states-unsupported"),
+    ],
+)
+def test_list_facet_assignments_rejects_malformed_filters_before_snapshot(
+    argument_name: str,
+    invalid_value: object,
+    message: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    reader = MemoryReader(_v2_port(count=1))
+
+    def unexpected_snapshot(*_args, **_kwargs):
+        pytest.fail("malformed assignment filter must be rejected before snapshot reads")
+
+    monkeypatch.setattr(reader, "_snapshot", unexpected_snapshot)
+    with pytest.raises(ValueError, match=message):
+        reader.list_facet_assignments(**{argument_name: invalid_value})  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize(
+    ("argument_name", "invalid_value"),
+    [
+        pytest.param("entity_type", [], id="entity-type-list"),
+        pytest.param("namespace", 1, id="namespace-integer"),
+        pytest.param("language", {}, id="language-mapping"),
+        pytest.param("scope", False, id="scope-bool"),
+    ],
+)
+def test_resolve_entity_rejects_non_string_optional_filters_before_snapshot(
+    argument_name: str,
+    invalid_value: object,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    reader = MemoryReader(_v2_port(count=1))
+
+    def unexpected_registry_snapshot(*_args, **_kwargs):
+        pytest.fail("non-string entity filter must be rejected before snapshot reads")
+
+    monkeypatch.setattr(reader, "_entity_registry_snapshot", unexpected_registry_snapshot)
+    with pytest.raises(ValueError, match=rf"{argument_name} must be a string or None"):
+        reader.resolve_entity("synthetic entity", **{argument_name: invalid_value})  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize(
+    ("argument_name", "invalid_value", "message"),
+    [
+        pytest.param("direction", [], "direction must be both, outgoing or incoming", id="direction-list"),
+        pytest.param("direction", None, "direction must be both, outgoing or incoming", id="direction-none"),
+        pytest.param("relation_type", [], "relation_type must be a string or None", id="relation-type-list"),
+    ],
+)
+def test_list_entity_relations_rejects_malformed_filters_before_snapshot(
+    argument_name: str,
+    invalid_value: object,
+    message: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    reader = MemoryReader(_v2_port(count=1))
+
+    def unexpected_registry_snapshot(*_args, **_kwargs):
+        pytest.fail("malformed relation filter must be rejected before snapshot reads")
+
+    monkeypatch.setattr(reader, "_entity_registry_snapshot", unexpected_registry_snapshot)
+    with pytest.raises(ValueError, match=message):
+        reader.list_entity_relations(**{argument_name: invalid_value})  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize(
+    "invalid_entity_id",
+    [
+        pytest.param("ent:", id="empty-id"),
+        pytest.param("ent:" + "a" * 63, id="short-id"),
+        pytest.param("ent:" + "A" * 64, id="uppercase-hex"),
+        pytest.param("ent:" + "a" * 64 + "x", id="trailing-data"),
+    ],
+)
+def test_resolve_entity_rejects_malformed_stable_ids_before_registry_snapshot(
+    invalid_entity_id: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    reader = MemoryReader(_v2_port(count=1))
+
+    def unexpected_registry_snapshot(*_args, **_kwargs):
+        pytest.fail("malformed stable entity IDs must be rejected before registry reads")
+
+    monkeypatch.setattr(reader, "_entity_registry_snapshot", unexpected_registry_snapshot)
+    with pytest.raises(ValueError, match="entity identifier must be an exact stable entity ID"):
+        reader.resolve_entity(invalid_entity_id)
+
+
+@pytest.mark.parametrize(
+    "invalid_commit_sha",
+    ["", False, 0, [], {}],
+    ids=["empty-string", "false", "zero", "empty-list", "empty-mapping"],
+)
+def test_explicit_invalid_commit_sha_never_falls_back_to_branch_head_before_reads(
+    invalid_commit_sha: object,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    port = ExactCommitFamilyPort()
+    branch_head_calls: list[str] = []
+    original_branch_head = port.branch_head
+
+    def track_branch_head(branch: str = BRANCH) -> str:
+        branch_head_calls.append(branch)
+        return original_branch_head(branch)
+
+    monkeypatch.setattr(port, "branch_head", track_branch_head)
+    reader = MemoryReader(port)
+
+    with pytest.raises(MemoryReadError, match="memory commit identity is invalid"):
+        reader.read_catalogue_page(
+            "knowledge_records",
+            commit_sha=invalid_commit_sha,  # type: ignore[arg-type]
+        )
+
+    assert branch_head_calls == []
+    assert port.calls == []
