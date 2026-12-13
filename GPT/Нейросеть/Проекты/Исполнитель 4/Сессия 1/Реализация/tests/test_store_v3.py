@@ -12261,6 +12261,41 @@ def test_v3_reader_uses_bounded_predecessor_and_cardinality_validation_contexts(
         previous = current
     assert result.sequence == assignment_count
 
+    # Add independent cardinality-one groups. A Reader that passes every
+    # globally active assignment to validate_facet_assignment() will now
+    # accumulate an increasingly large context even though these targets are
+    # unrelated. The bounded implementation must look up only the exact
+    # (facet_id, target_type, target_id) group.
+    independent_count = 24
+    for independent_sequence in range(independent_count):
+        total_minutes = 40 + independent_sequence
+        independent = _v3_assignment_with_taxonomy(
+            taxonomy_sha,
+            state="proposed",
+            origin="model",
+            value="artifact.kind.one",
+            created_at=(
+                f"2026-12-13T{4 + total_minutes // 60:02d}:"
+                f"{total_minutes % 60:02d}:00Z"
+            ),
+        )
+        independent["target"]["target_id"] = (
+            f"artifact-reader-bounded-independent-{independent_sequence:03d}"
+        )
+        independent["assignment_id"] = logical_record_id(
+            independent,
+            "assignment_id",
+        )
+        result = store.append_record_v3(
+            **_v3_assignment_args(
+                independent,
+                f"store-v3-reader-bounded-context-independent-{independent_sequence:03d}",
+                actor_type="assistant",
+                actor_id="synthetic-model",
+            )
+        )
+    assert result.sequence == assignment_count + independent_count
+
     assignment_context_sizes: list[int] = []
     transition_context_sizes: list[int] = []
     original_validate_assignment = reader_module.validate_facet_assignment
@@ -12315,7 +12350,9 @@ def test_v3_reader_uses_bounded_predecessor_and_cardinality_validation_contexts(
         current_taxonomy,
     )
 
-    assert len(assignment_items) == assignment_count
-    assert assignment_context_sizes == [0] + [1] * (assignment_count - 1)
+    assert len(assignment_items) == assignment_count + independent_count
+    assert assignment_context_sizes == (
+        [0] + [1] * (assignment_count - 1) + [0] * independent_count
+    )
     assert transition_context_sizes == [1] * (assignment_count - 1)
 
