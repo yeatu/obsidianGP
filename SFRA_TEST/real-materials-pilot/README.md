@@ -36,6 +36,7 @@ The workflow checks that each expected note is retrieved, the exact node and ful
 - No source text is printed, written to a repository folder, or uploaded as an artifact.
 - SQLite, manifest and temporary sidecar files live only under runner temporary directories and are removed on exit.
 - The source checkout is read-only and checked for an unchanged HEAD and clean worktree.
+- Before indexing, the pilot rejects every symlink and non-regular filesystem entry anywhere under `ГП/`; source enumeration never follows a link outside the canonical subtree.
 - The workflow has only `contents: read`; it has no Issues or Actions write permission.
 - This harness exercises W1 request parsing and handler logic with synthetic in-memory events, but does not trigger the GitHub Actions `issues.opened` production workflow or use the live GitHub REST API.
 - The dormant production worker is not enabled.
