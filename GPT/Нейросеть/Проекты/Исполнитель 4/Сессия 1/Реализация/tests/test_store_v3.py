@@ -240,27 +240,33 @@ def test_v3_high_level_interaction_rejects_single_oversized_string_before_nfc_sc
     assert len(port.snapshots) == 1
 
 
-def test_v3_high_level_interaction_rejects_same_size_mutation_between_streaming_passes():
-    class MutatingEntry(dict):
-        def __init__(self, value):
-            super().__init__(value)
-            self.content_reads = 0
-
-        def __getitem__(self, key):
-            value = dict.__getitem__(self, key)
-            if key == "content":
-                self.content_reads += 1
-                if self.content_reads > 1:
-                    # Same encoded byte length, different transcript bytes.
-                    return "y" * len(value)
-            return value
+def test_v3_high_level_interaction_rejects_same_size_mutation_between_streaming_passes(monkeypatch):
+    from sfra_memory import store as store_module
 
     port = _candidate_port()
     original_head = port.head
     interaction = sample_interaction(content="")
     entry = dict(interaction["entries"][0])
     entry["content"] = "x" * 300_000
-    interaction["entries"] = [MutatingEntry(entry)]
+    interaction["entries"] = [entry]
+    original_encoder = store_module._iter_canonical_json_bytes
+    encoder_passes = 0
+
+    def mutate_before_second_pass(values, *, maximum_bytes=None):
+        nonlocal encoder_passes
+        encoder_passes += 1
+        if encoder_passes == 2:
+            # Mutate the underlying built-in dict storage, not a subclass
+            # override that the canonical encoder deliberately bypasses.
+            current = values[0]["content"]
+            values[0]["content"] = "y" * len(current)
+        yield from original_encoder(values, maximum_bytes=maximum_bytes)
+
+    monkeypatch.setattr(
+        store_module,
+        "_iter_canonical_json_bytes",
+        mutate_before_second_pass,
+    )
 
     with pytest.raises(
         MemoryStoreError,
@@ -274,12 +280,11 @@ def test_v3_high_level_interaction_rejects_same_size_mutation_between_streaming_
             created_at=interaction["created_at"],
         )
 
-    assert interaction["entries"][0].content_reads == 2
+    assert encoder_passes == 2
+    assert interaction["entries"][0]["content"] == "y" * 300_000
     assert port.head == original_head
     assert port.commits == 0
     assert len(port.snapshots) == 1
-
-
 def test_v3_high_level_interaction_preflights_single_field_before_nfc_scan(monkeypatch):
     from sfra_memory import store as store_module
 
@@ -10931,3 +10936,85 @@ def test_taxonomy_replay_rejects_missing_reviewed_successor_lineage(monkeypatch)
             reviewed.commit_sha,
             writer,
         )
+
+
+def test_v3_streaming_encoder_preflights_object_member_count_before_keys_materialization(monkeypatch):
+    import builtins
+
+    from sfra_memory import store as store_module
+
+    monkeypatch.setattr(store_module, "_MAX_ARTIFACT_BYTES", 256)
+    value = {f"field-{index}": 0 for index in range(64)}
+    key_list_materializations = 0
+    original_list = builtins.list
+
+    def track_key_list_materialization(iterable=()):
+        nonlocal key_list_materializations
+        if type(iterable).__name__ == "dict_keys":
+            key_list_materializations += 1
+            raise AssertionError("object keys were materialized before size rejection")
+        return original_list(iterable)
+
+    monkeypatch.setattr(
+        store_module,
+        "list",
+        track_key_list_materialization,
+        raising=False,
+    )
+
+    with pytest.raises(
+        MemoryStoreError,
+        match="interaction transcript exceeds the configured total size limit",
+    ):
+        original_list(
+            store_module._iter_canonical_json_bytes(
+                value,
+                maximum_bytes=store_module._MAX_ARTIFACT_BYTES,
+            )
+        )
+
+    assert key_list_materializations == 0
+
+def test_v3_streaming_encoder_matches_independent_canonical_bytes_for_deep_valid_values() -> None:
+    from sfra_memory import store as store_module
+
+    depth = 3000
+    nested: dict[str, object] = {"leaf": "canonical"}
+    for index in range(depth):
+        nested = {"level": index, "nested": nested}
+
+    value = [{"entry_type": "message", "nested": nested}]
+    # Build the expected canonical byte stream independently. CPython's
+    # json.dumps intentionally has a much smaller recursion bound, so using
+    # canonical_json_bytes here would test that unrelated limit instead of the
+    # iterative streaming encoder.
+    expected_parts = [b'[{"entry_type":"message","nested":']
+    for index in reversed(range(depth)):
+        expected_parts.extend((
+            b'{"level":',
+            str(index).encode("ascii"),
+            b',"nested":',
+        ))
+    expected_parts.append(b'{"leaf":"canonical"}')
+    expected_parts.extend([b"}"] * depth)
+    expected_parts.append(b"}]")
+    expected = b"".join(expected_parts)
+
+    actual = b"".join(
+        store_module._iter_canonical_json_bytes(
+            value,
+            maximum_bytes=len(expected),
+        )
+    )
+    assert actual == expected
+
+
+def test_v3_streaming_encoder_rejects_cyclic_builtin_containers_without_walking_to_size_cap() -> None:
+    from sfra_memory import store as store_module
+    from sfra_memory.canonical import CanonicalizationError
+
+    cyclic: dict[str, object] = {}
+    cyclic["self"] = cyclic
+
+    with pytest.raises(CanonicalizationError, match="circular JSON container reference"):
+        list(store_module._iter_canonical_json_bytes(cyclic, maximum_bytes=20 * 1024 * 1024))
