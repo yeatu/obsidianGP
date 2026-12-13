@@ -304,3 +304,29 @@ def test_canonical_json_preflight_rejects_excessive_container_nesting() -> None:
         match="maximum JSON nesting depth",
     ):
         _check_unicode(value)
+
+
+
+def test_canonical_json_preflight_rechecks_shared_container_at_deeper_path() -> None:
+    from sfra_memory.canonical import (
+        _MAX_CANONICAL_JSON_NESTING_DEPTH,
+        _check_unicode,
+    )
+
+    shared: list[object] = []
+    for _ in range(3000):
+        shared = [shared]
+
+    deeper_reference: object = shared
+    for _ in range(_MAX_CANONICAL_JSON_NESTING_DEPTH - 3000 + 500):
+        deeper_reference = [deeper_reference]
+
+    # The first branch visits the shared object at depth 1. The second branch
+    # reuses it at a deeper path, making the complete JSON path exceed the limit.
+    value = [shared, deeper_reference]
+
+    with pytest.raises(
+        CanonicalizationError,
+        match="maximum JSON nesting depth",
+    ):
+        _check_unicode(value)

@@ -240,27 +240,37 @@ def test_v3_high_level_interaction_rejects_single_oversized_string_before_nfc_sc
     assert len(port.snapshots) == 1
 
 
-def test_v3_high_level_interaction_rejects_same_size_mutation_between_streaming_passes():
-    class MutatingEntry(dict):
-        def __init__(self, value):
-            super().__init__(value)
-            self.content_reads = 0
-
-        def __getitem__(self, key):
-            value = dict.__getitem__(self, key)
-            if key == "content":
-                self.content_reads += 1
-                if self.content_reads > 1:
-                    # Same encoded byte length, different transcript bytes.
-                    return "y" * len(value)
-            return value
+def test_v3_high_level_interaction_rejects_same_size_mutation_between_streaming_passes(monkeypatch):
+    from sfra_memory import store as store_module
 
     port = _candidate_port()
     original_head = port.head
     interaction = sample_interaction(content="")
     entry = dict(interaction["entries"][0])
     entry["content"] = "x" * 300_000
-    interaction["entries"] = [MutatingEntry(entry)]
+    interaction["entries"] = [entry]
+    original_encoder = store_module._iter_canonical_json_bytes
+    encoder_passes = 0
+
+    def mutate_before_second_pass(values, *, maximum_bytes=None, require_builtin_containers=False):
+        nonlocal encoder_passes
+        encoder_passes += 1
+        if encoder_passes == 2:
+            # Mutate the underlying built-in dict storage, not a subclass
+            # override that the canonical encoder deliberately bypasses.
+            current = values[0]["content"]
+            values[0]["content"] = "y" * len(current)
+        yield from original_encoder(
+            values,
+            maximum_bytes=maximum_bytes,
+            require_builtin_containers=require_builtin_containers,
+        )
+
+    monkeypatch.setattr(
+        store_module,
+        "_iter_canonical_json_bytes",
+        mutate_before_second_pass,
+    )
 
     with pytest.raises(
         MemoryStoreError,
@@ -274,11 +284,11 @@ def test_v3_high_level_interaction_rejects_same_size_mutation_between_streaming_
             created_at=interaction["created_at"],
         )
 
-    assert interaction["entries"][0].content_reads == 2
+    assert encoder_passes == 2
+    assert interaction["entries"][0]["content"] == "y" * 300_000
     assert port.head == original_head
     assert port.commits == 0
     assert len(port.snapshots) == 1
-
 
 def test_v3_high_level_interaction_preflights_single_field_before_nfc_scan(monkeypatch):
     from sfra_memory import store as store_module
@@ -7124,87 +7134,42 @@ def test_v3_competing_cardinality_one_assignment_reloads_lineage_before_retry() 
     assert audited.orphan_facet_assignment_reference_count == 0
 
 
-def test_v3_writer_rejects_nested_record_mutation_between_identity_and_serialization(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    from sfra_memory import event_ledger_v3_store as v3_store_module
-
-    port = _candidate_port()
-    original_head = port.head
-    original_commits = port.commits
-    interaction = sample_interaction(content="identity-bound snapshot before mutation")
-    original_logical_record_id = v3_store_module.logical_record_id
-    mutation = {"applied": False}
-
-    def mutate_after_logical_id(record, id_field):
-        logical_id = original_logical_record_id(record, id_field)
-        if id_field == "interaction_id" and not mutation["applied"]:
-            mutation["applied"] = True
-            record["entries"][0]["content"] = (
-                "different content inserted after the logical ID was computed"
-            )
-        return logical_id
-
-    monkeypatch.setattr(
-        v3_store_module,
-        "logical_record_id",
-        mutate_after_logical_id,
-    )
-
-    with pytest.raises(
-        MemoryStoreError,
-        match="record changed while its logical ID and canonical object bytes were being prepared",
-    ):
-        MemoryStore(port).append_interaction_record_v3(
-            interaction,
-            event_id="store-v3-record-identity-mutation",
-            actor_type="user",
-            actor_id="synthetic-identity-test",
-            created_at=interaction["created_at"],
-        )
-
-    assert mutation["applied"] is True
-    assert port.head == original_head
-    assert port.commits == original_commits == 0
-    assert len(port.snapshots) == 1
-
-
 def test_v3_streaming_encoder_preflights_object_member_count_before_keys_materialization(monkeypatch):
+    import builtins
+
     from sfra_memory import store as store_module
 
-    class TrackedKeysDict(dict):
-        def __init__(self, value):
-            super().__init__(value)
-            self.keys_called = False
-
-        def keys(self):
-            self.keys_called = True
-            return super().keys()
-
     monkeypatch.setattr(store_module, "_MAX_ARTIFACT_BYTES", 256)
-    entry = TrackedKeysDict({f"field-{index}": 0 for index in range(64)})
-    port = _candidate_port()
-    original_head = port.head
-    interaction = sample_interaction(content="")
-    interaction["entries"] = [entry]
+    value = {f"field-{index}": 0 for index in range(64)}
+    key_list_materializations = 0
+    original_list = builtins.list
+
+    def track_key_list_materialization(iterable=()):
+        nonlocal key_list_materializations
+        if type(iterable).__name__ == "dict_keys":
+            key_list_materializations += 1
+            raise AssertionError("object keys were materialized before size rejection")
+        return original_list(iterable)
+
+    monkeypatch.setattr(
+        store_module,
+        "list",
+        track_key_list_materialization,
+        raising=False,
+    )
 
     with pytest.raises(
         MemoryStoreError,
         match="interaction transcript exceeds the configured total size limit",
     ):
-        MemoryStore(port).append_interaction_record_v3(
-            interaction,
-            event_id="store-v3-object-member-preflight",
-            actor_type="user",
-            actor_id="synthetic-test",
-            created_at=interaction["created_at"],
+        original_list(
+            store_module._iter_canonical_json_bytes(
+                value,
+                maximum_bytes=store_module._MAX_ARTIFACT_BYTES,
+            )
         )
 
-    assert entry.keys_called is False
-    assert port.head == original_head
-    assert port.commits == 0
-    assert len(port.snapshots) == 1
-
+    assert key_list_materializations == 0
 
 def test_v3_streaming_encoder_matches_canonical_json_for_deep_valid_values() -> None:
     from sfra_memory import store as store_module
@@ -7667,4 +7632,207 @@ def test_v3_streaming_transcript_keeps_recursion_error_normalized(
     assert calls == pass_number
     assert port.head == original_head
     assert port.commits == 0
+    assert len(port.snapshots) == 1
+
+
+
+
+def test_v3_streaming_encoder_preflights_aggregate_key_bytes_before_sorting(monkeypatch):
+    from sfra_memory import store as store_module
+
+    monkeypatch.setattr(store_module, "_MAX_ARTIFACT_BYTES", 256)
+    # A single large plain-string key exceeds the transcript byte ceiling
+    # before its value is visited or the object key list is sorted.
+    entry = {"k" * 1024: 0}
+    port = _candidate_port()
+    original_head = port.head
+    interaction = sample_interaction(content="")
+    interaction["entries"] = [entry]
+
+    with pytest.raises(
+        MemoryStoreError,
+        match="interaction transcript exceeds the configured total size limit",
+    ):
+        MemoryStore(port).append_interaction_record_v3(
+            interaction,
+            event_id="store-v3-object-key-byte-preflight",
+            actor_type="user",
+            actor_id="synthetic-test",
+            created_at=interaction["created_at"],
+        )
+
+    assert port.head == original_head
+    assert port.commits == 0
+    assert len(port.snapshots) == 1
+
+
+@pytest.mark.parametrize(
+    "mutation_pass",
+    [1, 2],
+    ids=["after-measurement-before-chunk-build", "during-chunk-build"],
+)
+@pytest.mark.parametrize(
+    "mutation_kind",
+    ["mapping-value", "sequence-item"],
+    ids=["same-size-mapping-value-update", "same-size-list-item-replacement"],
+)
+def test_v3_streaming_transcript_rejects_same_cardinality_mutation_between_passes(
+    mutation_pass: int,
+    mutation_kind: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from sfra_memory import store as store_module
+
+    monkeypatch.setattr(store_module, "_MAX_INLINE_INTERACTION_BYTES", 1)
+    original_iter = store_module._iter_canonical_json_bytes
+    calls = 0
+
+    interaction = sample_interaction(content="same-cardinality mutation regression")
+    original_speaker = interaction["entries"][0]["speaker_id"]
+    replacement_speaker = "x" * len(original_speaker)
+    assert replacement_speaker != original_speaker
+
+    def mutate_same_cardinality(entries: list[dict[str, object]]) -> None:
+        if mutation_kind == "mapping-value":
+            entries[0]["speaker_id"] = replacement_speaker
+            return
+        replacement_entry = dict(entries[0])
+        replacement_entry["speaker_id"] = replacement_speaker
+        entries[0] = replacement_entry
+
+    def mutate_during_selected_pass(value, *, maximum_bytes=None, **kwargs):
+        nonlocal calls
+        calls += 1
+        iterator = original_iter(
+            value,
+            maximum_bytes=maximum_bytes,
+            **kwargs,
+        )
+        if calls != mutation_pass:
+            yield from iterator
+            return
+
+        if mutation_pass == 1:
+            # Finish the measured serialization using the original value,
+            # then mutate the caller-owned input before chunk construction.
+            # Cardinality is unchanged, so only the second-pass aggregate
+            # digest comparison can reject this race.
+            yield from iterator
+            mutate_same_cardinality(value)
+            return
+
+        # The second pass has already captured the top-level list length.
+        yield next(iterator)
+        if mutation_kind == "mapping-value":
+            # The first transcript entry's mapping key snapshot has also
+            # been captured, but its values have not yet been emitted.
+            yield next(iterator)
+        mutate_same_cardinality(value)
+        yield from iterator
+
+    monkeypatch.setattr(
+        store_module,
+        "_iter_canonical_json_bytes",
+        mutate_during_selected_pass,
+    )
+
+    port = _candidate_port()
+    original_head = port.head
+    original_commits = port.commits
+
+    with pytest.raises(
+        MemoryStoreError,
+        match="interaction transcript changed while bounded chunks were being built",
+    ):
+        MemoryStore(port).append_interaction_record_v3(
+            interaction,
+            event_id=f"store-v3-same-cardinality-mutation-{mutation_pass}-{mutation_kind}",
+            actor_type="user",
+            actor_id="synthetic-test",
+            created_at=interaction["created_at"],
+        )
+
+    assert calls == 2
+    assert interaction["entries"][0]["speaker_id"] == replacement_speaker
+    assert port.head == original_head
+    assert port.commits == original_commits == 0
+    assert len(port.snapshots) == 1
+
+
+def test_v3_streaming_encoder_matches_independent_canonical_bytes_for_deep_valid_values() -> None:
+    from sfra_memory import store as store_module
+
+    depth = 3000
+    nested: dict[str, object] = {"leaf": "canonical"}
+    for index in range(depth):
+        nested = {"level": index, "nested": nested}
+
+    value = [{"entry_type": "message", "nested": nested}]
+    # Build the expected canonical byte stream independently. CPython's
+    # json.dumps intentionally has a much smaller recursion bound, so using
+    # canonical_json_bytes here would test that unrelated limit instead of the
+    # iterative streaming encoder.
+    expected_parts = [b'[{"entry_type":"message","nested":']
+    for index in reversed(range(depth)):
+        expected_parts.extend((
+            b'{"level":',
+            str(index).encode("ascii"),
+            b',"nested":',
+        ))
+    expected_parts.append(b'{"leaf":"canonical"}')
+    expected_parts.extend([b"}"] * depth)
+    expected_parts.append(b"}]")
+    expected = b"".join(expected_parts)
+
+    actual = b"".join(
+        store_module._iter_canonical_json_bytes(
+            value,
+            maximum_bytes=len(expected),
+        )
+    )
+    assert actual == expected
+
+
+def test_v3_writer_rejects_nested_record_mutation_between_identity_and_serialization(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from sfra_memory import event_ledger_v3_store as v3_store_module
+
+    port = _candidate_port()
+    original_head = port.head
+    original_commits = port.commits
+    interaction = sample_interaction(content="identity-bound snapshot before mutation")
+    original_logical_record_id = v3_store_module.logical_record_id
+    mutation = {"applied": False}
+
+    def mutate_after_logical_id(record, id_field):
+        logical_id = original_logical_record_id(record, id_field)
+        if id_field == "interaction_id" and not mutation["applied"]:
+            mutation["applied"] = True
+            record["entries"][0]["content"] = (
+                "different content inserted after the logical ID was computed"
+            )
+        return logical_id
+
+    monkeypatch.setattr(
+        v3_store_module,
+        "logical_record_id",
+        mutate_after_logical_id,
+    )
+
+    with pytest.raises(
+        MemoryStoreError,
+        match="record changed while its logical ID and canonical object bytes were being prepared",
+    ):
+        MemoryStore(port).append_interaction_record_v3(
+            interaction,
+            event_id="store-v3-record-identity-mutation",
+            actor_type="user",
+            actor_id="synthetic-identity-test",
+            created_at=interaction["created_at"],
+        )
+
+    assert mutation["applied"] is True
+    assert port.head == original_head
+    assert port.commits == original_commits == 0
     assert len(port.snapshots) == 1
