@@ -1,6 +1,6 @@
 ## Current status — 13 December 2026
 
-Main: `a1ef2778e2788de2a8a190a64b04805c42ca8e9e` (13 December 2026, 01:54:17 UTC).
+Current main: `9ff7983ce68ab14667f6fe1ec541c0177a9d30e5` (docs-only merge, 13 December 2026, 02:47:34 UTC). Runtime status below is reconciled to source snapshot `a1ef2778e2788de2a8a190a64b04805c42ca8e9e`; the only newer main commit changes these two status documents.
 
 This status block describes the exact current main snapshot above. Older implementation checkpoints below are intentionally retained as historical evidence and must not be read as the present PR state.
 
