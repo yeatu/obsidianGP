@@ -1470,6 +1470,19 @@ def _validate_non_taxonomy_event_payload_reference(
         validate_facet_semantics=False,
     )
 
+    if record_kind == "computation_artifact":
+        source_binding = payload_record.get("source_binding")
+        if not isinstance(source_binding, Mapping) or (
+            source_binding.get("repository") != "yeatu/obsidianGP"
+            or source_binding.get("branch") != "main"
+            or source_binding.get("scope") != "ГП/"
+            or not isinstance(source_binding.get("commit_sha"), str)
+            or re.fullmatch(r"[0-9a-f]{40}", source_binding["commit_sha"]) is None
+        ):
+            raise MemoryStoreError(
+                "candidate computation artifact source binding is outside the approved main:ГП scope"
+            )
+
     if record_kind == "facet_assignment":
         taxonomy_ref = payload_record.get("taxonomy")
         if (
@@ -1607,6 +1620,11 @@ def _preflight_taxonomy_snapshot_event_references(
     referenced_paths = {TAXONOMY_INITIAL_PATH}
     previous_event_sha: str | None = None
     expected_sequence = 1
+    from .entity_registry_stream import (
+        EntityRegistryStreamAudit,
+        EntityRegistryStreamAuditError,
+    )
+    entity_registry_audit = EntityRegistryStreamAudit()
     try:
         for ordered_index, event_sha in ordered_events:
             if (
@@ -1815,13 +1833,28 @@ def _preflight_taxonomy_snapshot_event_references(
                 timeline_path = taxonomy_path
                 timeline_digest = payload_sha
             else:
-                _validate_non_taxonomy_event_payload_reference(
+                payload_record = _validate_non_taxonomy_event_payload_reference(
                     store,
                     commit_sha,
                     event,
                     timeline_taxonomy=timeline_taxonomy,
                     timeline_taxonomy_digest=timeline_digest,
                 )
+                metadata = event.get("metadata")
+                if (
+                    isinstance(metadata, Mapping)
+                    and metadata.get("record_kind") == "knowledge_record"
+                    and payload_record.get("record_kind") in {"entity", "relation"}
+                ):
+                    try:
+                        entity_registry_audit.add_knowledge_record(
+                            payload_record,
+                            object_sha256=event["payload_sha256"],
+                        )
+                    except EntityRegistryStreamAuditError as exc:
+                        raise MemoryStoreError(
+                            f"candidate Entity Registry record failed identity/bounds validation: {exc}"
+                        ) from None
 
             previous_event_sha = event_sha
             expected_sequence += 1
@@ -1830,6 +1863,13 @@ def _preflight_taxonomy_snapshot_event_references(
     except Exception:
         raise MemoryStoreError(
             "candidate taxonomy EventLedger references could not be verified at the exact commit"
+        ) from None
+
+    try:
+        entity_registry_audit.validate()
+    except EntityRegistryStreamAuditError as exc:
+        raise MemoryStoreError(
+            f"candidate Entity Registry revision/endpoint audit failed: {exc}"
         ) from None
 
     if (
