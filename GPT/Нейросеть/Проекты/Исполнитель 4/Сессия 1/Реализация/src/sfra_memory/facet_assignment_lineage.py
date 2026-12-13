@@ -219,10 +219,12 @@ def cardinality_group_key_for_assignment(
     *,
     cardinality_one: bool,
 ) -> str | None:
-    """Return the v1 target+facet grouping key for active cardinality-one states."""
+    """Return the v1 target+facet group for every cardinality-one lineage event."""
     if type(cardinality_one) is not bool:
         raise FacetAssignmentLineageError("cardinality-one flag must be boolean")
-    if not cardinality_one or assignment.get("state") not in _ACTIVE_CARDINALITY_STATES:
+    if not cardinality_one or assignment.get("state") not in {
+        "proposed", "confirmed", "rejected", "disputed", "superseded",
+    }:
         return None
     target = assignment.get("target")
     if not isinstance(target, Mapping):
@@ -744,6 +746,9 @@ class FacetAssignmentLineageIndex:
                     )
                 )
             else:
+                # The v1-compatible cardinality root remains the first
+                # representative. Later group transitions are resolved through
+                # the bounded single-successor lineage index.
                 new_roots.append(self.cardinality_groups.root)
         except Exception:
             for tree in reversed(started):
@@ -975,18 +980,22 @@ def validate_facet_assignment_lineage_head(
     return head
 
 
+
 def validate_cardinality_one_assignment(
     index: FacetAssignmentLineageIndex,
     assignment: Mapping[str, Any],
     *,
     cardinality_one: bool,
     load_assignment: Callable[[str], Mapping[str, Any]],
+    before_sequence: int | None = None,
 ) -> None:
-    """Preserve v1's target+facet grouping and Python value-equality semantics.
+    """Preserve v1 target+facet grouping and resolve the exact prior successor state.
 
-    The callback must read the representative assignment object from the same
-    exact pinned commit as the lineage roots. Rejected and superseded states are
-    intentionally excluded, matching the current v1 validator.
+    The cardinality root remains the first representative for sidecar-v1
+    compatibility. Every later assignment in that group links to its immediate
+    predecessor, allowing bounded point reads to follow the immutable chain.
+    During streaming audit, before_sequence selects the state immediately before
+    the event currently being replayed.
     """
     group_key = cardinality_group_key_for_assignment(
         assignment,
@@ -994,15 +1003,80 @@ def validate_cardinality_one_assignment(
     )
     if group_key is None:
         return
-    representative = index.get_cardinality_representative(group_key)
-    if representative is None:
+    if before_sequence is not None and (
+        type(before_sequence) is not int or before_sequence < 1
+    ):
+        raise FacetAssignmentLineageError("cardinality event sequence is invalid")
+
+    reference = index.get_cardinality_representative(group_key)
+    if reference is None:
         return
-    prior = load_assignment(representative.assignment_sha256)
+
+    steps = 0
+    while reference is not None:
+        steps += 1
+        if steps > 300_000:
+            raise FacetAssignmentLineageError(
+                "cardinality successor history exceeds the bounded transition limit"
+            )
+        if before_sequence is not None and reference.sequence >= before_sequence:
+            # The first group event is the event under inspection or a later
+            # invalid root. There is no prior representative at this point.
+            if reference.sequence == before_sequence:
+                return
+            raise FacetAssignmentLineageError(
+                "cardinality root representative is later than the event under audit"
+            )
+
+        prior = load_assignment(reference.assignment_sha256)
+        if not isinstance(prior, Mapping):
+            raise FacetAssignmentLineageError("cardinality representative object is invalid")
+        prior_id = prior.get("assignment_id")
+        if not isinstance(prior_id, str):
+            raise FacetAssignmentLineageError("cardinality representative assignment ID is invalid")
+
+        successor = index.get_reviewed_successor_reference(prior_id)
+        if successor is None or (
+            before_sequence is not None and successor.sequence >= before_sequence
+        ):
+            break
+        if successor.sequence <= reference.sequence:
+            raise FacetAssignmentLineageError(
+                "cardinality successor sequence is not strictly increasing"
+            )
+        reference = successor
+
+    if reference is None:
+        return
+    prior = load_assignment(reference.assignment_sha256)
     if not isinstance(prior, Mapping):
         raise FacetAssignmentLineageError("cardinality representative object is invalid")
     prior_id = prior.get("assignment_id")
-    current_id = assignment.get("assignment_id")
-    if prior_id != current_id and prior.get("value") != assignment.get("value"):
+    prior_state = prior.get("state")
+    current_state = assignment.get("state")
+    predecessor_id = assignment.get("supersedes")
+
+    if prior_state in {"rejected", "superseded"}:
+        if current_state != "proposed" or predecessor_id != prior_id:
+            raise FacetAssignmentLineageConflict(
+                "single-cardinality facet requires a new proposal linked to its terminal predecessor"
+            )
+        return
+
+    if prior_state not in {"proposed", "confirmed", "disputed"}:
+        raise FacetAssignmentLineageError(
+            "cardinality representative has an unsupported assignment state"
+        )
+
+    if current_state not in {"proposed", "confirmed", "rejected", "disputed", "superseded"}:
+        raise FacetAssignmentLineageError(
+            "cardinality assignment state is unsupported"
+        )
+    if predecessor_id != prior_id:
+        raise FacetAssignmentLineageConflict(
+            "single-cardinality assignment must link to the current group predecessor"
+        )
+    if prior.get("value") != assignment.get("value"):
         raise FacetAssignmentLineageConflict(
             "single-cardinality facet already has a different active value"
         )
