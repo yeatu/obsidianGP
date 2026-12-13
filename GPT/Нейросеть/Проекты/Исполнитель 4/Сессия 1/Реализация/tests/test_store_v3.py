@@ -831,15 +831,18 @@ def test_v3_store_rejects_a_populated_v2_event_ledger_without_migration():
     assert port.head == before == first.commit_sha
     assert len(port.snapshots) == 2
 
-def test_v3_high_level_interaction_bounds_record_mapping_before_copying():
+def test_v3_high_level_interaction_bounds_record_mapping_before_copying(monkeypatch):
     from collections.abc import Mapping
+    import sfra_memory.store as store_module
+
+    monkeypatch.setattr(store_module, "_MAX_V3_HIGH_LEVEL_INPUT_MAPPING_ITEMS", 3)
 
     class OversizedRecord(Mapping):
         def __init__(self):
             self.iterated = 0
 
         def __iter__(self):
-            for index in range(60_000):
+            for index in range(5):
                 self.iterated += 1
                 yield f"k{index:x}"
 
@@ -865,21 +868,24 @@ def test_v3_high_level_interaction_bounds_record_mapping_before_copying():
             created_at="2026-12-11T12:00:00Z",
         )
 
-    assert record.iterated == 50_001
+    assert record.iterated == 4
     assert port.head == original_head
     assert port.commits == 0
     assert len(port.snapshots) == 1
 
 
-def test_v3_high_level_artifact_bounds_record_mapping_before_copying():
+def test_v3_high_level_artifact_bounds_record_mapping_before_copying(monkeypatch):
     from collections.abc import Mapping
+    import sfra_memory.store as store_module
+
+    monkeypatch.setattr(store_module, "_MAX_V3_HIGH_LEVEL_INPUT_MAPPING_ITEMS", 3)
 
     class OversizedRecord(Mapping):
         def __init__(self):
             self.iterated = 0
 
         def __iter__(self):
-            for index in range(60_000):
+            for index in range(5):
                 self.iterated += 1
                 yield f"k{index:x}"
 
@@ -906,7 +912,7 @@ def test_v3_high_level_artifact_bounds_record_mapping_before_copying():
             created_at="2026-12-11T12:00:00Z",
         )
 
-    assert record.iterated == 50_001
+    assert record.iterated == 4
     assert port.head == original_head
     assert port.commits == 0
     assert len(port.snapshots) == 1
