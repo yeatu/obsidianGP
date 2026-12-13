@@ -189,3 +189,14 @@ def test_source_address_indexer_fails_closed_when_directory_enumeration_is_denie
         )
 
     assert not (tmp_path / "sidecar").exists()
+
+def test_legacy_markdown_reader_remains_unbounded_without_explicit_limit(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    note = _write_note(tmp_path, "legacy.md", "one\\r\\ntwo\\r")
+    monkeypatch.setattr(indexer, "MAX_MARKDOWN_DOCUMENT_BYTES", 3)
+
+    assert indexer.read_markdown_file(note) == "one\\r\\ntwo\\r"
+    with pytest.raises(ValueError, match="configured byte limit"):
+        indexer.read_markdown_file(note, max_bytes=3)
