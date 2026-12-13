@@ -1810,6 +1810,46 @@ def test_source_root_symlink_has_a_safe_code(tmp_path: Path):
     assert captured.value.diagnostic_code == "EPHEMERAL_SOURCE_ROOT_ERROR"
 
 
+def test_source_root_parent_traversal_is_rejected_before_resolution(
+    tmp_path: Path,
+) -> None:
+    checkout, source, source_sha = _source_checkout(tmp_path)
+    traversal_source = checkout / "nested" / ".." / "ГП"
+    workspace = tmp_path / "runner-source-parent-traversal"
+
+    with pytest.raises(EphemeralSnapshotError) as captured:
+        build_ephemeral_pinned_snapshot(
+            vault_git_root=checkout,
+            vault_root=traversal_source,
+            workspace_root=workspace,
+            source_commit_sha=source_sha,
+            workflow_run_id="synthetic-source-parent-traversal",
+        )
+
+    assert captured.value.diagnostic_code == "EPHEMERAL_SOURCE_ROOT_ERROR"
+    assert not workspace.exists()
+
+
+def test_source_checkout_parent_traversal_is_rejected_before_resolution(
+    tmp_path: Path,
+) -> None:
+    checkout, source, source_sha = _source_checkout(tmp_path)
+    traversal_checkout = tmp_path / "nested" / ".." / "repo"
+    workspace = tmp_path / "runner-checkout-parent-traversal"
+
+    with pytest.raises(EphemeralSnapshotError) as captured:
+        build_ephemeral_pinned_snapshot(
+            vault_git_root=traversal_checkout,
+            vault_root=source,
+            workspace_root=workspace,
+            source_commit_sha=source_sha,
+            workflow_run_id="synthetic-checkout-parent-traversal",
+        )
+
+    assert captured.value.diagnostic_code == "EPHEMERAL_SOURCE_CHECKOUT_PATH_ERROR"
+    assert not workspace.exists()
+
+
 def test_source_root_symlink_parent_is_rejected_before_resolution(tmp_path: Path):
     checkout, source, source_sha = _source_checkout(tmp_path)
     linked_parent = tmp_path / "linked-checkout"
