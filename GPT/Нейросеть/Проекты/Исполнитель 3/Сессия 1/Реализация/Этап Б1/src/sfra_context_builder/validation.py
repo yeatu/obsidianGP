@@ -266,29 +266,83 @@ def has_literal_task_marker(raw_text: str, markers: Sequence[str]) -> bool:
             pending_tag, pending_text = html_pending_nested_raw_tag
             combined = pending_text + "\n" + line
             events, incomplete = _html_tag_tokens(combined)
-            closing_event = next(
-                (
-                    event for event in events
-                    if event[0] == pending_tag and event[1]
-                ),
-                None,
-            )
-            if closing_event is None:
-                if incomplete is not None:
-                    html_pending_nested_raw_tag = (pending_tag, combined)
-                else:
-                    html_pending_nested_raw_tag = None
-                continue
+            pending_is_closing = pending_text.startswith("</")
 
-            # Raw-text content ends at the matching end tag. Only after that
-            # boundary do HTML comments regain their normal hiding semantics.
-            suffix, html_comment = _strip_html_comments(
-                combined[closing_event[4]:],
-                html_comment,
-            )
-            visible_combined = combined[:closing_event[4]] + suffix
-            events, incomplete = _html_tag_tokens(visible_combined)
-            html_pending_nested_raw_tag = None
+            if pending_is_closing:
+                closing_event = next(
+                    (
+                        event for event in events
+                        if event[0] == pending_tag and event[1]
+                    ),
+                    None,
+                )
+                if closing_event is None:
+                    if incomplete is not None:
+                        html_pending_nested_raw_tag = (
+                            pending_tag,
+                            combined,
+                        )
+                    else:
+                        html_pending_nested_raw_tag = None
+                    continue
+
+                # Raw-text content ends at the matching end tag. Only after
+                # that boundary do HTML comments regain their normal meaning.
+                suffix, html_comment = _strip_html_comments(
+                    combined[closing_event[4]:],
+                    html_comment,
+                )
+                visible_combined = combined[:closing_event[4]] + suffix
+                events, incomplete = _html_tag_tokens(visible_combined)
+                html_pending_nested_raw_tag = None
+            else:
+                opening_event = next(
+                    (
+                        event for event in events
+                        if event[0] == pending_tag and not event[1]
+                    ),
+                    None,
+                )
+                if opening_event is None:
+                    if incomplete is not None:
+                        html_pending_nested_raw_tag = (
+                            pending_tag,
+                            combined,
+                        )
+                    else:
+                        html_pending_nested_raw_tag = None
+                    continue
+
+                # A split raw-text opener has completed. Its content must be
+                # treated as opaque immediately, including text later on this
+                # same physical line.
+                html_pending_nested_raw_tag = None
+                html_nested_raw_text_tag = pending_tag
+                raw_suffix = combined[opening_event[4]:]
+                raw_close = _find_raw_text_close_tag(
+                    raw_suffix,
+                    pending_tag,
+                )
+                if raw_close is None:
+                    continue
+                raw_close_start, raw_close_end = raw_close
+                if raw_close_end is None:
+                    html_pending_nested_raw_tag = (
+                        pending_tag,
+                        raw_suffix[raw_close_start:],
+                    )
+                    continue
+                suffix, html_comment = _strip_html_comments(
+                    raw_suffix[raw_close_end:],
+                    html_comment,
+                )
+                visible_combined = (
+                    combined[:opening_event[4]]
+                    + raw_suffix[raw_close_start:raw_close_end]
+                    + suffix
+                )
+                events, incomplete = _html_tag_tokens(visible_combined)
+
             for tag_name, is_closing, is_self_closing, _start, _end in events:
                 if html_nested_raw_text_tag is not None:
                     if tag_name == html_nested_raw_text_tag and is_closing:
