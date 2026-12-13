@@ -7968,3 +7968,36 @@ def test_v3_writer_preserves_non_registry_knowledge_target_type() -> None:
         "target_type": "document",
         "target_id": record["record_id"],
     }
+
+
+def test_v3_writer_rejects_unhashable_knowledge_record_kind_without_type_error() -> None:
+    port = _candidate_port()
+    _install_candidate_knowledge_schema(port)
+    store = MemoryStore(port)
+
+    record = _candidate_entity_record(
+        "sfra",
+        "person",
+        "fixture/v3-unhashable-record-kind",
+        "Synthetic malformed Registry discriminator",
+    )
+    record["record_kind"] = []
+    record["record_id"] = logical_record_id(record, "record_id")
+    before_head = port.head
+    before_commits = port.commits
+
+    # Malformed JSON data must be rejected by the schema boundary, not by a
+    # raw Python set-membership TypeError in the early target discriminator.
+    with pytest.raises(MemorySchemaError):
+        store.append_record_v3(
+            record,
+            record_kind="knowledge_record",
+            event_id="v3-unhashable-knowledge-record-kind",
+            actor_type="system",
+            actor_id="synthetic-registry-test",
+            created_at=record["created_at"],
+            target_type="entity",
+        )
+
+    assert port.head == before_head
+    assert port.commits == before_commits

@@ -105,6 +105,13 @@ _KIND_METADATA = {
         None,
     ),
 }
+
+
+def _is_entity_or_relation_record_kind(value: Any) -> bool:
+    """Recognize only plain typed Registry discriminators from untrusted JSON."""
+    return type(value) is str and value in ("entity", "relation")
+
+
 _CATALOGUE_PATH = f"{MEMORY_ROOT}catalogue/current.json"
 _LEGACY_HEAD_PATH = f"{MEMORY_ROOT}ledger/HEAD.json"
 
@@ -808,7 +815,7 @@ def append_record_v3(
         raise ValueError(f"{record_kind} events require target_type={expected_target!r}")
     if (
         record_kind == "knowledge_record"
-        and record.get("record_kind") in {"entity", "relation"}
+        and _is_entity_or_relation_record_kind(record.get("record_kind"))
         and target_type != record.get("record_kind")
     ):
         raise ValueError("entity/relation knowledge events require a matching target_type")
@@ -853,7 +860,7 @@ def append_record_v3(
     supplied = serialized_record
     if (
         record_kind == "knowledge_record"
-        and supplied.get("record_kind") in {"entity", "relation"}
+        and _is_entity_or_relation_record_kind(supplied.get("record_kind"))
         and target_type != supplied.get("record_kind")
     ):
         # Revalidate the typed Entity/Relation discriminator from the immutable
@@ -1067,7 +1074,7 @@ def append_record_v3(
                 raise MemoryStoreError(f"idempotent v3 catalogue index verification failed: {exc}") from exc
             if (
                 record_kind == "knowledge_record"
-                and supplied.get("record_kind") in {"entity", "relation"}
+                and _is_entity_or_relation_record_kind(supplied.get("record_kind"))
             ):
                 # An exact event/object replay is not sufficient when the
                 # current descendant's Entity Registry is damaged. Reconcile
@@ -1110,7 +1117,7 @@ def append_record_v3(
                 assignment_target = supplied.get("target")
                 if (
                     isinstance(assignment_target, Mapping)
-                    and assignment_target.get("target_type") in {"entity", "relation"}
+                    and _is_entity_or_relation_record_kind(assignment_target.get("target_type"))
                 ):
                     (
                         knowledge_index_pair,
@@ -1157,7 +1164,7 @@ def append_record_v3(
 
         if (
             record_kind == "knowledge_record"
-            and supplied.get("record_kind") in {"entity", "relation"}
+            and _is_entity_or_relation_record_kind(supplied.get("record_kind"))
         ):
             store._validate_candidate_entity_registry_append(
                 head,
@@ -1177,7 +1184,7 @@ def append_record_v3(
             assignment_target = supplied.get("target")
             if (
                 isinstance(assignment_target, Mapping)
-                and assignment_target.get("target_type") in {"entity", "relation"}
+                and _is_entity_or_relation_record_kind(assignment_target.get("target_type"))
             ):
                 (
                     knowledge_index_pair,
