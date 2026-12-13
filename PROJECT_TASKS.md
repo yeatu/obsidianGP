@@ -25,22 +25,22 @@
 
 | PR | Current exact HEAD | Base | Latest exact-head checks observed | State |
 |---|---|---|---|---|
-| [#1018](https://github.com/yeatu/obsidianGP/pull/1018) V3 Store / Interaction / Knowledge append | `4626d93cf01f20ee3da121db9b41761494242b05` | `main` | Foundation #49167162477 queued; Producer #49167162404 queued | Open, review required |
+| [#1018](https://github.com/yeatu/obsidianGP/pull/1018) V3 Store / Interaction / Knowledge append | `967f748dba9238ac82691c443860a3f2ab0a7556` | `main` at `abec624bfb77aead2a07e2170e3cdd4b12d6a7de` | Foundation #49167617633 queued; Producer #49167617606 SUCCESS | Open, review required |
 | [#1064](https://github.com/yeatu/obsidianGP/pull/1064) taxonomy / lineage integration | `dc35fe1a5180395d86c56d7e49d8d3157d2ec09e` | #1057 `b7b94f97f11d8aef20138834ff1d930cde79b8cd` | Foundation #49155894760 SUCCESS; Producer #49155894762 SUCCESS | Open, Draft |
-| [#1068](https://github.com/yeatu/obsidianGP/pull/1068) reviewed superseded / reopen transitions | `d90db2053b873e35c0bc3728bd8fcda10bfe76ec` | #1064 `dc35fe1a5180395d86c56d7e49d8d3157d2ec09e` | Foundation #49167698798 queued; Producer #49167698838 queued | Open, Draft |
-| [#1108](https://github.com/yeatu/obsidianGP/pull/1108) bounded transcript / capture hardening | `4501ac11b2dfcb75f50bbfa88e5566063202dce0` | #1064 `dc35fe1a5180395d86c56d7e49d8d3157d2ec09e` | Producer #49165139948 SUCCESS; Foundation #49165139910 in progress | Open, Draft |
+| [#1068](https://github.com/yeatu/obsidianGP/pull/1068) reviewed superseded / reopen transitions | `ebf9e2795683987655d7e6e04be83eb06ff37df2` | #1064 `dc35fe1a5180395d86c56d7e49d8d3157d2ec09e` | Foundation #49167961170 queued; Producer #49167961190 queued | Open, Draft |
+| [#1108](https://github.com/yeatu/obsidianGP/pull/1108) bounded transcript / capture hardening | `4501ac11b2dfcb75f50bbfa88e5566063202dce0` | #1064 `dc35fe1a5180395d86c56d7e49d8d3157d2ec09e` | Producer #49165139948 SUCCESS; Foundation #49165139910 CANCELLED | Open, Draft |
 | [#1116](https://github.com/yeatu/obsidianGP/pull/1116) normalize inbox root-resolution failures | `8b0bfdf680d9f60c040da70fc45cbd2f3b997862` | #1108 `4501ac11b2dfcb75f50bbfa88e5566063202dce0` | Foundation #49167747275 queued; Producer #49167747234 queued | Open, Draft |
 
 #1116 adds a small fail-closed correction to #1108: missing inbox roots, dangling root symlinks and path-resolution symlink loops are normalized to `MemoryWriteRequestError`, with synthetic regression tests. Do not count queued checks as passing.
 
-PR #1108's bounded encoder includes iterative traversal, a 4,096-container depth ceiling, preflight for object size/key allocation and oversized integers, and a descriptor-based bounded file reader that fails closed without POSIX `dir_fd`, `O_NOFOLLOW` and `O_DIRECTORY` support. Its exact-head Foundation check remains in progress; keep the PR Draft until that check and independent Store/Reader/EventLedger review are complete.
+PR #1108's bounded encoder includes iterative traversal, a 4,096-container depth ceiling, preflight for object size/key allocation and oversized integers, and a descriptor-based bounded file reader that fails closed without POSIX `dir_fd`, `O_NOFOLLOW` and `O_DIRECTORY` support. Its latest exact-head Foundation run was cancelled; no Foundation pass is claimed for this SHA. Keep the PR Draft until Foundation is green and independent Store/Reader/EventLedger review is complete.
 
 PR #1068 preserves the legacy catalogue-backed V2 Reader path only for non-transition assignments in snapshots without EventLedger/lineage anchors; supersession/reopen transitions still require authenticated lineage. Its latest head changed after earlier CI runs, so only the exact-head queued checks above are relevant.
 
 ### Read-only pilot workflow
 
 - [#1115](https://github.com/yeatu/obsidianGP/pull/1115) removes per-run administrator SHA variables in favor of the standing owner authorization. It retains same-repository / `main` dispatch restrictions, explicit `confirm_read_only=true`, full source SHA validation, exact code SHA pinning, sparse checkout of `ГП/`, `contents: read`, and temporary-only derived artifacts.
-- PR #1115's PR-event harness run #49165214203 succeeded; the real-materials job was correctly **SKIPPED** on the pull-request event. This is not evidence of a manual pilot execution. The PR remains open; the code change has not been integrated into `main`.
+- Current HEAD `509f3192210de7ec6f815227363672898577defb`; exact-head run #49167523332 is queued. The older PR-event harness success on its previous SHA is not transferable. No manual pilot execution is claimed; the PR remains open and the code change is not integrated into `main`.
 
 ### Safety and integration gates
 
