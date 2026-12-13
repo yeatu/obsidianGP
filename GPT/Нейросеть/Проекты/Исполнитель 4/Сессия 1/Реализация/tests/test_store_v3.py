@@ -21,6 +21,7 @@ from sfra_memory.event_ledger_payload_index import EventLedgerPayloadChunkIndex
 from sfra_memory.facet_assignment_lineage import (
     FACET_ASSIGNMENT_LINEAGE_HEAD_PATH,
     FacetAssignmentLineageIndex,
+    cardinality_group_key_for_assignment,
 )
 from sfra_memory.payload_chunk_manifest import (
     PayloadChunkManifestPart,
