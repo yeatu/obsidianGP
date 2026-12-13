@@ -11,7 +11,7 @@ import re
 import stat
 import subprocess
 from pathlib import Path
-from typing import Any
+from typing import Any, Sequence
 
 _REPOSITORY = "yeatu/obsidianGP"
 _SOURCE_REF = "main"
@@ -19,6 +19,7 @@ _SOURCE_DIRECTORY = "ГП"
 _SOURCE_IDENTITY = "github:yeatu/obsidianGP@main:ГП"
 _NODE_ID_STRATEGY = "source-address-v1"
 _GIT_SHA_RE = re.compile(r"^[0-9a-f]{40}$")
+_MAX_SOURCE_TREE_ENTRIES = 500_000
 _ALLOWED_REMOTES = frozenset(
     {
         "https://github.com/yeatu/obsidianGP",
@@ -95,34 +96,57 @@ def _git(root: Path, *arguments: str) -> str:
     return result.stdout.strip()
 
 
-def _validate_source_tree(vault_root: Path) -> None:
-    """Reject symlinks and special files before E1 traverses the source scope."""
+def _validate_source_tree(vault_root: Path) -> tuple[Path, ...]:
+    """Reject unsafe entries and return the exact canonical Markdown inventory."""
     if vault_root.is_symlink() or not vault_root.is_dir():
         raise EphemeralSnapshotError(
             "The pinned ГП source root is unavailable",
             diagnostic_code="EPHEMERAL_SOURCE_ROOT_ERROR",
         )
+    markdown_files: list[Path] = []
     try:
+        entry_count = 0
         for path in vault_root.rglob("*"):
+            entry_count += 1
+            if entry_count > _MAX_SOURCE_TREE_ENTRIES:
+                raise EphemeralSnapshotError(
+                    "The pinned source tree exceeds the configured entry limit",
+                    diagnostic_code="EPHEMERAL_SOURCE_TREE_IO_ERROR",
+                )
             info = path.lstat()
             if stat.S_ISLNK(info.st_mode):
                 raise EphemeralSnapshotError(
                     "The pinned source tree contains a symlink",
                     diagnostic_code="EPHEMERAL_SOURCE_SYMLINK_ERROR",
                 )
-            if not (stat.S_ISDIR(info.st_mode) or stat.S_ISREG(info.st_mode)):
+            if stat.S_ISDIR(info.st_mode):
+                continue
+            if not stat.S_ISREG(info.st_mode):
                 raise EphemeralSnapshotError(
                     "The pinned source tree contains a special file",
                     diagnostic_code="EPHEMERAL_SOURCE_SPECIAL_FILE_ERROR",
                 )
+            if path.suffix.lower() == ".md":
+                markdown_files.append(path)
+    except EphemeralSnapshotError:
+        raise
     except OSError as exc:
         raise EphemeralSnapshotError(
             "The pinned source tree could not be inspected",
             diagnostic_code="EPHEMERAL_SOURCE_TREE_IO_ERROR",
         ) from exc
+    markdown_files.sort(key=lambda path: (
+        path.relative_to(vault_root).as_posix().casefold(),
+        path.relative_to(vault_root).as_posix(),
+    ))
+    return tuple(markdown_files)
 
 
-def _validate_checkout(vault_git_root: Path, vault_root: Path, expected_sha: str) -> None:
+def _validate_checkout(
+    vault_git_root: Path,
+    vault_root: Path,
+    expected_sha: str,
+) -> tuple[Path, ...]:
     if vault_git_root.is_symlink() or not vault_git_root.is_dir():
         raise EphemeralSnapshotError(
             "The source Git checkout is unavailable",
@@ -194,7 +218,7 @@ def _validate_checkout(vault_git_root: Path, vault_root: Path, expected_sha: str
             "The pinned source checkout is dirty",
             diagnostic_code="EPHEMERAL_SOURCE_DIRTY_ERROR",
         )
-    _validate_source_tree(source)
+    return _validate_source_tree(source)
 
 
 def _prepare_workspace(workspace_root: Path, vault_git_root: Path) -> Path:
@@ -220,6 +244,7 @@ def build_ephemeral_pinned_snapshot(
     workspace_root: str | Path,
     source_commit_sha: str,
     workflow_run_id: str | int,
+    markdown_files: Sequence[str | Path] | None = None,
 ) -> EphemeralSnapshotBuild:
     """Build a temporary E1 index and bind it through the existing E3 V1 verifier.
 
@@ -239,7 +264,27 @@ def build_ephemeral_pinned_snapshot(
     source = Path(vault_root).expanduser()
     workspace_input = Path(workspace_root).expanduser()
     try:
-        _validate_checkout(checkout, source, source_commit_sha)
+        validated_inventory = _validate_checkout(checkout, source, source_commit_sha)
+        if markdown_files is None:
+            e1_inventory = validated_inventory
+        else:
+            supplied_inventory = tuple(
+                Path(item) if Path(item).is_absolute() else source / Path(item)
+                for item in markdown_files
+            )
+            supplied_inventory = tuple(sorted(
+                supplied_inventory,
+                key=lambda path: (
+                    path.relative_to(source).as_posix().casefold(),
+                    path.relative_to(source).as_posix(),
+                ),
+            ))
+            if supplied_inventory != validated_inventory:
+                raise EphemeralSnapshotError(
+                    "The supplied preflight Markdown inventory differs from the pinned source tree",
+                    diagnostic_code="EPHEMERAL_SOURCE_TREE_IO_ERROR",
+                )
+            e1_inventory = supplied_inventory
     except Exception as exc:
         message = (
             str(exc)
@@ -287,6 +332,7 @@ def build_ephemeral_pinned_snapshot(
             index_root,
             node_id_strategy=_NODE_ID_STRATEGY,
             source_identity=_SOURCE_IDENTITY,
+            markdown_files=e1_inventory,
         )
     except Exception as exc:
         raise EphemeralSnapshotError(
