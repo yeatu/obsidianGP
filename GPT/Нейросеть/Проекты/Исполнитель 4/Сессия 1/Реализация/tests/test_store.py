@@ -210,13 +210,23 @@ class FakeGitDataPort:
             if path.startswith(prefix):
                 yield path
 
-    def commit_files(self, updates, *, expected_head, message, branch=BRANCH):
+    def commit_files(
+        self,
+        updates,
+        *,
+        expected_head,
+        message,
+        branch=BRANCH,
+        remove_paths=(),
+    ):
         assert branch == BRANCH
         if expected_head != self.head:
             raise BranchConflict("stale")
         next_sha = f"{self.commits + 1:040x}"
         current = dict(self.snapshots[self.head])
         current.update(updates)
+        for path in remove_paths:
+            current.pop(path, None)
         self.snapshots[next_sha] = current
         self.head = next_sha
         self.commits += 1
