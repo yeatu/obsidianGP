@@ -10880,3 +10880,64 @@ def test_taxonomy_replay_rejects_missing_reviewed_successor_lineage(monkeypatch)
             reviewed.commit_sha,
             writer,
         )
+
+
+
+def test_v3_taxonomy_preflight_rejects_unsupported_superseded_assignment(monkeypatch) -> None:
+    from sfra_memory import event_ledger_v3_store as v3_module
+    from sfra_memory.event_ledger import event_payload_object_path
+    from sfra_memory.event_ledger_v3_store import (
+        _validate_non_taxonomy_event_payload_reference,
+    )
+
+    port = _candidate_port()
+    taxonomy_sha = _seed_v3_assignment_environment(port)
+    store = MemoryStore(port)
+    taxonomy_bytes = port.read_file(
+        port.head,
+        "memory/v1/taxonomy/core-v1.json",
+    )
+    assert taxonomy_bytes is not None
+    taxonomy = json.loads(taxonomy_bytes)
+
+    assignment = _v3_assignment_with_taxonomy(
+        taxonomy_sha,
+        state="superseded",
+        origin="reviewer",
+        created_at="2026-12-13T02:30:00Z",
+        supersedes="sha256:" + "9" * 64,
+    )
+    payload_bytes = canonical_json_bytes(assignment)
+    payload_sha = content_digest(payload_bytes)
+    event = {
+        "event_type": "facet_assignment_reviewed",
+        "payload_sha256": payload_sha,
+        "target": {
+            "target_type": "facet_assignment",
+            "target_id": assignment["assignment_id"],
+        },
+        "metadata": {"record_kind": "facet_assignment"},
+    }
+
+    original_read_exact = v3_module._read_exact
+
+    def read_exact_with_superseded_payload(candidate_store, commit_sha, path):
+        if path == event_payload_object_path(payload_sha):
+            return payload_bytes
+        return original_read_exact(candidate_store, commit_sha, path)
+
+    monkeypatch.setattr(v3_module, "_read_exact", read_exact_with_superseded_payload)
+
+    with pytest.raises(
+        MemoryStoreError,
+        match="superseded facet-assignment transitions are not supported by the V3 lineage contract",
+    ):
+        _validate_non_taxonomy_event_payload_reference(
+            store,
+            port.head,
+            event,
+            timeline_taxonomy=taxonomy,
+            timeline_taxonomy_digest=taxonomy_sha,
+            payload_index=None,
+            max_manifest_part_references=100_000,
+        )
