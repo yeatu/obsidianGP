@@ -11,7 +11,7 @@ import os
 import re
 import subprocess
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any, Iterable
 
 _REPOSITORY = "yeatu/obsidianGP"
 _SOURCE_REF = "main"
