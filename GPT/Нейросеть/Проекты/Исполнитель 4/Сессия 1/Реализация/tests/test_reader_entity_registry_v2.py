@@ -594,6 +594,7 @@ def test_v2_entity_registry_accepts_exact_hash_of_prior_typed_revision(
     assert snapshot["registry"][projection_key][stable_id]["record_id"] == latest["record_id"]
 
 
+@pytest.mark.parametrize("target_type", ["entity", "relation"])
 def test_v2_entity_registry_rejects_mismatched_typed_revision_content_hash(
     target_type: str,
 ) -> None:
