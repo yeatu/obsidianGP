@@ -13844,3 +13844,205 @@ def test_v3_cardinality_one_cross_version_transition_rejects_changed_facet_defin
     assert port.commits == before_commits
     assert len(port.snapshots) == before_snapshots
 
+def test_v3_cardinality_one_assignment_continues_across_review_to_active_snapshot() -> None:
+    from sfra_memory.event_ledger import audit_event_ledger_stream
+    from sfra_memory.facet_assignment_lineage import (
+        FACET_ASSIGNMENT_LINEAGE_HEAD_PATH,
+        FacetAssignmentLineageIndex,
+        cardinality_group_key_for_assignment,
+    )
+    from sfra_memory.facet_engine import filter_candidates_by_facets
+    from sfra_memory.reader import MemoryReader
+    from sfra_memory.taxonomy_lineage import (
+        TaxonomyLineageError,
+        read_taxonomy_snapshot_for_assignment_reference,
+    )
+
+    port = _candidate_port()
+    v1_digest = _seed_v3_assignment_environment(port)
+    store = MemoryStore(port)
+
+    v1_assignment = _v3_assignment_with_taxonomy(
+        v1_digest,
+        state="proposed",
+        origin="model",
+        value="artifact.kind.one",
+        created_at="2026-12-13T06:10:00Z",
+    )
+    v1_result = store.append_record_v3(
+        **_v3_assignment_args(v1_assignment, "taxonomy-review-active-v1-assignment")
+    )
+
+    initial_bytes = port.read_file(
+        v1_result.commit_sha,
+        "memory/v1/taxonomy/core-v1.json",
+    )
+    assert initial_bytes is not None
+    v1_taxonomy = json.loads(initial_bytes)
+    proposal_time = "2026-12-13T06:11:00Z"
+    v2_review = dict(v1_taxonomy)
+    v2_review.update({
+        "version": 2,
+        "status": "review",
+        "created_at": proposal_time,
+        "parent_taxonomy": {
+            "taxonomy_id": "sfra.core",
+            "version": 1,
+            "sha256": v1_digest,
+        },
+        "description": "Review snapshot for same-version activation lineage.",
+        "review": None,
+    })
+    proposal = store.propose_taxonomy_v3(
+        v2_review,
+        event_id="taxonomy-review-active-v2-proposal",
+        actor_type="user",
+        actor_id="synthetic-reviewer",
+        created_at=proposal_time,
+    )
+    assert proposal.object_sha256 is not None
+
+    review_assignment = _v3_assignment_with_taxonomy(
+        proposal.object_sha256,
+        state="proposed",
+        origin="model",
+        value="artifact.kind.one",
+        created_at="2026-12-13T06:12:00Z",
+        supersedes=v1_assignment["assignment_id"],
+    )
+    review_assignment_result = store.append_record_v3(
+        **_v3_assignment_args(
+            review_assignment,
+            "taxonomy-review-active-v2-review-assignment",
+            actor_type="assistant",
+            actor_id="synthetic-model",
+        )
+    )
+    assert review_assignment_result.sequence == proposal.sequence + 1
+
+    activation_time = "2026-12-13T06:13:00Z"
+    activation = store.activate_taxonomy_v3(
+        taxonomy_id="sfra.core",
+        version=2,
+        reviewer="synthetic-reviewer",
+        reviewed_at=activation_time,
+        event_id="taxonomy-review-active-v2-activation",
+        actor_type="user",
+        actor_id="synthetic-reviewer",
+        created_at=activation_time,
+    )
+    assert activation.object_sha256 is not None
+    assert activation.sequence == review_assignment_result.sequence + 1
+
+    active_assignment = _v3_assignment_with_taxonomy(
+        activation.object_sha256,
+        state="proposed",
+        origin="model",
+        value="artifact.kind.one",
+        created_at="2026-12-13T06:14:00Z",
+        supersedes=review_assignment["assignment_id"],
+    )
+    active_assignment_result = store.append_record_v3(
+        **_v3_assignment_args(
+            active_assignment,
+            "taxonomy-review-active-v2-active-assignment",
+            actor_type="assistant",
+            actor_id="synthetic-model",
+        )
+    )
+    assert active_assignment_result.sequence == activation.sequence + 1
+    assert active_assignment_result.commit_sha == port.head
+
+    sidecar = json.loads(
+        port.read_file(
+            active_assignment_result.commit_sha,
+            FACET_ASSIGNMENT_LINEAGE_HEAD_PATH,
+        )
+    )
+    lineage_root = port.read_file(
+        active_assignment_result.commit_sha,
+        sidecar["lineage_root_path"],
+    )
+    lineage = FacetAssignmentLineageIndex.from_root_descriptor(
+        port,
+        active_assignment_result.commit_sha,
+        lineage_root,
+    )
+    assert lineage.assignment_event_count == 3
+    assert lineage.assignment_id_count == 3
+    assert lineage.successor_edge_count == 2
+    assert lineage.reviewed_successor_count == 0
+    assert lineage.cardinality_group_count == 1
+
+    group_key = cardinality_group_key_for_assignment(
+        v1_assignment,
+        cardinality_one=True,
+    )
+    assert group_key is not None
+    current = lineage.get_cardinality_representative(group_key)
+    assert current is not None
+    assert current.sequence == active_assignment_result.sequence
+    assert current.assignment_sha256 == active_assignment_result.object_sha256
+
+    audit = audit_event_ledger_stream(
+        port,
+        active_assignment_result.commit_sha,
+        page_size=1,
+        scan_orphan_event_records=True,
+        scan_orphan_taxonomy_snapshots=True,
+        scan_orphan_facet_assignment_references=True,
+        scan_catalogue_objects=True,
+    )
+    assert audit.complete is True
+    assert audit.event_count == audit.verified_event_count == active_assignment_result.sequence
+    assert audit.facet_assignment_events_verified == 3
+    assert audit.taxonomy_snapshots_verified == 3
+    assert audit.orphan_facet_assignment_reference_count == 0
+
+    reader = MemoryReader(port)
+    reader_head, catalogue = reader._snapshot(
+        active_assignment_result.commit_sha,
+        allow_v2=True,
+    )
+    current_taxonomy = reader._load_current_taxonomy(reader_head, catalogue)
+    assignment_items = reader._candidate_v2_facet_assignments(
+        reader_head,
+        catalogue,
+        current_taxonomy,
+    )
+    assert {digest for digest, _record in assignment_items} == {
+        v1_result.object_sha256,
+        review_assignment_result.object_sha256,
+        active_assignment_result.object_sha256,
+    }
+    validated_successors = reader._validated_assignment_successor_ids[reader_head]
+    assert validated_successors == frozenset({
+        review_assignment["assignment_id"],
+        active_assignment["assignment_id"],
+    })
+    candidate = {
+        "facet_assignments": [
+            assignment for _digest, assignment in assignment_items
+        ],
+    }
+    assert filter_candidates_by_facets(
+        [candidate],
+        [{"facet_id": "artifact.kind", "value": "artifact.kind.one"}],
+        states=("proposed",),
+        taxonomy=current_taxonomy,
+        validated_successor_assignment_ids=validated_successors,
+    ) == [candidate]
+
+    # Legacy accepted assignments without taxonomy_sha256 remain readable only
+    # when the exact fallback has the same taxonomy ID and version. Once the
+    # current taxonomy advances, no digest or sequence-based guess is allowed.
+    legacy_assignment = dict(v1_assignment)
+    legacy_assignment["taxonomy"] = dict(v1_assignment["taxonomy"])
+    legacy_assignment["taxonomy"].pop("taxonomy_sha256")
+    with pytest.raises(TaxonomyLineageError, match="cross-version assignment lineage requires an exact taxonomy snapshot digest"):
+        read_taxonomy_snapshot_for_assignment_reference(
+            port.read_file,
+            active_assignment_result.commit_sha,
+            legacy_assignment,
+            fallback=current_taxonomy,
+        )
