@@ -57,18 +57,18 @@ def _source_inventory(
         pending = [vault]
         while pending:
             directory = pending.pop()
+            children = []
             try:
                 with os.scandir(directory) as scan:
-                    children = sorted(
-                        scan,
-                        key=lambda entry: (entry.name.casefold(), entry.name),
-                    )
+                    for entry in scan:
+                        entries += 1
+                        if entries > MAX_SOURCE_TREE_ENTRIES:
+                            raise ValueError("source tree exceeds the configured entry limit")
+                        children.append(entry)
             except OSError as exc:
                 raise ValueError("source tree could not be inspected safely") from exc
+            children.sort(key=lambda entry: (entry.name.casefold(), entry.name))
             for entry in children:
-                entries += 1
-                if entries > MAX_SOURCE_TREE_ENTRIES:
-                    raise ValueError("source tree exceeds the configured entry limit")
                 path = Path(entry.path)
                 try:
                     if entry.is_symlink():
