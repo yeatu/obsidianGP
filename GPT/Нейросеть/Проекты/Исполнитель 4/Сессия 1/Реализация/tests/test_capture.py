@@ -88,6 +88,37 @@ def test_write_to_inbox_rejects_dangling_symlink_root(tmp_path: Path) -> None:
     assert not real_root.exists()
 
 
+def test_write_to_inbox_rejects_oversized_existing_payload_before_read(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    import sfra_memory.capture as capture_module
+
+    payload = b"synthetic"
+    request = build_computation_artifact_request(
+        request_id="oversized-existing-payload",
+        artifact_kind="other",
+        source_binding=_binding(),
+        producer={"component": "fixture", "version": "1"},
+        payload_bytes=payload,
+        media_type="application/octet-stream",
+    )
+    digest = hashlib.sha256(payload).hexdigest()
+    inbox = tmp_path / "inbox"
+    payloads = inbox / "payloads"
+    payloads.mkdir(parents=True)
+    existing = payloads / f"{digest}.bin"
+    existing.write_bytes(b"x" * (len(payload) + 1))
+
+    def unexpected_read(_descriptor: int, _size: int) -> bytes:
+        raise AssertionError("size mismatch must be rejected before os.read")
+
+    monkeypatch.setattr(capture_module.os, "read", unexpected_read)
+
+    with pytest.raises(CaptureError, match="does not match"):
+        write_computation_artifact_to_inbox(inbox, request, payload)
+
+
 def test_write_to_inbox_is_append_only_and_reuses_exact_payload(tmp_path):
     payload = b"same payload"
     root = tmp_path / "inbox" / "v1"
