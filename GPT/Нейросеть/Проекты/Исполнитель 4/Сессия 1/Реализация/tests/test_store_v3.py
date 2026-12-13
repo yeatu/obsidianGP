@@ -7060,3 +7060,417 @@ def test_v3_taxonomy_review_replay_at_auditor_ceiling_does_not_reserve_next_snap
             current_taxonomy=current_taxonomy,
             reserve_next_snapshot=True,
         )
+
+
+
+
+def test_v3_taxonomy_proposal_preflights_the_auditor_snapshot_ceiling_including_initial() -> None:
+    from sfra_memory.event_ledger_v3_store import _preflight_taxonomy_snapshot_capacity
+
+    port = _candidate_port()
+    _seed_v3_assignment_environment(port)
+    seed_head = port.head
+    store = MemoryStore(port)
+    prefix = "memory/v1/taxonomy/"
+
+    def synthetic_taxonomy_update(index: int) -> tuple[str, bytes]:
+        raw = canonical_json_bytes({
+            "format": "sfra.facet-taxonomy.v1",
+            "schema_version": 1,
+            "taxonomy_id": f"synthetic-{index}",
+            "version": 1,
+            "status": "review",
+        })
+        digest = content_digest(raw).split(":", 1)[1]
+        path = f"{prefix}synthetic-{index}-v1-review-{digest}.json"
+        return path, raw
+
+    # Commit 998 synthetic prefix entries beside core-v1. The preceding
+    # immutable SHA must still expose only the canonical initial snapshot.
+    first_batch = dict(synthetic_taxonomy_update(index) for index in range(998))
+    first_head = port.commit_files(
+        first_batch,
+        expected_head=seed_head,
+        message="synthetic taxonomy inventory seed: 999 snapshots",
+        branch=BRANCH,
+    )
+    assert first_head != seed_head
+    assert len(tuple(port.iter_paths(seed_head, prefix))) == 1
+    assert len(tuple(port.iter_paths(first_head, prefix))) == 999
+    assert _preflight_taxonomy_snapshot_capacity(store, first_head) == 999
+
+    # One more immutable file reaches the hard Auditor ceiling. The proposal
+    # must fail before EventLedger, catalogue or lineage sidecar mutation.
+    final_path, final_bytes = synthetic_taxonomy_update(998)
+    final_head = port.commit_files(
+        {final_path: final_bytes},
+        expected_head=first_head,
+        message="synthetic taxonomy inventory seed: 1,000 snapshots",
+        branch=BRANCH,
+    )
+    assert final_head != first_head
+    assert len(tuple(port.iter_paths(first_head, prefix))) == 999
+    assert len(tuple(port.iter_paths(final_head, prefix))) == 1_000
+
+    before_head = port.head
+    before_commits = port.commits
+    before_snapshots = len(port.snapshots)
+    proposal_time = "2026-12-12T16:20:00Z"
+    initial_raw = port.read_file(before_head, "memory/v1/taxonomy/core-v1.json")
+    assert initial_raw is not None
+    proposal = json.loads(initial_raw)
+    proposal.update({
+        "version": 2,
+        "status": "review",
+        "created_at": proposal_time,
+        "parent_taxonomy": {
+            "taxonomy_id": "sfra.core",
+            "version": 1,
+            "sha256": content_digest(initial_raw),
+        },
+        "description": "Synthetic proposal against a taxonomy inventory at the hard ceiling.",
+        "review": None,
+    })
+
+    with pytest.raises(
+        MemoryStoreError,
+        match="candidate taxonomy history has reached the 1,000 snapshot Auditor limit",
+    ):
+        store.propose_taxonomy_v3(
+            proposal,
+            event_id="store-v3-taxonomy-at-auditor-ceiling",
+            actor_type="user",
+            actor_id="synthetic-reviewer",
+            created_at=proposal_time,
+        )
+
+    assert port.head == before_head
+    assert port.commits == before_commits
+    assert len(port.snapshots) == before_snapshots
+
+
+
+
+def test_v3_taxonomy_proposal_rejects_full_physical_inventory_before_commit() -> None:
+    from sfra_memory.event_ledger_v3_store import _preflight_taxonomy_snapshot_capacity
+
+    port = _candidate_port()
+    _seed_v3_assignment_environment(port)
+    seed_head = port.head
+    store = MemoryStore(port)
+    prefix = "memory/v1/taxonomy/"
+
+    def synthetic_taxonomy_update(index: int) -> tuple[str, bytes]:
+        raw = canonical_json_bytes({
+            "format": "sfra.facet-taxonomy.v1",
+            "schema_version": 1,
+            "taxonomy_id": f"synthetic-{index}",
+            "version": 1,
+            "status": "review",
+        })
+        digest = content_digest(raw).split(":", 1)[1]
+        path = f"{prefix}synthetic-{index}-v1-review-{digest}.json"
+        return path, raw
+
+    # Build an immutable exact prefix with the canonical core-v1 snapshot and
+    # 998 additional physical taxonomy files: 999 total paths.
+    first_batch = dict(synthetic_taxonomy_update(index) for index in range(998))
+    first_head = port.commit_files(
+        first_batch,
+        expected_head=seed_head,
+        message="synthetic taxonomy inventory seed: 999 snapshots",
+        branch=BRANCH,
+    )
+    assert first_head != seed_head
+    assert len(tuple(port.iter_paths(seed_head, prefix))) == 1
+    assert len(tuple(port.iter_paths(first_head, prefix))) == 999
+    assert _preflight_taxonomy_snapshot_capacity(store, first_head) == 999
+
+    # One more immutable path fills the physical 1,000-item Auditor ceiling.
+    final_path, final_bytes = synthetic_taxonomy_update(998)
+    final_head = port.commit_files(
+        {final_path: final_bytes},
+        expected_head=first_head,
+        message="synthetic taxonomy inventory seed: 1,000 snapshots",
+        branch=BRANCH,
+    )
+    assert final_head != first_head
+    assert len(tuple(port.iter_paths(first_head, prefix))) == 999
+    assert len(tuple(port.iter_paths(final_head, prefix))) == 1_000
+
+    before_head = port.head
+    before_commits = port.commits
+    before_snapshots = len(port.snapshots)
+    proposal_time = "2026-12-12T20:20:00Z"
+    initial_raw = port.read_file(
+        before_head,
+        "memory/v1/taxonomy/core-v1.json",
+    )
+    assert initial_raw is not None
+    proposal = json.loads(initial_raw)
+    proposal.update({
+        "version": 2,
+        "status": "review",
+        "created_at": proposal_time,
+        "parent_taxonomy": {
+            "taxonomy_id": "sfra.core",
+            "version": 1,
+            "sha256": content_digest(initial_raw),
+        },
+        "description": "Synthetic proposal against a physically full taxonomy inventory.",
+        "review": None,
+    })
+
+    with pytest.raises(
+        MemoryStoreError,
+        match="candidate taxonomy history has reached the 1,000 snapshot Auditor limit",
+    ):
+        store.propose_taxonomy_v3(
+            proposal,
+            event_id="store-v3-taxonomy-physical-inventory-ceiling",
+            actor_type="user",
+            actor_id="synthetic-reviewer",
+            created_at=proposal_time,
+        )
+
+    assert port.head == before_head
+    assert port.commits == before_commits
+    assert len(port.snapshots) == before_snapshots
+    assert port.read_file(before_head, "memory/v1/taxonomy/core-v1.json") == initial_raw
+
+
+
+
+def test_v3_taxonomy_proposal_rejects_same_count_history_substitution_before_commit() -> None:
+    port = _candidate_port()
+    initial_taxonomy_sha = _seed_v3_assignment_environment(port)
+    store = MemoryStore(port)
+
+    proposal_time = "2026-12-12T18:40:00Z"
+    initial_taxonomy = json.loads(
+        port.read_file(port.head, "memory/v1/taxonomy/core-v1.json")
+    )
+    proposal = dict(initial_taxonomy)
+    proposal.update({
+        "version": 2,
+        "status": "review",
+        "created_at": proposal_time,
+        "parent_taxonomy": {
+            "taxonomy_id": initial_taxonomy["taxonomy_id"],
+            "version": 1,
+            "sha256": initial_taxonomy_sha,
+        },
+        "description": "Synthetic v2 proposal for public Store inventory reconciliation.",
+        "review": None,
+    })
+    proposed = store.propose_taxonomy_v3(
+        proposal,
+        event_id="store-v3-taxonomy-api-substitution-v2-proposal",
+        actor_type="user",
+        actor_id="synthetic-reviewer",
+        created_at=proposal_time,
+    )
+    review_bytes = port.read_file(proposed.commit_sha, proposed.object_path)
+    assert review_bytes == canonical_json_bytes(proposal)
+
+    active_time = "2026-12-12T18:45:00Z"
+    active_taxonomy = dict(proposal)
+    active_taxonomy.update({
+        "status": "active",
+        "review": {
+            "reviewer": "synthetic-reviewer",
+            "reviewed_at": active_time,
+            "outcome": "approved",
+        },
+    })
+    active_path = (
+        "memory/v1/taxonomy/sfra.core-v2-active-"
+        f"{content_digest(canonical_json_bytes(active_taxonomy)).split(':', 1)[1]}.json"
+    )
+    active_commit = _append_synthetic_taxonomy_activation(
+        store,
+        active_taxonomy,
+        event_id="store-v3-taxonomy-api-substitution-v2-activation",
+        reviewer="synthetic-reviewer",
+        reviewed_at=active_time,
+    )
+    active_bytes = port.read_file(active_commit, active_path)
+    assert active_bytes == canonical_json_bytes(active_taxonomy)
+
+    # Replace the historical v2 review snapshot with a different, unreferenced
+    # content-addressed file while preserving the number of taxonomy files.
+    replacement = json.loads(review_bytes)
+    replacement["description"] = "Unreferenced same-count historical replacement."
+    replacement_bytes = canonical_json_bytes(replacement)
+    replacement_path = (
+        "memory/v1/taxonomy/sfra.core-v2-review-"
+        f"{content_digest(replacement_bytes).split(':', 1)[1]}.json"
+    )
+    corrupted_commit = port.commit_files(
+        {replacement_path: replacement_bytes},
+        expected_head=active_commit,
+        message="synthetic same-count taxonomy history replacement",
+        branch=BRANCH,
+        remove_paths=(proposed.object_path,),
+    )
+    historical_paths = tuple(
+        port.iter_paths(corrupted_commit, "memory/v1/taxonomy/")
+    )
+    assert len(historical_paths) == 3
+    assert proposed.object_path not in historical_paths
+    assert replacement_path in historical_paths
+    assert port.read_file(proposed.commit_sha, proposed.object_path) == review_bytes
+    assert port.read_file(active_commit, proposed.object_path) == review_bytes
+    assert port.read_file(corrupted_commit, proposed.object_path) is None
+
+    # A new proposal must replay the historical EventRecords and reject the
+    # missing referenced review snapshot, even though the path count still
+    # matches the valid v1 -> v2-review -> v2-active timeline.
+    next_time = "2026-12-12T18:50:00Z"
+    next_proposal = dict(active_taxonomy)
+    next_proposal.update({
+        "version": 3,
+        "status": "review",
+        "created_at": next_time,
+        "parent_taxonomy": {
+            "taxonomy_id": active_taxonomy["taxonomy_id"],
+            "version": active_taxonomy["version"],
+            "sha256": content_digest(active_bytes),
+        },
+        "description": "This proposal must fail on the damaged historical prefix.",
+        "review": None,
+    })
+
+    before_commits = port.commits
+    before_snapshots = len(port.snapshots)
+    with pytest.raises(
+        MemoryStoreError,
+        match="EventRecord-referenced taxonomy snapshot is missing",
+    ):
+        store.propose_taxonomy_v3(
+            next_proposal,
+            event_id="store-v3-taxonomy-api-substitution-v3-reject",
+            actor_type="user",
+            actor_id="synthetic-reviewer",
+            created_at=next_time,
+        )
+
+    assert port.head == corrupted_commit
+    assert port.commits == before_commits
+    assert len(port.snapshots) == before_snapshots
+
+
+
+
+def test_v3_taxonomy_proposal_rejects_missing_event_payload_blob_through_public_store_api() -> None:
+    port = _candidate_port()
+    initial_taxonomy_sha = _seed_v3_assignment_environment(port)
+    store = MemoryStore(port)
+
+    proposal_time = "2026-12-12T18:40:00Z"
+    initial_taxonomy = json.loads(
+        port.read_file(port.head, "memory/v1/taxonomy/core-v1.json")
+    )
+    proposal = dict(initial_taxonomy)
+    proposal.update({
+        "version": 2,
+        "status": "review",
+        "created_at": proposal_time,
+        "parent_taxonomy": {
+            "taxonomy_id": initial_taxonomy["taxonomy_id"],
+            "version": 1,
+            "sha256": initial_taxonomy_sha,
+        },
+        "description": "Synthetic v2 proposal for event payload integrity.",
+        "review": None,
+    })
+    proposed = store.propose_taxonomy_v3(
+        proposal,
+        event_id="store-v3-taxonomy-payload-integrity-v2-proposal",
+        actor_type="user",
+        actor_id="synthetic-reviewer",
+        created_at=proposal_time,
+    )
+    review_bytes = port.read_file(proposed.commit_sha, proposed.object_path)
+    assert review_bytes == canonical_json_bytes(proposal)
+    event_payload_path = event_payload_object_path(proposed.object_sha256)
+    event_payload_bytes = port.read_file(proposed.commit_sha, event_payload_path)
+    assert event_payload_bytes == review_bytes
+
+    active_time = "2026-12-12T18:45:00Z"
+    active_taxonomy = dict(proposal)
+    active_taxonomy.update({
+        "status": "active",
+        "review": {
+            "reviewer": "synthetic-reviewer",
+            "reviewed_at": active_time,
+            "outcome": "approved",
+        },
+    })
+    active_path = (
+        "memory/v1/taxonomy/sfra.core-v2-active-"
+        f"{content_digest(canonical_json_bytes(active_taxonomy)).split(':', 1)[1]}.json"
+    )
+    active_commit = _append_synthetic_taxonomy_activation(
+        store,
+        active_taxonomy,
+        event_id="store-v3-taxonomy-payload-integrity-v2-activation",
+        reviewer="synthetic-reviewer",
+        reviewed_at=active_time,
+    )
+    active_bytes = port.read_file(active_commit, active_path)
+    assert active_bytes == canonical_json_bytes(active_taxonomy)
+    assert port.read_file(active_commit, event_payload_path) == event_payload_bytes
+
+    # Delete only the EventRecord payload object in a new immutable descendant.
+    # The canonical taxonomy snapshot and physical taxonomy path count remain
+    # intact, so the public Store preflight must detect the missing second copy.
+    corrupted_commit = port.commit_files(
+        {},
+        expected_head=active_commit,
+        message="synthetic taxonomy EventRecord payload object removal",
+        branch=BRANCH,
+        remove_paths=(event_payload_path,),
+    )
+    taxonomy_paths = tuple(
+        port.iter_paths(corrupted_commit, "memory/v1/taxonomy/")
+    )
+    assert len(taxonomy_paths) == 3
+    assert proposed.object_path in taxonomy_paths
+    assert port.read_file(corrupted_commit, proposed.object_path) == review_bytes
+    assert port.read_file(corrupted_commit, event_payload_path) is None
+    assert port.read_file(proposed.commit_sha, event_payload_path) == event_payload_bytes
+    assert port.read_file(active_commit, event_payload_path) == event_payload_bytes
+
+    next_time = "2026-12-12T18:50:00Z"
+    next_proposal = dict(active_taxonomy)
+    next_proposal.update({
+        "version": 3,
+        "status": "review",
+        "created_at": next_time,
+        "parent_taxonomy": {
+            "taxonomy_id": active_taxonomy["taxonomy_id"],
+            "version": active_taxonomy["version"],
+            "sha256": content_digest(active_bytes),
+        },
+        "description": "This proposal must fail on the missing EventRecord payload object.",
+        "review": None,
+    })
+
+    before_commits = port.commits
+    before_snapshots = len(port.snapshots)
+    with pytest.raises(
+        MemoryStoreError,
+        match="EventRecord-referenced taxonomy snapshot is missing, corrupt or inconsistent with its payload object",
+    ):
+        store.propose_taxonomy_v3(
+            next_proposal,
+            event_id="store-v3-taxonomy-payload-integrity-v3-reject",
+            actor_type="user",
+            actor_id="synthetic-reviewer",
+            created_at=next_time,
+        )
+
+    assert port.head == corrupted_commit
+    assert port.commits == before_commits
+    assert len(port.snapshots) == before_snapshots
