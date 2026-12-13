@@ -7552,9 +7552,6 @@ def test_v3_streaming_transcript_normalizes_concurrent_container_mutation_before
 
 
 @pytest.mark.parametrize("pass_number", [1, 2], ids=["size-and-digest-pass", "chunk-build-pass"])
-
-
-@pytest.mark.parametrize("pass_number", [1, 2], ids=["size-and-digest-pass", "chunk-build-pass"])
 def test_v3_streaming_transcript_keeps_recursion_error_normalized(
     pass_number: int,
     monkeypatch: pytest.MonkeyPatch,
