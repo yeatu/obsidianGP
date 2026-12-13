@@ -644,7 +644,7 @@ def test_v2_entity_registry_rejects_mismatched_typed_revision_content_hash(
 
     with pytest.raises(
         MemoryReadError,
-        match=rf"v2 {target_type} facet assignment content hash does not match an immutable Registry revision",
+        match=rf"v2 {target_type} facet assignment content hash does not match an exact Registry revision",
     ):
         reader.list_entity_registry(commit_sha=COMMIT)
 
