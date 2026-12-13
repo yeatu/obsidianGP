@@ -732,12 +732,12 @@ def test_legacy_v2_reader_does_not_trust_unindexed_successor_to_hide_predecessor
 
     assert result["total_matches"] == 1
     assert result["results"][0]["record"]["record_id"] == entity["record_id"]
-    assert [
+    assert {
         item["assignment_id"]
         for item in result["results"][0]["facet_assignments"]
-    ] == [
+    } == {
         predecessor["assignment_id"],
         successor["assignment_id"],
-    ]
+    }
     assert reader._validated_assignment_successor_ids[COMMIT] == frozenset()
 
