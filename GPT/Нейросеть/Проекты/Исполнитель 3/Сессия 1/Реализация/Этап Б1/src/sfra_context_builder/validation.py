@@ -120,7 +120,7 @@ _RAW_TEXT_HTML_TAGS = frozenset({
 
 def _html_tag_tokens(
     line: str,
-) -> tuple[list[tuple[str, bool, bool]], tuple[str, bool] | None]:
+) -> tuple[list[tuple[str, bool, bool]], tuple[str, bool, int] | None]:
     """Return ordered HTML tag tokens, respecting quoted attributes."""
     events: list[tuple[str, bool, bool]] = []
     cursor = 0
@@ -147,7 +147,7 @@ def _html_tag_tokens(
         name = line[name_start:position].casefold()
         name_end = position
         if position >= len(line):
-            incomplete = (name, closing)
+            incomplete = (name, closing, start)
             break
         if not (line[position].isspace() or line[position] in {"/", ">"}):
             cursor = start + 1
@@ -199,11 +199,43 @@ def has_literal_task_marker(raw_text: str, markers: Sequence[str]) -> bool:
     html_block_tag: str | None = None
     html_block_depth = 0
     html_nested_raw_text_tag: str | None = None
+    html_pending_nested_raw_tag: tuple[str, str] | None = None
     # A raw block tag may span several physical lines through quoted or
     # unquoted attributes. Keep only the unfinished tag text, never treat
     # task-like lines inside the unfinished opener as Markdown.
     html_pending_tag: tuple[str, str, bool] | None = None
     for line in re.split(r"\r\n|\r|\n", raw_text):
+        if html_pending_nested_raw_tag is not None:
+            pending_tag, pending_text = html_pending_nested_raw_tag
+            combined = pending_text + "\n" + line
+            events, incomplete = _html_tag_tokens(combined)
+            if incomplete is not None:
+                html_pending_nested_raw_tag = (pending_tag, combined)
+                continue
+            html_pending_nested_raw_tag = None
+            for tag_name, is_closing, is_self_closing in events:
+                if html_nested_raw_text_tag is not None:
+                    if tag_name == html_nested_raw_text_tag and is_closing:
+                        html_nested_raw_text_tag = None
+                    continue
+                if (
+                    tag_name in _RAW_TEXT_HTML_TAGS
+                    and tag_name != html_block_tag
+                    and not is_closing
+                    and not is_self_closing
+                ):
+                    html_nested_raw_text_tag = tag_name
+                    continue
+                if tag_name == html_block_tag:
+                    if is_closing:
+                        html_block_depth -= 1
+                    elif not is_self_closing:
+                        html_block_depth += 1
+            if html_block_depth <= 0:
+                html_block_tag = None
+                html_block_depth = 0
+                html_nested_raw_text_tag = None
+            continue
         if html_pending_tag is not None:
             pending_tag, pending_text, opens_new_block = html_pending_tag
             combined = pending_text + "\n" + line
@@ -305,6 +337,15 @@ def has_literal_task_marker(raw_text: str, markers: Sequence[str]) -> bool:
                             html_block_depth -= 1
                         elif not is_self_closing:
                             html_block_depth += 1
+                if (
+                    incomplete_tag is not None
+                    and incomplete_tag[0] in _RAW_TEXT_HTML_TAGS
+                ):
+                    html_pending_nested_raw_tag = (
+                        incomplete_tag[0],
+                        visible_line[incomplete_tag[2]:],
+                    )
+                    continue
             if html_block_depth <= 0:
                 html_block_tag = None
                 html_block_depth = 0
