@@ -937,7 +937,10 @@ def test_lineage_head_and_root_schema_versions_must_match(
             validate_facet_assignment_lineage_version_pair(head, raw_root)
 
 
-def test_duplicate_successor_replay_rejected_after_group_advances() -> None:
+@pytest.mark.parametrize("review_decision", [True, False])
+def test_duplicate_successor_replay_rejected_after_group_advances(
+    review_decision: bool,
+) -> None:
     index = make_index()
     parent_id = sha(b"stale-successor-parent-id")
     parent_sha = sha(b"stale-successor-parent-object")
@@ -964,7 +967,7 @@ def test_duplicate_successor_replay_rejected_after_group_advances() -> None:
         assignment_id=successor_id,
         predecessor_assignment_id=parent_id,
         cardinality_group_key=group_key,
-        review_decision=True,
+        review_decision=review_decision,
     )
     first_successor_reference = index.get_assignment_reference(successor_id)
     assert first_successor_reference is not None
@@ -997,12 +1000,15 @@ def test_duplicate_successor_replay_rejected_after_group_advances() -> None:
             assignment_id=successor_id,
             predecessor_assignment_id=parent_id,
             cardinality_group_key=group_key,
-            review_decision=True,
+            review_decision=review_decision,
         )
 
+    assert index.get_assignment_reference(successor_id) == first_successor_reference
+    assert index.get_assignment_reference(latest_id) == latest_reference
     assert index.get_reviewed_successor_reference(parent_id) == first_successor_reference
+    assert index.get_reviewed_successor_reference(successor_id) == latest_reference
     assert index.get_cardinality_representative(group_key) == latest_reference
     assert index.assignment_event_count == 3
     assert index.assignment_id_count == 3
     assert index.successor_edge_count == 2
-    assert index.reviewed_successor_count == 2
+    assert index.reviewed_successor_count == 1 + int(review_decision)
