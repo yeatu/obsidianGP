@@ -952,6 +952,105 @@ def test_v3_store_rejects_a_populated_v2_event_ledger_without_migration():
     assert port.head == before == first.commit_sha
     assert len(port.snapshots) == 2
 
+
+def test_v3_store_rejects_bytes_subclass_in_additional_payload_mapping() -> None:
+    payload = b"synthetic artifact payload"
+    payload_digest = content_digest(payload)
+    payload_path = payload_chunk_path(
+        "artifacts",
+        payload_digest,
+        SHA256_PREFIX_2_V1,
+    )
+    manifest = build_payload_chunk_manifest_v2(
+        namespace="artifacts",
+        media_type="application/octet-stream",
+        sha256=payload_digest,
+        byte_size=len(payload),
+        parts=[
+            PayloadChunkManifestPart(
+                path=payload_path,
+                sha256=payload_digest,
+                byte_size=len(payload),
+                path_scheme=SHA256_PREFIX_2_V1,
+            )
+        ],
+    )
+    record = {
+        "format": "sfra.computation-artifact.v1",
+        "schema_version": 1,
+        "artifact_kind": "other",
+        "created_at": "2026-12-11T12:00:00Z",
+        "source_binding": {
+            "repository": "yeatu/obsidianGP",
+            "branch": "main",
+            "commit_sha": "a" * 40,
+            "scope": "synthetic/",
+        },
+        "producer": {
+            "component": "store-v3-test",
+            "version": "1.0",
+            "schema_version": 1,
+        },
+        "payload": manifest,
+    }
+
+    class UntrustedBytes(bytes):
+        def __len__(self):
+            raise AssertionError("caller-controlled __len__ must not be invoked")
+
+        def __bool__(self):
+            raise AssertionError("caller-controlled __bool__ must not be invoked")
+
+    port = _candidate_port()
+    original_head = port.head
+    with pytest.raises(
+        MemoryStoreError,
+        match="additional payload chunks must map canonical paths to non-empty bytes",
+    ):
+        MemoryStore(port).append_record_v3(
+            record,
+            record_kind="computation_artifact",
+            event_id="store-v3-reject-bytes-subclass-extra",
+            actor_type="system",
+            actor_id="synthetic-test",
+            created_at=record["created_at"],
+            target_type="artifact",
+            additional_objects={payload_path: UntrustedBytes(payload)},
+        )
+
+    assert port.head == original_head
+    assert port.commits == 0
+    assert len(port.snapshots) == 1
+
+
+def test_v3_high_level_artifact_rejects_bytes_subclass_before_size_check() -> None:
+    class UntrustedBytes(bytes):
+        def __len__(self):
+            raise AssertionError("caller-controlled __len__ must not be invoked")
+
+        def __bool__(self):
+            raise AssertionError("caller-controlled __bool__ must not be invoked")
+
+    port = _candidate_port()
+    original_head = port.head
+    with pytest.raises(
+        ValueError,
+        match="artifact payload must be non-empty bytes",
+    ):
+        MemoryStore(port).append_artifact_payload_v3(
+            {},
+            UntrustedBytes(b"synthetic payload"),
+            event_id="store-v3-reject-bytes-subclass-high-level",
+            actor_type="system",
+            actor_id="synthetic-test",
+            created_at="2026-12-11T12:00:00Z",
+        )
+
+    assert port.head == original_head
+    assert port.commits == 0
+    assert len(port.snapshots) == 1
+
+
 def test_v3_store_appends_artifact_payload_with_sharded_location_descriptors():
     port = _candidate_port()
     payload_bytes = b"candidate-only artifact payload for v3 exact-location storage"
