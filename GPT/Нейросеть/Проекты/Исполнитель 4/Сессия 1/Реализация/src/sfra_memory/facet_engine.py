@@ -375,7 +375,10 @@ def validate_assignment_supersession_transition(
         or reviewed_at != event_created_at
         or assignment.get("created_at") != event_created_at
         or assignment.get("origin") != "reviewer"
-        or review.get("outcome") != "superseded"
+        # The authoritative v1 schema has no "superseded" review outcome.
+        # The assignment lifecycle state carries retirement semantics; the
+        # review outcome records the owner's rejection of the prior assertion.
+        or review.get("outcome") != "rejected"
     ):
         raise FacetValidationError(
             "facet supersession must be an authenticated owner decision with matching provenance"
