@@ -1166,6 +1166,7 @@ def validate_cardinality_one_assignment(
     prior_reference: FacetAssignmentLineageReference | None = None,
     use_prior_reference: bool = False,
     event_sequence: int | None = None,
+    taxonomy_continuity_validated: bool = False,
 ) -> None:
     """Validate one cardinality-one transition with bounded point reads.
 
@@ -1186,6 +1187,8 @@ def validate_cardinality_one_assignment(
         return
     if type(use_prior_reference) is not bool:
         raise FacetAssignmentLineageError("explicit prior-reference flag must be boolean")
+    if type(taxonomy_continuity_validated) is not bool:
+        raise FacetAssignmentLineageError("taxonomy-continuity validation flag must be boolean")
     if prior_reference is not None and not isinstance(
         prior_reference,
         FacetAssignmentLineageReference,
@@ -1320,7 +1323,16 @@ def validate_cardinality_one_assignment(
             if isinstance(current_taxonomy, Mapping)
             else None
         )
-        if (
+        if taxonomy_continuity_validated:
+            # The caller has independently verified the exact taxonomy
+            # parent/review chain and assignment-semantic continuity. Keep
+            # cardinality scoped to the same target/facet group, but require
+            # the successor to continue the current representative explicitly.
+            if predecessor_id != prior_id:
+                raise FacetAssignmentLineageConflict(
+                    "taxonomy-compatible assignment must link to the exact current group predecessor"
+                )
+        elif (
             prior_taxonomy_id == current_taxonomy_id
             and isinstance(prior_taxonomy_id, str)
             and type(prior_taxonomy_version) is int
@@ -1330,9 +1342,10 @@ def validate_cardinality_one_assignment(
             and predecessor_id is None
         ):
             return
-        raise FacetAssignmentLineageConflict(
-            "taxonomy-version changes require a new unlinked proposal in a newer revision"
-        )
+        else:
+            raise FacetAssignmentLineageConflict(
+                "taxonomy-version changes require a new unlinked proposal in a newer revision"
+            )
 
     # The sidecar permits the same immutable assignment object to be referenced
     # by more than one distinct EventRecord. Such an exact duplicate is not a
