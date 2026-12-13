@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Iterable, Mapping, Sequence
 from datetime import datetime
-from typing import Any
+from typing import Any, Callable
 
 from .canonical import canonical_json_bytes
 
@@ -190,6 +190,188 @@ def _assert_acyclic(parents: Mapping[str, Any], label: str) -> None:
         visit(node)
 
 
+
+
+def validate_facet_taxonomy_continuity(
+    previous_taxonomy: Mapping[str, Any],
+    current_taxonomy: Mapping[str, Any],
+    *,
+    previous_sha256: str,
+    current_sha256: str,
+    facet_id: str,
+    assignment_value: Any,
+) -> None:
+    """Prove that a stable facet meaning survives one exact taxonomy edge."""
+    previous = _mapping(previous_taxonomy, "previous taxonomy")
+    current = _mapping(current_taxonomy, "current taxonomy")
+    validate_taxonomy(previous)
+    validate_taxonomy(current)
+    if (
+        not isinstance(previous_sha256, str)
+        or not re.fullmatch(r"sha256:[0-9a-f]{64}", previous_sha256)
+        or not isinstance(current_sha256, str)
+        or not re.fullmatch(r"sha256:[0-9a-f]{64}", current_sha256)
+        or previous.get("taxonomy_id") != current.get("taxonomy_id")
+        or not isinstance(facet_id, str)
+        or not facet_id
+    ):
+        raise FacetValidationError("assignment taxonomy continuity identity is invalid")
+    old_version = previous.get("version")
+    new_version = current.get("version")
+    if type(old_version) is not int or type(new_version) is not int:
+        raise FacetValidationError("assignment taxonomy continuity version is invalid")
+    if old_version == new_version:
+        if previous_sha256 == current_sha256:
+            if dict(previous) != dict(current):
+                raise FacetValidationError("identical taxonomy digests resolve to different content")
+            return
+        validate_taxonomy_activation_preserves_review_snapshot(previous, current)
+        return
+    if new_version != old_version + 1:
+        raise FacetValidationError("assignment taxonomy continuity must follow every intermediate version")
+    parent = current.get("parent_taxonomy")
+    if (
+        not isinstance(parent, Mapping)
+        or set(parent) != {"taxonomy_id", "version", "sha256"}
+        or parent.get("taxonomy_id") != previous.get("taxonomy_id")
+        or parent.get("version") != old_version
+        or parent.get("sha256") != previous_sha256
+        or previous.get("status") not in {"draft", "active"}
+        or current.get("status") not in {"review", "active"}
+    ):
+        raise FacetValidationError("assignment taxonomy continuity is not linked to the exact parent snapshot")
+
+    old_facets = {
+        item.get("facet_id"): item for item in previous.get("facets", [])
+        if isinstance(item, Mapping)
+    }
+    new_facets = {
+        item.get("facet_id"): item for item in current.get("facets", [])
+        if isinstance(item, Mapping)
+    }
+    old_facet = old_facets.get(facet_id)
+    new_facet = new_facets.get(facet_id)
+    if not isinstance(old_facet, Mapping) or not isinstance(new_facet, Mapping):
+        raise FacetValidationError("assignment facet is absent from one taxonomy version")
+    old_core = {key: value for key, value in old_facet.items() if key != "values"}
+    new_core = {key: value for key, value in new_facet.items() if key != "values"}
+    if old_core != new_core:
+        raise FacetValidationError(
+            "assignment facet definition changed; an owner-reviewed migration/reset is required"
+        )
+    old_values = old_facet.get("values", [])
+    new_values = new_facet.get("values", [])
+    if not isinstance(old_values, list) or not isinstance(new_values, list):
+        raise FacetValidationError("assignment facet value catalogues are malformed")
+    new_by_id = {
+        item.get("value_id"): item for item in new_values if isinstance(item, Mapping)
+    }
+    for old_value in old_values:
+        value_id = old_value.get("value_id") if isinstance(old_value, Mapping) else None
+        if not isinstance(value_id, str) or dict(new_by_id.get(value_id, {})) != dict(old_value):
+            raise FacetValidationError(
+                "assignment facet removed or changed a value; an owner-reviewed migration/reset is required"
+            )
+    if new_facet.get("value_type") == "controlled":
+        old_value = next(
+            (item for item in old_values if isinstance(item, Mapping) and item.get("value_id") == assignment_value),
+            None,
+        )
+        new_value = new_by_id.get(assignment_value)
+        if not isinstance(old_value, Mapping) or not isinstance(new_value, Mapping) or dict(old_value) != dict(new_value):
+            raise FacetValidationError("assignment controlled value is not preserved across taxonomy versions")
+
+
+def validate_assignment_taxonomy_lineage(
+    predecessor_assignment: Mapping[str, Any],
+    assignment: Mapping[str, Any],
+    current_taxonomy: Mapping[str, Any],
+    *,
+    current_taxonomy_sha256: str,
+    load_taxonomy_snapshot: Callable[[str, int, str], Mapping[str, Any]],
+) -> bool:
+    """Validate all exact taxonomy parent edges between two linked assignments."""
+    predecessor = _mapping(predecessor_assignment, "predecessor assignment")
+    successor = _mapping(assignment, "successor assignment")
+    previous_ref = _mapping(predecessor.get("taxonomy"), "predecessor taxonomy")
+    current_ref = _mapping(successor.get("taxonomy"), "successor taxonomy")
+    taxonomy_id = previous_ref.get("taxonomy_id")
+    previous_version = previous_ref.get("version")
+    previous_sha = previous_ref.get("taxonomy_sha256")
+    current_version = current_ref.get("version")
+    if (
+        not isinstance(taxonomy_id, str)
+        or not taxonomy_id
+        or current_ref.get("taxonomy_id") != taxonomy_id
+        or type(previous_version) is not int
+        or type(current_version) is not int
+        or previous_version < 1
+        or current_version < previous_version
+        or not isinstance(previous_sha, str)
+        or not re.fullmatch(r"sha256:[0-9a-f]{64}", previous_sha)
+        or current_ref.get("taxonomy_sha256") != current_taxonomy_sha256
+        or not isinstance(current_taxonomy_sha256, str)
+        or not re.fullmatch(r"sha256:[0-9a-f]{64}", current_taxonomy_sha256)
+        or current_taxonomy.get("taxonomy_id") != taxonomy_id
+        or current_taxonomy.get("version") != current_version
+    ):
+        raise FacetValidationError("assignment taxonomy lineage reference is invalid")
+    if previous_sha == current_taxonomy_sha256:
+        if previous_version != current_version:
+            raise FacetValidationError("one taxonomy digest cannot identify two versions")
+        return False
+
+    previous_taxonomy = load_taxonomy_snapshot(taxonomy_id, previous_version, previous_sha)
+    if previous_taxonomy.get("taxonomy_id") != taxonomy_id or previous_taxonomy.get("version") != previous_version:
+        raise FacetValidationError("predecessor taxonomy snapshot identity is inconsistent")
+    facet_id = successor.get("facet_id")
+    assignment_value = successor.get("value")
+    chain_reversed: list[tuple[str, Mapping[str, Any]]] = [(current_taxonomy_sha256, current_taxonomy)]
+    cursor_digest = current_taxonomy_sha256
+    cursor = current_taxonomy
+    for _ in range(1_000):
+        cursor_version = cursor.get("version")
+        if cursor_version == previous_version:
+            if cursor_digest != previous_sha:
+                chain_reversed.append((previous_sha, previous_taxonomy))
+            break
+        if type(cursor_version) is not int or cursor_version < previous_version:
+            raise FacetValidationError("assignment taxonomy parent chain skipped its predecessor")
+        parent = cursor.get("parent_taxonomy")
+        if (
+            not isinstance(parent, Mapping)
+            or set(parent) != {"taxonomy_id", "version", "sha256"}
+            or parent.get("taxonomy_id") != taxonomy_id
+            or type(parent.get("version")) is not int
+            or parent.get("version") != cursor_version - 1
+            or not isinstance(parent.get("sha256"), str)
+            or not re.fullmatch(r"sha256:[0-9a-f]{64}", parent["sha256"])
+        ):
+            raise FacetValidationError("assignment taxonomy parent chain is malformed")
+        parent_digest = parent["sha256"]
+        parent_taxonomy = load_taxonomy_snapshot(taxonomy_id, parent["version"], parent_digest)
+        if parent_taxonomy.get("taxonomy_id") != taxonomy_id or parent_taxonomy.get("version") != parent["version"]:
+            raise FacetValidationError("assignment taxonomy parent snapshot identity is inconsistent")
+        chain_reversed.append((parent_digest, parent_taxonomy))
+        cursor_digest, cursor = parent_digest, parent_taxonomy
+    else:
+        raise FacetValidationError("assignment taxonomy parent chain exceeds its bounded version limit")
+
+    chain = list(reversed(chain_reversed))
+    if not chain or chain[0][0] != previous_sha:
+        raise FacetValidationError("assignment predecessor taxonomy is not an ancestor of its successor")
+    for (old_sha, old_taxonomy), (new_sha, new_taxonomy) in zip(chain, chain[1:]):
+        validate_facet_taxonomy_continuity(
+            old_taxonomy,
+            new_taxonomy,
+            previous_sha256=old_sha,
+            current_sha256=new_sha,
+            facet_id=facet_id,
+            assignment_value=assignment_value,
+        )
+    return True
+
+
 def validate_facet_assignment(
     assignment: Mapping[str, Any],
     taxonomy: Mapping[str, Any],
@@ -279,6 +461,7 @@ def validate_assignment_review_transition(
     actor_type: str,
     actor_id: str,
     event_created_at: str,
+    taxonomy_continuity_validated: bool = False,
 ) -> None:
     """Require reviewed states to be an authenticated, single-child transition from a proposal.
 
@@ -286,6 +469,9 @@ def validate_assignment_review_transition(
     proposed assignment for the same target, taxonomy, facet and value. A proposal
     cannot be reviewed twice or forked into competing outcomes.
     """
+    if type(taxonomy_continuity_validated) is not bool:
+        raise FacetValidationError("taxonomy continuity proof marker must be boolean")
+
     assignment = _mapping(assignment, "reviewed assignment")
     state = assignment.get("state")
     if state not in {"confirmed", "rejected", "disputed"}:
@@ -329,7 +515,7 @@ def validate_assignment_review_transition(
         or not isinstance(parent_target, Mapping)
         or not isinstance(current_target, Mapping)
         or dict(parent_target) != dict(current_target)
-        or parent.get("taxonomy") != assignment.get("taxonomy")
+        or (parent.get("taxonomy") != assignment.get("taxonomy") and not taxonomy_continuity_validated)
         or parent.get("facet_id") != assignment.get("facet_id")
         or parent.get("value") != assignment.get("value")
     ):
@@ -347,6 +533,7 @@ def validate_assignment_supersession_transition(
     actor_type: str,
     actor_id: str,
     event_created_at: str,
+    taxonomy_continuity_validated: bool = False,
 ) -> None:
     """Require an authenticated owner marker that retires one exact assignment.
 
@@ -355,6 +542,9 @@ def validate_assignment_supersession_transition(
     value; a later independent proposal may then occupy the released facet
     slot. Only proposed, confirmed or disputed assignments can be retired.
     """
+    if type(taxonomy_continuity_validated) is not bool:
+        raise FacetValidationError("taxonomy continuity proof marker must be boolean")
+
     assignment = _mapping(assignment, "superseded assignment")
     if assignment.get("state") != "superseded":
         return
@@ -403,7 +593,7 @@ def validate_assignment_supersession_transition(
         or not isinstance(parent_target, Mapping)
         or not isinstance(current_target, Mapping)
         or dict(parent_target) != dict(current_target)
-        or parent.get("taxonomy") != assignment.get("taxonomy")
+        or (parent.get("taxonomy") != assignment.get("taxonomy") and not taxonomy_continuity_validated)
         or parent.get("facet_id") != assignment.get("facet_id")
         or parent.get("value") != assignment.get("value")
     ):
@@ -424,6 +614,7 @@ def validate_assignment_reopen_transition(
     actor_type: str,
     actor_id: str,
     event_created_at: str,
+    taxonomy_continuity_validated: bool = False,
 ) -> None:
     """Require a proposal successor to continue one exact assignment lineage.
 
@@ -432,6 +623,9 @@ def validate_assignment_reopen_transition(
     or superseded terminal record, a new proposal may reopen the same slot with
     a different value. In both cases the append-only predecessor edge is exact.
     """
+    if type(taxonomy_continuity_validated) is not bool:
+        raise FacetValidationError("taxonomy continuity proof marker must be boolean")
+
     assignment = _mapping(assignment, "successor proposal")
     if assignment.get("state") != "proposed" or assignment.get("supersedes") is None:
         return
@@ -469,7 +663,7 @@ def validate_assignment_reopen_transition(
         )
     if (
         parent.get("target") != assignment.get("target")
-        or parent.get("taxonomy") != assignment.get("taxonomy")
+        or (parent.get("taxonomy") != assignment.get("taxonomy") and not taxonomy_continuity_validated)
         or parent.get("facet_id") != assignment.get("facet_id")
     ):
         raise FacetValidationError(

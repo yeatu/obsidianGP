@@ -488,3 +488,72 @@ def test_confirmed_reopened_proposal_consumes_prior_confirmed_value() -> None:
         states=("confirmed",),
         validated_successor_assignment_ids=validated_successors,
     ) == [candidate]
+
+
+def test_taxonomy_version_continuity_preserves_existing_facet_semantics():
+    from sfra_memory.facet_engine import (
+        FacetValidationError,
+        validate_facet_taxonomy_continuity,
+    )
+
+    previous = taxonomy(status="active")
+    previous["parent_taxonomy"] = {"taxonomy_id": "demo", "version": 0, "sha256": "sha256:" + "0" * 64}
+    # The fixture validator intentionally does not constrain a parent version;
+    # this models a valid v1 snapshot already pinned by the owner-approved root.
+    current = {
+        **previous,
+        "version": 2,
+        "status": "review",
+        "parent_taxonomy": {
+            "taxonomy_id": "demo",
+            "version": 1,
+            "sha256": "sha256:" + "a" * 64,
+        },
+        "facets": [
+            {
+                **previous["facets"][0],
+                "values": previous["facets"][0]["values"] + [
+                    {"value_id": "organisation", "label": "Organisation"}
+                ],
+            },
+            previous["facets"][1],
+        ],
+    }
+    validate_facet_taxonomy_continuity(
+        previous,
+        current,
+        previous_sha256="sha256:" + "a" * 64,
+        current_sha256="sha256:" + "b" * 64,
+        facet_id="subject",
+        assignment_value="person",
+    )
+
+    incompatible = {**current, "facets": [dict(current["facets"][0], cardinality="one"), current["facets"][1]]}
+    with pytest.raises(FacetValidationError, match="definition changed"):
+        validate_facet_taxonomy_continuity(
+            previous,
+            incompatible,
+            previous_sha256="sha256:" + "a" * 64,
+            current_sha256="sha256:" + "b" * 64,
+            facet_id="subject",
+            assignment_value="person",
+        )
+
+    removed_value = {
+        **current,
+        "facets": [
+            {**current["facets"][0], "values": [
+                {"value_id": "organisation", "label": "Organisation"}
+            ]},
+            current["facets"][1],
+        ],
+    }
+    with pytest.raises(FacetValidationError, match="removed or changed a value"):
+        validate_facet_taxonomy_continuity(
+            previous,
+            removed_value,
+            previous_sha256="sha256:" + "a" * 64,
+            current_sha256="sha256:" + "b" * 64,
+            facet_id="subject",
+            assignment_value="person",
+        )
