@@ -72,6 +72,7 @@ from .github_gitdata import (
 )
 from .facet_engine import (
     FacetValidationError,
+    validate_assignment_review_transition,
     validate_facet_assignment,
     validate_taxonomy_activation_preserves_review_snapshot,
 )
@@ -83,6 +84,8 @@ from .facet_assignment_lineage import (
     cardinality_group_key_for_assignment,
     facet_assignment_lineage_node_path,
     facet_assignment_lineage_root_path,
+    facet_assignment_sequence_key,
+    validate_cardinality_one_assignment,
 )
 from .payload_chunks import SHA256_PREFIX_2_V1
 
@@ -1785,6 +1788,62 @@ def _preflight_taxonomy_snapshot_event_references(
     )
     entity_registry_audit = EntityRegistryStreamAudit()
     manifest_part_references = 0
+    lineage_index = store._load_candidate_facet_assignment_lineage(
+        commit_sha,
+        writer._pair,
+        incoming_record_kind="facet_assignment",
+    )
+    if not isinstance(lineage_index, FacetAssignmentLineageIndex):
+        raise MemoryStoreError(
+            "candidate taxonomy replay requires the exact facet-assignment lineage sidecar"
+        )
+
+    facet_assignment_events_verified = 0
+    facet_assignment_reviews_verified = 0
+    facet_assignment_id_entries_verified = 0
+    facet_assignment_cardinality_groups_verified = 0
+    last_facet_assignment_sequence: int | None = None
+
+    def read_assignment_object(
+        digest: str,
+        *,
+        expected_assignment_id: str | None = None,
+    ) -> dict[str, Any]:
+        if not isinstance(digest, str) or not _SHA256_RE.fullmatch(digest):
+            raise MemoryStoreError("candidate facet-assignment predecessor digest is invalid")
+        raw = _read_exact(
+            store,
+            commit_sha,
+            event_payload_object_path(digest),
+        )
+        if (
+            not isinstance(raw, bytes)
+            or not raw
+            or len(raw) > MAX_BLOB_BYTES
+            or content_digest(raw) != digest
+        ):
+            raise MemoryStoreError(
+                "candidate facet-assignment predecessor object is missing, corrupt or inconsistent with its digest"
+            )
+        value = _strict_json_object(raw, "candidate facet-assignment predecessor")
+        assignment_id = value.get("assignment_id")
+        if (
+            value.get("format") != "sfra.facet-assignment.v1"
+            or type(value.get("schema_version")) is not int
+            or value.get("schema_version") != 1
+            or not isinstance(assignment_id, str)
+            or logical_record_id(value, "assignment_id") != assignment_id
+            or (
+                expected_assignment_id is not None
+                and assignment_id != expected_assignment_id
+            )
+            or canonical_json_bytes(value) != raw
+        ):
+            raise MemoryStoreError(
+                "candidate facet-assignment predecessor immutable identity is invalid"
+            )
+        return value
+
     try:
         for ordered_index, event_sha in ordered_events:
             if (
@@ -2059,6 +2118,144 @@ def _preflight_taxonomy_snapshot_event_references(
                             raise MemoryStoreError(
                                 f"facet assignment {assignment_target_type} target content hash does not match a prior Entity Registry revision"
                             )
+                if record_kind == "facet_assignment":
+                    assignment_id = payload_record.get("assignment_id")
+                    taxonomy_ref = payload_record.get("taxonomy")
+                    if (
+                        not isinstance(assignment_id, str)
+                        or assignment_id != logical_record_id(payload_record, "assignment_id")
+                        or not isinstance(taxonomy_ref, Mapping)
+                        or taxonomy_ref.get("taxonomy_sha256") != timeline_digest
+                    ):
+                        raise MemoryStoreError(
+                            "candidate facet-assignment payload identity or exact taxonomy digest is invalid"
+                        )
+                    try:
+                        assignment_reference = lineage_index.verify_assignment_event(
+                            sequence=expected_sequence,
+                            event_sha256=event_sha,
+                            assignment_sha256=event["payload_sha256"],
+                            assignment_id=assignment_id,
+                        )
+                        reference_sha = lineage_index.assignment_sequences.get(
+                            facet_assignment_sequence_key(expected_sequence)
+                        )
+                        if reference_sha != content_digest(assignment_reference.to_bytes()):
+                            raise FacetAssignmentLineageError(
+                                "sequence root does not point at the canonical assignment reference"
+                            )
+                        first_id_reference = lineage_index.get_assignment_reference(
+                            assignment_id
+                        )
+                        if (
+                            first_id_reference is None
+                            or first_id_reference.assignment_sha256 != event["payload_sha256"]
+                            or first_id_reference.sequence > expected_sequence
+                        ):
+                            raise FacetAssignmentLineageError(
+                                "assignment-ID root does not resolve to its first immutable object"
+                            )
+                        if first_id_reference.sequence == expected_sequence:
+                            facet_assignment_id_entries_verified += 1
+                    except FacetAssignmentLineageError as exc:
+                        raise MemoryStoreError(
+                            f"candidate facet-assignment lineage membership failed: {exc}"
+                        ) from None
+
+                    facet = next(
+                        (
+                            item
+                            for item in timeline_taxonomy.get("facets", [])
+                            if item.get("facet_id") == payload_record.get("facet_id")
+                        ),
+                        None,
+                    )
+                    if not isinstance(facet, Mapping):
+                        raise MemoryStoreError(
+                            "candidate facet assignment references a facet absent from its event-time taxonomy"
+                        )
+                    try:
+                        group_key = cardinality_group_key_for_assignment(
+                            payload_record,
+                            cardinality_one=facet.get("cardinality") == "one",
+                        )
+                        if group_key is not None:
+                            representative = lineage_index.get_cardinality_representative(
+                                group_key
+                            )
+                            if (
+                                representative is None
+                                or representative.sequence > expected_sequence
+                            ):
+                                raise FacetAssignmentLineageError(
+                                    "cardinality-one assignment has no prior indexed representative"
+                                )
+                            if representative.sequence == expected_sequence:
+                                if representative.assignment_sha256 != event["payload_sha256"]:
+                                    raise FacetAssignmentLineageError(
+                                        "first cardinality representative does not match its event"
+                                    )
+                                facet_assignment_cardinality_groups_verified += 1
+                            else:
+                                validate_cardinality_one_assignment(
+                                    lineage_index,
+                                    payload_record,
+                                    cardinality_one=True,
+                                    load_assignment=lambda digest: read_assignment_object(digest),
+                                )
+                    except FacetAssignmentLineageError as exc:
+                        raise MemoryStoreError(
+                            f"candidate facet-assignment cardinality lineage failed: {exc}"
+                        ) from None
+
+                    assignment_state = payload_record.get("state")
+                    if assignment_state in {"confirmed", "rejected", "disputed"}:
+                        predecessor_id = payload_record.get("supersedes")
+                        predecessor_reference = (
+                            lineage_index.get_assignment_reference(predecessor_id)
+                            if isinstance(predecessor_id, str)
+                            else None
+                        )
+                        if (
+                            predecessor_reference is None
+                            or predecessor_reference.sequence >= expected_sequence
+                        ):
+                            raise MemoryStoreError(
+                                "candidate facet review predecessor is missing or not earlier than its decision"
+                            )
+                        predecessor = read_assignment_object(
+                            predecessor_reference.assignment_sha256,
+                            expected_assignment_id=predecessor_id,
+                        )
+                        actor = event.get("actor")
+                        if not isinstance(actor, Mapping):
+                            raise MemoryStoreError(
+                                "candidate facet review event actor identity is invalid"
+                            )
+                        try:
+                            validate_assignment_review_transition(
+                                payload_record,
+                                [predecessor],
+                                actor_type=actor.get("actor_type"),
+                                actor_id=actor.get("actor_id"),
+                                event_created_at=event.get("created_at"),
+                            )
+                        except FacetValidationError as exc:
+                            raise MemoryStoreError(
+                                f"candidate facet review event {expected_sequence} has invalid provenance or predecessor: {exc}"
+                            ) from None
+                        if (
+                            lineage_index.get_reviewed_successor_reference(predecessor_id)
+                            != assignment_reference
+                        ):
+                            raise MemoryStoreError(
+                                "candidate reviewed assignment is not the exact unique successor indexed for its predecessor"
+                            )
+                        facet_assignment_reviews_verified += 1
+
+                    facet_assignment_events_verified += 1
+                    last_facet_assignment_sequence = expected_sequence
+
                 if (
                     isinstance(metadata, Mapping)
                     and metadata.get("record_kind") == "knowledge_record"
@@ -2089,6 +2286,17 @@ def _preflight_taxonomy_snapshot_event_references(
         raise MemoryStoreError(
             f"candidate Entity Registry revision/endpoint audit failed: {exc}"
         ) from None
+
+    if (
+        lineage_index.assignment_event_count != facet_assignment_events_verified
+        or lineage_index.last_assignment_event_sequence != last_facet_assignment_sequence
+        or lineage_index.assignment_id_count != facet_assignment_id_entries_verified
+        or lineage_index.reviewed_successor_count != facet_assignment_reviews_verified
+        or lineage_index.cardinality_group_count != facet_assignment_cardinality_groups_verified
+    ):
+        raise MemoryStoreError(
+            "candidate facet-assignment lineage root counts do not reconcile with the exact EventLedger replay"
+        )
 
     if (
         expected_sequence != indexed_event_count + 1
