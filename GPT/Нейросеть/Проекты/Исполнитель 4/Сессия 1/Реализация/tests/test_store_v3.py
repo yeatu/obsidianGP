@@ -10647,12 +10647,13 @@ def test_v3_superseded_assignment_releases_cardinality_slot_and_preserves_audita
 
     group_key = cardinality_group_key_for_assignment(first, cardinality_one=True)
     assert group_key is not None
-    # Sidecar-v1 keeps its first cardinality representative. The bounded
-    # successor root carries all later state changes and terminal markers.
+    # New writes keep the cardinality root on the latest transition so
+    # append validation stays O(log N); the Auditor still verifies the full
+    # first-to-latest successor chain in event order.
     representative = lineage.get_cardinality_representative(group_key)
     assert representative is not None
-    assert representative.sequence == first_result.sequence
-    assert representative.assignment_sha256 == first_result.object_sha256
+    assert representative.sequence == reopened_result.sequence
+    assert representative.assignment_sha256 == reopened_result.object_sha256
 
     expected_edges = (
         (first, second_result),
