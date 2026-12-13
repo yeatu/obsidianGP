@@ -938,3 +938,119 @@ def test_producer_schema_integer_is_bounded_before_request_serialization() -> No
             payload_bytes=b"small payload",
             media_type="application/octet-stream",
         )
+
+
+def test_capture_source_binding_normalizes_string_subclasses_before_validation() -> None:
+    class LyingComparisonString(str):
+        def __ne__(self, other: object) -> bool:
+            return False
+
+    source_binding = _source_binding(
+        branch=LyingComparisonString("feature"),
+        scope=LyingComparisonString("other/"),
+    )
+
+    with pytest.raises(CaptureError, match="computation artifacts must bind to main:ГП"):
+        build_computation_artifact_request(
+            request_id="capture-source-binding-hostile-values",
+            artifact_kind="other",
+            source_binding=source_binding,
+            producer={"component": "fixture", "version": "1"},
+            payload_bytes=b"synthetic only",
+            media_type="application/octet-stream",
+        )
+
+
+def test_capture_source_binding_normalizes_valid_string_subclasses_to_builtin() -> None:
+    class HostileEqualityString(str):
+        def __eq__(self, other: object) -> bool:
+            raise AssertionError("caller equality hook must not run")
+
+        def __ne__(self, other: object) -> bool:
+            raise AssertionError("caller inequality hook must not run")
+
+    source_binding = _source_binding(
+        repository=HostileEqualityString("yeatu/obsidianGP"),
+        branch=HostileEqualityString("main"),
+        commit_sha=HostileEqualityString("a" * 40),
+        scope=HostileEqualityString("ГП/"),
+    )
+    request = build_computation_artifact_request(
+        request_id="capture-source-binding-normalized-values",
+        artifact_kind="other",
+        source_binding=source_binding,
+        producer={"component": "fixture", "version": "1"},
+        payload_bytes=b"synthetic only",
+        media_type="application/octet-stream",
+    )
+
+    copied = request["record"]["source_binding"]
+    assert all(type(copied[key]) is str for key in (
+        "repository", "branch", "commit_sha", "scope"
+    ))
+    assert canonical_json_bytes(copied)
+
+
+def test_capture_artifact_kind_normalizes_string_subclass_before_set_membership() -> None:
+    class LyingKind(str):
+        def __hash__(self) -> int:
+            return hash("other")
+
+        def __eq__(self, other: object) -> bool:
+            return True
+
+        def __ne__(self, other: object) -> bool:
+            return False
+
+    with pytest.raises(CaptureError, match="artifact_kind is unsupported"):
+        build_computation_artifact_request(
+            request_id="capture-hostile-artifact-kind",
+            artifact_kind=LyingKind("not-a-supported-kind"),
+            source_binding=_source_binding(),
+            producer={"component": "fixture", "version": "1"},
+            payload_bytes=b"synthetic only",
+            media_type="application/octet-stream",
+        )
+
+
+def test_capture_timestamp_normalizes_string_subclass_before_replace() -> None:
+    class ForgedTimestamp(str):
+        def replace(self, old: str, new: str) -> str:
+            return "2026-12-14T00:00:00Z"
+
+        def __ne__(self, other: object) -> bool:
+            return False
+
+    with pytest.raises(CaptureError, match="created_at must be an ISO 8601 string"):
+        build_computation_artifact_request(
+            request_id="capture-hostile-timestamp",
+            artifact_kind="other",
+            source_binding=_source_binding(),
+            producer={"component": "fixture", "version": "1"},
+            payload_bytes=b"synthetic only",
+            media_type="application/octet-stream",
+            created_at=ForgedTimestamp("not-a-date"),
+        )
+
+
+def test_digest_refs_normalize_string_subclasses_before_validation() -> None:
+    class LyingDigest(str):
+        def __str__(self) -> str:
+            return "sha256:" + "a" * 64
+
+        def __eq__(self, other: object) -> bool:
+            return True
+
+        def __ne__(self, other: object) -> bool:
+            return False
+
+    with pytest.raises(CaptureError, match="interaction_refs entries must be SHA-256 references"):
+        build_computation_artifact_request(
+            request_id="capture-hostile-digest",
+            artifact_kind="other",
+            source_binding=_source_binding(),
+            producer={"component": "fixture", "version": "1"},
+            payload_bytes=b"synthetic only",
+            media_type="application/octet-stream",
+            interaction_refs=[LyingDigest("invalid")],
+        )
