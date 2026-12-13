@@ -9819,7 +9819,7 @@ def test_v3_taxonomy_proposal_replays_chunked_artifact_payload_map_and_blobs_bef
     assert len(port.snapshots) == before_snapshots
 
 
-def test_v3_taxonomy_proposal_replays_existing_interaction_event_before_commit() -> None:
+def test_v3_taxonomy_proposal_replays_existing_interaction_event_before_commit(monkeypatch: pytest.MonkeyPatch) -> None:
     from sfra_memory.event_ledger_payload_index import EventLedgerPayloadChunkIndex
     from sfra_memory.event_ledger_v3_store import (
         _load_v3_writer,
@@ -10573,7 +10573,8 @@ def test_v3_taxonomy_activation_replans_after_competing_event_append() -> None:
     assert interaction.sequence == proposed.sequence + 1
     assert activated.sequence == interaction.sequence + 1
     assert activated.commit_sha == port.head
-    assert race["commit_attempts"] == 2
+    # Count all calls: stale activation, nested competitor append, retried activation.
+    assert race["commit_attempts"] == 3
     assert port.commits == 3
     assert port.force_used is False
 
