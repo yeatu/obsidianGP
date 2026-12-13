@@ -841,7 +841,7 @@ def test_v3_high_level_interaction_bounds_record_mapping_before_copying():
         def __iter__(self):
             for index in range(60_000):
                 self.iterated += 1
-                yield f"field-{index}"
+                yield f"k{index:x}"
 
         def __getitem__(self, key):
             return 0
@@ -881,7 +881,7 @@ def test_v3_high_level_artifact_bounds_record_mapping_before_copying():
         def __iter__(self):
             for index in range(60_000):
                 self.iterated += 1
-                yield f"field-{index}"
+                yield f"k{index:x}"
 
         def __getitem__(self, key):
             return 0
