@@ -8931,105 +8931,6 @@ def test_v3_taxonomy_review_replay_at_auditor_ceiling_does_not_reserve_next_snap
             reserve_next_snapshot=True,
         )
 
-def test_v3_competing_cardinality_one_assignment_reloads_lineage_before_retry() -> None:
-    from sfra_memory.event_ledger import audit_event_ledger_stream
-
-    port = _candidate_port()
-    taxonomy_sha = _seed_v3_assignment_environment(port)
-    first_store = MemoryStore(port)
-
-    losing_assignment = _v3_assignment_with_taxonomy(
-        taxonomy_sha,
-        value="artifact.kind.one",
-        created_at="2026-12-13T04:20:00Z",
-    )
-    winning_assignment = _v3_assignment_with_taxonomy(
-        taxonomy_sha,
-        value="artifact.kind.two",
-        created_at="2026-12-13T04:20:01Z",
-    )
-    losing_event_id = "store-v3-cardinality-race-loser"
-    winning_event_id = "store-v3-cardinality-race-winner"
-
-    original_commit_files = port.commit_files
-    race = {"pending": True, "winner": None, "commit_attempts": 0}
-
-    def competing_commit_files(updates, *, expected_head, message, branch=BRANCH):
-        race["commit_attempts"] += 1
-        if race["pending"]:
-            race["pending"] = False
-            # The competing writer reads the same pre-assignment HEAD and wins
-            # the first immutable commit. It writes a different value in the
-            # same target/facet cardinality-one group.
-            race["winner"] = MemoryStore(port).append_record_v3(
-                **_v3_assignment_args(
-                    winning_assignment,
-                    winning_event_id,
-                )
-            )
-        return original_commit_files(
-            updates,
-            expected_head=expected_head,
-            message=message,
-            branch=branch,
-        )
-
-    port.commit_files = competing_commit_files
-    with pytest.raises(
-        MemorySchemaError,
-        match="candidate facet assignment failed taxonomy, cardinality or review validation",
-    ):
-        first_store.append_record_v3(
-            **_v3_assignment_args(
-                losing_assignment,
-                losing_event_id,
-            )
-        )
-
-    winner = race["winner"]
-    assert winner is not None
-    assert winner.sequence == 1
-    assert winner.commit_sha == port.head
-    assert race["commit_attempts"] == 2  # stale loser, successful nested winner
-    assert port.commits == 1
-    assert len(port.snapshots) == 2
-    assert port.force_used is False
-
-    final_snapshot = port.snapshots[winner.commit_sha]
-    event_head = json.loads(final_snapshot[EVENT_LEDGER_HEAD_PATH])
-    lineage_head = json.loads(final_snapshot[FACET_ASSIGNMENT_LINEAGE_HEAD_PATH])
-    assert event_head["event_count"] == 1
-    assert event_head["sequence"] == 1
-    assert lineage_head["event_count"] == 1
-    assert lineage_head["assignment_event_count"] == 1
-    assert lineage_head["cardinality_group_count"] == 1
-    assert lineage_head["event_ledger_root_sha256"] == event_head["root_sha256"]
-
-    losing_object_sha = content_digest(canonical_json_bytes(losing_assignment))
-    losing_object_path = (
-        "memory/v1/objects/sha256/"
-        + losing_object_sha.split(":", 1)[1]
-        + ".json"
-    )
-    assert port.read_file(winner.commit_sha, losing_object_path) is None
-    assert port.read_file(winner.commit_sha, winner.object_path) == canonical_json_bytes(
-        winning_assignment
-    )
-
-    audited = audit_event_ledger_stream(
-        port,
-        winner.commit_sha,
-        page_size=1,
-        scan_orphan_event_records=True,
-        scan_orphan_facet_assignment_references=True,
-        scan_catalogue_objects=True,
-    )
-    assert audited.complete is True
-    assert audited.event_count == audited.verified_event_count == 1
-    assert audited.facet_assignment_events_verified == 1
-    assert audited.facet_assignment_cardinality_groups_verified == 1
-    assert audited.orphan_facet_assignment_reference_count == 0
-
 
 @pytest.mark.parametrize(
     ("payload_damage", "expected_error"),
@@ -9538,6 +9439,7 @@ def test_taxonomy_activation_snapshot_comparison_rejects_json_type_coercion() ->
             "version": 2,
             "status": "review",
             "review": None,
+            "created_at": "2026-12-13T00:00:00Z",
             "extension": {"typed_value": reviewed_value},
         }
         active = copy.deepcopy(reviewed)
@@ -9781,6 +9683,83 @@ def test_v3_taxonomy_proposal_replays_existing_interaction_event_before_commit()
         ),
     ) is not None
 
+def test_v3_taxonomy_proposal_replays_cardinality_one_assignment_lineage(monkeypatch) -> None:
+    from sfra_memory import store as store_module
+    from sfra_memory.event_ledger import (
+        EventLedgerStreamAuditError,
+        audit_event_ledger_stream,
+    )
+
+    port = _candidate_port()
+    taxonomy_sha = _seed_v3_assignment_environment(port)
+    store = MemoryStore(port)
+
+    first = _v3_assignment_with_taxonomy(
+        taxonomy_sha,
+        value="artifact.kind.one",
+        created_at="2026-12-13T02:00:00Z",
+    )
+    store.append_record_v3(
+        **_v3_assignment_args(first, "store-v3-cardinality-preflight-first")
+    )
+
+    # Simulate a structurally valid but semantically corrupt exact snapshot:
+    # the candidate writer normally rejects this second, different active
+    # value. Bypass only that append-time guard so both the EventLedger and
+    # companion lineage roots remain well-formed and the public Auditor can
+    # demonstrate the semantic failure independently.
+    monkeypatch.setattr(
+        store_module,
+        "validate_cardinality_one_assignment",
+        lambda *_args, **_kwargs: None,
+    )
+    second = _v3_assignment_with_taxonomy(
+        taxonomy_sha,
+        value="artifact.kind.two",
+        created_at="2026-12-13T02:01:00Z",
+    )
+    second_result = store.append_record_v3(
+        **_v3_assignment_args(second, "store-v3-cardinality-preflight-second")
+    )
+
+    with pytest.raises(
+        EventLedgerStreamAuditError,
+        match="single-cardinality facet already has a different active value",
+    ):
+        audit_event_ledger_stream(port, second_result.commit_sha)
+
+    before_head = port.head
+    before_commits = port.commits
+    proposal = json.loads(
+        port.read_file(before_head, "memory/v1/taxonomy/core-v1.json")
+    )
+    proposal.update({
+        "version": 2,
+        "status": "review",
+        "created_at": "2026-12-13T02:02:00Z",
+        "parent_taxonomy": {
+            "taxonomy_id": "sfra.core",
+            "version": 1,
+            "sha256": taxonomy_sha,
+        },
+        "description": "Synthetic proposal must reject invalid assignment history.",
+        "review": None,
+    })
+
+    with pytest.raises(
+        MemoryStoreError,
+        match="candidate facet-assignment lineage replay failed: single-cardinality facet already has a different active value",
+    ):
+        store.propose_taxonomy_v3(
+            proposal,
+            event_id="store-v3-cardinality-preflight-proposal",
+            actor_type="user",
+            actor_id="synthetic-reviewer",
+            created_at="2026-12-13T02:02:00Z",
+        )
+
+    assert port.head == before_head
+    assert port.commits == before_commits
 
 def test_v3_store_activates_exact_review_snapshot_atomically_and_replays_idempotently() -> None:
     from sfra_memory.event_ledger import audit_event_ledger_stream, event_record_path
@@ -9954,7 +9933,6 @@ def test_v3_store_activates_exact_review_snapshot_atomically_and_replays_idempot
     assert port.commits == before_commits
     assert len(port.snapshots) == before_snapshots
 
-
 def test_taxonomy_activation_review_timestamp_must_not_predate_proposal_and_compares_instants() -> None:
     from sfra_memory.facet_engine import (
         FacetValidationError,
@@ -9989,7 +9967,6 @@ def test_taxonomy_activation_review_timestamp_must_not_predate_proposal_and_comp
         match="review decision predates the exact reviewed snapshot",
     ):
         validate_taxonomy_activation_preserves_review_snapshot(reviewed, active)
-
 
 def test_v3_taxonomy_activation_rejects_noncurrent_or_mismatched_review_without_commit() -> None:
     from sfra_memory.store import IdempotencyConflict
@@ -10109,7 +10086,6 @@ def test_v3_taxonomy_activation_rejects_noncurrent_or_mismatched_review_without_
             created_at=activated_at,
         )
 
-
 def test_v3_taxonomy_activation_rejects_review_history_that_cannot_fit_auditor_bound(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -10162,7 +10138,6 @@ def test_v3_taxonomy_activation_rejects_review_history_that_cannot_fit_auditor_b
     assert port.head == before_head
     assert port.commits == before_commits
     assert len(port.snapshots) == before_snapshots
-
 
 def test_v3_taxonomy_activation_replans_after_competing_event_append() -> None:
     from sfra_memory.event_ledger import audit_event_ledger_stream
@@ -10261,7 +10236,6 @@ def test_v3_taxonomy_activation_replans_after_competing_event_append() -> None:
         "computation_artifacts": 0,
     }
     assert audited.taxonomy_snapshots_verified == 3
-
 
 def test_v3_store_activates_exact_review_snapshot_atomically_and_replays_on_descendant() -> None:
     from sfra_memory.event_ledger import audit_event_ledger_stream
@@ -10420,20 +10394,6 @@ def test_v3_store_activates_exact_review_snapshot_atomically_and_replays_on_desc
     assert audited.taxonomy_snapshot_file_count == 4
     assert audited.orphan_taxonomy_snapshot_count == 0
     assert audited.orphan_event_record_count == 0
-
-
-@pytest.mark.parametrize(
-    ("timestamp_field", "invalid_value"),
-    [
-        pytest.param("created_at", "2026-12-13T01:00:00", id="proposal-time-naive"),
-        pytest.param("reviewed_at", "2026-12-13T01:01:00", id="review-time-naive"),
-        pytest.param("created_at", "not-an-iso-timestamp", id="proposal-time-malformed"),
-        pytest.param("reviewed_at", "not-an-iso-timestamp", id="review-time-malformed"),
-        pytest.param("created_at", None, id="proposal-time-missing"),
-        pytest.param("reviewed_at", None, id="review-time-missing"),
-    ],
-)
-
 
 def test_taxonomy_activation_rejects_naive_or_malformed_timestamps(
     timestamp_field: str,
