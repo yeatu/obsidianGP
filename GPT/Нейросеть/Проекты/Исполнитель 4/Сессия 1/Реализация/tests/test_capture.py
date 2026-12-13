@@ -20,7 +20,7 @@ from sfra_memory.capture import (
     write_computation_artifact_to_inbox,
 )
 from sfra_memory.canonical import canonical_json_bytes, content_digest
-from sfra_memory.write_request import MAX_PAYLOAD_BYTES
+from sfra_memory.write_request import MAX_PAYLOAD_BYTES, MAX_REQUEST_BYTES
 
 
 def _source_binding(**extra):
@@ -1137,7 +1137,7 @@ def test_capture_builder_rejects_non_string_scalar_contract_fields(
 def test_capture_mapping_preflights_metadata_bytes_before_copy() -> None:
     from sfra_memory.capture import _source_binding
 
-    oversized = "x" * (MAX_PAYLOAD_BYTES + 1)
+    oversized = "x" * (MAX_REQUEST_BYTES + 1)
     with pytest.raises(CaptureError, match="source_binding is not a safe bounded mapping"):
         _source_binding({
             "repository": "yeatu/obsidianGP",
@@ -1170,9 +1170,14 @@ def test_bounded_capture_payload_preflights_bytes_before_canonical_serialization
         )
 
 
-def test_capture_mapping_rejects_oversized_key_before_value_lookup() -> None:
+def test_capture_mapping_rejects_oversized_key_before_value_lookup(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     from collections.abc import Mapping
+    import sfra_memory.capture as capture_module
     from sfra_memory.capture import _source_binding
+
+    monkeypatch.setattr(capture_module, "MAX_REQUEST_BYTES", 16)
 
     class OversizedKey(str):
         def __eq__(self, other: object) -> bool:
