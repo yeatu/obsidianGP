@@ -555,3 +555,53 @@ def test_taxonomy_version_continuity_preserves_existing_facet_semantics():
             facet_id="subject",
             assignment_value="person",
         )
+
+
+
+def test_taxonomy_lineage_rejects_digestless_legacy_predecessor_on_version_change():
+    from sfra_memory.facet_engine import (
+        FacetValidationError,
+        validate_assignment_taxonomy_lineage,
+    )
+
+    predecessor = {
+        "assignment_id": "sha256:" + "a" * 64,
+        "facet_id": "subject",
+        "value": "person",
+        "taxonomy": {
+            "taxonomy_id": "demo",
+            "version": 1,
+            "taxonomy_sha256": None,
+        },
+    }
+    successor = {
+        "assignment_id": "sha256:" + "b" * 64,
+        "facet_id": "subject",
+        "value": "person",
+        "taxonomy": {
+            "taxonomy_id": "demo",
+            "version": 2,
+            "taxonomy_sha256": "sha256:" + "c" * 64,
+        },
+    }
+    current = {
+        **taxonomy(status="review"),
+        "version": 2,
+        "parent_taxonomy": {
+            "taxonomy_id": "demo",
+            "version": 1,
+            "sha256": "sha256:" + "d" * 64,
+        },
+    }
+
+    def must_not_guess_snapshot(*_args):
+        raise AssertionError("digest-less assignment must not be resolved by version alone")
+
+    with pytest.raises(FacetValidationError, match="assignment taxonomy lineage reference is invalid"):
+        validate_assignment_taxonomy_lineage(
+            predecessor,
+            successor,
+            current,
+            current_taxonomy_sha256="sha256:" + "c" * 64,
+            load_taxonomy_snapshot=must_not_guess_snapshot,
+        )

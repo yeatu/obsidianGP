@@ -68,6 +68,10 @@ The v2 HEAD declares `format="sfra.memory.facet-assignment-lineage-head.v2"` and
 
 The v1 and v2 descriptor validators require exact field sets, key-algorithm identifiers, valid non-negative counts, consistent root cardinalities, node bounds and a valid final assignment sequence. Unknown versions or mixed v1/v2 fields fail closed.
 
+## Digest-less historical assignments
+
+A historical assignment whose taxonomy reference has no `taxonomy_sha256` cannot be rebound to a different taxonomy version by ID/version or EventLedger position alone. Cross-version successor validation therefore fails closed unless the predecessor and every parent snapshot are identified by their exact immutable digests. This preserves old schema readability without treating an unverifiable historical taxonomy as a compatible ancestor. Any backfill of missing snapshot identities requires a separately reviewed, exact-snapshot migration.
+
 ## Cardinality replay and bounded reads
 
 `validate_cardinality_one_assignment` accepts an explicit prior reference during ordered replay. The Auditor and taxonomy preflight keep one current reference per cardinality group and pass it with `use_prior_reference=True`. This avoids restarting at the first representative for every EventRecord. Store appends read the latest cardinality representative directly, with one-time normalization for a legacy v1 first-representative root.
