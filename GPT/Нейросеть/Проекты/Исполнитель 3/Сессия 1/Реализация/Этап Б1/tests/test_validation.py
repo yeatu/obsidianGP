@@ -516,3 +516,51 @@ def test_literal_task_marker_finds_raw_text_close_after_unfinished_tag_like_cont
         raw_text + "\n- [ ] visible after outer close",
         ("- [ ]",),
     )
+
+
+def test_literal_task_marker_keeps_split_raw_text_opener_active_until_close():
+    raw_text = (
+        "<div>\n"
+        "<script\n"
+        ' type="text/javascript">\n'
+        'const value = "</div>";\n'
+        "</script><!-- </div> -->\n"
+        "- [ ] remains inside the outer HTML block\n"
+        "</div>"
+    )
+
+    assert not has_literal_task_marker(raw_text, ("- [ ]",))
+    assert has_literal_task_marker(
+        raw_text + "\n- [ ] visible after outer close",
+        ("- [ ]",),
+    )
+
+
+def test_literal_task_marker_handles_split_raw_text_opener_and_split_closer():
+    raw_text = (
+        "<div>\n"
+        "<script\n"
+        ' type="text/javascript">\n'
+        'const value = "</div>";\n'
+        "</script\n"
+        "><!-- </div> -->\n"
+        "- [ ] remains inside the outer HTML block\n"
+        "</div>"
+    )
+
+    assert not has_literal_task_marker(raw_text, ("- [ ]",))
+    assert has_literal_task_marker(
+        raw_text + "\n- [ ] visible after outer close",
+        ("- [ ]",),
+    )
+
+
+def test_literal_task_marker_recognizes_outer_close_after_split_raw_text_opener():
+    raw_text = (
+        "<div>\n"
+        "<script\n"
+        ' type="text/javascript">const value = 1;</script></div>\n'
+        "- [ ] visible after outer close"
+    )
+
+    assert has_literal_task_marker(raw_text, ("- [ ]",))
