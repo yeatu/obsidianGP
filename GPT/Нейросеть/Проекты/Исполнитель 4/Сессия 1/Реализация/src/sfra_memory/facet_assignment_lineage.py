@@ -826,7 +826,10 @@ class FacetAssignmentLineageIndex:
             else:
                 new_roots.append(self.reviewed_successors.root)
 
-            if cardinality_group_key is None:
+            if prior_assignment_ref is not None or cardinality_group_key is None:
+                # Another EventRecord may reference an existing immutable
+                # assignment object. It is not a transition and must not move
+                # the cardinality root away from the latest successor leaf.
                 new_roots.append(self.cardinality_groups.root)
             elif self.cardinality_groups.get(cardinality_group_key) is None:
                 new_roots.append(
