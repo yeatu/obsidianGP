@@ -708,3 +708,36 @@ def test_v2_query_knowledge_records_keeps_legacy_typed_assignment_on_latest_revi
     by_record_id = {item["record"]["record_id"]: item for item in selected}
     assert by_record_id[original["record_id"]]["facet_assignments"] == []
     assert by_record_id[latest["record_id"]]["facet_assignments"] == [assignment]
+
+def test_legacy_v2_reader_does_not_trust_unindexed_successor_to_hide_predecessor() -> None:
+    entity = _entity_record(
+        "fixture/legacy-v2/unindexed-successor",
+        "Synthetic legacy-v2 assignment target",
+    )
+    target_id = entity["body"]["entity"]["entity_id"]
+    predecessor = _assignment(target_id)
+    successor = _assignment(target_id)
+    successor["created_at"] = "2026-12-11T00:00:02Z"
+    successor["supersedes"] = predecessor["assignment_id"]
+    successor["assignment_id"] = logical_record_id(successor, "assignment_id")
+
+    port = _registry_port([entity], [predecessor, successor])
+    reader = MemoryReader(port)
+    result = reader.query_knowledge_records(
+        [{"facet_id": "entity.kind", "value": "person"}],
+        states=("proposed",),
+        limit=10,
+        commit_sha=COMMIT,
+    )
+
+    assert result["total_matches"] == 1
+    assert result["results"][0]["record"]["record_id"] == entity["record_id"]
+    assert [
+        item["assignment_id"]
+        for item in result["results"][0]["facet_assignments"]
+    ] == [
+        predecessor["assignment_id"],
+        successor["assignment_id"],
+    ]
+    assert reader._validated_assignment_successor_ids[COMMIT] == frozenset()
+
