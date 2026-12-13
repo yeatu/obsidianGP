@@ -686,6 +686,43 @@ def test_v3_store_bounds_caller_record_mapping_before_copying():
     assert len(port.snapshots) == 1
 
 
+
+def test_v3_store_bypasses_dict_subclass_methods_for_inputs():
+    class UntrustedDict(dict):
+        def __iter__(self):
+            raise AssertionError("caller-controlled __iter__ must not run")
+
+        def __getitem__(self, key):
+            raise AssertionError("caller-controlled __getitem__ must not run")
+
+        def __len__(self):
+            raise AssertionError("caller-controlled __len__ must not run")
+
+        def items(self):
+            raise AssertionError("caller-controlled items() must not run")
+
+        def get(self, key, default=None):
+            raise AssertionError("caller-controlled get() must not run")
+
+    record, chunks = _chunked_interaction()
+    untrusted_record = UntrustedDict(record)
+    untrusted_chunks = UntrustedDict(chunks)
+    port = _candidate_port()
+
+    result = MemoryStore(port).append_record_v3(
+        **_append_args(
+            "store-v3-dict-subclass-inputs",
+            untrusted_record,
+            untrusted_chunks,
+        )
+    )
+
+    assert result.commit_sha == port.head
+    assert result.sequence == 1
+    assert port.commits == 1
+
+
+
 def test_v3_store_bounds_caller_payload_mapping_before_copying():
     from collections.abc import Mapping
 
