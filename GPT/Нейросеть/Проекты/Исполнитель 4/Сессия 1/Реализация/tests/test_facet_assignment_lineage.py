@@ -367,6 +367,7 @@ def test_cardinality_one_representative_preserves_v1_value_equality_and_grouping
         assignment_id=sha(b"second-id"),
         value=1.0,
     )
+    same_value["supersedes"] = existing_id
     validate_cardinality_one_assignment(
         index,
         same_value,
@@ -378,6 +379,7 @@ def test_cardinality_one_representative_preserves_v1_value_equality_and_grouping
         assignment_id=sha(b"third-id"),
         value=2,
     )
+    different_value["supersedes"] = existing_id
     with pytest.raises(FacetAssignmentLineageConflict, match="different active value"):
         validate_cardinality_one_assignment(
             index,
@@ -396,8 +398,8 @@ def test_cardinality_one_representative_preserves_v1_value_equality_and_grouping
         state="superseded",
         value=2,
     )
-    assert cardinality_group_key_for_assignment(rejected, cardinality_one=True) is None
-    assert cardinality_group_key_for_assignment(superseded, cardinality_one=True) is None
+    assert cardinality_group_key_for_assignment(rejected, cardinality_one=True) == group_key
+    assert cardinality_group_key_for_assignment(superseded, cardinality_one=True) == group_key
     assert cardinality_group_key_for_assignment(existing, cardinality_one=False) is None
 
     # Taxonomy version is intentionally absent from the v1 target+facet group key.
