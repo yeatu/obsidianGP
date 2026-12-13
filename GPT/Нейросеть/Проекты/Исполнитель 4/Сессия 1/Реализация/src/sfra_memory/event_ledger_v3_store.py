@@ -1225,6 +1225,8 @@ def append_record_v3(
                     next_sequence=assignment_lineage_reference.sequence,
                     knowledge_index_pair=knowledge_index_pair,
                     knowledge_record_count=knowledge_record_count,
+                    require_target_content_hash=True,
+                    allow_proposal_continuation=True,
                     replay_reference=(
                         assignment_lineage_reference.sequence,
                         assignment_lineage_reference.event_sha256,
@@ -1291,6 +1293,8 @@ def append_record_v3(
                 next_sequence=sequence,
                 knowledge_index_pair=knowledge_index_pair,
                 knowledge_record_count=knowledge_record_count,
+                require_target_content_hash=True,
+                allow_proposal_continuation=True,
             )
         try:
             previous_event_sha = writer.tail_event_sha256
@@ -1335,6 +1339,7 @@ def append_record_v3(
                     assignment_id=computed_id,
                     predecessor_assignment_id=predecessor_id,
                     cardinality_group_key=cardinality_group_key,
+                    review_decision=supplied.get("state") in {"confirmed", "rejected", "disputed"},
                 ):
                     raise MemoryStoreError(
                         "new v3 facet-assignment event unexpectedly resolved as an exact lineage replay"
