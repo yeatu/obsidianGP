@@ -559,10 +559,13 @@ def _prepare_payload(
                     path, chunk = item
                 else:
                     path = item
-                    chunk = additional_objects[path]
-                if not isinstance(path, str):
+                # All supported canonical payload paths are at most 106
+                # characters (the sharded interactions path is the longest).
+                # Check the builtin string length before copying a str subclass
+                # or asking an untrusted Mapping to materialize its value.
+                if not isinstance(path, str) or str.__len__(path) > 106:
                     raise MemoryStoreError(
-                        "additional payload chunks must map canonical paths to non-empty bytes"
+                        "additional payload chunks must map bounded canonical paths to non-empty bytes"
                     )
                 # Normalize str subclasses to their builtin string value.
                 # Their custom hash/equality may otherwise let two identical
@@ -573,6 +576,8 @@ def _prepare_payload(
                     raise MemoryStoreError(
                         "additional payload object mapping contains a duplicate path"
                     )
+                if not is_builtin_dict:
+                    chunk = additional_objects[path]
                 if type(chunk) is not bytes or not chunk:
                     raise MemoryStoreError(
                         "additional payload chunks must map canonical paths to non-empty bytes"
