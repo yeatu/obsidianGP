@@ -188,15 +188,30 @@ def _read_source_markdown(
             os.close(descriptor)
 
 
-def read_markdown_file(path: Path) -> str:
-    """Read one bounded regular Markdown file without following a final symlink."""
+def read_markdown_file(
+    path: Path,
+    *,
+    max_bytes: int | None = None,
+) -> str:
+    """Read UTF-8 while preserving line endings.
+
+    With no limit, retain the legacy CLI/indexer behavior. Callers handling
+    untrusted or preflighted source inventories can opt into a bounded,
+    no-follow read by supplying max_bytes.
+    """
     path = Path(path)
+    if max_bytes is None:
+        with path.open("r", encoding="utf-8", newline="") as handle:
+            return handle.read()
+    if isinstance(max_bytes, bool) or not isinstance(max_bytes, int) or max_bytes < 0:
+        raise ValueError("max_bytes must be a non-negative integer")
+
     descriptor: int | None = None
     try:
         before_path = path.lstat()
         if not stat.S_ISREG(before_path.st_mode):
             raise ValueError("Markdown source must be a regular file")
-        if before_path.st_size > MAX_MARKDOWN_DOCUMENT_BYTES:
+        if before_path.st_size > max_bytes:
             raise ValueError("Markdown document exceeds the configured byte limit")
         flags = (
             os.O_RDONLY
@@ -212,7 +227,7 @@ def read_markdown_file(path: Path) -> str:
             or _stat_signature(before) != _stat_signature(before_path)
         ):
             raise ValueError("Markdown source changed before it was read")
-        if before.st_size > MAX_MARKDOWN_DOCUMENT_BYTES:
+        if before.st_size > max_bytes:
             raise ValueError("Markdown document exceeds the configured byte limit")
 
         chunks: list[bytes] = []
@@ -220,12 +235,12 @@ def read_markdown_file(path: Path) -> str:
         while True:
             chunk = os.read(
                 descriptor,
-                min(1024 * 1024, MAX_MARKDOWN_DOCUMENT_BYTES + 1 - total),
+                min(1024 * 1024, max_bytes + 1 - total),
             )
             if not chunk:
                 break
             total += len(chunk)
-            if total > MAX_MARKDOWN_DOCUMENT_BYTES:
+            if total > max_bytes:
                 raise ValueError("Markdown document exceeds the configured byte limit")
             chunks.append(chunk)
 
