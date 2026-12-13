@@ -14046,3 +14046,156 @@ def test_v3_cardinality_one_assignment_continues_across_review_to_active_snapsho
             legacy_assignment,
             fallback=current_taxonomy,
         )
+
+def test_v3_reader_validates_historical_assignments_against_exact_taxonomy_ancestors() -> None:
+    from sfra_memory.event_ledger import audit_event_ledger_stream
+    from sfra_memory.reader import MemoryReader
+
+    port = _candidate_port()
+    initial_taxonomy_sha = _seed_v3_assignment_environment(port)
+    store = MemoryStore(port)
+
+    historical_assignment = _v3_assignment_with_taxonomy(
+        initial_taxonomy_sha,
+        created_at="2026-12-13T04:50:00Z",
+    )
+    assigned = store.append_record_v3(
+        **_v3_assignment_args(
+            historical_assignment,
+            "store-v3-reader-historical-taxonomy-assignment",
+        )
+    )
+    assert assigned.sequence == 1
+
+    initial_taxonomy = json.loads(
+        port.read_file(
+            assigned.commit_sha,
+            "memory/v1/taxonomy/core-v1.json",
+        )
+    )
+    proposal_time = "2026-12-13T04:51:00Z"
+    taxonomy_proposal = dict(initial_taxonomy)
+    taxonomy_proposal.update({
+        "version": 2,
+        "status": "review",
+        "created_at": proposal_time,
+        "parent_taxonomy": {
+            "taxonomy_id": "sfra.core",
+            "version": 1,
+            "sha256": initial_taxonomy_sha,
+        },
+        "description": "Synthetic v2 taxonomy preserving the exact v1 assignment history.",
+        "review": None,
+    })
+    proposed = store.propose_taxonomy_v3(
+        taxonomy_proposal,
+        event_id="store-v3-reader-historical-taxonomy-proposal",
+        actor_type="user",
+        actor_id="synthetic-owner",
+        created_at=proposal_time,
+    )
+    assert proposed.sequence == 2
+
+    # A proposal may be appended while the exact v2 taxonomy is in review.
+    # Use another target so this is a new cardinality-one group, not a
+    # cross-version successor transition.
+    review_assignment = _v3_assignment_with_taxonomy(
+        proposed.object_sha256,
+        created_at="2026-12-13T04:51:30Z",
+    )
+    review_assignment["taxonomy"].update({
+        "taxonomy_id": "sfra.core",
+        "version": 2,
+        "taxonomy_sha256": proposed.object_sha256,
+    })
+    review_assignment["target"]["target_id"] = "artifact-2"
+    review_assignment["assignment_id"] = logical_record_id(
+        review_assignment,
+        "assignment_id",
+    )
+    review_assigned = store.append_record_v3(
+        **_v3_assignment_args(
+            review_assignment,
+            "store-v3-reader-historical-review-taxonomy-assignment",
+        )
+    )
+    assert review_assigned.sequence == 3
+
+    activated_at = "2026-12-13T04:52:00Z"
+    activated = store.activate_taxonomy_v3(
+        taxonomy_id="sfra.core",
+        version=2,
+        reviewer="synthetic-owner",
+        reviewed_at=activated_at,
+        event_id="store-v3-reader-historical-taxonomy-activation",
+        actor_type="user",
+        actor_id="synthetic-owner",
+        created_at=activated_at,
+    )
+    assert activated.sequence == 4
+
+    reader = MemoryReader(port)
+    head, catalogue = reader._snapshot(activated.commit_sha, allow_v2=True)
+    current_taxonomy = reader._load_current_taxonomy(head, catalogue)
+    ancestry = reader._load_candidate_taxonomy_ancestry(
+        head,
+        catalogue,
+        current_taxonomy,
+    )
+    assert ancestry[initial_taxonomy_sha]["version"] == 1
+    assert ancestry[initial_taxonomy_sha]["status"] == "draft"
+    assert ancestry[activated.object_sha256]["version"] == 2
+    assert ancestry[activated.object_sha256]["status"] == "active"
+    assert ancestry[proposed.object_sha256]["version"] == 2
+    assert ancestry[proposed.object_sha256]["status"] == "review"
+
+    # The append-only assignment family still contains both v1 and v2-review
+    # objects. The
+    # Reader must validate it against its exact v1 ancestor rather than trying
+    # to reinterpret it with the v2 active taxonomy.
+    historical_items = reader._candidate_v2_facet_assignments(
+        head,
+        catalogue,
+        current_taxonomy,
+    )
+    assert len(historical_items) == 2
+    assignment_by_id = {
+        item["assignment_id"]: item
+        for _digest, item in historical_items
+    }
+    assert assignment_by_id[historical_assignment["assignment_id"]]["taxonomy"] == {
+        "taxonomy_id": "sfra.core",
+        "version": 1,
+        "taxonomy_sha256": initial_taxonomy_sha,
+    }
+    assert assignment_by_id[review_assignment["assignment_id"]]["taxonomy"] == {
+        "taxonomy_id": "sfra.core",
+        "version": 2,
+        "taxonomy_sha256": proposed.object_sha256,
+    }
+
+    # The public listing is scoped by logical taxonomy version. The v1
+    # record remains validated history but is not presented as a v2 result;
+    # the v2 review assignment remains valid because activation preserves its
+    # exact reviewed snapshot semantics.
+    current_assignments = reader.list_facet_assignments(
+        commit_sha=activated.commit_sha,
+    )
+    assert len(current_assignments) == 1
+    assert current_assignments[0]["record"]["assignment_id"] == review_assignment["assignment_id"]
+
+    audited = audit_event_ledger_stream(
+        port,
+        activated.commit_sha,
+        page_size=1,
+        scan_orphan_event_records=True,
+        scan_orphan_taxonomy_snapshots=True,
+        scan_orphan_facet_assignment_references=True,
+        scan_catalogue_objects=True,
+    )
+    assert audited.complete is True
+    assert audited.event_count == audited.verified_event_count == 4
+    assert audited.facet_assignment_events_verified == 2
+    assert audited.taxonomy_snapshots_verified == 3
+    assert audited.orphan_taxonomy_snapshot_count == 0
+    assert audited.orphan_facet_assignment_reference_count == 0
