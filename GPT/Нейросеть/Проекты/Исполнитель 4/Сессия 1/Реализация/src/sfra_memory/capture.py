@@ -281,8 +281,8 @@ def _reject_duplicate_manifest_pairs(pairs: list[tuple[str, Any]]) -> dict[str, 
 def _timestamp(value: str | None) -> str:
     if value is None:
         return datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
-    if not isinstance(value, str):
-        raise CaptureError("created_at must be an ISO 8601 string")
+    if not isinstance(value, str) or len(value) > 64:
+        raise CaptureError("created_at must be a bounded ISO 8601 string")
     try:
         parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
     except ValueError:
@@ -295,10 +295,15 @@ def _timestamp(value: str | None) -> str:
 def _source_binding(value: Mapping[str, Any]) -> dict[str, Any]:
     if not isinstance(value, Mapping):
         raise CaptureError("source_binding must be a mapping")
+    normalized, _binding_bytes = _bounded_capture_json(
+        value,
+        label="source_binding",
+        maximum_bytes=MAX_REQUEST_BYTES,
+    )
     allowed = {"repository", "branch", "commit_sha", "scope", "source_inventory_sha256", "snapshot_id"}
-    if set(value) - allowed or not {"repository", "branch", "commit_sha", "scope"}.issubset(value):
+    if set(normalized) - allowed or not {"repository", "branch", "commit_sha", "scope"}.issubset(normalized):
         raise CaptureError("source_binding fields do not match the v1 contract")
-    result = dict(value)
+    result = normalized
     if not isinstance(result["repository"], str) or not result["repository"].strip():
         raise CaptureError("source_binding.repository must be non-empty")
     if result["branch"] != "main" or result["scope"] != "ГП/":
@@ -315,10 +320,15 @@ def _source_binding(value: Mapping[str, Any]) -> dict[str, Any]:
 def _producer(value: Mapping[str, Any]) -> dict[str, Any]:
     if not isinstance(value, Mapping):
         raise CaptureError("producer must be a mapping")
+    normalized, _producer_bytes = _bounded_capture_json(
+        value,
+        label="producer metadata",
+        maximum_bytes=MAX_REQUEST_BYTES,
+    )
     allowed = {"component", "version", "schema_version", "configuration_sha256"}
-    if set(value) - allowed or not {"component", "version"}.issubset(value):
+    if set(normalized) - allowed or not {"component", "version"}.issubset(normalized):
         raise CaptureError("producer fields do not match the v1 contract")
-    result = dict(value)
+    result = normalized
     for field in ("component", "version"):
         if not isinstance(result[field], str) or not result[field].strip():
             raise CaptureError(f"producer.{field} must be non-empty")
@@ -336,7 +346,9 @@ def _node_refs(values: Sequence[Mapping[str, Any]]) -> list[dict[str, str]]:
         raise CaptureError("node_refs must be a sequence")
     result: list[dict[str, str]] = []
     seen: set[tuple[str, str, str | None]] = set()
-    for item in values:
+    for index, item in enumerate(values):
+        if index >= _MAX_CAPTURE_JSON_ITEMS:
+            raise CaptureError("node_refs exceeds the configured item-count limit")
         if not isinstance(item, Mapping) or set(item) - {"node_id", "content_hash", "role"}:
             raise CaptureError("node_ref is malformed")
         node_id = item.get("node_id")
@@ -363,8 +375,10 @@ def _digest_refs(values: Sequence[str], label: str) -> list[str]:
     if isinstance(values, (str, bytes)) or not isinstance(values, Sequence):
         raise CaptureError(f"{label} must be a sequence")
     result: list[str] = []
-    for value in values:
-        if not isinstance(value, str) or not _SHA256_RE.fullmatch(value):
+    for index, value in enumerate(values):
+        if index >= _MAX_CAPTURE_JSON_ITEMS:
+            raise CaptureError(f"{label} exceeds the configured item-count limit")
+        if not isinstance(value, str) or len(value) != 71 or not _SHA256_RE.fullmatch(value):
             raise CaptureError(f"{label} entries must be SHA-256 references")
         if value not in result:
             result.append(value)
@@ -385,7 +399,7 @@ def build_computation_artifact_request(
     created_at: str | None = None,
 ) -> dict[str, Any]:
     """Build an immutable write request and content-addressed payload reference."""
-    if not isinstance(request_id, str) or not _REQUEST_ID_RE.fullmatch(request_id):
+    if not isinstance(request_id, str) or len(request_id) > 128 or not _REQUEST_ID_RE.fullmatch(request_id):
         raise CaptureError("request_id is invalid")
     if artifact_kind not in _ARTIFACT_KINDS:
         raise CaptureError("artifact_kind is unsupported")
