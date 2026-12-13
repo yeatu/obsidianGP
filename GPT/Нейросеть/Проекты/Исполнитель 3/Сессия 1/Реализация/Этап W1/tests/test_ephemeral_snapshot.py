@@ -1810,6 +1810,26 @@ def test_source_root_symlink_has_a_safe_code(tmp_path: Path):
     assert captured.value.diagnostic_code == "EPHEMERAL_SOURCE_ROOT_ERROR"
 
 
+def test_source_root_symlink_parent_is_rejected_before_resolution(tmp_path: Path):
+    checkout, source, source_sha = _source_checkout(tmp_path)
+    linked_parent = tmp_path / "linked-checkout"
+    linked_parent.symlink_to(checkout, target_is_directory=True)
+    source_through_link = linked_parent / "ГП"
+    workspace = tmp_path / "runner-symlink-parent"
+
+    with pytest.raises(EphemeralSnapshotError) as captured:
+        build_ephemeral_pinned_snapshot(
+            vault_git_root=checkout,
+            vault_root=source_through_link,
+            workspace_root=workspace,
+            source_commit_sha=source_sha,
+            workflow_run_id="synthetic-source-parent-symlink",
+        )
+
+    assert captured.value.diagnostic_code == "EPHEMERAL_SOURCE_ROOT_ERROR"
+    assert not workspace.exists()
+
+
 def test_source_special_file_has_a_safe_code(tmp_path: Path):
     import os
     from sfra_web_adapter.ephemeral_snapshot import _validate_source_tree
