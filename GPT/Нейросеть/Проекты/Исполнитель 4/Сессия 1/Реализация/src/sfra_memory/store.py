@@ -199,30 +199,44 @@ def _iter_canonical_json_bytes(
             continue
 
         if task_kind == "dict-next":
-            _kind, mapping, keys, index, depth = task
-            if index >= len(keys):
+            _kind, mapping, items, index, depth, expected_by_identity = task
+            if index >= len(items):
+                try:
+                    current_by_identity = {
+                        id(key): child
+                        for key, child in dict.items(mapping)
+                    }
+                except RuntimeError:
+                    raise CanonicalizationError(
+                        "object keys changed during canonical JSON serialization"
+                    ) from None
                 if (
-                    dict.__len__(mapping) != len(keys)
+                    dict.__len__(mapping) != len(items)
+                    or len(current_by_identity) != len(expected_by_identity)
                     or any(
-                        not dict.__contains__(mapping, key)
-                        for key in keys
+                        identity not in current_by_identity
+                        or current_by_identity[identity] is not expected_value
+                        for identity, expected_value in expected_by_identity.items()
                     )
                 ):
                     raise CanonicalizationError(
-                        "object keys changed during canonical JSON serialization"
+                        "object keys or values changed during canonical JSON serialization"
                     )
                 active_containers.remove(id(mapping))
                 yield emit(b"}")
                 continue
-            key = keys[index]
-            if not dict.__contains__(mapping, key):
-                raise CanonicalizationError(
-                    "object keys changed during canonical JSON serialization"
-                )
-            pending.append(("dict-next", mapping, keys, index + 1, depth))
-            pending.append(("value", dict.__getitem__(mapping, key), depth + 1))
+            canonical_key, _original_key, child = items[index]
+            pending.append((
+                "dict-next",
+                mapping,
+                items,
+                index + 1,
+                depth,
+                expected_by_identity,
+            ))
+            pending.append(("value", child, depth + 1))
             pending.append(("emit", b":"))
-            pending.append(("string", key))
+            pending.append(("string", canonical_key))
             if index:
                 pending.append(("emit", b","))
             continue
@@ -315,41 +329,84 @@ def _iter_canonical_json_bytes(
             if identity in active_containers:
                 raise CanonicalizationError("circular JSON container reference")
             active_containers.add(identity)
-            if maximum_bytes is not None:
-                # Before materializing the sorted key list, compute a lower
-                # bound for the complete object from builtin key lengths:
-                # braces + quoted keys + colons + one-byte values + commas.
-                # This rejects both very wide objects and a single huge key
-                # before list(dict.keys(...)) allocates another reference array.
-                member_count = dict.__len__(item)
-                remaining_bytes = maximum_bytes - emitted_bytes
+            member_count = dict.__len__(item)
+            remaining_bytes = (
+                None if maximum_bytes is None else maximum_bytes - emitted_bytes
+            )
+            if remaining_bytes is not None:
+                # Before materializing sorted key/value pairs, compute a lower
+                # bound for braces, keys, separators and one-byte values.
                 minimum_object_bytes = (
                     2 if member_count == 0 else 1 + 5 * member_count
                 )
                 if minimum_object_bytes > remaining_bytes:
-                    raise MemoryStoreError(
-                        maximum_bytes_error
-                    )
-                for key in dict.keys(item):
+                    raise MemoryStoreError(maximum_bytes_error)
+                try:
+                    for key in dict.keys(item):
+                        if not isinstance(key, str):
+                            raise CanonicalizationError("object has a non-string key")
+                        minimum_object_bytes += str.__len__(key)
+                        if minimum_object_bytes > remaining_bytes:
+                            raise MemoryStoreError(maximum_bytes_error)
+                except RuntimeError:
+                    raise CanonicalizationError(
+                        "object keys changed during canonical JSON serialization"
+                    ) from None
+
+            # Capture immutable key/value pairs through the builtin dict view.
+            # Re-looking up a str subclass key can invoke caller-defined
+            # __hash__/__eq__, even after its canonical string value was read.
+            # Bound capture to the original member count so concurrent growth
+            # cannot allocate an unbounded intermediate list.
+            items: list[tuple[str, Any, Any]] = []
+            expected_by_identity: dict[int, Any] = {}
+            captured_minimum_bytes = (
+                2 if member_count == 0 else 1 + 5 * member_count
+            )
+            try:
+                for key, child in dict.items(item):
+                    if len(items) >= member_count:
+                        raise CanonicalizationError(
+                            "object keys changed during canonical JSON serialization"
+                        )
                     if not isinstance(key, str):
                         raise CanonicalizationError("object has a non-string key")
-                    minimum_object_bytes += str.__len__(key)
-                    if minimum_object_bytes > remaining_bytes:
-                        raise MemoryStoreError(
-                            maximum_bytes_error
-                        )
-            keys = list(dict.keys(item))
-            if any(not isinstance(key, str) for key in keys):
-                raise CanonicalizationError("object has a non-string key")
-            try:
-                # A str subclass may override rich comparison. Sort by the
-                # builtin string value so caller-defined __lt__ cannot change
-                # the canonical key order.
-                keys.sort(key=str.__str__)
-            except TypeError:
-                raise CanonicalizationError("object keys cannot be sorted canonically") from None
+                    key_length = str.__len__(key)
+                    if remaining_bytes is not None:
+                        captured_minimum_bytes += key_length
+                        if captured_minimum_bytes > remaining_bytes:
+                            raise MemoryStoreError(maximum_bytes_error)
+                    canonical_key = str.__str__(key)
+                    items.append((canonical_key, key, child))
+                    expected_by_identity[id(key)] = child
+            except RuntimeError:
+                raise CanonicalizationError(
+                    "object keys changed during canonical JSON serialization"
+                ) from None
+            if len(items) != member_count:
+                raise CanonicalizationError(
+                    "object keys changed during canonical JSON serialization"
+                )
+
+            # Distinct str subclasses can coexist as dict keys when their
+            # custom hashes/equality differ, even if their string values match.
+            items.sort(key=lambda entry: entry[0])
+            if any(
+                items[index - 1][0] == items[index][0]
+                for index in range(1, len(items))
+            ):
+                raise CanonicalizationError(
+                    "object contains duplicate canonical string keys"
+                )
             yield emit(b"{")
-            pending.append(("dict-next", item, keys, 0, depth))
+            pending.append((
+                "dict-next",
+                item,
+                items,
+                0,
+                depth,
+                expected_by_identity,
+            ))
         elif isinstance(item, list):
             if depth >= _MAX_STREAMING_JSON_DEPTH:
                 raise CanonicalizationError(
