@@ -5544,3 +5544,1852 @@ def test_v3_high_level_artifact_writer_fast_forward_retry_preserves_payload_maps
         "facet_assignments": 0,
         "computation_artifacts": 2,
     }
+
+
+def test_v3_store_proposes_taxonomy_atomically_and_audits_without_activation(monkeypatch) -> None:
+    from sfra_memory.event_ledger import audit_event_ledger_stream
+    from sfra_memory import event_ledger_v3_store as event_ledger_v3_store_module
+
+    capacity_timeline_statuses = []
+    original_capacity_preflight = (
+        event_ledger_v3_store_module._preflight_taxonomy_snapshot_capacity
+    )
+
+    def observe_capacity_timeline(
+        candidate_store,
+        commit_sha,
+        *,
+        expected_paths=None,
+        current_taxonomy=None,
+        reserve_next_snapshot=True,
+    ):
+        if expected_paths is not None:
+            capacity_timeline_statuses.append((
+                None if current_taxonomy is None else current_taxonomy.get("status"),
+                reserve_next_snapshot,
+            ))
+        return original_capacity_preflight(
+            candidate_store,
+            commit_sha,
+            expected_paths=expected_paths,
+            current_taxonomy=current_taxonomy,
+            reserve_next_snapshot=reserve_next_snapshot,
+        )
+
+    monkeypatch.setattr(
+        event_ledger_v3_store_module,
+        "_preflight_taxonomy_snapshot_capacity",
+        observe_capacity_timeline,
+    )
+
+    port = _candidate_port()
+    initial_taxonomy_sha = _seed_v3_assignment_environment(port)
+    store = MemoryStore(port)
+    proposal_time = "2026-12-12T16:00:00Z"
+
+    proposal = json.loads(
+        port.snapshots[port.head]["memory/v1/taxonomy/core-v1.json"]
+    )
+    proposal.update({
+        "version": 2,
+        "status": "review",
+        "created_at": proposal_time,
+        "parent_taxonomy": {
+            "taxonomy_id": "sfra.core",
+            "version": 1,
+            "sha256": initial_taxonomy_sha,
+        },
+        "description": "Synthetic candidate V3 taxonomy proposal.",
+        "review": None,
+    })
+
+    invalid_parent = json.loads(json.dumps(proposal))
+    invalid_parent["parent_taxonomy"]["sha256"] = "sha256:" + "f" * 64
+    original_head = port.head
+    with pytest.raises(
+        MemoryStoreError,
+        match="taxonomy proposal must extend the exact current taxonomy snapshot",
+    ):
+        store.propose_taxonomy_v3(
+            invalid_parent,
+            event_id="store-v3-taxonomy-invalid-parent",
+            actor_type="user",
+            actor_id="synthetic-reviewer",
+            created_at=proposal_time,
+        )
+    assert port.head == original_head
+    assert port.commits == 0
+    assert len(port.snapshots) == 1
+
+    proposed = store.propose_taxonomy_v3(
+        proposal,
+        event_id="store-v3-taxonomy-proposal",
+        actor_type="user",
+        actor_id="synthetic-reviewer",
+        created_at=proposal_time,
+    )
+    assert proposed.sequence == 1
+    assert proposed.idempotent_replay is False
+
+    snapshot = port.snapshots[proposed.commit_sha]
+    taxonomy_bytes = canonical_json_bytes(proposal)
+    taxonomy_digest = content_digest(taxonomy_bytes)
+    event = json.loads(snapshot[event_record_path(proposed.event_sha256)])
+    assert event["event_type"] == "facet_taxonomy_proposed"
+    assert event["actor"] == {
+        "actor_type": "user",
+        "actor_id": "synthetic-reviewer",
+    }
+    assert event["target"] == {
+        "target_type": "facet_taxonomy",
+        "target_id": "sfra.core@v2",
+    }
+    assert event["payload_sha256"] == taxonomy_digest
+    assert snapshot[proposed.object_path] == taxonomy_bytes
+    assert snapshot[event_payload_object_path(taxonomy_digest)] == taxonomy_bytes
+
+    catalogue = json.loads(snapshot["memory/v1/catalogue/current.json"])
+    assert catalogue["taxonomy"] == {
+        "taxonomy_id": "sfra.core",
+        "version": 2,
+        "path": proposed.object_path,
+        "sha256": taxonomy_digest,
+        "status": "review",
+    }
+    sidecar_head = json.loads(snapshot[FACET_ASSIGNMENT_LINEAGE_HEAD_PATH])
+    event_head = json.loads(snapshot[EVENT_LEDGER_HEAD_PATH])
+    assert sidecar_head["event_count"] == 1
+    assert sidecar_head["assignment_event_count"] == 0
+    assert sidecar_head["event_ledger_root_sha256"] == event_head["root_sha256"]
+
+    replay = store.propose_taxonomy_v3(
+        proposal,
+        event_id="store-v3-taxonomy-proposal",
+        actor_type="user",
+        actor_id="synthetic-reviewer",
+        created_at=proposal_time,
+    )
+    assert replay.idempotent_replay is True
+    assert replay.commit_sha == proposed.commit_sha
+    assert replay.event_sha256 == proposed.event_sha256
+    assert len(port.snapshots) == 2
+
+    # New proposal capacity uses the writable parent; replay capacity uses
+    # the terminal review snapshot without reserving another history item.
+    assert capacity_timeline_statuses == [("draft", True), ("review", False)]
+
+    interaction = store.append_record_v3(
+        **_append_args(
+            "store-v3-interaction-after-taxonomy-proposal",
+            sample_interaction("candidate taxonomy proposal remains in review"),
+        )
+    )
+    assert interaction.sequence == 2
+
+    # Proposed assignments may use the exact review-state taxonomy version;
+    # activation is required only before a reviewer can confirm an assignment.
+    proposal_taxonomy_sha = content_digest(taxonomy_bytes)
+    assignment = make_candidate_assignment(
+        created_at="2026-12-12T16:01:00Z",
+    )
+    assignment["taxonomy"].update({
+        "version": 2,
+        "taxonomy_sha256": proposal_taxonomy_sha,
+    })
+    assignment["assignment_id"] = logical_record_id(assignment, "assignment_id")
+    assigned = store.append_record_v3(
+        **_v3_assignment_args(
+            assignment,
+            "store-v3-proposed-assignment-on-review-taxonomy",
+        )
+    )
+    assert assigned.sequence == 3
+
+    final_snapshot = port.snapshots[assigned.commit_sha]
+    final_sidecar = json.loads(final_snapshot[FACET_ASSIGNMENT_LINEAGE_HEAD_PATH])
+    final_event_head = json.loads(final_snapshot[EVENT_LEDGER_HEAD_PATH])
+    final_catalogue = json.loads(final_snapshot["memory/v1/catalogue/current.json"])
+    assert final_sidecar["event_count"] == 3
+    assert final_sidecar["assignment_event_count"] == 1
+    assert final_sidecar["event_ledger_root_sha256"] == final_event_head["root_sha256"]
+    assert final_catalogue["taxonomy"]["status"] == "review"
+    assert final_catalogue["taxonomy"]["version"] == 2
+
+    audited = audit_event_ledger_stream(
+        port,
+        assigned.commit_sha,
+        page_size=1,
+        scan_orphan_event_records=True,
+        scan_orphan_taxonomy_snapshots=True,
+        scan_orphan_facet_assignment_references=True,
+        scan_catalogue_objects=True,
+    )
+    assert audited.complete is True
+    assert audited.event_count == audited.verified_event_count == 3
+    assert audited.taxonomy_snapshots_verified == 2
+    assert audited.taxonomy_snapshot_file_count == 2
+    assert audited.facet_assignment_events_verified == 1
+    assert audited.orphan_taxonomy_snapshot_count == 0
+    assert audited.orphan_event_record_count == 0
+    assert audited.orphan_facet_assignment_reference_count == 0
+    assert dict(audited.catalogue_object_family_counts or ()) == {
+        "knowledge_records": 0,
+        "interaction_records": 1,
+        "facet_assignments": 1,
+        "computation_artifacts": 0,
+    }
+
+
+def test_v3_taxonomy_proposal_replans_after_competing_event_append() -> None:
+    from sfra_memory.event_ledger import audit_event_ledger_stream
+
+    port = _candidate_port()
+    initial_taxonomy_sha = _seed_v3_assignment_environment(port)
+    proposal_time = "2026-12-12T16:10:00Z"
+    proposal = json.loads(
+        port.snapshots[port.head]["memory/v1/taxonomy/core-v1.json"]
+    )
+    proposal.update({
+        "version": 2,
+        "status": "review",
+        "created_at": proposal_time,
+        "parent_taxonomy": {
+            "taxonomy_id": "sfra.core",
+            "version": 1,
+            "sha256": initial_taxonomy_sha,
+        },
+        "description": "Synthetic candidate V3 taxonomy proposal after a competing append.",
+        "review": None,
+    })
+
+    original_commit_files = port.commit_files
+    race = {
+        "pending": True,
+        "interaction_result": None,
+        "commit_attempts": 0,
+    }
+
+    def competing_commit_files(updates, *, expected_head, message, branch=BRANCH):
+        race["commit_attempts"] += 1
+        if race["pending"]:
+            race["pending"] = False
+            # A normal V3 interaction wins after taxonomy validation but before
+            # the proposal's expected-head commit.
+            race["interaction_result"] = MemoryStore(port).append_record_v3(
+                **_append_args(
+                    "store-v3-taxonomy-race-interaction",
+                    sample_interaction("competing V3 append precedes taxonomy proposal"),
+                )
+            )
+        return original_commit_files(
+            updates,
+            expected_head=expected_head,
+            message=message,
+            branch=branch,
+        )
+
+    port.commit_files = competing_commit_files
+    proposed = MemoryStore(port).propose_taxonomy_v3(
+        proposal,
+        event_id="store-v3-taxonomy-race-proposal",
+        actor_type="user",
+        actor_id="synthetic-reviewer",
+        created_at=proposal_time,
+    )
+
+    interaction = race["interaction_result"]
+    assert interaction is not None
+    assert interaction.sequence == 1
+    assert proposed.sequence == 2
+    assert proposed.commit_sha == port.head
+    assert race["commit_attempts"] == 3
+    assert port.commits == 2
+    assert port.force_used is False
+
+    final_snapshot = port.snapshots[proposed.commit_sha]
+    proposal_event = json.loads(
+        final_snapshot[event_record_path(proposed.event_sha256)]
+    )
+    assert proposal_event["previous_event_sha256"] == interaction.event_sha256
+    event_head = json.loads(final_snapshot[EVENT_LEDGER_HEAD_PATH])
+    lineage_head = json.loads(final_snapshot[FACET_ASSIGNMENT_LINEAGE_HEAD_PATH])
+    catalogue = json.loads(final_snapshot["memory/v1/catalogue/current.json"])
+    assert event_head["event_count"] == 2
+    assert lineage_head["event_count"] == 2
+    assert lineage_head["assignment_event_count"] == 0
+    assert lineage_head["event_ledger_root_sha256"] == event_head["root_sha256"]
+    assert catalogue["generation"] == 2
+    assert catalogue["taxonomy"]["version"] == 2
+    assert catalogue["taxonomy"]["status"] == "review"
+
+    audited = audit_event_ledger_stream(
+        port,
+        proposed.commit_sha,
+        page_size=1,
+        scan_orphan_event_records=True,
+        scan_orphan_taxonomy_snapshots=True,
+        scan_orphan_facet_assignment_references=True,
+        scan_catalogue_objects=True,
+    )
+    assert audited.complete is True
+    assert audited.event_count == audited.verified_event_count == 2
+    assert audited.taxonomy_snapshots_verified == 2
+    assert audited.orphan_taxonomy_snapshot_count == 0
+    assert audited.orphan_event_record_count == 0
+    assert audited.orphan_facet_assignment_reference_count == 0
+
+
+def test_v3_taxonomy_proposal_rejects_unreferenced_inventory_at_snapshot_ceiling() -> None:
+    from sfra_memory.event_ledger_v3_store import _preflight_taxonomy_snapshot_capacity
+
+    port = _candidate_port()
+    _seed_v3_assignment_environment(port)
+    seed_head = port.head
+    store = MemoryStore(port)
+    prefix = "memory/v1/taxonomy/"
+
+    def synthetic_taxonomy_update(index: int) -> tuple[str, bytes]:
+        raw = canonical_json_bytes({
+            "format": "sfra.facet-taxonomy.v1",
+            "schema_version": 1,
+            "taxonomy_id": f"synthetic-{index}",
+            "version": 1,
+            "status": "review",
+        })
+        digest = content_digest(raw).split(":", 1)[1]
+        path = f"{prefix}synthetic-{index}-v1-review-{digest}.json"
+        return path, raw
+
+    # Commit 998 synthetic prefix entries beside core-v1. The preceding
+    # immutable SHA must still expose only the canonical initial snapshot.
+    first_batch = dict(synthetic_taxonomy_update(index) for index in range(998))
+    first_head = port.commit_files(
+        first_batch,
+        expected_head=seed_head,
+        message="synthetic taxonomy inventory seed: 999 snapshots",
+        branch=BRANCH,
+    )
+    assert first_head != seed_head
+    assert len(tuple(port.iter_paths(seed_head, prefix))) == 1
+    assert len(tuple(port.iter_paths(first_head, prefix))) == 999
+    assert _preflight_taxonomy_snapshot_capacity(store, first_head) == 999
+
+    # One more immutable file reaches the hard Auditor ceiling. The proposal
+    # must fail before EventLedger, catalogue or lineage sidecar mutation.
+    final_path, final_bytes = synthetic_taxonomy_update(998)
+    final_head = port.commit_files(
+        {final_path: final_bytes},
+        expected_head=first_head,
+        message="synthetic taxonomy inventory seed: 1,000 snapshots",
+        branch=BRANCH,
+    )
+    assert final_head != first_head
+    assert len(tuple(port.iter_paths(first_head, prefix))) == 999
+    assert len(tuple(port.iter_paths(final_head, prefix))) == 1_000
+
+    before_head = port.head
+    before_commits = port.commits
+    before_snapshots = len(port.snapshots)
+    proposal_time = "2026-12-12T16:20:00Z"
+    initial_raw = port.read_file(before_head, "memory/v1/taxonomy/core-v1.json")
+    assert initial_raw is not None
+    proposal = json.loads(initial_raw)
+    proposal.update({
+        "version": 2,
+        "status": "review",
+        "created_at": proposal_time,
+        "parent_taxonomy": {
+            "taxonomy_id": "sfra.core",
+            "version": 1,
+            "sha256": content_digest(initial_raw),
+        },
+        "description": "Synthetic proposal against a taxonomy inventory at the hard ceiling.",
+        "review": None,
+    })
+
+    with pytest.raises(
+        MemoryStoreError,
+        match="candidate taxonomy history has reached the 1,000 snapshot Auditor limit",
+    ):
+        store.propose_taxonomy_v3(
+            proposal,
+            event_id="store-v3-taxonomy-at-auditor-ceiling",
+            actor_type="user",
+            actor_id="synthetic-reviewer",
+            created_at=proposal_time,
+        )
+
+    assert port.head == before_head
+    assert port.commits == before_commits
+    assert len(port.snapshots) == before_snapshots
+
+
+
+@pytest.mark.parametrize(
+    ("status", "version", "expected_count"),
+    [
+        ("draft", 1, 1),
+        ("active", 2, 3),
+        ("active", 500, 999),
+    ],
+)
+def test_v3_taxonomy_snapshot_count_matches_auditor_timeline(status, version, expected_count) -> None:
+    from sfra_memory.event_ledger_v3_store import (
+        _current_taxonomy_snapshot_count_for_auditor,
+    )
+
+    assert _current_taxonomy_snapshot_count_for_auditor({
+        "status": status,
+        "version": version,
+    }) == expected_count
+
+
+@pytest.mark.parametrize(
+    ("status", "version"),
+    [
+        ("draft", 2),
+        ("review", 1),
+        ("active", 1),
+        ("retired", 2),
+        ("active", True),
+        ("active", 0),
+    ],
+)
+def test_v3_taxonomy_snapshot_count_rejects_non_auditable_timeline(status, version) -> None:
+    from sfra_memory.event_ledger_v3_store import (
+        _current_taxonomy_snapshot_count_for_auditor,
+    )
+
+    with pytest.raises(ValueError):
+        _current_taxonomy_snapshot_count_for_auditor({
+            "status": status,
+            "version": version,
+        })
+
+
+def test_v3_taxonomy_proposal_rejects_inventory_that_does_not_match_timeline() -> None:
+    port = _candidate_port()
+    _seed_v3_assignment_environment(port)
+    seed_head = port.head
+    store = MemoryStore(port)
+    raw = canonical_json_bytes({"unreferenced": "synthetic orphan taxonomy path"})
+    digest = content_digest(raw).split(":", 1)[1]
+    orphan_path = (
+        f"memory/v1/taxonomy/synthetic-orphan-v1-review-{digest}.json"
+    )
+
+    # Add the orphan in a new immutable descendant instead of changing the
+    # tree behind the seed SHA.
+    orphan_head = port.commit_files(
+        {orphan_path: raw},
+        expected_head=seed_head,
+        message="synthetic orphan taxonomy inventory fixture",
+        branch=BRANCH,
+    )
+    assert orphan_head != seed_head
+    assert orphan_path not in port.snapshots[seed_head]
+    assert orphan_path in port.snapshots[orphan_head]
+
+    proposal_time = "2026-12-12T16:30:00Z"
+    initial_raw = port.read_file(orphan_head, "memory/v1/taxonomy/core-v1.json")
+    assert initial_raw is not None
+    proposal = json.loads(initial_raw)
+    proposal.update({
+        "version": 2,
+        "status": "review",
+        "created_at": proposal_time,
+        "parent_taxonomy": {
+            "taxonomy_id": "sfra.core",
+            "version": 1,
+            "sha256": content_digest(initial_raw),
+        },
+        "description": "Synthetic proposal with an unreconciled taxonomy inventory.",
+        "review": None,
+    })
+    before_head = port.head
+    before_commits = port.commits
+    before_snapshots = len(port.snapshots)
+    with pytest.raises(
+        MemoryStoreError,
+        match="candidate taxonomy snapshot inventory does not match the exact Auditor timeline",
+    ):
+        store.propose_taxonomy_v3(
+            proposal,
+            event_id="store-v3-taxonomy-unreconciled-inventory",
+            actor_type="user",
+            actor_id="synthetic-reviewer",
+            created_at=proposal_time,
+        )
+    assert port.head == before_head
+    assert port.commits == before_commits
+    assert len(port.snapshots) == before_snapshots
+
+
+
+
+def test_v3_taxonomy_preflight_rejects_same_count_version_status_substitution(monkeypatch) -> None:
+    from sfra_memory.event_ledger_v3_store import _preflight_taxonomy_snapshot_capacity
+
+    port = _candidate_port()
+    store = MemoryStore(port)
+    initial = "memory/v1/taxonomy/core-v1.json"
+    valid_paths = [
+        initial,
+        "memory/v1/taxonomy/sfra.core-v2-review-" + ("a" * 64) + ".json",
+        "memory/v1/taxonomy/sfra.core-v2-active-" + ("b" * 64) + ".json",
+    ]
+    current_taxonomy = {
+        "taxonomy_id": "sfra.core",
+        "version": 2,
+        "status": "active",
+    }
+    monkeypatch.setattr(
+        port,
+        "iter_paths",
+        lambda _commit_sha, _prefix: iter(valid_paths),
+    )
+
+    # The canonical inventory for active v2 is core-v1 + v2-review + v2-active.
+    assert _preflight_taxonomy_snapshot_capacity(
+        store,
+        port.head,
+        current_taxonomy=current_taxonomy,
+    ) == 3
+
+    # Preserve the path count and initial snapshot, but replace v2-review with
+    # a canonical-looking v3-active path. Count-only preflight used to accept it.
+    same_count_substitution = [
+        initial,
+        valid_paths[2],
+        "memory/v1/taxonomy/sfra.core-v3-active-" + ("c" * 64) + ".json",
+    ]
+    monkeypatch.setattr(
+        port,
+        "iter_paths",
+        lambda _commit_sha, _prefix: iter(same_count_substitution),
+    )
+    with pytest.raises(
+        MemoryStoreError,
+        match="candidate taxonomy snapshot inventory does not match the exact Auditor timeline",
+    ):
+        _preflight_taxonomy_snapshot_capacity(
+            store,
+            port.head,
+            current_taxonomy=current_taxonomy,
+        )
+
+@pytest.mark.parametrize(
+    ("status", "version"),
+    [
+        pytest.param("active", 501, id="active-v501-1001-snapshots"),
+        pytest.param("review", 502, id="review-v502-1002-snapshots"),
+    ],
+)
+def test_v3_taxonomy_preflight_bounds_expected_history_before_inventory_scan(
+    monkeypatch, status, version
+) -> None:
+    from sfra_memory.event_ledger_v3_store import _preflight_taxonomy_snapshot_capacity
+
+    port = _candidate_port()
+    store = MemoryStore(port)
+
+    def unexpected_inventory_scan(_commit_sha, _prefix):
+        pytest.fail("over-limit taxonomy timeline must fail before inventory enumeration")
+
+    monkeypatch.setattr(port, "iter_paths", unexpected_inventory_scan)
+    with pytest.raises(
+        MemoryStoreError,
+        match="candidate taxonomy history has reached the 1,000 snapshot Auditor limit",
+    ):
+        _preflight_taxonomy_snapshot_capacity(
+            store,
+            port.head,
+            current_taxonomy={
+                "taxonomy_id": "sfra.core",
+                "version": version,
+                "status": status,
+            },
+        )
+
+
+def test_v3_taxonomy_snapshot_preflight_rejects_same_count_event_reference_substitution() -> None:
+    from sfra_memory.event_ledger_v3_store import (
+        _preflight_taxonomy_snapshot_event_references,
+    )
+
+    port = _candidate_port()
+    initial_taxonomy_sha = _seed_v3_assignment_environment(port)
+    store = MemoryStore(port)
+    proposal_time = "2026-12-12T16:40:00Z"
+    proposal = json.loads(port.snapshots[port.head]["memory/v1/taxonomy/core-v1.json"])
+    proposal.update({
+        "version": 2,
+        "status": "review",
+        "created_at": proposal_time,
+        "parent_taxonomy": {
+            "taxonomy_id": "sfra.core",
+            "version": 1,
+            "sha256": initial_taxonomy_sha,
+        },
+        "description": "Synthetic taxonomy proposal for same-count path substitution.",
+        "review": None,
+    })
+    proposed = store.propose_taxonomy_v3(
+        proposal,
+        event_id="store-v3-taxonomy-same-count-substitution",
+        actor_type="user",
+        actor_id="synthetic-reviewer",
+        created_at=proposal_time,
+    )
+
+    # Preserve the issued proposal snapshot and create a distinct immutable
+    # descendant whose taxonomy path count is unchanged but whose content-
+    # addressed path is substituted. The EventRecord still references the
+    # original path/digest and must therefore fail exact-snapshot reconciliation.
+    original_snapshot = port.snapshots[proposed.commit_sha]
+    original_bytes = original_snapshot[proposed.object_path]
+    replacement = json.loads(original_bytes)
+    replacement["description"] = "Unreferenced same-count replacement."
+    replacement_bytes = canonical_json_bytes(replacement)
+    replacement_digest = content_digest(replacement_bytes).split(":", 1)[1]
+    replacement_path = (
+        "memory/v1/taxonomy/sfra.core-v2-review-"
+        f"{replacement_digest}.json"
+    )
+    substituted_sha = port.commit_files(
+        {replacement_path: replacement_bytes},
+        expected_head=proposed.commit_sha,
+        message="synthetic same-count taxonomy EventRecord path substitution",
+        branch=BRANCH,
+        remove_paths=(proposed.object_path,),
+    )
+    snapshot = port.snapshots[substituted_sha]
+    observed_paths = {
+        path
+        for path in snapshot
+        if path.startswith("memory/v1/taxonomy/")
+    }
+    assert len(observed_paths) == 2
+    assert proposed.object_path not in observed_paths
+    assert replacement_path in observed_paths
+    assert port.snapshots[proposed.commit_sha][proposed.object_path] == original_bytes
+    assert proposed.object_path in port.snapshots[proposed.commit_sha]
+
+    catalogue = json.loads(snapshot["memory/v1/catalogue/current.json"])
+    writer = _load_v3_writer(store, substituted_sha, catalogue)
+    commits_before_check = port.commits
+    with pytest.raises(
+        MemoryStoreError,
+        match="EventRecord-referenced taxonomy snapshot is missing",
+    ):
+        _preflight_taxonomy_snapshot_event_references(
+            store,
+            substituted_sha,
+            writer,
+        )
+    assert port.head == substituted_sha
+    assert port.commits == commits_before_check
+    assert len(observed_paths) == 2
+
+
+
+def test_v3_taxonomy_event_replay_respects_public_auditor_work_page_bound(monkeypatch) -> None:
+    from sfra_memory import event_ledger_v3_store
+    from sfra_memory.event_ledger_v3_store import (
+        _preflight_taxonomy_snapshot_event_references,
+    )
+
+    port = _candidate_port()
+    initial_taxonomy_sha = _seed_v3_assignment_environment(port)
+    store = MemoryStore(port)
+    proposal_time = "2026-12-12T17:20:00Z"
+    proposal = json.loads(port.read_file(port.head, "memory/v1/taxonomy/core-v1.json"))
+    proposal.update({
+        "version": 2,
+        "status": "review",
+        "created_at": proposal_time,
+        "parent_taxonomy": {
+            "taxonomy_id": "sfra.core",
+            "version": 1,
+            "sha256": initial_taxonomy_sha,
+        },
+        "description": "Synthetic taxonomy proposal for work-page boundary coverage.",
+        "review": None,
+    })
+    proposed = store.propose_taxonomy_v3(
+        proposal,
+        event_id="store-v3-taxonomy-work-page-boundary",
+        actor_type="user",
+        actor_id="synthetic-reviewer",
+        created_at=proposal_time,
+    )
+    catalogue = json.loads(
+        port.read_file(proposed.commit_sha, "memory/v1/catalogue/current.json")
+    )
+    writer = _load_v3_writer(store, proposed.commit_sha, catalogue)
+
+    # One EventRecord is one work unit for this non-resumable Store preflight.
+    monkeypatch.setattr(
+        event_ledger_v3_store,
+        "MAX_AUDIT_EVENT_WORK_PAGES_PER_INVOCATION",
+        1,
+    )
+    referenced_paths, replayed_taxonomy, replayed_path, replayed_digest = (
+        _preflight_taxonomy_snapshot_event_references(
+            store,
+            proposed.commit_sha,
+            writer,
+        )
+    )
+    assert len(referenced_paths) == 2
+    assert replayed_taxonomy["version"] == 2
+    assert replayed_path == proposed.object_path
+    assert replayed_digest == proposed.object_sha256
+
+    # A two-event writer exceeds the patched one-EventRecord budget. The
+    # guard must reject before any exact-commit file/EventRecord read begins.
+    original_read_file = port.read_file
+    read_paths = []
+
+    def tracked_read_file(commit_sha, path):
+        read_paths.append((commit_sha, path))
+        return original_read_file(commit_sha, path)
+
+    port.read_file = tracked_read_file
+    over_budget_writer = SimpleNamespace(
+        commit_sha=proposed.commit_sha,
+        event_count=2,
+    )
+    with pytest.raises(
+        MemoryStoreError,
+        match="exceeds the public Auditor work-page limit of 1 EventRecords",
+    ):
+        _preflight_taxonomy_snapshot_event_references(
+            store,
+            proposed.commit_sha,
+            over_budget_writer,
+        )
+    assert read_paths == []
+
+
+
+def test_v3_taxonomy_idempotent_replay_rejects_corrupt_historical_inventory() -> None:
+    port = _candidate_port()
+    initial_taxonomy_sha = _seed_v3_assignment_environment(port)
+    store = MemoryStore(port)
+
+    proposal_time = "2026-12-12T19:25:00Z"
+    initial_path = "memory/v1/taxonomy/core-v1.json"
+    initial_bytes = port.read_file(port.head, initial_path)
+    assert initial_bytes is not None
+    proposal = json.loads(initial_bytes)
+    proposal.update({
+        "version": 2,
+        "status": "review",
+        "created_at": proposal_time,
+        "parent_taxonomy": {
+            "taxonomy_id": "sfra.core",
+            "version": 1,
+            "sha256": initial_taxonomy_sha,
+        },
+        "description": "Synthetic proposal for idempotent historical replay validation.",
+        "review": None,
+    })
+    event_id = "store-v3-taxonomy-idempotent-history-replay"
+    proposed = store.propose_taxonomy_v3(
+        proposal,
+        event_id=event_id,
+        actor_type="user",
+        actor_id="synthetic-reviewer",
+        created_at=proposal_time,
+    )
+    assert port.read_file(proposed.commit_sha, proposed.object_path) == canonical_json_bytes(proposal)
+
+    # Replace the canonical initial v1 path with a different canonical-looking
+    # content-addressed path in a new immutable descendant. Preserve the number
+    # of physical taxonomy files and keep this proposal's own snapshot/payload
+    # and EventRecord untouched.
+    replacement_bytes = canonical_json_bytes({
+        "format": "sfra.synthetic-unreferenced-taxonomy.v1",
+        "note": "same-count replacement for initial taxonomy inventory",
+    })
+    replacement_digest = content_digest(replacement_bytes)
+    replacement_path = (
+        "memory/v1/taxonomy/sfra.core-v1-draft-"
+        f"{replacement_digest.split(':', 1)[1]}.json"
+    )
+    corrupted_commit = port.commit_files(
+        {replacement_path: replacement_bytes},
+        expected_head=proposed.commit_sha,
+        message="synthetic descendant with same-count initial taxonomy path substitution",
+        branch=BRANCH,
+        remove_paths=(initial_path,),
+    )
+    assert corrupted_commit != proposed.commit_sha
+    assert port.read_file(proposed.commit_sha, initial_path) == initial_bytes
+    assert port.read_file(corrupted_commit, initial_path) is None
+    assert port.read_file(corrupted_commit, replacement_path) == replacement_bytes
+    assert port.read_file(corrupted_commit, proposed.object_path) == canonical_json_bytes(proposal)
+    assert len(tuple(port.iter_paths(corrupted_commit, "memory/v1/taxonomy/"))) == 2
+
+    before_commits = port.commits
+    before_snapshots = len(port.snapshots)
+    with pytest.raises(
+        MemoryStoreError,
+        match="candidate taxonomy history is missing its canonical initial core-v1 snapshot",
+    ):
+        store.propose_taxonomy_v3(
+            proposal,
+            event_id=event_id,
+            actor_type="user",
+            actor_id="synthetic-reviewer",
+            created_at=proposal_time,
+        )
+
+    assert port.head == corrupted_commit
+    assert port.commits == before_commits
+    assert len(port.snapshots) == before_snapshots
+
+
+def test_v3_taxonomy_proposal_rejects_catalogue_pointer_not_matching_event_replay() -> None:
+    port = _candidate_port()
+    _seed_v3_assignment_environment(port)
+    store = MemoryStore(port)
+    seed_head = port.head
+    initial_path = "memory/v1/taxonomy/core-v1.json"
+    initial_bytes = port.read_file(seed_head, initial_path)
+    assert initial_bytes is not None
+
+    # Prepare a second schema-valid snapshot with the same taxonomy ID,
+    # version and status but a different immutable digest/path.
+    alternative = json.loads(initial_bytes)
+    alternative["description"] = "Valid but unrecorded catalogue-pointer target."
+    alternative_bytes = canonical_json_bytes(alternative)
+    alternative_digest = content_digest(alternative_bytes)
+    alternative_path = (
+        "memory/v1/taxonomy/sfra.core-v1-draft-"
+        f"{alternative_digest.split(':', 1)[1]}.json"
+    )
+
+    # First add the alternate immutable object, then create a descendant whose
+    # only changed file is the catalogue pointer. The original seed snapshot
+    # remains unchanged at its original commit.
+    object_commit = port.commit_files(
+        {alternative_path: alternative_bytes},
+        expected_head=seed_head,
+        message="synthetic unrecorded taxonomy snapshot for pointer-divergence test",
+        branch=BRANCH,
+    )
+    catalogue = json.loads(
+        port.read_file(
+            object_commit,
+            "memory/v1/catalogue/current.json",
+        )
+    )
+    catalogue["taxonomy"] = {
+        "taxonomy_id": alternative["taxonomy_id"],
+        "version": alternative["version"],
+        "path": alternative_path,
+        "sha256": alternative_digest,
+        "status": alternative["status"],
+    }
+    redirected_commit = port.commit_files(
+        {
+            "memory/v1/catalogue/current.json": canonical_json_bytes(catalogue),
+        },
+        expected_head=object_commit,
+        message="synthetic catalogue taxonomy pointer redirect",
+        branch=BRANCH,
+    )
+    assert redirected_commit != object_commit
+    assert port.snapshots[redirected_commit][alternative_path] == alternative_bytes
+    assert port.snapshots[seed_head][initial_path] == initial_bytes
+    assert port.snapshots[seed_head]["memory/v1/catalogue/current.json"] != (
+        port.snapshots[redirected_commit]["memory/v1/catalogue/current.json"]
+    )
+
+    proposal_time = "2026-12-12T17:10:00Z"
+    proposal = json.loads(alternative_bytes)
+    proposal.update({
+        "version": 2,
+        "status": "review",
+        "created_at": proposal_time,
+        "parent_taxonomy": {
+            "taxonomy_id": alternative["taxonomy_id"],
+            "version": alternative["version"],
+            "sha256": alternative_digest,
+        },
+        "description": "Proposal must not extend an unrecorded catalogue pointer.",
+        "review": None,
+    })
+
+    before_head = port.head
+    before_commits = port.commits
+    before_snapshots = len(port.snapshots)
+    with pytest.raises(
+        MemoryStoreError,
+        match="catalogue taxonomy pointer does not match the final exact EventRecord replay state",
+    ):
+        store.propose_taxonomy_v3(
+            proposal,
+            event_id="store-v3-taxonomy-pointer-diverges-from-event-replay",
+            actor_type="user",
+            actor_id="synthetic-reviewer",
+            created_at=proposal_time,
+        )
+
+@pytest.mark.parametrize("assignment_target_type", ["entity", "relation"])
+def test_v3_facet_assignment_idempotent_replay_rejects_corrupt_current_knowledge_target(assignment_target_type: str) -> None:
+    port = _candidate_port()
+    taxonomy_sha = _seed_v3_assignment_environment(port)
+    _install_candidate_knowledge_schema(port)
+
+    # Make the synthetic facet applicable to Entity and Relation targets and
+    # expand only the candidate assignment schema's typed target enum.
+    taxonomy_path = "memory/v1/taxonomy/core-v1.json"
+    catalogue_path = "memory/v1/catalogue/current.json"
+    assignment_schema_path = "memory/v1/schemas/facet-assignment.schema.json"
+    seed_head = port.head
+    taxonomy = json.loads(port.read_file(seed_head, taxonomy_path))
+    facet = next(item for item in taxonomy["facets"] if item.get("facet_id") == "artifact.kind")
+    facet["applies_to"] = ["artifact", "entity", "relation"]
+    taxonomy_bytes = canonical_json_bytes(taxonomy)
+    taxonomy_sha = content_digest(taxonomy_bytes)
+
+    catalogue = json.loads(port.read_file(seed_head, catalogue_path))
+    catalogue["taxonomy"]["sha256"] = taxonomy_sha
+    catalogue["taxonomy"]["status"] = "draft"
+    assignment_schema = json.loads(port.read_file(seed_head, assignment_schema_path))
+    assignment_schema["properties"]["target"]["properties"]["target_type"] = {
+        "enum": ["artifact", "entity", "relation"]
+    }
+    environment_commit = port.commit_files(
+        {
+            taxonomy_path: taxonomy_bytes,
+            catalogue_path: canonical_json_bytes(catalogue),
+            assignment_schema_path: canonical_json_bytes(assignment_schema),
+        },
+        expected_head=seed_head,
+        message="synthetic Entity/Relation assignment replay environment",
+        branch=BRANCH,
+    )
+
+    store = MemoryStore(port)
+    entity_a = _candidate_entity_record(
+        "sfra",
+        "person",
+        f"fixture/person/v3-assignment-replay-a-{assignment_target_type}",
+        "Synthetic assignment replay Entity A",
+    )
+    entity_b = _candidate_entity_record(
+        "sfra",
+        "person",
+        f"fixture/person/v3-assignment-replay-b-{assignment_target_type}",
+        "Synthetic assignment replay Entity B",
+    )
+
+    def append_knowledge(record, event_id):
+        return store.append_record_v3(
+            record,
+            record_kind="knowledge_record",
+            event_id=event_id,
+            actor_type="system",
+            actor_id="synthetic-assignment-replay-test",
+            created_at=record["created_at"],
+            target_type=record["record_kind"],
+        )
+
+    first = append_knowledge(
+        entity_a,
+        f"v3-assignment-replay-{assignment_target_type}-entity-a",
+    )
+    second = append_knowledge(
+        entity_b,
+        f"v3-assignment-replay-{assignment_target_type}-entity-b",
+    )
+    relation = _candidate_relation_record(
+        "supports",
+        entity_a["body"]["entity"]["entity_id"],
+        entity_b["body"]["entity"]["entity_id"],
+        {"scope": f"synthetic-assignment-replay-{assignment_target_type}"},
+    )
+    relation["created_at"] = "2026-12-12T19:40:00Z"
+    relation["record_id"] = logical_record_id(relation, "record_id")
+    relation_result = append_knowledge(
+        relation,
+        f"v3-assignment-replay-{assignment_target_type}-relation",
+    )
+
+    if assignment_target_type == "entity":
+        target_id = entity_a["body"]["entity"]["entity_id"]
+        target_record = entity_a
+    else:
+        target_id = relation["body"]["relation"]["relation_id"]
+        target_record = relation
+
+    assignment = _v3_assignment_with_taxonomy(
+        taxonomy_sha,
+        created_at="2026-12-12T19:41:00Z",
+    )
+    assignment["target"].update({
+        "target_type": assignment_target_type,
+        "target_id": target_id,
+        "content_hash": content_digest(canonical_json_bytes(target_record)),
+    })
+    assignment["assignment_id"] = logical_record_id(assignment, "assignment_id")
+    assignment_event_id = f"v3-assignment-replay-{assignment_target_type}-event"
+    assignment_args = _v3_assignment_args(
+        assignment,
+        assignment_event_id,
+        actor_type="assistant",
+        actor_id="synthetic-model",
+    )
+    appended_assignment = store.append_record_v3(**assignment_args)
+    assert appended_assignment.sequence == 4
+    assert appended_assignment.idempotent_replay is False
+    assert port.read_file(
+        appended_assignment.commit_sha,
+        appended_assignment.object_path,
+    ) == canonical_json_bytes(assignment)
+
+    # Corrupt a different Entity Registry member on a new immutable descendant.
+    # The assignment, its EventRecord, payload object and lineage sidecar stay
+    # intact. For a Relation target the damaged Entity is an endpoint; for an
+    # Entity target it is an unrelated Registry member.
+    corrupt_entity = canonical_json_bytes({
+        "format": "sfra.knowledge-record.v1",
+        "record_kind": "entity",
+        "record_id": second.logical_id,
+        "body": {"entity": {
+            "entity_id": entity_b["body"]["entity"]["entity_id"],
+        }},
+    })
+    corrupted_commit = port.commit_files(
+        {second.object_path: corrupt_entity},
+        expected_head=appended_assignment.commit_sha,
+        message="synthetic descendant with corrupt assignment knowledge target Registry",
+        branch=BRANCH,
+    )
+    assert corrupted_commit != appended_assignment.commit_sha
+    assert port.read_file(
+        corrupted_commit,
+        appended_assignment.object_path,
+    ) == canonical_json_bytes(assignment)
+    assert port.read_file(
+        corrupted_commit,
+        event_payload_object_path(appended_assignment.object_sha256),
+    ) == canonical_json_bytes(assignment)
+    assert port.read_file(
+        appended_assignment.commit_sha,
+        second.object_path,
+    ) == canonical_json_bytes(entity_b)
+    assert port.read_file(corrupted_commit, second.object_path) == corrupt_entity
+
+    before_commits = port.commits
+    before_snapshots = len(port.snapshots)
+    with pytest.raises(
+        MemorySchemaError,
+        match="candidate knowledge catalogue references a missing or corrupt object",
+    ):
+        store.append_record_v3(**assignment_args)
+
+    assert port.head == corrupted_commit
+    assert port.commits == before_commits
+    assert len(port.snapshots) == before_snapshots
+    assert first.sequence == 1
+    assert second.sequence == 2
+    assert relation_result.sequence == 3
+    assert appended_assignment.sequence == 4
+    assert environment_commit != seed_head
+
+
+
+@pytest.mark.parametrize("assignment_target_type", ["entity", "relation"])
+def test_v3_facet_assignment_idempotent_replay_rejects_missing_typed_target_in_valid_registry(
+    assignment_target_type: str,
+    monkeypatch,
+) -> None:
+    """Replay must validate typed target membership even when the Registry is otherwise valid."""
+    port = _candidate_port()
+    _seed_v3_assignment_environment(port)
+    _install_candidate_knowledge_schema(port)
+
+    taxonomy_path = "memory/v1/taxonomy/core-v1.json"
+    catalogue_path = "memory/v1/catalogue/current.json"
+    assignment_schema_path = "memory/v1/schemas/facet-assignment.schema.json"
+    seed_head = port.head
+    taxonomy = json.loads(port.read_file(seed_head, taxonomy_path))
+    facet = next(item for item in taxonomy["facets"] if item.get("facet_id") == "artifact.kind")
+    facet["applies_to"] = ["artifact", "entity", "relation"]
+    taxonomy_bytes = canonical_json_bytes(taxonomy)
+    taxonomy_sha = content_digest(taxonomy_bytes)
+
+    catalogue = json.loads(port.read_file(seed_head, catalogue_path))
+    catalogue["taxonomy"]["sha256"] = taxonomy_sha
+    catalogue["taxonomy"]["status"] = "draft"
+    assignment_schema = json.loads(port.read_file(seed_head, assignment_schema_path))
+    assignment_schema["properties"]["target"]["properties"]["target_type"] = {
+        "enum": ["artifact", "entity", "relation"]
+    }
+    environment_commit = port.commit_files(
+        {
+            taxonomy_path: taxonomy_bytes,
+            catalogue_path: canonical_json_bytes(catalogue),
+            assignment_schema_path: canonical_json_bytes(assignment_schema),
+        },
+        expected_head=seed_head,
+        message="synthetic valid Entity/Relation Registry with missing assignment target fixture",
+        branch=BRANCH,
+    )
+
+    store = MemoryStore(port)
+
+    def append_knowledge(record, event_id):
+        return store.append_record_v3(
+            record,
+            record_kind="knowledge_record",
+            event_id=event_id,
+            actor_type="system",
+            actor_id="synthetic-assignment-missing-target-test",
+            created_at=record["created_at"],
+            target_type=record["record_kind"],
+        )
+
+    entity_a = _candidate_entity_record(
+        "sfra",
+        "person",
+        f"fixture/person/v3-assignment-missing-target-a-{assignment_target_type}",
+        "Synthetic assignment missing-target Entity A",
+    )
+    entity_b = _candidate_entity_record(
+        "sfra",
+        "person",
+        f"fixture/person/v3-assignment-missing-target-b-{assignment_target_type}",
+        "Synthetic assignment missing-target Entity B",
+    )
+    entity_result_a = append_knowledge(
+        entity_a,
+        f"v3-assignment-missing-target-{assignment_target_type}-entity-a",
+    )
+    entity_result_b = append_knowledge(
+        entity_b,
+        f"v3-assignment-missing-target-{assignment_target_type}-entity-b",
+    )
+    relation = _candidate_relation_record(
+        "supports",
+        entity_a["body"]["entity"]["entity_id"],
+        entity_b["body"]["entity"]["entity_id"],
+        {"scope": f"synthetic-assignment-missing-target-{assignment_target_type}"},
+    )
+    relation["created_at"] = "2026-12-12T19:50:00Z"
+    relation["record_id"] = logical_record_id(relation, "record_id")
+    relation_result = append_knowledge(
+        relation,
+        f"v3-assignment-missing-target-{assignment_target_type}-relation",
+    )
+
+    existing_target_record = (
+        entity_a if assignment_target_type == "entity" else relation
+    )
+    missing_target_id = (
+        f"missing-{assignment_target_type}-target-{assignment_target_type}"
+    )
+    assignment = _v3_assignment_with_taxonomy(
+        taxonomy_sha,
+        created_at="2026-12-12T19:51:00Z",
+    )
+    assignment["target"].update({
+        "target_type": assignment_target_type,
+        "target_id": missing_target_id,
+        "content_hash": content_digest(canonical_json_bytes(existing_target_record)),
+        "source_commit_sha": "b" * 40,
+    })
+    assignment["assignment_id"] = logical_record_id(assignment, "assignment_id")
+    assignment_args = _v3_assignment_args(
+        assignment,
+        f"v3-assignment-missing-target-{assignment_target_type}-event",
+        actor_type="assistant",
+        actor_id="synthetic-model",
+    )
+
+    # Seed a historically invalid assignment while bypassing only the typed
+    # target-membership check. Schema, taxonomy, lifecycle and lineage guards
+    # still execute. Restore the exact validator before testing replay.
+    original_registry_validator = store._validate_candidate_entity_registry_append
+
+    def bypass_only_target_membership(
+        head,
+        index_pair,
+        existing_count,
+        incoming,
+        read_exact,
+        *,
+        expected_target=None,
+    ):
+        if incoming is None and expected_target is not None:
+            return None
+        return original_registry_validator(
+            head,
+            index_pair,
+            existing_count,
+            incoming,
+            read_exact,
+            expected_target=expected_target,
+        )
+
+    monkeypatch.setattr(
+        store,
+        "_validate_candidate_entity_registry_append",
+        bypass_only_target_membership,
+    )
+    appended = store.append_record_v3(**assignment_args)
+    monkeypatch.setattr(
+        store,
+        "_validate_candidate_entity_registry_append",
+        original_registry_validator,
+    )
+
+    assert appended.sequence == 4
+    assert appended.idempotent_replay is False
+    assert entity_result_a.sequence == 1
+    assert entity_result_b.sequence == 2
+    assert relation_result.sequence == 3
+
+    exact_snapshot = port.snapshots[appended.commit_sha]
+    for result in (entity_result_a, entity_result_b, relation_result):
+        assert exact_snapshot[result.object_path] == port.read_file(
+            appended.commit_sha,
+            result.object_path,
+        )
+    assert exact_snapshot[appended.object_path] == canonical_json_bytes(assignment)
+    assert exact_snapshot[event_payload_object_path(appended.object_sha256)] == canonical_json_bytes(assignment)
+
+    before_commits = port.commits
+    before_snapshots = len(port.snapshots)
+    with pytest.raises(
+        MemorySchemaError,
+        match=rf"candidate facet assignment {assignment_target_type} target is missing from the exact knowledge registry",
+    ):
+        store.append_record_v3(**assignment_args)
+
+    assert port.head == appended.commit_sha
+    assert port.commits == before_commits
+    assert len(port.snapshots) == before_snapshots
+    assert port.read_file(appended.commit_sha, appended.object_path) == canonical_json_bytes(assignment)
+    assert port.read_file(appended.commit_sha, event_payload_object_path(appended.object_sha256)) == canonical_json_bytes(assignment)
+    assert environment_commit != seed_head
+
+def test_taxonomy_event_work_limit_rejects_before_root_or_event_record_reads() -> None:
+    from sfra_memory.event_ledger import (
+        EVENT_LEDGER_HEAD_PATH,
+        event_ledger_root_path,
+        event_record_path,
+    )
+    from sfra_memory.event_ledger_v3_store import (
+        MAX_AUDIT_EVENT_WORK_PAGES_PER_INVOCATION,
+        _load_v3_writer,
+    )
+
+    port = _candidate_port()
+    _seed_v3_assignment_environment(port)
+    store = MemoryStore(port)
+
+    event_count = MAX_AUDIT_EVENT_WORK_PAGES_PER_INVOCATION + 1
+    root_sha = "sha256:" + "a" * 64
+    event_sha = "sha256:" + "b" * 64
+    ledger_head = {
+        "event_count": event_count,
+        "event_id_key": "sha256:" + "c" * 64,
+        "event_sha256": event_sha,
+        "format": "sfra.memory.event-ledger-head.v2",
+        "previous_event_sha256": "sha256:" + "d" * 64,
+        "root_path": event_ledger_root_path(root_sha),
+        "root_sha256": root_sha,
+        "schema_version": 2,
+        "sequence": event_count,
+    }
+    oversized_head = port.commit_files(
+        {EVENT_LEDGER_HEAD_PATH: canonical_json_bytes(ledger_head)},
+        expected_head=port.head,
+        message="synthetic oversized EventLedger head for taxonomy preflight bound",
+        branch=BRANCH,
+    )
+
+    blocked_reads = {
+        ledger_head["root_path"],
+        event_record_path(event_sha),
+    }
+    observed_blocked_reads = []
+    original_read_file = port.read_file
+
+    def tracked_read_file(commit_sha, path):
+        if path in blocked_reads:
+            observed_blocked_reads.append((commit_sha, path))
+        return original_read_file(commit_sha, path)
+
+    port.read_file = tracked_read_file
+    before_commits = port.commits
+    before_snapshots = len(port.snapshots)
+
+    with pytest.raises(
+        MemoryStoreError,
+        match=(
+            "candidate taxonomy EventLedger replay exceeds the public Auditor "
+            "work-page limit"
+        ),
+    ):
+        _load_v3_writer(
+            store,
+            oversized_head,
+            {},
+            max_event_count=MAX_AUDIT_EVENT_WORK_PAGES_PER_INVOCATION,
+        )
+
+    assert observed_blocked_reads == []
+    assert port.head == oversized_head
+    assert port.commits == before_commits
+    assert len(port.snapshots) == before_snapshots
+
+
+def test_taxonomy_activation_preserves_every_reviewed_definition_and_value() -> None:
+    from sfra_memory.facet_engine import (
+        FacetValidationError,
+        validate_taxonomy_activation_preserves_review_snapshot,
+    )
+
+    reviewed = {
+        "format": "sfra.facet-taxonomy.v1",
+        "schema_version": 1,
+        "taxonomy_id": "sfra.core",
+        "version": 7,
+        "status": "review",
+        "created_at": "2026-12-12T18:00:00Z",
+        "parent_taxonomy": {
+            "taxonomy_id": "sfra.core",
+            "version": 6,
+            "sha256": "sha256:" + "a" * 64,
+        },
+        "description": "Reviewed taxonomy proposal.",
+        "review": None,
+        "facets": [{
+            "facet_id": "project.area",
+            "parent_id": None,
+            "label": "Project area",
+            "definition": "The project area associated with a source node.",
+            "kind": "classification",
+            "value_type": "controlled",
+            "values": [{
+                "value_id": "project.area.core",
+                "label": "Core",
+                "parent_value_id": None,
+            }],
+            "applies_to": ["document", "node"],
+            "cardinality": "many",
+        }],
+    }
+    active = json.loads(json.dumps(reviewed))
+    active["status"] = "active"
+    active["review"] = {
+        "reviewer": "synthetic-owner",
+        "reviewed_at": "2026-12-12T18:05:00Z",
+        "outcome": "approved",
+    }
+
+    # Approval is allowed to change only the status and review-decision fields.
+    validate_taxonomy_activation_preserves_review_snapshot(reviewed, active)
+
+    # Some legacy-valid reviewed snapshots omit the optional review field
+    # rather than storing it as null. Activation must preserve that exact
+    # field shape while adding the approval decision.
+    reviewed_without_review = json.loads(json.dumps(reviewed))
+    reviewed_without_review.pop("review")
+    active_without_review = json.loads(json.dumps(reviewed_without_review))
+    active_without_review["status"] = "active"
+    active_without_review["review"] = {
+        "reviewer": "synthetic-owner",
+        "reviewed_at": "2026-12-12T18:05:00Z",
+        "outcome": "approved",
+    }
+    validate_taxonomy_activation_preserves_review_snapshot(
+        reviewed_without_review,
+        active_without_review,
+    )
+
+    mutations = (
+        lambda item: item.update({"description": "Unreviewed replacement."}),
+        lambda item: item["facets"][0].update({"definition": "Changed after review."}),
+        lambda item: item["facets"][0]["values"][0].update({"label": "Changed value."}),
+        lambda item: item["facets"][0].update({"applies_to": ["artifact"]}),
+        lambda item: item["parent_taxonomy"].update({"sha256": "sha256:" + "b" * 64}),
+    )
+    for mutate in mutations:
+        tampered = json.loads(json.dumps(active))
+        mutate(tampered)
+        with pytest.raises(
+            FacetValidationError,
+            match="taxonomy activation changed the exact reviewed snapshot",
+        ):
+            validate_taxonomy_activation_preserves_review_snapshot(
+                reviewed,
+                tampered,
+            )
+
+
+def _append_synthetic_taxonomy_activation(
+    store: MemoryStore,
+    taxonomy: dict,
+    *,
+    event_id: str,
+    reviewer: str,
+    reviewed_at: str,
+) -> str:
+    from sfra_memory.event_ledger import (
+        event_id_key,
+        event_ledger_root_path,
+        event_payload_object_path,
+        event_record_path,
+    )
+    from sfra_memory.facet_assignment_lineage import (
+        build_facet_assignment_lineage_head,
+        facet_assignment_lineage_node_path,
+        facet_assignment_lineage_root_path,
+    )
+    from sfra_memory.event_ledger_v3_store import (
+        _CATALOGUE_PATH,
+        _load_v3_writer,
+    )
+
+    port = store.port
+    head = port.branch_head(BRANCH)
+    catalogue = json.loads(port.read_file(head, _CATALOGUE_PATH))
+    writer = _load_v3_writer(store, head, catalogue)
+    lineage = store._load_candidate_facet_assignment_lineage(
+        head,
+        writer._pair,
+        incoming_record_kind="facet_assignment",
+    )
+    assert lineage is not None
+
+    taxonomy_bytes = canonical_json_bytes(taxonomy)
+    taxonomy_digest = content_digest(taxonomy_bytes)
+    taxonomy_path = (
+        "memory/v1/taxonomy/"
+        f"{taxonomy['taxonomy_id']}-v{taxonomy['version']}-active-"
+        f"{taxonomy_digest.split(':', 1)[1]}.json"
+    )
+    sequence = writer.event_count + 1
+    previous_event_sha = writer.tail_event_sha256
+    event_metadata = {
+        "taxonomy_id": taxonomy["taxonomy_id"],
+        "version": taxonomy["version"],
+        "status": "active",
+        "taxonomy_path": taxonomy_path,
+        "reviewer": reviewer,
+        "reviewed_at": reviewed_at,
+    }
+    event = {
+        "format": "sfra.memory.event.v1",
+        "schema_version": 1,
+        "event_id": event_id,
+        "sequence": sequence,
+        "event_type": "facet_taxonomy_activated",
+        "created_at": reviewed_at,
+        "actor": {"actor_type": "user", "actor_id": reviewer},
+        "target": {
+            "target_type": "facet_taxonomy",
+            "target_id": f"{taxonomy['taxonomy_id']}@v{taxonomy['version']}",
+        },
+        "payload_sha256": taxonomy_digest,
+        "previous_event_sha256": previous_event_sha,
+        "metadata": event_metadata,
+    }
+    event_bytes = canonical_json_bytes(event)
+    event_sha = content_digest(event_bytes)
+    assert writer.append_event(event_id, event_sha) is True
+    root_bytes = writer.root_descriptor()
+    root_sha = content_digest(root_bytes)
+    root_path = event_ledger_root_path(root_sha)
+    event_head = {
+        "event_count": sequence,
+        "event_id_key": event_id_key(event_id),
+        "event_sha256": event_sha,
+        "format": "sfra.memory.event-ledger-head.v2",
+        "previous_event_sha256": previous_event_sha,
+        "root_path": root_path,
+        "root_sha256": root_sha,
+        "schema_version": 2,
+        "sequence": sequence,
+    }
+
+    next_catalogue = dict(catalogue)
+    next_catalogue["taxonomy"] = {
+        "taxonomy_id": taxonomy["taxonomy_id"],
+        "version": taxonomy["version"],
+        "path": taxonomy_path,
+        "sha256": taxonomy_digest,
+        "status": "active",
+    }
+    next_catalogue["generation"] = sequence
+    next_catalogue["event_head"] = {
+        "sequence": sequence,
+        "event_id": event_id,
+        "event_sha256": event_sha,
+    }
+    next_catalogue["updated_at"] = reviewed_at
+
+    lineage_root_bytes = lineage.root_descriptor()
+    lineage_root_sha = content_digest(lineage_root_bytes)
+    lineage_root_path = facet_assignment_lineage_root_path(lineage_root_sha)
+    updates = dict(writer.pending_updates())
+    updates.update({
+        event_record_path(event_sha): event_bytes,
+        event_payload_object_path(taxonomy_digest): taxonomy_bytes,
+        taxonomy_path: taxonomy_bytes,
+        "memory/v1/catalogue/current.json": canonical_json_bytes(next_catalogue),
+        EVENT_LEDGER_HEAD_PATH: canonical_json_bytes(event_head),
+        lineage_root_path: lineage_root_bytes,
+    })
+    updates.update({
+        facet_assignment_lineage_node_path(digest): raw
+        for digest, raw in lineage.created_nodes.items()
+    })
+    updates.update(lineage.reference_blobs)
+    updates[FACET_ASSIGNMENT_LINEAGE_HEAD_PATH] = (
+        build_facet_assignment_lineage_head(
+            event_count=sequence,
+            event_ledger_root_sha256=root_sha,
+            lineage_root_bytes=lineage_root_bytes,
+        )
+    )
+    return port.commit_files(
+        updates,
+        expected_head=head,
+        message=f"synthetic taxonomy activation {taxonomy['taxonomy_id']} v{taxonomy['version']}",
+        branch=BRANCH,
+    )
+
+
+def test_public_auditor_and_candidate_preflight_reject_changed_taxonomy_at_activation() -> None:
+    from sfra_memory.event_ledger import (
+        EventLedgerStreamAuditError,
+        audit_event_ledger_stream,
+    )
+    from sfra_memory.event_ledger_v3_store import (
+        _load_v3_writer,
+        _preflight_taxonomy_snapshot_event_references,
+    )
+
+    port = _candidate_port()
+    initial_taxonomy_sha = _seed_v3_assignment_environment(port)
+    store = MemoryStore(port)
+    proposal_time = "2026-12-12T18:20:00Z"
+    proposal = json.loads(
+        port.read_file(port.head, "memory/v1/taxonomy/core-v1.json")
+    )
+    proposal.update({
+        "version": 2,
+        "status": "review",
+        "created_at": proposal_time,
+        "parent_taxonomy": {
+            "taxonomy_id": "sfra.core",
+            "version": 1,
+            "sha256": initial_taxonomy_sha,
+        },
+        "description": "Review-approved taxonomy before activation.",
+        "review": None,
+    })
+    proposed = store.propose_taxonomy_v3(
+        proposal,
+        event_id="taxonomy-activation-exact-review-proposal",
+        actor_type="user",
+        actor_id="synthetic-reviewer",
+        created_at=proposal_time,
+    )
+
+    active = json.loads(json.dumps(proposal))
+    active["status"] = "active"
+    active["review"] = {
+        "reviewer": "synthetic-reviewer",
+        "reviewed_at": "2026-12-12T18:25:00Z",
+        "outcome": "approved",
+    }
+    # This activation event is well-formed and content-addressed, but the
+    # taxonomy definition was changed after the review snapshot was approved.
+    active["facets"][0]["definition"] = "Unreviewed replacement definition."
+    activated_sha = _append_synthetic_taxonomy_activation(
+        store,
+        active,
+        event_id="taxonomy-activation-changed-review-content",
+        reviewer="synthetic-reviewer",
+        reviewed_at="2026-12-12T18:25:00Z",
+    )
+
+    with pytest.raises(
+        EventLedgerStreamAuditError,
+        match="taxonomy activation changed the exact reviewed snapshot",
+    ):
+        audit_event_ledger_stream(
+            port,
+            activated_sha,
+            page_size=1,
+            scan_orphan_taxonomy_snapshots=True,
+        )
+
+    catalogue = json.loads(
+        port.read_file(activated_sha, "memory/v1/catalogue/current.json")
+    )
+    writer = _load_v3_writer(store, activated_sha, catalogue)
+    with pytest.raises(
+        MemoryStoreError,
+        match="activated taxonomy snapshot changed the exact reviewed taxonomy",
+    ):
+        _preflight_taxonomy_snapshot_event_references(
+            store,
+            activated_sha,
+            writer,
+        )
+
+    assert port.head == activated_sha
+    assert port.read_file(proposed.commit_sha, proposed.object_path) == canonical_json_bytes(
+        proposal
+    )
+
+def test_v3_taxonomy_preflight_accepts_exact_1000_snapshot_terminal_review_history(
+    monkeypatch,
+) -> None:
+    from sfra_memory.event_ledger_v3_store import _preflight_taxonomy_snapshot_capacity
+
+    port = _candidate_port()
+    store = MemoryStore(port)
+    paths = ["memory/v1/taxonomy/core-v1.json"]
+    for version in range(2, 501):
+        paths.append(
+            f"memory/v1/taxonomy/sfra.core-v{version}-review-{version:064x}.json"
+        )
+        paths.append(
+            f"memory/v1/taxonomy/sfra.core-v{version}-active-{version + 1000:064x}.json"
+        )
+    paths.append(
+        "memory/v1/taxonomy/sfra.core-v501-review-" + ("f" * 64) + ".json"
+    )
+    assert len(paths) == 1000
+
+    monkeypatch.setattr(
+        port,
+        "iter_paths",
+        lambda _commit_sha, _prefix: iter(paths),
+    )
+    assert _preflight_taxonomy_snapshot_capacity(
+        store,
+        port.head,
+        current_taxonomy={
+            "taxonomy_id": "sfra.core",
+            "version": 501,
+            "status": "review",
+        },
+        reserve_next_snapshot=False,
+    ) == 1000
+
+def test_v3_taxonomy_preflight_reconciles_review_v2_and_review_vN_identity_sets(monkeypatch) -> None:
+    from sfra_memory.event_ledger_v3_store import _preflight_taxonomy_snapshot_capacity
+
+    port = _candidate_port()
+    store = MemoryStore(port)
+    initial = "memory/v1/taxonomy/core-v1.json"
+    review_v2 = "memory/v1/taxonomy/sfra.core-v2-review-" + ("a" * 64) + ".json"
+    active_v2 = "memory/v1/taxonomy/sfra.core-v2-active-" + ("b" * 64) + ".json"
+    review_v3 = "memory/v1/taxonomy/sfra.core-v3-review-" + ("c" * 64) + ".json"
+
+    review_v2_paths = [initial, review_v2]
+    monkeypatch.setattr(
+        port,
+        "iter_paths",
+        lambda _commit_sha, _prefix: iter(review_v2_paths),
+    )
+    assert _preflight_taxonomy_snapshot_capacity(
+        store,
+        port.head,
+        current_taxonomy={
+            "taxonomy_id": "sfra.core",
+            "version": 2,
+            "status": "review",
+        },
+        reserve_next_snapshot=False,
+    ) == 2
+
+    review_v3_paths = [initial, review_v2, active_v2, review_v3]
+    monkeypatch.setattr(
+        port,
+        "iter_paths",
+        lambda _commit_sha, _prefix: iter(review_v3_paths),
+    )
+    review_v3 = {
+        "taxonomy_id": "sfra.core",
+        "version": 3,
+        "status": "review",
+    }
+    assert _preflight_taxonomy_snapshot_capacity(
+        store,
+        port.head,
+        current_taxonomy=review_v3,
+        reserve_next_snapshot=False,
+    ) == 4
+
+    # A same-count active-v3 substitution is not the final review-v3 state.
+    same_count_substitution = [
+        initial,
+        review_v2,
+        active_v2,
+        "memory/v1/taxonomy/sfra.core-v3-active-" + ("d" * 64) + ".json",
+    ]
+    monkeypatch.setattr(
+        port,
+        "iter_paths",
+        lambda _commit_sha, _prefix: iter(same_count_substitution),
+    )
+    with pytest.raises(
+        MemoryStoreError,
+        match="candidate taxonomy snapshot inventory does not match the exact Auditor timeline",
+    ):
+        _preflight_taxonomy_snapshot_capacity(
+            store,
+            port.head,
+            current_taxonomy=review_v3,
+            reserve_next_snapshot=False,
+        )
+
+def test_v3_taxonomy_idempotent_replay_reconciles_review_timeline(monkeypatch) -> None:
+    from sfra_memory import event_ledger_v3_store as event_ledger_v3_store_module
+
+    port = _candidate_port()
+    initial_taxonomy_sha = _seed_v3_assignment_environment(port)
+    store = MemoryStore(port)
+    proposal_time = "2026-12-12T19:35:00Z"
+    proposal = json.loads(
+        port.read_file(port.head, "memory/v1/taxonomy/core-v1.json")
+    )
+    proposal.update({
+        "version": 2,
+        "status": "review",
+        "created_at": proposal_time,
+        "parent_taxonomy": {
+            "taxonomy_id": "sfra.core",
+            "version": 1,
+            "sha256": initial_taxonomy_sha,
+        },
+        "description": "Review-state timeline for idempotent Store replay.",
+        "review": None,
+    })
+
+    observed_timeline_calls = []
+    original_capacity_preflight = (
+        event_ledger_v3_store_module._preflight_taxonomy_snapshot_capacity
+    )
+
+    def observe_capacity_preflight(
+        candidate_store,
+        commit_sha,
+        *,
+        expected_paths=None,
+        current_taxonomy=None,
+        reserve_next_snapshot=True,
+    ):
+        if expected_paths is not None:
+            observed_timeline_calls.append((
+                None if current_taxonomy is None else current_taxonomy.get("status"),
+                reserve_next_snapshot,
+            ))
+        return original_capacity_preflight(
+            candidate_store,
+            commit_sha,
+            expected_paths=expected_paths,
+            current_taxonomy=current_taxonomy,
+            reserve_next_snapshot=reserve_next_snapshot,
+        )
+
+    monkeypatch.setattr(
+        event_ledger_v3_store_module,
+        "_preflight_taxonomy_snapshot_capacity",
+        observe_capacity_preflight,
+    )
+
+    proposed = store.propose_taxonomy_v3(
+        proposal,
+        event_id="store-v3-taxonomy-review-idempotent-timeline",
+        actor_type="user",
+        actor_id="synthetic-reviewer",
+        created_at=proposal_time,
+    )
+    replay = store.propose_taxonomy_v3(
+        proposal,
+        event_id="store-v3-taxonomy-review-idempotent-timeline",
+        actor_type="user",
+        actor_id="synthetic-reviewer",
+        created_at=proposal_time,
+    )
+
+    assert proposed.idempotent_replay is False
+    assert replay.idempotent_replay is True
+    assert replay.commit_sha == proposed.commit_sha
+    assert port.commits == 1
+    assert len(port.snapshots) == 2
+    assert observed_timeline_calls == [("draft", True), ("review", False)]
+
+def test_v3_taxonomy_review_replay_at_auditor_ceiling_does_not_reserve_next_snapshot(
+    monkeypatch,
+) -> None:
+    from sfra_memory.event_ledger_v3_store import (
+        MAX_TAXONOMY_SNAPSHOTS,
+        _preflight_taxonomy_snapshot_capacity,
+    )
+
+    port = _candidate_port()
+    store = MemoryStore(port)
+    taxonomy_paths = {"memory/v1/taxonomy/core-v1.json"}
+    for version in range(2, 501):
+        taxonomy_paths.add(
+            f"memory/v1/taxonomy/sfra.core-v{version}-review-" + ("a" * 64) + ".json"
+        )
+        taxonomy_paths.add(
+            f"memory/v1/taxonomy/sfra.core-v{version}-active-" + ("b" * 64) + ".json"
+        )
+    taxonomy_paths.add(
+        "memory/v1/taxonomy/sfra.core-v501-review-" + ("c" * 64) + ".json"
+    )
+    assert len(taxonomy_paths) == MAX_TAXONOMY_SNAPSHOTS
+
+    current_taxonomy = {
+        "taxonomy_id": "sfra.core",
+        "version": 501,
+        "status": "review",
+    }
+    monkeypatch.setattr(
+        port,
+        "iter_paths",
+        lambda _commit_sha, _prefix: iter(sorted(taxonomy_paths)),
+    )
+
+    # A replay adds no new snapshot, so the exact 1,000-item history is valid.
+    assert _preflight_taxonomy_snapshot_capacity(
+        store,
+        port.head,
+        expected_paths=taxonomy_paths,
+        current_taxonomy=current_taxonomy,
+        reserve_next_snapshot=False,
+    ) == MAX_TAXONOMY_SNAPSHOTS
+
+    def unexpected_inventory_scan(_commit_sha, _prefix):
+        pytest.fail("a new proposal at the snapshot ceiling must fail before inventory scan")
+
+    monkeypatch.setattr(port, "iter_paths", unexpected_inventory_scan)
+    with pytest.raises(
+        MemoryStoreError,
+        match="candidate taxonomy history has reached the 1,000 snapshot Auditor limit",
+    ):
+        _preflight_taxonomy_snapshot_capacity(
+            store,
+            port.head,
+            expected_paths=taxonomy_paths,
+            current_taxonomy=current_taxonomy,
+            reserve_next_snapshot=True,
+        )
