@@ -26,7 +26,7 @@ from sfra_memory.capture import (
     build_e2_retrieval_result_request,
     write_computation_artifact_to_inbox,
 )
-from sfra_memory.github_gitdata import BranchConflict, MAX_BLOB_BYTES, MAX_BLOB_BYTES
+from sfra_memory.github_gitdata import BranchConflict, MAX_BLOB_BYTES
 from sfra_memory.entity_registry import entity_id_for, relation_id_for
 from sfra_memory.reader import MemoryReader
 from sfra_memory.store import IdempotencyConflict, MemorySchemaError, MemoryStore, MemoryStoreError

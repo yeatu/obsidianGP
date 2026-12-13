@@ -2056,10 +2056,10 @@ class MemoryStore:
         if any(type(entry) is not dict for entry in entries):
             raise ValueError("interaction entries must contain objects")
         interaction = _copy_bounded_json_value(
-                raw_interaction,
-                label="record",
-                maximum_bytes=_MAX_ARTIFACT_BYTES + MAX_BLOB_BYTES,
-            )
+            raw_interaction,
+            label="record",
+            maximum_bytes=_MAX_ARTIFACT_BYTES + MAX_BLOB_BYTES,
+        )
         # Serialize the normalized copy, not caller-owned nested values.
         # Nested Mapping inputs become ordinary JSON objects at this boundary.
         entries = interaction["entries"]
