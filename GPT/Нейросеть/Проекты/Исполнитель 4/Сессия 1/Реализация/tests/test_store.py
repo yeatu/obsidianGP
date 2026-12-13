@@ -4986,7 +4986,7 @@ def test_bounded_mapping_copy_preflights_key_bytes_before_string_copy() -> None:
         def __getitem__(self, key):
             raise AssertionError("oversized key must be rejected before value lookup")
 
-    with pytest.raises(ValueError, match="configured key-byte limit"):
+    with pytest.raises(ValueError, match="configured JSON byte limit"):
         _copy_bounded_write_mapping(
             OneItem(),
             label="record",

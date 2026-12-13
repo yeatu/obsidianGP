@@ -120,11 +120,11 @@ def _bounded_json_string_bytes(
     if maximum_bytes is None:
         return codepoints + 2
     if maximum_bytes < 2 or codepoints > maximum_bytes - 2:
-        raise ValueError(f"{label} exceeds the configured byte limit")
+        raise ValueError(f"{label} exceeds the configured JSON byte limit")
     if str.isascii(value):
         size = codepoints + 2
         if size > maximum_bytes:
-            raise ValueError(f"{label} exceeds the configured byte limit")
+            raise ValueError(f"{label} exceeds the configured JSON byte limit")
         return size
 
     size = 2  # JSON quotes
@@ -137,7 +137,7 @@ def _bounded_json_string_bytes(
             else 4
         )
         if width > maximum_bytes - size:
-            raise ValueError(f"{label} exceeds the configured byte limit")
+            raise ValueError(f"{label} exceeds the configured JSON byte limit")
         size += width
     return size
 
