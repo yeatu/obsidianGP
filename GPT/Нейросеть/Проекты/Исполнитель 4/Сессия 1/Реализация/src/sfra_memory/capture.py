@@ -628,6 +628,63 @@ def _check_no_symlink_components(path: Path) -> None:
             raise CaptureError("inbox path must not contain symlinks")
 
 
+def _read_existing_payload_bounded(path: Path, expected: bytes) -> bytes:
+    """Read an existing content-addressed payload with a strict size ceiling."""
+    expected_size = bytes.__len__(expected)
+    try:
+        before_path = path.lstat()
+    except OSError:
+        raise CaptureError("existing content-addressed payload is unavailable") from None
+    if not stat.S_ISREG(before_path.st_mode) or before_path.st_size != expected_size:
+        raise CaptureError("existing content-addressed payload does not match")
+
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_BINARY", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+    )
+    descriptor: int | None = None
+    try:
+        descriptor = os.open(path, flags)
+        before = os.fstat(descriptor)
+        if (
+            not stat.S_ISREG(before.st_mode)
+            or before.st_size != expected_size
+            or _stat_signature(before) != _stat_signature(before_path)
+        ):
+            raise CaptureError("existing content-addressed payload changed before reading")
+
+        data = bytearray()
+        while len(data) <= expected_size:
+            chunk = os.read(descriptor, min(64 * 1024, expected_size + 1 - len(data)))
+            if not chunk:
+                break
+            data.extend(chunk)
+        if len(data) != expected_size:
+            raise CaptureError("existing content-addressed payload does not match")
+
+        after = os.fstat(descriptor)
+        try:
+            after_path = path.lstat()
+        except OSError:
+            raise CaptureError("existing content-addressed payload changed while reading") from None
+        if (
+            _stat_signature(before) != _stat_signature(after)
+            or _stat_signature(after) != _stat_signature(after_path)
+        ):
+            raise CaptureError("existing content-addressed payload changed while reading")
+        return bytes(data)
+    except CaptureError:
+        raise
+    except OSError:
+        raise CaptureError("existing content-addressed payload could not be read safely") from None
+    finally:
+        if descriptor is not None:
+            os.close(descriptor)
+
+
 def _write_new_file(path: Path, content: bytes) -> None:
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
     if hasattr(os, "O_NOFOLLOW"):
@@ -682,8 +739,11 @@ def write_computation_artifact_to_inbox(
     relative = Path(str(payload_ref.get("path", "")))
     if relative.is_absolute() or relative.parts != ("payloads", payload_path.name):
         raise CaptureError("payload path is outside the content-addressed inbox layout")
-    if payload_path.exists():
-        if payload_path.is_symlink() or not payload_path.is_file() or payload_path.read_bytes() != payload_bytes:
+    if payload_path.exists() or payload_path.is_symlink():
+        if payload_path.is_symlink():
+            raise CaptureError("existing content-addressed payload does not match")
+        existing_payload = _read_existing_payload_bounded(payload_path, payload_bytes)
+        if existing_payload != payload_bytes:
             raise CaptureError("existing content-addressed payload does not match")
     else:
         _write_new_file(payload_path, payload_bytes)
