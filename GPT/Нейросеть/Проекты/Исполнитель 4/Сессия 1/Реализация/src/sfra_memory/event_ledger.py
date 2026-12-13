@@ -2603,6 +2603,7 @@ def audit_event_ledger_stream(
     payload_chunks_verified = 0
     facet_assignment_events_verified = 0
     facet_assignment_reviews_verified = 0
+    facet_assignment_successor_edges_verified = 0
     facet_assignment_id_entries_verified = 0
     facet_assignment_cardinality_groups_verified = 0
     last_facet_assignment_sequence: int | None = None
@@ -3293,10 +3294,13 @@ def audit_event_ledger_stream(
                             raise EventLedgerStreamAuditError(
                                 "facet assignment is not the exact unique successor indexed for its predecessor"
                             )
-                        # The historical result field counts every validated
-                        # explicit lineage transition, including supersession
-                        # markers and a proposal that reopens a terminal slot.
-                        facet_assignment_reviews_verified += 1
+                        # Preserve the public review metric: it counts
+                        # owner decisions, including supersession markers.
+                        # Proposal continuations are tracked separately for
+                        # exact successor-root reconciliation.
+                        facet_assignment_successor_edges_verified += 1
+                        if assignment_state in {"confirmed", "rejected", "disputed", "superseded"}:
+                            facet_assignment_reviews_verified += 1
 
                     facet_assignment_events_verified += 1
                     last_facet_assignment_sequence = sequence
@@ -3377,7 +3381,7 @@ def audit_event_ledger_stream(
             lineage.assignment_event_count != facet_assignment_events_verified
             or lineage.last_assignment_event_sequence != last_facet_assignment_sequence
             or lineage.assignment_id_count != facet_assignment_id_entries_verified
-            or lineage.reviewed_successor_count != facet_assignment_reviews_verified
+            or lineage.reviewed_successor_count != facet_assignment_successor_edges_verified
             or lineage.cardinality_group_count != facet_assignment_cardinality_groups_verified
         ):
             raise EventLedgerStreamAuditError(
@@ -3500,10 +3504,10 @@ def audit_event_ledger_stream(
                     clear_lineage_caches()
             if (
                 successor_entries != lineage.reviewed_successor_count
-                or successor_entries != facet_assignment_reviews_verified
+                or successor_entries != facet_assignment_successor_edges_verified
             ):
                 raise EventLedgerStreamAuditError(
-                    "reviewed-successor root count does not reconcile with review events"
+                    "reviewed-successor root count does not reconcile with explicit predecessor edges"
                 )
 
             group_entries = 0
