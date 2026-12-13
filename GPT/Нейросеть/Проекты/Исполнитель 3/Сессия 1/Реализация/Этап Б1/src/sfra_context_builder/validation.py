@@ -214,6 +214,38 @@ def _strip_html_comments(line: str, in_comment: bool = False) -> tuple[str, bool
         cursor = comment_end + 3
     return "".join(visible_parts), in_comment
 
+
+
+def _find_raw_text_close_tag(
+    line: str,
+    tag_name: str,
+) -> tuple[int, int | None] | None:
+    """Find a raw-text end tag without parsing unrelated tag-like text first."""
+    target = f"</{tag_name}".casefold()
+    folded = line.casefold()
+    cursor = 0
+    while True:
+        start = folded.find(target, cursor)
+        if start < 0:
+            return None
+        after_name = start + len(target)
+        if after_name < len(line) and (
+            line[after_name].isalnum()
+            or line[after_name] in {":", "-", ".", "_"}
+        ):
+            cursor = after_name
+            continue
+        tokens, incomplete = _html_tag_tokens(line[start:])
+        if tokens and tokens[0][0] == tag_name.casefold() and tokens[0][1]:
+            return start, start + tokens[0][4]
+        if (
+            incomplete is not None
+            and incomplete[0] == tag_name.casefold()
+            and incomplete[1]
+        ):
+            return start, None
+        cursor = after_name
+
 def has_literal_task_marker(raw_text: str, markers: Sequence[str]) -> bool:
     """Match standalone task-marker lines, never prose, quotes or code samples."""
     if not isinstance(raw_text, str) or not markers:
@@ -340,25 +372,27 @@ def has_literal_task_marker(raw_text: str, markers: Sequence[str]) -> bool:
             if html_block_tag in _RAW_TEXT_HTML_TAGS:
                 visible_line = line
             elif html_nested_raw_text_tag is not None:
-                raw_events, _raw_incomplete = _html_tag_tokens(line)
-                raw_close = next(
-                    (
-                        event for event in raw_events
-                        if event[0] == html_nested_raw_text_tag and event[1]
-                    ),
-                    None,
+                raw_close = _find_raw_text_close_tag(
+                    line,
+                    html_nested_raw_text_tag,
                 )
                 if raw_close is None:
-                    visible_line = line
-                else:
-                    suffix, html_comment = _strip_html_comments(
-                        line[raw_close[4]:],
-                        html_comment,
+                    # Ignore all tags until the active raw-text element closes.
+                    continue
+                raw_close_start, raw_close_end = raw_close
+                if raw_close_end is None:
+                    html_pending_nested_raw_tag = (
+                        html_nested_raw_text_tag,
+                        line[raw_close_start:],
                     )
-                    # Keep the raw-text prefix intact so the normal ordered
-                    # event loop can close the nested element before handling
-                    # any actual outer tags in the comment-stripped suffix.
-                    visible_line = line[:raw_close[4]] + suffix
+                    continue
+                suffix, html_comment = _strip_html_comments(
+                    line[raw_close_end:],
+                    html_comment,
+                )
+                # Discard raw-text contents from the tag scan. Only the real
+                # nested end tag and the comment-aware HTML suffix are visible.
+                visible_line = line[raw_close_start:raw_close_end] + suffix
             else:
                 visible_line, html_comment = _strip_html_comments(
                     line,
