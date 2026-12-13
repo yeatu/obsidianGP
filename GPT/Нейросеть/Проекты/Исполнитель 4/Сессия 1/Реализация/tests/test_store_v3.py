@@ -11231,3 +11231,23 @@ def test_v3_direct_record_append_normalizes_record_identity_recursion_before_com
     assert port.head == original_head
     assert port.commits == 0
     assert len(port.snapshots) == 1
+
+
+def test_v3_streaming_encoder_sorts_string_subclass_keys_by_builtin_value():
+    from sfra_memory import store as store_module
+
+    class OrderedKey(str):
+        def __lt__(self, other):
+            raise AssertionError("string subclass __lt__ must not control canonical key order")
+
+        def __str__(self):
+            raise AssertionError("string subclass __str__ must not control canonical key order")
+
+    value = {
+        OrderedKey("zeta"): 1,
+        OrderedKey("alpha"): 2,
+    }
+
+    assert b"".join(
+        store_module._iter_canonical_json_bytes(value)
+    ) == b'{"alpha":2,"zeta":1}'
