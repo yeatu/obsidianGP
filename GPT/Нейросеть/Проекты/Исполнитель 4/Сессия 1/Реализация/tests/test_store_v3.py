@@ -12155,3 +12155,44 @@ def test_v3_reader_replays_assignment_successors_by_event_sequence_not_digest_or
         successor["assignment_id"],
     })
 
+def test_v3_reader_and_auditor_reject_mixed_lineage_head_and_root_versions() -> None:
+    from sfra_memory.event_ledger import (
+        EventLedgerStreamAuditError,
+        audit_event_ledger_stream,
+    )
+    from sfra_memory.reader import MemoryReadError, MemoryReader
+
+    port = _candidate_port()
+    taxonomy_sha = _seed_v3_assignment_environment(port)
+    store = MemoryStore(port)
+    assignment = _v3_assignment_with_taxonomy(
+        taxonomy_sha,
+        state="proposed",
+        origin="model",
+        created_at="2026-12-13T05:10:00Z",
+    )
+    appended = store.append_record_v3(
+        **_v3_assignment_args(
+            assignment,
+            "store-v3-mixed-lineage-head-root-version",
+        )
+    )
+
+    snapshot = port.snapshots[appended.commit_sha]
+    sidecar_head = json.loads(snapshot[FACET_ASSIGNMENT_LINEAGE_HEAD_PATH])
+    assert sidecar_head["format"] == "sfra.memory.facet-assignment-lineage-head.v2"
+    sidecar_head["format"] = "sfra.memory.facet-assignment-lineage-head.v1"
+    sidecar_head["schema_version"] = 1
+    snapshot[FACET_ASSIGNMENT_LINEAGE_HEAD_PATH] = canonical_json_bytes(sidecar_head)
+
+    with pytest.raises(
+        MemoryReadError,
+        match="HEAD/root schema versions do not match",
+    ):
+        MemoryReader(port).list_facet_assignments(commit_sha=appended.commit_sha)
+
+    with pytest.raises(
+        EventLedgerStreamAuditError,
+        match="lineage HEAD/root validation failed",
+    ):
+        audit_event_ledger_stream(port, appended.commit_sha)
