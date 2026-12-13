@@ -943,3 +943,39 @@ def test_batch_preview_caps_custom_sequence_without_trusting_its_length(
 
     assert artifacts.length_calls == 0
     assert artifacts.reads == 101
+
+
+def test_computation_artifact_payload_apis_reject_bytes_subclasses_before_size_check(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sfra_memory.capture as capture_module
+
+    monkeypatch.setattr(capture_module, "MAX_PAYLOAD_BYTES", 4)
+
+    class LyingBytes(bytes):
+        def __len__(self) -> int:
+            return 1
+
+    oversized = LyingBytes(b"oversized")
+    common = {
+        "request_id": "reject-bytes-subclass",
+        "artifact_kind": "other",
+        "source_binding": _binding(),
+        "producer": {"component": "fixture", "version": "1"},
+        "media_type": "application/octet-stream",
+    }
+
+    with pytest.raises(CaptureError, match="payload_bytes must be non-empty bytes"):
+        build_computation_artifact_request(
+            **common,
+            payload_bytes=oversized,
+        )
+
+    valid_payload = b"safe"
+    request = build_computation_artifact_request(
+        **common,
+        request_id="preview-reject-bytes-subclass",
+        payload_bytes=valid_payload,
+    )
+    with pytest.raises(CaptureError, match="payload_bytes must be non-empty bytes"):
+        preview_computation_artifact(request, oversized)
