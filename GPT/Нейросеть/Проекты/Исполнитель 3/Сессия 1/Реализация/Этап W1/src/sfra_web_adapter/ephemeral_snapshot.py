@@ -20,6 +20,9 @@ _SOURCE_IDENTITY = "github:yeatu/obsidianGP@main:ГП"
 _NODE_ID_STRATEGY = "source-address-v1"
 _GIT_SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 _MAX_SOURCE_TREE_ENTRIES = 500_000
+_MAX_MARKDOWN_DOCUMENTS = 100_000
+_MAX_MARKDOWN_DOCUMENT_BYTES = 32 * 1024 * 1024
+_MAX_TOTAL_MARKDOWN_BYTES = 2 * 1024 * 1024 * 1024
 _ALLOWED_REMOTES = frozenset(
     {
         "https://github.com/yeatu/obsidianGP",
@@ -105,6 +108,7 @@ def _validate_source_tree(vault_root: Path) -> tuple[Path, ...]:
         )
     markdown_files: list[Path] = []
     entry_count = 0
+    total_markdown_bytes = 0
     pending = [vault_root]
     while pending:
         directory = pending.pop()
@@ -142,7 +146,24 @@ def _validate_source_tree(vault_root: Path) -> tuple[Path, ...]:
                         diagnostic_code="EPHEMERAL_SOURCE_SPECIAL_FILE_ERROR",
                     )
                 if path.suffix.lower() == ".md":
+                    info = entry.stat(follow_symlinks=False)
+                    if info.st_size > _MAX_MARKDOWN_DOCUMENT_BYTES:
+                        raise EphemeralSnapshotError(
+                            "A Markdown document exceeds the configured byte limit",
+                            diagnostic_code="EPHEMERAL_SOURCE_TREE_IO_ERROR",
+                        )
+                    if len(markdown_files) >= _MAX_MARKDOWN_DOCUMENTS:
+                        raise EphemeralSnapshotError(
+                            "The pinned source tree exceeds the Markdown document limit",
+                            diagnostic_code="EPHEMERAL_SOURCE_TREE_IO_ERROR",
+                        )
                     markdown_files.append(path)
+                    total_markdown_bytes += info.st_size
+                    if total_markdown_bytes > _MAX_TOTAL_MARKDOWN_BYTES:
+                        raise EphemeralSnapshotError(
+                            "The pinned source tree exceeds the configured Markdown byte limit",
+                            diagnostic_code="EPHEMERAL_SOURCE_TREE_IO_ERROR",
+                        )
             except OSError as exc:
                 raise EphemeralSnapshotError(
                     "The pinned source tree changed during inspection",
@@ -281,12 +302,19 @@ def build_ephemeral_pinned_snapshot(
         if markdown_files is None:
             e1_inventory = validated_inventory
         else:
-            supplied_inventory = tuple(
-                Path(item) if Path(item).is_absolute() else source / Path(item)
-                for item in markdown_files
-            )
+            normalized_inventory: list[Path] = []
+            for item in markdown_files:
+                if len(normalized_inventory) >= _MAX_MARKDOWN_DOCUMENTS:
+                    raise EphemeralSnapshotError(
+                        "The supplied Markdown inventory exceeds the document limit",
+                        diagnostic_code="EPHEMERAL_SOURCE_TREE_IO_ERROR",
+                    )
+                item_path = Path(item)
+                normalized_inventory.append(
+                    item_path if item_path.is_absolute() else source / item_path
+                )
             supplied_inventory = tuple(sorted(
-                supplied_inventory,
+                normalized_inventory,
                 key=lambda path: (
                     path.relative_to(source).as_posix().casefold(),
                     path.relative_to(source).as_posix(),
