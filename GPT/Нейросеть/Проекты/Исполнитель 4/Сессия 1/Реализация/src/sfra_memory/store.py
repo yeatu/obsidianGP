@@ -199,10 +199,24 @@ def _iter_canonical_json_bytes(
         if task_kind == "dict-next":
             _kind, mapping, keys, index, depth = task
             if index >= len(keys):
+                if (
+                    dict.__len__(mapping) != len(keys)
+                    or any(
+                        not dict.__contains__(mapping, key)
+                        for key in keys
+                    )
+                ):
+                    raise CanonicalizationError(
+                        "object keys changed during canonical JSON serialization"
+                    )
                 active_containers.remove(id(mapping))
                 yield emit(b"}")
                 continue
             key = keys[index]
+            if not dict.__contains__(mapping, key):
+                raise CanonicalizationError(
+                    "object keys changed during canonical JSON serialization"
+                )
             pending.append(("dict-next", mapping, keys, index + 1, depth))
             pending.append(("value", dict.__getitem__(mapping, key), depth + 1))
             pending.append(("emit", b":"))
@@ -213,6 +227,10 @@ def _iter_canonical_json_bytes(
 
         if task_kind == "sequence-next":
             _kind, sequence, index, sequence_kind, item_count, depth = task
+            if sequence_kind == "list" and list.__len__(sequence) != item_count:
+                raise CanonicalizationError(
+                    "array changed size during canonical JSON serialization"
+                )
             if index >= item_count:
                 active_containers.remove(id(sequence))
                 yield emit(b"]")

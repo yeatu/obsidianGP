@@ -10975,6 +10975,41 @@ def test_v3_streaming_encoder_preflights_object_member_count_before_keys_materia
 
     assert key_list_materializations == 0
 
+def test_v3_streaming_encoder_rejects_dict_key_mutation_during_pass():
+    from sfra_memory import store as store_module
+    from sfra_memory.canonical import CanonicalizationError
+
+    value = {"before": 1}
+    fragments = iter(store_module._iter_canonical_json_bytes(value))
+    assert next(fragments) == b"{"
+
+    # Replace one key without changing mapping cardinality after the sorted
+    # key snapshot was created. The active pass must fail closed.
+    value.pop("before")
+    value["after"] = 1
+    with pytest.raises(
+        CanonicalizationError,
+        match="object keys changed during canonical JSON serialization",
+    ):
+        list(fragments)
+
+
+def test_v3_streaming_encoder_rejects_list_size_mutation_during_pass():
+    from sfra_memory import store as store_module
+    from sfra_memory.canonical import CanonicalizationError
+
+    value = [1]
+    fragments = iter(store_module._iter_canonical_json_bytes(value))
+    assert next(fragments) == b"["
+
+    value.append(2)
+    with pytest.raises(
+        CanonicalizationError,
+        match="array changed size during canonical JSON serialization",
+    ):
+        list(fragments)
+
+
 
 def test_v3_streaming_encoder_preflights_aggregate_key_bytes_before_keys_materialization(monkeypatch):
     import builtins
