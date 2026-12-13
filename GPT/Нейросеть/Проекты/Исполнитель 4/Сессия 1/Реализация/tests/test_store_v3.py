@@ -11059,3 +11059,29 @@ def test_v3_streaming_encoder_rejects_excessive_container_depth():
                 maximum_bytes=store_module._MAX_ARTIFACT_BYTES,
             )
         )
+
+
+
+def test_v3_streaming_encoder_allows_shared_acyclic_containers():
+    from sfra_memory import store as store_module
+
+    shared = {"nested": ["value", {"number": 7}]}
+    value = [shared, shared]
+
+    assert b"".join(
+        store_module._iter_canonical_json_bytes(value)
+    ) == canonical_json_bytes(value)
+
+
+def test_v3_streaming_encoder_rejects_cyclic_list_containers():
+    from sfra_memory import store as store_module
+    from sfra_memory.canonical import CanonicalizationError
+
+    cyclic = []
+    cyclic.append(cyclic)
+
+    with pytest.raises(
+        CanonicalizationError,
+        match="circular JSON container reference",
+    ):
+        list(store_module._iter_canonical_json_bytes(cyclic, maximum_bytes=1024))
