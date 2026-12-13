@@ -10966,3 +10966,76 @@ def test_authoritative_sfra_memory_assignment_schema_fixture_is_pinned_and_accep
     incompatible["review"] = dict(superseded["review"], outcome="superseded")
     with pytest.raises(ValidationError):
         validator.validate(incompatible)
+
+def test_v3_cardinality_one_append_and_audit_assignment_object_reads_are_linear() -> None:
+    from sfra_memory.event_ledger import audit_event_ledger_stream
+
+    port = _candidate_port()
+    taxonomy_sha = _seed_v3_assignment_environment(port)
+    store = MemoryStore(port)
+
+    object_reads: list[str] = []
+    original_read_file = port.read_file
+
+    def counted_read_file(commit_sha: str, file_path: str):
+        if file_path.startswith("memory/v1/objects/sha256/"):
+            object_reads.append(file_path)
+        return original_read_file(commit_sha, file_path)
+
+    port.read_file = counted_read_file
+
+    previous = _v3_assignment_with_taxonomy(
+        taxonomy_sha,
+        state="proposed",
+        origin="model",
+        created_at="2026-12-13T04:40:00Z",
+    )
+    store.append_record_v3(
+        **_v3_assignment_args(
+            previous,
+            "linear-cardinality-chain-000",
+            actor_type="assistant",
+            actor_id="synthetic-model",
+        )
+    )
+
+    transition_count = 24
+    for sequence in range(1, transition_count + 1):
+        origin = "rule" if sequence % 2 else "model"
+        actor_type = "system" if origin == "rule" else "assistant"
+        successor = _v3_assignment_with_taxonomy(
+            taxonomy_sha,
+            state="proposed",
+            origin=origin,
+            created_at=f"2026-12-13T04:{40 + sequence // 60:02d}:{sequence % 60:02d}Z",
+            supersedes=previous["assignment_id"],
+        )
+        store.append_record_v3(
+            **_v3_assignment_args(
+                successor,
+                f"linear-cardinality-chain-{sequence:03d}",
+                actor_type=actor_type,
+                actor_id=f"synthetic-{origin}",
+            )
+        )
+        previous = successor
+
+    # Store append performs a constant number of predecessor object reads per
+    # transition. A regression that restarts from the first representative
+    # would grow quadratically across these 24 appends.
+    append_object_reads = len(object_reads)
+    assert append_object_reads <= 8 * transition_count + 12
+
+    object_reads.clear()
+    audit = audit_event_ledger_stream(
+        port,
+        port.head,
+        page_size=1,
+    )
+    assert audit.complete is True
+    assert audit.event_count == audit.verified_event_count == transition_count + 1
+
+    # Auditor carries the current lineage reference per cardinality group and
+    # must not re-read every historical assignment for every later event.
+    audit_object_reads = len(object_reads)
+    assert audit_object_reads <= 8 * (transition_count + 1) + 12
