@@ -410,6 +410,49 @@ def test_pinned_snapshot_detects_temporary_manifest_tampering(tmp_path: Path):
     with pytest.raises(SnapshotBindingError):
         built.snapshot.verify_current()
 
+def test_builder_rejects_source_head_drift_during_temporary_indexing(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from types import SimpleNamespace
+    import sfra_context_integrations
+
+    checkout, source, source_sha = _source_checkout(tmp_path)
+
+    def drift_source_before_final_check(*_args, **_kwargs):
+        (checkout / "README.md").write_text(
+            "changed outside the indexed source scope" + chr(10),
+            encoding="utf-8",
+        )
+        _git(checkout, "add", "--", "README.md")
+        _git(checkout, "commit", "--no-gpg-sign", "-m", "Drift source HEAD")
+        return SimpleNamespace(
+            ref=SimpleNamespace(vault_commit_sha=source_sha),
+            manifest={
+                "node_id_strategy": "source-address-v1",
+                "node_id_source_identity": "github:yeatu/obsidianGP@main:ГП",
+            },
+            verify_current=lambda: None,
+        )
+
+    monkeypatch.setattr(
+        sfra_context_integrations,
+        "bind_pinned_snapshot",
+        drift_source_before_final_check,
+    )
+
+    with pytest.raises(EphemeralSnapshotError) as captured:
+        build_ephemeral_pinned_snapshot(
+            vault_git_root=checkout,
+            vault_root=source,
+            workspace_root=tmp_path / "runner-head-drift",
+            source_commit_sha=source_sha,
+            workflow_run_id="synthetic-head-drift-during-build",
+        )
+
+    assert captured.value.diagnostic_code == "EPHEMERAL_FINAL_VERIFY_ERROR"
+
+
 def test_pinned_snapshot_detects_source_head_drift(tmp_path: Path):
     checkout, _, _, built = _build(tmp_path)
     (checkout / "README.md").write_text("new source checkout state\n", encoding="utf-8")
