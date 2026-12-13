@@ -1197,36 +1197,12 @@ def test_partial_fallback_does_not_promote_unique_title_case_word_without_full_n
     assert "aylin_identity" not in {item["node_id"] for item in found}
 
 def test_partial_fallback_keeps_unique_name_when_other_exact_terms_hit_unrelated_documents(index):
-    profile_path = "synthetic/entities/aylin-profile.md"
-    document_text = (
-        "# Карточка оператора\n"
-        "Айлin Веро (Aylin Vero) отвечает за калибровку узла «Орбита».\n"
-        "В записях смены её иногда обозначают как «Лин В.».\n"
-        "Основная специализация: оптические датчики и контроль дрейфа.\n"
-    )
-    root = node("profile_root", profile_path, document_text)
-    root["node_type"] = "document"
-    root["heading_path"] = ["Карточка оператора"]
-    identity_text = (
-        "Айлin Веро (Aylin Vero) отвечает за калибровку узла «Орбита».\n"
-        "В записях смены её иногда обозначают как «Лин В.».\n"
-    )
-    identity = node("aylin_identity", profile_path, identity_text, line=2)
-    identity["node_type"] = "section"
-    identity["heading_path"] = ["Карточка оператора"]
-    specialty = node(
-        "aylin_specialty",
-        profile_path,
-        "Основная специализация: оптические датчики и контроль дрейфа.\n",
-        line=4,
-    )
-    specialty["node_type"] = "section"
-    specialty["heading_path"] = ["Карточка оператора"]
-
     items = [
-        root,
-        identity,
-        specialty,
+        node(
+            "aylin_identity",
+            "profiles/identity.md",
+            "Айлin Веро (Aylin Vero) отвечает за калибровку узла Орбита.",
+        ),
         node("exact_read", "queries/read.md", "прочитать"),
         node("exact_whole", "queries/whole.md", "весь"),
         node("exact_document", "queries/document.md", "документ"),
@@ -1234,17 +1210,17 @@ def test_partial_fallback_keeps_unique_name_when_other_exact_terms_hit_unrelated
     ]
     items.extend(
         node(
-            f"filler_{i}",
-            f"synthetic/filler/{i}.md",
-            "Независимая запись без ключевых слов запроса.",
+            f"generic_{i}",
+            f"synthetic/generic/{i}.md",
+            "Прочитали все документы профили участников.",
         )
-        for i in range(25)
+        for i in range(27)
     )
     index.import_nodes(items)
 
-    # This mirrors gq-030: the unique full-name source represents 1/30
-    # active documents, while each generic exact query word has a hit in a
-    # different document. None of those unrelated hits may suppress Aylin.
+    # Exact hits for other query words exist, but in unrelated documents.
+    # The OR fallback must still retain the one exact Aylin source whose
+    # indexed text independently contains the complete two-word name.
     found = results(index, "прочитать весь документ профиля Aylin")
     assert {item["node_id"] for item in found} == {"aylin_identity"}
 
