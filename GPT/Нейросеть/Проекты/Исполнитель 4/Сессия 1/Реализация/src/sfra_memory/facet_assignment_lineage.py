@@ -1000,15 +1000,19 @@ def validate_cardinality_one_assignment(
     *,
     cardinality_one: bool,
     load_assignment: Callable[[str], Mapping[str, Any]],
-    before_sequence: int | None = None,
+    prior_reference: FacetAssignmentLineageReference | None = None,
+    use_prior_reference: bool = False,
 ) -> None:
-    """Preserve v1 target+facet grouping and resolve the exact prior successor state.
+    """Validate one cardinality-one transition with bounded point reads.
 
-    The cardinality root remains the first representative for sidecar-v1
-    compatibility. Every later assignment in that group links to its immediate
-    predecessor, allowing bounded point reads to follow the immutable chain.
-    During streaming audit, before_sequence selects the state immediately before
-    the event currently being replayed.
+    Normal appends resolve the group's current leaf from the cardinality root.
+    New writes keep that root at the latest transition; an older sidecar-v1
+    root that still points to the first record is followed once and normalized
+    by the next append.
+
+    Streaming audits pass the immediately preceding event reference from a
+    compact per-group state map. This keeps full replay linear in EventLedger
+    events instead of rescanning every predecessor chain for every event.
     """
     group_key = cardinality_group_key_for_assignment(
         assignment,
@@ -1016,85 +1020,68 @@ def validate_cardinality_one_assignment(
     )
     if group_key is None:
         return
-    if before_sequence is not None and (
-        type(before_sequence) is not int or before_sequence < 1
+    if type(use_prior_reference) is not bool:
+        raise FacetAssignmentLineageError("explicit prior-reference flag must be boolean")
+    if prior_reference is not None and not isinstance(
+        prior_reference,
+        FacetAssignmentLineageReference,
     ):
-        raise FacetAssignmentLineageError("cardinality event sequence is invalid")
+        raise FacetAssignmentLineageError("cardinality prior reference is invalid")
 
-    # A repeated EventRecord may reference an assignment object that is no
-    # longer the current cardinality-chain leaf. The assignment-ID root keeps
-    # its first immutable reference, so recognize exact historical duplicates
-    # before comparing the candidate with the current leaf. Do not take this
-    # shortcut for the original event being audited/replayed at its own sequence.
-    current_id = assignment.get("assignment_id")
-    if before_sequence is not None and isinstance(current_id, str):
-        existing_reference = index.get_assignment_reference(current_id)
-        if existing_reference is not None:
-            if existing_reference.sequence > before_sequence:
+    if use_prior_reference:
+        reference = prior_reference
+    else:
+        reference = index.get_cardinality_representative(group_key)
+        if reference is not None:
+            # A newly written root points at the current leaf. A v1-compatible
+            # legacy root may still point at the first event, so follow that
+            # chain once. A middle node (both predecessor and successor) is
+            # never a valid root anchor.
+            root_assignment = load_assignment(reference.assignment_sha256)
+            if not isinstance(root_assignment, Mapping):
+                raise FacetAssignmentLineageError("cardinality root assignment is invalid")
+            root_id = root_assignment.get("assignment_id")
+            if not isinstance(root_id, str):
+                raise FacetAssignmentLineageError("cardinality root assignment ID is invalid")
+            root_predecessor = root_assignment.get("supersedes")
+            root_successor = index.get_reviewed_successor_reference(root_id)
+            if root_predecessor is not None and root_successor is not None:
                 raise FacetAssignmentLineageError(
-                    "assignment ID lineage points to a future cardinality event"
+                    "cardinality root points to a middle assignment transition"
                 )
-            if existing_reference.sequence < before_sequence:
-                existing = load_assignment(existing_reference.assignment_sha256)
-                if not isinstance(existing, Mapping):
+            steps = 0
+            while root_successor is not None:
+                steps += 1
+                if steps > 300_000:
                     raise FacetAssignmentLineageError(
-                        "repeated assignment ID object is invalid"
+                        "legacy cardinality root successor chain exceeds the bounded transition limit"
                     )
-                try:
-                    exact_duplicate = (
-                        canonical_json_bytes(existing)
-                        == canonical_json_bytes(assignment)
-                    )
-                except (TypeError, ValueError, RecursionError) as exc:
+                if root_successor.sequence <= reference.sequence:
                     raise FacetAssignmentLineageError(
-                        "repeated assignment ID payload cannot be compared"
-                    ) from exc
-                if not exact_duplicate:
-                    raise FacetAssignmentLineageConflict(
-                        "repeated assignment ID does not preserve its immutable cardinality payload"
+                        "cardinality successor sequence is not strictly increasing"
                     )
-                return
-
-    reference = index.get_cardinality_representative(group_key)
-    if reference is None:
-        return
-
-    steps = 0
-    while reference is not None:
-        steps += 1
-        if steps > 300_000:
-            raise FacetAssignmentLineageError(
-                "cardinality successor history exceeds the bounded transition limit"
-            )
-        if before_sequence is not None and reference.sequence >= before_sequence:
-            # The first group event is the event under inspection or a later
-            # invalid root. There is no prior representative at this point.
-            if reference.sequence == before_sequence:
-                return
-            raise FacetAssignmentLineageError(
-                "cardinality root representative is later than the event under audit"
-            )
-
-        prior = load_assignment(reference.assignment_sha256)
-        if not isinstance(prior, Mapping):
-            raise FacetAssignmentLineageError("cardinality representative object is invalid")
-        prior_id = prior.get("assignment_id")
-        if not isinstance(prior_id, str):
-            raise FacetAssignmentLineageError("cardinality representative assignment ID is invalid")
-
-        successor = index.get_reviewed_successor_reference(prior_id)
-        if successor is None or (
-            before_sequence is not None and successor.sequence >= before_sequence
-        ):
-            break
-        if successor.sequence <= reference.sequence:
-            raise FacetAssignmentLineageError(
-                "cardinality successor sequence is not strictly increasing"
-            )
-        reference = successor
+                reference = root_successor
+                prior = load_assignment(reference.assignment_sha256)
+                if not isinstance(prior, Mapping):
+                    raise FacetAssignmentLineageError(
+                        "cardinality successor assignment is invalid"
+                    )
+                prior_id = prior.get("assignment_id")
+                if not isinstance(prior_id, str):
+                    raise FacetAssignmentLineageError(
+                        "cardinality successor assignment ID is invalid"
+                    )
+                root_successor = index.get_reviewed_successor_reference(prior_id)
 
     if reference is None:
+        # The first member of a cardinality-one group must be a standalone
+        # proposal. Reviewed/terminal records always require a predecessor.
+        if assignment.get("state") != "proposed" or assignment.get("supersedes") is not None:
+            raise FacetAssignmentLineageConflict(
+                "first single-cardinality assignment must be an unlinked proposal"
+            )
         return
+
     prior = load_assignment(reference.assignment_sha256)
     if not isinstance(prior, Mapping):
         raise FacetAssignmentLineageError("cardinality representative object is invalid")
@@ -1121,12 +1108,14 @@ def validate_cardinality_one_assignment(
             )
         return
 
-    if prior_state not in {"proposed", "confirmed", "disputed"}:
+    if prior_state not in _ACTIVE_CARDINALITY_STATES:
         raise FacetAssignmentLineageError(
             "cardinality representative has an unsupported assignment state"
         )
 
-    if current_state not in {"proposed", "confirmed", "rejected", "disputed", "superseded"}:
+    if current_state not in {
+        "proposed", "confirmed", "rejected", "disputed", "superseded",
+    }:
         raise FacetAssignmentLineageError(
             "cardinality assignment state is unsupported"
         )
