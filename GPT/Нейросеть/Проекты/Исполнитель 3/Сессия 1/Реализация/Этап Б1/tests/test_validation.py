@@ -398,3 +398,21 @@ def test_literal_task_marker_clears_nested_raw_text_state_after_pending_outer_cl
         raw_text.replace("- [ ] visible after pending outer close\n", ""),
         ("- [ ]",),
     )
+
+
+def test_literal_task_marker_ignores_unfinished_outer_close_inside_nested_raw_text():
+    raw_text = (
+        "<div>\n"
+        "<script>\n"
+        'const example = "</div\n'
+        '>";\n'
+        "</script>\n"
+        "- [ ] remains inside the outer HTML block\n"
+        "</div>"
+    )
+
+    assert not has_literal_task_marker(raw_text, ("- [ ]",))
+    assert has_literal_task_marker(
+        raw_text + "\n- [ ] visible after outer close",
+        ("- [ ]",),
+    )
