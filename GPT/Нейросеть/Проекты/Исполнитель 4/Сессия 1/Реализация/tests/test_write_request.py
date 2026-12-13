@@ -938,3 +938,37 @@ def test_regular_file_reader_rejects_fifo_swap_after_path_preflight(
         write_request_module._read_regular_file(target, root, max_bytes=16)
 
     assert replaced is True
+
+def test_regular_file_reader_rejects_growth_after_size_preflight(
+    tmp_path,
+    monkeypatch,
+) -> None:
+    import sfra_memory.write_request as write_request_module
+
+    root = tmp_path / "checked"
+    root.mkdir()
+    target = root / "payload.bin"
+    target.write_bytes(b"1234")
+
+    original_read = write_request_module.os.read
+    growth_applied = False
+
+    def grow_before_read(descriptor: int, count: int) -> bytes:
+        nonlocal growth_applied
+        if not growth_applied:
+            growth_applied = True
+            with target.open("ab") as writer:
+                writer.write(b"56789")
+        return original_read(descriptor, count)
+
+    monkeypatch.setattr(write_request_module.os, "read", grow_before_read)
+
+    with pytest.raises(
+        MemoryWriteRequestError,
+        match="inbox input size is outside the configured limit",
+    ):
+        write_request_module._read_regular_file(target, root, max_bytes=8)
+
+    assert growth_applied is True
+    assert target.stat().st_size == 9
+
