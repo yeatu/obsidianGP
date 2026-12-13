@@ -205,6 +205,53 @@ def _reject_symlink_components(
         ) from None
 
 
+def _tracked_markdown_inventory(vault_git_root: Path) -> frozenset[str]:
+    """Return Markdown paths present in the exact pinned Git tree.
+
+    Git status intentionally ignores files matched by .gitignore and the
+    repository's exclude rules. Those files must not silently enter an index
+    whose provenance claims to represent HEAD, so compare the filesystem scan
+    with the commit tree itself.
+    """
+    try:
+        result = subprocess.run(
+            [
+                "git",
+                "-C",
+                str(vault_git_root),
+                "ls-tree",
+                "-r",
+                "-z",
+                "--name-only",
+                "HEAD",
+                "--",
+                f"{_SOURCE_DIRECTORY}/",
+            ],
+            check=True,
+            capture_output=True,
+        )
+    except (OSError, subprocess.CalledProcessError):
+        raise EphemeralSnapshotError(
+            "The pinned source Git tree could not be inspected",
+            diagnostic_code="EPHEMERAL_SOURCE_GIT_ERROR",
+        ) from None
+
+    prefix = os.fsencode(_SOURCE_DIRECTORY) + b"/"
+    tracked_markdown: set[str] = set()
+    for raw_path in result.stdout.split(b"\\0"):
+        if not raw_path:
+            continue
+        if not raw_path.startswith(prefix):
+            raise EphemeralSnapshotError(
+                "The pinned source Git tree returned an unexpected path",
+                diagnostic_code="EPHEMERAL_SOURCE_GIT_ERROR",
+            )
+        relative_path = os.fsdecode(raw_path[len(prefix):])
+        if Path(relative_path).suffix.lower() == ".md":
+            tracked_markdown.add(relative_path)
+    return frozenset(tracked_markdown)
+
+
 def _validate_checkout(
     vault_git_root: Path,
     vault_root: Path,
@@ -286,7 +333,18 @@ def _validate_checkout(
             "The pinned source checkout is dirty",
             diagnostic_code="EPHEMERAL_SOURCE_DIRTY_ERROR",
         )
-    return _validate_source_tree(source)
+    inventory = _validate_source_tree(source)
+    actual_markdown = frozenset(
+        path.relative_to(source).as_posix()
+        for path in inventory
+    )
+    tracked_markdown = _tracked_markdown_inventory(checkout)
+    if actual_markdown != tracked_markdown:
+        raise EphemeralSnapshotError(
+            "The Markdown inventory differs from the pinned source Git tree",
+            diagnostic_code="EPHEMERAL_SOURCE_TREE_IO_ERROR",
+        )
+    return inventory
 
 
 def _prepare_workspace(workspace_root: Path, vault_git_root: Path) -> Path:
