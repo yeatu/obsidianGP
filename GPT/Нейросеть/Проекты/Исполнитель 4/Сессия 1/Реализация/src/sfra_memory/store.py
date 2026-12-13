@@ -754,6 +754,32 @@ def _copy_v3_high_level_record_mapping(
     return copied
 
 
+def _copy_v3_high_level_artifact_record_mapping(
+    record: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Bound nested artifact metadata before traversing the outer record."""
+    if not isinstance(record, Mapping):
+        raise MemoryStoreError("candidate v3 record must be a mapping")
+
+    record_copy: dict[str, Any] | None
+    if isinstance(record, dict):
+        payload_metadata_source = dict.get(record, "payload")
+        record_copy = None
+    else:
+        record_copy = _copy_v3_high_level_record_mapping(record)
+        payload_metadata_source = record_copy.get("payload")
+
+    if not isinstance(payload_metadata_source, Mapping):
+        raise ValueError("artifact payload metadata must be an object")
+    payload_metadata = _copy_v3_high_level_record_mapping(
+        payload_metadata_source
+    )
+    if record_copy is None:
+        record_copy = _copy_v3_high_level_record_mapping(record)
+    record_copy["payload"] = payload_metadata
+    return record_copy
+
+
 def _candidate_v3_interaction_entries_identity(
     entries: list[dict[str, Any]],
 ) -> tuple[int, str]:
@@ -3428,14 +3454,8 @@ class MemoryStore:
         if len(payload) > _MAX_ARTIFACT_BYTES:
             raise MemoryStoreError("artifact payload exceeds the configured total size limit")
 
-        artifact = _copy_v3_high_level_record_mapping(record)
-        payload_metadata = artifact.get("payload")
-        if not isinstance(payload_metadata, Mapping):
-            raise ValueError("artifact payload metadata must be an object")
-        # The nested metadata is caller-controlled too. Copy it through the
-        # same bounded Mapping path before reading any field, rather than
-        # trusting an overridden Mapping.get() or an under-reported __len__.
-        payload_metadata = _copy_v3_high_level_record_mapping(payload_metadata)
+        artifact = _copy_v3_high_level_artifact_record_mapping(record)
+        payload_metadata = artifact["payload"]
         media_type = payload_metadata.get("media_type")
         if type(media_type) is not str or not media_type.strip():
             raise ValueError("artifact media_type is required")
