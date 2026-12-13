@@ -6316,3 +6316,113 @@ def test_v3_facet_assignment_idempotent_replay_rejects_missing_typed_target_in_v
     assert port.read_file(appended.commit_sha, appended.object_path) == canonical_json_bytes(assignment)
     assert port.read_file(appended.commit_sha, event_payload_object_path(appended.object_sha256)) == canonical_json_bytes(assignment)
     assert environment_commit != seed_head
+
+
+@pytest.mark.parametrize("target_type", ["entity", "relation"])
+@pytest.mark.parametrize("validation_layer", ["store", "reader", "auditor"])
+def test_v3_typed_assignment_rejects_revision_hash_from_another_stable_id(
+    target_type: str,
+    validation_layer: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from sfra_memory.event_ledger import EventLedgerStreamAuditError, audit_event_ledger_stream
+    from sfra_memory.reader import MemoryReadError, MemoryReader
+
+    port, store, taxonomy_sha, target_record, target_id, correct_hash = (
+        _prepare_v3_typed_assignment_target(target_type)
+    )
+
+    if target_type == "entity":
+        foreign_record = _candidate_entity_record(
+            "sfra",
+            "person",
+            "fixture/content-hash/entity/foreign-stable-id",
+            "Synthetic foreign assignment target Entity",
+        )
+    else:
+        original_relation = target_record["body"]["relation"]
+        foreign_record = _candidate_relation_record(
+            original_relation["relation_type"],
+            original_relation["source_entity_id"],
+            original_relation["target_entity_id"],
+            {"scope": "synthetic-foreign-stable-relation"},
+        )
+    foreign_record["created_at"] = "2026-12-13T00:03:00Z"
+    foreign_record["record_id"] = logical_record_id(foreign_record, "record_id")
+    foreign_id = foreign_record["body"][target_type][f"{target_type}_id"]
+    assert foreign_id != target_id
+
+    foreign_revision = store.append_record_v3(
+        foreign_record,
+        record_kind="knowledge_record",
+        event_id=f"cross-target-hash-foreign-{target_type}",
+        actor_type="system",
+        actor_id="synthetic-cross-target-hash-test",
+        created_at=foreign_record["created_at"],
+        target_type=target_type,
+    )
+    foreign_hash = foreign_revision.object_sha256
+    assert foreign_hash != correct_hash
+    assert foreign_hash.startswith("sha256:")
+
+    assignment = _v3_assignment_with_taxonomy(
+        taxonomy_sha,
+        created_at="2026-12-13T00:04:00Z",
+    )
+    assignment["target"].update({
+        "target_type": target_type,
+        "target_id": target_id,
+        "content_hash": foreign_hash,
+    })
+    assignment["assignment_id"] = logical_record_id(assignment, "assignment_id")
+    args = _v3_assignment_args(
+        assignment,
+        f"cross-target-hash-assignment-{target_type}-{validation_layer}",
+    )
+
+    if validation_layer == "store":
+        before_head = port.head
+        before_commits = port.commits
+        before_snapshots = len(port.snapshots)
+        with pytest.raises(
+            MemorySchemaError,
+            match=(
+                rf"candidate facet assignment {target_type} target content hash "
+                "does not match an exact knowledge registry revision"
+            ),
+        ):
+            store.append_record_v3(**args)
+        assert port.head == before_head
+        assert port.commits == before_commits
+        assert len(port.snapshots) == before_snapshots
+        return
+
+    # Simulate an immutable historical assignment written before the strict
+    # typed revision-hash contract. Reader and Auditor must still reject a hash
+    # that belongs to a different stable identity in the same Registry family.
+    monkeypatch.setattr(
+        store,
+        "_validate_candidate_entity_registry_append",
+        lambda *_args, **_kwargs: None,
+    )
+    appended = store.append_record_v3(**args)
+
+    if validation_layer == "reader":
+        with pytest.raises(
+            MemoryReadError,
+            match=(
+                rf"v2 {target_type} facet assignment content hash does not match "
+                "an exact Registry revision"
+            ),
+        ):
+            MemoryReader(port).list_entity_registry(commit_sha=appended.commit_sha)
+        return
+
+    with pytest.raises(
+        EventLedgerStreamAuditError,
+        match=(
+            rf"facet assignment {target_type} target content hash does not match "
+            "a prior Entity Registry revision"
+        ),
+    ):
+        audit_event_ledger_stream(port, appended.commit_sha, page_size=1)
