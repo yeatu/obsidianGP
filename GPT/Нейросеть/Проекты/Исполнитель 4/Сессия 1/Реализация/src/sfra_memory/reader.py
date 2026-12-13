@@ -1288,7 +1288,9 @@ class MemoryReader:
         assignment: Mapping[str, Any],
         assignment_sha256: str,
         event: Mapping[str, Any],
-        prior_assignments: Sequence[Mapping[str, Any]],
+        predecessor_context: Sequence[Mapping[str, Any]],
+        *,
+        predecessor_has_successor: bool = False,
     ) -> bool:
         """Validate a typed assignment against its exact EventRecord transition."""
         assignment_id = assignment.get("assignment_id")
@@ -1315,26 +1317,29 @@ class MemoryReader:
             if state in {"confirmed", "rejected", "disputed"}:
                 validate_assignment_review_transition(
                     assignment,
-                    prior_assignments,
+                    predecessor_context,
                     actor_type=actor.get("actor_type"),
                     actor_id=actor.get("actor_id"),
                     event_created_at=event["created_at"],
+                    predecessor_has_successor=predecessor_has_successor,
                 )
             elif state == "superseded":
                 validate_assignment_supersession_transition(
                     assignment,
-                    prior_assignments,
+                    predecessor_context,
                     actor_type=actor.get("actor_type"),
                     actor_id=actor.get("actor_id"),
                     event_created_at=event["created_at"],
+                    predecessor_has_successor=predecessor_has_successor,
                 )
             elif state == "proposed" and predecessor_id is not None:
                 validate_assignment_reopen_transition(
                     assignment,
-                    prior_assignments,
+                    predecessor_context,
                     actor_type=actor.get("actor_type"),
                     actor_id=actor.get("actor_id"),
                     event_created_at=event["created_at"],
+                    predecessor_has_successor=predecessor_has_successor,
                 )
         except FacetValidationError:
             raise MemoryReadError("candidate facet-assignment successor lacks valid provenance or transition semantics") from None
@@ -1378,9 +1383,17 @@ class MemoryReader:
         # but track only assignments whose cardinality-one slot is still active.
         # A verified successor consumes its predecessor; terminal rejected or
         # superseded records do not continue occupying the slot.
-        prior: list[Mapping[str, Any]] = []
         prior_by_id: dict[str, Mapping[str, Any]] = {}
-        active_prior_by_id: dict[str, Mapping[str, Any]] = {}
+        prior_successor_ids: set[str] = set()
+        facet_definitions = {
+            facet.get("facet_id"): facet
+            for facet in taxonomy.get("facets", [])
+            if isinstance(facet, Mapping) and isinstance(facet.get("facet_id"), str)
+        }
+        active_cardinality_by_group: dict[
+            tuple[str, str, str], dict[str, Mapping[str, Any]]
+        ] = {}
+        cardinality_group_by_assignment_id: dict[str, tuple[str, str, str]] = {}
         result: list[tuple[str, dict[str, Any]]] = []
         validated_successors: set[str] = set()
         observed_edges = 0
@@ -1407,11 +1420,32 @@ class MemoryReader:
                 or not target.get("target_id")
             ):
                 raise MemoryReadError("v2 facet assignment target identity is malformed")
+            facet_definition = facet_definitions.get(assignment.get("facet_id"))
+            cardinality_group: tuple[str, str, str] | None = None
+            existing_cardinality_context: tuple[Mapping[str, Any], ...] = ()
+            if (
+                isinstance(facet_definition, Mapping)
+                and facet_definition.get("cardinality") == "one"
+            ):
+                cardinality_group = (
+                    assignment["facet_id"],
+                    target["target_type"],
+                    target["target_id"],
+                )
+                active_group = active_cardinality_by_group.get(cardinality_group)
+                if active_group:
+                    # All active members of a valid cardinality-one group have
+                    # the same value. One representative is sufficient to
+                    # reject a conflicting new value without scanning the
+                    # complete active assignment history.
+                    existing_cardinality_context = (
+                        next(iter(active_group.values())),
+                    )
             try:
                 validate_facet_assignment(
                     assignment,
                     taxonomy,
-                    existing_assignments=tuple(active_prior_by_id.values()),
+                    existing_assignments=existing_cardinality_context,
                 )
             except FacetValidationError:
                 raise MemoryReadError(
@@ -1424,13 +1458,24 @@ class MemoryReader:
                 assignment,
                 digest,
             )
+            predecessor_id = assignment.get("supersedes")
+            predecessor = (
+                prior_by_id.get(predecessor_id)
+                if isinstance(predecessor_id, str)
+                else None
+            )
+            predecessor_context = (predecessor,) if predecessor is not None else ()
+            predecessor_has_successor = (
+                isinstance(predecessor_id, str)
+                and predecessor_id in prior_successor_ids
+            )
             has_successor_edge = self._validate_candidate_assignment_event(
                 assignment,
                 digest,
                 event,
-                prior,
+                predecessor_context,
+                predecessor_has_successor=predecessor_has_successor,
             )
-            predecessor_id = assignment.get("supersedes")
             if (
                 has_successor_edge
                 and assignment.get("state") == "proposed"
@@ -1459,16 +1504,33 @@ class MemoryReader:
                 if predecessor_reference.assignment_sha256 != digest or predecessor_reference.sequence != reference.sequence:
                     raise MemoryReadError("candidate facet-assignment successor reference is inconsistent")
                 validated_successors.add(assignment["assignment_id"])
-                # Only a lineage-verified successor can retire a predecessor
-                # from cardinality evaluation. Keep the predecessor in history
-                # so subsequent transitions can still prove its exact lineage.
-                active_prior_by_id.pop(predecessor_id, None)
+                prior_successor_ids.add(predecessor_id)
+                # Retire only the exact predecessor from its cardinality-one
+                # group. The complete immutable history remains in prior_by_id
+                # for O(1) transition lookups.
+                predecessor_group = cardinality_group_by_assignment_id.pop(
+                    predecessor_id,
+                    None,
+                )
+                if predecessor_group is not None:
+                    active_group = active_cardinality_by_group.get(predecessor_group)
+                    if active_group is not None:
+                        active_group.pop(predecessor_id, None)
+                        if not active_group:
+                            active_cardinality_by_group.pop(predecessor_group, None)
             if assignment.get("state") in {"confirmed", "rejected", "disputed", "superseded"}:
                 observed_reviews += 1
-            if assignment.get("state") in {"proposed", "confirmed", "disputed"}:
-                active_prior_by_id[assignment["assignment_id"]] = assignment
+            if (
+                assignment.get("state") in {"proposed", "confirmed", "disputed"}
+                and cardinality_group is not None
+            ):
+                active_cardinality_by_group.setdefault(cardinality_group, {})[
+                    assignment["assignment_id"]
+                ] = assignment
+                cardinality_group_by_assignment_id[assignment["assignment_id"]] = (
+                    cardinality_group
+                )
 
-            prior.append(assignment)
             prior_by_id[assignment["assignment_id"]] = assignment
             result.append((digest, assignment))
 
