@@ -1242,14 +1242,14 @@ def test_bounded_json_copy_counts_nested_keys_and_values_in_one_utf8_budget(
     class CallerString(str):
         pass
 
-    # Keys and values together total 9 UTF-8 bytes: "a" + "1234" +
-    # "b" + "123". Each individual string fits; the aggregate does not.
-    monkeypatch.setattr(store_module, "_MAX_WRITE_JSON_UTF8_BYTES", 8)
+    # Keys and values together total 10 UTF-8 bytes: "a" + "b" + "123" +
+    # "c" + "1234". Each individual string fits; the aggregate does not.
+    monkeypatch.setattr(store_module, "_MAX_WRITE_JSON_UTF8_BYTES", 9)
     value = {
         CallerString("a"): {
             "b": CallerString("123"),
         },
-        "another": "1234",
+        "c": "1234",
     }
 
     with pytest.raises(
