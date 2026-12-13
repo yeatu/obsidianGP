@@ -2578,3 +2578,32 @@ def test_candidate_v2_reader_normalizes_json_parser_bounds(
         )
 
     assert port.calls == [(COMMIT, path)]
+
+
+def test_candidate_v2_reader_normalizes_canonical_serialization_recursion(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    port = ExactCommitFamilyPort()
+    raw = b'{"value":1}'
+    digest = content_digest(raw)
+    path = (
+        "memory/v1/objects/sha256/"
+        f"{digest.split(':', 1)[1]}.json"
+    )
+    port.files[path] = raw
+
+    def fail_canonicalize(_value):
+        raise RecursionError("synthetic canonical serialization depth overflow")
+
+    monkeypatch.setattr(reader_module, "canonical_json_bytes", fail_canonicalize)
+    with pytest.raises(
+        MemoryReadError,
+        match="synthetic v2 object cannot be represented as canonical JSON",
+    ):
+        MemoryReader(port)._load_v2_catalogue_object(
+            COMMIT,
+            digest,
+            label="synthetic v2 object",
+        )
+
+    assert port.calls == [(COMMIT, path)]

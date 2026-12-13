@@ -863,7 +863,7 @@ class MemoryReader:
         value = self._json_object(raw, label)
         try:
             canonical = canonical_json_bytes(value)
-        except (TypeError, ValueError):
+        except (RecursionError, TypeError, ValueError):
             raise MemoryReadError(f"{label} cannot be represented as canonical JSON") from None
         if canonical != raw:
             raise MemoryReadError(f"{label} is not canonical JSON")
