@@ -11,6 +11,7 @@ import pytest
 
 from sfra_memory.capture import (
     CaptureError,
+    _digest_refs,
     build_b1_context_pack_request,
     build_computation_artifact_request,
     preview_computation_artifact_batch,
@@ -938,3 +939,29 @@ def test_producer_schema_integer_is_bounded_before_request_serialization() -> No
             payload_bytes=b"small payload",
             media_type="application/octet-stream",
         )
+
+
+
+def test_capture_digest_reference_deduplication_is_linear_for_unhashable_str_subclasses() -> None:
+    class CountingDigest(str):
+        comparisons = 0
+        __hash__ = None
+
+        def __eq__(self, other: object) -> bool:
+            type(self).comparisons += 1
+            return str.__eq__(self, other)
+
+    unique = [
+        CountingDigest("sha256:" + f"{index:064x}")
+        for index in range(128)
+    ]
+    values = [
+        item
+        for digest in unique
+        for item in (digest, CountingDigest(str(digest)))
+    ]
+
+    result = _digest_refs(values, "interaction_refs")
+
+    assert [str(item) for item in result] == [str(item) for item in unique]
+    assert CountingDigest.comparisons < len(values)
