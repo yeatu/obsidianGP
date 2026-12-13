@@ -104,13 +104,20 @@ class MemorySchemaError(MemoryStoreError):
     """A record does not validate against its versioned schema."""
 
 
+class _BoundedJsonPreflightError(MemoryStoreError, ValueError):
+    """A bounded JSON preflight failure visible as both validation and store error."""
+
+
 _MAX_WRITE_MAPPING_ITEMS = 50_000
+_MAX_WRITE_RECORD_FIELDS = 256
+_MAX_WRITE_JSON_ITEMS = 50_000
 
 
 def _copy_bounded_write_mapping(
     value: Mapping[str, Any],
     *,
     label: str,
+    maximum_items: int | None = None,
 ) -> dict[str, Any]:
     """Copy an untrusted write Mapping with a hard item ceiling.
 
@@ -120,6 +127,9 @@ def _copy_bounded_write_mapping(
     """
     if not isinstance(value, Mapping):
         raise ValueError(f"{label} must be a mapping")
+    item_limit = _MAX_WRITE_MAPPING_ITEMS if maximum_items is None else maximum_items
+    if type(item_limit) is not int or item_limit < 0:
+        raise ValueError("maximum_items must be a non-negative integer")
     copied: dict[str, Any] = {}
     try:
         # dict subclasses may override __iter__, __getitem__, items() and
@@ -132,7 +142,7 @@ def _copy_bounded_write_mapping(
             iterator = iter(value)
             is_builtin_dict = False
         for item in iterator:
-            if len(copied) >= _MAX_WRITE_MAPPING_ITEMS:
+            if len(copied) >= item_limit:
                 raise ValueError(
                     f"{label} exceeds the configured object member-count limit"
                 )
@@ -140,12 +150,14 @@ def _copy_bounded_write_mapping(
                 key, item_value = item
             else:
                 key = item
-                item_value = value[key]
+                item_value = None
             if not isinstance(key, str):
                 raise ValueError(f"{label} contains a non-string or duplicate key")
             canonical_key = str.__str__(key)
             if canonical_key in copied:
                 raise ValueError(f"{label} contains a non-string or duplicate key")
+            if not is_builtin_dict:
+                item_value = value[key]
             copied[canonical_key] = item_value
     except ValueError:
         raise
@@ -153,6 +165,22 @@ def _copy_bounded_write_mapping(
         raise ValueError(f"{label} could not be enumerated safely") from None
     return copied
 
+def _copy_bounded_record_mapping(
+    value: Mapping[str, Any],
+    *,
+    label: str = "record",
+) -> dict[str, Any]:
+    """Copy the shallow record envelope before validating special nested inputs."""
+    maximum_items = (
+        _MAX_WRITE_RECORD_FIELDS
+        if isinstance(value, dict)
+        else None
+    )
+    return _copy_bounded_write_mapping(
+        value,
+        label=label,
+        maximum_items=maximum_items,
+    )
 
 
 _MAX_WRITE_JSON_DEPTH = 64
@@ -160,6 +188,49 @@ _MAX_WRITE_JSON_DEPTH = 64
 # bounded value-copy stage. Keep one source of truth so the two checks cannot
 # drift or leave the encoder with an undefined depth guard.
 _MAX_STREAMING_JSON_DEPTH = _MAX_WRITE_JSON_DEPTH
+
+# A JSON object written to GitDataPort must fit one bounded blob. Count raw
+# UTF-8 bytes across every key and string value before copying string subclasses;
+# the streaming encoder separately accounts for JSON escaping and structure.
+_MAX_WRITE_JSON_CONTENT_BYTES = MAX_BLOB_BYTES
+
+
+def _bounded_utf8_string_size(value: str, maximum_bytes: int, label: str) -> int:
+    """Count strict UTF-8 bytes without allocating a normalized string copy."""
+    size = 0
+    for character in str.__iter__(value):
+        codepoint = ord(character)
+        if 0xD800 <= codepoint <= 0xDFFF:
+            raise _BoundedJsonPreflightError(
+                f"{label} contains a string that is not valid UTF-8"
+            )
+        if codepoint <= 0x7F:
+            size += 1
+        elif codepoint <= 0x7FF:
+            size += 2
+        elif codepoint <= 0xFFFF:
+            size += 3
+        else:
+            size += 4
+        if size > maximum_bytes:
+            raise _BoundedJsonPreflightError(
+                f"{label} exceeds the configured JSON UTF-8 byte limit"
+            )
+    return size
+
+def _bounded_integer_decimal_size(value: int, maximum_bytes: int, label: str) -> int:
+    """Estimate a lower bound on decimal output using bit_length only."""
+    bit_length = int.bit_length(value)
+    size = (
+        1
+        if bit_length == 0
+        else ((bit_length - 1) * 30102999566) // 100000000000 + 1
+    )
+    if int.__lt__(value, 0) is True:
+        size += 1
+    if size > maximum_bytes:
+        raise _BoundedJsonPreflightError(f"{label} exceeds the configured JSON integer byte limit")
+    return size
 
 
 def _copy_bounded_json_value(value: Any, *, label: str) -> Any:
@@ -170,18 +241,27 @@ def _copy_bounded_json_value(value: Any, *, label: str) -> Any:
     __iter__, __getitem__, __len__, items(), and get() hooks are not invoked.
     """
     item_count = 0
+    content_bytes = 0
     active: set[int] = set()
 
     def copy_item(item: Any, depth: int) -> Any:
-        nonlocal item_count
+        nonlocal item_count, content_bytes
         if depth > _MAX_WRITE_JSON_DEPTH:
             raise ValueError(f"{label} exceeds the configured JSON nesting limit")
 
         if item is None or type(item) is bool:
             return item
         if isinstance(item, str):
+            remaining = _MAX_WRITE_JSON_CONTENT_BYTES - content_bytes
+            content_bytes += _bounded_utf8_string_size(item, remaining, label)
+            # Only materialize an exact builtin string after the aggregate UTF-8
+            # budget has been checked, including for hostile str subclasses.
             return str.__str__(item)
         if isinstance(item, int):
+            remaining = _MAX_WRITE_JSON_CONTENT_BYTES - content_bytes
+            content_bytes += _bounded_integer_decimal_size(item, remaining, label)
+            # Prove that the aggregate decimal representation is within the
+            # object budget before materializing an exact int from a subclass.
             return int.__int__(item)
         if isinstance(item, float):
             return float.__float__(item)
@@ -201,24 +281,28 @@ def _copy_bounded_json_value(value: Any, *, label: str) -> Any:
                     is_builtin_dict = False
                 for entry in iterator:
                     item_count += 1
-                    if item_count > _MAX_WRITE_MAPPING_ITEMS:
+                    if item_count > _MAX_WRITE_JSON_ITEMS:
                         raise ValueError(
-                            f"{label} exceeds the configured object member-count limit"
+                            f"{label} exceeds the configured JSON item-count limit"
                         )
                     if is_builtin_dict:
                         key, child = entry
                     else:
                         key = entry
-                        child = item[key]
+                        child = None
                     if not isinstance(key, str):
                         raise ValueError(
                             f"{label} contains a non-string or duplicate key"
                         )
+                    remaining = _MAX_WRITE_JSON_CONTENT_BYTES - content_bytes
+                    content_bytes += _bounded_utf8_string_size(key, remaining, label)
                     canonical_key = str.__str__(key)
                     if canonical_key in copied:
                         raise ValueError(
                             f"{label} contains a non-string or duplicate key"
                         )
+                    if not is_builtin_dict:
+                        child = item[key]
                     copied[canonical_key] = copy_item(child, depth + 1)
             finally:
                 active.remove(identity)
@@ -234,7 +318,7 @@ def _copy_bounded_json_value(value: Any, *, label: str) -> Any:
                 result = []
                 for index in range(size):
                     item_count += 1
-                    if item_count > _MAX_WRITE_MAPPING_ITEMS:
+                    if item_count > _MAX_WRITE_JSON_ITEMS:
                         raise ValueError(
                             f"{label} exceeds the configured JSON item-count limit"
                         )
@@ -253,7 +337,7 @@ def _copy_bounded_json_value(value: Any, *, label: str) -> Any:
                 result = []
                 for index in range(size):
                     item_count += 1
-                    if item_count > _MAX_WRITE_MAPPING_ITEMS:
+                    if item_count > _MAX_WRITE_JSON_ITEMS:
                         raise ValueError(
                             f"{label} exceeds the configured JSON item-count limit"
                         )
@@ -277,6 +361,7 @@ def _iter_canonical_json_bytes(
     *,
     maximum_bytes: int | None = None,
     maximum_bytes_error: str = "interaction transcript exceeds the configured total size limit",
+    initial_depth: int = 0,
 ) -> Iterator[bytes]:
     """Yield canonical JSON fragments under an optional aggregate byte ceiling.
 
@@ -291,6 +376,8 @@ def _iter_canonical_json_bytes(
         raise ValueError("maximum_bytes must be a non-negative integer or None")
     if not isinstance(maximum_bytes_error, str) or not maximum_bytes_error:
         raise ValueError("maximum_bytes_error must be a non-empty string")
+    if type(initial_depth) is not int or initial_depth < 0:
+        raise ValueError("initial_depth must be a non-negative integer")
 
     emitted_bytes = 0
 
@@ -352,7 +439,7 @@ def _iter_canonical_json_bytes(
     # Use an explicit task stack instead of recursive encoder generator frames.
     # The shared canonical serializer supports deeper valid JSON than a chain of
     # nested Python generator frames; this encoder must preserve the same domain.
-    pending: list[tuple[Any, ...]] = [("value", value, 0)]
+    pending: list[tuple[Any, ...]] = [("value", value, initial_depth)]
     active_containers: set[int] = set()
     while pending:
         task = pending.pop()
@@ -602,6 +689,27 @@ def _iter_canonical_json_bytes(
         else:
             raise CanonicalizationError("value cannot be encoded as canonical JSON")
 
+def _iter_bounded_canonical_json_bytes(
+    value: Any,
+    *,
+    maximum_bytes: int,
+    maximum_bytes_error: str,
+) -> Iterator[bytes]:
+    """Count emitted canonical fragments and stop before retaining bytes past the limit."""
+    if type(maximum_bytes) is not int or maximum_bytes < 0:
+        raise ValueError("maximum_bytes must be a non-negative integer")
+    emitted = 0
+    for fragment in _iter_canonical_json_bytes(
+        value,
+        maximum_bytes=maximum_bytes,
+        maximum_bytes_error=maximum_bytes_error,
+    ):
+        if len(fragment) > maximum_bytes - emitted:
+            raise MemoryStoreError(maximum_bytes_error)
+        emitted += len(fragment)
+        yield fragment
+
+
 def _bounded_canonical_json_bytes(
     value: Any,
     *,
@@ -673,31 +781,101 @@ def _prepare_bounded_record_payload(
 
 
 _MAX_V3_HIGH_LEVEL_INPUT_MAPPING_ITEMS = 50_000
+_MAX_V3_HIGH_LEVEL_RECORD_FIELDS = 256
+
+
+def _bounded_utf8_key_bytes(value: str, maximum_bytes: int) -> int:
+    """Count UTF-8 bytes without allocating an encoded copy or invoking str overrides."""
+    if not isinstance(value, str):
+        raise MemoryStoreError("record mapping has a non-string or duplicate top-level key")
+    if type(maximum_bytes) is not int or maximum_bytes < 0:
+        raise MemoryStoreError("record exceeds the single-object size limit")
+    total_bytes = 0
+    try:
+        for character in str.__iter__(value):
+            codepoint = ord(character)
+            if 0xD800 <= codepoint <= 0xDFFF:
+                raise MemoryStoreError(
+                    "record mapping contains a non-canonical top-level key"
+                )
+            if codepoint <= 0x7F:
+                character_bytes = 1
+            elif codepoint <= 0x7FF:
+                character_bytes = 2
+            elif codepoint <= 0xFFFF:
+                character_bytes = 3
+            else:
+                character_bytes = 4
+            if character_bytes > maximum_bytes - total_bytes:
+                raise MemoryStoreError("record exceeds the single-object size limit")
+            total_bytes += character_bytes
+    except MemoryStoreError:
+        raise
+    except Exception:
+        raise MemoryStoreError(
+            "record mapping contains a non-canonical top-level key"
+        ) from None
+    return total_bytes
 
 
 def _copy_v3_high_level_record_mapping(
     record: Mapping[str, Any],
+    *,
+    maximum_items: int | None = None,
 ) -> dict[str, Any]:
     """Copy a caller-supplied V3 record mapping under a fixed member ceiling."""
     if not isinstance(record, Mapping):
         raise MemoryStoreError("candidate v3 record must be a mapping")
+    item_limit = (
+        _MAX_V3_HIGH_LEVEL_INPUT_MAPPING_ITEMS
+        if maximum_items is None
+        else maximum_items
+    )
     copied: dict[str, Any] = {}
+    minimum_object_bytes = 1
     try:
-        for key in record:
-            if len(copied) >= _MAX_V3_HIGH_LEVEL_INPUT_MAPPING_ITEMS:
+        if isinstance(record, dict):
+            iterator = iter(dict.items(record))
+            is_builtin_dict = True
+        else:
+            iterator = iter(record)
+            is_builtin_dict = False
+        for item in iterator:
+            if len(copied) >= item_limit:
                 raise MemoryStoreError(
                     "record exceeds the configured object member-count limit"
                 )
+            if is_builtin_dict:
+                key, item_value = item
+            else:
+                key = item
+                item_value = None
             if not isinstance(key, str):
                 raise MemoryStoreError(
                     "record mapping has a non-string or duplicate top-level key"
                 )
-            canonical_key = str.__str__(key)
+            key_byte_limit = MAX_BLOB_BYTES - minimum_object_bytes - 5
+            key_bytes = _bounded_utf8_key_bytes(key, key_byte_limit)
+            try:
+                canonical_key = str.encode(key, "utf-8", "strict").decode("utf-8")
+            except UnicodeError:
+                raise MemoryStoreError(
+                    "record mapping contains a non-canonical top-level key"
+                ) from None
+            if not unicodedata.is_normalized("NFC", canonical_key):
+                raise MemoryStoreError(
+                    "record mapping contains a non-canonical top-level key"
+                )
             if canonical_key in copied:
                 raise MemoryStoreError(
                     "record mapping has a non-string or duplicate top-level key"
                 )
-            copied[canonical_key] = record[key]
+            minimum_object_bytes += 5 + key_bytes
+            if minimum_object_bytes > MAX_BLOB_BYTES:
+                raise MemoryStoreError("record exceeds the single-object size limit")
+            if not is_builtin_dict:
+                item_value = record[key]
+            copied[canonical_key] = item_value
     except MemoryStoreError:
         raise
     except Exception:
@@ -707,6 +885,76 @@ def _copy_v3_high_level_record_mapping(
     return copied
 
 
+class _InvalidInteractionEntry(ValueError):
+    """A transcript entry is not an exact JSON object."""
+
+
+def _iter_candidate_v3_interaction_entries_json(
+    entries: list[dict[str, Any]],
+    *,
+    maximum_bytes: int,
+    maximum_bytes_error: str,
+    invalid_entry_error: str | None = None,
+    array_mutation_error: str | None = None,
+) -> Iterator[bytes]:
+    """Stream a transcript array with per-entry validation and one byte budget.
+
+    The array delimiters, commas and entry documents share a single ceiling.
+    Each entry is serialized with depth 1 so nesting checks match the original
+    serialization of the complete top-level list.
+    """
+    if type(entries) is not list:
+        raise ValueError("interaction entries must be a list")
+    if type(maximum_bytes) is not int or maximum_bytes < 2:
+        raise MemoryStoreError(maximum_bytes_error)
+
+    item_count = list.__len__(entries)
+    emitted = 0
+
+    def emit(fragment: bytes) -> bytes:
+        nonlocal emitted
+        if len(fragment) > maximum_bytes - emitted:
+            raise MemoryStoreError(maximum_bytes_error)
+        emitted += len(fragment)
+        return fragment
+
+    def changed_array() -> None:
+        if array_mutation_error is not None:
+            raise MemoryStoreError(array_mutation_error)
+        raise CanonicalizationError(
+            "interaction entries changed size during bounded serialization"
+        )
+
+    yield emit(b"[")
+    for index in range(item_count):
+        if list.__len__(entries) != item_count:
+            changed_array()
+        entry = list.__getitem__(entries, index)
+        if type(entry) is not dict:
+            if invalid_entry_error is not None:
+                raise MemoryStoreError(invalid_entry_error)
+            raise _InvalidInteractionEntry(
+                "interaction entries must contain objects"
+            )
+        if index:
+            yield emit(b",")
+        # Keep room for the final closing bracket. The per-entry encoder also
+        # enforces the exact canonical-byte ceiling and early string preflight.
+        remaining = maximum_bytes - emitted - 1
+        if remaining < 0:
+            raise MemoryStoreError(maximum_bytes_error)
+        for fragment in _iter_canonical_json_bytes(
+            entry,
+            maximum_bytes=remaining,
+            maximum_bytes_error=maximum_bytes_error,
+            initial_depth=1,
+        ):
+            yield emit(fragment)
+    if list.__len__(entries) != item_count:
+        changed_array()
+    yield emit(b"]")
+
+
 def _candidate_v3_interaction_entries_identity(
     entries: list[dict[str, Any]],
 ) -> tuple[int, str]:
@@ -714,16 +962,15 @@ def _candidate_v3_interaction_entries_identity(
     total_bytes = 0
     digest = hashlib.sha256()
     try:
-        for fragment in _iter_canonical_json_bytes(
+        for fragment in _iter_candidate_v3_interaction_entries_json(
             entries,
             maximum_bytes=_MAX_ARTIFACT_BYTES,
+            maximum_bytes_error="interaction transcript exceeds the configured total size limit",
         ):
-            if len(fragment) > _MAX_ARTIFACT_BYTES - total_bytes:
-                raise MemoryStoreError(
-                    "interaction transcript exceeds the configured total size limit"
-                )
             total_bytes += len(fragment)
             digest.update(fragment)
+    except _InvalidInteractionEntry:
+        raise ValueError("interaction entries must contain objects") from None
     except MemoryStoreError:
         raise
     except (CanonicalizationError, RecursionError, TypeError, ValueError, UnicodeError):
@@ -741,7 +988,13 @@ def _build_candidate_v3_interaction_manifest(
 ) -> tuple[dict[str, Any], dict[str, bytes]]:
     """Build bounded, distinct-size chunks from a second canonical serialization pass."""
     lengths = _candidate_v3_chunk_lengths(total_bytes)
-    fragments = iter(_iter_canonical_json_bytes(entries, maximum_bytes=total_bytes))
+    fragments = iter(_iter_candidate_v3_interaction_entries_json(
+        entries,
+        maximum_bytes=total_bytes,
+        maximum_bytes_error="interaction transcript changed while bounded chunks were being built",
+        invalid_entry_error="interaction transcript changed while bounded chunks were being built",
+        array_mutation_error="interaction transcript changed while bounded chunks were being built",
+    ))
     pending = b""
     pending_offset = 0
     aggregate = hashlib.sha256()
@@ -1810,12 +2063,16 @@ class MemoryStore:
         created_at: str,
     ) -> AppendResult:
         """Persist an interaction, externalizing large full transcripts into immutable chunks."""
-        interaction = _copy_bounded_json_value(record, label="record")
-        entries = interaction.get("entries")
+        raw_interaction = _copy_bounded_record_mapping(record)
+        entries = raw_interaction.get("entries")
         if type(entries) is not list:
             raise ValueError("interaction entries must be a list")
         if any(type(entry) is not dict for entry in entries):
             raise ValueError("interaction entries must contain objects")
+        interaction = _copy_bounded_json_value(raw_interaction, label="record")
+        # Serialize the normalized copy, not caller-owned nested values.
+        # Nested Mapping inputs become ordinary JSON objects at this boundary.
+        entries = interaction["entries"]
         entries_bytes = _bounded_canonical_json_bytes(
             entries,
             maximum_bytes=_MAX_ARTIFACT_BYTES,
@@ -1872,14 +2129,16 @@ class MemoryStore:
         if len(payload) > _MAX_ARTIFACT_BYTES:
             raise MemoryStoreError("artifact payload exceeds the configured total size limit")
 
-        artifact = _copy_bounded_json_value(record, label="record")
-        payload_meta = artifact.get("payload")
+        raw_artifact = _copy_bounded_record_mapping(record)
+        payload_meta = raw_artifact.get("payload")
         if not isinstance(payload_meta, Mapping):
             raise ValueError("artifact payload metadata must be an object")
         payload_meta = _copy_bounded_write_mapping(payload_meta, label="payload metadata")
         media_type = payload_meta.get("media_type")
         if type(media_type) is not str or not media_type.strip():
             raise ValueError("artifact media_type is required")
+        raw_artifact["payload"] = payload_meta
+        artifact = _copy_bounded_json_value(raw_artifact, label="record")
 
         parts: list[dict[str, Any]] = []
         extra_objects: dict[str, bytes] = {}
@@ -2217,7 +2476,10 @@ class MemoryStore:
             raise ValueError("actor identity is invalid")
         if not isinstance(record, Mapping):
             raise ValueError("record must be a mapping")
-        record = _copy_bounded_json_value(record, label="record")
+        record = _copy_bounded_json_value(
+            _copy_bounded_record_mapping(record),
+            label="record",
+        )
         if not isinstance(target_type, str) or not target_type:
             raise ValueError("target_type is required")
         timestamp = self._parse_time(created_at)
@@ -2471,7 +2733,10 @@ class MemoryStore:
             raise ValueError("actor identity is invalid")
         if not isinstance(record, Mapping):
             raise ValueError("record must be a mapping")
-        record = _copy_bounded_json_value(record, label="record")
+        record = _copy_bounded_json_value(
+            _copy_bounded_record_mapping(record),
+            label="record",
+        )
         if not isinstance(target_type, str) or not target_type:
             raise ValueError("target_type is required")
         expected_target_type = {
@@ -3189,13 +3454,17 @@ class MemoryStore:
         created_at: str,
     ) -> AppendResult:
         """Persist an interaction and, when needed, its transcript chunks in v2."""
-        interaction = _copy_bounded_json_value(record, label="record")
-        entries = interaction.get("entries")
+        raw_interaction = _copy_bounded_record_mapping(record)
+        entries = raw_interaction.get("entries")
         if type(entries) is not list:
             raise ValueError("interaction entries must be a list")
         if any(type(entry) is not dict for entry in entries):
             raise ValueError("interaction entries must contain objects")
         try:
+            interaction = _copy_bounded_json_value(raw_interaction, label="record")
+            # Serialize the normalized copy, not caller-owned nested values.
+            # Nested Mapping inputs become ordinary JSON objects at this boundary.
+            entries = interaction["entries"]
             entries_bytes = _bounded_canonical_json_bytes(
                 entries,
                 maximum_bytes=_MAX_ARTIFACT_BYTES,
@@ -3255,14 +3524,16 @@ class MemoryStore:
             raise ValueError("artifact payload must be non-empty bytes")
         if len(payload) > _MAX_ARTIFACT_BYTES:
             raise MemoryStoreError("artifact payload exceeds the configured total size limit")
-        artifact = _copy_bounded_json_value(record, label="record")
-        payload_meta = artifact.get("payload")
+        raw_artifact = _copy_bounded_record_mapping(record)
+        payload_meta = raw_artifact.get("payload")
         if not isinstance(payload_meta, Mapping):
             raise ValueError("artifact payload metadata must be an object")
         payload_meta = _copy_bounded_write_mapping(payload_meta, label="payload metadata")
         media_type = payload_meta.get("media_type")
         if type(media_type) is not str or not media_type.strip():
             raise ValueError("artifact media_type is required")
+        raw_artifact["payload"] = payload_meta
+        artifact = _copy_bounded_json_value(raw_artifact, label="record")
 
         parts: list[dict[str, Any]] = []
         extra_objects: dict[str, bytes] = {}
@@ -3337,16 +3608,20 @@ class MemoryStore:
         created_at: str,
     ) -> AppendResult:
         """Persist a candidate V3 interaction, externalizing large transcripts."""
-        interaction = _copy_v3_high_level_record_mapping(record)
+        interaction = _copy_v3_high_level_record_mapping(
+            record,
+            maximum_items=(
+                _MAX_V3_HIGH_LEVEL_RECORD_FIELDS
+                if isinstance(record, dict)
+                else None
+            ),
+        )
         entries = interaction.get("entries")
-        # The bounded encoder deliberately uses builtin list access rather
-        # than caller-defined iteration. Reject subclasses before any traversal
-        # so an overridden or unbounded __iter__ cannot run ahead of its byte
-        # ceiling.
+        # Require an exact builtin list. The transcript streamer uses builtin
+        # len/getitem access and validates each exact-dict entry incrementally
+        # while consuming the shared byte ceiling, without a separate full scan.
         if type(entries) is not list:
             raise ValueError("interaction entries must be a list")
-        if any(not isinstance(entry, dict) for entry in entries):
-            raise ValueError("interaction entries must contain objects")
         if "transcript_payload" in interaction:
             raise ValueError("high-level interaction V3 append accepts inline entries, not a prebuilt manifest")
 
@@ -3391,7 +3666,14 @@ class MemoryStore:
         if len(payload) > _MAX_ARTIFACT_BYTES:
             raise MemoryStoreError("artifact payload exceeds the configured total size limit")
 
-        artifact = _copy_v3_high_level_record_mapping(record)
+        artifact = _copy_v3_high_level_record_mapping(
+            record,
+            maximum_items=(
+                _MAX_V3_HIGH_LEVEL_RECORD_FIELDS
+                if isinstance(record, dict)
+                else None
+            ),
+        )
         payload_metadata = artifact.get("payload")
         if not isinstance(payload_metadata, Mapping):
             raise ValueError("artifact payload metadata must be an object")

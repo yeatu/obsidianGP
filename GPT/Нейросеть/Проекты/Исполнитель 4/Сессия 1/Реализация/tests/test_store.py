@@ -1211,6 +1211,110 @@ def test_bounded_json_copy_enforces_one_total_nested_item_budget(monkeypatch) ->
         )
 
 
+@pytest.mark.parametrize(
+    ("value", "maximum_bytes"),
+    [
+        ({"field": "123456"}, 10),
+        ({"field": "🧪🧪"}, 10),
+    ],
+)
+def test_bounded_json_copy_caps_aggregate_utf8_bytes_before_string_normalization(
+    monkeypatch: pytest.MonkeyPatch,
+    value,
+    maximum_bytes: int,
+) -> None:
+    import sfra_memory.store as store_module
+
+    monkeypatch.setattr(store_module, "_MAX_WRITE_JSON_CONTENT_BYTES", maximum_bytes)
+
+    with pytest.raises(
+        ValueError,
+        match="exceeds the configured JSON UTF-8 byte limit",
+    ):
+        store_module._copy_bounded_json_value(value, label="record")
+
+
+def test_bounded_json_copy_counts_nested_keys_and_values_in_one_utf8_budget(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sfra_memory.store as store_module
+
+    class CallerString(str):
+        pass
+
+    # Keys and values together total 10 UTF-8 bytes: "a" + "b" + "123" +
+    # "c" + "1234". Each individual string fits; the aggregate does not.
+    monkeypatch.setattr(store_module, "_MAX_WRITE_JSON_CONTENT_BYTES", 9)
+    value = {
+        CallerString("a"): {
+            "b": CallerString("123"),
+        },
+        "c": "1234",
+    }
+
+    with pytest.raises(
+        ValueError,
+        match="exceeds the configured JSON UTF-8 byte limit",
+    ):
+        store_module._copy_bounded_json_value(value, label="record")
+
+
+def test_bounded_json_copy_bounds_integer_subclass_before_materialization(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sfra_memory.store as store_module
+
+    class CallerInteger(int):
+        pass
+
+    monkeypatch.setattr(store_module, "_MAX_WRITE_JSON_CONTENT_BYTES", 4)
+    value = {"n": [CallerInteger(10**20)]}
+
+    with pytest.raises(
+        ValueError,
+        match="exceeds the configured JSON integer byte limit",
+    ):
+        store_module._copy_bounded_json_value(value, label="record")
+
+
+def test_bounded_json_copy_preflights_str_subclass_before_copy(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sfra_memory.store as store_module
+
+    class CallerString(str):
+        pass
+
+    monkeypatch.setattr(store_module, "_MAX_WRITE_JSON_CONTENT_BYTES", 5)
+    value = {"field": CallerString("x")}
+
+    with pytest.raises(
+        ValueError,
+        match="exceeds the configured JSON UTF-8 byte limit",
+    ):
+        store_module._copy_bounded_json_value(value, label="record")
+
+
+def test_bounded_json_copy_uses_one_budget_for_strings_and_integer_values(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sfra_memory.store as store_module
+
+    monkeypatch.setattr(store_module, "_MAX_WRITE_JSON_CONTENT_BYTES", 5)
+    value = {
+        "a": "12",
+        "b": 1000,
+    }
+
+    # UTF-8 text contributes 1 + 2 + 1 bytes; the integer's decimal lower
+    # bound contributes four more, so the combined payload cannot fit.
+    with pytest.raises(
+        ValueError,
+        match="configured JSON integer byte limit",
+    ):
+        store_module._copy_bounded_json_value(value, label="record")
+
+
 def test_bounded_json_copy_rejects_circular_containers() -> None:
     import sfra_memory.store as store_module
 
@@ -4832,3 +4936,45 @@ def test_taxonomy_transition_bounds_snapshot_before_materialization(monkeypatch)
     assert len(port.snapshots) == 1
 
 
+
+
+
+@pytest.mark.parametrize(
+    "writer_name",
+    ["append_interaction_record", "append_interaction_record_v2"],
+)
+def test_v1_v2_interaction_writers_chunk_the_bounded_normalized_entry_tree(
+    writer_name: str,
+) -> None:
+    from collections import UserDict
+
+    port = FakeGitDataPort()
+    record = sample_interaction()
+    attachment = {
+        "media_type": "image/png",
+        "reference": "artifact/" + ("x" * 260_000),
+    }
+    # Caller-owned Mapping values inside a schema-defined attachment are
+    # normalized before the canonical transcript serialization pass.
+    record["entries"][0]["attachments"] = [UserDict(attachment)]
+
+    result = getattr(MemoryStore(port), writer_name)(
+        record,
+        event_id=f"normalized-transcript-{writer_name}",
+        actor_type="user",
+        actor_id="synthetic-owner",
+        created_at=record["created_at"],
+    )
+
+    stored = json.loads(port.snapshots[result.commit_sha][result.object_path])
+    assert stored["entries"] == []
+    manifest = stored["transcript_payload"]
+    chunks = [
+        port.snapshots[result.commit_sha][part["path"]]
+        for part in manifest["parts"]
+    ]
+    transcript_bytes = b"".join(chunks)
+    assert len(transcript_bytes) == manifest["byte_size"]
+    assert content_digest(transcript_bytes) == manifest["sha256"]
+    decoded_entries = json.loads(transcript_bytes)
+    assert decoded_entries[0]["attachments"] == [attachment]
