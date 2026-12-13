@@ -375,7 +375,7 @@ def _v2_port(count: int = 130) -> ExactCommitFamilyPort:
     from _reader_event_ledger_fixture import install_reader_event_ledger
 
     event_entries = [
-        (record, "knowledge_record", "knowledge_record_added", "knowledge", record["record_id"])
+        (record, "knowledge_record", "knowledge_record_added", "node", record["source"]["node_id"])
         for record in knowledge_records
     ]
     event_entries.extend(
