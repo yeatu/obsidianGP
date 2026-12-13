@@ -1133,6 +1133,35 @@ def test_v3_high_level_artifact_rejects_bytes_subclass_before_size_check() -> No
     assert len(port.snapshots) == 1
 
 
+
+def test_github_gitdata_commit_files_rejects_bytes_subclass_before_blob_creation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class UntrustedBytes(bytes):
+        def __len__(self):
+            raise AssertionError("caller-controlled __len__ must not be invoked")
+
+        def __bool__(self):
+            raise AssertionError("caller-controlled __bool__ must not be invoked")
+
+    port = object.__new__(GitHubGitDataPort)
+    monkeypatch.setattr(port, "branch_head", lambda _branch: HEAD_1)
+    monkeypatch.setattr(port, "_validate_memory_path", lambda _path: None)
+    monkeypatch.setattr(
+        port,
+        "_commit_tree_sha",
+        lambda _commit: pytest.fail("untrusted bytes subclass reached blob/tree creation"),
+    )
+
+    with pytest.raises(ValueError, match="Git blobs must be non-empty bytes"):
+        port.commit_files(
+            {"memory/v1/objects/sha256/test.bin": UntrustedBytes(b"synthetic payload")},
+            expected_head=HEAD_1,
+            message="reject custom bytes at adapter boundary",
+            branch=BRANCH,
+        )
+
+
 def test_v3_store_appends_artifact_payload_with_sharded_location_descriptors():
     port = _candidate_port()
     payload_bytes = b"candidate-only artifact payload for v3 exact-location storage"
