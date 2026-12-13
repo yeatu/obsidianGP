@@ -25,25 +25,25 @@
 
 | PR | Current exact HEAD | Base | Latest exact-head checks observed | State |
 |---|---|---|---|---|
-| [#1018](https://github.com/yeatu/obsidianGP/pull/1018) V3 Store / Interaction / Knowledge append | `967f748dba9238ac82691c443860a3f2ab0a7556` | `main` at `abec624bfb77aead2a07e2170e3cdd4b12d6a7de` | Foundation #49167617633 queued; Producer #49167617606 SUCCESS | Open, review required |
+| [#1018](https://github.com/yeatu/obsidianGP/pull/1018) V3 Store / Interaction / Knowledge append | `1d1eb9c9121188be311f53c21ca5c70d4e6c02c9` | `main` at `abec624bfb77aead2a07e2170e3cdd4b12d6a7de` | Foundation #49168160269 queued; Producer #49168160247 queued | Open, review required |
 | [#1064](https://github.com/yeatu/obsidianGP/pull/1064) taxonomy / lineage integration | `dc35fe1a5180395d86c56d7e49d8d3157d2ec09e` | #1057 `b7b94f97f11d8aef20138834ff1d930cde79b8cd` | Foundation #49155894760 SUCCESS; Producer #49155894762 SUCCESS | Open, Draft |
-| [#1068](https://github.com/yeatu/obsidianGP/pull/1068) reviewed superseded / reopen transitions | `ebf9e2795683987655d7e6e04be83eb06ff37df2` | #1064 `dc35fe1a5180395d86c56d7e49d8d3157d2ec09e` | Foundation #49167961170 queued; Producer #49167961190 queued | Open, Draft |
+| [#1068](https://github.com/yeatu/obsidianGP/pull/1068) reviewed superseded / reopen transitions | `c5dc13ff9fddb2771cb6afe910a79b3a52d1ef28` | #1064 `dc35fe1a5180395d86c56d7e49d8d3157d2ec09e` | Foundation #49168592213 queued; Producer #49168592802 queued | Open, Draft |
 | [#1108](https://github.com/yeatu/obsidianGP/pull/1108) bounded transcript / capture hardening | `4501ac11b2dfcb75f50bbfa88e5566063202dce0` | #1064 `dc35fe1a5180395d86c56d7e49d8d3157d2ec09e` | Producer #49165139948 SUCCESS; Foundation #49165139910 CANCELLED | Open, Draft |
 | [#1116](https://github.com/yeatu/obsidianGP/pull/1116) normalize inbox root-resolution failures | `8b0bfdf680d9f60c040da70fc45cbd2f3b997862` | #1108 `4501ac11b2dfcb75f50bbfa88e5566063202dce0` | Foundation #49167747275 in progress; Producer #49167747234 queued | Open, Draft |
-| [#1119](https://github.com/yeatu/obsidianGP/pull/1119) reuse identical immutable successor edge | `cfb030f207e050e08c85feea72dfd14859b70aea` | #1068 `49ddeb4d5805e4d7c645d77b5d8bd5556b662168` | Foundation #49168237194 queued; Producer #49168237083 queued | Open, Draft |
+| [#1119](https://github.com/yeatu/obsidianGP/pull/1119) reuse identical immutable successor edge | `0886d266ed940ab5141e9909605fd7814c47fcd8` | #1068 `c5dc13ff9fddb2771cb6afe910a79b3a52d1ef28` | Foundation #49168637834 queued; Producer #49168637811 queued | Open, Draft |
 
 #1116 adds a small fail-closed correction to #1108: missing inbox roots, dangling root symlinks and path-resolution symlink loops are normalized to `MemoryWriteRequestError`, with synthetic regression tests. Do not count queued checks as passing.
 
 #1119 fixes an inverted duplicate-successor condition in the lineage index. The existing parametrized regression requires a repeated EventRecord for the same immutable successor to reuse its first predecessor edge, preserve the current cardinality leaf, and leave successor/review counts unchanged. The fix allows only an exact reference match and continues to reject a different event reference. Both exact-head checks are queued; no pass is claimed yet.
 
-PR #1108's bounded encoder includes iterative traversal, a 4,096-container depth ceiling, preflight for object size/key allocation and oversized integers, and a descriptor-based bounded file reader that fails closed without POSIX `dir_fd`, `O_NOFOLLOW` and `O_DIRECTORY` support. Its latest exact-head Foundation run was cancelled; no Foundation pass is claimed for this SHA. Keep the PR Draft until Foundation is green and independent Store/Reader/EventLedger review is complete.
+PR #1108's bounded encoder includes iterative traversal, a 4,096-container depth ceiling, preflight for object size/key allocation and oversized integers, and a descriptor-based bounded file reader that fails closed without POSIX `dir_fd`, `O_NOFOLLOW` and `O_DIRECTORY` support. Its exact-head Foundation run #49165139910 was restarted after a cancellation and is currently in progress; Producer Integration #49165139948 passed. Keep the PR Draft until Foundation is green and independent Store/Reader/EventLedger review is complete.
 
-PR #1068 preserves the legacy catalogue-backed V2 Reader path only for non-transition assignments in snapshots without EventLedger/lineage anchors; supersession/reopen transitions still require authenticated lineage. Its latest head changed after earlier CI runs, so only the exact-head queued checks above are relevant.
+PR #1068 preserves the legacy catalogue-backed V2 Reader path only for non-transition assignments in snapshots without EventLedger/lineage anchors; supersession/reopen transitions still require authenticated lineage. Its latest head changed after earlier CI runs, so only the exact-head queued checks above are relevant. The duplicate-successor edge defect is handled by stacked PR #1119; that child branch is based on the current #1068 branch head.
 
 ### Read-only pilot workflow
 
 - [#1115](https://github.com/yeatu/obsidianGP/pull/1115) removes per-run administrator SHA variables in favor of the standing owner authorization. It retains same-repository / `main` dispatch restrictions, explicit `confirm_read_only=true`, full source SHA validation, exact code SHA pinning, sparse checkout of `ГП/`, `contents: read`, and temporary-only derived artifacts.
-- Current HEAD `509f3192210de7ec6f815227363672898577defb`; exact-head run #49167523332 is queued. The older PR-event harness success on its previous SHA is not transferable. No manual pilot execution is claimed; the PR remains open and the code change is not integrated into `main`.
+- Current HEAD `06322d7c5a2f119bdf3e3b58ec6632f56ffa74b8`; exact-head run #49168466279 is queued. Older PR-event results on previous SHAs are not transferable. No manual pilot execution is claimed; the PR remains open and the code change is not integrated into `main`.
 
 ### Safety and integration gates
 
