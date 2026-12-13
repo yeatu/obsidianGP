@@ -938,3 +938,45 @@ def test_producer_schema_integer_is_bounded_before_request_serialization() -> No
             payload_bytes=b"small payload",
             media_type="application/octet-stream",
         )
+
+
+def test_capture_artifact_kind_normalizes_string_subclass_before_set_membership() -> None:
+    class LyingKind(str):
+        def __hash__(self) -> int:
+            return hash("other")
+
+        def __eq__(self, other: object) -> bool:
+            return True
+
+        def __ne__(self, other: object) -> bool:
+            return False
+
+    with pytest.raises(CaptureError, match="artifact_kind is unsupported"):
+        build_computation_artifact_request(
+            request_id="capture-hostile-artifact-kind",
+            artifact_kind=LyingKind("not-a-supported-kind"),
+            source_binding=_source_binding(),
+            producer={"component": "fixture", "version": "1"},
+            payload_bytes=b"synthetic only",
+            media_type="application/octet-stream",
+        )
+
+
+def test_capture_timestamp_normalizes_string_subclass_before_replace() -> None:
+    class ForgedTimestamp(str):
+        def replace(self, old: str, new: str) -> str:
+            return "2026-12-14T00:00:00Z"
+
+        def __ne__(self, other: object) -> bool:
+            return False
+
+    with pytest.raises(CaptureError, match="created_at must be an ISO 8601 string"):
+        build_computation_artifact_request(
+            request_id="capture-hostile-timestamp",
+            artifact_kind="other",
+            source_binding=_source_binding(),
+            producer={"component": "fixture", "version": "1"},
+            payload_bytes=b"synthetic only",
+            media_type="application/octet-stream",
+            created_at=ForgedTimestamp("not-a-date"),
+        )

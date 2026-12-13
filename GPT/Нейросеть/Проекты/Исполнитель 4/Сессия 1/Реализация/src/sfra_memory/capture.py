@@ -126,6 +126,9 @@ def _timestamp(value: str | None) -> str:
         return datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
     if not isinstance(value, str):
         raise CaptureError("created_at must be an ISO 8601 string")
+    # Normalize subclasses before calling any string method supplied by the
+    # caller. A custom replace() must not be able to forge a valid timestamp.
+    value = str.__str__(value)
     try:
         parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
     except ValueError:
@@ -257,6 +260,12 @@ def build_computation_artifact_request(
     created_at: str | None = None,
 ) -> dict[str, Any]:
     """Build an immutable write request and content-addressed payload reference."""
+    if isinstance(request_id, str):
+        request_id = str.__str__(request_id)
+    if isinstance(artifact_kind, str):
+        artifact_kind = str.__str__(artifact_kind)
+    if isinstance(media_type, str):
+        media_type = str.__str__(media_type)
     if not isinstance(request_id, str) or not _REQUEST_ID_RE.fullmatch(request_id):
         raise CaptureError("request_id is invalid")
     if artifact_kind not in _ARTIFACT_KINDS:
