@@ -9,7 +9,6 @@ from __future__ import annotations
 from dataclasses import dataclass
 import os
 import re
-import stat
 import subprocess
 from pathlib import Path
 from typing import Any, Sequence
