@@ -960,6 +960,71 @@ class MemoryReader:
         if event_index.event_count != event_count:
             raise MemoryReadError("candidate EventLedger index count disagrees with HEAD")
 
+        # The assignment-specific point lookups below prove each referenced
+        # EventRecord is indexed, but do not by themselves prove that the
+        # snapshot HEAD names the same final event as its ordered index. Verify
+        # the pinned tail once before trusting any assignment transition.
+        try:
+            if isinstance(event_index, EventLedgerV3IndexWriter):
+                indexed_tail_sha256 = event_index.tail_event_sha256
+            else:
+                tail_page = event_index.page(event_count - 1, 1)
+                if (
+                    len(tail_page) != 1
+                    or tail_page[0][0] != event_count
+                    or not isinstance(tail_page[0][1], str)
+                    or not _SHA256_RE.fullmatch(tail_page[0][1])
+                ):
+                    raise MemoryReadError(
+                        "candidate EventLedger ordered index has no exact tail entry"
+                    )
+                indexed_tail_sha256 = tail_page[0][1]
+            if indexed_tail_sha256 != event_head["event_sha256"]:
+                raise MemoryReadError(
+                    "candidate EventLedger HEAD tail digest disagrees with its ordered index"
+                )
+            tail_raw = self._read_exact_file(
+                head,
+                event_record_path(indexed_tail_sha256),
+            )
+            if (
+                not isinstance(tail_raw, bytes)
+                or not tail_raw
+                or len(tail_raw) > MAX_BLOB_BYTES
+                or content_digest(tail_raw) != indexed_tail_sha256
+            ):
+                raise MemoryReadError(
+                    "candidate EventLedger tail EventRecord is missing or corrupt"
+                )
+            tail_event = _validated_event_record(tail_raw)
+            if (
+                tail_event["sequence"] != event_count
+                or tail_event["previous_event_sha256"]
+                != event_head["previous_event_sha256"]
+                or event_id_key(tail_event["event_id"])
+                != event_head["event_id_key"]
+            ):
+                raise MemoryReadError(
+                    "candidate EventLedger HEAD tail envelope disagrees with its exact EventRecord"
+                )
+            event_index.verify_event(
+                tail_event["event_id"],
+                indexed_tail_sha256,
+                event_count,
+            )
+        except MemoryReadError:
+            raise
+        except (
+            CatalogueIndexError,
+            EventLedgerIndexError,
+            EventLedgerV3WriterError,
+            TypeError,
+            ValueError,
+        ):
+            raise MemoryReadError(
+                "candidate EventLedger HEAD tail cannot be reconciled with its exact indexes"
+            ) from None
+
         lineage_head_raw = self._read_exact_file(head, FACET_ASSIGNMENT_LINEAGE_HEAD_PATH)
         try:
             lineage_head = validate_facet_assignment_lineage_head(

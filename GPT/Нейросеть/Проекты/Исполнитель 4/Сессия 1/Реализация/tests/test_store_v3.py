@@ -11563,3 +11563,43 @@ def test_v3_auditor_assignment_predecessor_reads_scale_linearly_with_long_succes
         assignment_object_reads.count(path)
         for path in assignment_object_paths
     ) <= 4
+
+def test_v3_reader_rejects_event_head_tail_digest_mismatch_before_assignment_reads(
+    monkeypatch,
+) -> None:
+    from sfra_memory.event_ledger import EVENT_LEDGER_HEAD_PATH
+    from sfra_memory.reader import MemoryReadError, MemoryReader
+
+    port = _candidate_port()
+    taxonomy_sha = _seed_v3_assignment_environment(port)
+    store = MemoryStore(port)
+    assignment = _v3_assignment_with_taxonomy(
+        taxonomy_sha,
+        state="proposed",
+        origin="model",
+        created_at="2026-12-13T04:55:00Z",
+    )
+    appended = store.append_record_v3(
+        **_v3_assignment_args(
+            assignment,
+            "store-v3-reader-event-head-tail-digest-mismatch",
+        )
+    )
+    original_read_file = port.read_file
+
+    def corrupt_event_head_tail(commit_sha: str, file_path: str):
+        raw = original_read_file(commit_sha, file_path)
+        if file_path != EVENT_LEDGER_HEAD_PATH:
+            return raw
+        assert raw is not None
+        head = json.loads(raw)
+        head["event_sha256"] = "sha256:" + "f" * 64
+        return canonical_json_bytes(head)
+
+    monkeypatch.setattr(port, "read_file", corrupt_event_head_tail)
+
+    with pytest.raises(
+        MemoryReadError,
+        match="EventLedger HEAD tail digest disagrees with its ordered index",
+    ):
+        MemoryReader(port).list_facet_assignments(commit_sha=appended.commit_sha)
