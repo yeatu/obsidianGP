@@ -4848,7 +4848,7 @@ def test_v1_v2_interaction_writers_chunk_the_bounded_normalized_entry_tree(
     record = sample_interaction()
     attachment = {
         "media_type": "image/png",
-        "reference": "artifact/image",
+        "reference": "artifact/" + ("x" * 260_000),
     }
     # Caller-owned Mapping values inside a schema-defined attachment are
     # normalized before the canonical transcript serialization pass.
@@ -4863,4 +4863,14 @@ def test_v1_v2_interaction_writers_chunk_the_bounded_normalized_entry_tree(
     )
 
     stored = json.loads(port.snapshots[result.commit_sha][result.object_path])
-    assert stored["entries"][0]["attachments"] == [attachment]
+    assert stored["entries"] == []
+    manifest = stored["transcript_payload"]
+    chunks = [
+        port.snapshots[result.commit_sha][part["path"]]
+        for part in manifest["parts"]
+    ]
+    transcript_bytes = b"".join(chunks)
+    assert len(transcript_bytes) == manifest["byte_size"]
+    assert content_digest(transcript_bytes) == manifest["sha256"]
+    decoded_entries = json.loads(transcript_bytes)
+    assert decoded_entries[0]["attachments"] == [attachment]
