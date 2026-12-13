@@ -20,18 +20,45 @@ from .payload_chunk_manifest import (
     parse_payload_chunk_manifest,
     verify_payload_chunk_manifest,
 )
-from .event_ledger import EVENT_LEDGER_HEAD_PATH, event_id_key, event_ledger_root_path
+from .event_ledger import (
+    EVENT_LEDGER_HEAD_PATH,
+    EventLedgerIndexError,
+    EventLedgerIndexPair,
+    _node_ref,
+    _validated_event_record,
+    event_id_key,
+    event_ledger_root_path,
+    event_record_path,
+)
 from .event_ledger_payload_index import EventLedgerPayloadChunkIndex, EventLedgerPayloadIndexError
+from .event_ledger_v3_writer_index import EventLedgerV3IndexWriter, EventLedgerV3WriterError
 from .catalogue_index import (
     CatalogueIndexError,
     MAX_PAGE_ENTRIES,
+    PersistentBPlusTree,
     PersistentCatalogueIndexReader,
     decode_cursor,
     encode_cursor,
 )
+from .facet_assignment_lineage import (
+    FACET_ASSIGNMENT_LINEAGE_HEAD_PATH,
+    FACET_ASSIGNMENT_LINEAGE_NODE_PATH_PREFIX,
+    FacetAssignmentLineageError,
+    FacetAssignmentLineageReference,
+    cardinality_group_key_for_assignment,
+    facet_assignment_id_key,
+    facet_assignment_lineage_reference_path,
+    facet_assignment_predecessor_key,
+    facet_assignment_sequence_key,
+    validate_facet_assignment_lineage_head,
+    validate_facet_assignment_lineage_version_pair,
+)
 from .facet_engine import (
     FacetValidationError,
     filter_candidates_by_facets,
+    validate_assignment_reopen_transition,
+    validate_assignment_review_transition,
+    validate_assignment_supersession_transition,
     validate_facet_assignment,
     validate_taxonomy,
 )
@@ -319,6 +346,10 @@ class MemoryReader:
         # unbounded history of snapshots.
         self._snapshot_meta: dict[str, tuple[str, int]] = {}
         self._payload_index_cache: dict[tuple[str, str], EventLedgerPayloadChunkIndex] = {}
+        # Only successor IDs backed by an exact EventRecord and lineage edge may
+        # consume their predecessors during facet filtering. This cache is pinned
+        # to immutable commit SHAs and kept to the same small snapshot bound.
+        self._validated_assignment_successor_ids: dict[str, frozenset[str]] = {}
 
     def _remember_snapshot(self, head: str, catalogue: Mapping[str, Any]) -> None:
         catalogue_format = catalogue.get("format")
@@ -846,6 +877,477 @@ class MemoryReader:
             raise MemoryReadError(f"{label} is not canonical JSON")
         return value
 
+    def _load_candidate_assignment_event_context(
+        self,
+        head: str,
+        expected_assignment_count: int,
+    ) -> dict[str, Any]:
+        """Open exact EventLedger and facet-lineage indexes for transition provenance."""
+        if type(expected_assignment_count) is not int or expected_assignment_count < 1:
+            raise MemoryReadError("candidate assignment provenance count is invalid")
+
+        event_head_raw = self._read_exact_file(head, EVENT_LEDGER_HEAD_PATH)
+        if not isinstance(event_head_raw, bytes) or not event_head_raw or len(event_head_raw) > MAX_BLOB_BYTES:
+            raise MemoryReadError("candidate facet assignments have no valid EventLedger HEAD")
+        event_head = self._json_object(event_head_raw, "EventLedger HEAD")
+        required_event_head = {
+            "event_count",
+            "event_id_key",
+            "event_sha256",
+            "format",
+            "previous_event_sha256",
+            "root_path",
+            "root_sha256",
+            "schema_version",
+            "sequence",
+        }
+        event_count = event_head.get("event_count")
+        event_root_sha = event_head.get("root_sha256")
+        if (
+            canonical_json_bytes(event_head) != event_head_raw
+            or set(event_head) != required_event_head
+            or event_head.get("format") != "sfra.memory.event-ledger-head.v2"
+            or type(event_head.get("schema_version")) is not int
+            or event_head["schema_version"] != 2
+            or type(event_count) is not int
+            or event_count < 1
+            or event_head.get("sequence") != event_count
+            or not isinstance(event_root_sha, str)
+            or not _SHA256_RE.fullmatch(event_root_sha)
+            or event_head.get("root_path") != event_ledger_root_path(event_root_sha)
+            or not isinstance(event_head.get("event_sha256"), str)
+            or not _SHA256_RE.fullmatch(event_head["event_sha256"])
+            or (
+                event_head.get("previous_event_sha256") is not None
+                and (
+                    not isinstance(event_head["previous_event_sha256"], str)
+                    or not _SHA256_RE.fullmatch(event_head["previous_event_sha256"])
+                )
+            )
+            or not isinstance(event_head.get("event_id_key"), str)
+            or not _SHA256_RE.fullmatch(event_head["event_id_key"])
+        ):
+            raise MemoryReadError("candidate EventLedger HEAD envelope is invalid")
+
+        event_root_raw = self._read_exact_file(head, event_head["root_path"])
+        if (
+            not isinstance(event_root_raw, bytes)
+            or not event_root_raw
+            or content_digest(event_root_raw) != event_root_sha
+        ):
+            raise MemoryReadError("candidate EventLedger root is missing or has the wrong digest")
+        event_root = self._json_object(event_root_raw, "EventLedger root")
+        if canonical_json_bytes(event_root) != event_root_raw or event_root.get("event_count") != event_count:
+            raise MemoryReadError("candidate EventLedger root is non-canonical or disagrees with HEAD")
+
+        try:
+            if event_root.get("schema_version") == 3:
+                event_index = EventLedgerV3IndexWriter.from_root_descriptor(
+                    self.port,
+                    head,
+                    event_root_raw,
+                )
+            elif event_root.get("schema_version") == 2:
+                event_index = EventLedgerIndexPair.from_root_descriptor(
+                    self.port,
+                    head,
+                    event_root_raw,
+                )
+            else:
+                raise MemoryReadError("candidate EventLedger root version is unsupported")
+        except MemoryReadError:
+            raise
+        except (EventLedgerIndexError, EventLedgerV3WriterError, CatalogueIndexError, TypeError, ValueError):
+            raise MemoryReadError("candidate EventLedger indexes cannot verify assignment provenance") from None
+        if event_index.event_count != event_count:
+            raise MemoryReadError("candidate EventLedger index count disagrees with HEAD")
+
+        # The assignment-specific point lookups below prove each referenced
+        # EventRecord is indexed, but do not by themselves prove that the
+        # snapshot HEAD names the same final event as its ordered index. Verify
+        # the pinned tail once before trusting any assignment transition.
+        try:
+            if isinstance(event_index, EventLedgerV3IndexWriter):
+                indexed_tail_sha256 = event_index.tail_event_sha256
+            else:
+                tail_page = event_index.page(event_count - 1, 1)
+                if (
+                    len(tail_page) != 1
+                    or tail_page[0][0] != event_count
+                    or not isinstance(tail_page[0][1], str)
+                    or not _SHA256_RE.fullmatch(tail_page[0][1])
+                ):
+                    raise MemoryReadError(
+                        "candidate EventLedger ordered index has no exact tail entry"
+                    )
+                indexed_tail_sha256 = tail_page[0][1]
+            if indexed_tail_sha256 != event_head["event_sha256"]:
+                raise MemoryReadError(
+                    "candidate EventLedger HEAD tail digest disagrees with its ordered index"
+                )
+            tail_raw = self._read_exact_file(
+                head,
+                event_record_path(indexed_tail_sha256),
+            )
+            if (
+                not isinstance(tail_raw, bytes)
+                or not tail_raw
+                or len(tail_raw) > MAX_BLOB_BYTES
+                or content_digest(tail_raw) != indexed_tail_sha256
+            ):
+                raise MemoryReadError(
+                    "candidate EventLedger tail EventRecord is missing or corrupt"
+                )
+            tail_event = _validated_event_record(tail_raw)
+            if (
+                tail_event["sequence"] != event_count
+                or tail_event["previous_event_sha256"]
+                != event_head["previous_event_sha256"]
+                or event_id_key(tail_event["event_id"])
+                != event_head["event_id_key"]
+            ):
+                raise MemoryReadError(
+                    "candidate EventLedger HEAD tail envelope disagrees with its exact EventRecord"
+                )
+            event_index.verify_event(
+                tail_event["event_id"],
+                indexed_tail_sha256,
+                event_count,
+            )
+        except MemoryReadError:
+            raise
+        except (
+            CatalogueIndexError,
+            EventLedgerIndexError,
+            EventLedgerV3WriterError,
+            TypeError,
+            ValueError,
+        ):
+            raise MemoryReadError(
+                "candidate EventLedger HEAD tail cannot be reconciled with its exact indexes"
+            ) from None
+
+        lineage_head_raw = self._read_exact_file(head, FACET_ASSIGNMENT_LINEAGE_HEAD_PATH)
+        try:
+            lineage_head = validate_facet_assignment_lineage_head(
+                lineage_head_raw,
+                expected_event_count=event_count,
+                expected_event_ledger_root_sha256=event_root_sha,
+            )
+        except FacetAssignmentLineageError:
+            raise MemoryReadError("candidate facet-assignment lineage HEAD is missing or not anchored to this EventLedger") from None
+
+        lineage_root_raw = self._read_exact_file(head, lineage_head["lineage_root_path"])
+        if (
+            not isinstance(lineage_root_raw, bytes)
+            or not lineage_root_raw
+            or content_digest(lineage_root_raw) != lineage_head["lineage_root_sha256"]
+        ):
+            raise MemoryReadError("candidate facet-assignment lineage root is missing or corrupt")
+        try:
+            lineage_root = validate_facet_assignment_lineage_version_pair(
+                lineage_head,
+                lineage_root_raw,
+            )
+        except FacetAssignmentLineageError:
+            raise MemoryReadError(
+                "candidate facet-assignment lineage HEAD/root schema versions do not match"
+            ) from None
+
+        root_format = lineage_root.get("format")
+        root_version = lineage_root.get("schema_version")
+        if root_format == "sfra.memory.facet-assignment-lineage-index.v1" and root_version == 1:
+            required_lineage = {
+                "assignment_event_count",
+                "last_assignment_event_sequence",
+                "assignment_event_sequence_key",
+                "assignment_event_sequence_root",
+                "assignment_id_count",
+                "assignment_id_key",
+                "assignment_id_root",
+                "cardinality_group_count",
+                "cardinality_group_key",
+                "cardinality_group_root",
+                "fanout",
+                "format",
+                "leaf_capacity",
+                "reference_path",
+                "reviewed_successor_count",
+                "reviewed_successor_key",
+                "reviewed_successor_root",
+                "schema_version",
+            }
+            successor_root_json = lineage_root.get("reviewed_successor_root")
+            successor_key_algorithm = lineage_root.get("reviewed_successor_key")
+            successor_edge_count = lineage_root.get("reviewed_successor_count")
+            review_decision_count = successor_edge_count
+            supports_reopen = False
+        elif root_format == "sfra.memory.facet-assignment-lineage-index.v2" and root_version == 2:
+            required_lineage = {
+                "assignment_event_count",
+                "last_assignment_event_sequence",
+                "assignment_event_sequence_key",
+                "assignment_event_sequence_root",
+                "assignment_id_count",
+                "assignment_id_key",
+                "assignment_id_root",
+                "cardinality_group_count",
+                "cardinality_group_key",
+                "cardinality_group_root",
+                "fanout",
+                "format",
+                "leaf_capacity",
+                "reference_path",
+                "review_decision_count",
+                "successor_edge_count",
+                "successor_edge_key",
+                "successor_edge_root",
+                "schema_version",
+            }
+            successor_root_json = lineage_root.get("successor_edge_root")
+            successor_key_algorithm = lineage_root.get("successor_edge_key")
+            successor_edge_count = lineage_root.get("successor_edge_count")
+            review_decision_count = lineage_root.get("review_decision_count")
+            supports_reopen = True
+        else:
+            raise MemoryReadError("candidate facet-assignment lineage root version is unsupported")
+
+        assignment_event_count = lineage_root.get("assignment_event_count")
+        assignment_id_count = lineage_root.get("assignment_id_count")
+        cardinality_group_count = lineage_root.get("cardinality_group_count")
+        leaf_capacity = lineage_root.get("leaf_capacity")
+        fanout = lineage_root.get("fanout")
+        last_assignment_sequence = lineage_root.get("last_assignment_event_sequence")
+        if (
+            set(lineage_root) != required_lineage
+            or lineage_root.get("assignment_event_sequence_key") != "sha256(domain-separated-assignment-event-sequence-v1)"
+            or lineage_root.get("assignment_id_key") != "sha256(domain-separated-assignment-id-v1)"
+            or successor_key_algorithm != "sha256(domain-separated-predecessor-assignment-id-v1)"
+            or lineage_root.get("cardinality_group_key") != "sha256(domain-separated-target-type-target-id-facet-id-v1)"
+            or lineage_root.get("reference_path") != "sha256-content-addressed-lineage-reference-v1"
+            or type(assignment_event_count) is not int
+            or assignment_event_count < expected_assignment_count
+            or assignment_event_count > event_count
+            or type(assignment_id_count) is not int
+            or assignment_id_count != expected_assignment_count
+            or type(successor_edge_count) is not int
+            or successor_edge_count < 0
+            or type(review_decision_count) is not int
+            or review_decision_count < 0
+            or review_decision_count > successor_edge_count
+            or type(cardinality_group_count) is not int
+            or cardinality_group_count < 0
+            or type(leaf_capacity) is not int
+            or leaf_capacity < 2
+            or type(fanout) is not int
+            or fanout < 2
+            or (
+                assignment_event_count == 0
+                and last_assignment_sequence is not None
+            )
+            or (
+                assignment_event_count > 0
+                and (
+                    type(last_assignment_sequence) is not int
+                    or last_assignment_sequence < assignment_event_count
+                    or last_assignment_sequence > event_count
+                )
+            )
+            or lineage_head.get("assignment_event_count") != assignment_event_count
+        ):
+            raise MemoryReadError("candidate facet-assignment lineage root counters or algorithms are invalid")
+
+        try:
+            sequence_ref = _node_ref(
+                lineage_root["assignment_event_sequence_root"],
+                "assignment sequence root",
+                kind="mapping",
+                total=assignment_event_count,
+            )
+            assignment_ref = _node_ref(
+                lineage_root["assignment_id_root"],
+                "assignment ID root",
+                kind="mapping",
+                total=assignment_id_count,
+            )
+            successor_ref = _node_ref(
+                successor_root_json,
+                "assignment successor root",
+                kind="mapping",
+                total=successor_edge_count,
+            )
+            cardinality_ref = _node_ref(
+                lineage_root["cardinality_group_root"],
+                "assignment cardinality root",
+                kind="mapping",
+                total=cardinality_group_count,
+            )
+            tree_args = {
+                "leaf_capacity": leaf_capacity,
+                "fanout": fanout,
+                "port": self.port,
+                "commit_sha": head,
+                "node_path_prefix": FACET_ASSIGNMENT_LINEAGE_NODE_PATH_PREFIX,
+                "node_path_sharded": True,
+                "read_path_streaming": True,
+            }
+            sequence_index = PersistentBPlusTree.from_persisted_root(
+                "mapping", sequence_ref, **tree_args
+            )
+            assignment_id_index = PersistentBPlusTree.from_persisted_root(
+                "mapping", assignment_ref, **tree_args
+            )
+            successor_index = PersistentBPlusTree.from_persisted_root(
+                "mapping", successor_ref, **tree_args
+            )
+            # Opening the fourth root validates its exact immutable descriptor too.
+            cardinality_index = PersistentBPlusTree.from_persisted_root(
+                "mapping", cardinality_ref, **tree_args
+            )
+        except (CatalogueIndexError, EventLedgerIndexError, TypeError, ValueError):
+            raise MemoryReadError("candidate facet-assignment lineage indexes are malformed") from None
+
+        return {
+            "event_index": event_index,
+            "event_count": event_count,
+            "event_root_sha256": event_root_sha,
+            "sequence_index": sequence_index,
+            "assignment_id_index": assignment_id_index,
+            "successor_index": successor_index,
+            "cardinality_index": cardinality_index,
+            "successor_edge_count": successor_edge_count,
+            "review_decision_count": review_decision_count,
+            "supports_reopen": supports_reopen,
+        }
+
+    def _read_candidate_assignment_lineage_reference(
+        self,
+        head: str,
+        reference_sha256: str,
+    ) -> FacetAssignmentLineageReference:
+        path = facet_assignment_lineage_reference_path(reference_sha256)
+        raw = self._read_exact_file(head, path)
+        if (
+            not isinstance(raw, bytes)
+            or not raw
+            or content_digest(raw) != reference_sha256
+        ):
+            raise MemoryReadError("candidate facet-assignment lineage reference is missing or corrupt")
+        try:
+            return FacetAssignmentLineageReference.from_bytes(raw)
+        except FacetAssignmentLineageError:
+            raise MemoryReadError("candidate facet-assignment lineage reference is invalid") from None
+
+    def _read_candidate_assignment_event(
+        self,
+        head: str,
+        provenance: Mapping[str, Any],
+        assignment: Mapping[str, Any],
+        assignment_sha256: str,
+    ) -> tuple[FacetAssignmentLineageReference, dict[str, Any]]:
+        assignment_id = assignment.get("assignment_id")
+        if not isinstance(assignment_id, str) or not _SHA256_RE.fullmatch(assignment_id):
+            raise MemoryReadError("candidate facet-assignment logical ID is malformed")
+        try:
+            reference_sha = provenance["assignment_id_index"].get(
+                facet_assignment_id_key(assignment_id)
+            )
+            if not isinstance(reference_sha, str) or not _SHA256_RE.fullmatch(reference_sha):
+                raise MemoryReadError("candidate facet-assignment is absent from its lineage ID index")
+            reference = self._read_candidate_assignment_lineage_reference(head, reference_sha)
+            if reference.assignment_sha256 != assignment_sha256:
+                raise MemoryReadError("candidate facet-assignment lineage points to a different immutable object")
+            if provenance["sequence_index"].get(
+                facet_assignment_sequence_key(reference.sequence)
+            ) != reference_sha:
+                raise MemoryReadError("candidate facet-assignment sequence root disagrees with its ID root")
+
+            event_raw = self._read_exact_file(head, event_record_path(reference.event_sha256))
+            if (
+                not isinstance(event_raw, bytes)
+                or not event_raw
+                or content_digest(event_raw) != reference.event_sha256
+            ):
+                raise MemoryReadError("candidate facet-assignment EventRecord is missing or corrupt")
+            event = _validated_event_record(event_raw)
+            if event.get("sequence") != reference.sequence:
+                raise MemoryReadError("candidate facet-assignment EventRecord sequence disagrees with lineage")
+            provenance["event_index"].verify_event(
+                event["event_id"],
+                reference.event_sha256,
+                reference.sequence,
+            )
+        except MemoryReadError:
+            raise
+        except (
+            CatalogueIndexError,
+            EventLedgerIndexError,
+            EventLedgerV3WriterError,
+            FacetAssignmentLineageError,
+            KeyError,
+            TypeError,
+            ValueError,
+        ):
+            raise MemoryReadError("candidate facet-assignment EventRecord cannot be verified against its exact indexes") from None
+        return reference, event
+
+    @staticmethod
+    def _validate_candidate_assignment_event(
+        assignment: Mapping[str, Any],
+        assignment_sha256: str,
+        event: Mapping[str, Any],
+        prior_assignments: Sequence[Mapping[str, Any]],
+    ) -> bool:
+        """Validate a typed assignment against its exact EventRecord transition."""
+        assignment_id = assignment.get("assignment_id")
+        state = assignment.get("state")
+        expected_event_type = (
+            "facet_assignment_proposed"
+            if state == "proposed"
+            else "facet_assignment_reviewed"
+        )
+        target = event.get("target")
+        if (
+            event.get("event_type") != expected_event_type
+            or event.get("payload_sha256") != assignment_sha256
+            or event.get("metadata") != {"record_kind": "facet_assignment"}
+            or target != {"target_type": "facet_assignment", "target_id": assignment_id}
+            or event.get("created_at") != assignment.get("created_at")
+        ):
+            raise MemoryReadError("candidate facet-assignment state, identity or timestamp disagrees with its EventRecord")
+        actor = event.get("actor")
+        if not isinstance(actor, Mapping):
+            raise MemoryReadError("candidate facet-assignment EventRecord actor is malformed")
+        predecessor_id = assignment.get("supersedes")
+        try:
+            if state in {"confirmed", "rejected", "disputed"}:
+                validate_assignment_review_transition(
+                    assignment,
+                    prior_assignments,
+                    actor_type=actor.get("actor_type"),
+                    actor_id=actor.get("actor_id"),
+                    event_created_at=event["created_at"],
+                )
+            elif state == "superseded":
+                validate_assignment_supersession_transition(
+                    assignment,
+                    prior_assignments,
+                    actor_type=actor.get("actor_type"),
+                    actor_id=actor.get("actor_id"),
+                    event_created_at=event["created_at"],
+                )
+            elif state == "proposed" and predecessor_id is not None:
+                validate_assignment_reopen_transition(
+                    assignment,
+                    prior_assignments,
+                    actor_type=actor.get("actor_type"),
+                    actor_id=actor.get("actor_id"),
+                    event_created_at=event["created_at"],
+                )
+        except FacetValidationError:
+            raise MemoryReadError("candidate facet-assignment successor lacks valid provenance or transition semantics") from None
+        return predecessor_id is not None
+
     def _candidate_v2_facet_assignments(
         self,
         head: str,
@@ -854,11 +1356,7 @@ class MemoryReader:
         *,
         digests: Sequence[str] | None = None,
     ) -> list[tuple[str, dict[str, Any]]]:
-        """Load and validate the bounded v2 assignment stream in append order.
-
-        A caller that already paged the assignment family passes that validated
-        sequence so one family query does not repeat the same B+ traversal.
-        """
+        """Load assignments in authenticated EventLedger order with bounded context."""
         if digests is None:
             digests = self._catalogue_family_digests(
                 head,
@@ -874,8 +1372,30 @@ class MemoryReader:
             or len(set(digests)) != len(digests)
         ):
             raise MemoryReadError("v2 facet assignment digest sequence is invalid or duplicated")
-        prior: list[Mapping[str, Any]] = []
-        result: list[tuple[str, dict[str, Any]]] = []
+
+        if not digests:
+            self._validated_assignment_successor_ids[head] = frozenset()
+            while len(self._validated_assignment_successor_ids) > 8:
+                self._validated_assignment_successor_ids.pop(
+                    next(iter(self._validated_assignment_successor_ids))
+                )
+            return []
+
+        provenance = self._load_candidate_assignment_event_context(head, len(digests))
+
+        # The catalogue family is a B+ mapping keyed by object digest. Its
+        # lexicographic page order is unrelated to EventLedger append order.
+        # Resolve every immutable object to its exact, digest-verified
+        # EventRecord first, then replay only by that authenticated sequence.
+        staged: list[
+            tuple[
+                int,
+                str,
+                dict[str, Any],
+                FacetAssignmentLineageReference,
+                dict[str, Any],
+            ]
+        ] = []
         for digest in digests:
             assignment = self._load_v2_catalogue_object(
                 head,
@@ -889,9 +1409,6 @@ class MemoryReader:
                 or assignment.get("assignment_id") != logical_record_id(assignment, "assignment_id")
             ):
                 raise MemoryReadError("v2 facet assignment canonical identity or schema is invalid")
-            # Reject malformed target structure before taxonomy validation.
-            # This keeps the public failure contract deterministic and avoids
-            # sending an invalid target into downstream facet applicability logic.
             target = assignment.get("target")
             if (
                 not isinstance(target, Mapping)
@@ -901,20 +1418,217 @@ class MemoryReader:
                 or not target.get("target_id")
             ):
                 raise MemoryReadError("v2 facet assignment target identity is malformed")
+            reference, event = self._read_candidate_assignment_event(
+                head,
+                provenance,
+                assignment,
+                digest,
+            )
+            staged.append((reference.sequence, digest, assignment, reference, event))
+
+        staged.sort(key=lambda item: item[0])
+        previous_sequence = 0
+        for sequence, _digest, _assignment, _reference, _event in staged:
+            if type(sequence) is not int or sequence <= previous_sequence:
+                raise MemoryReadError(
+                    "candidate facet-assignment lineage sequences are duplicated or not strictly increasing"
+                )
+            previous_sequence = sequence
+
+        # Historical predecessors stay addressable in prior_by_id, but
+        # validation receives at most the exact predecessor and the current
+        # cardinality-one representative for this group's target/facet. This
+        # keeps Python-side replay linear instead of repeatedly scanning or
+        # copying the entire history for every successor.
+        prior_by_id: dict[str, Mapping[str, Any]] = {}
+        prior_digest_by_id: dict[str, str] = {}
+        # Separate the current active representative (value conflicts) from
+        # the latest distinct EventRecord (lineage continuity through terminal states).
+        active_cardinality_representatives: dict[
+            tuple[str, str, str],
+            Mapping[str, Any],
+        ] = {}
+        latest_cardinality_assignment_by_group: dict[
+            tuple[str, str, str],
+            Mapping[str, Any],
+        ] = {}
+        latest_cardinality_index_key_by_group: dict[
+            tuple[str, str, str],
+            str,
+        ] = {}
+        cardinality_one_facets = {
+            item.get("facet_id")
+            for item in taxonomy.get("facets", [])
+            if isinstance(item, Mapping) and item.get("cardinality") == "one"
+        }
+        result: list[tuple[str, dict[str, Any]]] = []
+        validated_successors: set[str] = set()
+        observed_edges = 0
+        observed_reviews = 0
+        for sequence, digest, assignment, reference, event in staged:
+            target = assignment["target"]
+            assignment_id = assignment["assignment_id"]
+            prior_digest = prior_digest_by_id.get(assignment_id)
+            is_historical_duplicate = prior_digest is not None
+            if is_historical_duplicate and prior_digest != digest:
+                raise MemoryReadError(
+                    "candidate facet-assignment ID is bound to multiple immutable objects"
+                )
+
+            cardinality_key = None
+            cardinality_index_key = None
+            cardinality_context: tuple[Mapping[str, Any], ...] = ()
+            facet_id = assignment.get("facet_id")
+            if isinstance(facet_id, str) and facet_id in cardinality_one_facets:
+                cardinality_key = (
+                    facet_id,
+                    target["target_type"],
+                    target["target_id"],
+                )
+                if not is_historical_duplicate:
+                    prior_group_event = latest_cardinality_assignment_by_group.get(
+                        cardinality_key
+                    )
+                    predecessor_id_for_group = assignment.get("supersedes")
+                    if prior_group_event is None:
+                        if (
+                            assignment.get("state") != "proposed"
+                            or predecessor_id_for_group is not None
+                        ):
+                            raise MemoryReadError(
+                                "candidate first cardinality-one assignment must be an unlinked proposal"
+                            )
+                    elif predecessor_id_for_group != prior_group_event.get("assignment_id"):
+                        raise MemoryReadError(
+                            "candidate cardinality-one assignment does not continue its exact group predecessor"
+                        )
+                    active_representative = active_cardinality_representatives.get(
+                        cardinality_key
+                    )
+                    if active_representative is not None:
+                        cardinality_context = (active_representative,)
+                    try:
+                        cardinality_index_key = cardinality_group_key_for_assignment(
+                            assignment,
+                            cardinality_one=True,
+                        )
+                    except FacetAssignmentLineageError:
+                        raise MemoryReadError(
+                            "candidate cardinality-one assignment has a malformed group identity"
+                        ) from None
             try:
                 validate_facet_assignment(
                     assignment,
                     taxonomy,
-                    existing_assignments=prior,
+                    existing_assignments=cardinality_context,
                 )
             except FacetValidationError:
                 raise MemoryReadError(
                     "v2 facet assignment does not validate against its exact taxonomy"
                 ) from None
-            prior.append(assignment)
-            result.append((digest, assignment))
-        return result
 
+            predecessor_id = assignment.get("supersedes")
+            predecessor = (
+                prior_by_id.get(predecessor_id)
+                if isinstance(predecessor_id, str)
+                else None
+            )
+            if predecessor_id is not None and predecessor is None:
+                raise MemoryReadError(
+                    "candidate facet-assignment predecessor is absent from the earlier exact EventLedger sequence"
+                )
+            transition_context = () if predecessor is None else (predecessor,)
+            has_successor_edge = self._validate_candidate_assignment_event(
+                assignment,
+                digest,
+                event,
+                transition_context,
+            )
+            if (
+                has_successor_edge
+                and assignment.get("state") == "proposed"
+                and provenance["supports_reopen"] is not True
+            ):
+                raise MemoryReadError(
+                    "legacy facet-assignment lineage v1 cannot authorise proposal continuation edges"
+                )
+            if has_successor_edge:
+                observed_edges += 1
+                successor_reference_sha = provenance["successor_index"].get(
+                    facet_assignment_predecessor_key(predecessor_id)
+                )
+                reference_sha = provenance["assignment_id_index"].get(
+                    facet_assignment_id_key(assignment["assignment_id"])
+                )
+                if successor_reference_sha != reference_sha:
+                    raise MemoryReadError(
+                        "candidate facet-assignment successor is not the exact indexed lineage child"
+                    )
+                indexed_reference = self._read_candidate_assignment_lineage_reference(
+                    head,
+                    reference_sha,
+                )
+                if (
+                    indexed_reference.assignment_sha256 != digest
+                    or indexed_reference.sequence != sequence
+                    or indexed_reference != reference
+                ):
+                    raise MemoryReadError(
+                        "candidate facet-assignment successor reference is inconsistent"
+                    )
+                validated_successors.add(assignment["assignment_id"])
+                # Only a lineage-verified successor can retire an active
+                # cardinality representative. Historical lookup is preserved.
+                if cardinality_key is not None:
+                    active_cardinality_representatives.pop(cardinality_key, None)
+            if assignment.get("state") in {"confirmed", "rejected", "disputed", "superseded"}:
+                observed_reviews += 1
+            if cardinality_key is not None and not is_historical_duplicate:
+                latest_cardinality_assignment_by_group[cardinality_key] = assignment
+                if cardinality_index_key is None:
+                    raise MemoryReadError(
+                        "candidate cardinality-one assignment has no canonical lineage group key"
+                    )
+                latest_cardinality_index_key_by_group[cardinality_key] = cardinality_index_key
+                if assignment.get("state") in {"proposed", "confirmed", "disputed"}:
+                    active_cardinality_representatives[cardinality_key] = assignment
+
+            if not is_historical_duplicate:
+                prior_by_id[assignment_id] = assignment
+                prior_digest_by_id[assignment_id] = digest
+            result.append((digest, assignment))
+
+        if provenance["supports_reopen"] is True:
+            cardinality_index = provenance["cardinality_index"]
+            for group_key, latest_assignment in latest_cardinality_assignment_by_group.items():
+                expected_reference_sha = provenance["assignment_id_index"].get(
+                    facet_assignment_id_key(latest_assignment["assignment_id"])
+                )
+                observed_reference_sha = cardinality_index.get(
+                    latest_cardinality_index_key_by_group[group_key]
+                )
+                if (
+                    not isinstance(expected_reference_sha, str)
+                    or observed_reference_sha != expected_reference_sha
+                ):
+                    raise MemoryReadError(
+                        "candidate cardinality root does not match the final exact EventRecord replay state"
+                    )
+
+        if (
+            observed_edges != provenance["successor_edge_count"]
+            or observed_reviews != provenance["review_decision_count"]
+        ):
+            raise MemoryReadError(
+                "candidate facet-assignment lineage counters do not reconcile with the exact assignment stream"
+            )
+
+        self._validated_assignment_successor_ids[head] = frozenset(validated_successors)
+        while len(self._validated_assignment_successor_ids) > 8:
+            self._validated_assignment_successor_ids.pop(
+                next(iter(self._validated_assignment_successor_ids))
+            )
+        return result
 
     def _load_current_taxonomy(
         self,
@@ -1914,6 +2628,10 @@ class MemoryReader:
             states=states,
             taxonomy=taxonomy,
             include_descendants=include_descendants,
+            validated_successor_assignment_ids=self._validated_assignment_successor_ids.get(
+                head,
+                frozenset(),
+            ),
         )
         selected = _sort_candidates_newest(selected)
         return {
@@ -2121,6 +2839,10 @@ class MemoryReader:
             states=states,
             taxonomy=taxonomy,
             include_descendants=include_descendants,
+            validated_successor_assignment_ids=self._validated_assignment_successor_ids.get(
+                head,
+                frozenset(),
+            ),
         )
         selected = _sort_candidates_newest(selected)
         return {
@@ -2746,6 +3468,10 @@ class MemoryReader:
                     states=states,
                     taxonomy=taxonomy,
                     include_descendants=include_descendants,
+                    validated_successor_assignment_ids=self._validated_assignment_successor_ids.get(
+                        head,
+                        frozenset(),
+                    ),
                 ))
             except (FacetValidationError, ValueError):
                 raise MemoryReadError("computation artifact facet query is invalid") from None

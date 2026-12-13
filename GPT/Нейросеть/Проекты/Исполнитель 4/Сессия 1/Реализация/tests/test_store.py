@@ -1,5 +1,6 @@
 import json
 import sqlite3
+from pathlib import Path
 
 import pytest
 
@@ -1471,49 +1472,14 @@ def seed_candidate_assignment_environment(port: FakeGitDataPort) -> str:
             "review": {"type": ["object", "null"]},
         },
     })
-    snapshot["memory/v1/schemas/facet-assignment.schema.json"] = canonical_json_bytes({
-        "type": "object",
-        "required": [
-            "format", "schema_version", "assignment_id", "target", "taxonomy",
-            "facet_id", "value", "state", "origin", "confidence", "created_at",
-            "valid_from", "valid_until", "supersedes", "evidence", "review",
-        ],
-        "properties": {
-            "format": {"const": "sfra.facet-assignment.v1"},
-            "schema_version": {"const": 1},
-            "assignment_id": {"type": "string", "pattern": "^sha256:[0-9a-f]{64}$"},
-            "target": {
-                "type": "object",
-                "required": ["target_type", "target_id", "content_hash", "source_commit_sha"],
-                "properties": {
-                    "target_type": {"const": "artifact"},
-                    "target_id": {"type": "string"},
-                    "content_hash": {"type": "string", "pattern": "^sha256:[0-9a-f]{64}$"},
-                    "source_commit_sha": {"type": "string", "pattern": "^[0-9a-f]{40}$"},
-                },
-            },
-            "taxonomy": {
-                "type": "object",
-                "required": ["taxonomy_id", "version", "taxonomy_sha256"],
-                "properties": {
-                    "taxonomy_id": {"type": "string"},
-                    "version": {"type": "integer", "minimum": 1},
-                    "taxonomy_sha256": {"type": "string", "pattern": "^sha256:[0-9a-f]{64}$"},
-                },
-            },
-            "facet_id": {"type": "string"},
-            "value": {"type": "string"},
-            "state": {"enum": ["proposed", "confirmed", "rejected", "disputed", "superseded"]},
-            "origin": {"enum": ["model", "rule", "user", "reviewer"]},
-            "confidence": {"type": "number", "minimum": 0, "maximum": 1},
-            "created_at": {"type": "string", "format": "date-time"},
-            "valid_from": {"type": ["string", "null"]},
-            "valid_until": {"type": ["string", "null"]},
-            "supersedes": {"type": ["string", "null"]},
-            "evidence": {"type": "array"},
-            "review": {"type": ["object", "null"]},
-        },
-    })
+    assignment_schema_path = (
+        Path(__file__).parent
+        / "fixtures"
+        / "sfra-memory-facet-assignment.schema.json"
+    )
+    snapshot["memory/v1/schemas/facet-assignment.schema.json"] = (
+        assignment_schema_path.read_bytes()
+    )
     catalogue = json.loads(snapshot[CATALOGUE])
     catalogue["taxonomy"] = {
         "taxonomy_id": "sfra.core",

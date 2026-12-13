@@ -25,8 +25,10 @@ from .catalogue_index import (
     SHA256_REF_RE,
 )
 
-FACET_ASSIGNMENT_LINEAGE_FORMAT = "sfra.memory.facet-assignment-lineage-index.v1"
-FACET_ASSIGNMENT_LINEAGE_HEAD_FORMAT = "sfra.memory.facet-assignment-lineage-head.v1"
+FACET_ASSIGNMENT_LINEAGE_FORMAT_V1 = "sfra.memory.facet-assignment-lineage-index.v1"
+FACET_ASSIGNMENT_LINEAGE_FORMAT = "sfra.memory.facet-assignment-lineage-index.v2"
+FACET_ASSIGNMENT_LINEAGE_HEAD_FORMAT_V1 = "sfra.memory.facet-assignment-lineage-head.v1"
+FACET_ASSIGNMENT_LINEAGE_HEAD_FORMAT = "sfra.memory.facet-assignment-lineage-head.v2"
 FACET_ASSIGNMENT_LINEAGE_REF_FORMAT = "sfra.memory.facet-assignment-lineage-ref.v1"
 
 FACET_ASSIGNMENT_LINEAGE_HEAD_PATH = (
@@ -219,10 +221,12 @@ def cardinality_group_key_for_assignment(
     *,
     cardinality_one: bool,
 ) -> str | None:
-    """Return the v1 target+facet grouping key for active cardinality-one states."""
+    """Return the v1 target+facet group for every cardinality-one lineage event."""
     if type(cardinality_one) is not bool:
         raise FacetAssignmentLineageError("cardinality-one flag must be boolean")
-    if not cardinality_one or assignment.get("state") not in _ACTIVE_CARDINALITY_STATES:
+    if not cardinality_one or assignment.get("state") not in {
+        "proposed", "confirmed", "rejected", "disputed", "superseded",
+    }:
         return None
     target = assignment.get("target")
     if not isinstance(target, Mapping):
@@ -273,6 +277,7 @@ class FacetAssignmentLineageIndex:
         root_sha: str | None = None,
         last_assignment_event_sequence: int | None = None,
         new_references: Mapping[str, bytes] | None = None,
+        review_decision_count: int | None = None,
         tree_get_budget: Any | None = None,
         request_budget: Any | None = None,
         network_backed: bool = False,
@@ -316,6 +321,17 @@ class FacetAssignmentLineageIndex:
         self.commit_sha = commit_sha
         self.root_sha = root_sha
         self.last_assignment_event_sequence = last_assignment_event_sequence
+        if review_decision_count is None:
+            review_decision_count = reviewed_successors.root.count
+        if (
+            type(review_decision_count) is not int
+            or review_decision_count < 0
+            or review_decision_count > reviewed_successors.root.count
+        ):
+            raise FacetAssignmentLineageError(
+                "lineage review-decision count is inconsistent with successor edges"
+            )
+        self._review_decision_count = review_decision_count
         self._new_references = dict(new_references or {})
         if type(network_backed) is not bool:
             raise FacetAssignmentLineageError("network-backed lineage reader marker is invalid")
@@ -390,51 +406,111 @@ class FacetAssignmentLineageIndex:
         if not isinstance(root_bytes, bytes) or not root_bytes or len(root_bytes) > MAX_BLOB_BYTES:
             raise FacetAssignmentLineageError("lineage root is empty or oversized")
         root = _strict_json_object(root_bytes, "facet-assignment lineage root")
-        required = {
-            "assignment_event_count",
-            "last_assignment_event_sequence",
-            "assignment_event_sequence_key",
-            "assignment_event_sequence_root",
-            "assignment_id_count",
-            "assignment_id_key",
-            "assignment_id_root",
-            "cardinality_group_count",
-            "cardinality_group_key",
-            "cardinality_group_root",
-            "fanout",
-            "format",
-            "leaf_capacity",
-            "reference_path",
-            "reviewed_successor_count",
-            "reviewed_successor_key",
-            "reviewed_successor_root",
-            "schema_version",
-        }
+        root_format = root.get("format")
         if (
-            set(root) != required
-            or root.get("format") != FACET_ASSIGNMENT_LINEAGE_FORMAT
-            or type(root.get("schema_version")) is not int
-            or root["schema_version"] != 1
-            or root.get("assignment_event_sequence_key") != _SEQUENCE_KEY_ALGORITHM
-            or root.get("assignment_id_key") != _ASSIGNMENT_ID_KEY_ALGORITHM
-            or root.get("reviewed_successor_key") != _PREDECESSOR_KEY_ALGORITHM
-            or root.get("cardinality_group_key") != _CARDINALITY_GROUP_KEY_ALGORITHM
-            or root.get("reference_path") != _REFERENCE_PATH_ALGORITHM
+            root_format == FACET_ASSIGNMENT_LINEAGE_FORMAT_V1
+            and type(root.get("schema_version")) is int
+            and root["schema_version"] == 1
         ):
-            raise FacetAssignmentLineageError("facet-assignment lineage root descriptor is malformed")
+            required = {
+                "assignment_event_count",
+                "last_assignment_event_sequence",
+                "assignment_event_sequence_key",
+                "assignment_event_sequence_root",
+                "assignment_id_count",
+                "assignment_id_key",
+                "assignment_id_root",
+                "cardinality_group_count",
+                "cardinality_group_key",
+                "cardinality_group_root",
+                "fanout",
+                "format",
+                "leaf_capacity",
+                "reference_path",
+                "reviewed_successor_count",
+                "reviewed_successor_key",
+                "reviewed_successor_root",
+                "schema_version",
+            }
+            if (
+                set(root) != required
+                or root.get("assignment_event_sequence_key") != _SEQUENCE_KEY_ALGORITHM
+                or root.get("assignment_id_key") != _ASSIGNMENT_ID_KEY_ALGORITHM
+                or root.get("reviewed_successor_key") != _PREDECESSOR_KEY_ALGORITHM
+                or root.get("cardinality_group_key") != _CARDINALITY_GROUP_KEY_ALGORITHM
+                or root.get("reference_path") != _REFERENCE_PATH_ALGORITHM
+            ):
+                raise FacetAssignmentLineageError(
+                    "legacy v1 facet-assignment lineage root descriptor is malformed"
+                )
+            successor_count = root["reviewed_successor_count"]
+            review_decision_count = successor_count
+            successor_root = root["reviewed_successor_root"]
+        elif (
+            root_format == FACET_ASSIGNMENT_LINEAGE_FORMAT
+            and type(root.get("schema_version")) is int
+            and root["schema_version"] == 2
+        ):
+            required = {
+                "assignment_event_count",
+                "last_assignment_event_sequence",
+                "assignment_event_sequence_key",
+                "assignment_event_sequence_root",
+                "assignment_id_count",
+                "assignment_id_key",
+                "assignment_id_root",
+                "cardinality_group_count",
+                "cardinality_group_key",
+                "cardinality_group_root",
+                "fanout",
+                "format",
+                "leaf_capacity",
+                "reference_path",
+                "review_decision_count",
+                "successor_edge_count",
+                "successor_edge_key",
+                "successor_edge_root",
+                "schema_version",
+            }
+            if (
+                set(root) != required
+                or root.get("assignment_event_sequence_key") != _SEQUENCE_KEY_ALGORITHM
+                or root.get("assignment_id_key") != _ASSIGNMENT_ID_KEY_ALGORITHM
+                or root.get("successor_edge_key") != _PREDECESSOR_KEY_ALGORITHM
+                or root.get("cardinality_group_key") != _CARDINALITY_GROUP_KEY_ALGORITHM
+                or root.get("reference_path") != _REFERENCE_PATH_ALGORITHM
+            ):
+                raise FacetAssignmentLineageError(
+                    "v2 facet-assignment lineage root descriptor is malformed"
+                )
+            successor_count = root["successor_edge_count"]
+            review_decision_count = root["review_decision_count"]
+            successor_root = root["successor_edge_root"]
+        else:
+            raise FacetAssignmentLineageError(
+                "facet-assignment lineage root format or schema version is unsupported"
+            )
 
         count_fields = (
             "assignment_event_count",
             "assignment_id_count",
-            "reviewed_successor_count",
             "cardinality_group_count",
         )
         for field in count_fields:
             if type(root.get(field)) is not int or root[field] < 0:
                 raise FacetAssignmentLineageError(f"lineage root {field} is invalid")
+        if (
+            type(successor_count) is not int
+            or successor_count < 0
+            or type(review_decision_count) is not int
+            or review_decision_count < 0
+            or review_decision_count > successor_count
+        ):
+            raise FacetAssignmentLineageError(
+                "lineage successor and review-decision counts are invalid"
+            )
         event_count = root["assignment_event_count"]
         id_count = root["assignment_id_count"]
-        successor_count = root["reviewed_successor_count"]
         group_count = root["cardinality_group_count"]
         if max(id_count, successor_count, group_count) > event_count:
             raise FacetAssignmentLineageError("lineage root counts exceed assignment event count")
@@ -443,7 +519,7 @@ class FacetAssignmentLineageIndex:
             if last_sequence is not None:
                 raise FacetAssignmentLineageError("empty lineage root has a non-empty sequence tail")
         elif type(last_sequence) is not int or last_sequence < event_count:
-            raise FacetAssignmentLineageError("lineage root last sequence is inconsistent with its count")
+            raise FacetAssignmentLineageError("lineage root last sequence is inconsistent with its event count")
         leaf_capacity = root.get("leaf_capacity")
         fanout = root.get("fanout")
         if type(leaf_capacity) is not int or leaf_capacity < 2 or type(fanout) is not int or fanout < 2:
@@ -452,7 +528,7 @@ class FacetAssignmentLineageIndex:
         refs = (
             _mapping_node_ref(root["assignment_event_sequence_root"], "assignment sequence", event_count),
             _mapping_node_ref(root["assignment_id_root"], "assignment ID", id_count),
-            _mapping_node_ref(root["reviewed_successor_root"], "reviewed successor", successor_count),
+            _mapping_node_ref(successor_root, "successor edge", successor_count),
             _mapping_node_ref(root["cardinality_group_root"], "cardinality group", group_count),
         )
         trees = [
@@ -476,6 +552,7 @@ class FacetAssignmentLineageIndex:
             commit_sha=commit_sha,
             root_sha=content_digest(root_bytes),
             last_assignment_event_sequence=last_sequence,
+            review_decision_count=review_decision_count,
             tree_get_budget=tree_get_budget,
             request_budget=request_budget,
             network_backed=network_backed,
@@ -490,8 +567,14 @@ class FacetAssignmentLineageIndex:
         return self.assignment_ids.root.count
 
     @property
-    def reviewed_successor_count(self) -> int:
+    def successor_edge_count(self) -> int:
+        """Return all explicit predecessor-to-successor lineage edges."""
         return self.reviewed_successors.root.count
+
+    @property
+    def reviewed_successor_count(self) -> int:
+        """Return owner review decisions, excluding proposal continuations."""
+        return self._review_decision_count
 
     @property
     def cardinality_group_count(self) -> int:
@@ -592,6 +675,14 @@ class FacetAssignmentLineageIndex:
         replacements = tree._insert(tree.root, key, value)
         return replacements[0] if len(replacements) == 1 else tree._store_internal(replacements)
 
+    @staticmethod
+    def _replacement_value_root(
+        tree: PersistentBPlusTree,
+        key: str,
+        value: str,
+    ) -> NodeRef:
+        return tree._replace(tree.root, key, value)
+
     def append_assignment_event(
         self,
         *,
@@ -601,6 +692,7 @@ class FacetAssignmentLineageIndex:
         assignment_id: str,
         predecessor_assignment_id: str | None = None,
         cardinality_group_key: str | None = None,
+        review_decision: bool = True,
     ) -> bool:
         """Index one new assignment event; return False only for an exact sequence replay.
 
@@ -617,6 +709,8 @@ class FacetAssignmentLineageIndex:
             _require_sha256(predecessor_assignment_id, "predecessor assignment ID")
         if cardinality_group_key is not None:
             _require_sha256(cardinality_group_key, "cardinality group key")
+        if type(review_decision) is not bool:
+            raise FacetAssignmentLineageError("review-decision marker must be boolean")
 
         reference = FacetAssignmentLineageReference(
             sequence=sequence,
@@ -732,10 +826,12 @@ class FacetAssignmentLineageIndex:
             else:
                 new_roots.append(self.reviewed_successors.root)
 
-            if (
-                cardinality_group_key is not None
-                and self.cardinality_groups.get(cardinality_group_key) is None
-            ):
+            if prior_assignment_ref is not None or cardinality_group_key is None:
+                # Another EventRecord may reference an existing immutable
+                # assignment object. It is not a transition and must not move
+                # the cardinality root away from the latest successor leaf.
+                new_roots.append(self.cardinality_groups.root)
+            elif self.cardinality_groups.get(cardinality_group_key) is None:
                 new_roots.append(
                     self._replacement_root(
                         self.cardinality_groups,
@@ -744,7 +840,16 @@ class FacetAssignmentLineageIndex:
                     )
                 )
             else:
-                new_roots.append(self.cardinality_groups.root)
+                # New writes keep the cardinality root at the current leaf.
+                # Legacy sidecar-v1 roots that still point to the first record
+                # are read compatibly and normalized by this first new append.
+                new_roots.append(
+                    self._replacement_value_root(
+                        self.cardinality_groups,
+                        cardinality_group_key,
+                        reference_sha,
+                    )
+                )
         except Exception:
             for tree in reversed(started):
                 tree._rollback_transaction()
@@ -761,6 +866,8 @@ class FacetAssignmentLineageIndex:
         ) = new_roots
         self._new_references[reference_sha] = reference_bytes
         self.last_assignment_event_sequence = sequence
+        if predecessor_key is not None and review_decision:
+            self._review_decision_count += 1
         return True
 
     def verify_assignment_event(
@@ -862,10 +969,11 @@ class FacetAssignmentLineageIndex:
                 "format": FACET_ASSIGNMENT_LINEAGE_FORMAT,
                 "leaf_capacity": self.assignment_sequences.leaf_capacity,
                 "reference_path": _REFERENCE_PATH_ALGORITHM,
-                "reviewed_successor_count": self.reviewed_successor_count,
-                "reviewed_successor_key": _PREDECESSOR_KEY_ALGORITHM,
-                "reviewed_successor_root": self.reviewed_successors.root.as_json(),
-                "schema_version": 1,
+                "review_decision_count": self.reviewed_successor_count,
+                "successor_edge_count": self.successor_edge_count,
+                "successor_edge_key": _PREDECESSOR_KEY_ALGORITHM,
+                "successor_edge_root": self.reviewed_successors.root.as_json(),
+                "schema_version": 2,
             }
         )
         if len(root) > MAX_BLOB_BYTES:
@@ -873,6 +981,7 @@ class FacetAssignmentLineageIndex:
                 "facet-assignment lineage root descriptor exceeds the Git blob size limit"
             )
         return root
+
 
 
 def build_facet_assignment_lineage_head(
@@ -892,10 +1001,19 @@ def build_facet_assignment_lineage_head(
     ):
         raise FacetAssignmentLineageError("lineage root descriptor is empty or oversized")
     lineage_root = _strict_json_object(lineage_root_bytes, "facet-assignment lineage root")
+    lineage_format = lineage_root.get("format")
+    lineage_schema_version = lineage_root.get("schema_version")
+    supported_root = (
+        lineage_format == FACET_ASSIGNMENT_LINEAGE_FORMAT_V1
+        and type(lineage_schema_version) is int
+        and lineage_schema_version == 1
+    ) or (
+        lineage_format == FACET_ASSIGNMENT_LINEAGE_FORMAT
+        and type(lineage_schema_version) is int
+        and lineage_schema_version == 2
+    )
     if (
-        lineage_root.get("format") != FACET_ASSIGNMENT_LINEAGE_FORMAT
-        or type(lineage_root.get("schema_version")) is not int
-        or lineage_root.get("schema_version") != 1
+        not supported_root
         or type(lineage_root.get("assignment_event_count")) is not int
         or lineage_root["assignment_event_count"] < 0
         or lineage_root["assignment_event_count"] > event_count
@@ -924,7 +1042,7 @@ def build_facet_assignment_lineage_head(
             "format": FACET_ASSIGNMENT_LINEAGE_HEAD_FORMAT,
             "lineage_root_path": facet_assignment_lineage_root_path(root_sha),
             "lineage_root_sha256": root_sha,
-            "schema_version": 1,
+            "schema_version": 2,
         }
     )
     if len(head) > MAX_BLOB_BYTES:
@@ -956,9 +1074,18 @@ def validate_facet_assignment_lineage_head(
     _require_sha256(expected_event_ledger_root_sha256, "expected event-ledger root digest")
     if (
         set(head) != required
-        or head.get("format") != FACET_ASSIGNMENT_LINEAGE_HEAD_FORMAT
-        or type(head.get("schema_version")) is not int
-        or head["schema_version"] != 1
+        or not (
+            (
+                head.get("format") == FACET_ASSIGNMENT_LINEAGE_HEAD_FORMAT_V1
+                and type(head.get("schema_version")) is int
+                and head["schema_version"] == 1
+            )
+            or (
+                head.get("format") == FACET_ASSIGNMENT_LINEAGE_HEAD_FORMAT
+                and type(head.get("schema_version")) is int
+                and head["schema_version"] == 2
+            )
+        )
         or type(head.get("event_count")) is not int
         or head["event_count"] != expected_event_count
         or head.get("event_ledger_root_sha256") != expected_event_ledger_root_sha256
@@ -975,18 +1102,80 @@ def validate_facet_assignment_lineage_head(
     return head
 
 
+
+
+
+
+def validate_facet_assignment_lineage_version_pair(
+    head: Mapping[str, Any],
+    root_bytes: bytes,
+) -> dict[str, Any]:
+    """Require the sidecar HEAD and root descriptors to use the same schema generation."""
+    if not isinstance(head, Mapping):
+        raise FacetAssignmentLineageError("facet-assignment lineage HEAD/root version pair is invalid")
+    if not isinstance(root_bytes, bytes) or not root_bytes or len(root_bytes) > MAX_BLOB_BYTES:
+        raise FacetAssignmentLineageError("facet-assignment lineage root is empty or oversized")
+
+    root = _strict_json_object(root_bytes, "facet-assignment lineage root")
+    head_format = head.get("format")
+    head_version = head.get("schema_version")
+    root_format = root.get("format")
+    root_version = root.get("schema_version")
+
+    supported_pairs = (
+        (
+            FACET_ASSIGNMENT_LINEAGE_HEAD_FORMAT_V1,
+            1,
+            FACET_ASSIGNMENT_LINEAGE_FORMAT_V1,
+            1,
+        ),
+        (
+            FACET_ASSIGNMENT_LINEAGE_HEAD_FORMAT,
+            2,
+            FACET_ASSIGNMENT_LINEAGE_FORMAT,
+            2,
+        ),
+    )
+    if not any(
+        head_format == expected_head_format
+        and type(head_version) is int
+        and head_version == expected_head_version
+        and root_format == expected_root_format
+        and type(root_version) is int
+        and root_version == expected_root_version
+        for (
+            expected_head_format,
+            expected_head_version,
+            expected_root_format,
+            expected_root_version,
+        ) in supported_pairs
+    ):
+        raise FacetAssignmentLineageError(
+            "facet-assignment lineage HEAD and root schema versions do not match"
+        )
+    return root
+
+
 def validate_cardinality_one_assignment(
     index: FacetAssignmentLineageIndex,
     assignment: Mapping[str, Any],
     *,
     cardinality_one: bool,
     load_assignment: Callable[[str], Mapping[str, Any]],
+    prior_reference: FacetAssignmentLineageReference | None = None,
+    use_prior_reference: bool = False,
+    event_sequence: int | None = None,
 ) -> None:
-    """Preserve v1's target+facet grouping and Python value-equality semantics.
+    """Validate one cardinality-one transition with bounded point reads.
 
-    The callback must read the representative assignment object from the same
-    exact pinned commit as the lineage roots. Rejected and superseded states are
-    intentionally excluded, matching the current v1 validator.
+    Normal appends resolve the group's current leaf from the cardinality root.
+    New writes keep that root at the latest transition; an older sidecar-v1
+    root that still points to the first record is followed once and normalized
+    by the next append.
+
+    Streaming audits pass the immediately preceding event reference from a
+    compact per-group state map. This keeps full replay linear in EventLedger
+    events instead of rescanning every predecessor chain for every event.
     """
     group_key = cardinality_group_key_for_assignment(
         assignment,
@@ -994,15 +1183,147 @@ def validate_cardinality_one_assignment(
     )
     if group_key is None:
         return
-    representative = index.get_cardinality_representative(group_key)
-    if representative is None:
+    if type(use_prior_reference) is not bool:
+        raise FacetAssignmentLineageError("explicit prior-reference flag must be boolean")
+    if prior_reference is not None and not isinstance(
+        prior_reference,
+        FacetAssignmentLineageReference,
+    ):
+        raise FacetAssignmentLineageError("cardinality prior reference is invalid")
+    if event_sequence is not None and (
+        type(event_sequence) is not int or event_sequence < 1
+    ):
+        raise FacetAssignmentLineageError("cardinality event sequence is invalid")
+
+    # A distinct EventRecord may repeat an earlier immutable assignment ID.
+    # Such a duplicate is not a transition from the group's current leaf. The
+    # sequence lets append and audit distinguish it from the original event
+    # being processed at its own position in the stream.
+    current_id = assignment.get("assignment_id")
+    if event_sequence is not None and isinstance(current_id, str):
+        existing_reference = index.get_assignment_reference(current_id)
+        if existing_reference is not None:
+            if existing_reference.sequence > event_sequence:
+                raise FacetAssignmentLineageError(
+                    "assignment ID lineage points to a future cardinality event"
+                )
+            if existing_reference.sequence < event_sequence:
+                existing = load_assignment(existing_reference.assignment_sha256)
+                if not isinstance(existing, Mapping):
+                    raise FacetAssignmentLineageError(
+                        "repeated assignment ID object is invalid"
+                    )
+                try:
+                    exact_duplicate = (
+                        canonical_json_bytes(existing)
+                        == canonical_json_bytes(assignment)
+                    )
+                except (TypeError, ValueError, RecursionError) as exc:
+                    raise FacetAssignmentLineageError(
+                        "repeated assignment ID payload cannot be compared"
+                    ) from exc
+                if not exact_duplicate:
+                    raise FacetAssignmentLineageConflict(
+                        "repeated assignment ID does not preserve its immutable cardinality payload"
+                    )
+                return
+
+    if use_prior_reference:
+        reference = prior_reference
+    else:
+        reference = index.get_cardinality_representative(group_key)
+        if reference is not None:
+            # A newly written root points at the current leaf. A v1-compatible
+            # legacy root may still point at the first event, so follow that
+            # chain once. A middle node (both predecessor and successor) is
+            # never a valid root anchor.
+            root_assignment = load_assignment(reference.assignment_sha256)
+            if not isinstance(root_assignment, Mapping):
+                raise FacetAssignmentLineageError("cardinality root assignment is invalid")
+            root_id = root_assignment.get("assignment_id")
+            if not isinstance(root_id, str):
+                raise FacetAssignmentLineageError("cardinality root assignment ID is invalid")
+            root_predecessor = root_assignment.get("supersedes")
+            root_successor = index.get_reviewed_successor_reference(root_id)
+            if root_predecessor is not None and root_successor is not None:
+                raise FacetAssignmentLineageError(
+                    "cardinality root points to a middle assignment transition"
+                )
+            steps = 0
+            while root_successor is not None:
+                steps += 1
+                if steps > 300_000:
+                    raise FacetAssignmentLineageError(
+                        "legacy cardinality root successor chain exceeds the bounded transition limit"
+                    )
+                if root_successor.sequence <= reference.sequence:
+                    raise FacetAssignmentLineageError(
+                        "cardinality successor sequence is not strictly increasing"
+                    )
+                reference = root_successor
+                prior = load_assignment(reference.assignment_sha256)
+                if not isinstance(prior, Mapping):
+                    raise FacetAssignmentLineageError(
+                        "cardinality successor assignment is invalid"
+                    )
+                prior_id = prior.get("assignment_id")
+                if not isinstance(prior_id, str):
+                    raise FacetAssignmentLineageError(
+                        "cardinality successor assignment ID is invalid"
+                    )
+                root_successor = index.get_reviewed_successor_reference(prior_id)
+
+    if reference is None:
+        # The first member of a cardinality-one group must be a standalone
+        # proposal. Reviewed/terminal records always require a predecessor.
+        if assignment.get("state") != "proposed" or assignment.get("supersedes") is not None:
+            raise FacetAssignmentLineageConflict(
+                "first single-cardinality assignment must be an unlinked proposal"
+            )
         return
-    prior = load_assignment(representative.assignment_sha256)
+
+    prior = load_assignment(reference.assignment_sha256)
     if not isinstance(prior, Mapping):
         raise FacetAssignmentLineageError("cardinality representative object is invalid")
     prior_id = prior.get("assignment_id")
+    prior_state = prior.get("state")
     current_id = assignment.get("assignment_id")
-    if prior_id != current_id and prior.get("value") != assignment.get("value"):
+    current_state = assignment.get("state")
+    predecessor_id = assignment.get("supersedes")
+
+    # The sidecar permits the same immutable assignment object to be referenced
+    # by more than one distinct EventRecord. Such an exact duplicate is not a
+    # successor transition and must not invent a self-predecessor edge.
+    if isinstance(current_id, str) and prior_id == current_id:
+        if prior.get("value") != assignment.get("value") or prior_state != current_state:
+            raise FacetAssignmentLineageConflict(
+                "repeated assignment ID does not preserve its immutable cardinality payload"
+            )
+        return
+
+    if prior_state in {"rejected", "superseded"}:
+        if current_state != "proposed" or predecessor_id != prior_id:
+            raise FacetAssignmentLineageConflict(
+                "single-cardinality facet requires a new proposal linked to its terminal predecessor"
+            )
+        return
+
+    if prior_state not in _ACTIVE_CARDINALITY_STATES:
+        raise FacetAssignmentLineageError(
+            "cardinality representative has an unsupported assignment state"
+        )
+
+    if current_state not in {
+        "proposed", "confirmed", "rejected", "disputed", "superseded",
+    }:
+        raise FacetAssignmentLineageError(
+            "cardinality assignment state is unsupported"
+        )
+    if predecessor_id != prior_id:
+        raise FacetAssignmentLineageConflict(
+            "single-cardinality assignment must link to the current group predecessor"
+        )
+    if prior.get("value") != assignment.get("value"):
         raise FacetAssignmentLineageConflict(
             "single-cardinality facet already has a different active value"
         )

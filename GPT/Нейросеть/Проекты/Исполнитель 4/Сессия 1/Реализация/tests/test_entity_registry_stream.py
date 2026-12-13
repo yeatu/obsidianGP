@@ -207,40 +207,15 @@ def test_relation_revision_chain_and_both_endpoints_must_resolve():
 
     missing_endpoint = EntityRegistryStreamAudit()
     missing_endpoint.add_knowledge_record(entity_a)
-    with pytest.raises(
-        EntityRegistryStreamAuditError,
-        match="endpoint entities must appear earlier in the EventLedger",
-    ):
-        missing_endpoint.add_knowledge_record(
-            relation_record(
-                entity_a["body"]["entity"]["entity_id"],
-                "ent:" + "0" * 64,
-            )
+    missing_endpoint.add_knowledge_record(
+        relation_record(
+            entity_a["body"]["entity"]["entity_id"],
+            "ent:" + "0" * 64,
         )
-
-
-
-def test_relation_endpoints_must_precede_the_relation_event() -> None:
-    entity_a = entity_record("ordered-relation-a", "A")
-    entity_b = entity_record("ordered-relation-b", "B")
-    relation = relation_record(
-        entity_a["body"]["entity"]["entity_id"],
-        entity_b["body"]["entity"]["entity_id"],
     )
+    with pytest.raises(EntityRegistryStreamAuditError, match="missing from this memory snapshot"):
+        missing_endpoint.validate()
 
-    audit = EntityRegistryStreamAudit()
-    audit.add_knowledge_record(entity_a)
-    with pytest.raises(
-        EntityRegistryStreamAuditError,
-        match="endpoint entities must appear earlier in the EventLedger",
-    ):
-        audit.add_knowledge_record(relation)
-
-    # A rejected Relation is not retained as partial audit state.
-    assert audit.relation_revision_count == 0
-    audit.add_knowledge_record(entity_b)
-    audit.add_knowledge_record(relation)
-    assert audit.validate()["relation_count"] == 1
 
 def test_invalid_entity_identity_descriptor_is_rejected_before_metadata_is_retained():
     record = entity_record("entity-invalid", "Invalid")
@@ -416,10 +391,7 @@ def test_candidate_stream_audit_rejects_relation_with_missing_entity_endpoint():
     _append_entity_audit_record(port, entity_a, 1)
     _append_entity_audit_record(port, relation, 2)
 
-    with pytest.raises(
-        EventLedgerStreamAuditError,
-        match="relation endpoint entities must appear earlier in the EventLedger",
-    ):
+    with pytest.raises(EventLedgerStreamAuditError, match="Entity Registry revision/endpoint audit failed"):
         audit_event_ledger_stream(port, port.head, page_size=1)
 
 

@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 from collections.abc import Iterable, Mapping, Sequence
+from datetime import datetime
 from typing import Any
+
+from .canonical import canonical_json_bytes
 
 
 class FacetValidationError(ValueError):
@@ -83,6 +86,86 @@ def validate_taxonomy(taxonomy: Mapping[str, Any]) -> None:
         {facet_id: facet.get("parent_id") for facet_id, facet in facets.items()},
         "facet hierarchy",
     )
+
+
+def validate_taxonomy_activation_preserves_review_snapshot(
+    review_snapshot: Mapping[str, Any],
+    active_snapshot: Mapping[str, Any],
+) -> None:
+    """Require activation to preserve every field of the exact reviewed snapshot.
+
+    Activation is a review decision, not a taxonomy edit. The active snapshot
+    must therefore be byte-semantically identical to the preceding review
+    snapshot after normalizing only the status and review-decision fields.
+    """
+    reviewed = _mapping(review_snapshot, "review taxonomy snapshot")
+    active = _mapping(active_snapshot, "active taxonomy snapshot")
+    if reviewed.get("status") != "review" or reviewed.get("review") is not None:
+        raise FacetValidationError(
+            "taxonomy activation predecessor is not an undecided review snapshot"
+        )
+    decision = _mapping(active.get("review"), "active taxonomy review decision")
+    if (
+        active.get("status") != "active"
+        or decision.get("outcome") != "approved"
+    ):
+        raise FacetValidationError(
+            "taxonomy activation does not contain an approved active review"
+        )
+
+    proposal_created_at = reviewed.get("created_at")
+    decision_reviewed_at = decision.get("reviewed_at")
+    try:
+        if not isinstance(proposal_created_at, str) or not isinstance(
+            decision_reviewed_at, str
+        ):
+            raise ValueError
+        proposal_time = datetime.fromisoformat(
+            proposal_created_at.replace("Z", "+00:00")
+        )
+        decision_time = datetime.fromisoformat(
+            decision_reviewed_at.replace("Z", "+00:00")
+        )
+        if (
+            proposal_time.tzinfo is None
+            or proposal_time.utcoffset() is None
+            or decision_time.tzinfo is None
+            or decision_time.utcoffset() is None
+        ):
+            raise ValueError
+    except (TypeError, ValueError, OverflowError):
+        raise FacetValidationError(
+            "taxonomy activation timestamps must be valid timezone-aware ISO-8601 values"
+        ) from None
+    if decision_time < proposal_time:
+        raise FacetValidationError(
+            "review decision predates the exact reviewed snapshot"
+        )
+
+    normalized_active = dict(active)
+    normalized_active["status"] = "review"
+    if "review" in reviewed:
+        normalized_active["review"] = reviewed["review"]
+    else:
+        # Preserve the reviewed snapshot's exact optional-field shape. A
+        # legacy-valid review snapshot may omit `review` entirely; adding
+        # an explicit null during normalization would be a false mutation.
+        normalized_active.pop("review", None)
+    try:
+        # Python equality collapses distinct JSON scalar types (True == 1 and
+        # 1 == 1.0). Compare canonical JSON bytes so activation cannot mutate
+        # the reviewed definition while passing a type-insensitive dict check.
+        unchanged = canonical_json_bytes(normalized_active) == canonical_json_bytes(
+            dict(reviewed)
+        )
+    except (TypeError, ValueError, RecursionError):
+        raise FacetValidationError(
+            "taxonomy activation snapshot cannot be compared as canonical JSON"
+        ) from None
+    if not unchanged:
+        raise FacetValidationError(
+            "taxonomy activation changed the exact reviewed snapshot"
+        )
 
 
 def _assert_acyclic(parents: Mapping[str, Any], label: str) -> None:
@@ -256,6 +339,154 @@ def validate_assignment_review_transition(
         raise FacetValidationError("a proposed assignment can have only one reviewed successor")
 
 
+
+def validate_assignment_supersession_transition(
+    assignment: Mapping[str, Any],
+    existing_assignments: Iterable[Mapping[str, Any]],
+    *,
+    actor_type: str,
+    actor_id: str,
+    event_created_at: str,
+) -> None:
+    """Require an authenticated owner marker that retires one exact assignment.
+
+    A superseded record is an immutable successor marker, not a mutable update
+    to its predecessor. It preserves the exact target, taxonomy, facet and
+    value; a later independent proposal may then occupy the released facet
+    slot. Only proposed, confirmed or disputed assignments can be retired.
+    """
+    assignment = _mapping(assignment, "superseded assignment")
+    if assignment.get("state") != "superseded":
+        return
+
+    review = _mapping(assignment.get("review"), "assignment supersession review")
+    predecessor_id = assignment.get("supersedes")
+    reviewer = review.get("reviewer")
+    reviewed_at = review.get("reviewed_at")
+    if (
+        not isinstance(predecessor_id, str)
+        or not predecessor_id.startswith("sha256:")
+        or len(predecessor_id) != 71
+        or any(ch not in "0123456789abcdef" for ch in predecessor_id[7:])
+        or actor_type != "user"
+        or not isinstance(actor_id, str)
+        or not actor_id
+        or reviewer != actor_id
+        or reviewed_at != event_created_at
+        or assignment.get("created_at") != event_created_at
+        or assignment.get("origin") != "reviewer"
+        # The authoritative v1 schema has no "superseded" review outcome.
+        # The assignment lifecycle state carries retirement semantics; the
+        # review outcome records the owner's rejection of the prior assertion.
+        or review.get("outcome") != "rejected"
+    ):
+        raise FacetValidationError(
+            "facet supersession must be an authenticated owner decision with matching provenance"
+        )
+
+    prior = [
+        item for item in existing_assignments
+        if isinstance(item, Mapping)
+    ]
+    parent = next(
+        (item for item in prior if item.get("assignment_id") == predecessor_id),
+        None,
+    )
+    if parent is None:
+        raise FacetValidationError(
+            "facet supersession must reference an existing earlier assignment"
+        )
+    parent_target = parent.get("target")
+    current_target = assignment.get("target")
+    if (
+        parent.get("state") not in {"proposed", "confirmed", "disputed"}
+        or not isinstance(parent_target, Mapping)
+        or not isinstance(current_target, Mapping)
+        or dict(parent_target) != dict(current_target)
+        or parent.get("taxonomy") != assignment.get("taxonomy")
+        or parent.get("facet_id") != assignment.get("facet_id")
+        or parent.get("value") != assignment.get("value")
+    ):
+        raise FacetValidationError(
+            "facet supersession must preserve the exact active target, taxonomy, facet and value"
+        )
+
+    if any(item.get("supersedes") == predecessor_id for item in prior):
+        raise FacetValidationError(
+            "an assignment can have only one reviewed successor"
+        )
+
+
+def validate_assignment_reopen_transition(
+    assignment: Mapping[str, Any],
+    existing_assignments: Iterable[Mapping[str, Any]],
+    *,
+    actor_type: str,
+    actor_id: str,
+    event_created_at: str,
+) -> None:
+    """Require a proposal successor to continue one exact assignment lineage.
+
+    A repeated same-value proposal links to the current active assignment so
+    cardinality-one history remains a single bounded chain. After a rejected
+    or superseded terminal record, a new proposal may reopen the same slot with
+    a different value. In both cases the append-only predecessor edge is exact.
+    """
+    assignment = _mapping(assignment, "successor proposal")
+    if assignment.get("state") != "proposed" or assignment.get("supersedes") is None:
+        return
+
+    predecessor_id = assignment.get("supersedes")
+    if (
+        not isinstance(predecessor_id, str)
+        or not predecessor_id.startswith("sha256:")
+        or len(predecessor_id) != 71
+        or any(ch not in "0123456789abcdef" for ch in predecessor_id[7:])
+        or actor_type not in {"user", "assistant", "system", "tool"}
+        or not isinstance(actor_id, str)
+        or not actor_id
+        or assignment.get("created_at") != event_created_at
+        or assignment.get("origin") not in {"user", "model", "rule", "importer"}
+        or assignment.get("review") is not None
+    ):
+        raise FacetValidationError(
+            "successor facet proposal has invalid predecessor or proposal provenance"
+        )
+
+    prior = [
+        item for item in existing_assignments
+        if isinstance(item, Mapping)
+    ]
+    parent = next(
+        (item for item in prior if item.get("assignment_id") == predecessor_id),
+        None,
+    )
+    if parent is None or parent.get("state") not in {
+        "proposed", "confirmed", "disputed", "rejected", "superseded",
+    }:
+        raise FacetValidationError(
+            "successor proposal must reference an existing earlier assignment"
+        )
+    if (
+        parent.get("target") != assignment.get("target")
+        or parent.get("taxonomy") != assignment.get("taxonomy")
+        or parent.get("facet_id") != assignment.get("facet_id")
+    ):
+        raise FacetValidationError(
+            "successor proposal must preserve the predecessor target, taxonomy and facet"
+        )
+    if (
+        parent.get("state") in {"proposed", "confirmed", "disputed"}
+        and parent.get("value") != assignment.get("value")
+    ):
+        raise FacetValidationError(
+            "successor proposal cannot change an active cardinality-one value"
+        )
+    if any(item.get("supersedes") == predecessor_id for item in prior):
+        raise FacetValidationError(
+            "an assignment can have only one successor"
+        )
+
 def facet_descendants(
     taxonomy: Mapping[str, Any], facet_id: str, *, include_self: bool = True
 ) -> frozenset[str]:
@@ -284,6 +515,7 @@ def filter_candidates_by_facets(
     states: Sequence[str] = ("confirmed",),
     taxonomy: Mapping[str, Any] | None = None,
     include_descendants: bool = False,
+    validated_successor_assignment_ids: Iterable[str] = (),
 ) -> list[Mapping[str, Any]]:
     """Filter candidates carrying materialized facet_assignments.
 
@@ -296,6 +528,14 @@ def filter_candidates_by_facets(
     allowed_states = set(states)
     if not allowed_states.issubset({"proposed", "confirmed", "rejected", "disputed", "superseded"}):
         raise ValueError("states contains an unsupported assignment status")
+    if (
+        isinstance(validated_successor_assignment_ids, (str, bytes))
+        or not isinstance(validated_successor_assignment_ids, Iterable)
+    ):
+        raise ValueError("validated successor assignment IDs must be an iterable")
+    validated_successors = frozenset(validated_successor_assignment_ids)
+    if any(not isinstance(item, str) or not item for item in validated_successors):
+        raise ValueError("validated successor assignment IDs contain an invalid value")
 
     def matches(assignments: list[Mapping[str, Any]], query: Mapping[str, Any]) -> bool:
         query_facet = query.get("facet_id")
@@ -309,8 +549,75 @@ def filter_candidates_by_facets(
             else frozenset({query_facet})
         )
         wanted_value = query.get("value")
+        assignment_by_id = {
+            item.get("assignment_id"): item
+            for item in assignments
+            if isinstance(item.get("assignment_id"), str)
+        }
+        consumed_assignment_ids: set[str] = set()
+        for successor in assignments:
+            successor_id = successor.get("assignment_id")
+            predecessor_id = successor.get("supersedes")
+            if (
+                successor_id not in validated_successors
+                or not isinstance(predecessor_id, str)
+            ):
+                continue
+            predecessor = assignment_by_id.get(predecessor_id)
+            predecessor_state = (
+                predecessor.get("state")
+                if isinstance(predecessor, Mapping)
+                else None
+            )
+            if (
+                successor.get("state") == "proposed"
+                and predecessor_state in {"confirmed", "disputed"}
+            ):
+                # A proposal is not an owner review decision. Keep an
+                # existing confirmed/disputed assertion effective until
+                # its proposed successor is actually reviewed; otherwise
+                # pending model output could silently remove a search hit.
+                continue
+
+            consumed_assignment_ids.add(predecessor_id)
+
+            if successor.get("state") != "confirmed":
+                continue
+
+            # Approval may follow a chain that included rejected/superseded
+            # proposals. Once the new value is confirmed, retire the nearest
+            # earlier confirmed/disputed ancestor as well. A rejected proposal
+            # by itself never consumes that earlier reviewed assertion.
+            ancestor = predecessor
+            visited_ancestors: set[str] = set()
+            while isinstance(ancestor, Mapping):
+                ancestor_id = ancestor.get("assignment_id")
+                if (
+                    not isinstance(ancestor_id, str)
+                    or ancestor_id in visited_ancestors
+                ):
+                    break
+                visited_ancestors.add(ancestor_id)
+                ancestor_state = ancestor.get("state")
+                if ancestor_state in {"confirmed", "disputed"}:
+                    consumed_assignment_ids.add(ancestor_id)
+                    break
+                if (
+                    ancestor_id not in validated_successors
+                    or ancestor_state not in {"proposed", "rejected", "superseded"}
+                ):
+                    break
+                next_predecessor_id = ancestor.get("supersedes")
+                if not isinstance(next_predecessor_id, str):
+                    break
+                ancestor = assignment_by_id.get(next_predecessor_id)
         return any(
-            item.get("facet_id") in accepted_facets
+            (
+                item.get("supersedes") is None
+                or item.get("assignment_id") in validated_successors
+            )
+            and item.get("assignment_id") not in consumed_assignment_ids
+            and item.get("facet_id") in accepted_facets
             and item.get("state") in allowed_states
             and (
                 taxonomy is None

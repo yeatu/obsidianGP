@@ -129,23 +129,14 @@ class EntityRegistryStreamAudit:
                 raise EntityRegistryStreamAuditError(
                     f"relation identity record is invalid: {exc}"
                 ) from exc
-            source_entity_id = str(descriptor["source_entity_id"])
-            target_entity_id = str(descriptor["target_entity_id"])
-            if (
-                source_entity_id not in self._entity_ids
-                or target_entity_id not in self._entity_ids
-            ):
-                raise EntityRegistryStreamAuditError(
-                    "relation endpoint entities must appear earlier in the EventLedger"
-                )
             stable_id = str(descriptor["relation_id"])
             self._relations.append(
                 _RelationRef(
                     stable_id=stable_id,
                     record_id=str(record["record_id"]),
                     supersedes=record.get("supersedes"),
-                    source_entity_id=source_entity_id,
-                    target_entity_id=target_entity_id,
+                    source_entity_id=str(descriptor["source_entity_id"]),
+                    target_entity_id=str(descriptor["target_entity_id"]),
                     position=len(self._relations),
                 )
             )

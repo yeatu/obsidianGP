@@ -48,10 +48,13 @@ from .facet_assignment_lineage import (
     FacetAssignmentLineageIndex,
     validate_cardinality_one_assignment,
     validate_facet_assignment_lineage_head,
+    validate_facet_assignment_lineage_version_pair,
 )
 from .facet_engine import (
     FacetValidationError,
     validate_assignment_review_transition,
+    validate_assignment_reopen_transition,
+    validate_assignment_supersession_transition,
     validate_facet_assignment,
     validate_taxonomy,
 )
@@ -417,9 +420,6 @@ def _iter_canonical_json_bytes(
         else:
             raise CanonicalizationError("value cannot be encoded as canonical JSON")
 
-
-
-
 def _candidate_v3_interaction_entries_identity(
     entries: list[dict[str, Any]],
 ) -> tuple[int, str]:
@@ -453,7 +453,6 @@ def _candidate_v3_interaction_entries_identity(
             "interaction transcript cannot be canonically serialized within the configured bounds"
         ) from None
     return total_bytes, "sha256:" + digest.hexdigest()
-
 
 def _build_candidate_v3_interaction_manifest(
     entries: list[dict[str, Any]],
@@ -559,7 +558,6 @@ def _build_candidate_v3_interaction_manifest(
             f"candidate v3 interaction manifest construction failed: {exc}"
         ) from None
     return manifest, additional_objects
-
 
 def _candidate_v3_chunk_lengths(total_bytes: int) -> tuple[int, ...]:
     """Partition a bounded V3 payload into distinct-size, blob-safe chunks.
@@ -859,6 +857,10 @@ class MemoryStore:
                 raise FacetAssignmentLineageError(
                     "facet-assignment lineage root is missing or corrupt"
                 )
+            validate_facet_assignment_lineage_version_pair(
+                sidecar_head,
+                root_bytes,
+            )
             index = FacetAssignmentLineageIndex.from_root_descriptor(
                 self.port,
                 head,
@@ -922,14 +924,6 @@ class MemoryStore:
         """Validate one candidate assignment through bounded sidecar point reads, never a v1 list scan."""
         try:
             state = assignment.get("state")
-            if state == "superseded":
-                raise FacetValidationError(
-                    "candidate lineage does not yet support superseded assignment transitions"
-                )
-            if state == "proposed" and assignment.get("supersedes") is not None:
-                raise FacetValidationError(
-                    "proposed assignments cannot carry a predecessor edge"
-                )
             taxonomy = self._read_current_taxonomy(
                 head,
                 self._taxonomy_ref(catalogue),
@@ -975,14 +969,29 @@ class MemoryStore:
                         head,
                         digest,
                     ),
+                    prior_reference=(
+                        lineage.get_assignment_reference(assignment["assignment_id"])
+                        if replay_reference is not None
+                        else None
+                    ),
+                    use_prior_reference=replay_reference is not None,
+                    event_sequence=(
+                        replay_reference[0]
+                        if replay_reference is not None
+                        else next_sequence
+                    ),
                 )
 
-            if assignment.get("state") in {"confirmed", "rejected", "disputed"}:
+            has_predecessor = assignment.get("supersedes") is not None
+            if (
+                assignment.get("state") in {"confirmed", "rejected", "disputed", "superseded"}
+                or (assignment.get("state") == "proposed" and has_predecessor)
+            ):
                 predecessor_id = assignment.get("supersedes")
                 predecessor_ref = lineage.get_assignment_reference(predecessor_id)
                 if predecessor_ref is None or predecessor_ref.sequence >= next_sequence:
                     raise FacetValidationError(
-                        "facet review must supersede an existing earlier proposed assignment"
+                        "facet assignment transition must reference an existing earlier assignment"
                     )
                 predecessor = self._read_candidate_assignment_object(
                     head,
@@ -999,9 +1008,15 @@ class MemoryStore:
                     ) != replay_reference
                 ):
                     raise FacetValidationError(
-                        "a proposed assignment can have only one reviewed successor"
+                        "an assignment can have only one successor"
                     )
-                validate_assignment_review_transition(
+                if assignment.get("state") == "superseded":
+                    transition_validator = validate_assignment_supersession_transition
+                elif assignment.get("state") == "proposed":
+                    transition_validator = validate_assignment_reopen_transition
+                else:
+                    transition_validator = validate_assignment_review_transition
+                transition_validator(
                     assignment,
                     [predecessor],
                     actor_type=actor_type,
@@ -3085,25 +3100,16 @@ class MemoryStore:
             interaction["entries"] = []
             interaction["transcript_payload"] = manifest
 
-        try:
-            return self.append_record_v3(
-                interaction,
-                record_kind="interaction_record",
-                event_id=event_id,
-                actor_type=actor_type,
-                actor_id=actor_id,
-                created_at=created_at,
-                target_type="interaction",
-                additional_objects=additional_objects,
-            )
-        except CanonicalizationError:
-            # The streaming preflight is iterative, but the complete record
-            # identity/schema boundary still has a bounded canonical encoder.
-            # Normalize deep or otherwise unrepresentable interaction records
-            # at the public Store API before any commit can be planned.
-            raise MemoryStoreError(
-                "interaction transcript cannot be canonically serialized within the configured bounds"
-            ) from None
+        return self.append_record_v3(
+            interaction,
+            record_kind="interaction_record",
+            event_id=event_id,
+            actor_type=actor_type,
+            actor_id=actor_id,
+            created_at=created_at,
+            target_type="interaction",
+            additional_objects=additional_objects,
+        )
 
     def append_artifact_payload_v3(
         self,
@@ -3145,4 +3151,55 @@ class MemoryStore:
             target_type="artifact",
             additional_objects=additional_objects,
         )
+    def propose_taxonomy_v3(
+        self,
+        taxonomy: Mapping[str, Any],
+        *,
+        event_id: str,
+        actor_type: str,
+        actor_id: str,
+        created_at: str,
+    ) -> AppendResult:
+        """Propose a review-state taxonomy version on an opt-in synthetic V3 store.
 
+        This operation cannot activate a taxonomy and is separate from the
+        authoritative V1 proposal/activation workflow.
+        """
+        from .event_ledger_v3_store import propose_taxonomy_v3
+
+        return propose_taxonomy_v3(
+            self,
+            taxonomy,
+            event_id=event_id,
+            actor_type=actor_type,
+            actor_id=actor_id,
+            created_at=created_at,
+        )
+
+
+    def activate_taxonomy_v3(
+        self,
+        *,
+        taxonomy_id: str,
+        version: int,
+        reviewer: str,
+        reviewed_at: str,
+        event_id: str,
+        actor_type: str = "user",
+        actor_id: str | None = None,
+        created_at: str,
+    ) -> AppendResult:
+        """Activate the exact current V3 review snapshot on a synthetic candidate store."""
+        from .event_ledger_v3_store import activate_taxonomy_v3
+
+        return activate_taxonomy_v3(
+            self,
+            taxonomy_id=taxonomy_id,
+            version=version,
+            reviewer=reviewer,
+            reviewed_at=reviewed_at,
+            event_id=event_id,
+            actor_type=actor_type,
+            actor_id=actor_id,
+            created_at=created_at,
+        )

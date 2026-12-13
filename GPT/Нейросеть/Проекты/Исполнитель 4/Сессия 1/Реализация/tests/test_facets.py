@@ -205,3 +205,286 @@ def test_single_cardinality_allows_repeated_same_value_from_distinct_origins():
             value,
             existing_assignments=[rule_proposal],
         )
+
+
+def test_facet_filter_returns_only_the_current_leaf_after_successor_transitions() -> None:
+    confirmed_parent = assignment(state="confirmed")
+    confirmed_parent["assignment_id"] = "sha256:" + "a" * 64
+
+    superseded_marker = assignment(state="superseded")
+    superseded_marker["assignment_id"] = "sha256:" + "b" * 64
+    superseded_marker["supersedes"] = confirmed_parent["assignment_id"]
+
+    reopened_proposal = assignment(state="proposed")
+    reopened_proposal["assignment_id"] = "sha256:" + "c" * 64
+    reopened_proposal["supersedes"] = superseded_marker["assignment_id"]
+
+    terminal_parent = assignment(state="confirmed")
+    terminal_parent["assignment_id"] = "sha256:" + "d" * 64
+    terminal_marker = assignment(state="superseded")
+    terminal_marker["assignment_id"] = "sha256:" + "e" * 64
+    terminal_marker["supersedes"] = terminal_parent["assignment_id"]
+
+    candidates = [
+        {
+            "id": "reopened",
+            "facet_assignments": [
+                confirmed_parent,
+                superseded_marker,
+                reopened_proposal,
+            ],
+        },
+        {
+            "id": "terminal",
+            "facet_assignments": [terminal_parent, terminal_marker],
+        },
+    ]
+    query = [{"facet_id": "subject", "value": "person"}]
+
+    assert filter_candidates_by_facets(
+        candidates,
+        query,
+        states=("confirmed",),
+        validated_successor_assignment_ids={
+            superseded_marker["assignment_id"],
+            reopened_proposal["assignment_id"],
+            terminal_marker["assignment_id"],
+        },
+    ) == []
+    assert [
+        item["id"]
+        for item in filter_candidates_by_facets(
+            candidates,
+            query,
+            states=("superseded",),
+            validated_successor_assignment_ids={
+                superseded_marker["assignment_id"],
+                reopened_proposal["assignment_id"],
+                terminal_marker["assignment_id"],
+            },
+        )
+    ] == ["terminal"]
+    assert [
+        item["id"]
+        for item in filter_candidates_by_facets(
+            candidates,
+            query,
+            states=("proposed",),
+            validated_successor_assignment_ids={
+                superseded_marker["assignment_id"],
+                reopened_proposal["assignment_id"],
+                terminal_marker["assignment_id"],
+            },
+        )
+    ] == ["reopened"]
+
+def test_unverified_successor_cannot_consume_a_confirmed_predecessor():
+    predecessor_id = "sha256:" + "a" * 64
+    successor_id = "sha256:" + "b" * 64
+    candidate = {
+        "id": "knowledge-record",
+        "facet_assignments": [
+            {
+                "assignment_id": predecessor_id,
+                "facet_id": "subject",
+                "value": "person",
+                "state": "confirmed",
+                "taxonomy": {"taxonomy_id": "demo", "version": 1},
+            },
+            {
+                "assignment_id": successor_id,
+                "facet_id": "subject",
+                "value": "person",
+                "state": "superseded",
+                "supersedes": predecessor_id,
+                "taxonomy": {"taxonomy_id": "demo", "version": 1},
+            },
+        ],
+    }
+
+    # An untrusted successor object must not hide an otherwise valid confirmed
+    # assignment. Suppression is enabled only by Reader-verified EventRecord and
+    # lineage provenance, not by a bare supersedes identifier.
+    unverified = filter_candidates_by_facets(
+        [candidate],
+        [{"facet_id": "subject"}],
+        taxonomy=taxonomy(),
+        states=("confirmed",),
+    )
+    assert [item["id"] for item in unverified] == ["knowledge-record"]
+
+    verified = filter_candidates_by_facets(
+        [candidate],
+        [{"facet_id": "subject"}],
+        taxonomy=taxonomy(),
+        states=("confirmed",),
+        validated_successor_assignment_ids={successor_id},
+    )
+    assert verified == []
+
+    # The unverified superseded record itself cannot become a query hit either.
+    unverified_terminal = filter_candidates_by_facets(
+        [candidate],
+        [{"facet_id": "subject"}],
+        taxonomy=taxonomy(),
+        states=("superseded",),
+    )
+    assert unverified_terminal == []
+
+
+
+
+def test_facet_filter_does_not_trust_unverified_supersedes_edges() -> None:
+    confirmed = assignment(state="confirmed")
+    confirmed["assignment_id"] = "sha256:" + "a" * 64
+    forged_successor = assignment(state="superseded")
+    forged_successor["assignment_id"] = "sha256:" + "b" * 64
+    forged_successor["supersedes"] = confirmed["assignment_id"]
+
+    candidates = [{
+        "id": "candidate",
+        "facet_assignments": [confirmed, forged_successor],
+    }]
+    selected = filter_candidates_by_facets(
+        candidates,
+        [{"facet_id": "subject", "value": "person"}],
+        states=("confirmed",),
+    )
+    # Raw successor-shaped input is not proof of an owner-reviewed transition.
+    assert [item["id"] for item in selected] == ["candidate"]
+
+
+def test_pending_proposal_does_not_hide_existing_confirmed_assignment() -> None:
+    confirmed = assignment(state="confirmed")
+    confirmed_id = "sha256:" + "a" * 64
+    confirmed["assignment_id"] = confirmed_id
+
+    pending = assignment(state="proposed")
+    pending_id = "sha256:" + "b" * 64
+    pending["assignment_id"] = pending_id
+    pending["supersedes"] = confirmed_id
+
+    candidate = {
+        "id": "knowledge-record",
+        "facet_assignments": [confirmed, pending],
+    }
+    validated_successors = {pending_id}
+    query = [{"facet_id": "subject", "value": "person"}]
+
+    # A validated lineage edge proves that the proposal follows the confirmed
+    # record, but it does not turn the proposal into an owner review decision.
+    # Default confirmed retrieval must keep the previous reviewed assertion.
+    assert filter_candidates_by_facets(
+        [candidate],
+        query,
+        states=("confirmed",),
+        validated_successor_assignment_ids=validated_successors,
+    ) == [candidate]
+    assert filter_candidates_by_facets(
+        [candidate],
+        query,
+        states=("proposed",),
+        validated_successor_assignment_ids=validated_successors,
+    ) == [candidate]
+
+
+def test_rejected_successor_proposal_keeps_earlier_confirmed_assignment_effective() -> None:
+    confirmed = assignment(state="confirmed")
+    confirmed_id = "sha256:" + "a" * 64
+    confirmed["assignment_id"] = confirmed_id
+
+    pending = assignment(state="proposed")
+    pending_id = "sha256:" + "b" * 64
+    pending["assignment_id"] = pending_id
+    pending["supersedes"] = confirmed_id
+
+    rejected = assignment(state="rejected")
+    rejected_id = "sha256:" + "c" * 64
+    rejected["assignment_id"] = rejected_id
+    rejected["supersedes"] = pending_id
+
+    candidate = {
+        "id": "knowledge-record",
+        "facet_assignments": [confirmed, pending, rejected],
+    }
+    validated_successors = {pending_id, rejected_id}
+    query = [{"facet_id": "subject", "value": "person"}]
+
+    # Rejecting an update proposal retires that proposal, not the previously
+    # confirmed assertion which the proposal never replaced.
+    assert filter_candidates_by_facets(
+        [candidate],
+        query,
+        states=("confirmed",),
+        validated_successor_assignment_ids=validated_successors,
+    ) == [candidate]
+    assert filter_candidates_by_facets(
+        [candidate],
+        query,
+        states=("proposed",),
+        validated_successor_assignment_ids=validated_successors,
+    ) == []
+    assert filter_candidates_by_facets(
+        [candidate],
+        query,
+        states=("rejected",),
+        validated_successor_assignment_ids=validated_successors,
+    ) == [candidate]
+
+def test_confirmed_reopened_proposal_consumes_prior_confirmed_value() -> None:
+    confirmed_old = assignment(state="confirmed", value="old")
+    confirmed_old_id = "sha256:" + "a" * 64
+    confirmed_old["assignment_id"] = confirmed_old_id
+
+    pending_same_value = assignment(state="proposed", value="old")
+    pending_same_value_id = "sha256:" + "b" * 64
+    pending_same_value["assignment_id"] = pending_same_value_id
+    pending_same_value["supersedes"] = confirmed_old_id
+
+    rejected_proposal = assignment(state="rejected", value="old")
+    rejected_proposal_id = "sha256:" + "c" * 64
+    rejected_proposal["assignment_id"] = rejected_proposal_id
+    rejected_proposal["supersedes"] = pending_same_value_id
+
+    reopened_proposal = assignment(state="proposed", value="new")
+    reopened_proposal_id = "sha256:" + "d" * 64
+    reopened_proposal["assignment_id"] = reopened_proposal_id
+    reopened_proposal["supersedes"] = rejected_proposal_id
+
+    confirmed_new = assignment(state="confirmed", value="new")
+    confirmed_new_id = "sha256:" + "e" * 64
+    confirmed_new["assignment_id"] = confirmed_new_id
+    confirmed_new["supersedes"] = reopened_proposal_id
+
+    candidate = {
+        "id": "knowledge-record",
+        "facet_assignments": [
+            confirmed_old,
+            pending_same_value,
+            rejected_proposal,
+            reopened_proposal,
+            confirmed_new,
+        ],
+    }
+    validated_successors = {
+        pending_same_value_id,
+        rejected_proposal_id,
+        reopened_proposal_id,
+        confirmed_new_id,
+    }
+
+    # Rejecting an update proposal preserves the original confirmed value. A
+    # later reopened proposal can replace it only when the new value is
+    # explicitly confirmed, even when the lineage contains terminal nodes.
+    assert filter_candidates_by_facets(
+        [candidate],
+        [{"facet_id": "subject", "value": "old"}],
+        states=("confirmed",),
+        validated_successor_assignment_ids=validated_successors,
+    ) == []
+    assert filter_candidates_by_facets(
+        [candidate],
+        [{"facet_id": "subject", "value": "new"}],
+        states=("confirmed",),
+        validated_successor_assignment_ids=validated_successors,
+    ) == [candidate]
