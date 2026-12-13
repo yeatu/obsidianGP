@@ -1582,7 +1582,7 @@ class MemoryStore:
         created_at: str,
     ) -> AppendResult:
         """Persist an interaction, externalizing large full transcripts into immutable chunks."""
-        interaction = dict(record)
+        interaction = _copy_bounded_write_mapping(record, label="record")
         entries = interaction.get("entries")
         if not isinstance(entries, list):
             raise ValueError("interaction entries must be a list")
@@ -1640,12 +1640,13 @@ class MemoryStore:
         if len(payload) > _MAX_ARTIFACT_BYTES:
             raise MemoryStoreError("artifact payload exceeds the configured total size limit")
 
-        artifact = dict(record)
+        artifact = _copy_bounded_write_mapping(record, label="record")
         payload_meta = artifact.get("payload")
         if not isinstance(payload_meta, Mapping):
             raise ValueError("artifact payload metadata must be an object")
+        payload_meta = _copy_bounded_write_mapping(payload_meta, label="payload metadata")
         media_type = payload_meta.get("media_type")
-        if not isinstance(media_type, str) or not media_type:
+        if type(media_type) is not str or not media_type.strip():
             raise ValueError("artifact media_type is required")
 
         parts: list[dict[str, Any]] = []
@@ -2946,7 +2947,7 @@ class MemoryStore:
         created_at: str,
     ) -> AppendResult:
         """Persist an interaction and, when needed, its transcript chunks in v2."""
-        interaction = dict(record)
+        interaction = _copy_bounded_write_mapping(record, label="record")
         entries = interaction.get("entries")
         if not isinstance(entries, list):
             raise ValueError("interaction entries must be a list")
@@ -3008,12 +3009,13 @@ class MemoryStore:
             raise ValueError("artifact payload must be non-empty bytes")
         if len(payload) > _MAX_ARTIFACT_BYTES:
             raise MemoryStoreError("artifact payload exceeds the configured total size limit")
-        artifact = dict(record)
+        artifact = _copy_bounded_write_mapping(record, label="record")
         payload_meta = artifact.get("payload")
         if not isinstance(payload_meta, Mapping):
             raise ValueError("artifact payload metadata must be an object")
+        payload_meta = _copy_bounded_write_mapping(payload_meta, label="payload metadata")
         media_type = payload_meta.get("media_type")
-        if not isinstance(media_type, str) or not media_type:
+        if type(media_type) is not str or not media_type.strip():
             raise ValueError("artifact media_type is required")
 
         parts: list[dict[str, Any]] = []
