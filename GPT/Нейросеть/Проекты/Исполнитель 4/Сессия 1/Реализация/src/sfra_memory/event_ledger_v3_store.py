@@ -578,14 +578,42 @@ def _prepare_payload(
     namespace = _KIND_METADATA[record_kind][5]
     if additional_objects is not None and not isinstance(additional_objects, Mapping):
         raise MemoryStoreError("additional_objects must be a path-to-bytes mapping")
-    extras = dict(additional_objects or {})
-    if len(extras) > 50_000:
-        raise MemoryStoreError("additional payload object set exceeds its hard item limit")
-    for path, chunk in extras.items():
-        if not isinstance(path, str) or not isinstance(chunk, bytes) or not chunk:
-            raise MemoryStoreError("additional payload chunks must map canonical paths to non-empty bytes")
-        if len(chunk) > MAX_BLOB_BYTES:
-            raise MemoryStoreError("additional payload chunk exceeds the single-blob size limit")
+    # Do not call dict(mapping) before enforcing the hard item ceiling. A
+    # caller-controlled Mapping may expose a very large or unbounded iterator;
+    # copy at most the permitted number of entries into the append plan.
+    extras: dict[str, bytes] = {}
+    if additional_objects is not None:
+        try:
+            iterator = iter(additional_objects)
+            for path in iterator:
+                if len(extras) >= 50_000:
+                    raise MemoryStoreError(
+                        "additional payload object set exceeds its hard item limit"
+                    )
+                if not isinstance(path, str):
+                    raise MemoryStoreError(
+                        "additional payload chunks must map canonical paths to non-empty bytes"
+                    )
+                chunk = additional_objects[path]
+                if not isinstance(chunk, bytes) or not chunk:
+                    raise MemoryStoreError(
+                        "additional payload chunks must map canonical paths to non-empty bytes"
+                    )
+                if len(chunk) > MAX_BLOB_BYTES:
+                    raise MemoryStoreError(
+                        "additional payload chunk exceeds the single-blob size limit"
+                    )
+                if path in extras:
+                    raise MemoryStoreError(
+                        "additional payload object mapping contains a duplicate path"
+                    )
+                extras[path] = chunk
+        except MemoryStoreError:
+            raise
+        except Exception:
+            raise MemoryStoreError(
+                "additional payload object mapping could not be enumerated safely"
+            ) from None
 
     manifest_key = "transcript_payload" if record_kind == "interaction_record" else "payload"
     manifest_value = supplied.get(manifest_key)
