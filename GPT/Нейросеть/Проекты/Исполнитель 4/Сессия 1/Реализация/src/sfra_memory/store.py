@@ -204,6 +204,10 @@ def _iter_canonical_json_bytes(
         if task_kind == "dict-next":
             _kind, mapping, keys, index, depth = task
             if index >= len(keys):
+                if dict.__len__(mapping) != len(keys):
+                    raise RuntimeError(
+                        "object changed size during canonical JSON serialization"
+                    )
                 active_containers.remove(id(mapping))
                 yield emit(b"}")
                 continue
@@ -219,6 +223,13 @@ def _iter_canonical_json_bytes(
         if task_kind == "sequence-next":
             _kind, sequence, index, sequence_kind, item_count, depth = task
             if index >= item_count:
+                if (
+                    sequence_kind == "list"
+                    and list.__len__(sequence) != item_count
+                ):
+                    raise RuntimeError(
+                        "array changed size during canonical JSON serialization"
+                    )
                 active_containers.remove(id(sequence))
                 yield emit(b"]")
                 continue
@@ -275,6 +286,10 @@ def _iter_canonical_json_bytes(
                 raise CanonicalizationError("non-finite or unsupported numeric value") from None
             yield emit(encoded.encode("ascii"))
         elif isinstance(item, dict):
+            if type(item) is not dict:
+                raise CanonicalizationError(
+                    "object must use a built-in JSON object"
+                )
             if depth >= _MAX_CANONICAL_JSON_NESTING_DEPTH:
                 raise CanonicalizationError(
                     "maximum JSON nesting depth "
@@ -308,6 +323,10 @@ def _iter_canonical_json_bytes(
             yield emit(b"{")
             pending.append(("dict-next", item, keys, 0, depth))
         elif isinstance(item, list):
+            if type(item) is not list:
+                raise CanonicalizationError(
+                    "array must use a built-in JSON array"
+                )
             if depth >= _MAX_CANONICAL_JSON_NESTING_DEPTH:
                 raise CanonicalizationError(
                     "maximum JSON nesting depth "
@@ -323,6 +342,10 @@ def _iter_canonical_json_bytes(
             yield emit(b"[")
             pending.append(("sequence-next", item, 0, "list", item_count, depth))
         elif isinstance(item, tuple):
+            if type(item) is not tuple:
+                raise CanonicalizationError(
+                    "sequence must use a built-in JSON tuple"
+                )
             if depth >= _MAX_CANONICAL_JSON_NESTING_DEPTH:
                 raise CanonicalizationError(
                     "maximum JSON nesting depth "
