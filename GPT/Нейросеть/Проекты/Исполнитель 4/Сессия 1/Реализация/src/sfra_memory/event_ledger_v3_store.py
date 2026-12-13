@@ -1240,6 +1240,7 @@ def append_record_v3(
                 knowledge_index_pair=knowledge_index_pair,
                 knowledge_record_count=knowledge_record_count,
                 require_target_content_hash=True,
+                allow_proposal_continuation=True,
             )
         try:
             previous_event_sha = writer.tail_event_sha256
