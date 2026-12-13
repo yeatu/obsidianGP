@@ -2154,17 +2154,19 @@ class MemoryStore:
         entries = raw_interaction.get("entries")
         if type(entries) is not list:
             raise ValueError("interaction entries must be a list")
+        # Exact built-in lists have a safe O(1) length. Cap the shape scan
+        # before normalization so subclasses cannot be silently converted into
+        # plain dictionaries and unbounded lists cannot force a full pre-scan.
+        if len(entries) > _MAX_WRITE_JSON_ITEMS:
+            raise ValueError("record exceeds the configured JSON item-count limit")
+        if any(type(entry) is not dict for entry in entries):
+            raise ValueError("interaction entries must contain objects")
         interaction = _copy_bounded_json_value(
                 raw_interaction,
                 label="record",
                 maximum_bytes=_MAX_ARTIFACT_BYTES + MAX_BLOB_BYTES,
             )
-        # Apply entry-shape checks only after the recursive copy has enforced
-        # its aggregate byte and item budgets. Scanning the caller's full list
-        # first can walk an oversized transcript without any preflight bound.
         entries = interaction["entries"]
-        if any(type(entry) is not dict for entry in entries):
-            raise ValueError("interaction entries must contain objects")
         # Serialize the normalized copy, not caller-owned nested values.
         # Nested Mapping inputs become ordinary JSON objects at this boundary.
         entries_bytes = _bounded_canonical_json_bytes(
@@ -3572,6 +3574,12 @@ class MemoryStore:
         entries = raw_interaction.get("entries")
         if type(entries) is not list:
             raise ValueError("interaction entries must be a list")
+        # Bound the exact-list shape scan before normalization can erase entry
+        # subclasses or walk a caller-controlled number of elements.
+        if len(entries) > _MAX_WRITE_JSON_ITEMS:
+            raise ValueError("record exceeds the configured JSON item-count limit")
+        if any(type(entry) is not dict for entry in entries):
+            raise ValueError("interaction entries must contain objects")
         try:
             interaction = _copy_bounded_json_value(
                 raw_interaction,
@@ -3582,12 +3590,7 @@ class MemoryStore:
             raise MemoryStoreError(
                 "interaction transcript cannot be canonically serialized within the configured bounds"
             ) from None
-
-        # Do not pre-scan the caller's list: the bounded recursive copy above
-        # must get first chance to stop on its aggregate byte/item ceiling.
         entries = interaction["entries"]
-        if any(type(entry) is not dict for entry in entries):
-            raise ValueError("interaction entries must contain objects")
         try:
             # Serialize the normalized copy, not caller-owned nested values.
             # Nested Mapping inputs become ordinary JSON objects at this boundary.
