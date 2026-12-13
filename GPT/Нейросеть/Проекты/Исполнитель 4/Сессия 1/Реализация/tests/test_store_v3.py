@@ -1415,6 +1415,49 @@ def test_v3_payload_preparation_bounds_aggregate_additional_object_bytes(
     ]
 
 
+
+def test_v3_payload_preparation_bypasses_dict_subclass_overrides() -> None:
+    from sfra_memory.canonical import content_digest
+    from sfra_memory.event_ledger_v3_store import _prepare_payload
+    from sfra_memory.payload_chunks import SHA256_PREFIX_2_V1, payload_chunk_path
+    from sfra_memory.store import MemoryStoreError
+
+    chunk = b"synthetic dict subclass chunk"
+    path = payload_chunk_path(
+        "interactions",
+        content_digest(chunk),
+        SHA256_PREFIX_2_V1,
+    )
+
+    class HostileDict(dict):
+        def items(self):
+            raise AssertionError("caller-controlled items() must not run")
+
+        def __iter__(self):
+            raise AssertionError("caller-controlled __iter__ must not run")
+
+        def __getitem__(self, key):
+            raise AssertionError("caller-controlled __getitem__ must not run")
+
+        def __len__(self):
+            raise AssertionError("caller-controlled __len__ must not run")
+
+    additional = HostileDict()
+    dict.__setitem__(additional, path, chunk)
+
+    with pytest.raises(
+        MemoryStoreError,
+        match="inline interaction cannot carry unreferenced payload chunks",
+    ):
+        _prepare_payload(
+            store=None,
+            head=HEAD_1,
+            writer=None,
+            record_kind="interaction_record",
+            supplied={},
+            additional_objects=additional,
+        )
+
 def test_v3_payload_preparation_normalizes_string_subclass_paths_before_duplicate_check() -> None:
     from collections.abc import Mapping
 
