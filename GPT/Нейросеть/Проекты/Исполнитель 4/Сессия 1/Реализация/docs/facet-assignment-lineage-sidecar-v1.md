@@ -36,7 +36,7 @@ All roots use the existing persisted `PersistentBPlusTree(kind="mapping")` forma
 1. **Assignment event sequence -> reference digest.** Key is a domain-separated SHA-256 of the one-based EventLedger sequence. Every `facet_assignment` event must resolve through this root.
 2. **Assignment ID -> first reference digest.** Key is a domain-separated assignment ID. Repeated events for the same immutable assignment object are allowed; a different object under the same logical ID is rejected.
 3. **Predecessor assignment ID -> successor reference digest.** A predecessor may have at most one explicit successor. Successors include owner review decisions, owner supersession markers, and a new proposal that continues the chain after a terminal state. A second child is rejected even when the assignment bytes are identical but the event ID/sequence differs.
-4. **Cardinality group -> first active representative reference digest.** The key hashes canonical `[target_type, target_id, facet_id]`. It intentionally excludes taxonomy ID/version to preserve v1 grouping.
+4. **Cardinality group -> latest transition reference digest.** The key hashes canonical `[target_type, target_id, facet_id]`. It intentionally excludes taxonomy ID/version to preserve v1 grouping. A newly written root points at the current chain leaf; a legacy sidecar-v1 root that still points at the first event remains readable and is normalized to the latest leaf on the next new transition.
 
 The B+ mapping key for a sequence is a domain-separated SHA-256 rather than an integer because the shared persisted mapping tree intentionally accepts only SHA-256 keys. The reference object preserves the integer sequence for audit and ordering comparisons.
 
@@ -50,9 +50,9 @@ The candidate review validator resolves the predecessor through the assignment-I
 - `actor_type=user`, reviewer equals actor ID, origin is `reviewer`, review outcome equals the state, and reviewed/assignment/event timestamps match;
 - the predecessor has no existing successor.
 
-For cardinality=`one`, the sidecar keeps the first representative for the target+facet group and resolves later records by following the bounded successor chain. Every subsequent proposal, review decision or supersession marker must point to the current chain leaf. A same-value proposal may continue an active chain; a proposal after `rejected` or `superseded` may reopen the slot with a new value. The comparison for active values uses Python value equality, matching v1 (`1 == 1.0`). An active value cannot be changed by an unreviewed proposal. The target+facet grouping does not include taxonomy version.
+For cardinality=`one`, the sidecar root points at the latest transition for the target+facet group. Every subsequent proposal, review decision or supersession marker must point to the current chain leaf. A same-value proposal may continue an active chain; a proposal after `rejected` or `superseded` may reopen the slot with a new value. The comparison for active values uses Python value equality, matching v1 (`1 == 1.0`). An active value cannot be changed by an unreviewed proposal. The target+facet grouping does not include taxonomy version. An older sidecar-v1 root that points at the first group record is accepted and followed once when appending the next transition; that append path-copies the mapping root to the current leaf.
 
-The helper `validate_cardinality_one_assignment` receives a callback that must read the representative record from the exact pinned commit. It does not cache all assignments.
+The helper `validate_cardinality_one_assignment` receives a callback that reads the exact predecessor object from the pinned commit. Appends use one point lookup against the latest cardinality root (or one-time legacy-chain normalization); streaming Auditor and taxonomy-preflight maintain one current reference per group while replaying EventLedger in order, so each transition is checked in O(1) lineage point reads rather than rescanning the entire chain.
 
 ## Sidecar HEAD and atomic lifecycle
 
@@ -71,19 +71,19 @@ A v2 candidate snapshot with no assignment events and no sidecar remains readabl
 
 ## Audit reconciliation plan
 
-The candidate streaming Auditor verifies each assignment event against the sequence root and its reference descriptor. It resolves the assignment-ID mapping and checks that the first reference points to the same immutable assignment object. For every explicit successor event, it resolves the predecessor and successor references and checks sequence ordering plus the exact transition contract: owner review, owner supersession, or proposal continuation after a terminal state. Cardinality-one events resolve the first group representative, follow its single-successor chain only up to the exact event sequence, and apply the v1 value-equality rule.
+The candidate streaming Auditor verifies each assignment event against the sequence root and its reference descriptor. It resolves the assignment-ID mapping and checks that the first reference points to the same immutable assignment object. For every explicit successor event, it resolves the predecessor and successor references and checks sequence ordering plus the exact transition contract: owner review, owner supersession, or proposal continuation after a terminal state. Cardinality-one events are replayed in EventLedger order using a compact current-reference map; the persisted cardinality root must point either at the first group event (legacy sidecar-v1) or at the latest event (new writes). Exact duplicate EventRecords for an earlier immutable assignment do not change the group's current leaf.
 
 After the event pass, the Auditor streams each mapping root and reconciles entries with the sequence root using bounded point lookups. The reference descriptor's numeric sequence makes this possible without a process-wide assignment set. Counts must agree with the streamed assignment-event total. The opt-in exact-commit orphan scan verifies every reference file digest/path and rejects both unindexed extra files and missing indexed files.
 
 ## Implemented in this change
 
-- Four-root sidecar mapping index with transactional path-copy append.
+- Four-root sidecar mapping index with transactional path-copy append and bounded path-copy mapping replacement.
 - Domain-separated keys for event sequence, assignment ID, predecessor ID and cardinality group.
 - Content-addressed per-event reference descriptors containing the integer sequence.
 - Persisted last assignment-event sequence, strict append monotonicity, prior-ID sequence checks and missing-predecessor rejection.
 - Duplicate immutable assignment IDs are permitted across distinct events; different objects under one ID are rejected.
 - A predecessor's second successor of any kind is rejected.
-- Cardinality-one first-representative lookup, bounded successor-chain resolution and v1-compatible Python value comparison.
+- Cardinality-one latest-transition root with path-copy mapping replacement; legacy first-representative roots remain readable and normalize on the next transition.
 - Exact-commit root open/read and sidecar HEAD build/validation helpers.
 - Candidate EventLedger planner integration: every commit after sidecar bootstrap refreshes the sidecar HEAD against the exact new EventLedger v2 root/count; first assignment append publishes the sidecar roots, references, catalogue and event objects atomically.
 - Candidate `MemoryStore.append_record_v2` support for facet-assignment proposal/review, exact taxonomy validation, bounded predecessor/cardinality point lookups and pagewise pre-sidecar history refusal.
