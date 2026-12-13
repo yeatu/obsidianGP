@@ -811,3 +811,115 @@ def test_openat_capability_accepts_complete_race_safe_posix_support() -> None:
     )
     assert write_request_module._supports_open_dir_fd(platform) is True
 
+
+
+@pytest.mark.parametrize("dangling_root", [False, True])
+def test_regular_file_reader_normalizes_missing_or_dangling_root(
+    tmp_path,
+    dangling_root: bool,
+) -> None:
+    from sfra_memory import write_request as write_request_module
+
+    root = tmp_path / "inbox"
+    if dangling_root:
+        root.symlink_to(tmp_path / "missing-target", target_is_directory=True)
+    target = root / "requests" / "request.json"
+
+    expected_error = (
+        "inbox root path must not contain symlinks"
+        if dangling_root
+        else "inbox input could not be opened or read safely"
+    )
+    with pytest.raises(MemoryWriteRequestError, match=expected_error):
+        write_request_module._read_regular_file(target, root, max_bytes=1024)
+
+
+@pytest.mark.parametrize("symlink_parent", [False, True])
+def test_regular_file_reader_rejects_root_symlink_before_resolution(
+    tmp_path,
+    monkeypatch,
+    symlink_parent: bool,
+) -> None:
+    from sfra_memory import write_request as write_request_module
+
+    actual_parent = tmp_path / "actual"
+    actual_root = actual_parent / "inbox"
+    actual_root.mkdir(parents=True)
+    target = actual_root / "request.json"
+    target.write_bytes(b"safe")
+
+    if symlink_parent:
+        root_parent = tmp_path / "parent-link"
+        root_parent.symlink_to(actual_parent, target_is_directory=True)
+        root = root_parent / "inbox"
+    else:
+        root = tmp_path / "root-link"
+        root.symlink_to(actual_root, target_is_directory=True)
+
+    def forbidden_resolve(_path, *args, **kwargs):
+        raise AssertionError("a symlinked root must be rejected before resolve()")
+
+    monkeypatch.setattr(write_request_module.Path, "resolve", forbidden_resolve)
+
+    with pytest.raises(
+        MemoryWriteRequestError,
+        match="inbox root path must not contain symlinks",
+    ):
+        write_request_module._read_regular_file(
+            root / "request.json",
+            root,
+            max_bytes=1024,
+        )
+
+
+def test_regular_file_reader_normalizes_value_error_from_openat(tmp_path, monkeypatch) -> None:
+    from sfra_memory import write_request as write_request_module
+
+    root = tmp_path / "inbox"
+    root.mkdir()
+    target = root / "payload.bin"
+    target.write_bytes(b"safe")
+
+    original_open = write_request_module.os.open
+
+    def invalid_open(path, flags, *args, **kwargs):
+        if path == "payload.bin" and kwargs.get("dir_fd") is not None:
+            raise ValueError("embedded null byte")
+        return original_open(path, flags, *args, **kwargs)
+
+    monkeypatch.setattr(write_request_module.os, "open", invalid_open)
+
+    with pytest.raises(
+        MemoryWriteRequestError,
+        match="inbox input could not be opened or read safely",
+    ):
+        write_request_module._read_regular_file(target, root, max_bytes=1024)
+
+def test_regular_file_reader_normalizes_nul_in_path(tmp_path) -> None:
+    from sfra_memory import write_request as write_request_module
+
+    root = tmp_path / "inbox"
+    root.mkdir()
+    target = root / "bad\x00name"
+
+    with pytest.raises(
+        MemoryWriteRequestError,
+        match="inbox input could not be opened or read safely",
+    ):
+        write_request_module._read_regular_file(target, root, max_bytes=1024)
+
+
+def test_regular_file_reader_normalizes_root_symlink_loop(tmp_path) -> None:
+    from sfra_memory import write_request as write_request_module
+
+    root = tmp_path / "inbox"
+    alternate = tmp_path / "alternate"
+    root.symlink_to(alternate, target_is_directory=True)
+    alternate.symlink_to(root, target_is_directory=True)
+    target = root / "requests" / "request.json"
+
+    with pytest.raises(
+        MemoryWriteRequestError,
+        match="inbox input could not be opened or read safely",
+    ):
+        write_request_module._read_regular_file(target, root, max_bytes=1024)
