@@ -7,6 +7,7 @@ under the caller-provided runner workspace; nothing is pushed or persisted.
 from __future__ import annotations
 
 from dataclasses import dataclass
+import os
 import re
 import stat
 import subprocess
@@ -104,37 +105,50 @@ def _validate_source_tree(vault_root: Path) -> tuple[Path, ...]:
             diagnostic_code="EPHEMERAL_SOURCE_ROOT_ERROR",
         )
     markdown_files: list[Path] = []
-    try:
-        entry_count = 0
-        for path in vault_root.rglob("*"):
+    entry_count = 0
+    pending = [vault_root]
+    while pending:
+        directory = pending.pop()
+        try:
+            with os.scandir(directory) as scan:
+                children = sorted(
+                    scan,
+                    key=lambda entry: (entry.name.casefold(), entry.name),
+                )
+        except OSError as exc:
+            raise EphemeralSnapshotError(
+                "The pinned source tree could not be inspected",
+                diagnostic_code="EPHEMERAL_SOURCE_TREE_IO_ERROR",
+            ) from exc
+        for entry in children:
             entry_count += 1
             if entry_count > _MAX_SOURCE_TREE_ENTRIES:
                 raise EphemeralSnapshotError(
                     "The pinned source tree exceeds the configured entry limit",
                     diagnostic_code="EPHEMERAL_SOURCE_TREE_IO_ERROR",
                 )
-            info = path.lstat()
-            if stat.S_ISLNK(info.st_mode):
+            path = Path(entry.path)
+            try:
+                if entry.is_symlink():
+                    raise EphemeralSnapshotError(
+                        "The pinned source tree contains a symlink",
+                        diagnostic_code="EPHEMERAL_SOURCE_SYMLINK_ERROR",
+                    )
+                if entry.is_dir(follow_symlinks=False):
+                    pending.append(path)
+                    continue
+                if not entry.is_file(follow_symlinks=False):
+                    raise EphemeralSnapshotError(
+                        "The pinned source tree contains a special file",
+                        diagnostic_code="EPHEMERAL_SOURCE_SPECIAL_FILE_ERROR",
+                    )
+                if path.suffix.lower() == ".md":
+                    markdown_files.append(path)
+            except OSError as exc:
                 raise EphemeralSnapshotError(
-                    "The pinned source tree contains a symlink",
-                    diagnostic_code="EPHEMERAL_SOURCE_SYMLINK_ERROR",
-                )
-            if stat.S_ISDIR(info.st_mode):
-                continue
-            if not stat.S_ISREG(info.st_mode):
-                raise EphemeralSnapshotError(
-                    "The pinned source tree contains a special file",
-                    diagnostic_code="EPHEMERAL_SOURCE_SPECIAL_FILE_ERROR",
-                )
-            if path.suffix.lower() == ".md":
-                markdown_files.append(path)
-    except EphemeralSnapshotError:
-        raise
-    except OSError as exc:
-        raise EphemeralSnapshotError(
-            "The pinned source tree could not be inspected",
-            diagnostic_code="EPHEMERAL_SOURCE_TREE_IO_ERROR",
-        ) from exc
+                    "The pinned source tree changed during inspection",
+                    diagnostic_code="EPHEMERAL_SOURCE_TREE_IO_ERROR",
+                ) from exc
     markdown_files.sort(key=lambda path: (
         path.relative_to(vault_root).as_posix().casefold(),
         path.relative_to(vault_root).as_posix(),
