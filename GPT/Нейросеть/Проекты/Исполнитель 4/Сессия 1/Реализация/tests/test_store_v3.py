@@ -7289,12 +7289,21 @@ def test_v3_store_normalizes_second_pass_transcript_recursion_before_commit(monk
     original_iter = store_module._iter_canonical_json_bytes
     calls = 0
 
-    def recursive_on_second_pass(value, *, maximum_bytes=None):
+    def recursive_on_second_pass(
+        value,
+        *,
+        maximum_bytes=None,
+        require_builtin_containers=False,
+    ):
         nonlocal calls
         calls += 1
         if calls == 2:
             raise RecursionError("synthetic second-pass recursion overflow")
-        yield from original_iter(value, maximum_bytes=maximum_bytes)
+        yield from original_iter(
+            value,
+            maximum_bytes=maximum_bytes,
+            require_builtin_containers=require_builtin_containers,
+        )
 
     monkeypatch.setattr(
         store_module,
