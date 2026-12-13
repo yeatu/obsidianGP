@@ -9235,3 +9235,82 @@ def test_taxonomy_activation_snapshot_comparison_rejects_json_type_coercion() ->
                 reviewed,
                 active,
             )
+
+
+def test_v3_taxonomy_proposal_replays_cardinality_one_assignment_lineage(monkeypatch) -> None:
+    from sfra_memory import store as store_module
+    from sfra_memory.event_ledger import (
+        EventLedgerStreamAuditError,
+        audit_event_ledger_stream,
+    )
+
+    port = _candidate_port()
+    taxonomy_sha = _seed_v3_assignment_environment(port)
+    store = MemoryStore(port)
+
+    first = _v3_assignment_with_taxonomy(
+        taxonomy_sha,
+        value="artifact.kind.one",
+        created_at="2026-12-13T02:00:00Z",
+    )
+    store.append_record_v3(
+        **_v3_assignment_args(first, "store-v3-cardinality-preflight-first")
+    )
+
+    # Simulate a structurally valid but semantically corrupt exact snapshot:
+    # the candidate writer normally rejects this second, different active
+    # value. Bypass only that append-time guard so both the EventLedger and
+    # companion lineage roots remain well-formed and the public Auditor can
+    # demonstrate the semantic failure independently.
+    monkeypatch.setattr(
+        store_module,
+        "validate_cardinality_one_assignment",
+        lambda *_args, **_kwargs: None,
+    )
+    second = _v3_assignment_with_taxonomy(
+        taxonomy_sha,
+        value="artifact.kind.two",
+        created_at="2026-12-13T02:01:00Z",
+    )
+    second_result = store.append_record_v3(
+        **_v3_assignment_args(second, "store-v3-cardinality-preflight-second")
+    )
+
+    with pytest.raises(
+        EventLedgerStreamAuditError,
+        match="single-cardinality facet already has a different active value",
+    ):
+        audit_event_ledger_stream(port, second_result.commit_sha)
+
+    before_head = port.head
+    before_commits = port.commits
+    proposal = json.loads(
+        port.read_file(before_head, "memory/v1/taxonomy/core-v1.json")
+    )
+    proposal.update({
+        "version": 2,
+        "status": "review",
+        "created_at": "2026-12-13T02:02:00Z",
+        "parent_taxonomy": {
+            "taxonomy_id": "sfra.core",
+            "version": 1,
+            "sha256": taxonomy_sha,
+        },
+        "description": "Synthetic proposal must reject invalid assignment history.",
+        "review": None,
+    })
+
+    with pytest.raises(
+        MemoryStoreError,
+        match="candidate facet-assignment lineage replay failed: single-cardinality facet already has a different active value",
+    ):
+        store.propose_taxonomy_v3(
+            proposal,
+            event_id="store-v3-cardinality-preflight-proposal",
+            actor_type="user",
+            actor_id="synthetic-reviewer",
+            created_at="2026-12-13T02:02:00Z",
+        )
+
+    assert port.head == before_head
+    assert port.commits == before_commits
