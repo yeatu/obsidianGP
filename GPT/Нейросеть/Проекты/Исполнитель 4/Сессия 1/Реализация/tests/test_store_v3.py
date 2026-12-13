@@ -7034,3 +7034,202 @@ def test_v3_payload_preparation_normalizes_string_subclass_paths_before_duplicat
             additional_objects=additional,
         )
     assert additional.lookups == [additional.first]
+
+
+def test_v3_streaming_encoder_preflights_object_member_count_before_keys_materialization(monkeypatch):
+    import builtins
+
+    from sfra_memory import store as store_module
+
+    monkeypatch.setattr(store_module, "_MAX_ARTIFACT_BYTES", 256)
+    value = {f"field-{index}": 0 for index in range(64)}
+    key_list_materializations = 0
+    original_list = builtins.list
+
+    def track_key_list_materialization(iterable=()):
+        nonlocal key_list_materializations
+        if type(iterable).__name__ == "dict_keys":
+            key_list_materializations += 1
+            raise AssertionError("object keys were materialized before size rejection")
+        return original_list(iterable)
+
+    monkeypatch.setattr(
+        store_module,
+        "list",
+        track_key_list_materialization,
+        raising=False,
+    )
+
+    with pytest.raises(
+        MemoryStoreError,
+        match="interaction transcript exceeds the configured total size limit",
+    ):
+        original_list(
+            store_module._iter_canonical_json_bytes(
+                value,
+                maximum_bytes=store_module._MAX_ARTIFACT_BYTES,
+            )
+        )
+
+    assert key_list_materializations == 0
+
+
+def test_v3_streaming_encoder_rejects_list_size_mutation_during_pass():
+    from sfra_memory import store as store_module
+    from sfra_memory.canonical import CanonicalizationError
+
+    value = [1]
+    fragments = iter(store_module._iter_canonical_json_bytes(value))
+    assert next(fragments) == b"["
+
+    value.append(2)
+    with pytest.raises(
+        CanonicalizationError,
+        match="array changed size during canonical JSON serialization",
+    ):
+        list(fragments)
+
+
+def test_v3_streaming_encoder_preflights_aggregate_key_bytes_before_keys_materialization(monkeypatch):
+    import builtins
+
+    from sfra_memory import store as store_module
+
+    monkeypatch.setattr(store_module, "_MAX_ARTIFACT_BYTES", 256)
+    # A single enormous key can exceed the entire object budget even when the
+    # member count is one; reject it without allocating the keys list.
+    value = {"k" * 1024: 0}
+    key_list_materializations = 0
+    original_list = builtins.list
+
+    def track_key_list_materialization(iterable=()):
+        nonlocal key_list_materializations
+        if type(iterable).__name__ == "dict_keys":
+            key_list_materializations += 1
+            raise AssertionError("object keys were materialized before size rejection")
+        return original_list(iterable)
+
+    monkeypatch.setattr(
+        store_module,
+        "list",
+        track_key_list_materialization,
+        raising=False,
+    )
+
+    with pytest.raises(
+        MemoryStoreError,
+        match="interaction transcript exceeds the configured total size limit",
+    ):
+        original_list(
+            store_module._iter_canonical_json_bytes(
+                value,
+                maximum_bytes=store_module._MAX_ARTIFACT_BYTES,
+            )
+        )
+
+    assert key_list_materializations == 0
+
+
+def test_v3_streaming_encoder_rejects_cyclic_builtin_containers_without_walking_to_size_cap() -> None:
+    from sfra_memory import store as store_module
+    from sfra_memory.canonical import CanonicalizationError
+
+    cyclic: dict[str, object] = {}
+    cyclic["self"] = cyclic
+
+    with pytest.raises(CanonicalizationError, match="circular JSON container reference"):
+        list(store_module._iter_canonical_json_bytes(cyclic, maximum_bytes=20 * 1024 * 1024))
+
+
+def test_v3_streaming_encoder_allows_shared_acyclic_containers():
+    from sfra_memory import store as store_module
+
+    shared = {"nested": ["value", {"number": 7}]}
+    value = [shared, shared]
+
+    assert b"".join(
+        store_module._iter_canonical_json_bytes(value)
+    ) == canonical_json_bytes(value)
+
+
+def test_v3_streaming_encoder_rejects_cyclic_list_containers():
+    from sfra_memory import store as store_module
+    from sfra_memory.canonical import CanonicalizationError
+
+    cyclic = []
+    cyclic.append(cyclic)
+
+    with pytest.raises(
+        CanonicalizationError,
+        match="circular JSON container reference",
+    ):
+        list(store_module._iter_canonical_json_bytes(cyclic, maximum_bytes=1024))
+
+
+def test_v3_streaming_encoder_sorts_string_subclass_keys_by_builtin_value():
+    from sfra_memory import store as store_module
+
+    class OrderedKey(str):
+        def __lt__(self, other):
+            raise AssertionError("string subclass __lt__ must not control canonical key order")
+
+        def __str__(self):
+            raise AssertionError("string subclass __str__ must not control canonical key order")
+
+    value = {
+        OrderedKey("zeta"): 1,
+        OrderedKey("alpha"): 2,
+    }
+
+    assert b"".join(
+        store_module._iter_canonical_json_bytes(value)
+    ) == b'{"alpha":2,"zeta":1}'
+
+
+
+def test_v3_streaming_encoder_rejects_dict_key_mutation_during_pass() -> None:
+    from sfra_memory import store as store_module
+    from sfra_memory.canonical import CanonicalizationError
+
+    value = {"before": 1}
+    fragments = iter(store_module._iter_canonical_json_bytes(value))
+    assert next(fragments) == b"{"
+
+    value.pop("before")
+    value["after"] = 1
+    with pytest.raises(
+        CanonicalizationError,
+        match="object keys or values changed during canonical JSON serialization",
+    ):
+        list(fragments)
+
+
+
+
+def test_v3_streaming_encoder_preflights_large_integer_before_decimal_materialization(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from sfra_memory import store as store_module
+
+    oversized = 10**1024
+    original_dumps = store_module.json.dumps
+
+    def reject_integer_materialization(value, *args, **kwargs):
+        if isinstance(value, int) and not isinstance(value, bool):
+            raise AssertionError(
+                "oversized integer reached decimal-string materialization"
+            )
+        return original_dumps(value, *args, **kwargs)
+
+    monkeypatch.setattr(store_module.json, "dumps", reject_integer_materialization)
+    with pytest.raises(
+        MemoryStoreError,
+        match="record exceeds the configured object size limit",
+    ):
+        list(
+            store_module._iter_canonical_json_bytes(
+                oversized,
+                maximum_bytes=256,
+                maximum_bytes_error="record exceeds the configured object size limit",
+            )
+        )
