@@ -1019,6 +1019,35 @@ def test_v3_high_level_interaction_stops_size_preflight_at_first_over_limit_frag
     assert len(port.snapshots) == 1
 
 
+def test_v3_high_level_size_preflight_stops_before_later_invalid_unicode(monkeypatch) -> None:
+    from sfra_memory import store as store_module
+
+    monkeypatch.setattr(store_module, "_MAX_ARTIFACT_BYTES", 128)
+    port = _candidate_port()
+    interaction = sample_interaction(content="x" * 512)
+    second_entry = dict(interaction["entries"][0])
+    second_entry["entry_id"] = "turn-2"
+    second_entry["content"] = "e\u0301"
+    interaction["entries"] = [interaction["entries"][0], second_entry]
+    original_head = port.head
+
+    with pytest.raises(
+        MemoryStoreError,
+        match="interaction transcript exceeds the configured total size limit",
+    ):
+        MemoryStore(port).append_interaction_record_v3(
+            interaction,
+            event_id="store-v3-size-preflight-before-later-invalid-unicode",
+            actor_type="user",
+            actor_id="synthetic-test",
+            created_at=interaction["created_at"],
+        )
+
+    assert port.head == original_head
+    assert port.commits == 0
+    assert len(port.snapshots) == 1
+
+
 def test_v3_store_accepts_utf8_codepoint_split_across_payload_chunks() -> None:
     from sfra_memory.reader import MemoryReader
 
