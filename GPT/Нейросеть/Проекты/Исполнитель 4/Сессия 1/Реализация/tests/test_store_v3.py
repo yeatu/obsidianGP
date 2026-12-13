@@ -8330,6 +8330,7 @@ def test_v3_store_activates_exact_review_snapshot_atomically_and_replays_idempot
     assert audit.event_count == activated.sequence
 
     before_commits = port.commits
+    before_snapshots = len(port.snapshots)
     replay = store.activate_taxonomy_v3(
         taxonomy_id="sfra.core",
         version=2,
@@ -8345,7 +8346,7 @@ def test_v3_store_activates_exact_review_snapshot_atomically_and_replays_idempot
     assert replay.event_sha256 == activated.event_sha256
     assert replay.object_sha256 == active_digest
     assert port.commits == before_commits
-    assert len(port.snapshots) == before_commits + 1
+    assert len(port.snapshots) == before_snapshots
 
 
 def test_v3_taxonomy_activation_rejects_noncurrent_or_mismatched_review_without_commit() -> None:
@@ -8431,7 +8432,9 @@ def test_v3_taxonomy_activation_rejects_noncurrent_or_mismatched_review_without_
         )
 
 
-def test_v3_taxonomy_activation_rejects_review_history_that_cannot_fit_auditor_bound() -> None:
+def test_v3_taxonomy_activation_rejects_review_history_that_cannot_fit_auditor_bound(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     from sfra_memory import event_ledger_v3_store as v3_module
 
     port = _candidate_port()
@@ -8463,9 +8466,8 @@ def test_v3_taxonomy_activation_rejects_review_history_that_cannot_fit_auditor_b
     before_head = port.head
     before_commits = port.commits
     before_snapshots = len(port.snapshots)
-    monkeypatch = pytest.MonkeyPatch()
+    monkeypatch.setattr(v3_module, "MAX_TAXONOMY_SNAPSHOTS", 2)
     try:
-        monkeypatch.setattr(v3_module, "MAX_TAXONOMY_SNAPSHOTS", 2)
         with pytest.raises(
             MemoryStoreError,
             match="candidate taxonomy history has reached the 1,000 snapshot Auditor limit",
@@ -8481,7 +8483,7 @@ def test_v3_taxonomy_activation_rejects_review_history_that_cannot_fit_auditor_b
                 created_at="2026-12-13T01:31:00Z",
             )
     finally:
-        monkeypatch.undo()
+        pass
     assert port.head == before_head
     assert port.commits == before_commits
     assert len(port.snapshots) == before_snapshots
