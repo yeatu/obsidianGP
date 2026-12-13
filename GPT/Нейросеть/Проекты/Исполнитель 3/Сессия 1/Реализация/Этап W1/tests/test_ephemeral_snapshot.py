@@ -81,19 +81,28 @@ def test_builder_reuses_the_callers_preflight_inventory_for_both_e1_builds(
         return original_index_vault(*args, **kwargs)
 
     monkeypatch.setattr(sfra_indexer, "index_vault", capture_inventory)
-    built = build_ephemeral_pinned_snapshot(
+    first = build_ephemeral_pinned_snapshot(
         vault_git_root=checkout,
         vault_root=source,
-        workspace_root=tmp_path / "runner-temp",
+        workspace_root=tmp_path / "runner-one",
         source_commit_sha=source_sha,
-        workflow_run_id="synthetic-inventory-reuse",
+        workflow_run_id="synthetic-inventory-reuse-a",
+        markdown_files=inventory,
+    )
+    second = build_ephemeral_pinned_snapshot(
+        vault_git_root=checkout,
+        vault_root=source,
+        workspace_root=tmp_path / "runner-two",
+        source_commit_sha=source_sha,
+        workflow_run_id="synthetic-inventory-reuse-b",
         markdown_files=inventory,
     )
 
-    assert observed == [inventory]
-    assert built.index_result.documents_seen == 1
-    assert built.index_result.documents_indexed == 1
-    built.snapshot.verify_current()
+    assert observed == [inventory, inventory]
+    assert first.index_result.documents_seen == second.index_result.documents_seen == 1
+    assert first.index_result.documents_indexed == second.index_result.documents_indexed == 1
+    first.snapshot.verify_current()
+    second.snapshot.verify_current()
 
 
 def test_builds_exact_ephemeral_e1_sidecar_and_binds_existing_e3_snapshot(tmp_path: Path):
