@@ -504,7 +504,7 @@ class MemoryStore:
             Draft202012Validator.check_schema(schema)
             validator = Draft202012Validator(schema, format_checker=FormatChecker())
             validator.validate(record)
-        except (SchemaError, ValidationError, TypeError, ValueError) as exc:
+        except (SchemaError, ValidationError, TypeError, ValueError, RecursionError) as exc:
             # Do not echo record values or potentially sensitive content.
             raise MemorySchemaError(f"record failed validation against {schema_name}: {type(exc).__name__}") from None
         if schema_name == "facet-assignment.schema.json" and validate_facet_semantics:
