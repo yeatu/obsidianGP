@@ -23,10 +23,17 @@ from .audit_contract import MAX_AUDIT_EVENT_WORK_PAGES_PER_INVOCATION
 from .catalogue_index import CatalogueIndexError, CatalogueIndexPair
 from .event_ledger import (
     EVENT_LEDGER_HEAD_PATH,
+    FACET_ASSIGNMENT_SCHEMA_PATH,
     MAX_TAXONOMY_SNAPSHOTS,
     TAXONOMY_EVENT_TYPES,
     TAXONOMY_INITIAL_PATH,
+    _EVENT_RECORD_ID_FIELDS,
+    _EVENT_RECORD_SCHEMA_PATHS,
+    _EVENT_TARGET_TYPES_BY_RECORD_KIND,
+    _EVENT_TYPES_BY_RECORD_KIND,
     _TAXONOMY_SNAPSHOT_RE,
+    EventLedgerIndexError,
+    _strict_json_object,
     _validated_event_record,
     event_id_key,
     event_ledger_root_path,
@@ -57,7 +64,11 @@ from .github_gitdata import (
     MEMORY_BRANCH,
     MEMORY_ROOT,
 )
-from .facet_engine import FacetValidationError, validate_taxonomy_activation_preserves_review_snapshot
+from .facet_engine import (
+    FacetValidationError,
+    validate_facet_assignment,
+    validate_taxonomy_activation_preserves_review_snapshot,
+)
 from .facet_assignment_lineage import (
     FACET_ASSIGNMENT_LINEAGE_HEAD_PATH,
     FacetAssignmentLineageError,
@@ -1373,6 +1384,115 @@ def append_record_v3(
 
     raise BranchConflict("memory branch changed during each bounded candidate v3 write attempt")
 
+def _validate_non_taxonomy_event_payload_reference(
+    store: Any,
+    commit_sha: str,
+    event: Mapping[str, Any],
+    *,
+    timeline_taxonomy: Mapping[str, Any],
+    timeline_taxonomy_digest: str,
+) -> dict[str, Any]:
+    """Validate an ordinary EventRecord's exact immutable payload and schema."""
+    from .store import MemoryStoreError
+
+    metadata = event.get("metadata")
+    record_kind = metadata.get("record_kind") if isinstance(metadata, Mapping) else None
+    if not isinstance(record_kind, str) or record_kind not in _EVENT_TYPES_BY_RECORD_KIND:
+        raise MemoryStoreError("candidate EventRecord record_kind is missing or unsupported")
+    event_type = event.get("event_type")
+    if event_type not in _EVENT_TYPES_BY_RECORD_KIND[record_kind]:
+        raise MemoryStoreError("candidate EventRecord event type is inconsistent with its record kind")
+
+    payload_sha = event.get("payload_sha256")
+    if not isinstance(payload_sha, str) or not _SHA256_RE.fullmatch(payload_sha):
+        raise MemoryStoreError("candidate EventRecord payload digest is malformed")
+    payload_path = event_payload_object_path(payload_sha)
+    payload_bytes = _read_exact(store, commit_sha, payload_path)
+    if not isinstance(payload_bytes, bytes) or not payload_bytes:
+        raise MemoryStoreError(
+            "candidate EventRecord-referenced payload object is missing at its exact commit"
+        )
+    if len(payload_bytes) > MAX_BLOB_BYTES:
+        raise MemoryStoreError(
+            "candidate EventRecord-referenced payload object exceeds the Git blob size limit"
+        )
+    if content_digest(payload_bytes) != payload_sha:
+        raise MemoryStoreError(
+            "candidate EventRecord-referenced payload object digest mismatch"
+        )
+    try:
+        payload_record = _strict_json_object(
+            payload_bytes,
+            "candidate EventRecord payload object",
+        )
+    except EventLedgerIndexError as exc:
+        raise MemoryStoreError(
+            f"candidate EventRecord payload object is not canonical JSON: {exc}"
+        ) from None
+
+    expected_format, id_field = _EVENT_RECORD_ID_FIELDS[record_kind]
+    logical_id = payload_record.get(id_field)
+    target = event.get("target")
+    if (
+        payload_record.get("format") != expected_format
+        or type(payload_record.get("schema_version")) is not int
+        or payload_record.get("schema_version") != 1
+        or not isinstance(logical_id, str)
+        or not logical_id
+        or logical_record_id(payload_record, id_field) != logical_id
+        or not isinstance(target, Mapping)
+        or target.get("target_id") != logical_id
+        or (
+            record_kind in _EVENT_TARGET_TYPES_BY_RECORD_KIND
+            and target.get("target_type") != _EVENT_TARGET_TYPES_BY_RECORD_KIND[record_kind]
+        )
+        or (
+            record_kind == "knowledge_record"
+            and payload_record.get("record_kind") in {"entity", "relation"}
+            and target.get("target_type") != payload_record.get("record_kind")
+        )
+    ):
+        raise MemoryStoreError(
+            "candidate EventRecord payload record type or logical identity does not match its event target"
+        )
+
+    if record_kind == "facet_assignment":
+        schema_name = FACET_ASSIGNMENT_SCHEMA_PATH.rsplit("/", 1)[-1]
+    else:
+        schema_path = _EVENT_RECORD_SCHEMA_PATHS.get(record_kind)
+        if not isinstance(schema_path, str):
+            raise MemoryStoreError("candidate EventRecord record kind has no versioned schema")
+        schema_name = schema_path.rsplit("/", 1)[-1]
+    store._schema_validate(
+        commit_sha,
+        schema_name,
+        payload_record,
+        validate_facet_semantics=False,
+    )
+
+    if record_kind == "facet_assignment":
+        taxonomy_ref = payload_record.get("taxonomy")
+        if (
+            not isinstance(taxonomy_ref, Mapping)
+            or taxonomy_ref.get("taxonomy_sha256") != timeline_taxonomy_digest
+        ):
+            raise MemoryStoreError(
+                "candidate facet-assignment payload does not bind the exact event-time taxonomy snapshot"
+            )
+        try:
+            validate_facet_assignment(
+                payload_record,
+                timeline_taxonomy,
+                existing_assignments=(),
+            )
+        except FacetValidationError:
+            raise MemoryStoreError(
+                "candidate facet-assignment payload fails event-time taxonomy validation"
+            ) from None
+
+    return payload_record
+
+
 def _preflight_taxonomy_snapshot_event_references(
     store: Any,
     commit_sha: str,
@@ -1694,6 +1814,14 @@ def _preflight_taxonomy_snapshot_event_references(
                 timeline_taxonomy = snapshot
                 timeline_path = taxonomy_path
                 timeline_digest = payload_sha
+            else:
+                _validate_non_taxonomy_event_payload_reference(
+                    store,
+                    commit_sha,
+                    event,
+                    timeline_taxonomy=timeline_taxonomy,
+                    timeline_taxonomy_digest=timeline_digest,
+                )
 
             previous_event_sha = event_sha
             expected_sequence += 1
