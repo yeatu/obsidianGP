@@ -3678,3 +3678,96 @@ def test_store_schema_validation_normalizes_recursive_schema_walker_failures(
     assert port.head == before_head
     assert port.commits == before_commits
     assert len(port.snapshots) == before_snapshots
+
+
+def test_v3_high_level_record_mapping_copy_stops_at_member_ceiling(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from collections.abc import Mapping
+    import sfra_memory.store as store_module
+
+    monkeypatch.setattr(
+        store_module,
+        "_MAX_V3_HIGH_LEVEL_INPUT_MAPPING_ITEMS",
+        3,
+    )
+
+    class OversizedMapping(Mapping):
+        def __init__(self) -> None:
+            self.iterated_keys: list[str] = []
+            self.read_keys: list[str] = []
+
+        def __iter__(self):
+            for index in range(100):
+                key = f"field-{index}"
+                self.iterated_keys.append(key)
+                yield key
+
+        def __len__(self) -> int:
+            raise AssertionError("bounded mapping copy must not trust caller-reported length")
+
+        def __getitem__(self, key: str) -> int:
+            self.read_keys.append(key)
+            return len(self.read_keys)
+
+    source = OversizedMapping()
+    with pytest.raises(
+        MemoryStoreError,
+        match="record exceeds the configured object member-count limit",
+    ):
+        store_module._copy_v3_high_level_record_mapping(source)
+
+    # The iterator yields one look-ahead key so the helper can detect overflow,
+    # but it never reads or retains that key's value.
+    assert source.iterated_keys == ["field-0", "field-1", "field-2", "field-3"]
+    assert source.read_keys == ["field-0", "field-1", "field-2"]
+
+
+def test_streaming_encoder_rejects_oversized_integer_before_decimal_materialization(
+    monkeypatch,
+) -> None:
+    import sys
+    import sfra_memory.store as store_module
+
+    get_limit = getattr(sys, "get_int_max_str_digits", None)
+    set_limit = getattr(sys, "set_int_max_str_digits", None)
+    if not callable(get_limit) or not callable(set_limit):
+        pytest.skip("runtime does not expose the configurable integer string conversion limit")
+
+    previous_limit = get_limit()
+    conversion_attempts: list[object] = []
+    try:
+        # Remove CPython's unrelated decimal-conversion guard so this test proves
+        # that the streaming encoder rejects the value using bit_length alone.
+        set_limit(0)
+
+        original_dumps = json.dumps
+
+        class InstrumentedJson:
+            @staticmethod
+            def dumps(value, *args, **kwargs):
+                if type(value) is int:
+                    conversion_attempts.append(value.bit_length())
+                    raise AssertionError("json.dumps must not materialize the oversized integer")
+                return original_dumps(value, *args, **kwargs)
+
+        # Replace only the Store module's JSON dependency. Do not mutate the
+        # process-global json module used by unrelated tests or worker threads.
+        monkeypatch.setattr(store_module, "json", InstrumentedJson)
+        oversized_integer = 10 ** 100_000
+
+        with pytest.raises(
+            MemoryStoreError,
+            match="synthetic integer byte limit",
+        ):
+            list(
+                store_module._iter_canonical_json_bytes(
+                    {"value": oversized_integer},
+                    maximum_bytes=512,
+                    maximum_bytes_error="synthetic integer byte limit",
+                )
+            )
+
+        assert conversion_attempts == []
+    finally:
+        set_limit(previous_limit)
