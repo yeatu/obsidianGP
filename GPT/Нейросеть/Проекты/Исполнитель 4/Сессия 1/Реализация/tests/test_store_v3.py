@@ -7540,6 +7540,14 @@ def test_v3_taxonomy_proposal_rejects_unreferenced_inventory_at_snapshot_ceiling
     assert len(port.snapshots) == before_snapshots
 
 
+@pytest.mark.parametrize(
+    ("status", "version", "expected_count"),
+    [
+        ("draft", 1, 1),
+        ("active", 2, 3),
+        ("active", 500, 999),
+    ],
+)
 def test_v3_taxonomy_snapshot_count_matches_auditor_timeline(status, version, expected_count) -> None:
     from sfra_memory.event_ledger_v3_store import (
         _current_taxonomy_snapshot_count_for_auditor,
@@ -7551,6 +7559,17 @@ def test_v3_taxonomy_snapshot_count_matches_auditor_timeline(status, version, ex
     }) == expected_count
 
 
+@pytest.mark.parametrize(
+    ("status", "version"),
+    [
+        ("draft", 2),
+        ("review", 1),
+        ("active", 1),
+        ("retired", 2),
+        ("active", True),
+        ("active", 0),
+    ],
+)
 def test_v3_taxonomy_snapshot_count_rejects_non_auditable_timeline(status, version) -> None:
     from sfra_memory.event_ledger_v3_store import (
         _current_taxonomy_snapshot_count_for_auditor,
@@ -7621,6 +7640,84 @@ def test_v3_taxonomy_proposal_rejects_inventory_that_does_not_match_timeline() -
     assert len(port.snapshots) == before_snapshots
 
 
+@pytest.mark.parametrize(
+    ("status", "version"),
+    [
+        ("draft", 2),
+        ("review", 1),
+        ("active", 1),
+        ("retired", 2),
+        ("active", True),
+        ("active", 0),
+    ],
+)
+def test_v3_taxonomy_snapshot_count_rejects_non_auditable_timeline(status, version) -> None:
+    from sfra_memory.event_ledger_v3_store import (
+        _current_taxonomy_snapshot_count_for_auditor,
+    )
+
+    with pytest.raises(ValueError):
+        _current_taxonomy_snapshot_count_for_auditor({
+            "status": status,
+            "version": version,
+        })
+
+def test_v3_taxonomy_proposal_rejects_inventory_that_does_not_match_timeline() -> None:
+    port = _candidate_port()
+    _seed_v3_assignment_environment(port)
+    seed_head = port.head
+    store = MemoryStore(port)
+    raw = canonical_json_bytes({"unreferenced": "synthetic orphan taxonomy path"})
+    digest = content_digest(raw).split(":", 1)[1]
+    orphan_path = (
+        f"memory/v1/taxonomy/synthetic-orphan-v1-review-{digest}.json"
+    )
+
+    # Add the orphan in a new immutable descendant instead of changing the
+    # tree behind the seed SHA.
+    orphan_head = port.commit_files(
+        {orphan_path: raw},
+        expected_head=seed_head,
+        message="synthetic orphan taxonomy inventory fixture",
+        branch=BRANCH,
+    )
+    assert orphan_head != seed_head
+    assert orphan_path not in port.snapshots[seed_head]
+    assert orphan_path in port.snapshots[orphan_head]
+
+    proposal_time = "2026-12-12T16:30:00Z"
+    initial_raw = port.read_file(orphan_head, "memory/v1/taxonomy/core-v1.json")
+    assert initial_raw is not None
+    proposal = json.loads(initial_raw)
+    proposal.update({
+        "version": 2,
+        "status": "review",
+        "created_at": proposal_time,
+        "parent_taxonomy": {
+            "taxonomy_id": "sfra.core",
+            "version": 1,
+            "sha256": content_digest(initial_raw),
+        },
+        "description": "Synthetic proposal with an unreconciled taxonomy inventory.",
+        "review": None,
+    })
+    before_head = port.head
+    before_commits = port.commits
+    before_snapshots = len(port.snapshots)
+    with pytest.raises(
+        MemoryStoreError,
+        match="candidate taxonomy snapshot inventory does not match the exact Auditor timeline",
+    ):
+        store.propose_taxonomy_v3(
+            proposal,
+            event_id="store-v3-taxonomy-unreconciled-inventory",
+            actor_type="user",
+            actor_id="synthetic-reviewer",
+            created_at=proposal_time,
+        )
+    assert port.head == before_head
+    assert port.commits == before_commits
+    assert len(port.snapshots) == before_snapshots
 def test_v3_taxonomy_preflight_rejects_same_count_version_status_substitution(monkeypatch) -> None:
     from sfra_memory.event_ledger_v3_store import _preflight_taxonomy_snapshot_capacity
 
