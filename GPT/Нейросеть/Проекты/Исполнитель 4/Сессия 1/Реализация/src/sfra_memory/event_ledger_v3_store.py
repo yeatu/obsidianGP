@@ -11,6 +11,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 from dataclasses import dataclass
 import codecs
+import hashlib
 import json
 import re
 from importlib.resources import files as resource_files
@@ -18,7 +19,7 @@ from typing import Any
 
 from jsonschema import Draft202012Validator, FormatChecker, SchemaError, ValidationError
 
-from .canonical import canonical_json_bytes, content_digest, logical_record_id
+from .canonical import CanonicalizationError, canonical_json_bytes, content_digest, logical_record_id
 from .catalogue_index import CatalogueIndexError, CatalogueIndexPair
 from .event_ledger import (
     EVENT_LEDGER_HEAD_PATH,
@@ -794,6 +795,7 @@ def append_record_v3(
         IdempotencyConflict,
         MemorySchemaError,
         MemoryStoreError,
+        _iter_canonical_json_bytes,
     )
 
     if (
@@ -857,12 +859,64 @@ def append_record_v3(
         raise MemoryStoreError(
             "record mapping could not be enumerated safely"
         ) from None
-    computed_id = logical_record_id(supplied, id_field)
-    existing_id = supplied.get(id_field)
-    if existing_id is not None and existing_id != computed_id:
-        raise IdempotencyConflict("supplied logical ID does not match the record content")
-    supplied[id_field] = computed_id
-    object_bytes = canonical_json_bytes(supplied)
+    try:
+        # Compute the logical ID incrementally under the same Blob ceiling.
+        # Do not call logical_record_id(), which materializes an unbounded byte string.
+        unsigned_record = {
+            key: value for key, value in supplied.items() if key != id_field
+        }
+        identity_digest = hashlib.sha256()
+        for fragment in _iter_canonical_json_bytes(
+            unsigned_record,
+            maximum_bytes=MAX_BLOB_BYTES,
+            maximum_bytes_error="record exceeds the single-object size limit",
+        ):
+            identity_digest.update(fragment)
+        computed_id = "sha256:" + identity_digest.hexdigest()
+
+        existing_id = supplied.get(id_field)
+        if existing_id is not None and existing_id != computed_id:
+            raise IdempotencyConflict("supplied logical ID does not match the record content")
+        supplied[id_field] = computed_id
+
+        # Serialize in bounded fragments; retain no more than one Git Blob.
+        object_buffer = bytearray()
+        for fragment in _iter_canonical_json_bytes(
+            supplied,
+            maximum_bytes=MAX_BLOB_BYTES,
+            maximum_bytes_error="record exceeds the single-object size limit",
+        ):
+            object_buffer.extend(fragment)
+        object_bytes = bytes(object_buffer)
+
+        # Re-derive the ID from the exact immutable bytes. This detects nested
+        # mutation between the identity and object serialization passes.
+        serialized_record = json.loads(object_bytes.decode("utf-8"))
+        serialized_unsigned = {
+            key: value for key, value in serialized_record.items() if key != id_field
+        }
+        serialized_digest = hashlib.sha256()
+        for fragment in _iter_canonical_json_bytes(
+            serialized_unsigned,
+            maximum_bytes=MAX_BLOB_BYTES,
+            maximum_bytes_error="record exceeds the single-object size limit",
+        ):
+            serialized_digest.update(fragment)
+        serialized_id = "sha256:" + serialized_digest.hexdigest()
+        if serialized_record.get(id_field) != serialized_id or serialized_id != computed_id:
+            raise MemoryStoreError("record changed during canonical serialization")
+        # Validate and plan only against a detached snapshot parsed from the
+        # exact bytes. The caller may still mutate its original nested objects.
+        supplied = serialized_record
+    except (
+        CanonicalizationError,
+        json.JSONDecodeError,
+        RecursionError,
+        UnicodeDecodeError,
+    ):
+        raise MemoryStoreError(
+            "record cannot be canonically serialized within the configured bounds"
+        ) from None
     if not object_bytes or len(object_bytes) > MAX_BLOB_BYTES:
         raise MemoryStoreError("record exceeds the single-object size limit")
     object_sha = content_digest(object_bytes)
