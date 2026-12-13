@@ -2458,6 +2458,185 @@ def activate_taxonomy_v3(
                     "candidate facet-assignment lineage ID count disagrees with the catalogue family count"
                 )
 
+            # Resolve idempotent activation before requiring the current
+            # catalogue pointer to remain in review state. The same event key
+            # must replay safely even after this taxonomy becomes active or a
+            # later version is proposed.
+            try:
+                prior_event_sha = writer.event_digest_for_id(event_id)
+            except EventLedgerV3WriterError as exc:
+                raise MemoryStoreError(
+                    f"candidate v3 taxonomy event-ID lookup failed: {exc}"
+                ) from None
+            if prior_event_sha is not None:
+                prior_event_bytes = _read_exact(
+                    store,
+                    head,
+                    event_record_path(prior_event_sha),
+                )
+                if (
+                    not isinstance(prior_event_bytes, bytes)
+                    or content_digest(prior_event_bytes) != prior_event_sha
+                ):
+                    raise MemoryStoreError(
+                        "idempotent v3 taxonomy activation EventRecord is missing or corrupt"
+                    )
+                prior_event = _parse_object(
+                    store,
+                    prior_event_bytes,
+                    "existing v3 taxonomy activation EventRecord",
+                )
+                metadata = prior_event.get("metadata")
+                taxonomy_path = metadata.get("taxonomy_path") if isinstance(metadata, Mapping) else None
+                payload_sha = prior_event.get("payload_sha256")
+                if (
+                    canonical_json_bytes(prior_event) != prior_event_bytes
+                    or prior_event.get("format") != "sfra.memory.event.v1"
+                    or type(prior_event.get("schema_version")) is not int
+                    or prior_event.get("schema_version") != 1
+                    or prior_event.get("event_id") != event_id
+                    or type(prior_event.get("sequence")) is not int
+                    or prior_event.get("sequence") < 1
+                    or prior_event.get("event_type") != "facet_taxonomy_activated"
+                    or prior_event.get("created_at") != created_at
+                    or prior_event.get("actor") != {
+                        "actor_type": actor_type,
+                        "actor_id": actor_id,
+                    }
+                    or prior_event.get("target") != {
+                        "target_type": "facet_taxonomy",
+                        "target_id": f"{taxonomy_id}@v{version}",
+                    }
+                    or not isinstance(payload_sha, str)
+                    or not _SHA256_RE.fullmatch(payload_sha)
+                    or not isinstance(metadata, Mapping)
+                    or set(metadata) != {
+                        "taxonomy_id",
+                        "version",
+                        "status",
+                        "taxonomy_path",
+                        "reviewer",
+                        "reviewed_at",
+                    }
+                    or metadata.get("taxonomy_id") != taxonomy_id
+                    or metadata.get("version") != version
+                    or metadata.get("status") != "active"
+                    or metadata.get("reviewer") != reviewer
+                    or metadata.get("reviewed_at") != reviewed_at
+                    or not isinstance(taxonomy_path, str)
+                ):
+                    raise IdempotencyConflict(
+                        "taxonomy activation event_id already belongs to a different transition"
+                    )
+                path_match = _TAXONOMY_SNAPSHOT_RE.fullmatch(taxonomy_path)
+                if (
+                    path_match is None
+                    or path_match.group(1) != taxonomy_id
+                    or int(path_match.group(2)) != version
+                    or path_match.group(3) != "active"
+                    or path_match.group(4) != payload_sha.split(":", 1)[1]
+                ):
+                    raise MemoryStoreError(
+                        "idempotent taxonomy activation metadata does not bind its canonical active snapshot path"
+                    )
+                active_bytes = _read_exact(store, head, taxonomy_path)
+                payload_bytes = _read_exact(
+                    store,
+                    head,
+                    event_payload_object_path(payload_sha),
+                )
+                if (
+                    not isinstance(active_bytes, bytes)
+                    or not active_bytes
+                    or len(active_bytes) > MAX_BLOB_BYTES
+                    or content_digest(active_bytes) != payload_sha
+                    or payload_bytes != active_bytes
+                ):
+                    raise MemoryStoreError(
+                        "idempotent v3 taxonomy activation points to a missing or inconsistent snapshot"
+                    )
+                active_snapshot = _parse_object(
+                    store,
+                    active_bytes,
+                    "existing active taxonomy snapshot",
+                )
+                store._validate_taxonomy_snapshot(head, active_snapshot)
+                if (
+                    active_snapshot.get("taxonomy_id") != taxonomy_id
+                    or type(active_snapshot.get("version")) is not int
+                    or active_snapshot.get("version") != version
+                    or active_snapshot.get("status") != "active"
+                    or active_snapshot.get("review") != {
+                        "reviewer": reviewer,
+                        "reviewed_at": reviewed_at,
+                        "outcome": "approved",
+                    }
+                ):
+                    raise MemoryStoreError(
+                        "idempotent v3 taxonomy activation snapshot does not match the recorded approval"
+                    )
+                try:
+                    writer.verify_event(
+                        event_id,
+                        prior_event_sha,
+                        prior_event["sequence"],
+                    )
+                    if writer.append_event(event_id, prior_event_sha):
+                        raise MemoryStoreError(
+                            "existing taxonomy activation EventRecord unexpectedly appended during replay validation"
+                        )
+                except EventLedgerV3WriterError as exc:
+                    raise MemoryStoreError(
+                        f"idempotent v3 taxonomy EventLedger validation failed: {exc}"
+                    ) from None
+
+                (
+                    referenced_snapshot_paths,
+                    replayed_taxonomy,
+                    replayed_taxonomy_path,
+                    replayed_taxonomy_digest,
+                ) = _preflight_taxonomy_snapshot_event_references(
+                    store,
+                    head,
+                    writer,
+                )
+                current_ref = store._taxonomy_ref(catalogue)
+                current_taxonomy_bytes = _read_exact(
+                    store,
+                    head,
+                    current_ref["path"],
+                )
+                if (
+                    not isinstance(current_taxonomy_bytes, bytes)
+                    or content_digest(current_taxonomy_bytes) != replayed_taxonomy_digest
+                    or replayed_taxonomy.get("taxonomy_id") != current_ref.get("taxonomy_id")
+                    or replayed_taxonomy.get("version") != current_ref.get("version")
+                    or replayed_taxonomy.get("status") != current_ref.get("status")
+                    or replayed_taxonomy_path != current_ref.get("path")
+                    or replayed_taxonomy_digest != current_ref.get("sha256")
+                ):
+                    raise MemoryStoreError(
+                        "candidate catalogue taxonomy pointer does not match the final exact EventRecord replay state"
+                    )
+                _preflight_taxonomy_snapshot_capacity(
+                    store,
+                    head,
+                    expected_paths=referenced_snapshot_paths,
+                    current_taxonomy=replayed_taxonomy,
+                    reserve_next_snapshot=False,
+                )
+                return AppendResult(
+                    branch=MEMORY_BRANCH,
+                    commit_sha=head,
+                    logical_id=payload_sha,
+                    object_sha256=payload_sha,
+                    object_path=taxonomy_path,
+                    event_id=event_id,
+                    event_sha256=prior_event_sha,
+                    sequence=prior_event["sequence"],
+                    idempotent_replay=True,
+                )
+
             current_ref = store._taxonomy_ref(catalogue)
             if (
                 current_ref.get("taxonomy_id") != taxonomy_id
@@ -2530,127 +2709,6 @@ def activate_taxonomy_v3(
                 "reviewer": reviewer,
                 "reviewed_at": reviewed_at,
             }
-
-            try:
-                prior_event_sha = writer.event_digest_for_id(event_id)
-            except EventLedgerV3WriterError as exc:
-                raise MemoryStoreError(
-                    f"candidate v3 taxonomy event-ID lookup failed: {exc}"
-                ) from None
-
-            if prior_event_sha is not None:
-                prior_event_bytes = _read_exact(
-                    store,
-                    head,
-                    event_record_path(prior_event_sha),
-                )
-                if (
-                    not isinstance(prior_event_bytes, bytes)
-                    or content_digest(prior_event_bytes) != prior_event_sha
-                ):
-                    raise MemoryStoreError(
-                        "idempotent v3 taxonomy activation EventRecord is missing or corrupt"
-                    )
-                prior_event = _parse_object(
-                    store,
-                    prior_event_bytes,
-                    "existing v3 taxonomy activation EventRecord",
-                )
-                if (
-                    canonical_json_bytes(prior_event) != prior_event_bytes
-                    or prior_event.get("format") != "sfra.memory.event.v1"
-                    or type(prior_event.get("schema_version")) is not int
-                    or prior_event.get("schema_version") != 1
-                    or prior_event.get("event_id") != event_id
-                    or type(prior_event.get("sequence")) is not int
-                    or prior_event.get("sequence") < 1
-                    or prior_event.get("event_type") != "facet_taxonomy_activated"
-                    or prior_event.get("created_at") != created_at
-                    or prior_event.get("actor") != {
-                        "actor_type": actor_type,
-                        "actor_id": actor_id,
-                    }
-                    or prior_event.get("target") != {
-                        "target_type": "facet_taxonomy",
-                        "target_id": f"{taxonomy_id}@v{version}",
-                    }
-                    or prior_event.get("payload_sha256") != taxonomy_digest
-                    or prior_event.get("metadata") != event_metadata
-                ):
-                    raise IdempotencyConflict(
-                        "taxonomy activation event_id already belongs to a different transition"
-                    )
-                try:
-                    writer.verify_event(
-                        event_id,
-                        prior_event_sha,
-                        prior_event["sequence"],
-                    )
-                    if writer.append_event(event_id, prior_event_sha):
-                        raise MemoryStoreError(
-                            "existing taxonomy activation EventRecord unexpectedly appended during replay validation"
-                        )
-                except EventLedgerV3WriterError as exc:
-                    raise MemoryStoreError(
-                        f"idempotent v3 taxonomy EventLedger validation failed: {exc}"
-                    ) from None
-
-                if (
-                    _read_exact(store, head, taxonomy_path) != taxonomy_bytes
-                    or _read_exact(
-                        store,
-                        head,
-                        event_payload_object_path(taxonomy_digest),
-                    ) != taxonomy_bytes
-                ):
-                    raise MemoryStoreError(
-                        "idempotent v3 taxonomy activation points to a missing or inconsistent snapshot"
-                    )
-                (
-                    referenced_snapshot_paths,
-                    replayed_taxonomy,
-                    replayed_taxonomy_path,
-                    replayed_taxonomy_digest,
-                ) = _preflight_taxonomy_snapshot_event_references(
-                    store,
-                    head,
-                    writer,
-                )
-                current_taxonomy_bytes = _read_exact(
-                    store,
-                    head,
-                    current_ref["path"],
-                )
-                if (
-                    not isinstance(current_taxonomy_bytes, bytes)
-                    or content_digest(current_taxonomy_bytes) != replayed_taxonomy_digest
-                    or replayed_taxonomy.get("taxonomy_id") != current_ref.get("taxonomy_id")
-                    or replayed_taxonomy.get("version") != current_ref.get("version")
-                    or replayed_taxonomy.get("status") != current_ref.get("status")
-                    or replayed_taxonomy_path != current_ref.get("path")
-                    or replayed_taxonomy_digest != current_ref.get("sha256")
-                ):
-                    raise MemoryStoreError(
-                        "candidate catalogue taxonomy pointer does not match the final exact EventRecord replay state"
-                    )
-                _preflight_taxonomy_snapshot_capacity(
-                    store,
-                    head,
-                    expected_paths=referenced_snapshot_paths,
-                    current_taxonomy=replayed_taxonomy,
-                    reserve_next_snapshot=False,
-                )
-                return AppendResult(
-                    branch=MEMORY_BRANCH,
-                    commit_sha=head,
-                    logical_id=taxonomy_digest,
-                    object_sha256=taxonomy_digest,
-                    object_path=taxonomy_path,
-                    event_id=event_id,
-                    event_sha256=prior_event_sha,
-                    sequence=prior_event["sequence"],
-                    idempotent_replay=True,
-                )
 
             (
                 referenced_snapshot_paths,
