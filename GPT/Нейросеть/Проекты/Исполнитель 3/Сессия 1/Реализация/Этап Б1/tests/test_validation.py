@@ -287,7 +287,7 @@ def test_literal_task_marker_ignores_multiline_raw_html_opening_tags_and_nested_
         markers,
     ) is False
     assert has_literal_task_marker(
-        opening + nested + "- [ ] visible after outer close",
+        opening + nested + "</div>\n- [ ] visible after outer close",
         markers,
     ) is True
 
