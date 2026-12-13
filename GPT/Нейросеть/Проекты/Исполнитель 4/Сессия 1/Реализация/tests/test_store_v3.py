@@ -9394,6 +9394,134 @@ def test_v3_taxonomy_payload_preflight_applies_one_manifest_part_budget_across_h
         )
 
 
+
+
+@pytest.mark.parametrize("target_type", ["entity", "relation"])
+@pytest.mark.parametrize(
+    ("target_case", "expected_error"),
+    [
+        pytest.param(
+            "missing_target",
+            "facet assignment .* target is missing from prior Entity Registry events",
+            id="stable-id-must-already-exist",
+        ),
+        pytest.param(
+            "mismatched_revision",
+            "facet assignment .* target content hash does not match a prior Entity Registry revision",
+            id="content-hash-must-match-exact-prior-revision",
+        ),
+        pytest.param("legacy_null_hash", None, id="legacy-null-hash-remains-readable"),
+    ],
+)
+def test_v3_taxonomy_replay_revalidates_typed_assignment_registry_targets(
+    monkeypatch,
+    target_type: str,
+    target_case: str,
+    expected_error: str | None,
+) -> None:
+    from sfra_memory import event_ledger_v3_store as event_ledger_v3_store_module
+    from sfra_memory.event_ledger_v3_store import (
+        _preflight_taxonomy_snapshot_event_references,
+    )
+
+    (
+        port,
+        store,
+        taxonomy_sha,
+        _target_record,
+        target_id,
+        target_revision_sha,
+    ) = _prepare_v3_typed_assignment_target(target_type)
+    assignment = _v3_assignment_with_taxonomy(
+        taxonomy_sha,
+        created_at="2026-12-13T00:02:00Z",
+    )
+    assignment["target"].update({
+        "target_type": target_type,
+        "target_id": target_id,
+        "content_hash": target_revision_sha,
+    })
+    assignment["assignment_id"] = logical_record_id(assignment, "assignment_id")
+    appended = store.append_record_v3(
+        **_v3_assignment_args(
+            assignment,
+            f"taxonomy-replay-registry-target-{target_type}-{target_case}",
+        )
+    )
+
+    catalogue_bytes = port.read_file(
+        appended.commit_sha,
+        "memory/v1/catalogue/current.json",
+    )
+    assert catalogue_bytes is not None
+    writer = _load_v3_writer(
+        store,
+        appended.commit_sha,
+        json.loads(catalogue_bytes),
+    )
+
+    original_validate_payload = (
+        event_ledger_v3_store_module._validate_non_taxonomy_event_payload_reference
+    )
+
+    def tamper_replayed_assignment_target(
+        candidate_store,
+        commit_sha,
+        event,
+        **kwargs,
+    ):
+        payload_record, manifest_references = original_validate_payload(
+            candidate_store,
+            commit_sha,
+            event,
+            **kwargs,
+        )
+        metadata = event.get("metadata")
+        if (
+            isinstance(metadata, Mapping)
+            and metadata.get("record_kind") == "facet_assignment"
+        ):
+            payload_record = dict(payload_record)
+            target = dict(payload_record["target"])
+            if target_case == "missing_target":
+                target["target_id"] = f"missing-{target_type}-registry-target"
+            elif target_case == "mismatched_revision":
+                target["content_hash"] = "sha256:" + ("f" * 64)
+            else:
+                target["content_hash"] = None
+            payload_record["target"] = target
+        return payload_record, manifest_references
+
+    monkeypatch.setattr(
+        event_ledger_v3_store_module,
+        "_validate_non_taxonomy_event_payload_reference",
+        tamper_replayed_assignment_target,
+    )
+
+    if expected_error is not None:
+        with pytest.raises(MemoryStoreError, match=expected_error):
+            _preflight_taxonomy_snapshot_event_references(
+                store,
+                appended.commit_sha,
+                writer,
+            )
+    else:
+        (
+            _referenced_paths,
+            replayed_taxonomy,
+            replayed_path,
+            replayed_digest,
+        ) = _preflight_taxonomy_snapshot_event_references(
+            store,
+            appended.commit_sha,
+            writer,
+        )
+        assert replayed_taxonomy["taxonomy_id"] == "sfra.core"
+        assert replayed_taxonomy["version"] == 1
+        assert replayed_path == "memory/v1/taxonomy/core-v1.json"
+        assert replayed_digest == taxonomy_sha
+
+
 def test_taxonomy_activation_snapshot_comparison_rejects_json_type_coercion() -> None:
     import copy
 
