@@ -1042,7 +1042,7 @@ def build_facet_assignment_lineage_head(
             "format": FACET_ASSIGNMENT_LINEAGE_HEAD_FORMAT,
             "lineage_root_path": facet_assignment_lineage_root_path(root_sha),
             "lineage_root_sha256": root_sha,
-            "schema_version": 1,
+            "schema_version": 2,
         }
     )
     if len(head) > MAX_BLOB_BYTES:
