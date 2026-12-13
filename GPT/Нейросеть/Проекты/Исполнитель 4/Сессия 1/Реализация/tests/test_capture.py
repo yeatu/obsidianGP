@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import io
 import json
+import os
 import sqlite3
 from pathlib import Path
 from zipfile import ZipFile
@@ -507,16 +508,14 @@ def test_e1_snapshot_adapter_rejects_oversized_database_before_reading(
     with database_path.open("wb") as database_file:
         database_file.truncate(MAX_PAYLOAD_BYTES + 1)
 
-    original_read_bytes = Path.read_bytes
+    def reject_database_read(_descriptor: int, _byte_count: int) -> bytes:
+        raise AssertionError(
+            "oversized E1 database must be rejected before reading its bytes"
+        )
 
-    def reject_database_read(path: Path) -> bytes:
-        if path == database_path:
-            raise AssertionError(
-                "oversized E1 database must be rejected before reading its bytes"
-            )
-        return original_read_bytes(path)
-
-    monkeypatch.setattr(Path, "read_bytes", reject_database_read)
+    # The bounded file reader now consumes an already-open descriptor with
+    # os.read, so intercept that exact primitive rather than Path.read_bytes.
+    monkeypatch.setattr(os, "read", reject_database_read)
 
     with pytest.raises(
         CaptureError,
