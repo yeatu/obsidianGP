@@ -872,3 +872,33 @@ def test_e1_snapshot_adapter_verifies_and_bundles_only_the_captured_bytes(
         assert archive.read("state/manifest.json") == manifest_bytes
         assert archive.read("state/structure.sqlite3") == database
     assert request["record"]["source_binding"]["snapshot_id"] == content_digest(database)
+
+
+def test_write_to_inbox_rejects_symlinked_existing_payload(
+    tmp_path: Path,
+) -> None:
+    payload = b"expected payload"
+    request = build_computation_artifact_request(
+        request_id="symlinked-existing-payload",
+        artifact_kind="other",
+        source_binding=_binding(),
+        producer={"component": "fixture", "version": "1"},
+        payload_bytes=payload,
+        media_type="application/octet-stream",
+    )
+    inbox = tmp_path / "inbox"
+    payloads = inbox / "payloads"
+    payloads.mkdir(parents=True)
+    outside = tmp_path / "outside.bin"
+    outside.write_bytes(payload)
+    digest = hashlib.sha256(payload).hexdigest()
+    (payloads / f"{digest}.bin").symlink_to(outside)
+
+    with pytest.raises(
+        CaptureError,
+        match="existing content-addressed payload is unsafe or does not match",
+    ):
+        write_computation_artifact_to_inbox(inbox, request, payload)
+
+    assert outside.read_bytes() == payload
+    assert not (inbox / "requests" / "symlinked-existing-payload.json").exists()
