@@ -554,24 +554,63 @@ def filter_candidates_by_facets(
             for item in assignments
             if isinstance(item.get("assignment_id"), str)
         }
-        consumed_assignment_ids = {
-            predecessor_id
-            for item in assignments
+        consumed_assignment_ids: set[str] = set()
+        for successor in assignments:
+            successor_id = successor.get("assignment_id")
+            predecessor_id = successor.get("supersedes")
             if (
-                item.get("assignment_id") in validated_successors
-                and isinstance(item.get("supersedes"), str)
-                and not (
-                    # A proposal is not an owner review decision. Keep an
-                    # existing confirmed/disputed assertion effective until
-                    # its proposed successor is actually reviewed; otherwise
-                    # pending model output could silently remove a search hit.
-                    item.get("state") == "proposed"
-                    and assignment_by_id.get(item.get("supersedes"), {}).get("state")
-                    in {"confirmed", "disputed"}
-                )
+                successor_id not in validated_successors
+                or not isinstance(predecessor_id, str)
+            ):
+                continue
+            predecessor = assignment_by_id.get(predecessor_id)
+            predecessor_state = (
+                predecessor.get("state")
+                if isinstance(predecessor, Mapping)
+                else None
             )
-            for predecessor_id in (item.get("supersedes"),)
-        }
+            if (
+                successor.get("state") == "proposed"
+                and predecessor_state in {"confirmed", "disputed"}
+            ):
+                # A proposal is not an owner review decision. Keep an
+                # existing confirmed/disputed assertion effective until
+                # its proposed successor is actually reviewed; otherwise
+                # pending model output could silently remove a search hit.
+                continue
+
+            consumed_assignment_ids.add(predecessor_id)
+
+            if successor.get("state") != "confirmed":
+                continue
+
+            # Approval may follow a chain that included rejected/superseded
+            # proposals. Once the new value is confirmed, retire the nearest
+            # earlier confirmed/disputed ancestor as well. A rejected proposal
+            # by itself never consumes that earlier reviewed assertion.
+            ancestor = predecessor
+            visited_ancestors: set[str] = set()
+            while isinstance(ancestor, Mapping):
+                ancestor_id = ancestor.get("assignment_id")
+                if (
+                    not isinstance(ancestor_id, str)
+                    or ancestor_id in visited_ancestors
+                ):
+                    break
+                visited_ancestors.add(ancestor_id)
+                ancestor_state = ancestor.get("state")
+                if ancestor_state in {"confirmed", "disputed"}:
+                    consumed_assignment_ids.add(ancestor_id)
+                    break
+                if (
+                    ancestor_id not in validated_successors
+                    or ancestor_state not in {"proposed", "rejected", "superseded"}
+                ):
+                    break
+                next_predecessor_id = ancestor.get("supersedes")
+                if not isinstance(next_predecessor_id, str):
+                    break
+                ancestor = assignment_by_id.get(next_predecessor_id)
         return any(
             (
                 item.get("supersedes") is None
