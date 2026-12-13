@@ -786,7 +786,10 @@ def main():
     if git(source_git, "status", "--porcelain", "--untracked-files=all"):
         raise PilotFailure("source checkout is not clean before the pilot")
 
-    from sfra_web_adapter.ephemeral_snapshot import (\n        build_ephemeral_pinned_snapshot,\n        _tracked_markdown_inventory,\n    )
+    from sfra_web_adapter.ephemeral_snapshot import (
+        build_ephemeral_pinned_snapshot,
+        _tracked_markdown_inventory,
+    )
     from sfra_indexer import get_database_summary
 
     specs = (
