@@ -925,10 +925,20 @@ class MemoryStore:
         """Validate one candidate assignment through bounded sidecar point reads, never a v1 list scan."""
         try:
             state = assignment.get("state")
+            current_taxonomy_ref = self._taxonomy_ref(catalogue)
             taxonomy = self._read_current_taxonomy(
                 head,
-                self._taxonomy_ref(catalogue),
+                current_taxonomy_ref,
             )
+            assignment_taxonomy_ref = assignment.get("taxonomy")
+            if (
+                not isinstance(assignment_taxonomy_ref, Mapping)
+                or assignment_taxonomy_ref.get("taxonomy_sha256")
+                != current_taxonomy_ref.get("sha256")
+            ):
+                raise FacetValidationError(
+                    "assignment must reference the exact current taxonomy snapshot digest"
+                )
             validate_facet_assignment(
                 assignment,
                 taxonomy,
@@ -1001,7 +1011,6 @@ class MemoryStore:
                 )
                 taxonomy_continuity_validated = False
                 if predecessor.get("taxonomy") != assignment.get("taxonomy"):
-                    current_taxonomy_ref = self._taxonomy_ref(catalogue)
                     current_taxonomy_sha256 = current_taxonomy_ref.get("sha256")
                     assignment_taxonomy_ref = assignment.get("taxonomy")
                     if (
