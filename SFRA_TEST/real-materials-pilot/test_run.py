@@ -13,6 +13,7 @@ extract_json_section = _RUNNER_NAMESPACE["extract_json_section"]
 validate_full_commit_sha = _RUNNER_NAMESPACE["validate_full_commit_sha"]
 PilotFailure = _RUNNER_NAMESPACE["PilotFailure"]
 list_markdown_files = _RUNNER_NAMESPACE["list_markdown_files"]
+resolve_path_without_symlinks = _RUNNER_NAMESPACE["resolve_path_without_symlinks"]
 
 
 def test_list_markdown_files_rejects_nested_file_symlink(tmp_path: Path) -> None:
@@ -419,3 +420,33 @@ def test_list_markdown_files_rejects_missing_source_root(tmp_path: Path) -> None
 
     with pytest.raises(PilotFailure, match="source root cannot be resolved safely"):
         list_markdown_files(source_root)
+
+
+@pytest.mark.parametrize("label", ["source Git checkout", "source root"])
+def test_resolve_path_without_symlinks_rejects_symlinked_ancestor(
+    tmp_path: Path,
+    label: str,
+) -> None:
+    real_parent = tmp_path / "real-parent"
+    source = real_parent / "checkout"
+    source.mkdir(parents=True)
+    linked_parent = tmp_path / "linked-parent"
+    linked_parent.symlink_to(real_parent, target_is_directory=True)
+
+    with pytest.raises(PilotFailure, match="path contains a symbolic link"):
+        resolve_path_without_symlinks(linked_parent / "checkout", label)
+
+
+def test_resolve_path_without_symlinks_rejects_leaf_symlink(tmp_path: Path) -> None:
+    real = tmp_path / "real"
+    real.mkdir()
+    linked = tmp_path / "linked"
+    linked.symlink_to(real, target_is_directory=True)
+
+    with pytest.raises(PilotFailure, match="path contains a symbolic link"):
+        resolve_path_without_symlinks(linked, "source root")
+
+
+def test_resolve_path_without_symlinks_normalizes_missing_path(tmp_path: Path) -> None:
+    with pytest.raises(PilotFailure, match="cannot be resolved safely"):
+        resolve_path_without_symlinks(tmp_path / "missing", "source root")
