@@ -256,8 +256,8 @@ def stage_capture_bundle(
         }
         manifest_bytes = canonical_json_bytes(manifest) + b"\n"
         preview_bytes = canonical_json_bytes(dict(preview)) + b"\n"
-        _write_new_file(temporary_root / "capture-manifest.json", manifest_bytes)
-        _write_new_file(temporary_root / "preview.json", preview_bytes)
+        _write_new_file(temporary_root / "capture-manifest.json", manifest_bytes, root=temporary_root)
+        _write_new_file(temporary_root / "preview.json", preview_bytes, root=temporary_root)
         if root.exists() or root.is_symlink():
             raise CaptureError("bundle output directory appeared during staging")
         os.rename(temporary_root, root)
