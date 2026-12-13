@@ -90,6 +90,27 @@ def test_taxonomy_rejects_parent_cycles():
         validate_taxonomy(value)
 
 
+def test_taxonomy_validates_deep_parent_chain_without_python_recursion():
+    value = taxonomy()
+    depth = 2_500
+    value["facets"] = [
+        {
+            "facet_id": f"facet-{index}",
+            "parent_id": f"facet-{index - 1}" if index else None,
+            "label": f"Facet {index}",
+            "definition": "A stable synthetic hierarchy node.",
+            "kind": "classification",
+            "value_type": "string",
+            "values": [],
+            "applies_to": ["node"],
+            "cardinality": "one",
+        }
+        for index in range(depth)
+    ]
+
+    validate_taxonomy(value)
+
+
 def test_assignment_must_resolve_exact_taxonomy_facet_and_value():
     value = taxonomy()
     validate_facet_assignment(assignment(), value)

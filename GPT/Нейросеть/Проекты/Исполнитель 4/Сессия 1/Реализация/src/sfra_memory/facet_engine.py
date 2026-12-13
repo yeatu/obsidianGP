@@ -171,25 +171,24 @@ def validate_taxonomy_activation_preserves_review_snapshot(
 
 
 def _assert_acyclic(parents: Mapping[str, Any], label: str) -> None:
-    visiting: set[str] = set()
+    # Each node has at most one parent, so cycle detection can follow parent
+    # pointers iteratively. This preserves O(n) work without making taxonomy
+    # depth depend on Python's process-wide recursion limit.
     visited: set[str] = set()
-
-    def visit(node: str) -> None:
-        if node in visiting:
-            raise FacetValidationError(f"{label} contains a cycle")
-        if node in visited:
-            return
-        visiting.add(node)
-        parent = parents.get(node)
-        if parent is not None:
-            if parent not in parents:
+    for start in parents:
+        if start in visited:
+            continue
+        path: set[str] = set()
+        node: str | None = start
+        while node is not None and node not in visited:
+            if node in path:
+                raise FacetValidationError(f"{label} contains a cycle")
+            path.add(node)
+            parent = parents.get(node)
+            if parent is not None and parent not in parents:
                 raise FacetValidationError(f"{label} references a missing parent")
-            visit(parent)
-        visiting.remove(node)
-        visited.add(node)
-
-    for node in parents:
-        visit(node)
+            node = parent
+        visited.update(path)
 
 
 
