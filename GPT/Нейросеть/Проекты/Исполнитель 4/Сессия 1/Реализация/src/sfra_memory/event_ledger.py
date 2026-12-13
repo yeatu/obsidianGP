@@ -1129,6 +1129,9 @@ def prepare_event_ledger_commit(
                 assignment_id=payload_record.get("assignment_id"),
                 predecessor_assignment_id=predecessor_id,
                 cardinality_group_key=group_key,
+                review_decision=payload_record.get("state") in {
+                    "confirmed", "rejected", "disputed", "superseded",
+                },
             )
         except FacetAssignmentLineageError as exc:
             raise EventLedgerIndexError(
@@ -3387,7 +3390,8 @@ def audit_event_ledger_stream(
             lineage.assignment_event_count != facet_assignment_events_verified
             or lineage.last_assignment_event_sequence != last_facet_assignment_sequence
             or lineage.assignment_id_count != facet_assignment_id_entries_verified
-            or lineage.reviewed_successor_count != facet_assignment_successor_edges_verified
+            or lineage.successor_edge_count != facet_assignment_successor_edges_verified
+            or lineage.reviewed_successor_count != facet_assignment_reviews_verified
             or lineage.cardinality_group_count != facet_assignment_cardinality_groups_verified
         ):
             raise EventLedgerStreamAuditError(
@@ -3509,7 +3513,7 @@ def audit_event_ledger_stream(
                 if successor_entries % page_size == 0:
                     clear_lineage_caches()
             if (
-                successor_entries != lineage.reviewed_successor_count
+                successor_entries != lineage.successor_edge_count
                 or successor_entries != facet_assignment_successor_edges_verified
             ):
                 raise EventLedgerStreamAuditError(
